@@ -15,11 +15,33 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.awaitility.Awaitility
+
+import static java.util.concurrent.TimeUnit.MILLISECONDS
+import static java.util.concurrent.TimeUnit.SECONDS
+
 suite("test_ivm_unpartitioned_rename_replace") {
     sql """SET enable_materialized_view_rewrite = false;"""
     sql """SET enable_dml_materialized_view_rewrite = false;"""
 
-    String dbName = context.config.getDbNameByFile(context.file)
+    def refreshAndWaitPublished = { String mvName, String statement ->
+        refreshIvm(mvName, statement)
+        def task = latestIvmTask(mvName)
+        def published
+        Awaitility.await().atMost(60, SECONDS).pollInterval(500, MILLISECONDS).until({
+            published = sql_return_maparray """
+                SELECT TaskId, Status, IvmRefreshMethod
+                FROM tasks('type' = 'mv')
+                WHERE TaskId = '${task.TaskId}'
+            """
+            return !published.isEmpty()
+                    && published[0].Status.toString() == 'SUCCESS'
+                    && published[0].IvmRefreshMethod != null
+                    && !published[0].IvmRefreshMethod.toString().isEmpty()
+                    && published[0].IvmRefreshMethod.toString() != '\\N'
+        })
+        return published[0]
+    }
 
     sql """DROP MATERIALIZED VIEW IF EXISTS mv_unp_ren"""
     sql """DROP MATERIALIZED VIEW IF EXISTS mv_unp_ren_new"""
@@ -57,25 +79,14 @@ suite("test_ivm_unpartitioned_rename_replace") {
         AS SELECT dt, SUM(v) AS sv FROM t_ivm_unp_ren GROUP BY dt
     """
 
-    def jobRen = getJobName(dbName, "mv_unp_ren")
-    sql """REFRESH MATERIALIZED VIEW mv_unp_ren COMPLETE"""
-    waitingMTMVTaskFinished(jobRen)
+    def renInitTask = refreshAndWaitPublished("mv_unp_ren", """REFRESH MATERIALIZED VIEW mv_unp_ren COMPLETE""")
+    assertEquals("COMPLETE", renInitTask.IvmRefreshMethod.toString())
 
     sql """ALTER MATERIALIZED VIEW mv_unp_ren RENAME mv_unp_ren_new"""
 
     sql """INSERT INTO t_ivm_unp_ren VALUES ('2026-01-01', 3, 30)"""
-    sql """REFRESH MATERIALIZED VIEW mv_unp_ren_new INCREMENTAL"""
-    waitingMTMVTaskFinished(jobRen)
-
-    def renTasks = sql_return_maparray """
-        SELECT Status, IvmRefreshMethod
-        FROM tasks('type' = 'mv')
-        WHERE JobName = '${jobRen}'
-        ORDER BY CreateTime DESC, TaskId DESC
-        LIMIT 1
-    """
-    assertEquals("SUCCESS", renTasks[0].Status)
-    assertEquals("INCREMENTAL", renTasks[0].IvmRefreshMethod)
+    def renIncrTask = refreshAndWaitPublished("mv_unp_ren_new", """REFRESH MATERIALIZED VIEW mv_unp_ren_new INCREMENTAL""")
+    assertEquals("INCREMENTAL", renIncrTask.IvmRefreshMethod.toString())
 
     order_qt_after_rename """SELECT dt, sv FROM mv_unp_ren_new ORDER BY dt"""
 
@@ -95,28 +106,16 @@ suite("test_ivm_unpartitioned_rename_replace") {
         AS SELECT dt, SUM(v) AS sv FROM t_ivm_unp_ren GROUP BY dt
     """
 
-    def jobRepA = getJobName(dbName, "mv_unp_rep_a")
-    def jobRepB = getJobName(dbName, "mv_unp_rep_b")
-    sql """REFRESH MATERIALIZED VIEW mv_unp_rep_a COMPLETE"""
-    waitingMTMVTaskFinished(jobRepA)
-    sql """REFRESH MATERIALIZED VIEW mv_unp_rep_b COMPLETE"""
-    waitingMTMVTaskFinished(jobRepB)
+    def repInitA = refreshAndWaitPublished("mv_unp_rep_a", """REFRESH MATERIALIZED VIEW mv_unp_rep_a COMPLETE""")
+    assertEquals("COMPLETE", repInitA.IvmRefreshMethod.toString())
+    def repInitB = refreshAndWaitPublished("mv_unp_rep_b", """REFRESH MATERIALIZED VIEW mv_unp_rep_b COMPLETE""")
+    assertEquals("COMPLETE", repInitB.IvmRefreshMethod.toString())
 
     sql """ALTER MATERIALIZED VIEW mv_unp_rep_a REPLACE WITH MATERIALIZED VIEW mv_unp_rep_b PROPERTIES('swap' = 'true')"""
 
     sql """INSERT INTO t_ivm_unp_ren VALUES ('2026-01-02', 4, 40)"""
-    sql """REFRESH MATERIALIZED VIEW mv_unp_rep_a INCREMENTAL"""
-    waitingMTMVTaskFinished(jobRepB)
-
-    def repTasks = sql_return_maparray """
-        SELECT Status, IvmRefreshMethod
-        FROM tasks('type' = 'mv')
-        WHERE JobName = '${jobRepB}'
-        ORDER BY CreateTime DESC, TaskId DESC
-        LIMIT 1
-    """
-    assertEquals("SUCCESS", repTasks[0].Status)
-    assertEquals("INCREMENTAL", repTasks[0].IvmRefreshMethod)
+    def repIncrTask = refreshAndWaitPublished("mv_unp_rep_a", """REFRESH MATERIALIZED VIEW mv_unp_rep_a INCREMENTAL""")
+    assertEquals("INCREMENTAL", repIncrTask.IvmRefreshMethod.toString())
 
     order_qt_after_replace """SELECT dt, sv FROM mv_unp_rep_a ORDER BY dt"""
 }

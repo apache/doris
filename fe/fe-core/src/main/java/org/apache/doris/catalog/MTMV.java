@@ -181,25 +181,25 @@ public class MTMV extends OlapTable {
 
     @Override
     public void setName(String newName) {
-        String oldName = this.name;
-        super.setName(newName);
-        // An unpartitioned MTMV has a single default partition whose name tracks the MV table name.
-        // Re-key IVM partitionStates so RENAME and REPLACE (both master and edit-log replay) do not
-        // orphan the partition state and force a full PARTITION_REBUILD on the next incremental
-        // refresh. Keep refreshSnapshot unchanged to preserve existing non-IVM MTMV rename/replace
-        // sync semantics.
-        PartitionInfo partInfo = getPartitionInfo();
-        if (partInfo != null && partInfo.getType() == PartitionType.UNPARTITIONED
-                && oldName != null && !oldName.equals(newName)) {
-            writeMvLock();
-            try {
+        writeMvLock();
+        try {
+            String oldName = this.name;
+            super.setName(newName);
+            // An unpartitioned MTMV has a single default partition whose name tracks the MV table name.
+            // Re-key IVM partitionStates under the MV write lock together with super.setName so RENAME
+            // and REPLACE (both master and edit-log replay) atomically update the partition name and its
+            // epoch key without forcing a full PARTITION_REBUILD on the next incremental refresh.
+            // Keep refreshSnapshot unchanged to preserve existing non-IVM MTMV rename/replace semantics.
+            PartitionInfo partInfo = getPartitionInfo();
+            if (partInfo != null && partInfo.getType() == PartitionType.UNPARTITIONED
+                    && oldName != null && !oldName.equals(newName)) {
                 MTMVPartitionState state = partitionStates.remove(oldName);
                 if (state != null) {
                     partitionStates.put(newName, state);
                 }
-            } finally {
-                writeMvUnlock();
             }
+        } finally {
+            writeMvUnlock();
         }
     }
 
@@ -1563,6 +1563,27 @@ public class MTMV extends OlapTable {
                 new TableNameInfo(getQualifiedDbName(), getName()), MTMVAlterOpType.ALTER_IVM_INFO);
         alterMTMV.setIvmInfo(ivmInfo);
         return submitAlterLog(alterMTMV);
+    }
+
+    /**
+     * Raises the requirement of every tracked MV partition under the MV write lock, so a whole-MV
+     * COMPLETE rebuild cannot miss an unpartitioned MV's default partition across a concurrent rename.
+     */
+    public void markAllPartitionsForRebuild() {
+        EditLogItem editLogItem;
+        writeMvLock();
+        try {
+            if (partitionStates.isEmpty()) {
+                return;
+            }
+            for (MTMVPartitionState state : partitionStates.values()) {
+                state.setLatestEpoch(state.getLatestEpoch() + 1);
+            }
+            editLogItem = submitPartitionStatesChange(Collections.emptySet());
+        } finally {
+            writeMvUnlock();
+        }
+        editLogItem.await();
     }
 
     /**

@@ -1606,7 +1606,10 @@ public class MTMVTest {
         Assertions.assertEquals(1L, renamedState.getLatestEpoch());
         Assertions.assertFalse(renamedState.isDirty());
 
-        // Chained rename (simulating REPLACE swap via temporary name): mv_new -> mv_tmp -> mv_swapped
+        // Chained rename (simulating REPLACE swap via temporary name) with unequal dirty epochs:
+        // mv_new -> mv_tmp -> mv_swapped must preserve both refreshEpoch and latestEpoch (staying dirty).
+        MTMVPartitionState dirtyState = new MTMVPartitionState(1L, 3L);
+        mtmv.alterPartitionStates(Collections.singletonMap("mv_new", dirtyState));
         mtmv.setName("mv_tmp");
         mtmv.setName("mv_swapped");
         Assertions.assertEquals(1, mtmv.getPartitionStates().size());
@@ -1615,20 +1618,48 @@ public class MTMVTest {
         MTMVPartitionState swappedState = mtmv.getPartitionStates().get("mv_swapped");
         Assertions.assertNotNull(swappedState);
         Assertions.assertEquals(1L, swappedState.getRefreshEpoch());
-        Assertions.assertEquals(1L, swappedState.getLatestEpoch());
+        Assertions.assertEquals(3L, swappedState.getLatestEpoch());
+        Assertions.assertTrue(swappedState.isDirty());
 
-        // Partitioned MTMV must leave partitionStates unchanged on setName()
+        // Partitioned MTMV (real RANGE type) with a partition named the same as the old MV must leave
+        // partitionStates unchanged on setName().
         MTMV partitionedMtmv = buildSerializableMTMV();
         partitionedMtmv.getIvmInfo().setEnableIvm(true);
         Deencapsulation.setField(partitionedMtmv, "name", "part_mv_old");
         Map<String, Long> partIndexNameToId = Deencapsulation.getField(partitionedMtmv, "indexNameToId");
         partIndexNameToId.put("part_mv_old", 20L);
-        Deencapsulation.setField(partitionedMtmv, "partitionInfo", new RangePartitionInfo());
-        partitionedMtmv.alterPartitionStates(Collections.singletonMap("p1", cleanState));
+        Deencapsulation.setField(partitionedMtmv, "partitionInfo",
+                new RangePartitionInfo(Collections.singletonList(new Column("k1", PrimitiveType.INT))));
+        partitionedMtmv.alterPartitionStates(Collections.singletonMap("part_mv_old", cleanState));
         partitionedMtmv.setName("part_mv_new");
         Assertions.assertEquals(1, partitionedMtmv.getPartitionStates().size());
-        Assertions.assertTrue(partitionedMtmv.getPartitionStates().containsKey("p1"));
+        Assertions.assertTrue(partitionedMtmv.getPartitionStates().containsKey("part_mv_old"));
         Assertions.assertFalse(partitionedMtmv.getPartitionStates().containsKey("part_mv_new"));
+    }
+
+    @Test
+    public void testMarkAllPartitionsForRebuildTracksRenamedUnpartitionedKey() {
+        MTMV mtmv = buildSerializableMTMV();
+        mtmv.getIvmInfo().setEnableIvm(true);
+        Deencapsulation.setField(mtmv, "name", "mv_old");
+        Map<String, Long> indexNameToId = Deencapsulation.getField(mtmv, "indexNameToId");
+        indexNameToId.put("mv_old", 10L);
+        Deencapsulation.setField(mtmv, "partitionInfo", new SinglePartitionInfo());
+        mtmv.alterPartitionStates(Collections.singletonMap("mv_old", new MTMVPartitionState(1L, 1L)));
+
+        // Rename moves the state to mv_new; markAllPartitionsForRebuild() marks the live key without
+        // relying on a caller-supplied stale partition name.
+        mtmv.setName("mv_new");
+        List<AlterMTMV> journaled = Lists.newArrayList();
+        withMockedEditLog(journaled, mtmv::markAllPartitionsForRebuild);
+
+        MTMVPartitionState marked = mtmv.getPartitionStates().get("mv_new");
+        Assertions.assertNotNull(marked);
+        Assertions.assertEquals(1L, marked.getRefreshEpoch());
+        Assertions.assertEquals(2L, marked.getLatestEpoch());
+        Assertions.assertTrue(marked.isDirty());
+        Assertions.assertEquals(1, journaled.size());
+        Assertions.assertEquals("mv_new", journaled.get(0).getMvName().getTbl());
     }
 
     /** Runs {@code action} against a mocked edit log and collects the payloads it journals. */

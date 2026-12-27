@@ -214,6 +214,30 @@ public class MTMVRelationManagerTest {
         Mockito.verify(mtmv, Mockito.never()).invalidateWholeMv(Mockito.anyString());
     }
 
+    @Test
+    public void testBaselineBarrierDeduplicatesOverlappingRenameEntries() {
+        MTMVRelationManager manager = new MTMVRelationManager();
+        MTMVRelation relation = new MTMVRelation(Sets.newHashSet(t3), Sets.newHashSet(t3),
+                Sets.newHashSet(t3), Sets.newHashSet(), Sets.newHashSet());
+        // Simulate the overlap window during rename where both old and new names are registered.
+        manager.addMTMV(relation, mv1);
+        manager.addMTMV(relation, mv2);
+        MTMV mtmv = Mockito.mock(MTMV.class);
+        Mockito.when(mtmv.getId()).thenReturn(100L);
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Sets.newHashSet());
+        Mockito.when(mtmv.invalidateWholeMv(Mockito.anyString()))
+                .thenReturn(Mockito.mock(EditLogItem.class));
+        try (MockedStatic<MTMVUtil> util = Mockito.mockStatic(MTMVUtil.class)) {
+            util.when(() -> MTMVUtil.getMTMV(mv1)).thenReturn(mtmv);
+            util.when(() -> MTMVUtil.getMTMV(mv2)).thenReturn(mtmv);
+
+            manager.markIvmBaselineRebuild(t3, "test");
+        }
+
+        Mockito.verify(mtmv, Mockito.times(1)).invalidateWholeMv("test");
+    }
+
     /**
      * The generic base-table change is an invalidation, and it is recorded the way the invalidation above
      * is: applied and enqueued in one MV-lock critical section, awaited where no MV lock is held. A record

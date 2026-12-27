@@ -84,9 +84,16 @@ import java.util.stream.Collectors;
  */
 public class UpdateMvByPartitionCommand extends InsertOverwriteTableCommand {
     private static final Logger LOG = LogManager.getLogger(UpdateMvByPartitionCommand.class);
+    private final long expectedTargetTableId;
 
-    private UpdateMvByPartitionCommand(LogicalPlan logicalQuery) {
+    private UpdateMvByPartitionCommand(LogicalPlan logicalQuery, long expectedTargetTableId) {
         super(logicalQuery, Optional.empty(), Optional.empty(), Optional.empty());
+        this.expectedTargetTableId = expectedTargetTableId;
+    }
+
+    @Override
+    protected Optional<Long> expectedTargetTableId() {
+        return Optional.of(expectedTargetTableId);
     }
 
     @Override
@@ -123,7 +130,7 @@ public class UpdateMvByPartitionCommand extends InsertOverwriteTableCommand {
                     sink.treeString());
         }
         statementContext.setMvRefreshPredicates(predicates);
-        return new UpdateMvByPartitionCommand(sink);
+        return new UpdateMvByPartitionCommand(sink, mv.getId());
     }
 
     private static List<String> constructPartsForMv(Set<String> partitionNames) {

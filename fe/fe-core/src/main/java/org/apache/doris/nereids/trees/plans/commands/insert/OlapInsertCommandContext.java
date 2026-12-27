@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.trees.plans.commands.insert;
 
+import java.util.Optional;
+
 /**
  * For Olap Table
  */
@@ -25,6 +27,7 @@ public class OlapInsertCommandContext extends InsertCommandContext {
     private final boolean autoDetectOverwrite;
     private final long overwriteGroupId;
     private final boolean isOverwrite;
+    private Optional<Long> expectedTargetTableId = Optional.empty();
 
     public OlapInsertCommandContext(boolean allowAutoPartition, boolean autoDetectOverwrite, long overwriteGroupId,
             boolean isOverwrite) {
@@ -56,5 +59,13 @@ public class OlapInsertCommandContext extends InsertCommandContext {
 
     public boolean isOverwrite() {
         return isOverwrite;
+    }
+
+    public Optional<Long> getExpectedTargetTableId() {
+        return expectedTargetTableId;
+    }
+
+    public void setExpectedTargetTableId(long expectedTargetTableId) {
+        this.expectedTargetTableId = Optional.of(expectedTargetTableId);
     }
 }

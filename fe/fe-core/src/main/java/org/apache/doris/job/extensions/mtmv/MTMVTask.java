@@ -308,6 +308,10 @@ public class MTMVTask extends AbstractTask {
     // which is the plain COMPLETE path -- a whole-MV rebuild replaces every partition, so whatever it read
     // is what it repaired.
     private transient Map<String, Long> ivmPlannedEpochs = Maps.newHashMap();
+    // Same planned epochs and dirty partitions indexed by stable partition ID so an unpartitioned
+    // MV rename between planning and capture cannot bypass the epoch ceiling clamp or dirty filter.
+    private transient Map<Long, Long> ivmPlannedEpochsById = Maps.newHashMap();
+    private transient Set<Long> ivmDirtyPartitionIds = Sets.newHashSet();
     // What a partial read answered with, held back from the batch's own recording: the partitions were
     // replaced from an image of a base table older than that table is, and the delta that follows is what
     // brings them up to date. The incremental attempt publishes them once it has; a task whose delta does not
@@ -869,6 +873,8 @@ public class MTMVTask extends AbstractTask {
         // this refresh read is what it repaired. Dropped rather than kept, so the partitions an earlier
         // partial rebuild did replace do not stay looking like they still owe one.
         this.ivmPlannedEpochs = Maps.newHashMap();
+        this.ivmPlannedEpochsById = Maps.newHashMap();
+        this.ivmDirtyPartitionIds = Sets.newHashSet();
         this.refreshMode = generateRefreshMode(partitions);
         if (refreshMode == MTMVTaskRefreshMode.NOT_REFRESH) {
             return;
@@ -877,9 +883,9 @@ public class MTMVTask extends AbstractTask {
         // creates a replacement stream whose historical rows are read as an append, so a crash after that
         // create and before this rebuild publishes its epochs would leave a populated MV with clean epochs
         // and a usable stream -- and the next incremental refresh would add those rows to the old baseline
-        // again. The requirement is raised as a real mark on the partitions, which is what "these must be
-        // rebuilt" means to the refresh, and it is journaled as the whole map before the reconcile below.
-        mtmv.markPartitionsForRebuild(Sets.newHashSet(partitions));
+        // again. Mark every tracked partition under the MV write lock so a concurrent unpartitioned MV
+        // rename between reading partitions above and marking here cannot drop the mark.
+        mtmv.markAllPartitionsForRebuild();
         // A complete rebuild resets the stream baselines, so reconcile missing or unusable streams
         // before reading anything. Only COMPLETE may do this: a stream baseline is global, resetting
         // it during a partial refresh would corrupt the partitions that refresh does not touch.
@@ -913,20 +919,38 @@ public class MTMVTask extends AbstractTask {
         // write back. Reading them separately would leave a window between the two in which a mark lands,
         // the routing decision does not see it, and the batch that follows captures the raised requirement
         // and records it as met by a delta that cannot remove the rows that mark made unusable.
-        Map<String, MTMVPartitionState> plannedStates = mtmv.getPartitionStates();
-        Set<String> livePartitionNames = mtmv.getPartitionNames();
         Set<String> dirtyPartitions = Sets.newLinkedHashSet();
+        Set<Long> dirtyPartitionIds = Sets.newHashSet();
         Map<String, Long> plannedEpochs = Maps.newHashMap();
-        for (Entry<String, MTMVPartitionState> plannedState : plannedStates.entrySet()) {
-            if (!livePartitionNames.contains(plannedState.getKey())) {
-                continue;
+        Map<Long, Long> plannedEpochsById = Maps.newHashMap();
+        // Hold the MV read lock across partitionStates, live partition names, and partition IDs so a
+        // concurrent unpartitioned MV rename (MTMV.setName holds writeMvLock) cannot split them.
+        mtmv.readMvLock();
+        try {
+            Map<String, MTMVPartitionState> plannedStates = mtmv.getPartitionStates();
+            Set<String> livePartitionNames = mtmv.getPartitionNames();
+            for (Entry<String, MTMVPartitionState> plannedState : plannedStates.entrySet()) {
+                if (!livePartitionNames.contains(plannedState.getKey())) {
+                    continue;
+                }
+                Partition partition = mtmv.getPartition(plannedState.getKey());
+                plannedEpochs.put(plannedState.getKey(), plannedState.getValue().getLatestEpoch());
+                if (partition != null) {
+                    plannedEpochsById.put(partition.getId(), plannedState.getValue().getLatestEpoch());
+                }
+                if (plannedState.getValue().isDirty()) {
+                    dirtyPartitions.add(plannedState.getKey());
+                    if (partition != null) {
+                        dirtyPartitionIds.add(partition.getId());
+                    }
+                }
             }
-            plannedEpochs.put(plannedState.getKey(), plannedState.getValue().getLatestEpoch());
-            if (plannedState.getValue().isDirty()) {
-                dirtyPartitions.add(plannedState.getKey());
-            }
+        } finally {
+            mtmv.readMvUnlock();
         }
         this.ivmPlannedEpochs = plannedEpochs;
+        this.ivmPlannedEpochsById = plannedEpochsById;
+        this.ivmDirtyPartitionIds = dirtyPartitionIds;
         if (!dirtyPartitions.isEmpty()) {
             LOG.info("Rebuilding {} invalidated MV partitions before the incremental refresh, mv={}, taskId={}",
                     dirtyPartitions.size(), mtmv.getName(), getTaskId());
@@ -1004,7 +1028,16 @@ public class MTMVTask extends AbstractTask {
         // hasRecordsHeldForTheDelta.
         Set<String> incrementalScope = Sets.newLinkedHashSet(MTMVPartitionUtil.getMTMVNeedRefreshPartitions(
                 refreshContext, relation.getBaseTablesOneLevelAndFromView()));
-        incrementalScope.removeAll(dirtyPartitions);
+        incrementalScope.removeIf(partitionName -> {
+            if (dirtyPartitions.contains(partitionName)) {
+                return true;
+            }
+            if (ivmDirtyPartitionIds.isEmpty()) {
+                return false;
+            }
+            Partition partition = mtmv.getPartition(partitionName);
+            return partition != null && ivmDirtyPartitionIds.contains(partition.getId());
+        });
         recordRefreshScope(incrementalScope);
         if (CollectionUtils.isEmpty(incrementalScope) && !hasRecordsHeldForTheDelta()) {
             LOG.info("IVM incremental refresh skipped for mv={}: all partitions are synced, taskId={}",
@@ -1153,7 +1186,14 @@ public class MTMVTask extends AbstractTask {
             // again on its own until its snapshots are published.
             return;
         }
-        ivmPlannedEpochs.putAll(mtmv.raiseRebuildRequirement(Sets.newHashSet(partitions)));
+        Map<String, Long> raised = mtmv.raiseRebuildRequirement(Sets.newHashSet(partitions));
+        ivmPlannedEpochs.putAll(raised);
+        for (Entry<String, Long> entry : raised.entrySet()) {
+            Partition partition = mtmv.getPartition(entry.getKey());
+            if (partition != null) {
+                ivmPlannedEpochsById.put(partition.getId(), entry.getValue());
+            }
+        }
     }
 
     /**
@@ -1174,38 +1214,49 @@ public class MTMVTask extends AbstractTask {
      * decision was made on, which is what the clamp is for.
      */
     private void adoptPartitionsCreatedByTheRetry(Set<String> dirtyPartitions) {
-        Set<String> livePartitionNames = mtmv.getPartitionNames();
-        for (Entry<String, MTMVPartitionState> entry : mtmv.getPartitionStates().entrySet()) {
-            if (!livePartitionNames.contains(entry.getKey())) {
-                continue;
+        mtmv.readMvLock();
+        try {
+            Set<String> livePartitionNames = mtmv.getPartitionNames();
+            for (Entry<String, MTMVPartitionState> entry : mtmv.getPartitionStates().entrySet()) {
+                if (!livePartitionNames.contains(entry.getKey())) {
+                    continue;
+                }
+                Partition partition = mtmv.getPartition(entry.getKey());
+                ivmPlannedEpochs.putIfAbsent(entry.getKey(), entry.getValue().getLatestEpoch());
+                if (partition != null) {
+                    ivmPlannedEpochsById.putIfAbsent(partition.getId(), entry.getValue().getLatestEpoch());
+                }
+                if (entry.getValue().isDirty()) {
+                    dirtyPartitions.add(entry.getKey());
+                    if (partition != null) {
+                        ivmDirtyPartitionIds.add(partition.getId());
+                    }
+                }
+                // What this task holds for a name is that name's only while the partition behind it is the same
+                // one: the retry's partition sync can drop a partition and add another of the same name back, and
+                // then the captures and snapshots describe a partition that is gone. Writing them back would
+                // credit the new one with what the old one held, which is worse than a wrong number -- a partition
+                // clean at an epoch a later change only raises to is one no refresh rebuilds, so the rows the
+                // recreation removed would be published as current. Records this task held back are the same
+                // question: nothing published them yet, and a delta that succeeds after this point is what would
+                // redeem them onto the new partition, which has a baseline it never received.
+                //
+                // Told apart by id rather than by the state: a partition this task rebuilt has its rows and its
+                // capture, and its state still reads as the one an entry starts with until the task result writes
+                // the epochs back, so the state cannot say whether the name means the same partition.
+                // A partition the sync dropped has no state to walk here, so this one is live; it could still be
+                // dropped by a concurrent DDL, which is the one case where there is nothing to compare with.
+                Long capturedId = capturedPartitionIds.get(entry.getKey());
+                if (partition != null && capturedId != null && capturedId.longValue() != partition.getId()) {
+                    ivmCapturedEpochs.remove(entry.getKey());
+                    partitionSnapshots.remove(entry.getKey());
+                    epochsHeldUntilTheDeltaRuns.remove(entry.getKey());
+                    snapshotsHeldUntilTheDeltaRuns.remove(entry.getKey());
+                    capturedPartitionIds.remove(entry.getKey());
+                }
             }
-            ivmPlannedEpochs.putIfAbsent(entry.getKey(), entry.getValue().getLatestEpoch());
-            if (entry.getValue().isDirty()) {
-                dirtyPartitions.add(entry.getKey());
-            }
-            // What this task holds for a name is that name's only while the partition behind it is the same
-            // one: the retry's partition sync can drop a partition and add another of the same name back, and
-            // then the captures and snapshots describe a partition that is gone. Writing them back would
-            // credit the new one with what the old one held, which is worse than a wrong number -- a partition
-            // clean at an epoch a later change only raises to is one no refresh rebuilds, so the rows the
-            // recreation removed would be published as current. Records this task held back are the same
-            // question: nothing published them yet, and a delta that succeeds after this point is what would
-            // redeem them onto the new partition, which has a baseline it never received.
-            //
-            // Told apart by id rather than by the state: a partition this task rebuilt has its rows and its
-            // capture, and its state still reads as the one an entry starts with until the task result writes
-            // the epochs back, so the state cannot say whether the name means the same partition.
-            // A partition the sync dropped has no state to walk here, so this one is live; it could still be
-            // dropped by a concurrent DDL, which is the one case where there is nothing to compare with.
-            Partition partition = mtmv.getPartition(entry.getKey());
-            Long capturedId = capturedPartitionIds.get(entry.getKey());
-            if (partition != null && capturedId != null && capturedId.longValue() != partition.getId()) {
-                ivmCapturedEpochs.remove(entry.getKey());
-                partitionSnapshots.remove(entry.getKey());
-                epochsHeldUntilTheDeltaRuns.remove(entry.getKey());
-                snapshotsHeldUntilTheDeltaRuns.remove(entry.getKey());
-                capturedPartitionIds.remove(entry.getKey());
-            }
+        } finally {
+            mtmv.readMvUnlock();
         }
     }
 
@@ -1310,6 +1361,12 @@ public class MTMVTask extends AbstractTask {
      */
     private long plannedCeiling(Entry<String, Long> captured) {
         Long planned = ivmPlannedEpochs.get(captured.getKey());
+        if (planned == null && !ivmPlannedEpochsById.isEmpty()) {
+            Partition partition = mtmv.getPartition(captured.getKey());
+            if (partition != null) {
+                planned = ivmPlannedEpochsById.get(partition.getId());
+            }
+        }
         return planned == null ? captured.getValue() : Math.min(captured.getValue(), planned);
     }
 

@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.cloud.catalog.CloudEnv;
 import org.apache.doris.common.AnalysisException;
@@ -33,9 +34,12 @@ import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVPartitionInfo.MTMVPartitionType;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshMethod;
 import org.apache.doris.mtmv.MTMVRefreshEnum.RefreshTrigger;
+import org.apache.doris.mtmv.MTMVRelationManager;
 import org.apache.doris.persist.CreateTableInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -500,6 +504,78 @@ public class Database extends MetaObject implements Writable, DatabaseIf<Table>,
         }
         olapTable.unmarkDropped();
         return result;
+    }
+
+    /**
+     * Re-indexes a renamed table without removing it from {@code idToTable} or unregistering its
+     * MTMV reverse dependencies before the new name is published, so concurrent base-table DDLs
+     * cannot miss invalidating an IVM MV across a rename.
+     */
+    public void renameTable(Table table, String oldTableName, String newTableName) {
+        String oldKey = GlobalVariable.isStoredTableNamesLowerCase()
+                ? oldTableName.toLowerCase() : oldTableName;
+        String newKey = GlobalVariable.isStoredTableNamesLowerCase()
+                ? newTableName.toLowerCase() : newTableName;
+        table.setQualifiedDbName(fullQualifiedName);
+        idToTable.put(table.getId(), table);
+        nameToTable.put(table.getName(), table);
+        lowerCaseToTableName.put(newKey.toLowerCase(), newKey);
+        if (table instanceof MTMV) {
+            Env.getCurrentEnv().getMtmvService().registerMTMV((MTMV) table, id);
+        }
+        if (!oldTableName.equals(table.getName())) {
+            nameToTable.remove(oldTableName);
+        }
+        if (!oldKey.equalsIgnoreCase(newKey)) {
+            lowerCaseToTableName.remove(oldKey.toLowerCase());
+        }
+        if (table instanceof MTMV && !oldTableName.equals(table.getName())) {
+            Env.getCurrentEnv().getMtmvService().getRelationManager().removeMTMV(new BaseTableInfo(
+                    new TableNameInfo(InternalCatalog.INTERNAL_CATALOG_NAME, fullQualifiedName, oldTableName)));
+        }
+        table.unmarkDropped();
+    }
+
+    /**
+     * Re-indexes two swapped tables (after their names have been exchanged) without removing either
+     * from {@code idToTable} or leaving an unregistered window in {@link MTMVRelationManager}.
+     */
+    public void swapTables(Table origTable, String oldTblName, Table newTbl, String newTblName) {
+        String oldKey = GlobalVariable.isStoredTableNamesLowerCase()
+                ? oldTblName.toLowerCase() : oldTblName;
+        String newKey = GlobalVariable.isStoredTableNamesLowerCase()
+                ? newTblName.toLowerCase() : newTblName;
+        newTbl.setQualifiedDbName(fullQualifiedName);
+        origTable.setQualifiedDbName(fullQualifiedName);
+        idToTable.put(newTbl.getId(), newTbl);
+        idToTable.put(origTable.getId(), origTable);
+        MTMVRelationManager relationManager = Env.getCurrentEnv().getMtmvService().getRelationManager();
+        // Publish new dependency entries before updating nameToTable and pruning stale entries,
+        // so a concurrent base-table DDL resolves each surviving MTMV before and after the swap.
+        if (newTbl instanceof MTMV) {
+            relationManager.addMTMV(((MTMV) newTbl).getRelation(), new BaseTableInfo((MTMV) newTbl, id));
+        }
+        if (origTable instanceof MTMV) {
+            relationManager.addMTMV(((MTMV) origTable).getRelation(), new BaseTableInfo((MTMV) origTable, id));
+        }
+        nameToTable.put(newTbl.getName(), newTbl);
+        nameToTable.put(origTable.getName(), origTable);
+        lowerCaseToTableName.put(oldKey.toLowerCase(), oldKey);
+        lowerCaseToTableName.put(newKey.toLowerCase(), newKey);
+        if (newTbl instanceof MTMV) {
+            Env.getCurrentEnv().getMtmvService().registerMTMV((MTMV) newTbl, id);
+        } else if (origTable instanceof MTMV) {
+            relationManager.removeMTMV(new BaseTableInfo(
+                    new TableNameInfo(InternalCatalog.INTERNAL_CATALOG_NAME, fullQualifiedName, oldTblName)));
+        }
+        if (origTable instanceof MTMV) {
+            Env.getCurrentEnv().getMtmvService().registerMTMV((MTMV) origTable, id);
+        } else if (newTbl instanceof MTMV) {
+            relationManager.removeMTMV(new BaseTableInfo(
+                    new TableNameInfo(InternalCatalog.INTERNAL_CATALOG_NAME, fullQualifiedName, newTblName)));
+        }
+        newTbl.unmarkDropped();
+        origTable.unmarkDropped();
     }
 
     @Override

@@ -190,9 +190,23 @@ public class InsertOverwriteTableCommand extends Command
         return logicalQuery.orElse(originLogicalQuery);
     }
 
+    protected Optional<Long> expectedTargetTableId() {
+        return Optional.empty();
+    }
+
+    private void validateExpectedTargetTable(TableIf targetTable) throws AnalysisException {
+        Optional<Long> expectedId = expectedTargetTableId();
+        if (expectedId.isPresent() && targetTable.getId() != expectedId.get()) {
+            throw new AnalysisException("Insert overwrite target table mismatch, expectedId="
+                    + expectedId.get() + ", actual=" + targetTable.getName()
+                    + "(id=" + targetTable.getId() + ")");
+        }
+    }
+
     @Override
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         TableIf targetTableIf = InsertUtils.getTargetTable(originLogicalQuery, ctx);
+        validateExpectedTargetTable(targetTableIf);
         // check allow insert overwrite
         if (!allowInsertOverwrite(targetTableIf)) {
             String errMsg = "insert into overwrite only support OLAP/Remote OLAP table and external"
@@ -251,6 +265,7 @@ public class InsertOverwriteTableCommand extends Command
         Preconditions.checkArgument(plan.isPresent(), "insert into command must contain OlapTableSinkNode");
         PhysicalTableSink<?> physicalTableSink = ((PhysicalTableSink<?>) plan.get());
         TableIf targetTable = physicalTableSink.getTargetTable();
+        validateExpectedTargetTable(targetTable);
         List<String> partitionNames;
         boolean wholeTable = false;
         if (physicalTableSink instanceof PhysicalOlapTableSink) {
@@ -584,7 +599,9 @@ public class InsertOverwriteTableCommand extends Command
             // 1. when overwrite table, allow auto partition or not is controlled by session variable.
             // 2. we save and pass overwrite auto detect by insertCtx
             boolean allowAutoPartition = wholeTable && ctx.getSessionVariable().isEnableAutoCreateWhenOverwrite();
-            insertCtx = new OlapInsertCommandContext(allowAutoPartition, true);
+            OlapInsertCommandContext olapInsertCtx = new OlapInsertCommandContext(allowAutoPartition, true);
+            expectedTargetTableId().ifPresent(olapInsertCtx::setExpectedTargetTableId);
+            insertCtx = olapInsertCtx;
         } else if (logicalQuery instanceof UnboundConnectorTableSink) {
             UnboundConnectorTableSink<?> sink = (UnboundConnectorTableSink<?>) logicalQuery;
             copySink = (UnboundLogicalSink<?>) UnboundTableSinkCreator.createUnboundTableSink(
@@ -632,8 +649,10 @@ public class InsertOverwriteTableCommand extends Command
             // 1. when overwrite auto-detect, allow auto partition or not is controlled by session variable.
             // 2. we save and pass overwrite auto detect by insertCtx
             boolean allowAutoPartition = ctx.getSessionVariable().isEnableAutoCreateWhenOverwrite();
-            insertCtx = new OlapInsertCommandContext(allowAutoPartition,
+            OlapInsertCommandContext olapInsertCtx = new OlapInsertCommandContext(allowAutoPartition,
                     ((UnboundTableSink<?>) logicalQuery).isAutoDetectPartition(), groupId, true);
+            expectedTargetTableId().ifPresent(olapInsertCtx::setExpectedTargetTableId);
+            insertCtx = olapInsertCtx;
         } else {
             throw new UserException("Current catalog does not support insert overwrite with auto-detect partition.");
         }
