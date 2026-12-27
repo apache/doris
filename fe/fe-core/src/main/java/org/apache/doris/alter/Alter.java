@@ -1542,11 +1542,11 @@ public class Alter {
             Set<TableNameInfo> oldExcludedTriggerTables, Set<TableNameInfo> newExcludedTriggerTables,
             List<String> createdStreamNames) throws UserException {
         MTMVRelation relation = mtmv.getRelation();
-        if (relation == null || relation.getBaseTables() == null) {
+        if (relation == null || relation.getBaseTablesOneLevelAndFromView() == null) {
             return;
         }
         int createdCount = 0;
-        for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
+        for (BaseTableInfo baseTableInfo : relation.getBaseTablesOneLevelAndFromView()) {
             TableNameInfo baseTableName = new TableNameInfo(baseTableInfo.getCtlName(),
                     baseTableInfo.getDbName(), baseTableInfo.getTableName());
             if (!MTMVPartitionUtil.isTableExcluded(oldExcludedTriggerTables, baseTableName)

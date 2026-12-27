@@ -314,7 +314,7 @@ public class AlterMTMVTest extends TestWithFeService {
         Assertions.assertTrue(createEx.getMessage().contains("not a base table"),
                 createEx.getMessage());
 
-        // Creating gp_mv2 referencing direct parent gp_mv1 succeeds
+        // Creating gp_mv2 with an ineffective grandparent entry in excluded_trigger_tables succeeds
         createMvByNereids("CREATE MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2\n"
                 + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                 + " DISTRIBUTED BY HASH(k1) BUCKETS 1\n"
@@ -341,6 +341,20 @@ public class AlterMTMVTest extends TestWithFeService {
         alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
                 + " SET ('excluded_trigger_tables' = '')");
         Assertions.assertEquals(MTMVState.NORMAL, gpMv2.getStatus().getState());
+
+        // Clearing a legacy grandparent entry from ivm_partition_window_limit must not mark gp_mv2 SCHEMA_CHANGE
+        gpMv2.getMvProperties().put("ivm_partition_window_limit", "gp_base:1");
+        alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                + " SET ('ivm_partition_window_limit' = '')");
+        Assertions.assertEquals(MTMVState.NORMAL, gpMv2.getStatus().getState());
+
+        // Widening direct parent gp_mv1 in ivm_partition_window_limit must still mark gp_mv2 SCHEMA_CHANGE
+        alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                + " SET ('ivm_partition_window_limit' = 'gp_mv1:1')");
+        gpMv2.getStatus().setState(MTMVState.NORMAL);
+        alterMv("ALTER MATERIALIZED VIEW nested_ivm_direct_base.gp_mv2"
+                + " SET ('ivm_partition_window_limit' = '')");
+        Assertions.assertEquals(MTMVState.SCHEMA_CHANGE, gpMv2.getStatus().getState());
     }
 
     @Test

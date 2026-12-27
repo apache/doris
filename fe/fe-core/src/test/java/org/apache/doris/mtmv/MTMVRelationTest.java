@@ -20,6 +20,7 @@ package org.apache.doris.mtmv;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.Sets;
@@ -113,5 +114,13 @@ public class MTMVRelationTest extends TestWithFeService {
 
         Assertions.assertEquals(Sets.newHashSet(), relationManager.getMtmvsByBaseView(v1));
         Assertions.assertEquals(Sets.newHashSet(), relationManager.getMtmvsByBaseView(v2));
+    }
+
+    @Test
+    public void testGetBaseTablesOneLevelAndFromViewLegacyFallback() {
+        BaseTableInfo t1 = new BaseTableInfo(new TableNameInfo("internal", "db1", "t1"));
+        MTMVRelation legacyRelation = new MTMVRelation(
+                Sets.newHashSet(t1), null, null, Sets.newHashSet(), Sets.newHashSet());
+        Assertions.assertEquals(Sets.newHashSet(t1), legacyRelation.getBaseTablesOneLevelAndFromView());
     }
 }
