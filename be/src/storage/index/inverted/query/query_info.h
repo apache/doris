@@ -54,14 +54,13 @@ public:
         std::string key;
         for (const auto& token : term_infos) {
             const auto& term = token.get_single_term();
+            if (!key.empty()) {
+                key += ' ';
+            }
             key += std::to_string(term.size());
             key += ':';
             key += term;
             key += std::to_string(token.position);
-            key += ' ';
-        }
-        if (!key.empty()) {
-            key.pop_back();
         }
         return key;
     }

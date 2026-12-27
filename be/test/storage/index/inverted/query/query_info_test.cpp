@@ -34,6 +34,8 @@ static std::string tokens_key(std::vector<TermInfo> terms) {
 TEST(InvertedIndexQueryInfoTest, TokensKeyDistinguishesTermBoundaries) {
     // "a,b1 c" and "a1 b,c" cut at commas.
     EXPECT_NE(tokens_key({{"a", 1}, {"b1 c", 2}}), tokens_key({{"a1 b", 1}, {"c", 2}}));
+    // "a,b:1 c" and "a:1 b,c": a colon alone does not mark where a term ends.
+    EXPECT_NE(tokens_key({{"a", 1}, {"b:1 c", 2}}), tokens_key({{"a:1 b", 1}, {"c", 2}}));
     // One term against two.
     EXPECT_NE(tokens_key({{"a1 b", 2}}), tokens_key({{"a", 1}, {"b", 2}}));
     // Digits belong to the term or to its position.
