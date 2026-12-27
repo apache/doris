@@ -43,6 +43,7 @@ struct TMasterInfo {
     1: required Types.TNetworkAddress network_address
     2: required Types.TClusterId cluster_id
     3: required Types.TEpoch epoch
+    // BE checks this cluster token on FE heartbeats. It stays fixed during internal token rotation.
     4: optional string token 
     5: optional string backend_ip //This may be an IP or domain name, and it should be renamed 'backend_host', as it requires compatibility with historical versions, the name is still 'backend_ ip'
     6: optional Types.TPort http_port
@@ -53,13 +54,25 @@ struct TMasterInfo {
     11: optional string cloud_unique_id;
     // See configuration item Config.java rehash_tablet_after_be_dead_seconds for meaning
     12: optional i64 tablet_report_inactive_duration_ms;
+    // Active token value that BE sends on outgoing internal RPC and HTTP requests.
+    // Older FEs can send this field without tokens or active_signing_token_id.
     13: optional string auth_token;
     14: optional TCloudClusterInfo cloud_cluster_info;
     // Cleanup reference only; this is not an active-query safe point.
     // ATTN(changelog-rename): formerly "row_binlog_ttl_reference_tso"
     15: optional i64 changelog_ttl_reference_tso;
-    // Both fields are present together. auth_token remains the active token value.
+    // BE accepts every listed token value for incoming requests, including retained
+    // tokens and the pending candidate. FE sends this list and active_signing_token_id together.
     16: optional list<TInternalToken> tokens;
+    // FE looks up this ID in tokens and copies the matching token value into auth_token.
+    // Example:
+    //   tokens = [
+    //       {token_id: "id1", token: "aaa"},
+    //       {token_id: "id2", token: "bbb"}
+    //   ]
+    //   Before activation: active_signing_token_id = "id1", auth_token = "aaa"
+    //   After activation:  active_signing_token_id = "id2", auth_token = "bbb"
+    // During the rotation delay, BE already accepts both values but still sends "aaa".
     17: optional string active_signing_token_id;
 }
 
