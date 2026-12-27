@@ -41,6 +41,8 @@ import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
@@ -68,6 +70,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.MockedStatic;
@@ -103,6 +107,10 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         connector = Mockito.mock(Connector.class);
         metadata = Mockito.mock(ConnectorMetadata.class);
         session = Mockito.mock(ConnectorSession.class);
+        Mockito.when(metadata.tableExists(Mockito.any(), Mockito.anyString(), Mockito.anyString()))
+                .thenCallRealMethod();
+        Mockito.when(metadata.getTableHandleForDdl(Mockito.any(), Mockito.anyString(), Mockito.anyString()))
+                .thenCallRealMethod();
         Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
         Mockito.when(connector.getMetadata(Mockito.any())).thenReturn(metadata);
         Mockito.when(metadata.fromRemoteDatabaseName(Mockito.eq(session), Mockito.anyString()))
@@ -379,7 +387,7 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
 
         catalog.dropTable("DB1", "T1", false, false, false, false, false, false);
 
-        Mockito.verify(metadata).getTableHandle(session, "DB1", "TBL1");
+        Mockito.verify(metadata, Mockito.times(2)).getTableHandle(session, "DB1", "TBL1");
         Mockito.verify(metadata).dropTable(session, handle);
         ArgumentCaptor<org.apache.doris.persist.DropInfo> dropInfo =
                 ArgumentCaptor.forClass(org.apache.doris.persist.DropInfo.class);
@@ -462,6 +470,35 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         Mockito.verifyNoInteractions(metadata);
         Mockito.verify(mockEditLog, Mockito.never()).logDropTable(Mockito.any());
         Mockito.verify(connector, Mockito.never()).invalidateTable(Mockito.any(), Mockito.any());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void testDropTableIgnoresStaleReadHandleAfterRemoteDrop(boolean ifExists) throws Exception {
+        ExternalDatabase<? extends ExternalTable> db = mockExternalDatabase();
+        ExternalTable table = Mockito.mock(ExternalTable.class);
+        Mockito.when(table.getName()).thenReturn("t1");
+        Mockito.when(table.getId()).thenReturn(TABLE_ID);
+        Mockito.when(table.getRemoteDbName()).thenReturn("DB1");
+        Mockito.when(table.getRemoteName()).thenReturn("TBL1");
+        Mockito.doReturn(table).when(db).getTableNullable("t1");
+        catalog.dbNullableResult = db;
+        Mockito.when(metadata.getTableHandle(session, "DB1", "TBL1"))
+                .thenReturn(Optional.of(Mockito.mock(ConnectorTableHandle.class)));
+        Mockito.doReturn(false).when(metadata).tableExists(session, "DB1", "TBL1");
+
+        if (ifExists) {
+            catalog.dropTable("db1", "t1", false, false, false, true, false, false);
+            Mockito.verify(connector).invalidateTable("DB1", "TBL1");
+            Mockito.verify(mockEditLog).logDropTable(Mockito.any());
+        } else {
+            Assertions.assertThrows(DdlException.class,
+                    () -> catalog.dropTable("db1", "t1", false, false, false, false, false, false));
+            Mockito.verify(connector, Mockito.never()).invalidateTable(Mockito.any(), Mockito.any());
+        }
+
+        Mockito.verify(metadata, Mockito.never()).getTableHandle(session, "DB1", "TBL1");
+        Mockito.verify(metadata, Mockito.never()).dropTable(Mockito.any(), Mockito.any());
     }
 
     @Test
@@ -565,6 +602,46 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
                 () -> catalog.dropTable("db1", "v1", false, false, false, false, false, false));
         Assertions.assertTrue(ex.getMessage().contains("boom"));
         Mockito.verify(mockEditLog, Mockito.never()).logDropTable(Mockito.any());
+    }
+
+    // ==================== ALTER VIEW ... ADD/MODIFY DIALECT ====================
+
+    private static ConnectorViewDialectChange dialectChange() {
+        return new ConnectorViewDialectChange(ConnectorViewDialectChange.Operation.ADD, "doris", "SELECT 1",
+                new ConnectorViewMetadata.Version("uuid-1", 2, 0, "hdfs://w/v1/metadata/00002-a.metadata.json",
+                        Map.of()), "doris", "doris-5.0.0-0123abc");
+    }
+
+    @Test
+    public void testAlterViewDialectRoutesByRemoteNameAndRefreshesEveryFe() throws Exception {
+        // WHY: the connector names the view by its REMOTE names, and every FE must drop what it cached of the view,
+        // as after the other external DDL. MUTATION: pass the local names, or skip afterExternalDdl -> red.
+        ExternalTable view = mockAlterTable();
+        ConnectorViewDialectChange change = dialectChange();
+
+        catalog.alterViewDialect(view, change);
+
+        Mockito.verify(metadata).alterViewDialect(session, "DB1", "TBL1", change);
+        ArgumentCaptor<ExternalObjectLog> logCap = ArgumentCaptor.forClass(ExternalObjectLog.class);
+        Mockito.verify(mockEditLog).logRefreshExternalTable(logCap.capture());
+        Assertions.assertEquals("db1", logCap.getValue().getDbName());
+        Assertions.assertEquals("t1", logCap.getValue().getTableName());
+        Mockito.verify(mockRefreshManager).refreshTableInternal(Mockito.any(), Mockito.eq(view), Mockito.anyLong());
+    }
+
+    @Test
+    public void testAlterViewDialectFailureChangesNothingHere() {
+        ExternalTable view = mockAlterTable();
+        ConnectorViewDialectChange change = dialectChange();
+        Mockito.doThrow(new DorisConnectorException("View db1.v1 changed after the query was validated"))
+                .when(metadata).alterViewDialect(session, "DB1", "TBL1", change);
+
+        DdlException ex = Assertions.assertThrows(DdlException.class, () -> catalog.alterViewDialect(view, change));
+        Assertions.assertTrue(ex.getMessage().contains("View db1.v1 changed after the query was validated"),
+                ex.getMessage());
+        Mockito.verify(mockEditLog, Mockito.never()).logRefreshExternalTable(Mockito.any());
+        Mockito.verify(mockRefreshManager, Mockito.never())
+                .refreshTableInternal(Mockito.any(), Mockito.any(), Mockito.anyLong());
     }
 
     // ==================== RENAME TABLE ====================
@@ -833,6 +910,58 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
             Mockito.verify(mockEditLog, Mockito.never()).logCreateTable(Mockito.any());
             Mockito.verify(connector).invalidateTable("DB1", "t1");
             Assertions.assertEquals(200L, rowCountCache.getCachedRowCount(1L, DATABASE_ID, tableId, false));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testCreateTableAfterExternalDropIgnoresCachedReadHandle(boolean ifNotExists) throws Exception {
+        ExternalDatabase<? extends ExternalTable> db = mockExternalDatabase();
+        Mockito.when(db.getRemoteName()).thenReturn("DB1");
+        catalog.dbNullableResult = db;
+        // The engine name cache has expired, but the connector still holds the previous read handle.
+        ConnectorTableHandle stale = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.when(metadata.getTableHandle(session, "DB1", "t1")).thenReturn(Optional.of(stale));
+        Mockito.doReturn(false).when(metadata).tableExists(session, "DB1", "t1");
+        CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
+        Mockito.when(info.getDbName()).thenReturn("db1");
+        Mockito.when(info.getTableName()).thenReturn("t1");
+        Mockito.when(info.isIfNotExists()).thenReturn(ifNotExists);
+        try (MockedStatic<CreateTableInfoToConnectorRequestConverter> converter =
+                Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
+            ConnectorCreateTableRequest request = Mockito.mock(ConnectorCreateTableRequest.class);
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"))
+                    .thenReturn(request);
+            Assertions.assertFalse(catalog.createTable(info));
+            Mockito.verify(metadata).createTable(session, request);
+            Mockito.verify(metadata, Mockito.never()).getTableHandle(session, "DB1", "t1");
+            Mockito.verify(mockEditLog).logCreateTable(Mockito.any());
+        }
+    }
+
+    @Test
+    void testCreateFailureCannotUseCachedHandleAsConcurrentCreateProof() throws Exception {
+        ExternalDatabase<? extends ExternalTable> db = mockExternalDatabase();
+        Mockito.when(db.getRemoteName()).thenReturn("DB1");
+        catalog.dbNullableResult = db;
+        ConnectorTableHandle stale = Mockito.mock(ConnectorTableHandle.class);
+        Mockito.when(metadata.getTableHandle(session, "DB1", "t1")).thenReturn(Optional.of(stale));
+        Mockito.doReturn(false).when(metadata).tableExists(session, "DB1", "t1");
+        CreateTableInfo info = Mockito.mock(CreateTableInfo.class);
+        Mockito.when(info.getDbName()).thenReturn("db1");
+        Mockito.when(info.getTableName()).thenReturn("t1");
+        Mockito.when(info.isIfNotExists()).thenReturn(true);
+        Mockito.doThrow(new DorisConnectorException("create rejected"))
+                .when(metadata).createTable(Mockito.any(), Mockito.any());
+        try (MockedStatic<CreateTableInfoToConnectorRequestConverter> converter =
+                Mockito.mockStatic(CreateTableInfoToConnectorRequestConverter.class)) {
+            converter.when(() -> CreateTableInfoToConnectorRequestConverter.convert(info, "DB1"))
+                    .thenReturn(Mockito.mock(ConnectorCreateTableRequest.class));
+            DdlException error = Assertions.assertThrows(DdlException.class, () -> catalog.createTable(info));
+            Assertions.assertTrue(error.getMessage().contains("create rejected"));
+            Mockito.verify(metadata, Mockito.times(2)).tableExists(session, "DB1", "t1");
+            Mockito.verify(metadata, Mockito.never()).getTableHandle(session, "DB1", "t1");
+            Mockito.verify(mockEditLog, Mockito.never()).logCreateTable(Mockito.any());
         }
     }
 
@@ -1339,9 +1468,9 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
         Assertions.assertFalse(b.isReplace());
         Assertions.assertTrue(b.isIfNotExists());
         Assertions.assertEquals(42L, b.getSnapshotId().longValue());
-        Assertions.assertEquals(86400000L, b.getMaxSnapshotAgeMs().longValue());
+        Assertions.assertEquals(86400000L, b.getMaxRefAgeMs().longValue());
         Assertions.assertEquals(5, b.getMinSnapshotsToKeep().intValue());
-        Assertions.assertEquals(172800000L, b.getMaxRefAgeMs().longValue());
+        Assertions.assertEquals(172800000L, b.getMaxSnapshotAgeMs().longValue());
         ArgumentCaptor<ExternalObjectLog> logCap = ArgumentCaptor.forClass(ExternalObjectLog.class);
         Mockito.verify(mockEditLog).logRefreshExternalTable(logCap.capture());
         Assertions.assertEquals("db1", logCap.getValue().getDbName());

@@ -55,7 +55,7 @@ suite("test_config_prune_delete_sign", "nonConcurrent") {
 
         def tabletKey = { tablet -> "${tablet.TabletId}@${tablet.BackendId}".toString() }
         def readTablet = { tablet ->
-            def (code, out, err) = curl('GET', tablet.CompactionStatus.toString(), null, 5, '', '', 1)
+            def (code, out, err) = opsGet(tablet.CompactionStatus.toString(), 5, 1)
             assertEquals(0, code, "cannot read tablet ${tabletKey(tablet)}: ${err}")
             parseJson(out)
         }

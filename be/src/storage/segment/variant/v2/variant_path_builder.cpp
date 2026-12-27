@@ -56,6 +56,10 @@
 #include "core/value/vdatetime_value.h"
 #include "exec/common/variant_util.h"
 #include "exprs/function/parse/variant_jsonb_parse.h"
+#include "storage/segment/variant/v2/variant_shredder.h"
+#ifdef BE_TEST
+#include "util/debug_points.h"
+#endif
 #include "util/jsonb_document.h"
 #include "util/jsonb_writer.h"
 
@@ -370,6 +374,11 @@ size_t array_dimensions(const DataTypePtr& type) {
 DataTypePtr path_least_common_type(const DataTypePtr& left, const DataTypePtr& right) {
     if (left.get() == right.get() || left->equals(*right)) {
         return left;
+    }
+    // Chunk builders expose Nullable(Array(...)). Unwrap before dispatching so decimal array
+    // elements use the scale-aware rules below instead of the generic first-primitive match.
+    if (left->is_nullable() || right->is_nullable()) {
+        return make_nullable(path_least_common_type(remove_nullable(left), remove_nullable(right)));
     }
     const auto* left_array = typeid_cast<const DataTypeArray*>(left.get());
     const auto* right_array = typeid_cast<const DataTypeArray*>(right.get());
@@ -1038,6 +1047,50 @@ bool cast_introduced_null(const IColumn& source, const IColumn& target) {
 
 } // namespace
 
+DataTypePtr variant_path_least_common_type(const DataTypePtr& left, const DataTypePtr& right) {
+    return path_least_common_type(left, right);
+}
+
+UInt32 variant_decimal_precision(const IColumn& column) {
+    const auto* nullable = check_and_get_column<ColumnNullable>(column);
+    const auto& nested = nullable ? nullable->get_nested_column() : column;
+    if (const auto* array = check_and_get_column<ColumnArray>(nested)) {
+        return variant_decimal_precision(array->get_data());
+    }
+    const auto* decimal = check_and_get_column<ColumnDecimal128V3>(nested);
+    if (!decimal) {
+        return 0;
+    }
+    // Scale promotion can leave the payload of NULL array elements uninitialized.
+    const auto& data = decimal->get_data();
+    const auto* null_map = nullable ? nullable->get_null_map_data().data() : nullptr;
+    __int128 magnitude = 0;
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (null_map && null_map[i]) {
+            continue;
+        }
+        const auto value = data[i].value;
+        magnitude = std::max(magnitude, value < 0 ? -value : value);
+    }
+    UInt32 precision = std::max<UInt32>(1, decimal->get_scale());
+    while (magnitude > DataTypeDecimal128::get_max_digits_number(precision)) {
+        ++precision;
+    }
+    return precision;
+}
+
+DataTypePtr with_variant_decimal_precision(const DataTypePtr& type, UInt32 precision) {
+    if (precision == 0 || precision == max_decimal_precision<TYPE_DECIMAL128I>()) {
+        return type;
+    }
+    const auto base = remove_nullable(type);
+    const auto* array = typeid_cast<const DataTypeArray*>(base.get());
+    DataTypePtr result = array ? std::make_shared<DataTypeArray>(with_variant_decimal_precision(
+                                         array->get_nested_type(), precision))
+                               : create_decimal(precision, base->get_scale(), false);
+    return type->is_nullable() ? make_nullable(result) : result;
+}
+
 DataTypePtr normalize_variant_path_integer_widths(const DataTypePtr& type) {
     const DataTypePtr base = remove_nullable(type);
     if (const auto* array = typeid_cast<const DataTypeArray*>(base.get())) {
@@ -1078,38 +1131,53 @@ struct VariantPathBuilder::Impl {
         return Status::OK();
     }
 
-    Status promote(const DataTypePtr& target_type, bool filter_cast_nulls) {
-        DataTypePtr target = remove_nullable(target_type);
-        if (target->equals(*type)) {
-            return Status::OK();
-        }
-        ColumnPtr promoted;
+    Status cast_to_type(const DataTypePtr& target, ColumnPtr* promoted) const {
         if (target->get_primitive_type() == TYPE_STRING &&
             type->get_primitive_type() == TYPE_ARRAY) {
             RETURN_IF_ERROR(stringify_complex_column(
-                    type, assert_cast<const ColumnNullable&>(*column), &promoted));
+                    type, assert_cast<const ColumnNullable&>(*column), promoted));
         } else if (type->get_primitive_type() == TYPE_ARRAY &&
                    target->get_primitive_type() == TYPE_ARRAY &&
                    variant_path_type_contains_nothing(type)) {
             MutableColumnPtr materialized;
             RETURN_IF_ERROR(replace_array_nothing(nullable_type, *column, make_nullable(target),
                                                   &materialized));
-            promoted = std::move(materialized);
+            *promoted = std::move(materialized);
         } else {
             RETURN_IF_ERROR(
                     variant_util::cast_column({column->get_ptr(), nullable_type, path.get_path()},
-                                              make_nullable(target), &promoted));
+                                              make_nullable(target), promoted));
         }
+        return Status::OK();
+    }
+
+    Status promote(const DataTypePtr& target_type, bool filter_cast_nulls,
+                   const InferredPromotion& on_promotion = {}) {
+        DataTypePtr target = remove_nullable(target_type);
+        if (target->equals(*type)) {
+            return Status::OK();
+        }
+        ColumnPtr promoted;
+        RETURN_IF_ERROR(cast_to_type(target, &promoted));
         // Inferred widening is only a storage representation choice. If CAST loses a valid value
         // at any array depth, preserve the whole path as JSONB instead. Forced typed-path
         // conversion intentionally retains its existing cast-null filtering below.
         if (!filter_cast_nulls && target->get_primitive_type() != TYPE_JSONB &&
             cast_introduced_null(*column, *promoted)) {
             target = jsonb_type();
-            RETURN_IF_ERROR(
-                    variant_util::cast_column({column->get_ptr(), nullable_type, path.get_path()},
-                                              make_nullable(target), &promoted));
+            RETURN_IF_ERROR(cast_to_type(target, &promoted));
             DORIS_CHECK(!assert_cast<const ColumnNullable&>(*promoted).has_null());
+        }
+        if (on_promotion) {
+            const DataTypePtr proposed = target;
+            RETURN_IF_ERROR(on_promotion(&target));
+            target = remove_nullable(target);
+            if (!target->equals(*proposed)) {
+                // For example, the active chunk's 0.1 fits scale 38, but a sealed large Decimal
+                // does not. Recast the original active values to JSONB, preserving 0.1's scale.
+                DORIS_CHECK_EQ(target->get_primitive_type(), TYPE_JSONB);
+                RETURN_IF_ERROR(cast_to_type(target, &promoted));
+            }
         }
         const auto& nullable = assert_cast<const ColumnNullable&>(*promoted);
         if (nullable.has_null()) {
@@ -1160,7 +1228,8 @@ VariantPathBuilder::~VariantPathBuilder() = default;
 VariantPathBuilder::VariantPathBuilder(VariantPathBuilder&&) noexcept = default;
 VariantPathBuilder& VariantPathBuilder::operator=(VariantPathBuilder&&) noexcept = default;
 
-Status VariantPathBuilder::append(VariantRef value, size_t row) {
+Status VariantPathBuilder::append(VariantRef value, size_t row,
+                                  const InferredPromotion& on_promotion) {
     try {
         const ScalarPhysical physical = scalar_physical(value);
         if (physical.kind == ScalarPhysicalKind::NULL_VALUE) {
@@ -1189,29 +1258,38 @@ Status VariantPathBuilder::append(VariantRef value, size_t row) {
                     DataTypePtr common_type = path_least_common_type(_impl->type, inferred_type);
                     if (_impl->type.get() != common_type.get() &&
                         !_impl->type->equals(*common_type)) {
-                        RETURN_IF_ERROR(_impl->promote(common_type, false));
+                        RETURN_IF_ERROR(_impl->promote(common_type, false, on_promotion));
                     }
                 }
             }
         }
         const bool is_array = !stable_scalar && value_kind(value) == ValueKind::ARRAY;
         if (is_array && !value_is_representable(value, _impl->type)) {
-            RETURN_IF_ERROR(_impl->promote(jsonb_type(), false));
+            RETURN_IF_ERROR(_impl->promote(jsonb_type(), false, on_promotion));
         }
 
         try {
+#ifdef BE_TEST
+            DBUG_EXECUTE_IF("VariantPathBuilder.before_append_value", DBUG_RUN_CALLBACK());
+#endif
             auto& nullable = assert_cast<ColumnNullable&>(*_impl->column);
             append_value(value, _impl->type, &nullable.get_nested_column());
-            nullable.get_null_map_data().push_back(0);
-        } catch (const Exception&) {
-            if (is_array || _impl->type->get_primitive_type() == TYPE_JSONB) {
+        } catch (const Exception& exception) {
+            if (exception.code() == ErrorCode::MEM_ALLOC_FAILED ||
+                exception.code() == ErrorCode::MEM_LIMIT_EXCEEDED || is_array ||
+                _impl->type->get_primitive_type() == TYPE_JSONB) {
                 throw;
             }
-            RETURN_IF_ERROR(_impl->promote(jsonb_type(), false));
+            RETURN_IF_ERROR(_impl->promote(jsonb_type(), false, on_promotion));
             auto& nullable = assert_cast<ColumnNullable&>(*_impl->column);
             append_value(value, _impl->type, &nullable.get_nested_column());
-            nullable.get_null_map_data().push_back(0);
         }
+
+#ifdef BE_TEST
+        DBUG_EXECUTE_IF("VariantPathBuilder.before_append_null_map", DBUG_RUN_CALLBACK());
+#endif
+        auto& nullable = assert_cast<ColumnNullable&>(*_impl->column);
+        nullable.get_null_map_data().push_back(0);
         _impl->rowids.push_back(static_cast<uint32_t>(row));
         _impl->logical_rows = row + 1;
 #if defined(BE_TEST) && !defined(BE_BENCHMARK)
@@ -1232,11 +1310,25 @@ Status VariantPathBuilder::complete_rows(size_t rows) {
     return Status::OK();
 }
 
-Status VariantPathBuilder::convert_to(const DataTypePtr& storage_type) {
+Status VariantPathBuilder::convert_to(const DataTypePtr& storage_type, bool filter_cast_nulls) {
     if (!_impl->column) {
         return _impl->initialize(storage_type);
     }
-    return _impl->promote(storage_type, true);
+    return _impl->promote(storage_type, filter_cast_nulls);
+}
+
+Status VariantPathBuilder::check_inferred_promotion(const DataTypePtr& target_type,
+                                                    bool* needs_jsonb) const {
+    const DataTypePtr target = remove_nullable(target_type);
+    *needs_jsonb = false;
+    if (!_impl->column || target->equals(*_impl->type) ||
+        target->get_primitive_type() == TYPE_JSONB) {
+        return Status::OK();
+    }
+    ColumnPtr promoted;
+    RETURN_IF_ERROR(_impl->cast_to_type(target, &promoted));
+    *needs_jsonb = cast_introduced_null(*_impl->column, *promoted);
+    return Status::OK();
 }
 
 const PathInData& VariantPathBuilder::path() const {
@@ -1359,8 +1451,7 @@ Status VariantPathBuilder::write_sparse_cell(size_t value_index, ColumnString::C
 }
 
 VariantPathSelection select_variant_paths(std::span<const VariantPathSelectionCandidate> candidates,
-                                          size_t max_dynamic_materialized_paths,
-                                          bool typed_paths_to_sparse) {
+                                          size_t rows, const VariantShredderOptions& options) {
     struct DynamicCandidate {
         size_t index = 0;
         uint32_t non_null_rows = 0;
@@ -1372,7 +1463,7 @@ VariantPathSelection select_variant_paths(std::span<const VariantPathSelectionCa
     for (size_t index = 0; index < candidates.size(); ++index) {
         const VariantPathSelectionCandidate& candidate = candidates[index];
         DORIS_CHECK(candidate.builder != nullptr);
-        if (candidate.is_typed_path && !typed_paths_to_sparse) {
+        if (candidate.is_typed_path && !options.typed_paths_to_sparse) {
             result.materialized.push_back(index);
         } else if (candidate.builder->non_null_rows() == 0) {
             continue;
@@ -1394,10 +1485,16 @@ VariantPathSelection select_variant_paths(std::span<const VariantPathSelectionCa
         return left_path.get_path() > right_path.get_path();
     });
 
-    const size_t selected_dynamic =
-            max_dynamic_materialized_paths == 0
-                    ? dynamic.size()
-                    : std::min(max_dynamic_materialized_paths, dynamic.size());
+    // A data file below the row threshold materializes no dynamic path yet.
+    size_t selected_dynamic = 0;
+    if (rows >= options.doc_materialization_min_rows) {
+        selected_dynamic = std::min(options.max_subcolumns_count, dynamic.size());
+        // A count of 0 materializes every dynamic path under V1 and none under V2.
+        if (options.max_subcolumns_count == 0 &&
+            options.serialize_type == VariantSerializeTypePB::VARIANT_SERIALIZE_V1) {
+            selected_dynamic = dynamic.size();
+        }
+    }
     for (size_t index = 0; index < dynamic.size(); ++index) {
         (index < selected_dynamic ? result.materialized : result.sparse)
                 .push_back(dynamic[index].index);

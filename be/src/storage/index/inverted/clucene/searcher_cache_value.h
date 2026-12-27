@@ -21,6 +21,7 @@
 
 #include "storage/index/inverted/clucene/inverted_index_searcher.h"
 #include "storage/index/inverted/common/inverted_index_cache.h"
+#include "storage/index/inverted/common/norm_length_sums.h"
 
 namespace doris::segment_v2 {
 
@@ -29,6 +30,8 @@ struct CluceneSearcherCacheValue final : InvertedIndexSearcherCache::CacheValue 
             : CacheValue(mem_size, visit_time), searcher(std::move(opened)) {}
 
     IndexSearcherPtr searcher;
+    // The norm length sums merge-on-write BM25 statistics need of the index.
+    NormLengthSums norm_length_sums;
 };
 
 } // namespace doris::segment_v2

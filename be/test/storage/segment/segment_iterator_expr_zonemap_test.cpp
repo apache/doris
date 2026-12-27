@@ -19,6 +19,7 @@
 
 #include <future>
 #include <memory>
+#include <roaring/roaring.hh>
 #include <set>
 #include <string>
 #include <vector>
@@ -44,6 +45,7 @@
 #include "storage/olap_common.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/comparison_predicate.h"
+#include "storage/predicate/predicate_creator.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/segment/column_reader.h"
@@ -53,6 +55,7 @@
 #include "storage/segment/test_segment_writer.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "testutil/scoped_condition_cache.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -61,7 +64,7 @@ constexpr auto kTestDir = "./ut_dir/segment_iterator_expr_zonemap_test";
 constexpr int kNumRows = 8192;
 constexpr int kRuntimeColumnRows = 8;
 constexpr int kVersionCid = 1;
-constexpr int kBinlogTimestampCid = 2;
+constexpr int kChangelogTimestampCid = 2;
 constexpr int kCommitTsoCid = 3;
 const RowsetId kRowsetId {.version = 1};
 
@@ -152,7 +155,7 @@ TabletSchemaSPtr make_runtime_column_tablet_schema() {
     tablet_schema->append_column(*create_int_key(0, false));
     tablet_schema->append_column(*make_runtime_bigint_column(kVersionCid, VERSION_COL, false, "0"));
     tablet_schema->append_column(
-            *make_runtime_bigint_column(kBinlogTimestampCid, BINLOG_TSO_COL, true));
+            *make_runtime_bigint_column(kChangelogTimestampCid, CHANGELOG_TSO_COL, true));
     tablet_schema->append_column(
             *make_runtime_bigint_column(kCommitTsoCid, COMMIT_TSO_COL, false, "0"));
     tablet_schema->set_storage_page_size(4096);
@@ -297,7 +300,7 @@ protected:
             row.mutable_field(0) = int_field(rid);
             if (write_runtime_columns) {
                 row.mutable_field(kVersionCid) = Field::create_field<TYPE_BIGINT>(0);
-                row.mutable_field(kBinlogTimestampCid) = Field();
+                row.mutable_field(kChangelogTimestampCid) = Field();
                 row.mutable_field(kCommitTsoCid) = Field::create_field<TYPE_BIGINT>(0);
             }
             st = writer.append_row(row);
@@ -521,42 +524,42 @@ TEST_F(SegmentIteratorExprZonemapTest, RuntimeColumnsUseCurrentReadOptions) {
     // Before publish, version [0-0] and TSO [-1--1] identify a physical read. Preserve the
     // placeholders written into the segment instead of requiring runtime TSO metadata.
     MutableColumnPtr version_column;
-    MutableColumnPtr binlog_timestamp_column;
+    MutableColumnPtr changelog_timestamp_column;
     MutableColumnPtr commit_tso_column;
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kVersionCid, read_options, &version_column));
-    ASSERT_NO_FATAL_FAILURE(
-            read_column(segment, kBinlogTimestampCid, read_options, &binlog_timestamp_column));
+    ASSERT_NO_FATAL_FAILURE(read_column(segment, kChangelogTimestampCid, read_options,
+                                        &changelog_timestamp_column));
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kCommitTsoCid, read_options, &commit_tso_column));
     ASSERT_NO_FATAL_FAILURE(expect_bigint_values(version_column, 0));
-    ASSERT_NO_FATAL_FAILURE(expect_all_null(binlog_timestamp_column));
+    ASSERT_NO_FATAL_FAILURE(expect_all_null(changelog_timestamp_column));
     ASSERT_NO_FATAL_FAILURE(expect_bigint_values(commit_tso_column, 0));
 
     // Once a non-zero version is assigned, missing TSO metadata is invalid.
     read_options.version = Version(1, 1);
     ASSERT_NO_FATAL_FAILURE(
-            expect_missing_commit_tso_error(segment, kBinlogTimestampCid, read_options));
+            expect_missing_commit_tso_error(segment, kChangelogTimestampCid, read_options));
     ASSERT_NO_FATAL_FAILURE(expect_missing_commit_tso_error(segment, kCommitTsoCid, read_options));
 
     read_options.version = Version(7, 7);
     read_options.commit_tso = TsoRange(kCommitTso1, kCommitTso1);
-    read_options.read_row_binlog = true;
+    read_options.read_changelog = true;
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kVersionCid, read_options, &version_column));
-    ASSERT_NO_FATAL_FAILURE(
-            read_column(segment, kBinlogTimestampCid, read_options, &binlog_timestamp_column));
+    ASSERT_NO_FATAL_FAILURE(read_column(segment, kChangelogTimestampCid, read_options,
+                                        &changelog_timestamp_column));
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kCommitTsoCid, read_options, &commit_tso_column));
     ASSERT_NO_FATAL_FAILURE(expect_bigint_values(version_column, 7));
-    ASSERT_NO_FATAL_FAILURE(expect_bigint_values(binlog_timestamp_column, kCommitTso1));
+    ASSERT_NO_FATAL_FAILURE(expect_bigint_values(changelog_timestamp_column, kCommitTso1));
     ASSERT_NO_FATAL_FAILURE(expect_bigint_values(commit_tso_column, kCommitTso1));
 
     // A second read must observe the new request values instead of a cached constant reader.
     read_options.version = Version(9, 9);
     read_options.commit_tso = TsoRange(kCommitTso2, kCommitTso2);
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kVersionCid, read_options, &version_column));
-    ASSERT_NO_FATAL_FAILURE(
-            read_column(segment, kBinlogTimestampCid, read_options, &binlog_timestamp_column));
+    ASSERT_NO_FATAL_FAILURE(read_column(segment, kChangelogTimestampCid, read_options,
+                                        &changelog_timestamp_column));
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kCommitTsoCid, read_options, &commit_tso_column));
     ASSERT_NO_FATAL_FAILURE(expect_bigint_values(version_column, 9));
-    ASSERT_NO_FATAL_FAILURE(expect_bigint_values(binlog_timestamp_column, kCommitTso2));
+    ASSERT_NO_FATAL_FAILURE(expect_bigint_values(changelog_timestamp_column, kCommitTso2));
     ASSERT_NO_FATAL_FAILURE(expect_bigint_values(commit_tso_column, kCommitTso2));
 }
 
@@ -572,7 +575,7 @@ TEST_F(SegmentIteratorExprZonemapTest, RangeVersionUsesPhysicalValues) {
     StorageReadOptions read_options(_stats);
     read_options.version = Version(0, 9);
     read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
-    read_options.read_row_binlog = true;
+    read_options.read_changelog = true;
 
     // The initial empty [0-1] rowset contributes -1 to the compaction TSO lower bound.
     // Physical values must also remain readable when range metadata has no TSO at all.
@@ -581,15 +584,15 @@ TEST_F(SegmentIteratorExprZonemapTest, RangeVersionUsesPhysicalValues) {
         SCOPED_TRACE(tso_range.to_string());
         read_options.commit_tso = tso_range;
         MutableColumnPtr version_column;
-        MutableColumnPtr binlog_timestamp_column;
+        MutableColumnPtr changelog_timestamp_column;
         MutableColumnPtr commit_tso_column;
         ASSERT_NO_FATAL_FAILURE(read_column(segment, kVersionCid, read_options, &version_column));
-        ASSERT_NO_FATAL_FAILURE(
-                read_column(segment, kBinlogTimestampCid, read_options, &binlog_timestamp_column));
+        ASSERT_NO_FATAL_FAILURE(read_column(segment, kChangelogTimestampCid, read_options,
+                                            &changelog_timestamp_column));
         ASSERT_NO_FATAL_FAILURE(
                 read_column(segment, kCommitTsoCid, read_options, &commit_tso_column));
         ASSERT_NO_FATAL_FAILURE(expect_bigint_values(version_column, 0));
-        ASSERT_NO_FATAL_FAILURE(expect_all_null(binlog_timestamp_column));
+        ASSERT_NO_FATAL_FAILURE(expect_all_null(changelog_timestamp_column));
         ASSERT_NO_FATAL_FAILURE(expect_bigint_values(commit_tso_column, 0));
     }
 }
@@ -607,7 +610,7 @@ TEST_F(SegmentIteratorExprZonemapTest, MissingPhysicalRuntimeColumnsUseReadOptio
     read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
 
     MutableColumnPtr version_column;
-    MutableColumnPtr binlog_timestamp_column;
+    MutableColumnPtr changelog_timestamp_column;
     MutableColumnPtr commit_tso_column;
     read_options.version = Version(0, 0);
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kVersionCid, read_options, &version_column));
@@ -615,13 +618,13 @@ TEST_F(SegmentIteratorExprZonemapTest, MissingPhysicalRuntimeColumnsUseReadOptio
 
     read_options.version = Version(7, 7);
     read_options.commit_tso = TsoRange(kCommitTso, kCommitTso);
-    read_options.read_row_binlog = true;
+    read_options.read_changelog = true;
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kVersionCid, read_options, &version_column));
-    ASSERT_NO_FATAL_FAILURE(
-            read_column(segment, kBinlogTimestampCid, read_options, &binlog_timestamp_column));
+    ASSERT_NO_FATAL_FAILURE(read_column(segment, kChangelogTimestampCid, read_options,
+                                        &changelog_timestamp_column));
     ASSERT_NO_FATAL_FAILURE(read_column(segment, kCommitTsoCid, read_options, &commit_tso_column));
     ASSERT_NO_FATAL_FAILURE(expect_bigint_values(version_column, 7));
-    ASSERT_NO_FATAL_FAILURE(expect_bigint_values(binlog_timestamp_column, kCommitTso));
+    ASSERT_NO_FATAL_FAILURE(expect_bigint_values(changelog_timestamp_column, kCommitTso));
     ASSERT_NO_FATAL_FAILURE(expect_bigint_values(commit_tso_column, kCommitTso));
 }
 
@@ -990,6 +993,68 @@ TEST_F(SegmentIteratorExprZonemapTest, NewIteratorPrunesCommitTsoByReadOptionVal
     EXPECT_TRUE(iter->empty());
     EXPECT_EQ(1, _stats.total_segment_number);
     EXPECT_EQ(1, _stats.filtered_segment_number);
+}
+
+TEST_F(SegmentIteratorExprZonemapTest, ConditionCacheOnlyPublishesVersionIndependentResults) {
+    std::shared_ptr<Segment> segment;
+    ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
+    auto schema = make_read_schema(_tablet_schema);
+
+    ScopedConditionCache cache;
+    constexpr int half = kNumRows / 2;
+    constexpr int last = kNumRows - SegmentIterator::CONDITION_CACHE_OFFSET;
+    // Match [half, last] using row predicates alone. The last granule has just one match.
+    auto scan = [&](int delete_begin, int delete_end, int expected_rows, int expected_hits,
+                    int expected_raw_rows, int split_end = kNumRows) {
+        OlapReaderStatistics stats;
+        StorageReadOptions opts(stats);
+        opts.runtime_state = &_runtime_state;
+        opts.rowset_id = kRowsetId;
+        opts.condition_cache_digest = 12345;
+        opts.column_predicates.push_back(create_comparison_predicate<PredicateType::GE>(
+                1, schema->column(1)->name(), schema->data_type(1), int_field(500), false));
+        opts.column_predicates.push_back(create_comparison_predicate<PredicateType::LE>(
+                0, schema->column(0)->name(), schema->data_type(0), int_field(last), false));
+        if (split_end < kNumRows) {
+            opts.row_ranges = RowRanges::create_single(0, split_end);
+            opts.condition_cache_digest = opts.row_ranges.get_digest(opts.condition_cache_digest);
+        }
+        if (delete_begin < delete_end) {
+            auto deleted = std::make_shared<roaring::Roaring>();
+            deleted->addRange(delete_begin, delete_end);
+            opts.delete_bitmap.emplace(segment->id(), std::move(deleted));
+        }
+
+        std::unique_ptr<RowwiseIterator> iter;
+        auto st = segment->new_iterator(schema, opts, &iter);
+        ASSERT_TRUE(st.ok()) << st;
+        auto block = schema->create_read_block();
+        int rows = 0;
+        do {
+            block.clear_column_data();
+            st = iter->next_batch(&block);
+            ASSERT_TRUE(st.ok() || st.is<ErrorCode::END_OF_FILE>()) << st;
+            for (size_t i = 0; i < block.rows(); ++i) {
+                ASSERT_EQ(half + rows, block.get_by_position(0).column->get_int(i));
+                ++rows;
+            }
+        } while (st.ok());
+        EXPECT_EQ(expected_rows, rows);
+        EXPECT_EQ(expected_hits, stats.condition_cache_hit_seg_nums);
+        EXPECT_EQ(expected_raw_rows, stats.raw_rows_read);
+    };
+
+    // Both cold scans must miss without hiding row "last" from the older snapshot.
+    constexpr int middle = last - half;
+    ASSERT_NO_FATAL_FAILURE(scan(0, kNumRows, 0, 0, 0));
+    ASSERT_NO_FATAL_FAILURE(scan(last, last + 1, middle, 0, kNumRows - 1));
+    ASSERT_NO_FATAL_FAILURE(scan(0, 0, middle + 1, 0, kNumRows));
+    // Each reader still applies its own deletes on a cache hit.
+    ASSERT_NO_FATAL_FAILURE(scan(last, kNumRows, middle, 1, middle));
+    ASSERT_NO_FATAL_FAILURE(scan(0, 0, middle + 1, 1, half));
+    // A delete outside the split must not prevent a cold scan from populating its entry.
+    ASSERT_NO_FATAL_FAILURE(scan(last, last + 1, middle, 0, last, last));
+    ASSERT_NO_FATAL_FAILURE(scan(last, last + 1, middle, 1, middle, last));
 }
 
 } // namespace doris::segment_v2

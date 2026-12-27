@@ -21,9 +21,9 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
+import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PrimitiveType;
-import org.apache.doris.catalog.RowBinlogTableWrapper;
 import org.apache.doris.catalog.info.IndexType;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.annotation.DependsRules;
@@ -255,6 +255,11 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                     .thenApply(ctx -> {
                         LogicalAggregate<LogicalProject<LogicalFileScan>> agg = ctx.root;
                         LogicalProject<LogicalFileScan> project = agg.child();
+                        // Column pruning retains assertions even under COUNT(*). Synthetic rows
+                        // from a file aggregate cannot supply the values those expressions need.
+                        if (project.containsNoneMovableFunction()) {
+                            return agg;
+                        }
                         LogicalFileScan fileScan = project.child();
                         return storageLayerAggregate(agg, project, fileScan, ctx.cascadesContext);
                     })
@@ -520,7 +525,8 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             }
             Column column = optionalColumn.get();
             PrimitiveType colType = column.getType().getPrimitiveType();
-            if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()) {
+            if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()
+                    || colType.isVariantType()) {
                 return false;
             }
         }
@@ -740,30 +746,32 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             }
             if (mergeOp == PushDownAggOp.MIN_MAX || mergeOp == PushDownAggOp.MIX) {
                 if (logicalScan instanceof LogicalOlapScan
-                        && ((LogicalOlapScan) logicalScan).getTable() instanceof RowBinlogTableWrapper
-                        && RowBinlogTableWrapper.isRowBinlogSyntheticColumn(column)) {
+                        && ((LogicalOlapScan) logicalScan).getTable() instanceof OlapChangelogTableWrapper
+                        && OlapChangelogTableWrapper.isChangelogSyntheticColumn(column)) {
                     return canNotPush;
                 }
                 PrimitiveType colType = column.getType().getPrimitiveType();
-                if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()) {
+                if (colType.isComplexType() || colType.isHllType() || colType.isBitmapType()
+                        || colType.isVariantType()) {
                     return canNotPush;
                 }
             }
             if (mergeOp == PushDownAggOp.COUNT || mergeOp == PushDownAggOp.MIX) {
+                // Extracted subcolumn slots (e.g. variant['b']) are nullable even when the root
+                // column is NOT NULL.
+                boolean isNullable = column.isAllowNull() || slot.nullable();
                 if (logicalScan instanceof LogicalFileScan && mergeOp == PushDownAggOp.COUNT
-                        && containsCountStar && column.isAllowNull() && checkNullSlots.contains(slot)) {
+                        && containsCountStar && isNullable && checkNullSlots.contains(slot)) {
                     // One metadata cardinality cannot represent both COUNT(*) and the smaller
                     // COUNT(nullable_col); synthetic rows would make one upper aggregate wrong.
                     return canNotPush;
                 }
-                // Nullable file COUNT is exact only when this query is routed to FileScannerV2,
-                // which carries the semantic argument and counts definition levels. Gating on the
-                // session switch keeps V1 on its original full-column evaluation path.
+                // File scans preserve the COUNT argument and count its definition levels,
+                // so nullable COUNT can use exact storage-layer aggregation.
                 boolean supportsNullableFileCount = logicalScan instanceof LogicalFileScan
                         && mergeOp == PushDownAggOp.COUNT
-                        && cascadesContext.getConnectContext() != null
-                        && cascadesContext.getConnectContext().getSessionVariable().enableFileScannerV2;
-                if (column.isAllowNull() && checkNullSlots.contains(slot)
+                        && !slot.hasSubColPath();
+                if (isNullable && checkNullSlots.contains(slot)
                         && !supportsNullableFileCount) {
                     return canNotPush;
                 }

@@ -44,6 +44,7 @@
 #include "storage/segment/vertical_segment_writer.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -60,7 +61,7 @@ const std::vector<std::string> kRows = {
 };
 const std::vector<uint32_t> kExpectedPhraseDocs = {0, 2};
 
-class SniiNoBigramWriter : public testing::Test {
+class SniiNoBigramWriter : public ::testing::Test {
 protected:
     static void SetUpTestSuite() {
         auto fs = io::global_local_filesystem();
@@ -71,9 +72,12 @@ protected:
         paths.emplace_back(kTmpRoot, 1024 * 1024);
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
-        // ExecEnv retains this owner process-wide, so its root outlives the suite.
+        _suite_tmp_file_dirs.install(std::move(tmp_file_dirs));
     }
+
+    static void TearDownTestSuite() { _suite_tmp_file_dirs.restore(); }
+
+    inline static test::ScopedTmpFileDirs _suite_tmp_file_dirs;
 
     void SetUp() override {
         auto fs = io::global_local_filesystem();
@@ -240,7 +244,9 @@ protected:
         for (const auto& row : kRows) {
             values.emplace_back(row);
         }
-        ASSERT_TRUE(writer->add_values("c2", values.data(), values.size()).ok());
+        ASSERT_TRUE(
+                writer->add_values(reinterpret_cast<const uint8_t*>(values.data()), values.size())
+                        .ok());
         ASSERT_TRUE(writer->finish().ok());
         ASSERT_TRUE(index_file_writer->begin_close().ok());
         ASSERT_TRUE(index_file_writer->finish_close().ok());
@@ -274,9 +280,9 @@ protected:
             values.emplace_back(row);
         }
         const std::vector<uint64_t> offsets = {0, 1, 2, 3};
-        ASSERT_TRUE(writer->add_array_values(field_type_size(item_column.type()), values.data(),
-                                             /*nested_null_map=*/nullptr,
-                                             reinterpret_cast<const uint8_t*>(offsets.data()),
+        ASSERT_TRUE(writer->add_array_values(field_type_size(item_column.type()),
+                                             reinterpret_cast<const uint8_t*>(values.data()),
+                                             /*nested_null_map=*/nullptr, offsets.data(),
                                              kRows.size())
                             .ok());
         ASSERT_TRUE(writer->finish().ok());

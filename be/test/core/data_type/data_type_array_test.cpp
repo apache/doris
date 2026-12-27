@@ -18,6 +18,7 @@
 #include "core/data_type/data_type_array.h"
 
 #include <execinfo.h> // for backtrace on Linux
+#include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>

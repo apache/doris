@@ -24,26 +24,34 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.DorisLexer;
 import org.apache.doris.nereids.DorisParser;
 import org.apache.doris.nereids.DorisParser.NonReservedContext;
+import org.apache.doris.nereids.DorisParser.SelectHintContext;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.plugin.DialectConverterPlugin;
 import org.apache.doris.plugin.PluginMgr;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.SqlModeHelper;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.antlr.v4.runtime.BaseErrorListener;
 import org.antlr.v4.runtime.CommonTokenStream;
 import org.antlr.v4.runtime.ParserRuleContext;
+import org.antlr.v4.runtime.RecognitionException;
 import org.antlr.v4.runtime.Recognizer;
 import org.antlr.v4.runtime.Token;
 import org.antlr.v4.runtime.TokenSource;
@@ -63,6 +71,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.TreeMap;
 import java.util.function.Function;
 import javax.annotation.Nullable;
 
@@ -132,7 +141,9 @@ public class NereidsParser {
         List<Pair<LogicalPlan, StatementContext>> logicalPlans = parseMultiple(originStr, logicalPlanBuilder);
         List<StatementBase> statementBases = Lists.newArrayList();
         for (Pair<LogicalPlan, StatementContext> parsedPlanToContext : logicalPlans) {
-            statementBases.add(new LogicalPlanAdapter(parsedPlanToContext.first, parsedPlanToContext.second));
+            statementBases.add(new LogicalPlanAdapter(
+                    parsedPlanToContext.first, parsedPlanToContext.second,
+                    parsedPlanToContext.second.getParsedSqlMode(SqlModeHelper.MODE_DEFAULT)));
         }
         return statementBases;
     }
@@ -200,7 +211,10 @@ public class NereidsParser {
                 return Optional.empty();
             }
             ExplainOptions explainOptions = new ExplainOptions(explainLevel, showPlanProcess);
-            return Optional.of(Pair.of(explainOptions, sql.substring(explainPlanBody.getStartIndex())));
+            // The parser counts a supplementary character such as an emoji as one character, while sql
+            // counts it as two.
+            return Optional.of(Pair.of(explainOptions,
+                    sql.substring(sql.offsetByCodePoints(0, explainPlanBody.getStartIndex()))));
         } catch (Throwable t) {
             return Optional.empty();
         }
@@ -291,11 +305,15 @@ public class NereidsParser {
      */
     public List<Pair<LogicalPlan, StatementContext>> parseMultiple(String sql,
                                                                    @Nullable LogicalPlanBuilder logicalPlanBuilder) {
-        List<Pair<LogicalPlan, StatementContext>> result = parse(sql, logicalPlanBuilder, DorisParser::multiStatements);
+        // The plan builder applies SET_VAR hints after this token stream has been filled.
+        long lexerSqlMode = SqlModeHelper.readingMode();
+        List<Pair<LogicalPlan, StatementContext>> result = parse(parseTokens(sql, true, lexerSqlMode),
+                logicalPlanBuilder, DorisParser::multiStatements);
         // ensure each StatementContext has complete OriginStatement information
         for (int i = 0; i < result.size(); i++) {
             Pair<LogicalPlan, StatementContext> pair = result.get(i);
             StatementContext statementContext = pair.second;
+            statementContext.setParsedSqlMode(lexerSqlMode);
             if (statementContext.getOriginStatement() == null) {
                 statementContext.setOriginStatement(new OriginStatement(sql, i));
             }
@@ -346,10 +364,14 @@ public class NereidsParser {
 
     private <T> T parse(String sql, @Nullable LogicalPlanBuilder logicalPlanBuilder,
                         Function<DorisParser, ParserRuleContext> parseFunction) {
-        CommonTokenStream tokenStream = parseLeanTokens(sql);
+        return parse(parseLeanTokens(sql), logicalPlanBuilder, parseFunction);
+    }
+
+    private <T> T parse(CommonTokenStream tokenStream, @Nullable LogicalPlanBuilder logicalPlanBuilder,
+            Function<DorisParser, ParserRuleContext> parseFunction) {
         ParserRuleContext tree = toAst(tokenStream, parseFunction);
         LogicalPlanBuilder realLogicalPlanBuilder = logicalPlanBuilder == null
-                    ? new LogicalPlanBuilder(getHintMap(sql, tokenStream, DorisParser::selectHint))
+                    ? new LogicalPlanBuilder(getHintMap(tokenStream, DorisParser::selectHint))
                     : logicalPlanBuilder;
         return (T) realLogicalPlanBuilder.visit(tree);
     }
@@ -358,19 +380,74 @@ public class NereidsParser {
         CommonTokenStream tokenStream = parseLeanTokens(sql);
         ParserRuleContext tree = toAst(tokenStream, DorisParser::singleStatement);
         LogicalPlanBuilder realLogicalPlanBuilder = new LogicalPlanBuilderForCreateView(
-                getHintMap(sql, tokenStream, DorisParser::selectHint));
+                getHintMap(tokenStream, DorisParser::selectHint));
         return (LogicalPlan) realLogicalPlanBuilder.visit(tree);
     }
 
-    /** Parse SQL for masking without applying execution hints to the session. */
+    /** Parse SQL for masking without applying execution hints; see the overload for the ranges. */
     public LogicalPlan parseForEncryption(String sql, Map<Pair<Integer, Integer>, String> indexInSqlToString) {
+        return parseForEncryption(sql, indexInSqlToString, false);
+    }
+
+    /**
+     * Parse SQL for masking, optionally preserving property-list layout. The replacement ranges are inclusive
+     * code-point positions, as the parser reports them; BaseViewInfo.rewriteSql converts them to UTF-16 offsets.
+     */
+    public LogicalPlan parseForEncryption(String sql, Map<Pair<Integer, Integer>, String> indexInSqlToString,
+            boolean preserveFormatting) {
         CommonTokenStream tokenStream = parseLeanTokens(sql);
         ParserRuleContext tree = toAst(tokenStream, DorisParser::singleStatement);
         // SQL masking must not apply SET_VAR hints to the current session.
         // The original SQL, including its hints, is preserved by the property replacements.
         LogicalPlanBuilder realLogicalPlanBuilder = new LogicalPlanBuilderForEncryption(
-                ImmutableMap.of(), indexInSqlToString);
+                ImmutableMap.of(), indexInSqlToString, preserveFormatting);
         return (LogicalPlan) realLogicalPlanBuilder.visit(tree);
+    }
+
+    /** Collect code-point masking ranges across an audit packet without applying its statement hints. */
+    public void parseAuditStatementsForEncryption(String sql, Map<Pair<Integer, Integer>, String> ranges) {
+        CommonTokenStream tokenStream = parseLeanTokens(sql);
+        DorisParser.MultiStatementsContext tree =
+                (DorisParser.MultiStatementsContext) toAst(tokenStream, DorisParser::multiStatements);
+        ConnectContext caller = ConnectContext.get();
+        if (caller == null) {
+            collectAuditMaskRanges(tree, ranges);
+        } else {
+            // The production builder can set namespace and statement state even with no hints.
+            ConnectContext auditContext = caller.createInternalQueryContext();
+            auditContext.getSessionVariable().setEnableSqlCache(false);
+            try (AutoCloseConnectContext scope = new AutoCloseConnectContext(auditContext);
+                    StatementContext statementContext = new StatementContext(auditContext, null)) {
+                scope.connectContext.setStatementContext(statementContext);
+                collectAuditMaskRanges(tree, ranges);
+            }
+        }
+    }
+
+    private static void collectAuditMaskRanges(DorisParser.MultiStatementsContext tree,
+            Map<Pair<Integer, Integer>, String> codePointRanges) {
+        Map<Pair<Integer, Integer>, String> validationRanges = new TreeMap<>(new Pair.PairComparator<>());
+        for (DorisParser.StatementContext statement : tree.statement()) {
+            validationRanges.clear();
+            try {
+                // Keep the recovery path's per-statement checks. The shared visitor supplies the output ranges.
+                LogicalPlanBuilder builder = new LogicalPlanBuilderForEncryption(ImmutableMap.of(), validationRanges) {
+                    @Override
+                    public LogicalPlan visitInsertTable(DorisParser.InsertTableContext insert) {
+                        // Visit the INSERT expressions without constructing an executable command.
+                        LogicalPlan query = visitQuery(insert.query());
+                        parseInsertPartitionSpec(insert.partitionSpec());
+                        return withCte(query, insert.cteContext);
+                    }
+                };
+                ParserUtils.withOrigin(statement, () -> builder.visit(statement));
+                AuditSqlRedactor.collectAuditRanges(statement, codePointRanges);
+            } catch (RuntimeException e) {
+                // Keep the other statements when one cannot be validated or masked.
+                codePointRanges.put(Pair.of(statement.start.getStartIndex(), statement.stop.getStopIndex()),
+                        NeedAuditEncryption.AUDIT_SQL_UNAVAILABLE);
+            }
+        }
     }
 
     /** parseForSyncMv */
@@ -378,13 +455,13 @@ public class NereidsParser {
         CommonTokenStream tokenStream = parseLeanTokens(sql);
         ParserRuleContext tree = toAst(tokenStream, DorisParser::singleStatement);
         LogicalPlanBuilderForSyncMv logicalPlanBuilderForSyncMv = new LogicalPlanBuilderForSyncMv(
-                getHintMap(sql, tokenStream, DorisParser::selectHint));
+                getHintMap(tokenStream, DorisParser::selectHint));
         logicalPlanBuilderForSyncMv.visit(tree);
         return logicalPlanBuilderForSyncMv.getQuerySql();
     }
 
     /** get hint map */
-    public static Map<Integer, ParserRuleContext> getHintMap(String sql, CommonTokenStream hintTokenStream,
+    public static Map<Integer, ParserRuleContext> getHintMap(CommonTokenStream hintTokenStream,
                                                              Function<DorisParser, ParserRuleContext> parseFunction) {
         // parse hint first round
         Map<Integer, ParserRuleContext> selectHintMap = Maps.newHashMap();
@@ -392,8 +469,10 @@ public class NereidsParser {
         Iterator<Token> tokenIterator = hintTokenStream.getTokens().iterator();
         Token hintToken = tokenIterator.hasNext() ? tokenIterator.next() : null;
         while (hintToken != null && hintToken.getType() != DorisLexer.EOF) {
-            if (hintToken.getChannel() == 2 && sql.charAt(hintToken.getStartIndex() + 2) == '+') {
-                String hintSql = sql.substring(hintToken.getStartIndex() + 3, hintToken.getStopIndex() + 1);
+            // Token positions count a supplementary character such as an emoji as one character, so read
+            // the hint from the token instead of cutting the SQL string.
+            if (hintToken.getChannel() == 2 && hintToken.getText().startsWith("/*+")) {
+                String hintSql = hintToken.getText().substring(3);
                 DorisLexer newHintLexer = new DorisLexer(CaseInsensitiveStream.fromString(hintSql));
                 CommonTokenStream newHintTokenStream = new CommonTokenStream(newHintLexer);
                 DorisParser hintParser = new DorisParser(newHintTokenStream);
@@ -403,6 +482,55 @@ public class NereidsParser {
             hintToken = tokenIterator.hasNext() ? tokenIterator.next() : null;
         }
         return selectHintMap;
+    }
+
+    /**
+     * Parse a raw MTMV {@code refresh_hints} property value (e.g.
+     * {@code "SET_VAR(query_timeout=600)"}) into ordered session variable overrides using the
+     * same strict {@code SET_VAR} hint parser as {@code REFRESH /*+ SET_VAR(...) *\/ MATERIALIZED VIEW}.
+     */
+    public static Map<String, String> parseRefreshHints(String rawHints) {
+        if (Strings.isNullOrEmpty(rawHints)) {
+            return ImmutableMap.of();
+        }
+        // Always lex and decode stored refresh_hints under the default SQL mode so CREATE, ALTER,
+        // and refresh interpret string literals identically regardless of session SQL mode.
+        return SqlModeHelper.withSqlMode(SqlModeHelper.MODE_DEFAULT, () -> {
+            boolean[] hasSyntaxError = new boolean[] {false};
+            BaseErrorListener errorRecorder = new BaseErrorListener() {
+                @Override
+                public void syntaxError(Recognizer<?, ?> recognizer, Object offendingSymbol, int line,
+                        int charPositionInLine, String msg, RecognitionException e) {
+                    hasSyntaxError[0] = true;
+                }
+            };
+            String hintSql = rawHints + "\n*/";
+            DorisLexer hintLexer = new DorisLexer(CaseInsensitiveStream.fromString(hintSql));
+            hintLexer.isNoBackslashEscapes = false;
+            hintLexer.removeErrorListeners();
+            hintLexer.addErrorListener(errorRecorder);
+            CommonTokenStream hintTokenStream = new CommonTokenStream(hintLexer);
+            hintTokenStream.fill();
+            if (hasSyntaxError[0]) {
+                throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
+            }
+            for (Token token : hintTokenStream.getTokens()) {
+                if (token.getChannel() == 2 && token.getText().startsWith("/*+")) {
+                    throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
+                }
+            }
+            DorisParser hintParser = new DorisParser(hintTokenStream);
+            hintParser.removeErrorListeners();
+            hintParser.addErrorListener(errorRecorder);
+            SelectHintContext selectHintContext = hintParser.selectHint();
+            int expectedHintEndStart = rawHints.codePointCount(0, rawHints.length()) + 1;
+            if (hasSyntaxError[0] || selectHintContext.HINT_END() == null
+                    || selectHintContext.HINT_END().getSymbol().getStartIndex() != expectedHintEndStart
+                    || hintTokenStream.LA(1) != Token.EOF) {
+                throw new AnalysisException("Invalid hint syntax in refresh_hints: " + rawHints);
+            }
+            return new LogicalPlanBuilder(ImmutableMap.of()).extractStrictSetVarHints(selectHintContext);
+        });
     }
 
     public static ParserRuleContext toAst(
@@ -479,8 +607,12 @@ public class NereidsParser {
     }
 
     private static CommonTokenStream parseTokens(String sql, boolean leanTokenMode) {
+        return parseTokens(sql, leanTokenMode, SqlModeHelper.readingMode());
+    }
+
+    private static CommonTokenStream parseTokens(String sql, boolean leanTokenMode, long lexerSqlMode) {
         DorisLexer lexer = new DorisLexer(CaseInsensitiveStream.fromString(sql));
-        lexer.isNoBackslashEscapes = SqlModeHelper.hasNoBackSlashEscapes();
+        lexer.isNoBackslashEscapes = (lexerSqlMode & SqlModeHelper.MODE_NO_BACKSLASH_ESCAPES) != 0;
         lexer.isLeanTokenMode = leanTokenMode;
         CommonTokenStream tokenStream = leanTokenMode
                 ? new LeanTokenStream(lexer)

@@ -44,6 +44,7 @@
 #include <csignal>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -61,10 +62,47 @@
 #include "service/http/utils.h"
 #include "service/http_service.h"
 #include "testutil/http_utils.h"
+#include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/md5.h"
 
 namespace doris {
+
+// GTest assertion macro expansion inflates the complexity of this two-transfer check.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+TEST(HttpClientMetricsTest, reports_new_and_reused_connections_including_http_errors) {
+    class MetricsHandler : public HttpHandler {
+    public:
+        void handle(HttpRequest* req) override {
+            HttpChannel::send_reply(req, HttpStatus::INTERNAL_SERVER_ERROR, "error");
+        }
+    } handler;
+    EvHttpServer server {0};
+    ASSERT_TRUE(server.register_handler(GET, "/metrics", &handler));
+    server.start();
+    ASSERT_GT(server.get_real_port(), 0);
+    const auto url = "http://127.0.0.1:" + std::to_string(server.get_real_port()) + "/metrics";
+    HttpClient client;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ASSERT_TRUE(client.init(url, false).ok());
+        client.set_timeout_ms(5000);
+        std::string response;
+        ASSERT_TRUE(client.execute(&response).ok());
+        EXPECT_EQ(client.get_http_status(), 500);
+        EXPECT_EQ(response, "error");
+        const auto metrics = client.get_transfer_metrics();
+        EXPECT_EQ(metrics.new_connections, attempt == 0 ? 1 : 0);
+        EXPECT_GE(metrics.dns_time_ns, 0);
+        EXPECT_GE(metrics.connect_time_ns, 0);
+        EXPECT_EQ(metrics.tls_time_ns, 0);
+        EXPECT_GT(metrics.first_byte_time_ns, 0);
+        EXPECT_GE(metrics.total_time_ns, metrics.first_byte_time_ns);
+        if (attempt == 1) {
+            EXPECT_EQ(metrics.connect_time_ns, 0);
+        }
+    }
+}
 
 TEST(HttpClientResetTest, ReleasesCopiedPayloadWithoutDestroyingHandle) {
     HttpClient client;
@@ -93,11 +131,18 @@ TEST(HttpClientResetTest, ReleasesCopiedPayloadWithoutDestroyingHandle) {
 
 class HttpClientTlsTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"http_client_tls"};
+
     void SetUp() override {
-        {
-            std::scoped_lock lock(*config::get_mutable_string_config_lock());
-            _original_ca_paths = config::ca_cert_file_paths;
-        }
+        // A write to a peer that has already closed raises SIGPIPE, which kills the process while
+        // its action is the default one, as it is until something (brpc, gRPC) ignores it. A no-op
+        // handler keeps the process alive and, unlike SIG_IGN, which macOS applies even to a
+        // blocked signal, leaves a blocked SIGPIPE pending for drain_pending_sigpipe().
+        struct sigaction no_op_pipe_action {};
+        no_op_pipe_action.sa_handler = [](int) {};
+        sigemptyset(&no_op_pipe_action.sa_mask);
+        no_op_pipe_action.sa_flags = SA_RESTART;
+        ASSERT_EQ(sigaction(SIGPIPE, &no_op_pipe_action, &_original_pipe_action), 0);
         EVP_PKEY* raw_key = nullptr;
         generate_key(&raw_key);
         ASSERT_FALSE(HasFatalFailure());
@@ -147,8 +192,8 @@ protected:
         ASSERT_EQ(PEM_write_bio_X509(cert_bio.get(), certificate), 1);
         BUF_MEM* cert_pem = nullptr;
         BIO_get_mem_ptr(cert_bio.get(), &cert_pem);
-        char ca_path[] = "/tmp/doris-http-client-ca-XXXXXX";
-        const int fd = mkstemp(ca_path);
+        std::string ca_path = (scoped_temp_dir_.path() / "ca_XXXXXX").string();
+        const int fd = mkstemp(ca_path.data());
         ASSERT_GE(fd, 0);
         _ca_path = ca_path;
         Defer close_file {[fd] { close(fd); }};
@@ -251,11 +296,12 @@ protected:
     }
 
     void TearDown() override {
-        set_ca_paths(_original_ca_paths);
         if (!_ca_path.empty()) {
             EXPECT_EQ(unlink(_ca_path.c_str()), 0);
         }
         stop_server();
+        // The server thread has drained its pending SIGPIPE and exited.
+        EXPECT_EQ(sigaction(SIGPIPE, &_original_pipe_action, nullptr), 0);
     }
 
     void stop_server() {
@@ -283,11 +329,6 @@ protected:
         ASSERT_EQ(X509_add_ext(certificate, extension.get(), -1), 1);
     }
 
-    static void set_ca_paths(const std::string& paths) {
-        std::scoped_lock lock(*config::get_mutable_string_config_lock());
-        config::ca_cert_file_paths = paths;
-    }
-
     std::string https_url(const std::string& host = "127.0.0.1") const {
         return "https://" + host + ":" + std::to_string(_port) + "/health";
     }
@@ -301,7 +342,7 @@ protected:
     int _connection_fd = -1;
     std::thread _server_thread;
     std::string _ca_path;
-    std::string _original_ca_paths;
+    struct sigaction _original_pipe_action {};
 };
 
 TEST_F(HttpClientTlsTest, tls_listener_stops_without_connections) {
@@ -335,7 +376,7 @@ TEST_F(HttpClientTlsTest, tls_sigpipe_drain_consumes_only_pending_signals) {
 }
 
 TEST_F(HttpClientTlsTest, tls_configured_ca_survives_reinit) {
-    set_ca_paths(_ca_path + ".missing;/tmp;" + _ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path + ".missing;/tmp;" + _ca_path);
     HttpClient client;
     for (int request = 0; request < 2; ++request) {
         ASSERT_TRUE(client.init(https_url()).ok());
@@ -346,6 +387,22 @@ TEST_F(HttpClientTlsTest, tls_configured_ca_survives_reinit) {
         EXPECT_EQ(client.get_http_status(), 200);
         EXPECT_FALSE(response.empty());
     }
+}
+
+TEST_F(HttpClientTlsTest, reports_tls_transfer_metrics) {
+    test::set_config(config::ca_cert_file_paths, _ca_path);
+    HttpClient client;
+    ASSERT_TRUE(client.init(https_url()).ok());
+    client.set_timeout_ms(5000);
+    ASSERT_TRUE(client.execute().ok());
+    const auto metrics = client.get_transfer_metrics();
+    EXPECT_EQ(metrics.new_connections, 1);
+    EXPECT_GE(metrics.dns_time_ns, 0);
+    EXPECT_GE(metrics.connect_time_ns, 0);
+    EXPECT_GT(metrics.tls_time_ns, 0);
+    EXPECT_GE(metrics.first_byte_time_ns,
+              metrics.dns_time_ns + metrics.connect_time_ns + metrics.tls_time_ns);
+    EXPECT_GE(metrics.total_time_ns, metrics.first_byte_time_ns);
 }
 
 TEST_F(HttpClientTlsTest, tls_ca_path_probe_is_cached_and_configuration_invalidates_it) {
@@ -362,17 +419,17 @@ TEST_F(HttpClientTlsTest, tls_ca_path_probe_is_cached_and_configuration_invalida
 
 TEST_F(HttpClientTlsTest, tls_ca_configuration_updates_on_reused_client) {
     HttpClient client;
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     ASSERT_TRUE(client.init(https_url()).ok());
     client.set_timeout_ms(5000);
     ASSERT_TRUE(client.execute().ok());
 
-    set_ca_paths(_ca_path + ".missing");
+    test::set_config(config::ca_cert_file_paths, _ca_path + ".missing");
     ASSERT_TRUE(client.init(https_url()).ok());
     client.set_timeout_ms(5000);
     EXPECT_FALSE(client.execute().ok());
 
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     ASSERT_TRUE(client.init(https_url()).ok());
     client.set_timeout_ms(5000);
     EXPECT_TRUE(client.execute().ok());
@@ -394,7 +451,7 @@ TEST_F(HttpClientTlsTest, tls_configured_ca_follows_http_redirect) {
     ASSERT_TRUE(server.register_handler(GET, "/redirect", &handler));
     server.start();
     ASSERT_GT(server.get_real_port(), 0);
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     HttpClient client;
     ASSERT_TRUE(
             client.init("http://127.0.0.1:" + std::to_string(server.get_real_port()) + "/redirect")
@@ -412,7 +469,7 @@ TEST_F(HttpClientTlsTest, tls_configured_ca_follows_http_redirect) {
 
 TEST_F(HttpClientTlsTest, tls_rejects_untrusted_certificate) {
     for (const auto& paths : {std::string(), _ca_path + ".missing"}) {
-        set_ca_paths(paths);
+        test::set_config(config::ca_cert_file_paths, paths);
         HttpClient client;
         ASSERT_TRUE(client.init(https_url()).ok());
         client.set_timeout_ms(5000);
@@ -424,7 +481,7 @@ TEST_F(HttpClientTlsTest, tls_rejects_untrusted_certificate) {
 }
 
 TEST_F(HttpClientTlsTest, tls_rejects_hostname_mismatch) {
-    set_ca_paths(_ca_path);
+    test::set_config(config::ca_cert_file_paths, _ca_path);
     HttpClient client;
     ASSERT_TRUE(client.init(https_url("localhost")).ok());
     client.set_timeout_ms(5000);
@@ -479,6 +536,14 @@ public:
     }
 };
 
+class ExternalAuthHandler : public HttpHandler {
+public:
+    void handle(HttpRequest* req) override {
+        HttpChannel::send_reply(req, req->header(HttpHeaders::AUTH_TOKEN) + "|" +
+                                             req->header(HttpHeaders::AUTHORIZATION));
+    }
+};
+
 class HttpNotFoundHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override {
@@ -486,10 +551,13 @@ public:
     }
 };
 
+// An absolute path (do_file_response() refuses relative ones) to a file the suite writes itself.
+static std::string s_download_file_path;
+
 class HttpDownloadFileHandler : public HttpHandler {
 public:
     void handle(HttpRequest* req) override {
-        do_file_response("/proc/self/exe", req, nullptr, true);
+        do_file_response(s_download_file_path, req, nullptr, true);
     }
 };
 
@@ -516,6 +584,7 @@ static std::string address = "";
 static HttpClientTestSimpleGetHandler s_simple_get_handler;
 static HttpClientTestSimplePostHandler s_simple_post_handler;
 static HttpNotFoundHandler s_not_found_handler;
+static ExternalAuthHandler s_external_auth_handler;
 static HttpDownloadFileHandler s_download_file_handler;
 static HttpBatchDownloadFileHandler s_batch_download_file_handler;
 
@@ -559,11 +628,23 @@ public:
     }
 
     static void SetUpTestCase() {
+        // Any regular file will do; an odd size that is not a multiple of a page.
+        s_download_file_path = (std::filesystem::temp_directory_path() /
+                                ("http_client_test_download_" + std::to_string(getpid())))
+                                       .string();
+        std::string content(1024 * 1024 + 7, '\0');
+        for (size_t i = 0; i < content.size(); ++i) {
+            content[i] = static_cast<char>(i * 131 + i / 4096);
+        }
+        std::ofstream(s_download_file_path, std::ios::binary) << content;
+        ASSERT_EQ(std::filesystem::file_size(s_download_file_path), content.size());
+
         s_server = new EvHttpServer(0);
         s_server->register_handler(GET, "/simple_get", &s_simple_get_handler);
         s_server->register_handler(HEAD, "/simple_get", &s_simple_get_handler);
         s_server->register_handler(POST, "/simple_post", &s_simple_post_handler);
         s_server->register_handler(GET, "/not_found", &s_not_found_handler);
+        s_server->register_handler(GET, "/external_auth", &s_external_auth_handler);
         s_server->register_handler(HEAD, "/download_file", &s_download_file_handler);
         s_server->register_handler(HEAD, "/api/_tablet/_batch_download",
                                    &s_batch_download_file_handler);
@@ -578,7 +659,10 @@ public:
         hostname = "http://" + address;
     }
 
-    static void TearDownTestCase() { delete s_server; }
+    static void TearDownTestCase() {
+        delete s_server;
+        std::filesystem::remove(s_download_file_path);
+    }
 };
 
 TEST_F(HttpClientTest, get_normal) {
@@ -603,6 +687,18 @@ TEST_F(HttpClientTest, get_normal) {
     st = client.get_content_length(&len);
     EXPECT_TRUE(st.ok());
     EXPECT_EQ(5, len);
+}
+
+TEST_F(HttpClientTest, external_request_omits_cluster_token) {
+    HttpClient client;
+    ASSERT_TRUE(client.init(hostname + "/external_auth").ok());
+    client.set_auth_token("previous-cluster-token");
+    ASSERT_TRUE(
+            client.init(hostname + "/external_auth", false, HttpClient::AuthTokenMode::NONE).ok());
+    client.set_authorization("Bearer google-token");
+    std::string response;
+    ASSERT_TRUE(client.execute(&response).ok());
+    EXPECT_EQ(response, "|Bearer google-token");
 }
 
 TEST_F(HttpClientTest, download) {
@@ -770,7 +866,7 @@ TEST_F(HttpClientTest, download_file_md5) {
     st = client.get_content_md5(&md5_value);
     EXPECT_TRUE(st.ok());
 
-    int fd = open("/proc/self/exe", O_RDONLY);
+    int fd = open(s_download_file_path.c_str(), O_RDONLY);
     ASSERT_TRUE(fd >= 0);
     struct stat stat;
     ASSERT_TRUE(fstat(fd, &stat) >= 0);
@@ -830,15 +926,12 @@ TEST_F(HttpClientTest, escape_url) {
 
 TEST_F(HttpClientTest, enable_http_auth) {
     std::string origin_hostname = hostname;
-    Defer defer {[&origin_hostname]() {
-        hostname = origin_hostname;
-        config::enable_all_http_auth = false;
-    }};
+    Defer defer {[&origin_hostname]() { hostname = origin_hostname; }};
 
-    hostname = doris::global_test_http_host;
+    hostname = test_http_server_url();
 
     {
-        config::enable_all_http_auth = false;
+        test::set_config(config::enable_all_http_auth, false);
         std::string url = hostname + "/api/health";
         HttpClient client;
         auto st = client.init(url);
@@ -852,7 +945,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/health";
         HttpClient client;
         auto st = client.init(url);
@@ -868,7 +961,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/health";
         HttpClient client;
         auto st = client.init(url);
@@ -883,7 +976,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/health";
         HttpClient client;
         auto st = client.init(url);
@@ -900,7 +993,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = false;
+        test::set_config(config::enable_all_http_auth, false);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -914,7 +1007,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -929,7 +1022,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
         EXPECT_TRUE(st.msg().find("The requested URL returned error") != std::string::npos);
     }
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -944,7 +1037,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -962,7 +1055,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
 
     // valid token
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -977,7 +1070,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
 
     // invalid token
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/metrics";
         HttpClient client;
         auto st = client.init(url);
@@ -991,7 +1084,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
     }
 
     {
-        config::enable_all_http_auth = true;
+        test::set_config(config::enable_all_http_auth, true);
         std::string url = hostname + "/api/glog/adjust";
         HttpClient client;
         auto st = client.init(url);
@@ -1020,7 +1113,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
         std::cout << "endpint = " << endpoint << "\n";
 
         {
-            config::enable_all_http_auth = true;
+            test::set_config(config::enable_all_http_auth, true);
             std::string url = hostname + endpoint;
             HttpClient client;
             auto st = client.init(url);
@@ -1036,7 +1129,7 @@ TEST_F(HttpClientTest, enable_http_auth) {
         }
 
         {
-            config::enable_all_http_auth = true;
+            test::set_config(config::enable_all_http_auth, true);
             std::string url = hostname + endpoint;
             HttpClient client;
             auto st = client.init(url);
@@ -1055,9 +1148,8 @@ TEST_F(HttpClientTest, enable_http_auth) {
 }
 
 TEST_F(HttpClientTest, batch_download) {
-    char temporary_directory[] = "/tmp/doris-http-batch-XXXXXX";
-    ASSERT_NE(mkdtemp(temporary_directory), nullptr);
-    std::string root_dir(temporary_directory);
+    const doris::test::ScopedTempDirectory temporary_directory("http_batch_download");
+    std::string root_dir = temporary_directory.path().string();
     Defer cleanup([&root_dir] {
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(root_dir).ok());
     });

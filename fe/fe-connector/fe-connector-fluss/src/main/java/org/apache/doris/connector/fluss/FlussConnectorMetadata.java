@@ -17,7 +17,6 @@
 
 package org.apache.doris.connector.fluss;
 
-import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -27,6 +26,7 @@ import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
@@ -121,8 +121,8 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
     private final FlussTypeMapping.Options typeMappingOptions;
     private final Map<String, String> rawCatalogProperties;
     private final Map<String, String> lakeOverrides;
-    private final Function<Map<String, String>, Connector> lakeSiblingFactory;
-    private final Function<ConnectorTableHandle, Connector> siblingOwner;
+    private final Function<Map<String, String>, SiblingConnector> lakeSiblingFactory;
+    private final Function<ConnectorTableHandle, SiblingConnector> siblingOwner;
     private final BiConsumer<TablePath, TablePath> lakePathRecorder;
     // Metadata itself lives for one statement. Strong identity keys avoid both failure modes of a
     // WeakHashMap here: an equal sibling handle can replace the weakly held key without replacing its
@@ -132,8 +132,8 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
 
     public FlussConnectorMetadata(FlussAdminOps adminOps, FlussTypeMapping.Options typeMappingOptions,
             Map<String, String> rawCatalogProperties, Map<String, String> lakeOverrides,
-            Function<Map<String, String>, Connector> lakeSiblingFactory,
-            Function<ConnectorTableHandle, Connector> siblingOwner) {
+            Function<Map<String, String>, SiblingConnector> lakeSiblingFactory,
+            Function<ConnectorTableHandle, SiblingConnector> siblingOwner) {
         this(adminOps, typeMappingOptions, rawCatalogProperties, lakeOverrides, lakeSiblingFactory,
                 siblingOwner, (source, lake) -> {
                 });
@@ -141,8 +141,8 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
 
     public FlussConnectorMetadata(FlussAdminOps adminOps, FlussTypeMapping.Options typeMappingOptions,
             Map<String, String> rawCatalogProperties, Map<String, String> lakeOverrides,
-            Function<Map<String, String>, Connector> lakeSiblingFactory,
-            Function<ConnectorTableHandle, Connector> siblingOwner,
+            Function<Map<String, String>, SiblingConnector> lakeSiblingFactory,
+            Function<ConnectorTableHandle, SiblingConnector> siblingOwner,
             BiConsumer<TablePath, TablePath> lakePathRecorder) {
         this.adminOps = adminOps;
         this.typeMappingOptions = typeMappingOptions;
@@ -155,20 +155,10 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
 
     FlussConnectorMetadata(FlussAdminOps adminOps, FlussTypeMapping.Options typeMappingOptions,
             Map<String, String> lakeOverrides,
-            Function<Map<String, String>, Connector> lakeSiblingFactory,
-            Function<ConnectorTableHandle, Connector> siblingOwner) {
+            Function<Map<String, String>, SiblingConnector> lakeSiblingFactory,
+            Function<ConnectorTableHandle, SiblingConnector> siblingOwner) {
         this(adminOps, typeMappingOptions, Collections.emptyMap(), lakeOverrides,
                 lakeSiblingFactory, siblingOwner);
-    }
-
-    /**
-     * Forwards one call to the lake sibling's metadata. Only SPI types are touched, and neither the metadata
-     * nor any handle it produces may be cast (cross-loader {@code CCE}). {@link LakeSibling#forward} owns the
-     * classloader pin and the per-statement instance, so both are shared with the scan planner.
-     */
-    private <T> T forward(ConnectorSession session, Connector sibling,
-            Function<ConnectorMetadata, T> call) {
-        return LakeSibling.forward(session, sibling, call);
     }
 
     @Override
@@ -228,9 +218,9 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
     @Override
     public List<String> listSupportedSysTables(ConnectorSession session,
             ConnectorTableHandle baseTableHandle) {
-        Connector owner = siblingOwner.apply(baseTableHandle);
+        SiblingConnector owner = siblingOwner.apply(baseTableHandle);
         if (owner != null) {
-            return forward(session, owner, m -> m.listSupportedSysTables(session, baseTableHandle));
+            return owner.forward(session, m -> m.listSupportedSysTables(session, baseTableHandle));
         }
         FlussTableHandle flussHandle = (FlussTableHandle) baseTableHandle;
         return flussHandle.isDataLakeEnabled() && !flussHandle.isLogOnly()
@@ -255,9 +245,9 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
     @Override
     public Optional<ConnectorTableHandle> getSysTableHandle(ConnectorSession session,
             ConnectorTableHandle baseTableHandle, String sysName) {
-        Connector owner = siblingOwner.apply(baseTableHandle);
+        SiblingConnector owner = siblingOwner.apply(baseTableHandle);
         if (owner != null) {
-            return forward(session, owner, m -> m.getSysTableHandle(session, baseTableHandle, sysName));
+            return owner.forward(session, m -> m.getSysTableHandle(session, baseTableHandle, sysName));
         }
         boolean lake = LAKE_SYS_TABLE.equals(sysName);
         if (!lake && !LOG_SYS_TABLE.equals(sysName)) {
@@ -292,9 +282,9 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
                 session, flussHandle.toTablePath(),
                 () -> adminOps.getReadableLakeSnapshot(flussHandle.toTablePath()));
 
-        Connector sibling = lakeSiblingFactory.apply(PaimonSiblingProperties.synthesize(
+        SiblingConnector sibling = lakeSiblingFactory.apply(PaimonSiblingProperties.synthesize(
                 rawCatalogProperties, flussHandle.getProperties(), lakeOverrides));
-        Optional<ConnectorTableHandle> lakeHandle = forward(session, sibling, m -> m.getTableHandle(
+        Optional<ConnectorTableHandle> lakeHandle = sibling.forward(session, m -> m.getTableHandle(
                 session, flussHandle.getLakeDatabaseName(), flussHandle.getLakeTableName()));
         if (!lakeHandle.isPresent()) {
             // The lake table is created by the tiering service on its first commit, so "not there" means
@@ -308,7 +298,7 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
         ConnectorMvccSnapshot pin;
         if (snapshot.isPresent()) {
             LakeSnapshot readable = snapshot.get();
-            pin = forward(session, sibling,
+            pin = sibling.forward(session,
                     m -> m.resolveTimeTravel(session, lakeHandle.get(), ConnectorTimeTravelSpec
                             .snapshotId(String.valueOf(readable.getSnapshotId()))))
                     .orElseThrow(() -> new DorisConnectorException("Fluss reports readable lake snapshot "
@@ -319,17 +309,17 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
             // before Fluss publishes its first readable boundary. Ask the sibling to fence its own latest
             // state; Paimon represents a genuinely empty table with snapshot -1, which keeps it empty even
             // if the first commit lands while this statement is still being planned.
-            pin = forward(session, sibling,
+            pin = sibling.forward(session,
                     m -> m.beginQuerySnapshot(session, lakeHandle.get())).orElse(null);
         }
         ConnectorTableHandle pinnedHandle = pin == null
                 ? lakeHandle.get()
-                : forward(session, sibling, m -> m.applySnapshot(session, lakeHandle.get(), pin));
+                : sibling.forward(session, m -> m.applySnapshot(session, lakeHandle.get(), pin));
 
         // From here on this handle travels back through the engine and returns to the guards below, which
         // route it by asking the sibling whether it is its own. Checked once, here, where a failure still
         // has a cause attached to it.
-        pinnedHandle = LakeSibling.requireOwned(sibling, pinnedHandle);
+        pinnedHandle = sibling.requireOwned(pinnedHandle);
         if (pin != null) {
             lakePins.put(pinnedHandle, pin);
         }
@@ -359,9 +349,9 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
     @Override
     public boolean isPartitionValuesSysTable(ConnectorSession session,
             ConnectorTableHandle baseTableHandle, String sysName) {
-        Connector owner = siblingOwner.apply(baseTableHandle);
+        SiblingConnector owner = siblingOwner.apply(baseTableHandle);
         if (owner != null) {
-            return forward(session, owner,
+            return owner.forward(session,
                     m -> m.isPartitionValuesSysTable(session, baseTableHandle, sysName));
         }
         // The lake table is a real data table served by the paimon sibling, not the generic
@@ -382,12 +372,12 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle handle) {
-        Connector owner = siblingOwner.apply(handle);
+        SiblingConnector owner = siblingOwner.apply(handle);
         if (owner != null) {
             // tbl$lake: the sibling states the schema, this side states what the sibling cannot know —
             // that fe-core may prune this system table's nested columns.
             ConnectorMvccSnapshot pin = lakePins.get(handle);
-            return withSysTableCapabilities(forward(session, owner,
+            return withSysTableCapabilities(owner.forward(session,
                     m -> pin == null
                             ? m.getTableSchema(session, handle)
                             : m.getTableSchema(session, handle, pin)));
@@ -424,10 +414,10 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
     @Override
     public Map<String, ConnectorColumnHandle> getColumnHandles(
             ConnectorSession session, ConnectorTableHandle handle) {
-        Connector owner = siblingOwner.apply(handle);
+        SiblingConnector owner = siblingOwner.apply(handle);
         if (owner != null) {
             ConnectorMvccSnapshot pin = lakePins.get(handle);
-            return forward(session, owner,
+            return owner.forward(session,
                     m -> pin == null
                             ? m.getColumnHandles(session, handle)
                             : m.getColumnHandles(session, handle, pin));
@@ -449,9 +439,9 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public List<String> listPartitionNames(ConnectorSession session, ConnectorTableHandle handle) {
-        Connector owner = siblingOwner.apply(handle);
+        SiblingConnector owner = siblingOwner.apply(handle);
         if (owner != null) {
-            return forward(session, owner, m -> m.listPartitionNames(session, handle));
+            return owner.forward(session, m -> m.listPartitionNames(session, handle));
         }
         List<ConnectorPartitionInfo> partitions = listPartitions(session, handle, Optional.empty());
         List<String> names = new ArrayList<>(partitions.size());
@@ -476,9 +466,9 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
     @Override
     public List<ConnectorPartitionInfo> listPartitions(ConnectorSession session,
             ConnectorTableHandle handle, Optional<ConnectorExpression> filter) {
-        Connector owner = siblingOwner.apply(handle);
+        SiblingConnector owner = siblingOwner.apply(handle);
         if (owner != null) {
-            return forward(session, owner, m -> m.listPartitions(session, handle, filter));
+            return owner.forward(session, m -> m.listPartitions(session, handle, filter));
         }
         FlussTableHandle flussHandle = (FlussTableHandle) handle;
         List<String> partitionKeys = flussHandle.getPartitionKeys();
@@ -492,7 +482,9 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
         // name makes every partition of this table unreadable, whether it has any yet or not.
         rejectUnreadablePartitionColumns(flussHandle, partitionKeys);
 
-        List<PartitionInfo> flussPartitions = adminOps.listPartitionInfos(flussHandle.toTablePath());
+        // Only reuse within this metadata scope; an earlier statement's list could omit a new partition
+        // and make pruning return no rows before the scan planner gets a chance to list live metadata.
+        List<PartitionInfo> flussPartitions = adminOps.listPartitionInfosForPruning(flussHandle.toTablePath());
         List<ConnectorPartitionInfo> result = new ArrayList<>(flussPartitions.size());
         for (PartitionInfo partition : flussPartitions) {
             FlussScanRange.Partition resolved = FlussPartitions.toScanPartition(
@@ -557,9 +549,9 @@ public class FlussConnectorMetadata implements ConnectorMetadata {
     @Override
     public Optional<ConnectorTableStatistics> getTableStatistics(
             ConnectorSession session, ConnectorTableHandle handle) {
-        Connector owner = siblingOwner.apply(handle);
+        SiblingConnector owner = siblingOwner.apply(handle);
         if (owner != null) {
-            return forward(session, owner, m -> m.getTableStatistics(session, handle));
+            return owner.forward(session, m -> m.getTableStatistics(session, handle));
         }
         FlussTableHandle flussHandle = (FlussTableHandle) handle;
         if (flussHandle.isLogOnly()) {

@@ -27,6 +27,7 @@
 #include "storage/index/ann/ann_search_params.h"
 #include "storage/index/ann/faiss_ann_index.h"
 #include "storage/index/ann/vector_search_utils.h"
+#include "testutil/test_config.h"
 
 using namespace doris::vector_search_utils;
 
@@ -64,6 +65,10 @@ protected:
     std::shared_ptr<MockIndexFileReader> _mock_index_file_reader;
     std::shared_ptr<AnnIndexReader> _ann_reader;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnIndexIteratorTest) {
+    doris::declare_vector_search_test_config();
+}
 
 TEST_F(AnnIndexIteratorTest, TestConstructor) {
     auto iterator = std::make_unique<AnnIndexIterator>(_ann_reader);

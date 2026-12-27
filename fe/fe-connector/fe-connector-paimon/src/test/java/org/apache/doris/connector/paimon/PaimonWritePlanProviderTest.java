@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorWriteDistribution;
+import org.apache.doris.thrift.TPaimonWriteMode;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.fs.Path;
@@ -44,9 +45,83 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.stream.Collectors;
 
 public class PaimonWritePlanProviderTest {
+
+    @Test
+    public void rustSelectionSupportsInsertAndOverwriteButNotChangelog() {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new Path("file:/tmp/rust-write-selection"), new TableSchema(0,
+                        Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                        0, Collections.emptyList(), Collections.singletonList("id"),
+                        Collections.singletonMap("bucket", "2"), ""));
+        ConnectorSession enabled = new PropertySession(Collections.emptyMap());
+        List<String> columns = Collections.singletonList("id");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertTrue(PaimonWritePlanProvider.rustWriterFallbackReason(
+                    enabled, table, columns, Collections.emptyMap(), mode, List.of()).isEmpty());
+        }
+        Assertions.assertEquals(Optional.of("changelog_write"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.CHANGELOG, List.of()));
+        Assertions.assertEquals(Optional.of("rust_writer_disabled"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                new PropertySession(Collections.singletonMap("enable_paimon_rust_writer", "false")),
+                table, columns, Collections.emptyMap(), TPaimonWriteMode.OVERWRITE, List.of()));
+        table.options().put("changelog-producer", "input");
+        Assertions.assertEquals(Optional.of("automatic_compaction"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
+        table.options().put("write-only", "true");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertTrue(PaimonWritePlanProvider.rustWriterFallbackReason(
+                    enabled, table, columns, Collections.emptyMap(), mode, List.of()).isEmpty());
+        }
+        Assertions.assertEquals(Optional.of("changelog_write"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.CHANGELOG, List.of()));
+        table.options().put("changelog-file.format", "orc");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
+        table.options().remove("changelog-file.format");
+        table.options().put("changelog-producer", "lookup");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
+        table.options().remove("changelog-producer");
+        table.options().put("merge-engine", "first-row");
+        Assertions.assertEquals(Optional.of("first_row_requires_compaction"),
+                PaimonWritePlanProvider.rustWriterFallbackReason(
+                        enabled, table, columns, Collections.emptyMap(), TPaimonWriteMode.APPEND, List.of()));
+    }
+
+    @Test
+    public void jindoImplementationIsSharedByOssAndOssHdfs() {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new Path("oss://bucket/warehouse/events"),
+                new TableSchema(0, Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT())),
+                        0, Collections.emptyList(), Collections.emptyList(),
+                        Collections.singletonMap("bucket", "-1"), ""));
+        PropertySession session = new PropertySession(Collections.emptyMap());
+        List<String> columns = Collections.singletonList("id");
+        Map<String, String> storage = new HashMap<>();
+        storage.put("fs.oss.accessKeyId", "example");
+        storage.put("fs.oss.accessKeySecret", "example");
+        storage.put("fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
+        storage.put("fs.oss.endpoint", "oss-cn-shanghai.aliyuncs.com");
+        for (TPaimonWriteMode mode : Arrays.asList(TPaimonWriteMode.APPEND, TPaimonWriteMode.OVERWRITE)) {
+            Assertions.assertEquals(Optional.empty(), PaimonWritePlanProvider.rustWriterFallbackReason(
+                    session, table, columns, storage, mode, List.of("OSS")));
+        }
+        storage.put("fs.oss.endpoint", "custom.example.org");
+        Assertions.assertEquals(Optional.empty(), PaimonWritePlanProvider.rustWriterFallbackReason(
+                session, table, columns, storage, TPaimonWriteMode.APPEND, List.of("OSS")));
+        Assertions.assertEquals(Optional.of("oss_hdfs"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                session, table, columns, storage, TPaimonWriteMode.APPEND, List.of("OSS_HDFS")));
+        // A DLS endpoint identifies OSS-HDFS even without an explicit catalog flag.
+        storage.put("fs.oss.endpoint", "cn-shanghai.oss-dls.aliyuncs.com");
+        Assertions.assertEquals(Optional.of("oss_hdfs"), PaimonWritePlanProvider.rustWriterFallbackReason(
+                session, table, columns, storage, TPaimonWriteMode.APPEND, List.of()));
+    }
 
     @Test
     public void charPaddingFollowsTheSessionVariableAndDefaultsToOn() {
@@ -289,25 +364,28 @@ public class PaimonWritePlanProviderTest {
     }
 
     @Test
-    public void charRouteFieldsThatTheWriterLeavesUnpaddedAreRoutedNatively() {
-        // ORC pads every CHAR value it writes, so the writer pads only the partition values of a table that writes
-        // ORC files, and it never pads the table's rowkind.field. BE hashes the bytes the writer writes for such a
-        // field, so the table keeps its parallel bucket writers while padding is on. MUTATION: falling back for
-        // every CHAR routing field while padding is on, or ignoring file.format.per.level, or the rowkind.field
-        // -> red; routing the CHAR partition field of an ORC table natively -> red.
+    public void charRouteFieldsOfOrcTablesFallBackToSingleWriterButTheRowKindFieldIsRoutedNatively() {
+        // The writer pads the CHAR values of a table that writes ORC files as it pads those of any table, so that
+        // Doris writes the padded keys Spark and Flink write, and its UPDATE and DELETE rows reach them. Such a
+        // routing field falls back to a single writer, whether file.format or file.format.per.level names ORC.
+        // The writer never pads the table's rowkind.field, so BE routes that one natively. MUTATION: routing the
+        // CHAR bucket key or partition field of an ORC table natively, or falling back for the rowkind.field -> red.
         List<DataField> charKey = Arrays.asList(
                 new DataField(0, "c", DataTypes.CHAR(3).notNull()),
                 new DataField(1, "v", DataTypes.INT()));
         Map<String, String> orc = new HashMap<>();
         orc.put(CoreOptions.BUCKET.key(), "4");
         orc.put(CoreOptions.FILE_FORMAT.key(), "orc");
+        Assertions.assertEquals(ConnectorWriteDistribution.Mode.GATHER, writeDistribution(charKey,
+                Collections.emptyList(), Collections.singletonList("c"), orc, BucketMode.HASH_FIXED, true).getMode());
         Assertions.assertEquals("paimon_fixed_bucket", writeDistribution(charKey, Collections.emptyList(),
-                Collections.singletonList("c"), orc, BucketMode.HASH_FIXED, true).getPartitionFunction());
+                Collections.singletonList("c"), orc, BucketMode.HASH_FIXED, false).getPartitionFunction());
         Map<String, String> orcAtALevel = new HashMap<>();
         orcAtALevel.put(CoreOptions.BUCKET.key(), "4");
         orcAtALevel.put(CoreOptions.FILE_FORMAT_PER_LEVEL.key(), "5:orc");
-        Assertions.assertEquals("paimon_fixed_bucket", writeDistribution(charKey, Collections.emptyList(),
-                Collections.singletonList("c"), orcAtALevel, BucketMode.HASH_FIXED, true).getPartitionFunction());
+        Assertions.assertEquals(ConnectorWriteDistribution.Mode.GATHER, writeDistribution(charKey,
+                Collections.emptyList(), Collections.singletonList("c"), orcAtALevel, BucketMode.HASH_FIXED, true)
+                .getMode());
 
         // A table partitioned by a CHAR field and bucketed by id.
         List<DataField> charPartition = Arrays.asList(

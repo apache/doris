@@ -109,7 +109,8 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             array(TIMESTAMP '0000-01-01 00:00:00.000001+00:00', CAST(NULL AS TIMESTAMP))),
         (2, TIMESTAMP '9999-12-31 23:59:59.999999+00:00', CAST(NULL AS ARRAY<TIMESTAMP>))"""
     def savedZone = sql("SELECT @@time_zone")[0][0]
-    def savedScannerV2 = sql("SHOW VARIABLES LIKE 'enable_file_scanner_v2'")[0][1]
+    // Read the deprecated option by its stable name; SHOW VARIABLES prefixes its display name.
+    def savedScannerV2 = sql("SELECT @@enable_file_scanner_v2")[0][0]
     def savedForceJni = sql("SHOW VARIABLES LIKE 'force_jni_scanner'")[0][1]
     try {
         sql "SET time_zone='UTC'"
@@ -130,18 +131,27 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
     try {
         sql "SET time_zone = 'UTC'"
         sql """INSERT INTO timestamp_gap_overwrite VALUES
-            (1, '2021-03-14 07:00:00.123456+00:00', 'a'),
+            (1, '2021-03-14 07:00:00+00:00', 'a'),
             (2, '2021-03-14 07:30:00.123456+00:00', 'a'),
-            (3, '2021-03-14 07:00:00.123456+00:00', 'b')"""
+            (3, '2021-03-14 07:30:00.123456+00:00', 'b')"""
         sql "SET time_zone = 'America/New_York'"
-        // A skipped civil time must select the same UTC partition for overwrite and file creation.
+        // The gap moves 02:30 to 03:30-04:00, or 07:30 UTC. Keep all six fractional digits.
+        // Full static overwrite replaces row 2. Row 1 has another time; row 3 has another region.
         sql """INSERT OVERWRITE TABLE timestamp_gap_overwrite
             PARTITION(event_time='2021-03-14 02:30:00.123456', region='a') SELECT 10"""
-        qt_gap_full_static """SELECT id, unix_timestamp(event_time), region
+        // String comparison checks the fraction without the tolerance used for decimal results.
+        qt_gap_full_static """SELECT id, CAST(unix_timestamp(event_time) AS STRING), region
             FROM timestamp_gap_overwrite ORDER BY id"""
+        // Round .1234556 to .123456 before the gap shift. Replace both regions at 07:30 UTC.
+        // Row 1 must remain.
         sql """INSERT OVERWRITE TABLE timestamp_gap_overwrite
-            PARTITION(event_time='2021-03-14 02:30:00.123456') SELECT 20, 'c'"""
-        qt_gap_hybrid """SELECT id, unix_timestamp(event_time), region
+            PARTITION(event_time='2021-03-14 02:30:00.1234556') SELECT 20, 'c'"""
+        qt_gap_hybrid """SELECT id, CAST(unix_timestamp(event_time) AS STRING), region
+            FROM timestamp_gap_overwrite ORDER BY id"""
+        // Rounding reaches 03:00, outside the gap. Replace row 1 at 07:00 UTC; keep row 20.
+        sql """INSERT OVERWRITE TABLE timestamp_gap_overwrite
+            PARTITION(event_time='2021-03-14 02:59:59.9999996', region='a') SELECT 30"""
+        qt_gap_round_to_end """SELECT id, CAST(unix_timestamp(event_time) AS STRING), region
             FROM timestamp_gap_overwrite ORDER BY id"""
         spark_iceberg "REFRESH TABLE demo.${db1}.timestamp_gap_overwrite"
         assertSparkDorisResultEquals(spark_iceberg("""SELECT id, region
@@ -1097,7 +1107,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (category='food')
             SELECT 10, 'Eve'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1130,7 +1140,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (description='hello')
             SELECT 10, 'Eve'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1163,7 +1173,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (ts='2025-01-25 10:00:00')
             SELECT 10, 'Eve'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1196,7 +1206,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (event_date='2024-06-15')
             SELECT 10, 'Eve'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1229,7 +1239,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (event_date='2025-01-15')
             SELECT 10, 'Eve'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1262,7 +1272,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (ts='2025-01-25 10:00:00')
             SELECT 10, 'Eve'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1297,7 +1307,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (id=1)
             SELECT 'Eve', 'bj'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1330,7 +1340,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (amount=100)
             SELECT 10, 'Eve'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1363,7 +1373,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (user_id=1001)
             SELECT 10, 'Eve'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1404,7 +1414,7 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             PARTITION (ts='2025-01-25 10:00:00')
             SELECT 10, 'Eve', 'bj'
         """
-        exception "Unknown partition column"
+        exception "Cannot use static partition syntax for non-identity partition field"
     }
     // Using correct partition field name should trigger non-identity error
     test {
@@ -1414,5 +1424,47 @@ suite("test_iceberg_static_partition_overwrite", "p0,external") {
             SELECT 10, 'Eve', 'bj'
         """
         exception "Cannot use static partition syntax for non-identity partition field"
+    }
+
+    // ============================================================================
+    // Test Case 39: An identity partition field renamed away from its source column
+    // ============================================================================
+
+    // ADD PARTITION KEY id AS id_identity keeps the identity transform on column id but names the partition
+    // field id_identity. Such a partition is written by its SOURCE column - the identifier Spark resolves for a
+    // static PARTITION clause and the one SHOW CREATE TABLE renders - while the field name is not a table column.
+    String tb_renamed = db1 + "_renamed_identity"
+    sql """ DROP TABLE IF EXISTS ${tb_renamed} """
+    sql """
+        CREATE TABLE ${tb_renamed} (
+            id BIGINT,
+            value STRING,
+            metric INT
+        ) ENGINE=iceberg
+    """
+    sql """ ALTER TABLE ${tb_renamed} ADD PARTITION KEY id AS id_identity """
+    sql """ INSERT INTO ${tb_renamed} VALUES (1, 'a', 1), (2, 'b', 2) """
+
+    // Only the id=2 partition is replaced, and the literal is materialized into the row's id column (an identity
+    // partition value must equal the column value, otherwise the data file contradicts its own partition).
+    sql """
+        INSERT OVERWRITE TABLE ${tb_renamed}
+        PARTITION (id = 2) (value, metric) VALUES ('b2', 22)
+    """
+    order_qt_renamed_static_source_column """ SELECT id, value, metric FROM ${tb_renamed} ORDER BY id """
+    def renamedRows = sql("SELECT id, value, metric FROM ${tb_renamed} ORDER BY id")
+    spark_iceberg "REFRESH TABLE demo.${db1}.${tb_renamed}"
+    assertSparkDorisResultEquals(spark_iceberg("""
+        SELECT id, value, metric FROM demo.${db1}.${tb_renamed} ORDER BY id
+    """), renamedRows)
+
+    // The partition FIELD name is not a table column: report it with the source column to use instead, rather than
+    // the previous "PARTITION names a column the binder then cannot find" contradiction.
+    test {
+        sql """
+            INSERT OVERWRITE TABLE ${tb_renamed}
+            PARTITION (id_identity = 2) (value, metric) VALUES ('b3', 33)
+        """
+        exception "is a partition field name, not a table column"
     }
 }

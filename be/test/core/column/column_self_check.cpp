@@ -31,6 +31,7 @@
 #include "exprs/function/simple_function_factory.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -39,13 +40,13 @@ namespace {
 class ScopedMemAllocFaultInjection {
 public:
     ScopedMemAllocFaultInjection() : _old_probability(config::mem_alloc_fault_probability) {
-        config::mem_alloc_fault_probability = 1.0;
+        test::set_config(config::mem_alloc_fault_probability, 1.0);
         ++enable_thread_catch_bad_alloc;
     }
 
     ~ScopedMemAllocFaultInjection() {
         --enable_thread_catch_bad_alloc;
-        config::mem_alloc_fault_probability = _old_probability;
+        test::set_config(config::mem_alloc_fault_probability, _old_probability);
     }
 
     ScopedMemAllocFaultInjection(const ScopedMemAllocFaultInjection&) = delete;

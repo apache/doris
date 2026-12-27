@@ -21,6 +21,7 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.URI;
@@ -50,6 +51,7 @@ import org.apache.doris.utframe.TestWithFeService;
 import org.apache.doris.utframe.UtFrameUtils;
 
 import com.google.common.collect.ImmutableList;
+import com.sun.net.httpserver.HttpServer;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import io.grpc.stub.StreamObserver;
@@ -62,8 +64,10 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.net.InetSocketAddress;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 /*
@@ -164,6 +168,7 @@ public class CreateFunctionTest extends TestWithFeService {
                 + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', 'runtime_version'='3.10.2');";
         createFunction(defaultVolatileSql, ctx);
         Assertions.assertEquals(FunctionVolatility.VOLATILE, findFunction(db, "py_default").getVolatility());
+        Assertions.assertEquals(3, findFunction(db, "py_default").getPoolSize());
 
         String defaultImmutableUdafSql = "create aggregate function db1.py_agg_default(int) returns int "
                 + "properties('type'='PYTHON_UDF', 'symbol'='Agg', 'runtime_version'='3.10.2');";
@@ -175,6 +180,128 @@ public class CreateFunctionTest extends TestWithFeService {
                 + "'volatility'='stable');";
         createFunction(stableUdtfSql, ctx);
         Assertions.assertEquals(FunctionVolatility.STABLE, findFunction(db, "py_table_stable").getVolatility());
+    }
+
+    @Test
+    public void testPoolSize() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database python_pool_db;");
+        dorisAssert = new DorisAssert(ctx);
+        dorisAssert.useDatabase("python_pool_db");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("python_pool_db");
+        for (String kind : new String[]{"", "aggregate ", "tables "}) {
+            String ret = kind.equals("tables ") ? "array<int>" : "int";
+            for (int requested : new int[]{3, 10000}) {
+                String name = (kind.isEmpty() ? "scalar_fn" : kind.trim() + "_fn") + requested;
+                createFunction("create " + kind + "function python_pool_db." + name
+                        + "(int) returns " + ret + " properties('type'='PYTHON_UDF', "
+                        + "'symbol'='evaluate', 'runtime_version'='3.10.2', 'pool_size'='" + requested + "');", ctx);
+                Function fn = findFunction(db, name);
+                Assertions.assertEquals(requested, fn.getPoolSize());
+                Assertions.assertTrue(FunctionToSqlConverter.toSql(fn, false)
+                        .contains("\"POOL_SIZE\"=\"" + requested + "\""));
+            }
+        }
+        for (String invalid : new String[]{"0", "-1", "abc", "1.5", "2147483648"}) {
+            assertCreateFunctionAnalysisException(ctx,
+                    "create function python_pool_db.invalid_fn(int) returns int "
+                    + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                    + "'runtime_version'='3.10.2', 'pool_size'='" + invalid + "');",
+                    "pool_size must be a positive integer");
+        }
+    }
+
+    @Test
+    public void testJavaUdfRejectsPoolSize() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database java_pool_db;");
+        createFunction("create function java_pool_db.java_default(timestamp_ns) returns timestamp_ns "
+                + "properties('type'='JAVA_UDF', 'symbol'='org.apache.doris.catalog.TimestampNsUdf');", ctx);
+        assertCreateFunctionAnalysisException(ctx,
+                "create function java_pool_db.java_pool(timestamp_ns) returns timestamp_ns "
+                        + "properties('type'='JAVA_UDF', 'symbol'='org.apache.doris.catalog.TimestampNsUdf', "
+                        + "'pool_size'='3');",
+                "pool_size property only supports PYTHON_UDF");
+        assertCreateFunctionAnalysisException(ctx,
+                "create function java_pool_db.rpc_pool(int) returns int "
+                        + "properties('type'='RPC', 'object_file'='127.0.0.1:9000', "
+                        + "'symbol'='add_int', 'pool_size'='3');",
+                "pool_size property only supports PYTHON_UDF");
+    }
+
+    @Test
+    public void testAutoSuspend() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database python_auto_suspend_db;");
+        Database db = Env.getCurrentInternalCatalog().getDbOrAnalysisException("python_auto_suspend_db");
+        for (String kind : new String[]{"", "aggregate ", "tables "}) {
+            String prefix = kind.isEmpty() ? "scalar" : kind.trim();
+            String ret = kind.equals("tables ") ? "array<int>" : "int";
+            String definition = "(int) returns " + ret + " properties('type'='PYTHON_UDF', "
+                    + "'symbol'='evaluate', 'runtime_version'='3.10.2'";
+            createFunction("create " + kind + "function python_auto_suspend_db." + prefix + "_default"
+                    + definition + ");", ctx);
+            assertAutoSuspendMetadata(findFunction(db, prefix + "_default"), 14400);
+            if (kind.equals("tables ")) {
+                assertAutoSuspendMetadata(findFunction(db, prefix + "_default_outer"), 14400);
+            }
+            long[] values = kind.isEmpty() ? new long[]{-1, 0, 30, 14400, Long.MAX_VALUE} : new long[]{30};
+            for (int i = 0; i < values.length; i++) {
+                String name = prefix + "_explicit_" + i;
+                createFunction("create " + kind + "function python_auto_suspend_db." + name
+                        + definition + ", 'auto_suspend'='" + values[i] + "');", ctx);
+                assertAutoSuspendMetadata(findFunction(db, name), values[i]);
+                if (kind.equals("tables ")) {
+                    assertAutoSuspendMetadata(findFunction(db, name + "_outer"), values[i]);
+                }
+            }
+        }
+    }
+
+    private void assertAutoSuspendMetadata(Function fn, long expected) {
+        Assertions.assertEquals(expected, fn.getAutoSuspend());
+        Assertions.assertTrue(FunctionToSqlConverter.toSql(fn, false)
+                .contains("\"AUTO_SUSPEND\"=\"" + expected + "\""));
+        Assertions.assertEquals(expected, FunctionToThriftConverter.toThrift(
+                fn, fn.getReturnType(), fn.getArgs(), new Boolean[]{true}).getAutoSuspend());
+    }
+
+    @Test
+    public void testJavaUdfRejectsAutoSuspend() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database java_auto_suspend_db;");
+        createFunction("create function java_auto_suspend_db.java_default(timestamp_ns) returns timestamp_ns "
+                + "properties('type'='JAVA_UDF', 'symbol'='org.apache.doris.catalog.TimestampNsUdf');", ctx);
+        assertCreateFunctionAnalysisException(ctx,
+                "create function java_auto_suspend_db.java_auto_suspend(timestamp_ns) returns timestamp_ns "
+                        + "properties('type'='JAVA_UDF', 'symbol'='org.apache.doris.catalog.TimestampNsUdf', "
+                        + "'auto_suspend'='0');",
+                "auto_suspend property only supports PYTHON_UDF");
+        assertCreateFunctionAnalysisException(ctx,
+                "create function java_auto_suspend_db.rpc_auto_suspend(int) returns int "
+                        + "properties('type'='RPC', 'object_file'='127.0.0.1:9000', "
+                        + "'symbol'='add_int', 'auto_suspend'='0');",
+                "auto_suspend property only supports PYTHON_UDF");
+    }
+
+    @Test
+    public void testAutoSuspendRejectsInvalidValues() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database invalid_auto_suspend_db;");
+        for (String invalid : new String[]{"abc", "1.5", "9223372036854775808", "-9223372036854775809"}) {
+            assertCreateFunctionAnalysisException(ctx,
+                    "create function invalid_auto_suspend_db.invalid_fn(int) returns int "
+                            + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                            + "'runtime_version'='3.10.2', 'auto_suspend'='" + invalid + "');",
+                    "auto_suspend must be an integer number of seconds");
+        }
+        for (String invalid : new String[]{"-2", Long.toString(Long.MIN_VALUE)}) {
+            assertCreateFunctionAnalysisException(ctx,
+                    "create function invalid_auto_suspend_db.invalid_fn(int) returns int "
+                            + "properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                            + "'runtime_version'='3.10.2', 'auto_suspend'='" + invalid + "');",
+                    "auto_suspend must be -1 or a non-negative integer");
+        }
     }
 
     @Test
@@ -210,6 +337,60 @@ public class CreateFunctionTest extends TestWithFeService {
                 + "returns array<bitmap> properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
                 + "'runtime_version'='3.10.2');",
                 "ARRAY unsupported sub-type: bitmap");
+    }
+
+    @Test
+    public void testCreatePythonFunctionsRejectFileSignatures() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database py_file_type_db;");
+        ctx.setDatabase("py_file_type_db");
+        String properties = " properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                + "'runtime_version'='3.10.2');";
+        int index = 0;
+        for (String kind : ImmutableList.of("function", "aggregate function", "tables function")) {
+            for (String fileType : ImmutableList.of("file", "array<file>", "map<string,file>",
+                    "struct<f:file>", "array<struct<f:file>>")) {
+                String returnType = kind.equals("tables function") ? "array<int>" : "int";
+                String argumentName = "file_arg_" + index++;
+                assertCreateFunctionAnalysisException(ctx,
+                        "create " + kind + " py_file_type_db." + argumentName + "(" + fileType
+                                + ") returns " + returnType + properties,
+                        "PYTHON_UDF does not support argument 1");
+                String outputType = kind.equals("tables function") ? "array<" + fileType + ">" : fileType;
+                String returnName = "file_return_" + index++;
+                assertCreateFunctionAnalysisException(ctx,
+                        "create " + kind + " py_file_type_db." + returnName + "(int) returns "
+                                + outputType + properties,
+                        "PYTHON_UDF does not support return");
+            }
+        }
+        for (String fileType : ImmutableList.of("file", "array<file>", "map<string,file>", "struct<f:file>")) {
+            String name = "file_state_" + index++;
+            assertCreateFunctionAnalysisException(ctx,
+                    "create aggregate function py_file_type_db." + name
+                            + "(int) returns int intermediate " + fileType + properties,
+                    "PYTHON_UDF does not support intermediate");
+        }
+    }
+
+    @Test
+    public void testCreatePythonFunctionsStillAcceptOrdinaryTypes() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database py_normal_type_db;");
+        ctx.setDatabase("py_normal_type_db");
+        int index = 0;
+        for (String kind : ImmutableList.of("function", "aggregate function", "tables function")) {
+            for (String type : ImmutableList.of("int", "string", "array<int>", "map<string,int>",
+                    "struct<v:int,s:string>")) {
+                String outputType = kind.equals("tables function") ? "array<" + type + ">" : type;
+                String name = "ordinary_" + index++;
+                createFunction("create " + kind + " py_normal_type_db." + name + "(" + type + ") returns "
+                        + outputType + " properties('type'='PYTHON_UDF', 'symbol'='evaluate', "
+                        + "'runtime_version'='3.10.2');", ctx);
+                Assertions.assertNotNull(findFunction(
+                        Env.getCurrentInternalCatalog().getDbNullable("py_normal_type_db"), name));
+            }
+        }
     }
 
     @Test
@@ -573,6 +754,49 @@ public class CreateFunctionTest extends TestWithFeService {
         Assertions.assertTrue(containsIgnoreCase(dorisAssert.query(queryStr).explainQuery(),
                 "concat(left(CAST(CAST(k1 as BIGINT) AS VARCHAR(65533)), 3), '****',"
                         + " right(CAST(CAST(k1 AS BIGINT) AS VARCHAR(65533)), 4))"));
+    }
+
+    @Test
+    public void testDisabledUdfDoesNotFetchFile() throws Exception {
+        ConnectContext ctx = UtFrameUtils.createDefaultCtx();
+        createDatabase(ctx, "create database disabled_udf_db;");
+
+        AtomicInteger requestCount = new AtomicInteger(0);
+        HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        server.createContext("/", exchange -> {
+            requestCount.incrementAndGet();
+            exchange.sendResponseHeaders(404, -1);
+            exchange.close();
+        });
+        server.start();
+
+        boolean oldRunningUnitTest = FeConstants.runningUnitTest;
+        boolean oldEnableJavaUdf = Config.enable_java_udf;
+        boolean oldEnablePythonUdf = Config.enable_python_udf;
+        try {
+            FeConstants.runningUnitTest = false;
+            String url = "http://127.0.0.1:" + server.getAddress().getPort() + "/test.jar";
+
+            Config.enable_java_udf = false;
+            assertCreateFunctionAnalysisException(ctx,
+                    "create function disabled_udf_db.java_disabled(int) returns int properties("
+                            + "'symbol'='evaluate', 'file'='" + url + "');",
+                    "java_udf has been disabled.");
+            Assertions.assertEquals(0, requestCount.get());
+
+            Config.enable_python_udf = false;
+            assertCreateFunctionAnalysisException(ctx,
+                    "create function disabled_udf_db.python_disabled(int) returns int properties("
+                            + "'type'='PYTHON_UDF', 'symbol'='evaluate', 'runtime_version'='3.10.2', "
+                            + "'file'='" + url + "');",
+                    "python_udf has been disabled.");
+            Assertions.assertEquals(0, requestCount.get());
+        } finally {
+            FeConstants.runningUnitTest = oldRunningUnitTest;
+            Config.enable_java_udf = oldEnableJavaUdf;
+            Config.enable_python_udf = oldEnablePythonUdf;
+            server.stop(0);
+        }
     }
 
     private void testFunctionQuery(ConnectContext ctx, String queryStr, Boolean isStringLiteral) throws Exception {

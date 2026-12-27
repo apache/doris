@@ -20,7 +20,7 @@ import org.awaitility.Awaitility
 import static java.util.concurrent.TimeUnit.MINUTES;
 import static java.util.concurrent.TimeUnit.SECONDS;
 
-suite("test_export_variant_10k_columns", "p0") {
+suite("test_export_variant_10k_columns", "p2") {
     // open nereids
     sql """ set enable_nereids_planner=true """
     sql """ set enable_fallback_to_original_planner=false """

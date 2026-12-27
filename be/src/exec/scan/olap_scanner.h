@@ -47,6 +47,9 @@ struct OlapScanRange;
 class RuntimeProfile;
 class RuntimeState;
 class TPaloScanRange;
+class TOlapScanNode;
+class ReadSchema;
+class SlotDescriptor;
 class ScanLocalStateBase;
 struct FilterPredicates;
 #ifndef NDEBUG
@@ -59,6 +62,7 @@ struct IOContext;
 } // namespace io
 
 class Block;
+class TabletCollectionStatistics;
 
 io::IOContext build_score_runtime_collection_io_context(RuntimeState* state, ReaderType reader_type,
                                                         int64_t expiration_time,
@@ -78,12 +82,15 @@ public:
         io::FileCacheStatistics initial_file_cache_stats;
         int64_t limit;
         bool aggregation;
-        bool read_row_binlog = false;
-        TBinlogScanType::type binlog_scan_type = TBinlogScanType::NONE;
+        bool read_changelog = false;
+        TChangelogScanType::type changelog_scan_type = TChangelogScanType::NONE;
         int32_t bucket_seq = 0;
         int32_t bucket_num = 0;
         std::optional<int64_t> start_tso;
         std::optional<int64_t> end_tso;
+        // Set when the tablet is split across several scanners, so that they all score with
+        // statistics of the entire tablet instead of only the rowsets each one reads.
+        std::shared_ptr<TabletCollectionStatistics> tablet_collection_statistics;
     };
 
     OlapScanner(ScanLocalStateBase* parent, Params&& params);
@@ -114,6 +121,11 @@ private:
 
     [[nodiscard]] Status _init_tso_predicates();
     [[nodiscard]] Status _init_read_schema();
+    static Status _init_changelog_read_mappings(const TOlapScanNode& scan_node,
+                                                const std::vector<SlotDescriptor*>& slots,
+                                                const TabletSchema& tablet_schema,
+                                                TChangelogScanType::type scan_type,
+                                                ReadSchema& read_schema);
     [[nodiscard]] Status _init_variant_columns();
 #ifndef NDEBUG
     Status _check_ann_cache_hit_debug_points(const OlapReaderStatistics& stats);
@@ -127,6 +139,11 @@ private:
     std::optional<int64_t> _end_tso;
     int32_t _bucket_seq;
     int32_t _bucket_num;
+    std::shared_ptr<TabletCollectionStatistics> _tablet_collection_statistics;
+
+    int64_t _last_updated_bytes_read_from_local = 0;
+    int64_t _last_updated_bytes_read_from_remote = 0;
+    int64_t _last_updated_bytes_write_into_cache = 0;
 
 public:
     io::FileCacheStatistics _initial_file_cache_stats;

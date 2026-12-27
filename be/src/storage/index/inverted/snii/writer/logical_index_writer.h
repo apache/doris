@@ -31,6 +31,7 @@
 #include "storage/index/inverted/snii/format/dict_block.h"
 #include "storage/index/inverted/snii/format/dict_block_directory.h"
 #include "storage/index/inverted/snii/format/dict_entry.h"
+#include "storage/index/inverted/snii/format/dict_gram_summary.h"
 #include "storage/index/inverted/snii/format/format_constants.h"
 #include "storage/index/inverted/snii/format/metadata_blob.h"
 #include "storage/index/inverted/snii/format/prx_pod.h"
@@ -42,49 +43,7 @@
 #include "storage/index/inverted/snii/writer/spimi_term_buffer.h"
 #include "storage/index/inverted/snii/writer/term_posting_source.h"
 
-// LogicalIndexWriter -- builds the per-logical-index section bytes (interleaved
-// posting region + DICT block region) plus the SampledTermIndex and DICT block
-// directory metadata for ONE logical index. It owns the in-memory section bytes,
-// runtime statistics, and references needed by the container orchestrator
-// (SniiCompoundWriter) to resolve absolute offsets and emit the Core/STI/DBD
-// metadata group.
-//
-// This module deliberately produces ONLY relative bytes/structures: it has no
-// knowledge of the absolute file position where the sections will land. The
-// orchestrator stitches the absolute offsets in afterward (append-only, no
-// seek-back). See snii_compound_writer.h for the precise offset contract.
-//
-// POSTING REGION (single interleaved sink): the former separate .frq POD and .prx
-// POD are merged into ONE posting region. For each pod_ref term, in term order, the
-// writer appends its prx span FIRST then its frq span, contiguously:
-//   posting region = concat over pod_ref terms of [prx span][frq span].
-// The prx span is empty when !has_prx (docs-only / keyword tier). INLINE terms
-// append NOTHING to the posting region.
-//
-// Per-term encoding policy (v1):
-//   df >= kSlimDfThreshold (512), or a lower-df term whose positions cannot fit
-//     one configured reader-safe PRX window: WINDOWED pod_ref. The term's [prx
-//     windows] are appended to the posting region first, then its
-//     [prelude][dd-block][freq-block] frq span. The DictEntry records frq/prx
-//     off_delta+len relative to frq_base/prx_base (see below).
-//   Other df < kSlimDfThreshold terms: SLIM. The postings are encoded as a
-//     single .frq window (and .prx window). If the encoded .frq bytes are small
-//     (<= kDefaultInlineThreshold), they are stored INLINE inside the DictEntry
-//     (kind=inline); otherwise the term's [prx][frq] spans are appended to the
-//     posting region as a slim pod_ref (kind=pod_ref, enc=slim, no prelude).
-//
-// frq_base / prx_base convention (DOCUMENTED CONTRACT):
-//   For each DICT block, frq_base == prx_base == the running byte offset into THIS
-//   index's posting region at the moment the block opens (the posting-region size
-//   when the block's first POD-backed entry is appended). A windowed/slim pod_ref
-//   entry then sets frq_off_delta = (offset of its frq span within the posting
-//   region) - frq_base, so the reader computes the absolute file offset as
-//     section_refs.posting_region.offset + frq_base + frq_off_delta.
-//   prx_base / prx_off_delta follow the identical rule against the SAME region.
-//   Because [prx][frq] are written contiguously per term, a writer-side property
-//   holds when has_prx: frq_off_delta == prx_off_delta + prx_len. The reader does
-//   NOT rely on it -- each delta is resolved independently.
-//   Inline entries carry no off_delta (bytes live in the entry).
+// Builds one logical index's posting region, DICT blocks, and metadata using offsets relative to that region. POD-backed terms append [prx][frq] spans in term order; inline terms keep their bytes in DICT entries. The container writer resolves absolute file offsets.
 namespace doris::snii::writer {
 
 class SniiStreamedIndexSession;
@@ -109,7 +68,7 @@ struct SniiIndexInput {
     // Streaming merge sessions declare norms up front but supply them only before finish,
     // after rebuilding them alongside postings. The writer validates their size at finalize.
     bool write_norms = false;
-    // G16-h: zstd levels for the dict-block whole-block compression and the
+    // Zstd levels for the dict-block whole-block compression and the
     // .prx window auto mode (both default 3 == the historical constants).
     // Higher levels trade import CPU for size; decode speed is unaffected.
     int dict_block_zstd_level = 3;
@@ -118,6 +77,9 @@ struct SniiIndexInput {
     // tests may only tighten them to exercise extreme-window behavior without
     // allocating hundreds of MiB.
     format::PrxWindowLimits prx_window_limits = format::kReaderPrxWindowLimits;
+    // When set, the .prx windows of the index share one format::PrxZstdBudget, which replaces
+    // prx_window_limits.zstd_min_saving_percent.
+    bool prx_zstd_budget = false;
     // Lexicographically sorted terms with ascending-docid postings. Used when
     // `term_source` is null (callers that already hold a materialized vector,
     // e.g. unit tests). The writer reads but does not retain these.
@@ -133,6 +95,9 @@ struct SniiIndexInput {
     // this. 0 uses kDefaultTargetDictBlockBytes. Smaller values yield more blocks
     // (and a finer-grained sampled-term index).
     uint32_t target_dict_block_bytes = 0;
+    // Whether to write the DICT gram summary (format/dict_gram_summary.h), which lets a
+    // wildcard or regexp expansion skip the blocks without the literal it needs.
+    bool dict_gram_summary = true;
     // Maximum resident capacity of the staged DICT region before it spills.
     // Ordinary builds keep the default unlimited local cap and use their shared
     // spill-threshold reporter. Streamed compaction sets a bounded watermark so
@@ -236,7 +201,7 @@ struct FreqStats {
 // Builds and holds the section bytes + meta sub-sections for one logical index.
 class LogicalIndexWriter {
 public:
-    explicit LogicalIndexWriter(const SniiIndexInput& in);
+    LogicalIndexWriter(const SniiIndexInput& in, TrackedNullDocids null_docids);
     // Out-of-line: stream_state_ points at the private nested BlockState, which
     // is incomplete here (unique_ptr needs the complete type at destruction).
     ~LogicalIndexWriter();
@@ -296,6 +261,10 @@ public:
     const std::vector<uint8_t>& bsbf_bytes() const { return bsbf_bytes_; }
     bool has_bsbf() const { return bsbf_built_; }
     void release_bsbf_bytes();
+    // DICT gram summary section; absent when disabled or when it could not skip blocks.
+    const std::vector<uint8_t>& dict_gram_summary_bytes() const { return gram_summary_bytes_; }
+    bool has_dict_gram_summary() const { return gram_summary_built_; }
+    void release_dict_gram_summary_bytes();
     void release_null_bitmap_bytes();
     void release_norms_bytes();
     bool has_null_bitmap() const { return !null_bitmap_section_.empty(); }
@@ -308,6 +277,9 @@ public:
 
     bool has_prx() const { return has_prx_; }
     bool has_norms() const { return has_norms_; }
+    // Whether norms_bytes() holds sparse norms, which the core metadata references in their own
+    // field. Set by finalize_build().
+    bool has_sparse_norms() const { return sparse_norms_; }
     format::IndexTier tier() const { return tier_; }
     uint64_t index_id() const { return index_id_; }
     const std::string& index_suffix() const { return index_suffix_; }
@@ -323,7 +295,6 @@ public:
 
 private:
     friend class SniiStreamedIndexSession;
-    LogicalIndexWriter(const SniiIndexInput& in, TrackedNullDocids null_docids);
 
     // One DICT block's directory record. The block's serialized bytes are appended to
     // the in-RAM dict buffer as soon as the block is cut; only this compact summary
@@ -348,6 +319,8 @@ private:
     // stats/norms/null-bitmap/BSBF.
     Status prepare_build(io::FileWriter* posting_out);
     Status finalize_build();
+    // Encodes the norms section, dense or sparse; part of finalize_build().
+    Status build_norms_section();
     // Iterates terms (from the streaming source or the materialized vector),
     // splitting DICT blocks by target size and filling PODs + blocks_.
     Status build_blocks();
@@ -365,6 +338,25 @@ private:
     // file, and records a compact directory entry (no block bytes retained).
     Status flush_block(format::DictBlockBuilder* block, std::string first_term);
     Status flush_streamed_block(BlockState* state);
+    Status flush_streamed_block_bytes(BlockState* state);
+    // Collects the grams of a key of the block being built (dict_gram_summary.h).
+    Status collect_term_grams(std::string_view term, BlockState* state);
+    // Heap bytes held by the block's gram set and codes.
+    static size_t block_gram_bytes(const BlockState& state);
+    // Reserves gram memory before it grows, or gives the summary up (see the definition).
+    Status reserve_gram_bytes(MemoryReporter::Reservation* reservation, uint64_t peak,
+                              uint64_t summary_bytes, BlockState* state, bool* reserved);
+    // Folds the grams of the block just flushed into the gram summary.
+    Status fold_block_grams(BlockState* state);
+    // Drops the summary for this index (the gram limit, or memory it cannot get).
+    void abandon_gram_summary(BlockState* state);
+    bool try_reclaim_gram_summary(BlockState* state);
+    // Reserves mandatory build/finalize memory, reclaiming optional gram_summary_ on
+    // MEM_LIMIT_EXCEEDED.
+    Status reserve_required_bytes(MemoryReporter::Reservation* reservation, uint64_t bytes,
+                                  BlockState* state = nullptr);
+    // Serializes the summary at finalize, or leaves it out (see the definition).
+    Status build_dict_gram_summary_section();
     Status build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain);
 
     uint64_t index_id_;
@@ -373,6 +365,7 @@ private:
     format::IndexTier tier_;
     bool has_prx_;
     bool has_norms_;
+    bool sparse_norms_ = false;
     uint32_t doc_count_;
     TrackedNullDocids null_docids_;
     const std::vector<TermPostings>& terms_; // materialized fallback (may be empty)
@@ -399,10 +392,12 @@ private:
     void finish_high_df_digest(format::HighDfTerms* out) const;
 
     uint32_t target_dict_block_bytes_;
-    // G16-h: zstd levels (dict whole-block / prx auto mode), from SniiIndexInput.
+    // Zstd levels (dict whole-block / prx auto mode), from SniiIndexInput.
     int dict_block_zstd_level_ = 3;
     int prx_zstd_level_ = 3;
     format::PrxWindowLimits prx_window_limits_ = format::kReaderPrxWindowLimits;
+    // The windows of the index share it when SniiIndexInput::prx_zstd_budget is set.
+    format::PrxZstdBudget prx_zstd_budget_;
     // The DICT region (zstd-compressed blocks) is staged here as blocks flush. It must
     // land contiguously AFTER the posting region (which streams concurrently to the
     // output), so it cannot stream directly; the orchestrator streams it into the
@@ -434,6 +429,17 @@ private:
     format::StatsBlock stats_;
     std::vector<uint8_t> bsbf_bytes_; // serialized block-split bloom XFilter section
     bool bsbf_built_ = false;
+    // DICT gram summary: the builder lives through the build pass, the serialized section
+    // from finalize_build until the compound writer has placed it.
+    bool dict_gram_summary_enabled_ = true;
+    // The most the summary may hold: unlimited under a spill-threshold reporter, a share of the
+    // cap under a hard limit (dict_gram_summary_budget_bytes).
+    uint64_t gram_summary_budget_bytes_ = std::numeric_limits<uint64_t>::max();
+    format::DictGramSummaryBuilder gram_summary_;
+    MemoryReporter::Reservation gram_summary_reservation_;
+    MemoryReporter::Reservation gram_summary_bytes_reservation_;
+    std::vector<uint8_t> gram_summary_bytes_;
+    bool gram_summary_built_ = false;
 
     // Streamed-session state (T2.1). kIdle until build()/begin_streamed claims
     // the writer; build() jumps straight to kFinished on completion so the two

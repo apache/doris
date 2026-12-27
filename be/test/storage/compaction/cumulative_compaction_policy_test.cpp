@@ -31,6 +31,7 @@
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -43,11 +44,6 @@ public:
     TestSizeBasedCumulativeCompactionPolicy() : _engine(StorageEngine({})) {}
 
     void SetUp() {
-        config::compaction_promotion_size_mbytes = 1024;
-        config::compaction_promotion_ratio = 0.05;
-        config::compaction_promotion_min_size_mbytes = 64;
-        config::compaction_min_size_mbytes = 64;
-
         _tablet_meta.reset(new TabletMeta(1, 2, 15673, 15674, 4, 5, TTabletSchema(), 6, {{7, 8}},
                                           UniqueId(9, 10), TTabletType::TABLET_TYPE_DISK,
                                           TCompressionType::LZ4F));
@@ -363,6 +359,14 @@ private:
     StorageEngine _engine;
 };
 
+// The promotion config of the size-based cumulative compaction policy the tests' tablets build.
+DORIS_TEST_SUITE_CONFIG(TestSizeBasedCumulativeCompactionPolicy) {
+    config::compaction_promotion_size_mbytes = 1024;
+    config::compaction_promotion_ratio = 0.05;
+    config::compaction_promotion_min_size_mbytes = 64;
+    config::compaction_min_size_mbytes = 64;
+}
+
 TEST_F(TestSizeBasedCumulativeCompactionPolicy, calc_cumulative_compaction_score) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
     init_rs_meta_small_base(&rs_metas);
@@ -531,7 +535,7 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_notready_keep
     TabletSharedPtr tablet(
             new Tablet(_engine, _tablet_meta, nullptr, CUMULATIVE_SIZE_BASED_POLICY));
     ASSERT_TRUE(tablet->init().ok());
-    ASSERT_TRUE(tablet->set_tablet_state(TABLET_NOTREADY).ok());
+    ASSERT_TRUE(tablet->set_tablet_state(TabletState::TABLET_NOTREADY).ok());
     tablet->calculate_cumulative_point();
 
     EXPECT_EQ(2, tablet->cumulative_layer_point());
@@ -695,8 +699,12 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_not_reach_min
     EXPECT_EQ(-1, last_delete_version.second);
 }
 
-TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete_in_cumu_compaction) {
+DORIS_TEST_CONFIG(TestSizeBasedCumulativeCompactionPolicy,
+                  pick_input_rowsets_delete_in_cumu_compaction) {
     config::enable_delete_when_cumu_compaction = true;
+}
+
+TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete_in_cumu_compaction) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
     init_all_rs_meta_delete(&rs_metas);
 
@@ -727,8 +735,11 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete_in_cum
     EXPECT_EQ(-1, last_delete_version.second);
 }
 
-TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete) {
+DORIS_TEST_CONFIG(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete) {
     config::enable_delete_when_cumu_compaction = false;
+}
+
+TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
     init_all_rs_meta_delete(&rs_metas);
 
@@ -792,6 +803,10 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, _calc_promotion_size_small) {
     EXPECT_EQ(67108864, _tablet->cumulative_promotion_size());
 }
 
+DORIS_TEST_CONFIG(TestSizeBasedCumulativeCompactionPolicy, _level_size) {
+    config::compaction_promotion_size_mbytes = 1024;
+}
+
 TEST_F(TestSizeBasedCumulativeCompactionPolicy, _level_size) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
     init_rs_meta_small_base(&rs_metas);
@@ -799,7 +814,6 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, _level_size) {
     for (auto& rowset : rs_metas) {
         static_cast<void>(_tablet_meta->add_rs_meta(rowset));
     }
-    config::compaction_promotion_size_mbytes = 1024;
     TabletSharedPtr _tablet(
             new Tablet(_engine, _tablet_meta, nullptr, CUMULATIVE_SIZE_BASED_POLICY));
     static_cast<void>(_tablet->init());
@@ -1112,6 +1126,12 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_fallback_all_
     EXPECT_EQ(2, input_rowsets.front()->start_version());
 }
 
+DORIS_TEST_CONFIG(TestSizeBasedCumulativeCompactionPolicy,
+                  pick_input_rowsets_trim_after_promotion_size) {
+    // Set promotion_min_size to 64MB so 200MB > promotion_size
+    config::compaction_promotion_min_size_mbytes = 64;
+}
+
 // Test case: Trim after promotion_size early return
 TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_trim_after_promotion_size) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
@@ -1138,9 +1158,6 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_trim_after_pr
     for (auto& rowset : rs_metas) {
         static_cast<void>(_tablet_meta->add_rs_meta(rowset));
     }
-
-    // Set promotion_min_size to 64MB so 200MB > promotion_size
-    config::compaction_promotion_min_size_mbytes = 64;
 
     TabletSharedPtr _tablet(
             new Tablet(_engine, _tablet_meta, nullptr, CUMULATIVE_SIZE_BASED_POLICY));
@@ -1236,6 +1253,29 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy,
 
     EXPECT_TRUE(input_rowsets.empty());
     EXPECT_EQ(0, compaction_score);
+}
+
+TEST_F(TestSizeBasedCumulativeCompactionPolicy,
+       update_cumulative_point_does_not_promote_small_mow_rowset_with_default_version_limit) {
+    _tablet_meta->set_enable_unique_key_merge_on_write(true);
+    TabletSharedPtr tablet(
+            new Tablet(_engine, _tablet_meta, nullptr, CUMULATIVE_SIZE_BASED_POLICY));
+    ASSERT_TRUE(tablet->init().ok());
+    tablet->set_cumulative_layer_point(1);
+    tablet->set_cumulative_promotion_size(64L * kMiB);
+
+    RowsetMetaSharedPtr output_meta(new RowsetMeta());
+    init_rs_meta(output_meta, 1, 1002);
+    output_meta->set_total_disk_size(kMiB);
+    RowsetSharedPtr output_rowset;
+    ASSERT_TRUE(RowsetFactory::create_rowset(nullptr, "", output_meta, &output_rowset).ok());
+
+    std::vector<RowsetSharedPtr> input_rowsets;
+    Version last_delete_version {-1, -1};
+    tablet->_cumulative_compaction_policy->update_cumulative_point(
+            tablet.get(), input_rowsets, output_rowset, last_delete_version);
+
+    EXPECT_EQ(1, tablet->cumulative_layer_point());
 }
 
 TEST_F(TestSizeBasedCumulativeCompactionPolicy,
@@ -1491,8 +1531,12 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_trim_high_sco
 }
 
 // Test case: Trim after delete version early return
-TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_trim_after_delete_version) {
+DORIS_TEST_CONFIG(TestSizeBasedCumulativeCompactionPolicy,
+                  pick_input_rowsets_trim_after_delete_version) {
     config::enable_delete_when_cumu_compaction = false;
+}
+
+TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_trim_after_delete_version) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
 
     // Base rowset
@@ -2317,8 +2361,11 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_zero_min_scor
 }
 
 // Test case: All large rowsets with similar size (should keep all)
-TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_keep_all_large) {
+DORIS_TEST_CONFIG(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_keep_all_large) {
     config::compaction_promotion_ratio = 1.0;
+}
+
+TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_keep_all_large) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
 
     // Base rowset
@@ -2558,8 +2605,12 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_multiple_dele
 }
 
 // Test case: Level size exactly half
-TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_level_size_exactly_half) {
+DORIS_TEST_CONFIG(TestSizeBasedCumulativeCompactionPolicy,
+                  pick_input_rowsets_level_size_exactly_half) {
     config::compaction_promotion_ratio = 1.0;
+}
+
+TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_level_size_exactly_half) {
     std::vector<RowsetMetaSharedPtr> rs_metas;
 
     // Base rowset
@@ -2878,6 +2929,31 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_fallback_no_h
 
     EXPECT_EQ(3, input_rowsets.size());
     EXPECT_EQ(3, compaction_score);
+}
+
+// The compaction policy name comes from the tablet meta. A name this build does not know falls
+// back to the size-based policy: the policy table lookup used to throw std::out_of_range from
+// unordered_map::at(), which aborted the BE on every scheduling round after a restart.
+TEST_F(TestSizeBasedCumulativeCompactionPolicy, unknown_policy_falls_back_to_size_based) {
+    _engine._update_cumulative_compaction_policy();
+    EXPECT_EQ(CUMULATIVE_SIZE_BASED_POLICY,
+              _engine._get_cumulative_compaction_policy("unknown_policy", _tablet_meta->tablet_id())
+                      ->name());
+    EXPECT_EQ(CUMULATIVE_SIZE_BASED_POLICY,
+              CumulativeCompactionPolicyFactory::get_cumulative_compaction_policy(
+                      _engine._snapshot_cumulative_compaction_policy(), "unknown_policy",
+                      _tablet_meta->tablet_id())
+                      ->name());
+    EXPECT_EQ(
+            CUMULATIVE_SIZE_BASED_POLICY,
+            CumulativeCompactionPolicyFactory::create_cumulative_compaction_policy("unknown_policy")
+                    ->name());
+
+    // A known name still selects its own policy.
+    EXPECT_EQ(CUMULATIVE_CHANGELOG_POLICY,
+              _engine._get_cumulative_compaction_policy(CUMULATIVE_CHANGELOG_POLICY,
+                                                        _tablet_meta->tablet_id())
+                      ->name());
 }
 
 } // namespace doris

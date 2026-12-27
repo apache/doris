@@ -26,10 +26,8 @@ suite("test_clickhouse_jdbc_catalog", "p0,external") {
         String ex_db_name = "doris_test";
         String clickhouse_port = context.config.otherConfigs.get("clickhouse_22_port");
         String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-        String s3_endpoint = getS3Endpoint()
-        String bucket = getS3BucketName()
-        String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.4.2-all.jar"
-        String driver_url_7 = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/clickhouse-jdbc-0.4.2-all.jar"
+        String driver_url_7 = "${getS3Url('https')}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
 
         String inDorisTable = "test_clickhouse_jdbc_doris_in_tb";
 
@@ -85,12 +83,12 @@ suite("test_clickhouse_jdbc_catalog", "p0,external") {
         order_qt_func_push """select * from ts where from_unixtime(ts,'yyyyMMdd') >= '2022-01-01';"""
         explain {
             sql("select * from ts where from_unixtime(ts,'yyyyMMdd') >= '2022-01-01';")
-            contains """QUERY: SELECT "id", "ts" FROM "doris_test"."ts" WHERE (FROM_UNIXTIME("ts", '%Y%m%d') >= '2022-01-01')"""
+            contains """QUERY: SELECT "id", "ts" FROM "doris_test"."ts" WHERE ((FROM_UNIXTIME("ts", '%Y%m%d')) >= '2022-01-01')"""
         }
         order_qt_func_push2 """select * from ts where ts <= unix_timestamp(from_unixtime(ts,'yyyyMMdd'));"""
         explain {
             sql("select * from ts where ts <= unix_timestamp(from_unixtime(ts,'yyyy-MM-dd'));")
-            contains """QUERY: SELECT "id", "ts" FROM "doris_test"."ts" WHERE ("ts" <= toUnixTimestamp(FROM_UNIXTIME("ts", '%Y-%m-%d')))"""
+            contains """QUERY: SELECT "id", "ts" FROM "doris_test"."ts" WHERE ("ts" <= (toUnixTimestamp(FROM_UNIXTIME("ts", '%Y-%m-%d'))))"""
         }
 
         order_qt_dt_with_tz """ select * from dt_with_tz order by id; """
@@ -177,7 +175,7 @@ suite("test_clickhouse_jdbc_catalog", "p0,external") {
         // The connector emits one predicate wrapper; timezone-sensitive predicates stay on Doris.
         explain {
             sql("select k6, k4 from type where abs(k6) > 0 and unix_timestamp(k4) > 0")
-            contains """WHERE (abs("k6") > 0)"""
+            contains """WHERE ((abs("k6")) > 0.0)"""
             notContains "toUnixTimestamp("
             contains "PREDICATES:"
             contains "unix_timestamp"
@@ -194,7 +192,7 @@ suite("test_clickhouse_jdbc_catalog", "p0,external") {
         sql """alter catalog clickhouse_7_catalog set properties("function_rules" = '{"pushdown" : {"supported": ["abs"]}}')"""         
         explain {
             sql("select k6, k4 from type where abs(k6) > 0 and unix_timestamp(k4) > 0")
-            contains """WHERE (abs("k6") > 0)"""
+            contains """WHERE ((abs("k6")) > 0.0)"""
             notContains "toUnixTimestamp("
             contains "PREDICATES:"
             contains "unix_timestamp"
@@ -204,7 +202,7 @@ suite("test_clickhouse_jdbc_catalog", "p0,external") {
         sql """alter catalog clickhouse_7_catalog set properties("function_rules" = '{"pushdown" : {"supported": ["abs"]}, "rewrite" : {"abs" : "rewrite_func"}}')"""
         explain {
             sql("select k6, k4 from type where abs(k6) > 0 and unix_timestamp(k4) > 0")
-            contains """WHERE (rewrite_func("k6") > 0)"""
+            contains """WHERE ((rewrite_func("k6")) > 0.0)"""
             notContains "toUnixTimestamp("
             contains "PREDICATES:"
             contains "unix_timestamp"

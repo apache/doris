@@ -143,6 +143,10 @@ public:
         return _function->needs_deserialize_and_merge_scratch();
     }
 
+    size_t deserialize_and_merge_scratch_size(size_t num_rows) const override {
+        return _function->deserialize_and_merge_scratch_size(num_rows);
+    }
+
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
                                    AggregateDataPtr rhs, const IColumn* column, Arena& arena,
                                    const size_t num_rows) const override {
@@ -238,6 +242,10 @@ public:
         _function->execute_function_with_incremental(
                 partition_start, partition_end, frame_start, frame_end, place, columns, arena,
                 previous_is_nul, end_is_nul, has_null, use_null_result, could_use_previous_result);
+    }
+
+    void set_ai_statistics(std::shared_ptr<AIExecutionStatistics> statistics) override {
+        _function->set_ai_statistics(std::move(statistics));
     }
 
     void set_query_context(QueryContext* context) override {

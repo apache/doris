@@ -21,11 +21,26 @@ import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Session context passed to every connector operation.
  */
 public interface ConnectorSession {
+
+    /** Capabilities supported by every currently available backend; empty for offline sessions. */
+    default Set<String> getBackendCapabilities() {
+        return java.util.Collections.emptySet();
+    }
+
+    /**
+     * Query-owned scheduling captured with this session, shared by all scans/catalogs of the statement.
+     * SPLIT tasks may wait for METADATA tasks, never the reverse. Closing the query rejects outstanding
+     * work and prevents this captured handle from creating a new queue. The default is for offline use.
+     */
+    default ConnectorTaskScheduler getTaskScheduler(ConnectorTaskScheduler.Stage stage) {
+        return ConnectorTaskScheduler.DIRECT;
+    }
 
     /** Returns the unique query identifier. */
     String getQueryId();

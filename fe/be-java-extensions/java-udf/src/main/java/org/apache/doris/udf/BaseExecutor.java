@@ -35,7 +35,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.io.FileNotFoundException;
+import java.io.IOException;
 import java.lang.reflect.Constructor;
+import java.lang.reflect.InvocationTargetException;
 import java.net.MalformedURLException;
 import java.net.URLClassLoader;
 import java.time.LocalDate;
@@ -98,6 +100,7 @@ public abstract class BaseExecutor {
 
     protected void init(TJavaUdfExecutorCtorParams request, String jarPath,
             Type funcRetType, Type... parameterTypes) throws UdfRuntimeException {
+        boolean initialized = false;
         try {
             isStaticLoad = request.getFn().isSetIsStaticLoad() && request.getFn().is_static_load;
             objCache = getClassCache(jarPath, request.getFn().isSetId() ? request.getFn().getId() : 0L,
@@ -106,20 +109,46 @@ public abstract class BaseExecutor {
             try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(udfClassLoader())) {
                 udf = ctor.newInstance();
             }
+            initialized = true;
         } catch (MalformedURLException e) {
             throw new UdfRuntimeException("Unable to load jar.", e);
         } catch (SecurityException e) {
             throw new UdfRuntimeException("Unable to load function.", e);
         } catch (ClassNotFoundException e) {
-            throw new UdfRuntimeException("Unable to find class.", e);
+            throw new UdfRuntimeException("Unable to find class for Java UDF [" + className + "]: "
+                    + e.getMessage(), e);
+        } catch (NoClassDefFoundError | ExceptionInInitializerError e) {
+            // An initialization failure can be caused by a permission check, not just a missing class.
+            throw new UdfRuntimeException("Unable to load or initialize Java UDF [" + className + "]: " + e, e);
+        } catch (InvocationTargetException e) {
+            Throwable cause = e.getTargetException();
+            throw new UdfRuntimeException("Unable to construct Java UDF [" + className + "]: " + cause, cause);
         } catch (NoSuchMethodException e) {
             throw new UdfRuntimeException(
                     "Unable to find constructor with no arguments.", e);
         } catch (IllegalArgumentException e) {
             throw new UdfRuntimeException(
-                    "Unable to call UDF constructor with no arguments.", e);
+                    "Unable to initialize Java UDF [" + className + "]: " + e.getMessage(), e);
         } catch (Exception e) {
             throw new UdfRuntimeException("Unable to call create UDF instance.", e);
+        } finally {
+            // A rejected constructor never hands an executor back to JNI for normal close().
+            if (!initialized) {
+                closeOnInitializationFailure();
+            }
+        }
+    }
+
+    protected final void closeOnInitializationFailure() {
+        // Static caches and preinstalled directories have shared ownership. Only this executor's
+        // per-JAR loader may be closed when construction/prepare fails.
+        if (!isStaticLoad && classLoader != null) {
+            try {
+                classLoader.close();
+            } catch (IOException e) {
+                LOG.warn("Failed to close Java UDF loader after initialization failure", e);
+            }
+            classLoader = null;
         }
     }
 
@@ -156,18 +185,29 @@ public abstract class BaseExecutor {
             }
             cache = new UdfClassCache();
             cache.allMethods = new HashMap<>();
-            cache.udfClass = Class.forName(className, true, loader);
-            cache.methodAccess = MethodAccess.get(cache.udfClass);
             cache.classLoader = classLoader;
-            checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
-            if (isStaticLoad) {
-                UdfClassCache effective = UdfClassCacheRegistry.publish(functionKey, functionSignature, cache);
-                if (effective != cache) {
-                    // Another thread won the publish race. Our locally-built cache (and its
-                    // URLClassLoader) was already closed inside publish(); switch to the
-                    // published one so we share its live classLoader.
-                    cache = effective;
-                    classLoader = cache.classLoader;
+            boolean initialized = false;
+            try {
+                try (ThreadContextClassLoader ignored = new ThreadContextClassLoader(loader)) {
+                    cache.udfClass = Class.forName(className, true, loader);
+                }
+                cache.methodAccess = MethodAccess.get(cache.udfClass);
+                checkAndCacheUdfClass(cache, funcRetType, parameterTypes);
+                if (isStaticLoad) {
+                    UdfClassCache effective = UdfClassCacheRegistry.publish(functionKey, functionSignature, cache);
+                    if (effective != cache) {
+                        // publish() closed the losing local cache; use the shared winner's loader.
+                        cache = effective;
+                        classLoader = cache.classLoader;
+                    }
+                }
+                initialized = true;
+            } finally {
+                // Own the unpublished cache on every abnormal exit, including AssertionError
+                // from a static initializer. Published static caches have shared ownership.
+                if (!initialized) {
+                    cache.close();
+                    classLoader = null;
                 }
             }
         }

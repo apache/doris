@@ -20,6 +20,8 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -264,17 +266,8 @@ public:
 
     ////////// =================== column data insert interface assert(16) =================== //////////
     // In storage layer such as segment_iterator to call these function
-    // insert_many_fix_len_data (const char *pos, size_t num);
     // insert_many_dict_data (const int32_t *data_array, size_t start_index, const StringRef *dict, size_t data_num, uint32_t dict_num=0)
     // insert_many_continuous_binary_data (const char *data, const uint32_t *offsets, const size_t num)
-    static void assert_insert_many_fix_len_data(
-            MutableColumns& load_cols, DataTypeSerDeSPtrs serders,
-            std::function<void(MutableColumns& load_cols, DataTypeSerDeSPtrs serders)>
-                    assert_callback) {
-        // Create a column to verify `insert_many_fix_len_data` functionality
-        assert_callback(load_cols, serders);
-    }
-
     static void assert_insert_many_dict_data(
             MutableColumns& load_cols, DataTypeSerDeSPtrs serders,
             std::function<void(MutableColumns& load_cols, DataTypeSerDeSPtrs serders)>
@@ -691,8 +684,9 @@ public:
                                                        source_column->size() + 1,
                                                        (source_column->size() + 1) >> 1};
                 for (auto pos = check_start_pos.begin(); pos < check_start_pos.end(); ++pos) {
-                    if (*pos > source_column->size() || *cl > source_column->size()) {
-                        // insert_range_from now we have no any exception error data to handle, so here will meet crash
+                    if (*pos >= source_column->size() || *cl > source_column->size()) {
+                        // Skip out-of-bounds source row indices (including pos == size() and empty
+                        // columns) and repeat lengths larger than the test column size.
                         continue;
                     } else if (*pos + *cl > source_column->size()) {
                         if (is_column<ColumnArray>(
@@ -1427,7 +1421,7 @@ public:
 
     //virtual Ptr
     //shrink (size_t length) const final  shrink many has different ptr for the column, because of
-    // here has some improvement according the origin column which use_count is 1, we can just return the origin column to avoid the copy
+    // shrink can reuse the original outer column when it is exclusively owned
     // but we should make sure the column data is absolutely the same as expand or cut with the data
     static void assert_shrink_callback(MutableColumns& load_cols, DataTypeSerDeSPtrs serders) {
         // Create an empty column to verify `cut` functionality
@@ -1448,13 +1442,12 @@ public:
                 LOG(INFO) << "now we are in shrink column : " << load_cols[i]->get_name()
                           << " with check length: " << insert_size
                           << " for column size : " << source_column->size();
-                size_t cnt = source_column->use_count();
+                bool reuses_outer_column = source_column->IColumn::is_exclusive();
                 ptr = source_column->shrink(insert_size);
-                LOG(INFO) << "use_count : " << source_column->use_count();
                 // check size
                 EXPECT_EQ(ptr->size(), insert_size);
                 // check ptr is not the same
-                if (cnt == 1) {
+                if (reuses_outer_column) {
                     // just return the origin column to avoid the copy
                     EXPECT_EQ(ptr.get(), source_column.get());
                 } else {
@@ -1540,23 +1533,30 @@ public:
         std::vector<size_t> check_length = {0, 1, 10, 100, 1000, 10000, 100000};
         for (auto cl = check_length.begin(); cl < check_length.end(); ++cl) {
             for (size_t i = 0; i < load_cols.size(); ++i) {
-                auto& source_column = load_cols[i];
-                LOG(INFO) << "now we are in resize column : " << load_cols[i]->get_name()
+                const auto& source_column = load_cols[i];
+                const size_t origin_size = source_column->size();
+                auto resized_column = source_column->clone_empty();
+                resized_column->insert_range_from(*source_column, 0, origin_size);
+                LOG(INFO) << "now we are in resize column : " << resized_column->get_name()
                           << " with check length: " << *cl
-                          << " for column size : " << source_column->size();
-                source_column->resize(*cl);
+                          << " for column size : " << resized_column->size();
+                resized_column->resize(*cl);
                 // check size
-                EXPECT_EQ(source_column->size(), *cl);
-                // check after resize with assert_res
+                EXPECT_EQ(resized_column->size(), *cl);
+                // Growing POD-backed columns (e.g. ColumnVector and ColumnNullable null maps) via
+                // resize() leaves newly expanded slots [origin_size, *cl) uninitialized by design,
+                // so only verify and serialize the initialized preserved prefix.
+                const size_t preserved_size = std::min(origin_size, *cl);
                 auto ser_col = ColumnString::create();
-                ser_col->reserve(source_column->size());
+                ser_col->reserve(preserved_size);
                 VectorBufferWriter buffer_writer(*ser_col.get());
                 std::vector<std::string> data;
-                data.push_back("column: " + source_column->get_name() +
+                data.push_back("column: " + resized_column->get_name() +
                                " with check size: " + std::to_string(*cl) +
-                               " with ptr: " + std::to_string(source_column->size()));
-                for (size_t j = 0; j < source_column->size(); ++j) {
-                    if (auto st = serders[i]->serialize_one_cell_to_json(*source_column, j,
+                               " with ptr: " + std::to_string(resized_column->size()));
+                for (size_t j = 0; j < preserved_size; ++j) {
+                    checkField(*source_column, *resized_column, j, j);
+                    if (auto st = serders[i]->serialize_one_cell_to_json(*resized_column, j,
                                                                          buffer_writer, option);
                         !st) {
                         LOG(ERROR) << "Failed to serialize column " << i << " at row " << j;
@@ -1591,8 +1591,9 @@ public:
                     EXPECT_ANY_THROW(load_cols[i]->replace_column_data(*load_cols[i], *cl));
                 }
                 auto& source_column = load_cols[i];
-                if (*cl > source_column->size()) {
-                    // if replace row is bigger than the source column size here meet pod coredump
+                if (*cl >= source_column->size()) {
+                    // Skip out-of-bounds source row indices (including *cl == size() and empty
+                    // columns).
                     continue;
                 }
                 LOG(INFO) << "now we are in replace_column_data column : "
@@ -1636,23 +1637,37 @@ public:
         // check replace_column_null_data with different null_map
         std::vector<std::vector<std::string>> res;
         auto option = DataTypeSerDe::FormatOptions();
-        const NullMap null_map = {1, 1, 0, 1};
+        constexpr std::array<UInt8, 4> null_pattern = {1, 1, 0, 1};
         for (size_t i = 0; i < load_cols.size(); ++i) {
             auto& source_column = load_cols[i];
+            const size_t rows = source_column->size();
+            auto origin_column = source_column->clone_empty();
+            origin_column->insert_range_from(*source_column, 0, rows);
+            auto default_column = source_column->clone_empty();
+            default_column->insert_default();
+            NullMap null_map(rows);
+            for (size_t j = 0; j < rows; ++j) {
+                null_map[j] = null_pattern[j % null_pattern.size()];
+            }
             LOG(INFO) << "now we are in replace_column_null_data column : "
-                      << load_cols[i]->get_name() << " for column size : " << source_column->size()
-                      << "with nullmap" << null_map.data();
+                      << load_cols[i]->get_name() << " for column size : " << rows
+                      << " with nullmap size: " << null_map.size();
             source_column->replace_column_null_data(null_map.data());
 
-            // check after replace_column_null_data: 1 in nullmap present the load cols data is null and data should be default value
+            // check after replace_column_null_data: 1 in nullmap means the row is null and its
+            // payload should be replaced with default value if supported.
             auto ser_col = ColumnString::create();
-            ser_col->reserve(source_column->size());
+            ser_col->reserve(rows);
             VectorBufferWriter buffer_writer(*ser_col.get());
             std::vector<std::string> data;
-            data.push_back("column: " + source_column->get_name() +
-                           " with nullmap: " + std::to_string(*null_map.data()) +
-                           " with ptr: " + std::to_string(source_column->size()));
-            for (size_t j = 0; j < source_column->size(); ++j) {
+            data.push_back("column: " + source_column->get_name() + " with nullmap size: " +
+                           std::to_string(null_map.size()) + " with ptr: " + std::to_string(rows));
+            for (size_t j = 0; j < rows; ++j) {
+                if (source_column->support_replace_column_null_data() && null_map[j] != 0) {
+                    checkField(*default_column, *source_column, 0, j);
+                } else {
+                    checkField(*origin_column, *source_column, j, j);
+                }
                 if (auto st = serders[i]->serialize_one_cell_to_json(*source_column, j,
                                                                      buffer_writer, option);
                     !st) {
@@ -2834,46 +2849,6 @@ auto assert_column_vector_insert_range_of_integer_callback = [](auto x, const Mu
             }
         }
     }
-};
-template <PrimitiveType PType>
-auto assert_column_vector_insert_many_fix_len_data_callback = [](auto x, const MutableColumnPtr&
-                                                                                 source_column) {
-    using T = decltype(x);
-    using ColumnVecType =
-            std::conditional_t<IsDecimalNumber<T>, ColumnDecimal<PType>, ColumnVector<PType>>;
-    std::vector<size_t> insert_vals_count = {0, 10, 1000};
-    auto* col_vec_src = assert_cast<ColumnVecType*>(source_column.get());
-    auto src_size = source_column->size();
-    std::vector<size_t> src_data_indices = {0, src_size - 1, (src_size + 1) >> 1};
-
-    auto test_func = [&](size_t clone_count) {
-        size_t actual_clone_count = std::min(clone_count, src_size);
-        auto target_column = source_column->clone_resized(actual_clone_count);
-        auto* col_vec_target = assert_cast<ColumnVecType*>(target_column.get());
-        for (auto pos = src_data_indices.begin(); pos < src_data_indices.end(); ++pos) {
-            if (*pos >= src_size) {
-                continue;
-            }
-            for (auto n : insert_vals_count) {
-                col_vec_target->resize(actual_clone_count);
-                size_t actual_insert_count = std::min(n, src_size - *pos);
-                col_vec_target->insert_many_fix_len_data(source_column->get_data_at(*pos).data,
-                                                         actual_insert_count);
-                auto target_size = col_vec_target->size();
-                EXPECT_EQ(target_size, actual_clone_count + actual_insert_count);
-                size_t i = 0;
-                for (; i < actual_clone_count; ++i) {
-                    EXPECT_EQ(col_vec_target->get_element(i), col_vec_src->get_element(i));
-                }
-                for (size_t j = *pos; i < target_size; ++i, ++j) {
-                    EXPECT_EQ(col_vec_target->get_element(i), col_vec_src->get_element(j))
-                            << col_vec_src->get_name() << ' ' << col_vec_target->get_name();
-                }
-            }
-        }
-    };
-    test_func(0);
-    test_func(10);
 };
 template <PrimitiveType PType>
 auto assert_column_vector_insert_many_raw_data_callback = [](auto x, const MutableColumnPtr&

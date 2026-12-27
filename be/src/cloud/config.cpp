@@ -49,7 +49,8 @@ DEFINE_mInt32(lease_compaction_interval_seconds, "20");
 DEFINE_mBool(enable_parallel_cumu_compaction, "false");
 DEFINE_mDouble(base_compaction_thread_num_factor, "0.25");
 DEFINE_mDouble(cumu_compaction_thread_num_factor, "0.5");
-DEFINE_mDouble(binlog_compaction_thread_num_factor, "0.25");
+// ATTN(changelog-rename): formerly "binlog_compaction_thread_num_factor"
+DEFINE_mDouble(changelog_compaction_thread_num_factor, "0.25");
 DEFINE_mInt32(check_auto_compaction_interval_seconds, "5");
 DEFINE_mInt32(max_base_compaction_task_num_per_disk, "2");
 DEFINE_mBool(prioritize_query_perf_in_compaction, "false");
@@ -61,6 +62,8 @@ DEFINE_mInt32(cloud_single_rowset_compaction_segment_group_size, "64");
 
 DEFINE_mInt32(refresh_s3_info_interval_s, "60");
 DEFINE_mInt32(vacuum_stale_rowsets_interval_s, "300");
+// Retain recent completed attempts when warmup arrives before the target's metadata sync.
+DEFINE_mInt64(warm_up_rowset_state_gc_grace_period_seconds, "3600");
 DEFINE_mInt32(schedule_sync_tablets_interval_s, "600");
 
 DEFINE_mInt32(mow_stream_load_commit_retry_times, "5");
@@ -171,6 +174,7 @@ DEFINE_mInt32(peer_rpc_failure_eviction_threshold, "3");  // consecutive failure
 DEFINE_mInt32(cache_peer_read_failure_threshold, "3");
 // Seconds to reject reads to a peer address before allowing one recovery probe.
 DEFINE_mInt32(cache_peer_read_circuit_open_seconds, "30");
+DEFINE_mInt32(peer_read_brpc_connection_pool_size, "8");
 DEFINE_mInt32(peer_all_miss_cooldown_threshold,
               "5"); // consecutive all-miss races to trigger cooldown
 DEFINE_mInt64(peer_all_miss_cooldown_duration_s, "300"); // cooldown duration, 5 minutes

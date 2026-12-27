@@ -40,6 +40,7 @@ import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.GlobalVariable;
@@ -161,8 +162,10 @@ public abstract class LogicalSetOperation extends AbstractLogicalPlan
         for (int i = 0; i < slots.size(); i++) {
             Slot slot = slots.get(i);
             ExprId exprId = i < outputs.size() ? outputs.get(i).getExprId() : StatementScopeIdGenerator.newExprId();
+            DataType outputType = slot.getDataType() instanceof VariantType
+                    ? VariantType.INSTANCE : slot.getDataType();
             newOutputs.add(
-                    new SlotReference(exprId, slot.toSql(), slot.getDataType(), slot.nullable(), ImmutableList.of())
+                    new SlotReference(exprId, slot.toSql(), outputType, slot.nullable(), ImmutableList.of())
             );
         }
         return newOutputs.build();
@@ -201,9 +204,9 @@ public abstract class LogicalSetOperation extends AbstractLogicalPlan
                 throw new AnalysisException(
                         "Can not find compatible type for " + left + " and " + right + ", " + e.getMessage());
             }
-            Expression newLeft = TypeCoercionUtils.castIfNotSameTypeStrictForTimeStampNsCoercion(
+            Expression newLeft = TypeCoercionUtils.castForCommonTypeWithExactTarget(
                     left, compatibleType);
-            Expression newRight = TypeCoercionUtils.castIfNotSameTypeStrictForTimeStampNsCoercion(
+            Expression newRight = TypeCoercionUtils.castForCommonTypeWithExactTarget(
                     right, compatibleType);
             if (newLeft instanceof Cast) {
                 newLeft = new Alias(newLeft, left.getName());

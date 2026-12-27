@@ -22,7 +22,6 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.options.ConfigOption;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
-import org.apache.paimon.privilege.PrivilegedFileStoreTable;
 import org.apache.paimon.table.DelegatedFileStoreTable;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
@@ -38,7 +37,7 @@ import java.util.Map;
 import java.util.OptionalInt;
 import java.util.Set;
 
-/** Validation shared by catalog-scoped and relation-scoped Paimon reader tuning. */
+/** Validation shared by catalog-scoped and relation-scoped Paimon reader options. */
 public final class PaimonReaderOptions {
     public static final String TABLE_OPTION_PREFIX = "paimon.table-option.";
     public static final int MIN_READ_BATCH_SIZE = 1;
@@ -48,9 +47,10 @@ public final class PaimonReaderOptions {
     public static final long MIN_ASYNC_THRESHOLD_BYTES = 1024L * 1024L;
     public static final long MAX_ASYNC_THRESHOLD_BYTES = 1024L * 1024L * 1024L;
 
-    // Keep this list to batch-read controls consumed by Doris' Paimon scan path. Context selectors,
+    // Keep this list to reader options consumed by Doris' Paimon scan path. Context selectors,
     // streaming-source settings, storage layout, and write options are unsafe after schema binding.
     private static final Set<String> SUPPORTED_OPTIONS = ImmutableSet.of(
+            CoreOptions.BLOB_AS_DESCRIPTOR.key(),
             CoreOptions.READ_BATCH_SIZE.key(),
             CoreOptions.FILE_READER_ASYNC_THRESHOLD.key(),
             CoreOptions.FILE_INDEX_READ_ENABLED.key(),
@@ -62,6 +62,7 @@ public final class PaimonReaderOptions {
     // These settings do not alter the selected snapshot or manifest projection, so relation-local
     // copies can reuse the memoized partition projection while still planning splits from the copy.
     private static final Set<String> METADATA_NEUTRAL_OPTIONS = ImmutableSet.of(
+            CoreOptions.BLOB_AS_DESCRIPTOR.key(),
             CoreOptions.READ_BATCH_SIZE.key(),
             CoreOptions.FILE_READER_ASYNC_THRESHOLD.key(),
             CoreOptions.FILE_INDEX_READ_ENABLED.key(),
@@ -105,6 +106,8 @@ public final class PaimonReaderOptions {
             parse(key, value, CoreOptions.SOURCE_SPLIT_OPEN_FILE_COST);
         } else if (CoreOptions.SCAN_MANIFEST_PARALLELISM.key().equals(key)) {
             validateManifestParallelism(value);
+        } else if (CoreOptions.BLOB_AS_DESCRIPTOR.key().equals(key)) {
+            parse(key, value, CoreOptions.BLOB_AS_DESCRIPTOR);
         } else if (CoreOptions.FILE_INDEX_READ_ENABLED.key().equals(key)) {
             parse(key, value, CoreOptions.FILE_INDEX_READ_ENABLED);
         } else {
@@ -180,7 +183,7 @@ public final class PaimonReaderOptions {
         validateEffectiveTable(effectiveSource);
         if (effectiveSource instanceof FileStoreTable) {
             // Paimon dispatches fallback reads only when the fallback pair is the system wrapper's
-            // immediate child; a privilege decorator must not hide that pair during this rebuild.
+            // immediate child; unwrap the source down to that pair during this rebuild.
             FileStoreTable systemSource = PaimonTableDecorators.unwrapToFallbackOrBase(
                     (FileStoreTable) effectiveSource);
             Table rebuilt = SystemTableLoader.load(systemTableType, systemSource);
@@ -189,6 +192,14 @@ public final class PaimonReaderOptions {
                         + systemTableType + "'");
             }
             return rebuilt;
+        }
+        // Non-file sources cannot be rebuilt through SystemTableLoader; retain their wrapper's
+        // own copy semantics after independently validating the source's effective options.
+        if (scanOptions != null && !scanOptions.isEmpty()) {
+            systemTable = PaimonScanParams.isOptionsPin(scanOptions)
+                    ? PaimonScanParams.applyOptions(systemTable, scanOptions)
+                    : PaimonScanParams.copyWithHistoricalSchema(systemTable,
+                            PaimonIncrementalScanParams.applyResetsIfIncremental(scanOptions));
         }
         return runtimeSafeTable(systemTable);
     }
@@ -208,7 +219,7 @@ public final class PaimonReaderOptions {
         if (scanOptions != null && !scanOptions.isEmpty()) {
             // Incremental ranges are relation state too; rebuilding a capped system wrapper from the
             // undecorated source must not silently turn @incr back into a latest scan.
-            effectiveSource = sourceTable.copy(
+            effectiveSource = PaimonScanParams.copyWithHistoricalSchema(sourceTable,
                     PaimonIncrementalScanParams.applyResetsIfIncremental(scanOptions));
         }
         return runtimeSafeTable(effectiveSource);
@@ -224,23 +235,6 @@ public final class PaimonReaderOptions {
                     pair.other(), safeBound, materializeAbsent);
             return main == pair.wrapped() && other == pair.other()
                     ? table : PaimonTableDecorators.rebuildFallbackPair(pair, main, other);
-        }
-
-        if (table instanceof DelegatedFileStoreTable) {
-            if (!(table instanceof PrivilegedFileStoreTable)) {
-                throw new IllegalArgumentException("Unsupported Paimon planning table delegate: "
-                        + table.getClass().getName());
-            }
-            FileStoreTable wrapped = ((DelegatedFileStoreTable) table).wrapped();
-            FileStoreTable normalized = normalizeManifestParallelism(
-                    wrapped, safeBound, materializeAbsent);
-            if (normalized == wrapped) {
-                return table;
-            }
-            // A delegate copy broadcasts one value to every fallback branch. Check authorization
-            // before peeling the privilege-only layer so branch-local limits remain independent.
-            ((FileStoreTable) table).newScan();
-            return normalized;
         }
 
         if (!(table instanceof FileStoreTable)) {
@@ -294,7 +288,7 @@ public final class PaimonReaderOptions {
             validateEffectiveTable(((FallbackReadFileStoreTable) table).other());
         }
         if (table instanceof DelegatedFileStoreTable) {
-            // Privilege and other supported delegates can hide a fallback planner behind their
+            // Delegates can hide a fallback planner behind their
             // own visible main options, so traverse the complete planning-handle chain.
             validateEffectiveTable(((DelegatedFileStoreTable) table).wrapped());
         }

@@ -29,6 +29,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionInfo;
 import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.ReplicaAllocation;
+import org.apache.doris.catalog.RowTtlConfig;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
@@ -42,7 +43,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
-import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.MetaLockUtils;
@@ -59,6 +59,8 @@ import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBinding;
+import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBindings;
 import org.apache.doris.nereids.trees.plans.commands.AlterViewCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
@@ -95,6 +97,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.ReplaceTableOp;
 import org.apache.doris.persist.AlterMTMV;
 import org.apache.doris.persist.AlterViewInfo;
 import org.apache.doris.persist.BatchModifyPartitionsInfo;
+import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.ModifyCommentOperationLog;
 import org.apache.doris.persist.ModifyPartitionInfo;
 import org.apache.doris.persist.ModifyTableEngineOperationLog;
@@ -180,7 +183,7 @@ public class Alter {
 
     private boolean processAlterOlapTable(AlterTableCommand command, OlapTable olapTable,
             List<AlterOp> alterOps,
-            Database db) throws UserException {
+            Database db, ReplaceTableBindings bindings) throws UserException {
         if (olapTable.getDataSortInfo() != null
                 && olapTable.getDataSortInfo().getSortType() == TSortType.ZORDER) {
             throw new UserException("z-order table can not support schema change!");
@@ -188,11 +191,11 @@ public class Alter {
 
         // check conflict alter ops first
         alterOps.addAll(command.getOps());
-        return processAlterOlapTableInternal(alterOps, olapTable, db, command.toSql());
+        return processAlterOlapTableInternal(alterOps, olapTable, db, command.toSql(), bindings);
     }
 
     private boolean processAlterOlapTableInternal(List<AlterOp> alterOps, OlapTable olapTable,
-                                                  Database db, String sql) throws UserException {
+            Database db, String sql, ReplaceTableBindings bindings) throws UserException {
         if (olapTable.getDataSortInfo() != null
                 && olapTable.getDataSortInfo().getSortType() == TSortType.ZORDER) {
             throw new UserException("z-order table can not support schema change!");
@@ -229,9 +232,9 @@ public class Alter {
             currentAlterOps.checkMTMVAllow(alterOps);
         }
 
-        // For row binlog tables, only allow operations explicitly marked as safe.
-        if (olapTable.needRowBinlog()) {
-            currentAlterOps.checkRowBinlogAllow(alterOps);
+        // For changelog tables, only allow operations explicitly marked as safe.
+        if (olapTable.hasChangelog()) {
+            currentAlterOps.checkChangelogAllow(alterOps);
         }
 
         // check cluster capacity and db quota, only need to check once.
@@ -275,6 +278,7 @@ public class Alter {
                     "Can not set UNIQUE KEY table that enables Merge-On-write"
                         + " with storage policy(" + currentStoragePolicy + ")");
             }
+            ((SchemaChangeHandler) schemaChangeHandler).checkCanSetStoragePolicy(db, olapTable, currentStoragePolicy);
             olapTable.setStoragePolicy(currentStoragePolicy);
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.checkIsBeingSynced(alterOps)) {
@@ -290,6 +294,15 @@ public class Alter {
             }
             // TODO(Drogon): check error
             ((SchemaChangeHandler) schemaChangeHandler).updateBinlogConfig(db, olapTable, alterOps);
+        } else if (currentAlterOps.checkChangelogConfigChange(alterOps)) {
+            if (!Config.enable_feature_changelog) {
+                throw new DdlException("Changelog feature is not enabled");
+            }
+            ((SchemaChangeHandler) schemaChangeHandler).updateChangelogConfig(db, olapTable, alterOps);
+        } else if (alterOps.size() == 1 && alterOps.get(0).getProperties() != null
+                && alterOps.get(0).getProperties().containsKey(RowTtlConfig.TTL_PROPERTY)) {
+            ((SchemaChangeHandler) schemaChangeHandler).updateRowTtl(db, olapTable,
+                    alterOps.get(0).getProperties().get(RowTtlConfig.TTL_PROPERTY));
         } else if (currentAlterOps.hasSchemaChangeOp()) {
             // schema change, or change properties that need schema change(dynamic partition, storage_medium...)
             schemaChangeHandler.process(sql, alterOps, db, olapTable);
@@ -351,12 +364,11 @@ public class Alter {
             processRename(db, olapTable, alterOps);
             newBaseTableInfo = Optional.of(new BaseTableInfo(olapTable));
         } else if (currentAlterOps.hasReplaceTableOp()) {
-            processReplaceTable(db, olapTable, alterOps);
-            // after replace table, olapTable may still be old name, so need set it to new name
-            ReplaceTableOp op = (ReplaceTableOp) alterOps.get(0);
-            String newTblName = op.getTblName();
+            processReplaceTable(db, olapTable, alterOps, bindings);
+            oldBaseTableInfo.setTableName(bindings.original().name());
             newBaseTableInfo = Optional.of(new BaseTableInfo(olapTable));
-            newBaseTableInfo.get().setTableName(newTblName);
+            // The original object may have been dropped by a non-swap replacement.
+            newBaseTableInfo.get().setTableName(bindings.replacement().name());
         } else if (currentAlterOps.contains(AlterOpType.MODIFY_TABLE_PROPERTY_SYNC)) {
             needProcessOutsideTableLock = true;
         } else if (currentAlterOps.contains(AlterOpType.MODIFY_DISTRIBUTION)) {
@@ -400,8 +412,7 @@ public class Alter {
         }
         olapTable.writeLock();
         try {
-            NereidsSqlCacheManager sqlCacheManager = Env.getCurrentEnv().getSqlCacheManager();
-            sqlCacheManager.invalidateAboutTable(olapTable);
+            Env.getCurrentEnv().onTableChanged(olapTable);
         } finally {
             olapTable.writeUnlock();
         }
@@ -642,15 +653,22 @@ public class Alter {
      * 1. processAlterOlapTable will trigger schemaChangeHandler.process
      * 2. as ModifyTablePropertiesClause trigger schemaChangeHandler.updateTableProperties
      */
-    public void processAlterTable(AlterTableCommand command) throws UserException {
+    public void processAlterTable(AlterTableCommand command, ReplaceTableBindings bindings) throws UserException {
         TableNameInfo dbTableName = command.getTbl();
         String ctlName = dbTableName.getCtl();
         String dbName = dbTableName.getDb();
         String tableName = dbTableName.getTbl();
-        DatabaseIf dbIf = Env.getCurrentEnv().getCatalogMgr()
-                .getCatalogOrDdlException(ctlName)
-                .getDbOrDdlException(dbName);
-        TableIf tableIf = dbIf.getTableOrDdlException(tableName);
+        DatabaseIf<?> dbIf;
+        TableIf tableIf;
+        if (bindings == null) {
+            dbIf = Env.getCurrentEnv().getCatalogMgr()
+                    .getCatalogOrDdlException(ctlName)
+                    .getDbOrDdlException(dbName);
+            tableIf = dbIf.getTableOrDdlException(tableName);
+        } else {
+            dbIf = bindings.database();
+            tableIf = bindings.original().table();
+        }
         List<AlterOp> alterOps = Lists.newArrayList();
         // some operations will take long time to process, need to be done outside the table lock
         boolean needProcessOutsideTableLock = false;
@@ -658,7 +676,8 @@ public class Alter {
             case MATERIALIZED_VIEW:
             case OLAP:
                 OlapTable olapTable = (OlapTable) tableIf;
-                needProcessOutsideTableLock = processAlterOlapTable(command, olapTable, alterOps, (Database) dbIf);
+                needProcessOutsideTableLock = processAlterOlapTable(command, olapTable, alterOps, (Database) dbIf,
+                        bindings);
                 break;
             case ODBC:
             case JDBC:
@@ -700,6 +719,8 @@ public class Alter {
                 OlapTable olapTable = (OlapTable) tableIf;
                 checkModifyPartitionStoragePolicyResource(
                         olapTable, partitionNames, properties, clause.isTempPartition());
+                ((SchemaChangeHandler) schemaChangeHandler).checkCanSetStoragePolicy(db, olapTable, partitionNames,
+                        properties.get(PropertyAnalyzer.PROPERTIES_STORAGE_POLICY));
                 ((SchemaChangeHandler) schemaChangeHandler).updatePartitionsProperties(
                         db, tableName, partitionNames, properties);
                 olapTable.writeLockOrDdlException();
@@ -724,26 +745,36 @@ public class Alter {
     }
 
     // entry of processing replace table
-    private void processReplaceTable(Database db, OlapTable origTable, List<AlterOp> alterOps)
-            throws UserException {
+    private void processReplaceTable(Database db, OlapTable origTable,
+            List<AlterOp> alterOps, ReplaceTableBindings bindings) throws UserException {
+        if (bindings == null) {
+            throw new DdlException("Missing authorized table bindings for REPLACE TABLE");
+        }
         ReplaceTableOp clause = (ReplaceTableOp) alterOps.get(0);
-        String newTblName = clause.getTblName();
-        Table newTable = db.getTableOrMetaException(newTblName);
+        String newTblName = bindings.replacement().name();
+        TableIf newTable = bindings.replacement().table();
         if (newTable.getType() == TableType.MATERIALIZED_VIEW) {
             throw new DdlException("replace table[" + newTblName + "] cannot be a materialized view");
         }
-        boolean swapTable = clause.isSwapTable();
-        boolean isForce = clause.isForce();
-        processReplaceTable(db, origTable, newTblName, swapTable, isForce);
+        if (newTable.getType() != TableType.OLAP) {
+            throw new MetaNotFoundException("Type of " + newTblName + " doesn't match, expected a regular OLAP table");
+        }
+        processReplaceTable(db, origTable, newTblName, clause.isSwapTable(), clause.isForce(), bindings);
     }
 
     public void processReplaceTable(Database db, OlapTable origTable, String newTblName,
                                     boolean swapTable, boolean isForce)
             throws UserException {
+        processReplaceTable(db, origTable, newTblName, swapTable, isForce, null);
+    }
+
+    private void processReplaceTable(Database db, OlapTable origTable, String newTblName,
+            boolean swapTable, boolean isForce, ReplaceTableBindings bindings) throws UserException {
         db.writeLockOrDdlException();
         try {
-            List<TableType> tableTypes = Lists.newArrayList(TableType.OLAP, TableType.MATERIALIZED_VIEW);
-            Table newTbl = db.getTableOrMetaException(newTblName, tableTypes);
+            Table newTbl = bindings == null
+                    ? db.getTableOrMetaException(newTblName, TableType.OLAP, TableType.MATERIALIZED_VIEW)
+                    : (Table) bindings.replacement().table();
             if (newTbl.isTemporary()) {
                 throw new UserException("Do not support replace with temporary table");
             }
@@ -752,6 +783,9 @@ public class Alter {
             tableList.sort((Comparator.comparing(Table::getId)));
             MetaLockUtils.writeLockTablesOrMetaException(tableList);
             try {
+                if (bindings != null) {
+                    checkReplaceTableBindings(db, bindings);
+                }
                 String oldTblName = origTable.getName();
                 // First, we need to check whether the table to be operated on can be renamed
                 olapNewTbl.checkAndSetName(oldTblName, true);
@@ -776,6 +810,24 @@ public class Alter {
         } finally {
             db.writeUnlock();
         }
+    }
+
+    private void checkReplaceTableBindings(Database db, ReplaceTableBindings bindings) throws DdlException {
+        if (!bindings.databaseName().equals(db.getFullName())
+                || Env.getCurrentInternalCatalog().getDbNullable(bindings.databaseLookupName()) != db
+                || !matchesReplaceTableBinding(db, bindings.original())
+                || !matchesReplaceTableBinding(db, bindings.replacement())) {
+            throw new DdlException("Table bindings changed before REPLACE TABLE");
+        }
+    }
+
+    private boolean matchesReplaceTableBinding(Database db, ReplaceTableBinding binding) {
+        TableIf table = binding.table();
+        return table.getType() == TableType.OLAP && !table.isTemporary()
+                && binding.name().equals(table.getName())
+                && db.getTableNullable(binding.lookupName()) == table
+                && (binding.name().equals(binding.lookupName()) || db.getTableNullable(binding.name()) == table)
+                && db.getTableNullable(table.getId()) == table;
     }
 
     public void replayReplaceTable(ReplaceTableOperationLog log) throws MetaNotFoundException {
@@ -846,8 +898,11 @@ public class Alter {
             // rename origin table name to new table name and add it to database
             origTable.checkAndSetName(newTblName, false);
             db.registerTable(origTable);
-        } else {
-
+        }
+        // Advance revisions after the name mapping changes, retaining both original dependency identities.
+        Env.getCurrentEnv().onTableChanged(origTable, oldTblName);
+        Env.getCurrentEnv().onTableChanged(newTbl, newTblName);
+        if (!swapTable) {
             // not swap, the origin table is not used anymore, need to drop all its tablets.
             // put original table to recycle bin.
             if (isForce) {
@@ -1357,15 +1412,20 @@ public class Alter {
     public void processAlterMTMV(AlterMTMV alterMTMV, boolean isReplay) {
         TableNameInfo tbl = alterMTMV.getMvName();
         MTMV mtmv = null;
+        // ALTER_REFRESH_INFO and ALTER_STATUS journal themselves from inside the MV write lock that
+        // applies them: mutation and enqueue have to be the same step, or a record submitted in
+        // between can be replayed on either side of this one. Their journal write is awaited after the
+        // lock is released, like the other journaled MTMV changes.
+        EditLogItem editLogItem = null;
         try {
             Database db = Env.getCurrentInternalCatalog().getDbOrDdlException(tbl.getDb());
             mtmv = (MTMV) db.getTableOrMetaException(tbl.getTbl(), TableType.MATERIALIZED_VIEW);
             switch (alterMTMV.getOpType()) {
                 case ALTER_REFRESH_INFO:
-                    mtmv.alterRefreshInfo(alterMTMV.getRefreshInfo());
+                    editLogItem = mtmv.alterRefreshInfo(alterMTMV, isReplay);
                     break;
                 case ALTER_STATUS:
-                    mtmv.alterStatus(alterMTMV.getStatus());
+                    editLogItem = mtmv.alterStatus(alterMTMV, isReplay);
                     break;
                 case ALTER_PROPERTY:
                     // Live ALTER PROPERTY statements call processAlterMTMVProperty directly
@@ -1401,8 +1461,8 @@ public class Alter {
             if (alterMTMV.isNeedRebuildJob()) {
                 Env.getCurrentEnv().getMtmvService().alterJob(mtmv, isReplay);
             }
-            if (!isReplay) {
-                Env.getCurrentEnv().getEditLog().logAlterMTMV(alterMTMV);
+            if (editLogItem != null) {
+                editLogItem.await();
             }
         } catch (UserException e) {
             // if MTMV has been dropped, ignore this exception

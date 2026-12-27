@@ -25,9 +25,11 @@
 #include <gtest/gtest-test-part.h>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <cstring>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <vector>
@@ -35,13 +37,20 @@
 #include "common/config.h"
 #include "common/exception.h"
 #include "core/block/block.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_string.h"
 #include "core/field.h"
 #include "core/value/timestamp_ns_value.h"
 #include "io/fs/local_file_system.h"
 #include "runtime/index_policy/index_policy_mgr.h"
 #include "runtime/runtime_state.h"
+#include "storage/index/clucene_terms.h"
+#include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_fs_directory.h"
@@ -54,12 +63,17 @@
 #include "storage/index/inverted/snii/snii_index_writer.h"
 #include "storage/index/inverted/snii/snii_query_oracle.h"
 #include "storage/index/inverted/snii/stats/snii_stats_provider.h"
-#include "storage/iterator/olap_data_convertor.h"
+#include "storage/segment/array_index_input_helper.h"
+#include "storage/segment/column_writer.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/defer_op.h"
 #include "util/faststring.h"
+#include "util/json/path_in_data.h"
 #include "util/slice.h"
+#include "util/uid_util.h"
 
 using namespace lucene::index;
 using doris::segment_v2::IndexFileWriter;
@@ -149,6 +163,9 @@ public:
 };
 
 class InvertedIndexWriterTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
     using ExpectedDocMap = std::map<std::string, std::vector<int>>;
 
 public:
@@ -381,7 +398,7 @@ public:
             std::cout << "init tmp file dirs error:" << st.to_string() << std::endl;
             return;
         }
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 1024 * 1024 * 1024;
@@ -390,12 +407,17 @@ public:
         _inverted_index_query_cache = std::unique_ptr<segment_v2::InvertedIndexQueryCache>(
                 InvertedIndexQueryCache::create_global_cache(inverted_index_cache_limit, 1));
 
-        ExecEnv::GetInstance()->set_inverted_index_searcher_cache(
-                _inverted_index_searcher_cache.get());
-        ExecEnv::GetInstance()->_inverted_index_query_cache = _inverted_index_query_cache.get();
+        auto* exec_env = ExecEnv::GetInstance();
+        exec_env->set_inverted_index_searcher_cache(_inverted_index_searcher_cache.get());
+        exec_env->set_inverted_index_query_cache(_inverted_index_query_cache.get());
     }
 
     void TearDown() override {
+        // Later tests can look up both caches through ExecEnv. Restore the
+        // previous pointers before this fixture frees the installed caches.
+        auto* exec_env = ExecEnv::GetInstance();
+        exec_env->set_inverted_index_query_cache(_previous_query_cache);
+        exec_env->set_inverted_index_searcher_cache(_previous_searcher_cache);
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_absolute_dir).ok());
     }
 
@@ -479,6 +501,108 @@ public:
         *logical_reader = std::move(logical_result.value());
     }
 
+    // A CLucene keyword index on `column` that ignores values longer than `ignore_above`, in
+    // the V2 file format, holding what `write` writes through the index file writer.
+    template <typename Write>
+    void write_clucene_keyword_index(const TabletColumn& column, std::string_view rowset_id,
+                                     uint32_t ignore_above, Write&& write, TabletIndex* index_meta,
+                                     std::string* index_path_prefix) {
+        TabletIndexPB index_pb;
+        index_pb.set_index_type(IndexType::INVERTED);
+        index_pb.set_index_id(1);
+        index_pb.set_index_name("idx_keyword");
+        index_pb.add_col_unique_id(column.unique_id());
+        index_pb.mutable_properties()->insert({"ignore_above", std::to_string(ignore_above)});
+        index_meta->init_from_pb(index_pb);
+
+        *index_path_prefix = InvertedIndexDescriptor::get_index_file_path_prefix(
+                local_segment_path(kTestDir, rowset_id, 0));
+        const std::string index_path =
+                InvertedIndexDescriptor::get_index_file_path_v2(*index_path_prefix);
+        io::FileWriterPtr compound_file;
+        io::FileWriterOptions opts;
+        auto fs = io::global_local_filesystem();
+        ASSERT_TRUE(fs->create_file(index_path, &compound_file, &opts).ok());
+        IndexFileWriter index_file_writer(fs, *index_path_prefix, std::string(rowset_id), 0,
+                                          InvertedIndexStorageFormatPB::V2,
+                                          std::move(compound_file));
+        write(&index_file_writer);
+        ASSERT_TRUE(index_file_writer.begin_close().ok());
+        ASSERT_TRUE(index_file_writer.finish_close().ok());
+    }
+
+    // Writes `batches` of `rows`, each a (row_pos, num_rows) pair, through a column writer of
+    // `column` that builds the index `index_meta`, as a segment writer does.
+    void write_through_column_writer(const TabletColumn& column, ColumnMetaPB meta,
+                                     std::string_view rowset_id, const IColumn& rows,
+                                     const std::vector<std::pair<size_t, size_t>>& batches,
+                                     IndexFileWriter* index_file_writer,
+                                     const TabletIndex* index_meta) {
+        io::FileWriterPtr data_file;
+        ASSERT_TRUE(io::global_local_filesystem()
+                            ->create_file(local_segment_path(kTestDir, rowset_id, 0), &data_file)
+                            .ok());
+        ColumnWriterOptions opts;
+        opts.meta = &meta;
+        opts.need_inverted_index = true;
+        opts.inverted_indexes = {index_meta};
+        opts.index_file_writer = index_file_writer;
+        std::unique_ptr<ColumnWriter> writer;
+        ASSERT_TRUE(ColumnWriter::create(opts, &column, data_file.get(), &writer).ok());
+        ASSERT_TRUE(writer->init().ok());
+        for (const auto& [row_pos, num_rows] : batches) {
+            const Status st = writer->append(rows, row_pos, num_rows);
+            ASSERT_TRUE(st.ok()) << st;
+        }
+        ASSERT_TRUE(writer->finish().ok());
+        ASSERT_TRUE(writer->write_inverted_index().ok());
+        ASSERT_TRUE(data_file->close().ok());
+    }
+
+    static ColumnMetaPB char_column_meta(int32_t column_id, int32_t length) {
+        ColumnMetaPB meta;
+        meta.set_column_id(column_id);
+        meta.set_unique_id(column_id);
+        meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_CHAR));
+        meta.set_length(length);
+        meta.set_encoding(DICT_ENCODING);
+        meta.set_compression(segment_v2::CompressionTypePB::LZ4F);
+        meta.set_is_nullable(true);
+        return meta;
+    }
+
+    // An ARRAY<Nullable(STRING)> column holding `rows`, std::nullopt for a NULL item.
+    static MutableColumnPtr string_array_column(
+            const std::vector<std::vector<std::optional<std::string>>>& rows) {
+        DataTypePtr array_type =
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeString>()));
+        MutableColumnPtr column = array_type->create_column();
+        for (const auto& row : rows) {
+            Array array;
+            for (const auto& item : row) {
+                array.push_back(item ? Field::create_field<TYPE_STRING>(*item) : Field());
+            }
+            column->insert(Field::create_field<TYPE_ARRAY>(array));
+        }
+        return column;
+    }
+
+    // An ARRAY<VARCHAR> column whose items may be NULL.
+    static TabletColumn string_array_tablet_column() {
+        TabletColumn array_column;
+        array_column.set_name("arr_str");
+        array_column.set_unique_id(1);
+        array_column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+        array_column.set_is_nullable(false);
+        TabletColumn item_column;
+        item_column.set_name("item");
+        item_column.set_type(FieldType::OLAP_FIELD_TYPE_VARCHAR);
+        item_column.set_length(10);
+        item_column.set_is_nullable(true);
+        array_column.add_sub_column(item_column);
+        return array_column;
+    }
+
     // Check if .nrm file exists in the inverted index
     // Norms files store normalization factors for scoring, typically created when field is tokenized
     bool check_norms_file_exists(const std::string& index_prefix, const TabletIndex* index_meta) {
@@ -531,9 +655,11 @@ public:
     }
 
     // Helper method to create an inverted index with tokenization enabled
-    void create_tokenized_index(std::string_view rowset_id, int seg_id, bool enable_analyzer,
-                                const std::string& index_suffix = "",
-                                const std::map<std::string, std::string>& extra_properties = {}) {
+    void create_tokenized_index(
+            std::string_view rowset_id, int seg_id, bool enable_analyzer,
+            const std::string& index_suffix = "",
+            const std::map<std::string, std::string>& extra_properties = {},
+            InvertedIndexStorageFormatPB format = InvertedIndexStorageFormatPB::V2) {
         auto tablet_schema = create_schema();
 
         // Create index meta with tokenization setting
@@ -573,9 +699,9 @@ public:
         auto fs = io::global_local_filesystem();
         Status sts = fs->create_file(index_path, &file_writer, &opts);
         ASSERT_TRUE(sts.ok()) << sts;
-        auto index_file_writer = std::make_unique<IndexFileWriter>(
-                fs, index_path_prefix, std::string {rowset_id}, seg_id,
-                InvertedIndexStorageFormatPB::V2, std::move(file_writer));
+        auto index_file_writer =
+                std::make_unique<IndexFileWriter>(fs, index_path_prefix, std::string {rowset_id},
+                                                  seg_id, format, std::move(file_writer));
 
         // Get field for column c2
         const TabletColumn& column = tablet_schema->column(1); // c2 is the second column
@@ -593,7 +719,8 @@ public:
         std::vector<Slice> values = {Slice("hello world"), Slice("testing value"),
                                      Slice("sample data")};
 
-        status = column_writer->add_values("c2", values.data(), values.size());
+        status = column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                           values.size());
         EXPECT_TRUE(status.ok()) << status;
 
         // Finish and close
@@ -650,7 +777,8 @@ public:
                                      Slice("apple"), // Duplicate to test frequency
                                      Slice("date")};
 
-        status = column_writer->add_values("c2", values.data(), values.size());
+        status = column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                           values.size());
         EXPECT_TRUE(status.ok()) << status;
 
         // Finish and close
@@ -716,7 +844,8 @@ public:
         // Add some regular values
         std::vector<Slice> values = {Slice("apple"), Slice("banana")};
 
-        status = column_writer->add_values("c2", values.data(), values.size());
+        status = column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                           values.size());
         EXPECT_TRUE(status.ok()) << status;
 
         // Add more nulls
@@ -788,7 +917,8 @@ public:
         // Add integer values
         std::vector<int32_t> values = {42, 100, 42, 200, 300};
 
-        status = column_writer->add_values("c1", values.data(), values.size());
+        status = column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                           values.size());
         EXPECT_TRUE(status.ok()) << status;
 
         // Finish and close
@@ -846,7 +976,8 @@ public:
         bool original_config_value = config::enable_inverted_index_correct_term_write;
 
         // Set the config value for this test
-        config::enable_inverted_index_correct_term_write = enable_correct_term_write;
+        test::set_config(config::enable_inverted_index_correct_term_write,
+                         enable_correct_term_write);
 
         // Create column writer
         std::unique_ptr<IndexColumnWriter> column_writer;
@@ -866,7 +997,8 @@ public:
                 Slice("regular")      // Duplicate to test frequency
         };
 
-        status = column_writer->add_values("c2", values.data(), values.size());
+        status = column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                           values.size());
         EXPECT_TRUE(status.ok()) << status;
 
         // Finish and close
@@ -879,7 +1011,7 @@ public:
         EXPECT_TRUE(status.ok()) << status;
 
         // Restore original config value
-        config::enable_inverted_index_correct_term_write = original_config_value;
+        test::set_config(config::enable_inverted_index_correct_term_write, original_config_value);
 
         // Verify the terms stats
         ExpectedDocMap expected {
@@ -948,6 +1080,10 @@ public:
 private:
     std::string _current_dir;
     std::string _absolute_dir;
+    InvertedIndexSearcherCache* const _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
+    InvertedIndexQueryCache* const _previous_query_cache =
+            ExecEnv::GetInstance()->get_inverted_index_query_cache();
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
     std::unique_ptr<InvertedIndexQueryCache> _inverted_index_query_cache;
 };
@@ -1000,9 +1136,10 @@ TEST_F(InvertedIndexWriterTest, TimeStampNsWriteReadFilter) {
     const std::vector<int64_t> values = {std::numeric_limits<int64_t>::min(), -1, 0, 1,
                                          std::numeric_limits<int64_t>::max()};
     ASSERT_TRUE(column_writer->add_nulls(2).ok());
-    ASSERT_TRUE(column_writer->add_values("dt", values.data(), 2).ok());
+    ASSERT_TRUE(column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()), 2).ok());
     ASSERT_TRUE(column_writer->add_nulls(1).ok());
-    ASSERT_TRUE(column_writer->add_values("dt", values.data() + 2, 3).ok());
+    ASSERT_TRUE(
+            column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data() + 2), 3).ok());
     ASSERT_TRUE(column_writer->add_nulls(2).ok());
     ASSERT_TRUE(column_writer->finish().ok());
     ASSERT_TRUE(index_file_writer->begin_close().ok());
@@ -1082,13 +1219,13 @@ TEST_F(InvertedIndexWriterTest, CompareUnicodeStringWriteResults) {
     std::unique_ptr<IndexColumnWriter> column_writer_enabled, column_writer_disabled;
 
     // Set config to enabled for first writer
-    config::enable_inverted_index_correct_term_write = true;
+    test::set_config(config::enable_inverted_index_correct_term_write, true);
     auto status = IndexColumnWriter::create(field, &column_writer_enabled,
                                             index_file_writer_enabled.get(), &idx_meta);
     EXPECT_TRUE(status.ok()) << status;
 
     // Set config to disabled for second writer
-    config::enable_inverted_index_correct_term_write = false;
+    test::set_config(config::enable_inverted_index_correct_term_write, false);
     status = IndexColumnWriter::create(field, &column_writer_disabled,
                                        index_file_writer_disabled.get(), &idx_meta);
     EXPECT_TRUE(status.ok()) << status;
@@ -1104,10 +1241,12 @@ TEST_F(InvertedIndexWriterTest, CompareUnicodeStringWriteResults) {
     };
 
     // Add values to both writers
-    status = column_writer_enabled->add_values("c2", values.data(), values.size());
+    status = column_writer_enabled->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                               values.size());
     EXPECT_TRUE(status.ok()) << status;
 
-    status = column_writer_disabled->add_values("c2", values.data(), values.size());
+    status = column_writer_disabled->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                                values.size());
     EXPECT_TRUE(status.ok()) << status;
 
     // Finish and close both writers
@@ -1126,7 +1265,7 @@ TEST_F(InvertedIndexWriterTest, CompareUnicodeStringWriteResults) {
     EXPECT_TRUE(status.ok()) << status;
 
     // Restore original config value
-    config::enable_inverted_index_correct_term_write = original_config_value;
+    test::set_config(config::enable_inverted_index_correct_term_write, original_config_value);
 
     // Now query both indexes and compare results
     OlapReaderStatistics stats;
@@ -1246,14 +1385,15 @@ TEST_F(InvertedIndexWriterTest, ErrorHandlingInFileWriter) {
 
     // Test with empty values array to trigger certain error paths
     std::vector<Slice> empty_values;
-    status = column_writer->add_values("c2", empty_values.data(), 0);
+    status = column_writer->add_values(reinterpret_cast<const uint8_t*>(empty_values.data()), 0);
     EXPECT_TRUE(status.ok()) << status;
 
     // Test with very large strings that might trigger ignore_above behavior
     std::vector<Slice> large_values;
     std::string large_string(100000, 'a'); // Very large string
     large_values.push_back(Slice(large_string));
-    status = column_writer->add_values("c2", large_values.data(), large_values.size());
+    status = column_writer->add_values(reinterpret_cast<const uint8_t*>(large_values.data()),
+                                       large_values.size());
     EXPECT_TRUE(status.ok()) << status;
 
     // Finish and write
@@ -1293,12 +1433,12 @@ TEST_F(InvertedIndexWriterTest, AnalyzerExceptionReturnsStatus) {
     InvertedIndexColumnWriter<FieldType::OLAP_FIELD_TYPE_VARCHAR> writer(
             column.name(), &index_file_writer, &index_meta);
     ASSERT_TRUE(writer.init().ok());
-    writer.set_analysis_for_test(inverted_index::InvertedIndexAnalyzer::create_reader({}),
+    writer.set_analysis_for_test(std::make_shared<lucene::util::SStringReader<char>>(),
                                  std::make_shared<ImmediateFailureAnalyzer>());
 
     const Slice value("value");
     Status status;
-    EXPECT_NO_THROW(status = writer.add_values(column.name(), &value, 1));
+    EXPECT_NO_THROW(status = writer.add_values(reinterpret_cast<const uint8_t*>(&value), 1));
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_ANALYZER_ERROR) << status;
 }
 
@@ -1329,25 +1469,20 @@ TEST_F(InvertedIndexWriterTest, ArrayAnalyzerExceptionReturnsStatus) {
     InvertedIndexColumnWriter<FieldType::OLAP_FIELD_TYPE_VARCHAR> writer(
             column.name(), &index_file_writer, &index_meta);
     ASSERT_TRUE(writer.init().ok());
-    writer.set_analysis_for_test(inverted_index::InvertedIndexAnalyzer::create_reader({}),
+    writer.set_analysis_for_test(std::make_shared<lucene::util::SStringReader<char>>(),
                                  std::make_shared<ImmediateFailureAnalyzer>());
 
     const Slice value("value");
     const uint64_t offsets[] = {0, 1};
     Status status;
-    EXPECT_NO_THROW(status = writer.add_array_values(sizeof(Slice), &value, nullptr,
-                                                     reinterpret_cast<const uint8_t*>(offsets), 1));
+    EXPECT_NO_THROW(status = writer.add_array_values(sizeof(Slice),
+                                                     reinterpret_cast<const uint8_t*>(&value),
+                                                     nullptr, offsets, 1));
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_ANALYZER_ERROR) << status;
 }
 
 // Test case for array values with mixed null and non-null elements
 TEST_F(InvertedIndexWriterTest, ArrayValuesWithNulls) {
-    // Create TabletSchema with array column (reference inverted_index_array_test.cpp)
-    TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
-    TabletSchemaPB tablet_schema_pb;
-    tablet_schema_pb.set_keys_type(DUP_KEYS);
-    tablet_schema->init_from_pb(tablet_schema_pb);
-
     TabletColumn array_column;
     array_column.set_name("arr1");
     array_column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
@@ -1360,7 +1495,6 @@ TEST_F(InvertedIndexWriterTest, ArrayValuesWithNulls) {
     child_column.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
     child_column.set_length(INT_MAX);
     array_column.add_sub_column(child_column);
-    tablet_schema->append_column(array_column);
 
     // Create index meta for array
     auto index_meta_pb = std::make_unique<TabletIndexPB>();
@@ -1426,33 +1560,8 @@ TEST_F(InvertedIndexWriterTest, ArrayValuesWithNulls) {
     Block block;
     block.insert(type_and_name);
 
-    // Use OlapBlockDataConvertor to convert (reference inverted_index_array_test.cpp)
-    OlapBlockDataConvertor convertor(tablet_schema.get(), {0});
-    convertor.set_source_content(&block, 0, block.rows());
-    auto [st, accessor] = convertor.convert_column_data(0);
-    EXPECT_EQ(st, Status::OK());
-
-    // The conversion result is an array of 4 pointers:
-    //   [0]: Total number of elements (elem_cnt)
-    //   [1]: Offsets array pointer
-    //   [2]: Nested item data pointer
-    //   [3]: Nested nullmap pointer
-    const auto* data_ptr = reinterpret_cast<const uint64_t*>(accessor->get_data());
-    const auto* offsets_ptr = reinterpret_cast<const uint8_t*>(data_ptr[1]);
-    const void* item_data = reinterpret_cast<const void*>(data_ptr[2]);
-    const auto* item_nullmap = reinterpret_cast<const uint8_t*>(data_ptr[3]);
-
-    // Get the length of the subfield
-    auto field_size = field_type_size(field->get_sub_column(0).type());
-
-    // Call the inverted index writing interface
-    status = column_writer->add_array_values(field_size, item_data, item_nullmap, offsets_ptr,
-                                             block.rows());
-    EXPECT_TRUE(status.ok()) << status;
-
-    // Add array nulls
-    const auto* null_map = accessor->get_nullmap();
-    status = column_writer->add_array_nulls(null_map, block.rows());
+    status = feed_array_rows(*column_writer, child_column.type(), *block.get_by_position(0).column,
+                             block.rows());
     EXPECT_TRUE(status.ok()) << status;
 
     // Finish and write
@@ -1467,12 +1576,6 @@ TEST_F(InvertedIndexWriterTest, ArrayValuesWithNulls) {
 
 // Test case for numeric array values with error conditions
 TEST_F(InvertedIndexWriterTest, NumericArrayWithErrorConditions) {
-    // Create TabletSchema with numeric array column (reference inverted_index_array_test.cpp)
-    TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
-    TabletSchemaPB tablet_schema_pb;
-    tablet_schema_pb.set_keys_type(DUP_KEYS);
-    tablet_schema->init_from_pb(tablet_schema_pb);
-
     TabletColumn array_column;
     array_column.set_name("arr_num");
     array_column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
@@ -1485,7 +1588,6 @@ TEST_F(InvertedIndexWriterTest, NumericArrayWithErrorConditions) {
     child_column.set_type(FieldType::OLAP_FIELD_TYPE_INT);
     child_column.set_length(4);
     array_column.add_sub_column(child_column);
-    tablet_schema->append_column(array_column);
 
     // Create index meta for numeric BKD
     auto index_meta_pb = std::make_unique<TabletIndexPB>();
@@ -1557,37 +1659,12 @@ TEST_F(InvertedIndexWriterTest, NumericArrayWithErrorConditions) {
     Block block;
     block.insert(type_and_name);
 
-    // Use OlapBlockDataConvertor to convert (reference inverted_index_array_test.cpp)
-    OlapBlockDataConvertor convertor(tablet_schema.get(), {0});
-    convertor.set_source_content(&block, 0, block.rows());
-    auto [st, accessor] = convertor.convert_column_data(0);
-    EXPECT_EQ(st, Status::OK());
-
-    // The conversion result is an array of 4 pointers:
-    //   [0]: Total number of elements (elem_cnt)
-    //   [1]: Offsets array pointer
-    //   [2]: Nested item data pointer
-    //   [3]: Nested nullmap pointer
-    const auto* data_ptr = reinterpret_cast<const uint64_t*>(accessor->get_data());
-    const auto* offsets_ptr = reinterpret_cast<const uint8_t*>(data_ptr[1]);
-    const void* item_data = reinterpret_cast<const void*>(data_ptr[2]);
-    const auto* item_nullmap = reinterpret_cast<const uint8_t*>(data_ptr[3]);
-
-    // Get the length of the subfield
-    auto field_size = field_type_size(field->get_sub_column(0).type());
-
-    // Call the inverted index writing interface
-    status = column_writer->add_array_values(field_size, item_data, item_nullmap, offsets_ptr,
-                                             block.rows());
+    status = feed_array_rows(*column_writer, child_column.type(), *block.get_by_position(0).column,
+                             block.rows());
     EXPECT_TRUE(status.ok()) << status;
 
-    // Add array nulls
-    const auto* null_map = accessor->get_nullmap();
-    status = column_writer->add_array_nulls(null_map, block.rows());
-    EXPECT_TRUE(status.ok()) << status;
-
-    // Test with zero count to trigger specific branch
-    status = column_writer->add_array_values(field_size, item_data, nullptr, offsets_ptr, 0);
+    // A zero-row batch returns before reading its items or offsets.
+    status = column_writer->add_array_values(sizeof(int32_t), nullptr, nullptr, nullptr, 0);
     EXPECT_TRUE(status.ok()) << status;
 
     // Finish and write
@@ -1598,6 +1675,133 @@ TEST_F(InvertedIndexWriterTest, NumericArrayWithErrorConditions) {
     EXPECT_TRUE(status.ok()) << status;
     status = index_file_writer->finish_close();
     EXPECT_TRUE(status.ok()) << status;
+}
+
+// The array conversion boundary reads the block's whole item column and the
+// index of the batch's first element; the elements before it belong to earlier
+// batches.
+TEST_F(InvertedIndexWriterTest, NumericArrayBatchStartsAtFirstItem) {
+    TabletColumn array_column;
+    array_column.set_name("arr_num");
+    array_column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+    array_column.set_is_nullable(false);
+    TabletColumn child_column;
+    child_column.set_name("arr_sub_int");
+    child_column.set_type(FieldType::OLAP_FIELD_TYPE_INT);
+    child_column.set_length(4);
+    array_column.add_sub_column(child_column);
+
+    auto index_meta_pb = std::make_unique<TabletIndexPB>();
+    index_meta_pb->set_index_type(IndexType::INVERTED);
+    index_meta_pb->set_index_id(1);
+    index_meta_pb->set_index_name("test");
+    index_meta_pb->clear_col_unique_id();
+    index_meta_pb->add_col_unique_id(0);
+    (*index_meta_pb->mutable_properties())["type"] = "bkd";
+    TabletIndex idx_meta;
+    idx_meta.init_from_pb(*index_meta_pb.get());
+
+    std::string index_path_prefix {InvertedIndexDescriptor::get_index_file_path_prefix(
+            local_segment_path(kTestDir, "test_numeric_array_first_item", 0))};
+    std::string index_path = InvertedIndexDescriptor::get_index_file_path_v2(index_path_prefix);
+    io::FileWriterPtr file_writer;
+    io::FileWriterOptions opts;
+    auto fs = io::global_local_filesystem();
+    ASSERT_TRUE(fs->create_file(index_path, &file_writer, &opts).ok());
+    auto index_file_writer = std::make_unique<IndexFileWriter>(
+            fs, index_path_prefix, "test_numeric_array_first_item", 0,
+            InvertedIndexStorageFormatPB::V2, std::move(file_writer));
+    std::unique_ptr<IndexColumnWriter> column_writer;
+    ASSERT_TRUE(IndexColumnWriter::create(&array_column, &column_writer, index_file_writer.get(),
+                                          &idx_meta)
+                        .ok());
+
+    // Rows 0 and 1 belong to an earlier batch; the batch is rows [2, 4).
+    DataTypePtr array_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeInt32>());
+    MutableColumnPtr col = array_type->create_column();
+    for (const auto& row : std::vector<std::vector<int32_t>> {{1, 2}, {3}, {10, 20}, {30}}) {
+        Array arr;
+        for (int32_t value : row) {
+            arr.push_back(Field::create_field<TYPE_INT>(value));
+        }
+        col->insert(Field::create_field<TYPE_ARRAY>(arr));
+    }
+    const auto& col_array = assert_cast<const ColumnArray&>(*col);
+    auto offsets = ColumnOffset64::create();
+    rebase_offsets(col_array.get_offsets(), 2, 2, 0, offsets.get());
+    StorageBuffers buffer;
+    auto status = feed_array_index(column_writer.get(), child_column.type(), col_array.get_data(),
+                                   col_array.get_offsets()[1], *offsets, nullptr, buffer);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_TRUE(column_writer->finish().ok());
+    ASSERT_TRUE(index_file_writer->begin_close().ok());
+    ASSERT_TRUE(index_file_writer->finish_close().ok());
+
+    check_bkd_index<TYPE_INT>(index_path_prefix, &idx_meta, "arr_num",
+                              std::vector<int32_t> {10, 20, 30}, {0, 0, 1}, 25);
+}
+
+// A batch's items start at first_item, and their NULL flags are read from there too.
+TEST_F(InvertedIndexWriterTest, StringArrayBatchStartsAtFirstItem) {
+    // Rows 0 and 1 belong to an earlier batch; the batch is rows [2, 4).
+    const auto column = string_array_column({{"x", "y"}, {"z"}, {"a", std::nullopt, "b"}, {"c"}});
+    const auto& col_array = assert_cast<const ColumnArray&>(*column);
+    auto offsets = ColumnOffset64::create();
+    rebase_offsets(col_array.get_offsets(), 2, 2, 0, offsets.get());
+
+    const TabletColumn tablet_column = string_array_tablet_column();
+    TabletIndex index_meta;
+    std::string index_path_prefix;
+    write_clucene_keyword_index(
+            tablet_column, "clucene_string_array_first_item", 256,
+            [&](IndexFileWriter* index_file_writer) {
+                std::unique_ptr<IndexColumnWriter> writer;
+                ASSERT_TRUE(IndexColumnWriter::create(&tablet_column, &writer, index_file_writer,
+                                                      &index_meta)
+                                    .ok());
+                StorageBuffers buffer;
+                ASSERT_TRUE(feed_array_index(writer.get(), FieldType::OLAP_FIELD_TYPE_VARCHAR,
+                                             col_array.get_data(), col_array.get_offsets()[1],
+                                             *offsets, nullptr, buffer)
+                                    .ok());
+                ASSERT_TRUE(writer->finish().ok());
+            },
+            &index_meta, &index_path_prefix);
+
+    using Terms = std::vector<std::pair<std::string, std::vector<int>>>;
+    EXPECT_EQ(clucene_terms(index_path_prefix, InvertedIndexStorageFormatPB::V2, &index_meta),
+              (Terms {{"a", {0}}, {"b", {0}}, {"c", {1}}}));
+}
+
+TEST_F(InvertedIndexWriterTest, SniiStringArrayBatchStartsAtFirstItem) {
+    // Rows 0 and 1 belong to an earlier batch; the batch is rows [2, 4).
+    const auto column = string_array_column({{"x", "y"}, {"z"}, {"a", std::nullopt, "b"}, {"c"}});
+    const auto& col_array = assert_cast<const ColumnArray&>(*column);
+    auto offsets = ColumnOffset64::create();
+    rebase_offsets(col_array.get_offsets(), 2, 2, 0, offsets.get());
+
+    std::unique_ptr<IndexFileReader> file_reader;
+    std::unique_ptr<snii::reader::LogicalIndexReader> logical;
+    write_snii_keyword_index(
+            string_array_tablet_column(), "snii_string_array_first_item", 32,
+            [&](IndexColumnWriter* writer) {
+                StorageBuffers buffer;
+                ASSERT_TRUE(feed_array_index(writer, FieldType::OLAP_FIELD_TYPE_VARCHAR,
+                                             col_array.get_data(), col_array.get_offsets()[1],
+                                             *offsets, nullptr, buffer)
+                                    .ok());
+            },
+            &file_reader, &logical);
+
+    std::vector<uint32_t> docids;
+    ASSERT_TRUE(snii::query::term_query(*logical, "a", &docids).ok());
+    EXPECT_EQ(docids, (std::vector<uint32_t> {0}));
+    ASSERT_TRUE(snii::query::term_query(*logical, "b", &docids).ok());
+    EXPECT_EQ(docids, (std::vector<uint32_t> {0}));
+    ASSERT_TRUE(snii::query::term_query(*logical, "c", &docids).ok());
+    EXPECT_EQ(docids, (std::vector<uint32_t> {1}));
+    ASSERT_TRUE(snii::query::term_query(*logical, "x", &docids).ok());
+    EXPECT_TRUE(docids.empty());
 }
 
 // Test case for copy file error handling
@@ -1643,7 +1847,8 @@ TEST_F(InvertedIndexWriterTest, CopyFileErrorHandling) {
 
     // Add some values to create index files
     std::vector<Slice> values = {Slice("test1"), Slice("test2"), Slice("test3")};
-    status = column_writer->add_values("c2", values.data(), values.size());
+    status = column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                       values.size());
     EXPECT_TRUE(status.ok()) << status;
 
     // Finish and write
@@ -1705,7 +1910,8 @@ TEST_F(InvertedIndexWriterTest, BKDWriterErrorConditions) {
     std::vector<int32_t> values = {std::numeric_limits<int32_t>::min(), 0,
                                    std::numeric_limits<int32_t>::max()};
 
-    status = column_writer->add_values("c1", values.data(), values.size());
+    status = column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                       values.size());
     EXPECT_TRUE(status.ok()) << status;
 
     // Add some nulls to test null handling in BKD
@@ -1765,7 +1971,8 @@ TEST_F(InvertedIndexWriterTest, FileCreationAndOutputErrorHandling) {
 
     // Add some values to ensure files are created
     std::vector<Slice> values = {Slice("test1"), Slice("test2")};
-    status = column_writer->add_values("c2", values.data(), values.size());
+    status = column_writer->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                       values.size());
     EXPECT_TRUE(status.ok()) << status;
 
     // Force close on error to test error handling paths
@@ -1793,7 +2000,7 @@ TEST_F(InvertedIndexWriterTest, SniiCharKeywordUsesLogicalValue) {
             column, "snii_char_keyword_logical_value", 3,
             [&](IndexColumnWriter* writer) {
                 const Slice value(padded_value);
-                ASSERT_TRUE(writer->add_values(column.name(), &value, 1).ok());
+                ASSERT_TRUE(writer->add_values(reinterpret_cast<const uint8_t*>(&value), 1).ok());
             },
             &file_reader, &logical);
 
@@ -1830,11 +2037,11 @@ TEST_F(InvertedIndexWriterTest, SniiArrayCharKeywordUsesLogicalValue) {
     write_snii_keyword_index(
             array_column, "snii_array_char_keyword_logical_value", 3,
             [&](IndexColumnWriter* writer) {
-                ASSERT_TRUE(writer->add_array_values(
-                                          field_type_size(item_column.type()), values.data(),
-                                          nullptr, reinterpret_cast<const uint8_t*>(offsets.data()),
-                                          1)
-                                    .ok());
+                ASSERT_TRUE(
+                        writer->add_array_values(field_type_size(item_column.type()),
+                                                 reinterpret_cast<const uint8_t*>(values.data()),
+                                                 nullptr, offsets.data(), 1)
+                                .ok());
             },
             &file_reader, &logical);
 
@@ -1860,7 +2067,7 @@ TEST_F(InvertedIndexWriterTest, SniiVarcharKeywordPreservesNulBytes) {
             column, "snii_varchar_keyword_preserves_nul", 32,
             [&](IndexColumnWriter* writer) {
                 const Slice value(value_with_nul);
-                ASSERT_TRUE(writer->add_values(column.name(), &value, 1).ok());
+                ASSERT_TRUE(writer->add_values(reinterpret_cast<const uint8_t*>(&value), 1).ok());
             },
             &file_reader, &logical);
 
@@ -1869,6 +2076,89 @@ TEST_F(InvertedIndexWriterTest, SniiVarcharKeywordPreservesNulBytes) {
     EXPECT_EQ(docids, (std::vector<uint32_t> {0}));
     ASSERT_TRUE(snii::query::term_query(*logical, "abc", &docids).ok());
     EXPECT_TRUE(docids.empty());
+}
+
+// A column writer pads CHAR to its length before the index sees it, so a CHAR(4) value is
+// held to ignore_above as 4 bytes, whatever its own length; its term reads back up to its
+// first '\0'. The value under a NULL is longer than the CHAR, as load lets it be, and is not
+// read.
+TEST_F(InvertedIndexWriterTest, ColumnWriterIndexesCharPaddedToItsLength) {
+    TabletColumn column;
+    column.set_name("c_char");
+    column.set_unique_id(1);
+    column.set_type(FieldType::OLAP_FIELD_TYPE_CHAR);
+    column.set_length(4);
+    column.set_is_nullable(true);
+    auto values = ColumnString::create();
+    for (const std::string value : {"ab", "longer than four", "cd", "efgh"}) {
+        values->insert_data(value.data(), value.size());
+    }
+    auto null_map = ColumnUInt8::create();
+    for (const uint8_t is_null : {0, 1, 0, 0}) {
+        null_map->insert_value(is_null);
+    }
+    const auto rows = ColumnNullable::create(std::move(values), std::move(null_map));
+
+    using Terms = std::vector<std::pair<std::string, std::vector<int>>>;
+    auto terms = [&](uint32_t ignore_above) {
+        const std::string rowset_id = fmt::format("clucene_char_padded_{}", ignore_above);
+        TabletIndex index_meta;
+        std::string index_path_prefix;
+        write_clucene_keyword_index(
+                column, rowset_id, ignore_above,
+                [&](IndexFileWriter* index_file_writer) {
+                    write_through_column_writer(column, char_column_meta(0, 4), rowset_id, *rows,
+                                                {{0, 1}, {1, 2}, {3, 1}}, index_file_writer,
+                                                &index_meta);
+                },
+                &index_meta, &index_path_prefix);
+        return clucene_terms(index_path_prefix, InvertedIndexStorageFormatPB::V2, &index_meta);
+    };
+    EXPECT_EQ(terms(4), (Terms {{"ab", {0}}, {"cd", {2}}, {"efgh", {3}}}));
+    EXPECT_EQ(terms(3), Terms {});
+}
+
+// The items of an ARRAY<CHAR> are padded once for the item writer and the index, from the
+// batch's first item on.
+TEST_F(InvertedIndexWriterTest, ArrayColumnWriterIndexesCharItemsPaddedToTheirLength) {
+    TabletColumn column;
+    column.set_name("c_array_char");
+    column.set_unique_id(1);
+    column.set_type(FieldType::OLAP_FIELD_TYPE_ARRAY);
+    column.set_is_nullable(false);
+    TabletColumn item_column;
+    item_column.set_name("item");
+    item_column.set_type(FieldType::OLAP_FIELD_TYPE_CHAR);
+    item_column.set_length(4);
+    item_column.set_is_nullable(true);
+    column.add_sub_column(item_column);
+    ColumnMetaPB meta;
+    meta.set_column_id(0);
+    meta.set_unique_id(1);
+    meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_ARRAY));
+    meta.set_length(0);
+    meta.set_encoding(DEFAULT_ENCODING);
+    meta.set_compression(segment_v2::CompressionTypePB::LZ4F);
+    meta.set_is_nullable(false);
+    *meta.add_children_columns() = char_column_meta(1, 4);
+    const auto rows = string_array_column({{"x"}, {"ab", std::nullopt}, {"abcd"}});
+
+    using Terms = std::vector<std::pair<std::string, std::vector<int>>>;
+    auto terms = [&](uint32_t ignore_above) {
+        const std::string rowset_id = fmt::format("clucene_array_char_padded_{}", ignore_above);
+        TabletIndex index_meta;
+        std::string index_path_prefix;
+        write_clucene_keyword_index(
+                column, rowset_id, ignore_above,
+                [&](IndexFileWriter* index_file_writer) {
+                    write_through_column_writer(column, meta, rowset_id, *rows, {{0, 1}, {1, 2}},
+                                                index_file_writer, &index_meta);
+                },
+                &index_meta, &index_path_prefix);
+        return clucene_terms(index_path_prefix, InvertedIndexStorageFormatPB::V2, &index_meta);
+    };
+    EXPECT_EQ(terms(4), (Terms {{"ab", {1}}, {"abcd", {2}}, {"x", {0}}}));
+    EXPECT_EQ(terms(3), Terms {});
 }
 
 // Test case to verify .nrm file creation behavior with different tokenization settings
@@ -1937,9 +2227,8 @@ TEST_F(InvertedIndexWriterTest, NormsFileCreationWithTokenization) {
             << "inverted_index_writer.cpp where .nrm file creation depends on _should_analyzer.";
 }
 
-// Norms take one byte per segment row for every indexed path, so an index on a variant path (a
-// field_pattern index, or the copy inherited by one extracted subcolumn, which carries the path as
-// its index suffix) writes none by default. The "norms" property overrides that per index.
+// The skip setting supplies the default for variant paths, including field_pattern indexes and
+// extracted subcolumns. An explicit "norms" property overrides that default for each index.
 TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
     auto make_index_meta = [](const std::string& index_suffix,
                               const std::map<std::string, std::string>& extra_properties) {
@@ -1964,10 +2253,8 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
                 local_segment_path(kTestDir, rowset_id, seg_id))};
     };
 
-    bool original_skip_norms_for_variant = config::inverted_index_skip_norms_for_variant;
-
     // an analyzed index writes norms wherever it sits, and only "norms" = "false" drops them
-    config::inverted_index_skip_norms_for_variant = false;
+    test::set_config(config::inverted_index_skip_norms_for_variant, false);
 
     create_tokenized_index("plain_column_default", 0, true, "");
     TabletIndex plain_default = make_index_meta("", {});
@@ -1999,9 +2286,8 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
                                         &field_pattern_default))
             << "a field_pattern index must write .nrm by default too";
 
-    // the config drops norms for a variant path index whatever its property says, and leaves every
-    // other index alone
-    config::inverted_index_skip_norms_for_variant = true;
+    // The config supplies the default for variant paths; an explicit property takes precedence.
+    test::set_config(config::inverted_index_skip_norms_for_variant, true);
 
     create_tokenized_index("variant_subcolumn_skipped", 5, true, "v.s_host");
     TabletIndex subcolumn_skipped = make_index_meta("v.s_host", {});
@@ -2009,12 +2295,11 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
                                          &subcolumn_skipped))
             << "the config must drop .nrm for a variant subcolumn index";
 
-    create_tokenized_index("variant_subcolumn_norms_on_skipped", 6, true, "v.s_host",
-                           {{"norms", "true"}});
-    TabletIndex subcolumn_norms_on_skipped = make_index_meta("v.s_host", {{"norms", "true"}});
-    EXPECT_FALSE(check_norms_file_exists(path_prefix("variant_subcolumn_norms_on_skipped", 6),
-                                         &subcolumn_norms_on_skipped))
-            << "the config must win over norms = true on a variant subcolumn index";
+    create_tokenized_index("variant_subcolumn_norms_on", 6, true, "v.s_host", {{"norms", "true"}});
+    TabletIndex subcolumn_norms_on = make_index_meta("v.s_host", {{"norms", "true"}});
+    EXPECT_TRUE(check_norms_file_exists(path_prefix("variant_subcolumn_norms_on", 6),
+                                        &subcolumn_norms_on))
+            << "norms = true must win over the config on a variant subcolumn index";
 
     create_tokenized_index("field_pattern_skipped", 7, true, "", {{"field_pattern", "s_*"}});
     TabletIndex field_pattern_skipped = make_index_meta("", {{"field_pattern", "s_*"}});
@@ -2028,7 +2313,400 @@ TEST_F(InvertedIndexWriterTest, NormsFollowIndexNormsProperty) {
             check_norms_file_exists(path_prefix("plain_column_not_skipped", 8), &plain_not_skipped))
             << "the config must leave an ordinary column index alone";
 
-    config::inverted_index_skip_norms_for_variant = original_skip_norms_for_variant;
+    create_tokenized_index("field_pattern_norms_on", 9, true, "",
+                           {{"field_pattern", "s_*"}, {"norms", "true"}});
+    TabletIndex field_pattern_norms_on =
+            make_index_meta("", {{"field_pattern", "s_*"}, {"norms", "true"}});
+    EXPECT_TRUE(check_norms_file_exists(path_prefix("field_pattern_norms_on", 9),
+                                        &field_pattern_norms_on));
+
+    create_tokenized_index("variant_subcolumn_norms_off_config", 10, true, "v.s_host",
+                           {{"norms", "false"}});
+    EXPECT_FALSE(check_norms_file_exists(path_prefix("variant_subcolumn_norms_off_config", 10),
+                                         &subcolumn_norms_off));
+}
+
+namespace {
+
+// FieldInfos::OMIT_NORMS in the .fnm field bits, and FlagBits::SPARSE_NORMS in its flags.
+constexpr uint8_t kOmitNormsBit = 0x10;
+constexpr uint32_t kSparseNormsFlag = 1U << 1;
+constexpr uint32_t kNormsLayoutRows = 3000;
+
+// What a reader takes from one written index, for comparing the dense and sparse norms layouts.
+struct NormsLayoutView {
+    std::vector<std::string> files;
+    int64_t norms_bytes = 0;
+    bool has_norms = false;
+    std::optional<uint64_t> token_count;
+    // read through norms(field, bytes) before anything is cached, then through norms(field)
+    std::vector<uint8_t> copied_norms;
+    std::vector<uint8_t> cached_norms;
+    // .frq, .prx, .tis and .tii, by file name
+    std::map<std::string, std::string> postings_files;
+    uint8_t fnm_bits = 0;
+    uint32_t fnm_flags = 0;
+
+    bool has_file_ending(std::string_view extension) const {
+        return std::any_of(files.begin(), files.end(),
+                           [&](const std::string& file) { return file.ends_with(extension); });
+    }
+};
+
+TabletIndex make_norms_index_meta(const std::string& index_suffix) {
+    TabletIndexPB index_meta_pb;
+    index_meta_pb.set_index_type(IndexType::INVERTED);
+    index_meta_pb.set_index_id(1);
+    index_meta_pb.set_index_name("test");
+    index_meta_pb.add_col_unique_id(1); // c2 column id
+    (*index_meta_pb.mutable_properties())["parser"] = "standard";
+    // positions make the writer compute the block-max data from the norms
+    (*index_meta_pb.mutable_properties())["support_phrase"] = "true";
+    TabletIndex index_meta;
+    index_meta.init_from_pb(index_meta_pb);
+    if (!index_suffix.empty()) {
+        index_meta.set_escaped_escaped_index_suffix_path(index_suffix);
+    }
+    return index_meta;
+}
+
+// Rows 0, 7, 14, ... are NULL. Rows 11, 22, ... that are not NULL hold "", which an analyzed index
+// adds as a document without the field. Every other row holds "common" and up to 39 more words, so
+// the norms include lengths above 23, which the norm byte rounds, and the postings of "common" span
+// many skip blocks.
+std::string norms_layout_value(uint32_t row) {
+    static const std::vector<std::string> words = {"alpha", "beta", "gamma", "delta"};
+    std::string value;
+    if (row % 11 != 0) {
+        value = "common";
+        for (uint32_t i = 0; i < row % 40; ++i) {
+            value += " " + words[(row + i) % words.size()];
+        }
+    }
+    return value;
+}
+
+using NormsRows = std::vector<std::optional<std::string>>;
+
+NormsRows mixed_norms_rows() {
+    NormsRows rows(kNormsLayoutRows);
+    for (uint32_t row = 0; row < kNormsLayoutRows; ++row) {
+        if (row % 7 != 0) {
+            rows[row] = norms_layout_value(row);
+        }
+    }
+    return rows;
+}
+
+void write_norms_layout_index(InvertedIndexWriterTest* fixture, const std::string& rowset_id,
+                              const std::string& index_suffix, InvertedIndexStorageFormatPB format,
+                              const NormsRows& rows = mixed_norms_rows()) {
+    auto tablet_schema = fixture->create_schema();
+    TabletIndex index_meta = make_norms_index_meta(index_suffix);
+    const std::string prefix {InvertedIndexDescriptor::get_index_file_path_prefix(
+            fixture->local_segment_path(fixture->kTestDir, rowset_id, 0))};
+    auto fs = io::global_local_filesystem();
+    io::FileWriterPtr file_writer;
+    ASSERT_TRUE(
+            fs->create_file(InvertedIndexDescriptor::get_index_file_path_v2(prefix), &file_writer)
+                    .ok());
+    auto index_file_writer = std::make_unique<IndexFileWriter>(fs, prefix, rowset_id, 0, format,
+                                                               std::move(file_writer));
+    std::unique_ptr<IndexColumnWriter> column_writer;
+    auto status = IndexColumnWriter::create(&tablet_schema->column(1), &column_writer,
+                                            index_file_writer.get(), &index_meta);
+    ASSERT_TRUE(status.ok()) << status;
+    for (const auto& value : rows) {
+        if (!value.has_value()) {
+            status = column_writer->add_nulls(1);
+        } else {
+            Slice slice(*value);
+            status = column_writer->add_values(reinterpret_cast<const uint8_t*>(&slice), 1);
+        }
+        ASSERT_TRUE(status.ok()) << status;
+    }
+    status = column_writer->finish();
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_TRUE(index_file_writer->begin_close().ok());
+    ASSERT_TRUE(index_file_writer->finish_close().ok());
+}
+
+std::string read_whole_file(lucene::store::Directory* dir, const std::string& file) {
+    std::unique_ptr<lucene::store::IndexInput> input(dir->openInput(file.c_str()));
+    std::string bytes(input->length(), '\0');
+    input->readBytes(reinterpret_cast<uint8_t*>(bytes.data()), static_cast<int32_t>(bytes.size()));
+    input->close();
+    return bytes;
+}
+
+// The field bits and flags of the single field in a .fnm file: field count, field name, field
+// bits, index version, flags.
+void read_fnm(lucene::store::Directory* dir, const std::string& file, NormsLayoutView* view) {
+    std::unique_ptr<lucene::store::IndexInput> input(dir->openInput(file.c_str()));
+    ASSERT_EQ(input->readVInt(), 1);
+    TCHAR* name = input->readString();
+    _CLDELETE_CARRAY(name);
+    view->fnm_bits = input->readByte();
+    ASSERT_EQ(input->readVInt(), static_cast<int32_t>(IndexVersion::kV4));
+    view->fnm_flags = static_cast<uint32_t>(input->readVInt());
+    input->close();
+}
+
+void read_norms_through_reader(lucene::store::Directory* dir, NormsLayoutView* view) {
+    lucene::index::IndexReader* reader = lucene::index::IndexReader::open(dir);
+    Defer close_reader {[&]() {
+        reader->close();
+        _CLLDELETE(reader);
+    }};
+    lucene::index::TermEnum* terms = reader->terms();
+    ASSERT_TRUE(terms->next());
+    const std::wstring field = terms->term(false)->field();
+    terms->close();
+    _CLLDELETE(terms);
+
+    view->has_norms = reader->hasNorms(field.c_str());
+    if (!view->has_norms) {
+        return;
+    }
+    view->token_count = reader->sumTotalTermFreq(field.c_str());
+    view->copied_norms.assign(reader->maxDoc(), 0);
+    reader->norms(field.c_str(), view->copied_norms.data());
+    const uint8_t* cached = reader->norms(field.c_str());
+    ASSERT_NE(cached, nullptr);
+    view->cached_norms.assign(cached, cached + reader->maxDoc());
+}
+
+void read_norms_layout_index(InvertedIndexWriterTest* fixture, const std::string& rowset_id,
+                             const std::string& index_suffix, NormsLayoutView* view) {
+    IndexFileReader file_reader(
+            io::global_local_filesystem(),
+            std::string {InvertedIndexDescriptor::get_index_file_path_prefix(
+                    fixture->local_segment_path(fixture->kTestDir, rowset_id, 0))},
+            InvertedIndexStorageFormatPB::V3);
+    ASSERT_TRUE(file_reader.init().ok());
+    TabletIndex index_meta = make_norms_index_meta(index_suffix);
+    auto compound_reader = file_reader.open(&index_meta);
+    ASSERT_TRUE(compound_reader.has_value());
+    lucene::store::Directory* dir = compound_reader.value().get();
+    dir->list(&view->files);
+    for (const auto& file : view->files) {
+        if (file.ends_with(".frq") || file.ends_with(".prx") || file.ends_with(".tis") ||
+            file.ends_with(".tii")) {
+            view->postings_files[file] = read_whole_file(dir, file);
+        } else if (file.ends_with(".fnm")) {
+            ASSERT_NO_FATAL_FAILURE(read_fnm(dir, file, view));
+        } else if (file.ends_with(".nrm") || file.ends_with(".nrs")) {
+            const int64_t length = dir->fileLength(file.c_str());
+            ASSERT_GT(length, 0) << file;
+            view->norms_bytes += length;
+        }
+    }
+    ASSERT_NO_FATAL_FAILURE(read_norms_through_reader(dir, view));
+}
+
+// The files of each layout, and the .fnm field bits and flags.
+void expect_norms_files(const NormsLayoutView& dense, const NormsLayoutView& sparse) {
+    EXPECT_TRUE(dense.has_file_ending(".nrm"));
+    EXPECT_FALSE(dense.has_file_ending(".nrs"));
+    EXPECT_TRUE(sparse.has_file_ending(".nrs"));
+    EXPECT_FALSE(sparse.has_file_ending(".nrm"));
+    // A reader without sparse norms support derives omitNorms from this bit alone, so it sees no
+    // norms instead of reading .nrs as dense norms.
+    EXPECT_EQ(dense.fnm_bits & kOmitNormsBit, 0);
+    EXPECT_NE(sparse.fnm_bits & kOmitNormsBit, 0);
+    EXPECT_EQ(dense.fnm_flags & kSparseNormsFlag, 0U);
+    EXPECT_NE(sparse.fnm_flags & kSparseNormsFlag, 0U);
+}
+
+// What scoring reads: whether there are norms, the token count and every norm byte.
+void expect_same_norms(const NormsLayoutView& dense, const NormsLayoutView& sparse) {
+    EXPECT_TRUE(dense.has_norms);
+    EXPECT_TRUE(sparse.has_norms);
+    ASSERT_TRUE(dense.token_count.has_value());
+    EXPECT_GT(*dense.token_count, 0U);
+    EXPECT_EQ(dense.token_count, sparse.token_count);
+    ASSERT_EQ(dense.copied_norms.size(), kNormsLayoutRows);
+    EXPECT_EQ(dense.copied_norms, dense.cached_norms);
+    EXPECT_EQ(dense.copied_norms, sparse.copied_norms);
+    EXPECT_EQ(dense.cached_norms, sparse.cached_norms);
+}
+
+// The postings files carry the block-max data that the writer computes from the norms.
+void expect_same_postings(const NormsLayoutView& dense, const NormsLayoutView& sparse) {
+    EXPECT_FALSE(dense.postings_files.empty());
+    EXPECT_EQ(dense.postings_files, sparse.postings_files);
+}
+
+// Write the same rows to two V3 indexes and compare both reader APIs.
+void write_and_compare_norms(InvertedIndexWriterTest* fixture, const NormsRows& rows,
+                             NormsLayoutView* dense, NormsLayoutView* sparse) {
+    const auto dense_rowset = UniqueId::gen_uid().to_string();
+    const auto sparse_rowset = UniqueId::gen_uid().to_string();
+    test::set_config(config::inverted_index_sparse_norms_for_variant, false);
+    ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(fixture, dense_rowset, "v.s_host",
+                                                     InvertedIndexStorageFormatPB::V3, rows));
+    test::set_config(config::inverted_index_sparse_norms_for_variant, true);
+    ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(fixture, sparse_rowset, "v.s_host",
+                                                     InvertedIndexStorageFormatPB::V3, rows));
+    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(fixture, dense_rowset, "v.s_host", dense));
+    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(fixture, sparse_rowset, "v.s_host", sparse));
+    expect_norms_files(*dense, *sparse);
+    ASSERT_NO_FATAL_FAILURE(expect_same_norms(*dense, *sparse));
+}
+
+void check_sparse_norms_layout(InvertedIndexWriterTest* fixture, int32_t max_buffered_docs) {
+    test::set_config(config::inverted_index_max_buffered_docs, max_buffered_docs);
+    NormsLayoutView dense;
+    NormsLayoutView sparse;
+    ASSERT_NO_FATAL_FAILURE(write_and_compare_norms(fixture, mixed_norms_rows(), &dense, &sparse));
+    // equal norms must not be equal by being all defaults: the lengths 1 to 40 encode apart
+    EXPECT_GT(std::set<uint8_t>(dense.copied_norms.begin(), dense.copied_norms.end()).size(), 20U);
+    expect_same_postings(dense, sparse);
+}
+
+} // namespace
+
+TEST_F(InvertedIndexWriterTest, DelayedArrayFieldsUseWriterNormsSnapshot) {
+    test::set_config(config::inverted_index_skip_norms_for_variant, false);
+    test::set_config(config::inverted_index_sparse_norms_for_variant, false);
+
+    auto column = string_array_tablet_column();
+    column.set_unique_id(-1);
+    column.set_parent_unique_id(1);
+    column.set_name("v.s_host");
+    column.set_path_info(PathInData(column.name()));
+    auto index = make_norms_index_meta(column.suffix_path());
+
+    auto write_array = [&](NormsLayoutView* view) {
+        const auto rowset = UniqueId::gen_uid().to_string();
+        const std::string prefix {InvertedIndexDescriptor::get_index_file_path_prefix(
+                local_segment_path(kTestDir, rowset, 0))};
+        auto fs = io::global_local_filesystem();
+        io::FileWriterPtr file;
+        ASSERT_TRUE(fs->create_file(InvertedIndexDescriptor::get_index_file_path_v2(prefix), &file)
+                            .ok());
+        IndexFileWriter file_writer(fs, prefix, rowset, 0, InvertedIndexStorageFormatPB::V3,
+                                    std::move(file));
+        std::unique_ptr<IndexColumnWriter> writer;
+        ASSERT_TRUE(IndexColumnWriter::create(&column, &writer, &file_writer, &index).ok());
+
+        // ARRAY creates its fields on the first add. Only the second writer starts with sparse on.
+        test::set_config(config::inverted_index_sparse_norms_for_variant, true);
+        const Slice values[] = {Slice("red fox"), Slice("jumps"), Slice("blue moon")};
+        const uint64_t offsets[] = {0, 2, 2, 3};
+        ASSERT_TRUE(writer->add_array_values(sizeof(Slice),
+                                             reinterpret_cast<const uint8_t*>(values), nullptr,
+                                             offsets, 3)
+                            .ok());
+        ASSERT_TRUE(writer->finish().ok());
+        ASSERT_TRUE(file_writer.begin_close().ok());
+        ASSERT_TRUE(file_writer.finish_close().ok());
+
+        ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(this, rowset, column.suffix_path(), view));
+        EXPECT_TRUE(view->has_norms);
+        EXPECT_EQ(view->token_count, 5U);
+        // Two array items contribute three tokens, the empty array gets the default norm.
+        EXPECT_EQ(view->copied_norms, (std::vector<uint8_t> {3, 1, 2}));
+        EXPECT_EQ(view->cached_norms, view->copied_norms);
+    };
+    NormsLayoutView dense;
+    NormsLayoutView sparse;
+    ASSERT_NO_FATAL_FAILURE(write_array(&dense));
+    ASSERT_NO_FATAL_FAILURE(write_array(&sparse));
+    expect_norms_files(dense, sparse);
+}
+
+// A variant path index under storage format V3 keeps its norms in the sparse .nrs file while
+// inverted_index_sparse_norms_for_variant is on. A reader must decode the same norm bytes and the
+// same token count as from dense .nrm norms, and the postings files must be byte for byte the
+// same, so scores cannot change.
+TEST_F(InvertedIndexWriterTest, SparseNormsDecodeToDenseNorms) {
+    // one CLucene segment
+    ASSERT_NO_FATAL_FAILURE(check_sparse_norms_layout(this, -1));
+    // three: 1000 buffered documents flush the norms buffers twice before the writer closes
+    ASSERT_NO_FATAL_FAILURE(check_sparse_norms_layout(this, 1000));
+}
+
+TEST_F(InvertedIndexWriterTest, SparseNormsReduceSizeForRareVariantPath) {
+    test::set_config(config::inverted_index_skip_norms_for_variant, false);
+    test::set_config(config::inverted_index_max_buffered_docs, 1000);
+    // One row in 100 has two tokens. Missing rows get the default norm of one.
+    constexpr uint32_t stride = 100;
+    NormsRows rows(kNormsLayoutRows);
+    std::vector<uint8_t> expected(kNormsLayoutRows, 1);
+    for (uint32_t row = 0; row < kNormsLayoutRows; row += stride) {
+        rows[row] = "red fox";
+        expected[row] = 2;
+    }
+
+    NormsLayoutView dense;
+    NormsLayoutView sparse;
+    ASSERT_NO_FATAL_FAILURE(write_and_compare_norms(this, rows, &dense, &sparse));
+    EXPECT_EQ(dense.token_count, 2U * (kNormsLayoutRows / stride));
+    EXPECT_EQ(dense.copied_norms, expected);
+
+    ASSERT_GT(dense.norms_bytes, 0);
+    ASSERT_GT(sparse.norms_bytes, 0);
+    RecordProperty("dense_norms_bytes", std::to_string(dense.norms_bytes));
+    RecordProperty("sparse_norms_bytes", std::to_string(sparse.norms_bytes));
+    // At 1% occupancy, half the dense size leaves ample room for bitmaps and segment headers.
+    EXPECT_LT(sparse.norms_bytes, dense.norms_bytes / 2);
+}
+
+// Explicit norms override the skip default. With both switches on, only an opted-in
+// VARIANT path writes norms, and they must still be sparse and readable.
+TEST_F(InvertedIndexWriterTest, SparseNormsRespectExplicitNorms) {
+    test::set_config(config::inverted_index_skip_norms_for_variant, true);
+    test::set_config(config::inverted_index_sparse_norms_for_variant, true);
+
+    auto check_path = [&](const std::string& rowset,
+                          const std::map<std::string, std::string>& properties, bool expect_norms) {
+        SCOPED_TRACE(rowset);
+        ASSERT_NO_FATAL_FAILURE(create_tokenized_index(rowset, 0, true, "v.s_host", properties,
+                                                       InvertedIndexStorageFormatPB::V3));
+        NormsLayoutView view;
+        ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(this, rowset, "v.s_host", &view));
+        EXPECT_FALSE(view.has_file_ending(".nrm"));
+        EXPECT_EQ(view.has_file_ending(".nrs"), expect_norms);
+        EXPECT_EQ(view.has_norms, expect_norms);
+        if (expect_norms) {
+            // create_tokenized_index writes three two-token documents.
+            EXPECT_EQ(view.cached_norms, std::vector<uint8_t>(3, 2));
+            EXPECT_EQ(view.copied_norms, view.cached_norms);
+        }
+    };
+    ASSERT_NO_FATAL_FAILURE(check_path("sparse_norms_on", {{"norms", "true"}}, true));
+    ASSERT_NO_FATAL_FAILURE(check_path("sparse_norms_off", {{"norms", "false"}}, false));
+    ASSERT_NO_FATAL_FAILURE(check_path("sparse_norms_default", {}, false));
+}
+
+// The config leaves an ordinary column index and a V2 variant path index dense: only a V3 field
+// persists the flags that mark sparse norms.
+TEST_F(InvertedIndexWriterTest, SparseNormsOnlyForV3VariantPaths) {
+    test::set_config(config::inverted_index_sparse_norms_for_variant, true);
+
+    ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(this, "sparse_norms_plain", "",
+                                                     InvertedIndexStorageFormatPB::V3));
+    NormsLayoutView plain_column;
+    ASSERT_NO_FATAL_FAILURE(read_norms_layout_index(this, "sparse_norms_plain", "", &plain_column));
+    EXPECT_TRUE(plain_column.has_file_ending(".nrm"));
+    EXPECT_FALSE(plain_column.has_file_ending(".nrs"));
+    EXPECT_EQ(plain_column.fnm_flags & kSparseNormsFlag, 0U);
+
+    ASSERT_NO_FATAL_FAILURE(write_norms_layout_index(this, "sparse_norms_v2", "v.s_host",
+                                                     InvertedIndexStorageFormatPB::V2));
+    IndexFileReader v2_reader(io::global_local_filesystem(),
+                              std::string {InvertedIndexDescriptor::get_index_file_path_prefix(
+                                      local_segment_path(kTestDir, "sparse_norms_v2", 0))},
+                              InvertedIndexStorageFormatPB::V2);
+    ASSERT_TRUE(v2_reader.init().ok());
+    TabletIndex v2_index_meta = make_norms_index_meta("v.s_host");
+    auto v2_dir = v2_reader.open(&v2_index_meta);
+    ASSERT_TRUE(v2_dir.has_value());
+    NormsLayoutView v2_variant_path;
+    v2_dir.value()->list(&v2_variant_path.files);
+    EXPECT_TRUE(v2_variant_path.has_file_ending(".nrm"));
+    EXPECT_FALSE(v2_variant_path.has_file_ending(".nrs"));
 }
 
 } // namespace doris::segment_v2

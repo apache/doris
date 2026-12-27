@@ -88,6 +88,15 @@ public interface ConnectorScanRange extends Serializable {
         return "jni";
     }
 
+    /**
+     * Conservative bytes retained by this range's connector metadata, excluding the file data it scans.
+     * Report large serialized tasks, key maps and delete descriptors so streaming producers can yield
+     * before their count limit. Zero preserves count-only staging for connectors without an estimate.
+     */
+    default long estimatedRetainedSizeInBytes() {
+        return 0;
+    }
+
     /** Returns the total file size in bytes, or -1 if unknown. */
     default long getFileSize() {
         return -1;
@@ -121,6 +130,15 @@ public interface ConnectorScanRange extends Serializable {
      */
     default long getTargetSplitSize() {
         return -1;
+    }
+
+    /**
+     * Whether FE may use coarse byte ranges and supply a physical-child coalescing target for
+     * this range. Opt in only when native Parquet/ORC children preserve the range's table semantics.
+     * BE independently determines whether to refine; this declaration does not gate BE execution.
+     */
+    default boolean supportsBeSplitRefinement() {
+        return false;
     }
 
     /** Returns preferred host locations for data locality. */

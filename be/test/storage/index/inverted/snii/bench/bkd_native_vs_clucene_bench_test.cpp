@@ -15,40 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// The SNII-native BKD against the CLucene BKD it replaces (design 12 / task P4-1).
-//
-// WHY THIS EXISTS: design 11's comparison table is a STRUCTURAL argument, not a
-// measurement, and the design says so -- no performance claim from it belongs in
-// a PR description until this runs. One entry in that table is explicitly a
-// REVERSIBLE decision awaiting evidence: the leaf layout puts values first and
-// records a docid_block_offset, betting that one extra offset parse on a
-// whole-leaf hit costs less than the old layout's skip-read on a boundary leaf.
-// If the bet is wrong the layout should be flipped back. The two range cases
-// below are shaped to answer exactly that:
-//
-//   range_wide   - spans many leaves, so almost every leaf is a WHOLE-leaf hit
-//                  and the offset-parse cost dominates.
-//   range_narrow - touches one or two leaves, both BOUNDARY leaves, so the
-//                  value-scan-without-skip path dominates.
-//
-// A native win on both vindicates the layout. A native loss on range_wide with a
-// win on range_narrow is the signal to flip it.
-//
-// Why CPU time is the headline: this machine is shared and hybrid-core, so wall
-// clock moves with whatever else runs. Process CPU time barely does. Wall is
-// still reported -- a large wall/CPU gap means the run was descheduled and
-// should be repeated.
-//
-// Pin to a performance core; on a hybrid CPU an E-core sample is not comparable
-// to a P-core one and mixing them silently widens every percentile:
-//
-//   taskset -c 4 env SNII_BKD_BENCH_POINTS=2000000 SNII_BKD_BENCH_ITERATIONS=30 \
-//     ./run-be-ut.sh --run --filter='*BkdNativeVsClucene*' -j 28
-//
-// Both indexes are built from the SAME encoded points in the SAME process, so
-// the comparison isolates the implementation and not the data or the machine.
-//
-// DISABLED_ so CI never runs it; the filter above opts in.
+// Compares native and CLucene BKD on identical encoded points. Wide ranges exercise whole-leaf reads; narrow ranges exercise boundary-leaf reads. This benchmark is disabled by default.
 
 #include <CLucene.h>
 #include <CLucene/util/bkd/bkd_reader.h>
@@ -162,6 +129,15 @@ struct EncodedPoint {
     int64_t raw = 0;
     uint32_t doc_id = 0;
 };
+
+// The row count of a segment whose last row holds the largest doc id.
+uint32_t bench_doc_id_end(const std::vector<EncodedPoint>& points) {
+    uint32_t doc_id_end = 0;
+    for (const EncodedPoint& p : points) {
+        doc_id_end = std::max(doc_id_end, p.doc_id + 1);
+    }
+    return doc_id_end;
+}
 
 // A skewed-but-not-degenerate key distribution: a wide numeric domain with
 // duplicates, which is what a real id / timestamp / metric column looks like.
@@ -380,6 +356,7 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_BuildAndQuery) {
 
     // ---- build ----
     std::vector<uint8_t> native_index_bytes;
+    std::vector<uint8_t> native_leaf_crc_bytes;
     MemoryFileWriter native_data;
     BkdStats stats;
     const Measurement native_build = measure([&] {
@@ -392,14 +369,17 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_BuildAndQuery) {
             DORIS_CHECK(builder->add(p.doc_id, slice_of(p.value)).ok());
         }
         ByteSink index;
-        DORIS_CHECK(builder->finish(&native_data, &index, &stats).ok());
+        ByteSink leaf_crcs;
+        DORIS_CHECK(builder->finish(&native_data, &index, &leaf_crcs, &stats).ok());
         native_index_bytes = index.take();
+        native_leaf_crc_bytes = leaf_crcs.take();
     });
 
     CluceneBkd clucene;
     const Measurement clucene_build = measure([&] { clucene.build(points); });
 
-    const uint64_t native_bytes = native_index_bytes.size() + native_data.bytes().size();
+    const uint64_t native_bytes =
+            native_index_bytes.size() + native_leaf_crc_bytes.size() + native_data.bytes().size();
     printf("\nbuild   native  cpu=%8.3f s  bytes=%10" PRIu64 "  leaves=%u\n", native_build.cpu_s,
            native_bytes, stats.leaf_count);
     printf("build   clucene cpu=%8.3f s  bytes=%10" PRIu64 "\n", clucene_build.cpu_s,
@@ -419,13 +399,19 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_BuildAndQuery) {
     // stream, so the two sub-files are concatenated exactly as the container
     // lays them out.
     std::vector<uint8_t> concatenated = native_index_bytes;
+    sections.has_leaf_crcs = true;
+    sections.leaf_crc_offset = concatenated.size();
+    sections.leaf_crc_length = native_leaf_crc_bytes.size();
+    concatenated.insert(concatenated.end(), native_leaf_crc_bytes.begin(),
+                        native_leaf_crc_bytes.end());
     const uint64_t data_offset = concatenated.size();
     concatenated.insert(concatenated.end(), native_data.bytes().begin(), native_data.bytes().end());
     sections.data_offset = data_offset;
 
     ConcatReader reader_source(&concatenated);
     std::unique_ptr<BkdReader> native;
-    DORIS_CHECK(BkdReader::open(&reader_source, sections, &native).ok());
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces): DORIS_CHECK expands to an unbraced else.
+    DORIS_CHECK(BkdReader::open(&reader_source, sections, bench_doc_id_end(points), &native).ok());
 
     // range_wide spans many leaves (whole-leaf hits dominate); range_narrow
     // touches one or two (boundary leaves dominate). eq is the degenerate
@@ -511,6 +497,7 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_InListManyValues) {
     options.field_type = kFieldType;
     MemoryFileWriter data;
     std::vector<uint8_t> index_bytes;
+    std::vector<uint8_t> leaf_crc_bytes;
     BkdStats stats;
     {
         std::unique_ptr<BkdBuilder> builder;
@@ -519,19 +506,26 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_InListManyValues) {
             DORIS_CHECK(builder->add(p.doc_id, slice_of(p.value)).ok());
         }
         ByteSink index;
-        DORIS_CHECK(builder->finish(&data, &index, &stats).ok());
+        ByteSink leaf_crcs;
+        DORIS_CHECK(builder->finish(&data, &index, &leaf_crcs, &stats).ok());
         index_bytes = index.take();
+        leaf_crc_bytes = leaf_crcs.take();
     }
     std::vector<uint8_t> concatenated = index_bytes;
     BkdSections sections;
     sections.index_offset = 0;
     sections.index_length = index_bytes.size();
+    sections.has_leaf_crcs = true;
+    sections.leaf_crc_offset = concatenated.size();
+    sections.leaf_crc_length = leaf_crc_bytes.size();
+    concatenated.insert(concatenated.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());
     sections.data_offset = concatenated.size();
     sections.data_length = data.bytes().size();
     concatenated.insert(concatenated.end(), data.bytes().begin(), data.bytes().end());
     ConcatReader source(&concatenated);
     std::unique_ptr<BkdReader> reader;
-    DORIS_CHECK(BkdReader::open(&source, sections, &reader).ok());
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces): DORIS_CHECK expands to an unbraced else.
+    DORIS_CHECK(BkdReader::open(&source, sections, bench_doc_id_end(points), &reader).ok());
 
     CluceneBkd clucene;
     clucene.build(points);
@@ -614,6 +608,7 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_ResultMaterializationFloor) {
     options.field_type = kFieldType;
     MemoryFileWriter data;
     std::vector<uint8_t> index_bytes;
+    std::vector<uint8_t> leaf_crc_bytes;
     BkdStats stats;
     {
         std::unique_ptr<BkdBuilder> builder;
@@ -622,19 +617,26 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_ResultMaterializationFloor) {
             DORIS_CHECK(builder->add(p.doc_id, slice_of(p.value)).ok());
         }
         ByteSink index;
-        DORIS_CHECK(builder->finish(&data, &index, &stats).ok());
+        ByteSink leaf_crcs;
+        DORIS_CHECK(builder->finish(&data, &index, &leaf_crcs, &stats).ok());
         index_bytes = index.take();
+        leaf_crc_bytes = leaf_crcs.take();
     }
     std::vector<uint8_t> concatenated = index_bytes;
     BkdSections sections;
     sections.index_offset = 0;
     sections.index_length = index_bytes.size();
+    sections.has_leaf_crcs = true;
+    sections.leaf_crc_offset = concatenated.size();
+    sections.leaf_crc_length = leaf_crc_bytes.size();
+    concatenated.insert(concatenated.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());
     sections.data_offset = concatenated.size();
     sections.data_length = data.bytes().size();
     concatenated.insert(concatenated.end(), data.bytes().begin(), data.bytes().end());
     ConcatReader source(&concatenated);
     std::unique_ptr<BkdReader> reader;
-    DORIS_CHECK(BkdReader::open(&source, sections, &reader).ok());
+    // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces): DORIS_CHECK expands to an unbraced else.
+    DORIS_CHECK(BkdReader::open(&source, sections, bench_doc_id_end(points), &reader).ok());
 
     const std::string low = encode(-span / 2);
     const std::string high = encode(span / 2);
@@ -739,6 +741,7 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_PointsPerLeafSweep) {
 
         MemoryFileWriter data;
         std::vector<uint8_t> index_bytes;
+        std::vector<uint8_t> leaf_crc_bytes;
         BkdStats stats;
         const Measurement build = measure([&] {
             std::unique_ptr<BkdBuilder> builder;
@@ -747,21 +750,28 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_PointsPerLeafSweep) {
                 DORIS_CHECK(builder->add(p.doc_id, slice_of(p.value)).ok());
             }
             ByteSink index;
-            DORIS_CHECK(builder->finish(&data, &index, &stats).ok());
+            ByteSink leaf_crcs;
+            DORIS_CHECK(builder->finish(&data, &index, &leaf_crcs, &stats).ok());
             index_bytes = index.take();
+            leaf_crc_bytes = leaf_crcs.take();
         });
 
         std::vector<uint8_t> concatenated = index_bytes;
         BkdSections sections;
         sections.index_offset = 0;
         sections.index_length = index_bytes.size();
+        sections.has_leaf_crcs = true;
+        sections.leaf_crc_offset = concatenated.size();
+        sections.leaf_crc_length = leaf_crc_bytes.size();
+        concatenated.insert(concatenated.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());
         sections.data_offset = concatenated.size();
         sections.data_length = data.bytes().size();
         concatenated.insert(concatenated.end(), data.bytes().begin(), data.bytes().end());
 
         ConcatReader source(&concatenated);
         std::unique_ptr<BkdReader> reader;
-        DORIS_CHECK(BkdReader::open(&source, sections, &reader).ok());
+        // NOLINTNEXTLINE(readability-inconsistent-ifelse-braces): DORIS_CHECK expands to an unbraced else.
+        DORIS_CHECK(BkdReader::open(&source, sections, bench_doc_id_end(points), &reader).ok());
 
         const auto time_case = [&](int64_t low, int64_t high) {
             const std::string l = encode(low);
@@ -780,8 +790,8 @@ TEST_F(BkdNativeVsCluceneBench, DISABLED_PointsPerLeafSweep) {
         };
 
         printf("%8u %10u %10lu %12.3f %12.3f %12.3f\n", ppl, stats.leaf_count,
-               index_bytes.size() + data.bytes().size(), build.cpu_s, time_case(-16, 16),
-               time_case(-span / 2, span / 2));
+               index_bytes.size() + leaf_crc_bytes.size() + data.bytes().size(), build.cpu_s,
+               time_case(-16, 16), time_case(-span / 2, span / 2));
     }
 }
 

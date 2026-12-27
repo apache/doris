@@ -296,15 +296,8 @@ suite("insert_group_commit_into") {
                     def query_id = server_info.substring(query_id_index, query_id_index + 33)
                     logger.info("query_id: " + query_id)
                     // 2. check profile
-                    StringBuilder sb = new StringBuilder();
-                    sb.append("curl -X GET -u ${context.config.jdbcUser}:${context.config.jdbcPassword} http://${observer_fe.Host}:${observer_fe.HttpPort}")
-                    sb.append("/api/profile?query_id=").append(query_id)
-                    String command = sb.toString()
-                    logger.info(command)
-                    def process = command.execute()
-                    def code = process.waitFor()
-                    def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-                    def out = process.getText()
+                    def (code, out, err) = opsGet("http://${observer_fe.Host}:${observer_fe.HttpPort}/api/profile?query_id=${query_id}",
+                            10, 10, context.config.jdbcUser, context.config.jdbcPassword)
                     logger.info("Get profile: code=" + code + ", out=" + out + ", err=" + err)
                     assertEquals(code, 0)
                     def json = parseJson(out)

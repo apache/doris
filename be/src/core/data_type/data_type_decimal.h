@@ -20,7 +20,6 @@
 
 #pragma once
 #include <fmt/format.h>
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
 #include <algorithm>
@@ -241,32 +240,7 @@ public:
                             int be_exec_version) const override;
     void to_pb_column_meta(PColumnMeta* col_meta) const override;
 
-    Field get_field(const TExprNode& node) const override {
-        DCHECK_EQ(node.node_type, TExprNodeType::DECIMAL_LITERAL);
-        DCHECK(node.__isset.decimal_literal);
-        // decimalv2
-        if constexpr (T == TYPE_DECIMALV2) {
-            DecimalV2Value value;
-            if (value.parse_from_str(node.decimal_literal.value.c_str(),
-                                     cast_set<int>(node.decimal_literal.value.size())) ==
-                E_DEC_OK) {
-                return Field::create_field<TYPE_DECIMALV2>(std::move(value));
-            } else {
-                throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT,
-                                       "Invalid decimal(scale: {}) value: {}", value.scale(),
-                                       node.decimal_literal.value);
-            }
-        } else {
-            // decimal
-            FieldType val;
-            if (!parse_from_string(node.decimal_literal.value, &val)) {
-                throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT,
-                                       "Invalid value: {} for type {}", node.decimal_literal.value,
-                                       do_get_name());
-            };
-            return Field::create_field<T>(std::move(val));
-        }
-    }
+    Field get_field(const TExprNode& node) const override;
 
     MutableColumnPtr create_column() const override;
     Status check_column(const IColumn& column) const override;

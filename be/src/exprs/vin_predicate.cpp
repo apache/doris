@@ -140,15 +140,14 @@ Status VInPredicate::open(RuntimeState* state, VExprContext* context,
     RETURN_IF_ERROR(VExpr::init_function_context(state, context, scope, _function));
     if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
         RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
+        _is_args_all_constant =
+                std::all_of(_children.begin() + 1, _children.end(),
+                            [](const VExprSPtr& expr) { return expr->is_constant(); });
+        if (_is_args_all_constant && _zonemap_min_max == nullptr) {
+            _prepare_zonemap_min_max(context);
+        }
     }
-
-    _is_args_all_constant = std::all_of(_children.begin() + 1, _children.end(),
-                                        [](const VExprSPtr& expr) { return expr->is_constant(); });
-    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL && _is_args_all_constant &&
-        _zonemap_min_max == nullptr) {
-        _prepare_zonemap_min_max(context);
-    }
-    _open_finished = true;
+    _mark_open_finished(scope);
     return Status::OK();
 }
 

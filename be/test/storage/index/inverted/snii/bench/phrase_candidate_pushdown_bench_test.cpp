@@ -54,6 +54,7 @@
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/benchmark_control.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -338,6 +339,9 @@ struct QueryRun {
 };
 
 class PhraseCandidatePushdownBench : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kBenchDir).ok());
@@ -346,7 +350,7 @@ protected:
         paths.emplace_back(std::string(kBenchDir), 1024L * 1024 * 1024);
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
         constexpr int64_t kCacheLimit = 4L * 1024 * 1024 * 1024;
         _searcher_cache.reset(InvertedIndexSearcherCache::create_global_instance(kCacheLimit, 1));
         _query_cache.reset(InvertedIndexQueryCache::create_global_cache(kCacheLimit, 1));
@@ -430,12 +434,19 @@ protected:
         std::vector<Slice> values(docs.begin(), docs.end());
         const uint32_t null_every = env_or("PHRASE_CANDIDATE_BENCH_NULL_EVERY", 0);
         if (null_every == 0) {
-            EXPECT_TRUE(column_writer->add_values("c2", values.data(), values.size()).ok());
+            EXPECT_TRUE(column_writer
+                                ->add_values(reinterpret_cast<const uint8_t*>(values.data()),
+                                             values.size())
+                                .ok());
         } else {
             for (size_t row = 0; row < values.size(); row += null_every) {
                 EXPECT_TRUE(column_writer->add_nulls(1).ok());
                 const size_t run = std::min<size_t>(null_every - 1, values.size() - row - 1);
-                EXPECT_TRUE(column_writer->add_values("c2", values.data() + row + 1, run).ok());
+                EXPECT_TRUE(column_writer
+                                    ->add_values(reinterpret_cast<const uint8_t*>(values.data() +
+                                                                                  row + 1),
+                                                 run)
+                                    .ok());
             }
         }
         EXPECT_TRUE(column_writer->finish().ok());

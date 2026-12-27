@@ -34,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.LongSupplier;
 
 /** Immutable file coordinates carried by the MVCC pin, including across INSERT planning attempts. */
@@ -84,6 +85,25 @@ final class PaimonSchemaPin {
                 pin.put(PREFIX + path + "snapshot", snapshotDigest(data, snapshotId));
             }
         }
+    }
+
+    static String historyGeneration(Map<String, String> options) {
+        // IDs can be reused after DROP/CREATE. Keep cached history scoped to the same
+        // immutable schema and snapshot files that were validated for this statement.
+        String schema = options.get(PREFIX + "schema");
+        String snapshot = options.get(PREFIX + "snapshot");
+        if (!"data".equals(options.get(PREFIX + "shape")) || schema == null
+                || !options.containsKey(PREFIX + "schema-id")
+                || (options.containsKey(PREFIX + "snapshot-id") && snapshot == null)) {
+            return null;
+        }
+        return schema + ":" + snapshot;
+    }
+
+    // Only internal file coordinates participate. They include schema and snapshot digests,
+    // branch shape and fallback history. Map iteration order must not affect a cross-FE fetch.
+    static String fingerprint(Map<String, String> coordinates) {
+        return digest(new TreeMap<>(coordinates).toString());
     }
 
     static void validate(Table table, Map<String, String> pin) {
@@ -160,10 +180,6 @@ final class PaimonSchemaPin {
             return PaimonTableDecorators.rebuildFallbackPair(pair,
                     bindRestSchema(pair.wrapped(), path, schemas),
                     bindRestSchema(pair.other(), path + "fallback.", schemas));
-        }
-        if (table instanceof DelegatedFileStoreTable) {
-            return PaimonTableDecorators.replaceWrapped(table,
-                    bindRestSchema(((DelegatedFileStoreTable) table).wrapped(), path, schemas));
         }
         TableSchema retained = table.schema();
         SchemaManager manager = table.schemaManager();

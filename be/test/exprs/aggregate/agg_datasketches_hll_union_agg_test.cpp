@@ -35,6 +35,7 @@
 #include "exec/common/hash_table/hash.h"
 #include "exprs/aggregate/aggregate_function_datasketches_hll_union_agg.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -1053,13 +1054,13 @@ class ScopedMemAllocFaultInjection {
 public:
     explicit ScopedMemAllocFaultInjection(double probability)
             : _old_probability(doris::config::mem_alloc_fault_probability) {
-        doris::config::mem_alloc_fault_probability = probability;
+        doris::test::set_config(doris::config::mem_alloc_fault_probability, probability);
         doris::enable_thread_catch_bad_alloc++;
     }
 
     ~ScopedMemAllocFaultInjection() {
         doris::enable_thread_catch_bad_alloc--;
-        doris::config::mem_alloc_fault_probability = _old_probability;
+        doris::test::set_config(doris::config::mem_alloc_fault_probability, _old_probability);
     }
 
     ScopedMemAllocFaultInjection(const ScopedMemAllocFaultInjection&) = delete;

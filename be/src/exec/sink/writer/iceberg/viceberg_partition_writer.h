@@ -20,6 +20,7 @@
 #include <gen_cpp/DataSinks_types.h>
 
 #include <functional>
+#include <optional>
 
 #include "exec/sink/writer/iceberg/vpartition_writer_base.h"
 #include "exprs/vexpr_fwd.h"
@@ -48,16 +49,14 @@ public:
     using ClosedFileCallback =
             std::function<void(std::shared_ptr<io::FileSystem>, const std::string&)>;
 
-    VIcebergPartitionWriter(const TDataSink& t_sink, std::vector<std::string> partition_values,
-                            const VExprContextSPtrs& write_output_expr_ctxs,
-                            const doris::iceberg::Schema& schema,
-                            const std::string* iceberg_schema_json,
-                            std::vector<std::string> write_column_names, WriteInfo write_info,
-                            std::string file_name, int file_name_index,
-                            TFileFormatType::type file_format_type,
-                            TFileCompressType::type compress_type,
-                            const std::map<std::string, std::string>& hadoop_conf,
-                            ClosedFileCallback closed_file_callback = nullptr);
+    VIcebergPartitionWriter(
+            const TDataSink& t_sink, std::vector<std::optional<std::string>> partition_values,
+            const VExprContextSPtrs& write_output_expr_ctxs, const doris::iceberg::Schema& schema,
+            const std::string* iceberg_schema_json, std::vector<std::string> write_column_names,
+            WriteInfo write_info, std::string file_name, int file_name_index,
+            TFileFormatType::type file_format_type, TFileCompressType::type compress_type,
+            const std::map<std::string, std::string>& hadoop_conf,
+            ClosedFileCallback closed_file_callback = nullptr);
 
     Status open(RuntimeState* state, RuntimeProfile* profile,
                 const RowDescriptor* row_desc) override;
@@ -70,7 +69,9 @@ public:
 
     inline int file_name_index() const override { return _file_name_index; }
 
-    inline size_t written_len() const override { return _file_format_transformer->written_len(); }
+    inline size_t written_len() const override {
+        return _file_format_transformer == nullptr ? 0 : _file_format_transformer->written_len();
+    }
 
 private:
     friend class VIcebergPartitionWriterTest;
@@ -79,12 +80,14 @@ private:
 
     Status _build_iceberg_commit_data(TIcebergCommitData* commit_data);
 
+    void _defer_file_cleanup();
+
     std::string _get_file_extension(TFileFormatType::type file_format_type,
                                     TFileCompressType::type write_compress_type);
 
     std::string _path;
 
-    std::vector<std::string> _partition_values;
+    std::vector<std::optional<std::string>> _partition_values;
 
     size_t _row_count = 0;
 
@@ -100,6 +103,8 @@ private:
     TFileCompressType::type _compress_type;
     const std::map<std::string, std::string>& _hadoop_conf;
     ClosedFileCallback _closed_file_callback;
+    bool _file_cleanup_deferred = false;
+    Status _terminal_close_status = Status::OK();
     bool _collect_column_stats = true;
     // FE's metrics policy for NaN counting; empty (including an older FE that sends nothing) means the
     // parquet writer skips the extra pass entirely. See IcebergWriterHelper#nanCountFieldIds.

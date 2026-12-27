@@ -15,27 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// P1-6, design 12.2: property tests for the SNII-native BKD index.
-//
-// The differential test (design 12.1) can only prove "the rewrite answers what
-// the CLucene BKD answers". An error the two SHARE passes it unnoticed, and the
-// baseline has catalogued defects (design 14), so agreement alone is not
-// correctness. These tests never consult either implementation: they state LAWS
-// a correct one-dimensional range index obeys, and check them against
-//
-//   * a brute-force scan of the same point list -- the independent oracle
-//     (design 12.2 / R1), and
-//   * the index's own answers to RELATED queries, which is what catches an
-//     oracle and an index that are wrong the same way.
-//
-// The laws are the part a brute-force comparison cannot express on its own: an
-// answer that does not depend on points_per_leaf, a pivot that partitions the
-// doc set, a widening interval that only ever adds docs, and a build whose bytes
-// do not depend on the order equal-doc points were appended in.
-//
-// Every RNG seed is a literal in this file and every dataset is derived from one,
-// so a failure reproduces from the test name alone -- no state carries between
-// runs and no clock or address feeds the generator.
+// Checks range-query laws against a brute-force scan and related index queries. Fixed random seeds make failures reproducible.
 
 #include <gtest/gtest.h>
 
@@ -127,7 +107,7 @@ constexpr uint32_t kLeafCapacities[] = {1, 2, 5, 16, 1024};
 // construction, and that is asserted rather than assumed: a KeyCoder emitting
 // something other than sizeof(CppType) would silently break INV-2.
 template <FieldType FT>
-Bytes encode(const typename CppTypeTraits<FT>::CppType& value) {
+Bytes encode(const typename StorageTypeTraits<FT>::StorageType& value) {
     Bytes buf;
     get_key_coder(FT)->full_encode_ascending(&value, &buf);
     EXPECT_EQ(buf.size(), field_type_size(FT));
@@ -139,7 +119,7 @@ Bytes encode(const typename CppTypeTraits<FT>::CppType& value) {
 // repeats across thousands of points and dozens of leaves.
 template <FieldType FT>
 Bytes encode_rank(int64_t rank) {
-    using CppType = typename CppTypeTraits<FT>::CppType;
+    using CppType = typename StorageTypeTraits<FT>::StorageType;
     return encode<FT>(static_cast<CppType>(rank));
 }
 
@@ -262,12 +242,16 @@ public:
 
         std::unique_ptr<BkdBuilder> builder;
         RETURN_IF_ERROR(BkdBuilder::create(options, &builder));
+        // The row count of a segment whose last row holds the largest doc id.
+        uint32_t doc_id_end = 0;
         for (const EncodedPoint& point : points) {
             RETURN_IF_ERROR(builder->add(point.doc_id, to_slice(point.value)));
+            doc_id_end = std::max(doc_id_end, point.doc_id + 1);
         }
         MemoryFileWriter data;
         ByteSink index;
-        RETURN_IF_ERROR(builder->finish(&data, &index, &stats_));
+        ByteSink leaf_crcs;
+        RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &stats_));
 
         index_bytes_ = index.take();
         data_bytes_ = data.bytes();
@@ -281,10 +265,14 @@ public:
         sections.index_offset = image.size();
         sections.index_length = index_bytes_.size();
         image.insert(image.end(), index_bytes_.begin(), index_bytes_.end());
+        sections.has_leaf_crcs = true;
+        sections.leaf_crc_offset = image.size();
+        sections.leaf_crc_length = leaf_crcs.size();
+        image.insert(image.end(), leaf_crcs.buffer().begin(), leaf_crcs.buffer().end());
         image.insert(image.end(), kTrailingPad, 0xC3);
 
         file_ = std::make_unique<MemoryFileReader>(std::move(image));
-        return BkdReader::open(file_.get(), sections, &reader_);
+        return BkdReader::open(file_.get(), sections, doc_id_end, &reader_);
     }
 
     Status range(const RangeQuery& query, roaring::Roaring* hits) const {
@@ -323,10 +311,7 @@ struct Dataset {
     std::vector<Bytes> probes;
 };
 
-// Random ranks over [-span, span], doc ids ascending as add() requires
-// (design 6.1). `points_per_doc_max > 1` is the array-column shape: one row
-// contributing several points, which is a first-class case rather than
-// something a "single value per doc" flag promises away (design 14 #8).
+// Generate ascending doc IDs with repeated IDs for array-shaped rows.
 template <FieldType FT>
 std::vector<EncodedPoint> random_points(Rng* rng, uint32_t doc_count, int64_t span,
                                         uint32_t points_per_doc_max) {
@@ -633,9 +618,7 @@ TYPED_TEST(BkdPropertyTest, HeaderCountsAndBoundsDescribeThePointSet) {
                 docs.insert(point.doc_id);
             }
             EXPECT_EQ(reader.point_count(), dataset.points.size());
-            // doc_count is counted by the builder from consecutive doc ids
-            // (design 6.1), so an array column repeating one doc must not
-            // inflate it.
+            // Repeated points for one document must not increase doc_count.
             EXPECT_EQ(reader.doc_count(), docs.size());
             EXPECT_EQ(reader.header().bytes_per_dim, width);
             EXPECT_EQ(reader.header().field_type, kFieldType);
@@ -694,28 +677,11 @@ TYPED_TEST(BkdPropertyTest, BuildIsDeterministicUnderPerDocValueOrder) {
     }
 }
 
-// ---------------------------------------------------------------------------
-// INV-1: the encoding must preserve the NATIVE order
-// ---------------------------------------------------------------------------
-//
-// Every law above draws its oracle from the ENCODED bytes, so the oracle and
-// the index share one notion of order: if the encoder stopped being
-// order-preserving they would be wrong together and stay green. That is exactly
-// the failure design 3 calls out as silent -- a self-consistent tree that
-// answers ranges with garbage and reports no error.
-//
-// The laws below take their oracle from the native C++ values instead. `values`
-// is sorted and deduplicated by native `<`, so a position in it IS the native
-// rank, and neither law mentions an encoded byte except to hand it to the index.
-//
-// The type axis matters as much as the oracle: the width spread above is four
-// SIGNED integers, which cannot distinguish "flips the sign bit" from "flips it
-// only when it should". The spread here crosses signed / unsigned / floating at
-// 1, 2, 4, 8 and 16 bytes, which is where a KeyCoder mistake would actually hide.
+// Check encoded ranges against native value order across signed, unsigned, and floating-point types.
 
 template <FieldType FT>
-std::vector<typename CppTypeTraits<FT>::CppType> native_spread() {
-    using CppType = typename CppTypeTraits<FT>::CppType;
+std::vector<typename StorageTypeTraits<FT>::StorageType> native_spread() {
+    using CppType = typename StorageTypeTraits<FT>::StorageType;
     std::vector<CppType> values;
     if constexpr (std::is_floating_point_v<CppType>) {
         // Negative zero is deliberate: it must not sort strictly below +0.0 nor
@@ -727,7 +693,7 @@ std::vector<typename CppTypeTraits<FT>::CppType> native_spread() {
         values.push_back(std::numeric_limits<CppType>::lowest());
         values.push_back(std::numeric_limits<CppType>::max());
     } else {
-        using UnsignedType = typename CppTypeTraits<FT>::UnsignedCppType;
+        using UnsignedType = typename StorageTypeTraits<FT>::UnsignedStorageType;
         constexpr size_t kBits = sizeof(CppType) * 8;
         constexpr bool kIsSigned = std::is_signed_v<CppType>;
         const CppType lo = kIsSigned ? static_cast<CppType>(UnsignedType(1) << (kBits - 1))

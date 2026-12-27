@@ -293,7 +293,8 @@ static NestedProjectionResolveResult resolve_nested_projection_with_mapping(
         }
 
         auto child_projection = LocalColumnIndex::partial_local(*child_mapping->file_local_id);
-        child_projection.project_all_children = selector_idx + 1 == path.selectors.size();
+        child_projection.mode = selector_idx + 1 == path.selectors.size() ? ProjectionMode::FULL
+                                                                          : ProjectionMode::PARTIAL;
         current_projection->children.push_back(std::move(child_projection));
         current_projection = &current_projection->children.back();
         current_mapping = child_mapping;
@@ -500,7 +501,7 @@ Status build_file_child_projection_from_schema(const std::vector<ColumnDefinitio
     // Filter-only paths may have no ColumnMapping, so their schema projection must carry the
     // table-format timestamp semantic itself.
     projection->timestamp_is_adjusted_to_utc = child->timestamp_is_adjusted_to_utc;
-    projection->project_all_children = selectors.size() == 1;
+    projection->mode = selectors.size() == 1 ? ProjectionMode::FULL : ProjectionMode::PARTIAL;
     projection->children.clear();
     if (selectors.size() == 1) {
         return Status::OK();

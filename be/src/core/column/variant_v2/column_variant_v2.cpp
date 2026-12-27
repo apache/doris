@@ -38,6 +38,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/column/columns_common.h"
+#include "core/column/variant_column_utils.h"
 #include "core/column/variant_v2/column_variant_v2_typed_column.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_string.h"
@@ -507,31 +508,33 @@ public:
         if (_segments.empty()) {
             return std::nullopt;
         }
-        std::vector<VariantShreddedTypedValue> matches;
+        std::vector<std::optional<VariantShreddedTypedValue>> matches;
         matches.reserve(_segments.size());
         bool all_direct = true;
         for (const auto& segment : _segments) {
             auto match = segment->find_typed_value(path);
             if (!match.has_value()) {
                 all_direct = false;
-                break;
             }
-            matches.push_back(std::move(*match));
+            // Visit every segment even after one requests normalized fallback. Format states use
+            // find_typed_value() as their validation boundary, so stopping early would let a later
+            // segment publish an unvalidated normalized value and make errors depend on row order.
+            matches.push_back(std::move(match));
         }
 
-        const bool homogeneous = all_direct && matches.front().column && matches.front().type &&
+        const auto& first = matches.front();
+        const bool homogeneous = all_direct && first->column && first->type &&
                                  std::ranges::all_of(matches, [&](const auto& match) {
-                                     return match.column && match.type && !match.normalized &&
-                                            exact_typed_identity(matches.front().type, match.type);
+                                     return match->column && match->type && !match->normalized &&
+                                            exact_typed_identity(first->type, match->type);
                                  });
         if (homogeneous) {
-            MutableColumnPtr combined = matches.front().column->clone_empty();
+            MutableColumnPtr combined = first->column->clone_empty();
             for (const auto& match : matches) {
-                combined->insert_range_from(*match.column, 0, match.column->size());
+                combined->insert_range_from(*match->column, 0, match->column->size());
             }
-            return VariantShreddedTypedValue {.column = std::move(combined),
-                                              .type = matches.front().type,
-                                              .normalized = nullptr};
+            return VariantShreddedTypedValue {
+                    .column = std::move(combined), .type = first->type, .normalized = nullptr};
         }
 
         auto normalized = find_normalized_value(path);
@@ -1566,6 +1569,22 @@ void ColumnVariantV2::insert_many_defaults(size_t length) {
     _check_invariants();
 }
 
+void ColumnVariantV2::append_data_by_selector(IColumn::MutablePtr& res,
+                                              const IColumn::Selector& selector) const {
+    append_data_by_selector(res, selector, 0, selector.size());
+}
+
+void ColumnVariantV2::append_data_by_selector(IColumn::MutablePtr& res,
+                                              const IColumn::Selector& selector, size_t begin,
+                                              size_t end) const {
+    // The inherited helper downcasts the destination before calling insert_indices_from.
+    // Validate it here so a mismatched destination cannot be used as a ColumnVariantV2.
+    if (UNLIKELY(typeid_cast<const ColumnVariantV2*>(res.get()) == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
+    append_data_by_selector_impl<ColumnVariantV2>(res, selector, begin, end);
+}
+
 void ColumnVariantV2::insert_from(const IColumn& src, size_t row) {
     insert_range_from(src, row, 1);
 }
@@ -1573,7 +1592,12 @@ void ColumnVariantV2::insert_from(const IColumn& src, size_t row) {
 // Range insertion handles typed and encoded state pairs.
 void ColumnVariantV2::insert_range_from( // NOLINT(readability-function-size)
         const IColumn& src, size_t start, size_t length) {
-    const auto& source = assert_cast<const ColumnVariantV2&>(src);
+    // A different physical column cannot be read using the Variant V2 object layout.
+    const auto* source_ptr = check_and_get_column<ColumnVariantV2>(src);
+    if (UNLIKELY(source_ptr == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
+    const auto& source = *source_ptr;
     DORIS_CHECK_LE(start, source.size()) << "source range starts past source size";
     DORIS_CHECK_LE(length, source.size() - start) << "source range exceeds source size";
     if (length == 0) {
@@ -1745,7 +1769,12 @@ void ColumnVariantV2::insert_many_from(const IColumn& src, size_t position, size
 // Indexed insertion handles typed and encoded state pairs.
 void ColumnVariantV2::insert_indices_from( // NOLINT(readability-function-size)
         const IColumn& src, const uint32_t* indices_begin, const uint32_t* indices_end) {
-    const auto& source = assert_cast<const ColumnVariantV2&>(src);
+    // A different physical column cannot be read using the Variant V2 object layout.
+    const auto* source_ptr = check_and_get_column<ColumnVariantV2>(src);
+    if (UNLIKELY(source_ptr == nullptr)) {
+        throw_incompatible_variant_layout();
+    }
+    const auto& source = *source_ptr;
     const size_t rows = validate_selected_indices(indices_begin, indices_end, source.size());
     if (rows == 0) {
         return;
@@ -1884,29 +1913,6 @@ void ColumnVariantV2::pop_back(size_t length) {
     require_exclusive(_values, "values");
     _values->pop_back(length);
     _meta_ids->pop_back(length);
-    _check_invariants();
-}
-
-void ColumnVariantV2::erase(size_t start, size_t length) {
-    DORIS_CHECK_LE(start, size()) << "erase start exceeds the column size";
-    DORIS_CHECK_LE(length, size() - start) << "erase range exceeds the column size";
-    if (length == 0) {
-        return;
-    }
-    if (_shredded) {
-        ensure_encoded();
-    }
-    if (_typed) {
-        mutate_subcolumn(_typed);
-        _typed->erase(start, length);
-        _check_invariants();
-        return;
-    }
-    require_exclusive(_meta_ids, "metadata ids");
-    require_exclusive(_values, "values");
-    // The metadata dictionary keeps blobs that no remaining row references; ids stay valid.
-    _values->erase(start, length);
-    _meta_ids->erase(start, length);
     _check_invariants();
 }
 

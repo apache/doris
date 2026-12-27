@@ -19,7 +19,7 @@ under the License.
 
 # Fluss regression environment
 
-Stack: ZooKeeper, MinIO, a fluss coordinator server, one fluss tablet server,
+Stack: ZooKeeper, a read-only ZooKeeper probe, MinIO, a fluss coordinator server, one fluss tablet server,
 and a Flink cluster (jobmanager, taskmanager, sql-client). The sql-client
 container builds the fixtures once and then idles; its healthcheck only turns
 green after every statement succeeded, so `--wait` gates on the fixtures being
@@ -32,17 +32,16 @@ building the fixtures.
 
 ## Where the images come from
 
-Both images are the ones the fluss project publishes for its 1.0.0 release,
-pinned in `fluss.env.tpl` and pulled by compose:
+Compose pins the ZooKeeper, MinIO, Fluss and Flink image indexes by digest.
+The two Fluss images in `fluss.env.tpl` match the 1.0.0 release.
 
 - `apache/fluss:1.0.0` runs the coordinator and the tablet server. It carries
   `plugins/paimon` (fluss-lake-paimon, paimon-bundle, a shaded hadoop) but not
   `paimon-s3`, which the servers need to open the object-store warehouse the
   moment a datalake-enabled table is created. `fetch-paimon-s3.sh` downloads
-  that one jar into `cache/` (git-ignored, checked against the repository's
-  `.sha1`, looked up in `~/.m2` first) and the compose file bind mounts it into
-  the plugin directory of both server containers -- the same arrangement the
-  fluss project's lakehouse quickstart uses.
+  the jar into `FLUSS_ARTIFACT_CACHE` (default `cache/`). It verifies the SHA-256
+  in `fixture-jars.manifest` for every copy, including both local caches. Compose mounts
+  the verified jar into both server containers.
 - `apache/fluss-quickstart-flink:1.20-1.0.0` runs the Flink cluster and the
   sql-client: stock Flink 1.20 plus the fluss connector, the lake tiering job
   under `opt/`, and the paimon runtime (paimon-flink, paimon-s3,
@@ -53,12 +52,10 @@ pinned in `fluss.env.tpl` and pulled by compose:
 The version is the same one `fe/pom.xml` pins `fluss.version` to, so the
 cluster the suites run against is the release the connector was compiled
 against. Moving it means editing the two image tags, and `FLUSS_PAIMON_VERSION`
-if the fluss parent pom's `paimon.version` moved with it.
+and its checksum in `fixture-jars.manifest` if the Fluss Paimon dependency changes.
 
-Note that the paimon this environment runs (the one fluss was compiled against,
-2.0.0 at the time of writing) is not Doris's own `paimon.version` (1.3.1). Doris
-reads the lake half of a table with its own paimon, so the tables tiered here
-double as a cross-version read check.
+The Fluss image determines the Paimon version used to write the lake tables.
+Doris reads them with its own Paimon version from `fe/pom.xml`.
 
 ## Start / stop
 
@@ -74,6 +71,47 @@ Then enable the suites in `regression-test/conf/regression-conf.groovy`:
 enableFlussTest=true
 ```
 
+## P0 and live changes
+
+The ordinary P0 CI profile enables `enableFlussEmbeddedTest`. It runs
+`test_fluss_embedded` against a temporary Fluss cluster with two tablet
+servers. During `./run-regression-test.sh --clean --compile`, Maven resolves
+the Fluss version from the FE parent POM. The build packages the cluster
+and its dependencies as isolated resources in the regression JAR. The suite
+starts a child JVM without resolving dependencies on the worker. FE and BE
+must be able to reach the runner. A missing fixture or a startup failure
+fails the test. To reproduce locally, rebuild the regression JAR with the
+command above, set the flag and run
+`./run-regression-test.sh --run -s test_fluss_embedded`.
+
+Both P0 profiles compare Doris results against Fluss lookups and a seeded
+sequence of changes. They check merge engines, partial updates, partitioned
+primary keys and new columns on older batches. The embedded suite also
+moves a leader, restarts the coordinator and hides a snapshot file. Only
+the private cluster is disrupted. The external suite waits for real KV
+snapshots and needs the shared storage in [Ports and paths](#ports-and-paths).
+
+The external P0 suites `test_fluss_live_changes` and
+`test_fluss_read_consistency` use the Fluss client from the built FE
+connector to write to the default `fluss` database. The runner needs write and
+DDL access to a disposable Fluss test cluster. If FE is installed separately,
+set `flussClientJar` in the regression configuration to the path of its
+`fluss-client-1.0.0.jar`. Each suite creates its own catalog and tables and
+removes the Doris catalog and Fluss tables after the run. The frozen tables
+in `fluss_test` stay untouched. Use a disposable Paimon warehouse for live
+tiering. Fluss 1.0 leaves the lake table and its files behind when dropping
+the source table. The test environment owner should discard that warehouse
+when tearing down the isolated cluster.
+
+These additional suites are disabled by default. Set the corresponding flag
+to `true` and use the same coordinator settings as P0.
+
+| Suite | Flag | Requirements |
+|---|---|---|
+| P1 `test_fluss_live_tiering`, `test_fluss_tiered_updates` | `enableFlussLiveTieringTest` | A separate cluster with continuous Flink tiering and a Paimon filesystem warehouse accessible to Doris. Restarting tiering on the frozen fixture would invalidate its expected results. |
+| P1 `test_fluss_log_retention` | `enableFlussRetentionTest` | Disable remote log offload and enable active segment rolling with a short retention check interval so that a five-second TTL advances the earliest offset within 90 seconds. |
+| P2 `test_fluss_concurrent_reads` | `enableFlussStressTest` | The regression account must be able to view and cancel its own queries. Adjust `flussStressRows` (100000), `flussStressReaders` (4) and `flussStressRounds` (5) for longer runs. |
+
 ## Ports and paths
 
 | What | Host port |
@@ -87,13 +125,35 @@ enableFlussTest=true
 The servers advertise `<host ip>:<published port>`, because Doris FE/BE run on
 the host rather than inside the compose network.
 
-The remote-data directory is bind mounted at the same absolute path inside the
-containers and on the host because Doris reads those files directly and the path
-string is recorded rather than translated:
+On Linux, when `IP_HOST` is loopback, the launcher detects a host IPv4 address for Fluss
+so the bridge containers can reach its published ports. Override it with
+`FLUSS_HOST_IP` when the host has multiple networks. This must be an address
+reachable from both Doris and the bridge containers; loopback and wildcard
+addresses are rejected. Other components can continue using `IP_HOST=127.0.0.1`.
+On Docker Desktop, set `FLUSS_HOST_IP` explicitly to a mutually reachable address.
 
-| Directory | Written by | Read by |
-|---|---|---|
-| `data/remote` (`remote.data.dir`) | fluss servers | Doris BE — kv snapshots, remote log segments |
+Fluss stores absolute paths to remote log segments, KV snapshots and lake
+offsets. The launcher always keeps those files under this checkout's
+`data/remote`. By default Fluss sees the same path as a native Doris BE.
+With `THIRD_PARTY_PREBAKE_ENABLED=1`, the logical path defaults to
+`/doris/docker/thirdparties/docker-compose/fluss/data/remote`. Use that mode
+when the Doris container mounts this checkout at `/doris`. An explicit
+`FLUSS_REMOTE_DATA_DIR` overrides either default. The directory must be
+readable at that absolute path by BE. Snapshot restore requires the fixed
+path. Other paths retain the full cold build.
+
+The launcher resets the following fixture directories on startup. Stopping
+the stack leaves the bind-mounted files in place.
+
+| Directory | Contents |
+|---|---|
+| `data/state/zk-data`, `data/state/zk-datalog` | ZooKeeper snapshots and transactions |
+| `data/state/tablet` | Local Fluss log, KV and checkpoint files |
+| `data/state/minio` | Paimon objects and MinIO metadata |
+| `data/remote` | Fluss files referenced by absolute path |
+
+MinIO has a stable network alias, `fluss-lake-minio`, independent of the
+container prefix. The control directories below are transient.
 
 Lake files are objects under `s3://fluss-lake/wh`, written by the tiering job and
 read by Doris FE/BE through the Paimon connector. `data/paimon` remains only as
@@ -104,9 +164,102 @@ to remove a failed attempt's `fluss_test.db` prefix before retrying.
 sidecar that exports the exact lake snapshot IDs the Fluss coordinator has
 published as readable.
 
+## Verified snapshots
+
+Use the eight-service build to produce data on Linux amd64. A successful
+restore runs only ZooKeeper, MinIO, the coordinator and the tablet server.
+The Flink services and ZooKeeper probe are needed for building the data.
+The regular launcher still starts all eight services by default.
+
+Set `THIRD_PARTY_PREBAKE_REGISTRY` to a trusted registry host (with optional
+port). The repository is `$THIRD_PARTY_PREBAKE_NAMESPACE/fluss`.
+`FLUSS_PREBAKE_IMAGE_REPO` overrides that path. For authentication, use
+the existing Docker CLI configuration or supply both
+`THIRD_PARTY_PREBAKE_USER` and `THIRD_PARTY_PREBAKE_PASSWORD` through the
+job environment. Registry operations use a temporary Docker configuration
+when explicit credentials are supplied. Enable immutable tags on the registry.
+
+### Build and validate a candidate
+
+Run from the repository root. Use a dedicated rootless daemon, free ports,
+a clean checkout of the producer inputs and a unique container prefix.
+Export replaces the local fixture, checks all 30 tables, stops writers,
+verifies shutdown and pushes a candidate. It never promotes it.
+
+```bash
+fixture=docker/thirdparties/docker-compose/fluss
+export CONTAINER_UID=example-build-
+export THIRD_PARTY_PREBAKE_NAMESPACE=doris-prebake
+fp=$(bash "$fixture/prebake.sh" fingerprint)
+bash "$fixture/prebake.sh" export
+```
+
+The fingerprint includes the pinned image templates, JAR manifest, producer
+scripts, SQL, format revision, platform and logical root. The container prefix,
+build directory and advertised IP can change. The image carries a manifest
+and a compressed archive of the five data directories and their verification
+receipt. A single-replica server cannot transfer leadership to a peer during
+shutdown. Check that LogManager closed, the checkpoints agree and the live
+ZooKeeper registrations disappeared. Never package a killed server.
+
+Set `CANDIDATE` to the complete `repository@sha256:...` value from the
+`Candidate:` line. Use a fresh consumer workspace. Its BE must see this
+checkout at `/doris`. Use the same registry host and namespace.
+
+```bash
+export CONTAINER_UID=example-test-
+export THIRD_PARTY_PREBAKE_ENABLED=1
+FLUSS_PREBAKE_CANDIDATE="$CANDIDATE" \
+    bash docker/thirdparties/run-thirdparties-docker.sh -c fluss
+grep '^PREBAKE_SUMMARY component=fluss result=hit ' docker/thirdparties/logs/start_fluss.log
+bash "$fixture/prebake.sh" verify --mode restore
+```
+
+Require a real cold pull and a hit. Check all 63 bucket boundaries and
+exercise a dirty reset using the same candidate before promoting it.
+Promotion rejects an existing tag with a different digest. The registry
+must also enforce tag immutability against concurrent publishers.
+Then verify the published fingerprint without a candidate override.
+
+```bash
+bash "$fixture/prebake.sh" promote "$CANDIDATE" "$fp"
+unset FLUSS_PREBAKE_CANDIDATE
+bash docker/thirdparties/run-thirdparties-docker.sh -c fluss
+grep '^PREBAKE_SUMMARY component=fluss result=hit ' docker/thirdparties/logs/start_fluss.log
+```
+
+### Diagnosing a miss
+
+Read `docker/thirdparties/logs/start_fluss.log`. The summary reports
+`restore_s`, `up_s`, `verify_s` and `total_s` in seconds. On a fallback,
+startup time includes both attempts. A zero launcher exit alone can mean
+the cold build succeeded.
+
+- `cold` indicates disabled snapshots or an incompatible logical path.
+- `fallback` identifies the failed phase and return code. Check registry
+  access, the fingerprint, the archive and the data checks. The launcher
+  tears down the partial stack, resets its managed directories and runs
+  one cold build. A cleanup failure or a signal aborts startup.
+- `hit` requires clean physical state before starting, healthy services,
+  the current endpoints, exact lake and KV boundaries and matching MinIO
+  objects. The restore path uses the image mount when supported and falls
+  back to `docker cp` before extraction on older engines.
+
+Use the launcher for resets. The low-level `prebake.sh restore [DIGEST_REF]`
+requires a stopped stack and an absent or empty data directory. It verifies
+the staged files before replacing that directory. The tablet consumes
+`.fluss_cleanshutdown` on startup, so the offline checks belong before
+Compose starts. Run `prebake.sh verify --mode export` only on a producer
+with all eight services running. `--stop` skips downloads and verification.
+
 ## Fixtures
 
-The fixtures recreate database `fluss_test` from scratch on every start:
+Cold starts recreate database `fluss_test`. Persistent tables
+use `table.log.ttl = 0ms` so stored log tails survive time-based retention.
+The tiering job polls for work every two seconds. Table freshness stays at
+30 seconds. See `logs/start_fluss.log` under the launcher for `FLUSS_TIMING`
+in seconds across attempts. Cancellation includes both job cleanup passes.
+ZooKeeper time is separate from the readable snapshot SQL check.
 
 | Table | Shape |
 |---|---|
@@ -180,12 +333,10 @@ minutes, and startup does not report the environment ready until each
 primary-key table has one on disk (`wait_for_kv_snapshots` in
 `scripts/run-init-sql.sh`).
 
-That is not tuning: Doris BE reads those snapshot files directly, from the
-host, at the path this container wrote them to — the directory is bind mounted
-at the same absolute path on both sides — and nothing but an end-to-end run
-covers that. A primary-key table with no snapshot is read by replaying its
-whole change log instead, which is equally correct and takes a different code
-path, so without the wait the interesting path would only be exercised by luck.
+Doris BE and the servers must be able to read those files at the same
+absolute path. A primary-key table without a snapshot can still return
+the correct rows by replaying the entire log. Waiting for the snapshot
+ensures the suites exercise the file reader.
 
 Short intervals do not pile up files: a tablet whose log has not advanced since
 its last snapshot is skipped, and the fixtures stop writing when init ends.

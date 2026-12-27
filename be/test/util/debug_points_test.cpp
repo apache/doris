@@ -25,11 +25,15 @@
 
 #include "gtest/gtest_pred_impl.h"
 #include "testutil/http_utils.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
-TEST(DebugPointsTest, BaseTest) {
+DORIS_TEST_CONFIG(DebugPointsTest, BaseTest) {
     config::enable_debug_points = true;
+}
+
+TEST(DebugPointsTest, BaseTest) {
     DebugPoints::instance()->clear();
 
     EXPECT_FALSE(DebugPoints::instance()->is_enable("dbug1"));
@@ -78,8 +82,11 @@ TEST(DebugPointsTest, BaseTest) {
     EXPECT_EQ(567, DebugPoints::instance()->get_debug_param_or_default("dbug6", 0));
 }
 
-TEST(DebugPointsTest, AddTest) {
+DORIS_TEST_CONFIG(DebugPointsTest, AddTest) {
     config::enable_debug_points = true;
+}
+
+TEST(DebugPointsTest, AddTest) {
     DebugPoints::instance()->clear();
 
     DebugPoints::instance()->add("dbug1");
@@ -103,8 +110,11 @@ void demo_callback() {
     DBUG_EXECUTE_IF("get_a", DBUG_RUN_CALLBACK(a));
 }
 
-TEST(DebugPointsTest, Callback) {
+DORIS_TEST_CONFIG(DebugPointsTest, Callback) {
     config::enable_debug_points = true;
+}
+
+TEST(DebugPointsTest, Callback) {
     DebugPoints::instance()->clear();
 
     int got_a = 0;

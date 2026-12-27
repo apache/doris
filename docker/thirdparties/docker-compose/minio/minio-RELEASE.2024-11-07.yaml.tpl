@@ -23,15 +23,15 @@ services:
     restart: always
     ports:
       - ${DOCKER_MINIO_EXTERNAL_PORT}:9000
-    privileged: true
     healthcheck:
-      test: [ "CMD", "bash", "-c", "mc ping --count 1 local" ]
+      test: [ "CMD", "mc", "stat", "local/test-bucket" ]
       interval: 20s
       timeout: 60s
       retries: 120
     environment:
       - MINIO_ROOT_USER=minioadmin
       - MINIO_ROOT_PASSWORD=minioadmin
+      - MC_HOST_local=http://minioadmin:minioadmin@127.0.0.1:9000
       - MINIO_REGION_NAME=us-east-1
       - MINIO_DOMAIN=myminio.com
       - TZ=Asia/Shanghai

@@ -26,6 +26,8 @@
 #include <string>
 #include <utility>
 
+#include "common/cast_set.h"
+#include "common/config.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
 #include "core/block/block.h"
@@ -39,6 +41,7 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/field.h"
 #include "core/types.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/function/function.h"
@@ -132,19 +135,30 @@ public:
 
     size_t get_number_of_arguments() const override { return 1; }
 
+    bool use_default_implementation_for_nulls() const override { return false; }
+
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         return make_nullable(std::make_shared<DataTypeString>());
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
+        const auto& input = *block.get_by_position(arguments[0]).column;
+        // Preserve the default NULL wrapper's constant result for an all-NULL block.
+        if (input.only_null()) {
+            auto& out = block.get_by_position(result);
+            out.column = out.type->create_column_const(input_rows_count, Field());
+            return Status::OK();
+        }
+
         // Get the compression algorithm object
         BlockCompressionCodec* compression_codec;
         RETURN_IF_ERROR(get_block_compression_codec(segment_v2::CompressionTypePB::ZLIB,
                                                     &compression_codec));
 
+        const uint8_t* input_null_map;
         const auto& arg_column =
-                assert_cast<const ColumnString&>(*block.get_by_position(arguments[0]).column);
+                assert_cast<const ColumnString&>(peel_nullable(input, 0, &input_null_map));
 
         auto& arg_data = arg_column.get_chars();
         auto& arg_offset = arg_column.get_offsets();
@@ -158,19 +172,16 @@ public:
         auto null_column = ColumnUInt8::create(input_rows_count);
         auto& null_map = null_column->get_data();
 
-        std::string uncompressed;
         Slice data;
         Slice uncompressed_slice;
-
-        size_t total = arg_offset[input_rows_count - 1];
-        col_data.reserve(total * 1000);
+        const auto max_length = config::string_type_length_soft_limit_bytes;
 
         for (size_t row = 0; row < input_rows_count; row++) {
-            null_map[row] = false;
             data = Slice(arg_begin + arg_offset[row - 1], arg_offset[row] - arg_offset[row - 1]);
-            size_t data_length = arg_offset[row] - arg_offset[row - 1];
-
-            if (data_length == 0) { // The original data is ''
+            // Ignore bytes hidden by NULL. Only the empty string is valid without a payload.
+            null_map[row] = (input_null_map && input_null_map[row]) ||
+                            (data.size != 0 && data.size <= COMPRESS_STR_LENGTH);
+            if (null_map[row] || data.size == 0) {
                 col_offset[row] = col_offset[row - 1];
                 continue;
             }
@@ -181,6 +192,13 @@ public:
             } length;
             std::memcpy(length.bytes, data.data, COMPRESS_STR_LENGTH);
 
+            if (std::cmp_greater(length.value, max_length)) {
+                return Status::InvalidArgument(
+                        "UNCOMPRESS declared length {} exceeds string_type_length_soft_limit_bytes "
+                        "({} bytes)",
+                        length.value, max_length);
+            }
+
             size_t idx = col_data.size();
             col_data.resize(col_data.size() + length.value);
             uncompressed_slice = Slice(col_data.data() + idx, length.value);
@@ -188,13 +206,17 @@ public:
             Slice compressed_data(data.data + COMPRESS_STR_LENGTH, data.size - COMPRESS_STR_LENGTH);
             auto st = compression_codec->decompress(compressed_data, &uncompressed_slice);
 
-            if (!st.ok()) {                                      // is not a legal compressed string
-                col_data.resize(col_data.size() - length.value); // remove compressed_data
+            if (!st.ok()) {
+                col_data.resize(idx);
                 col_offset[row] = col_offset[row - 1];
                 null_map[row] = true;
                 continue;
             }
-            col_offset[row] = col_offset[row - 1] + length.value;
+
+            // The header gives the capacity. The codec reports how many bytes it wrote.
+            col_data.resize(idx + uncompressed_slice.size);
+            ColumnString::check_chars_length(col_data.size(), row + 1, input_rows_count);
+            col_offset[row] = cast_set<UInt32>(col_data.size());
         }
 
         block.replace_by_position(

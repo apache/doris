@@ -18,6 +18,8 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
+import org.apache.doris.thrift.TExternalSearchRequest;
 
 import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.catalog.Catalog;
@@ -41,6 +43,7 @@ import java.nio.file.Path;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Ported from upstream {@code PaimonScanParamsTest} (#65984). Two adaptations, both forced by this
@@ -345,6 +348,29 @@ public class PaimonScanParamsTest {
     }
 
     @Test
+    public void testLatestDeltaCannotBecomeAFullSnapshotRead(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = localCatalog(warehouse)) {
+            Table table = tableWithSnapshots(catalog, 3);
+            Map<String, String> options = ImmutableMap.of("scan.mode", "latest-delta");
+            // The SDK reads only snapshot 3's new file. Resolving this mode to scan.snapshot-id=3
+            // would instead read all three snapshots' rows.
+            Assertions.assertEquals(1L, table.copy(options).newReadBuilder().newScan().plan()
+                    .splits().stream().mapToLong(split -> split.rowCount()).sum());
+            Assertions.assertEquals(3L, table.copy(ImmutableMap.of("scan.snapshot-id", "3"))
+                    .newReadBuilder().newScan().plan().splits().stream()
+                    .mapToLong(split -> split.rowCount()).sum());
+
+            DorisConnectorException exception = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> PaimonScanParams.resolveOptions(table, options));
+            Assertions.assertTrue(exception.getMessage().contains("latest-delta"));
+            Assertions.assertTrue(exception.getMessage().contains("@incr"));
+        }
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> PaimonScanParams.pinOptionsToSnapshot(
+                        ImmutableMap.of("scan.mode", "LATEST-DELTA"), 3L));
+    }
+
+    @Test
     public void testTagSelectorRetainsTagMetadataInsteadOfAnExpirableSnapshotId(@TempDir Path warehouse)
             throws Exception {
         try (Catalog catalog = localCatalog(warehouse)) {
@@ -392,6 +418,15 @@ public class PaimonScanParamsTest {
             Assertions.assertEquals(Long.valueOf(1234L),
                     PaimonScanParams.getPinnedFileCreationTime(resolved).orElse(null));
             Assertions.assertFalse(resolved.containsKey("scan.file-creation-time-millis"));
+            // Admission sees the resolved marker, not the original query option. It must
+            // decline before resolving a vector plan that would ignore the file predicate.
+            PaimonTableHandle handle = new PaimonTableHandle("db", "test",
+                    Collections.emptyList(), Collections.emptyList()).withScanOptions(resolved);
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), null);
+            Assertions.assertTrue(provider.prepareVectorSearch(null, handle,
+                    new ConnectorVectorSearch(new TExternalSearchRequest(), "", false, Optional.empty()),
+                    Collections.emptySet()).isEmpty());
         }
     }
 

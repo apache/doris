@@ -34,6 +34,7 @@
 #include <format>
 #include <iomanip>
 #include <memory>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <string>
@@ -51,6 +52,7 @@
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_execute_util.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -59,6 +61,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/field.h"
 #include "core/memcpy_small.h"
 #include "core/pod_array.h"
 #include "core/string_ref.h"
@@ -87,6 +90,7 @@
 #define PMR boost::container::pmr
 #endif
 
+#include "exprs/function/function_null_map.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
@@ -416,7 +420,7 @@ public:
             return Status::InvalidArgument(
                     "character argument to convert function must be constant.");
         }
-        const auto& character_data = context->get_constant_col(1)->column_ptr->get_data_at(0);
+        const auto& character_data = context->get_constant_col(1)->column().get_data_at(0);
         if (!iequal(character_data.to_string(), "gbk")) {
             return Status::RuntimeError(
                     "Illegal second argument column of function convert. now only support "
@@ -969,14 +973,23 @@ public:
         const auto* col_from = assert_cast<const ColumnString*>(argument_columns[1].get());
         const auto* col_to = assert_cast<const ColumnString*>(argument_columns[2].get());
 
-        bool is_ascii = col_source->is_ascii() && col_from->is_ascii() && col_to->is_ascii();
         auto impl_vectors = impl_vectors_utf8<false>;
-        if (col_const[1] && col_const[2] && is_ascii) {
-            impl_vectors = impl_vectors_ascii<true>;
-        } else if (col_const[1] && col_const[2]) {
-            impl_vectors = impl_vectors_utf8<true>;
-        } else if (is_ascii) {
-            impl_vectors = impl_vectors_ascii<false>;
+        if (col_const[1] && col_const[2]) {
+            // Non-ASCII mappings require UTF-8 processing regardless of the source.
+            const bool mapping_ascii = col_from->is_ascii() && col_to->is_ascii();
+            if (mapping_ascii) {
+                const bool source_ascii = col_source->is_ascii();
+                impl_vectors = source_ascii ? impl_vectors_ascii<true> : impl_vectors_mixed<true>;
+            } else {
+                impl_vectors = impl_vectors_utf8<true>;
+            }
+        } else {
+            // A non-ASCII source needs no mapping scans when the mappings vary by row.
+            const bool all_ascii =
+                    col_source->is_ascii() && col_from->is_ascii() && col_to->is_ascii();
+            if (all_ascii) {
+                impl_vectors = impl_vectors_ascii<false>;
+            }
         }
         impl_vectors(col_source, col_from, col_to, col_res.get());
         block.get_by_position(result).column = std::move(col_res);
@@ -984,6 +997,69 @@ public:
     }
 
 private:
+    static bool bytes_is_ascii(const char* data, size_t size) {
+        return simd::VStringFunctions::is_ascii({data, size});
+    }
+
+    // Per-row dispatch: ASCII source rows use the 128-byte table; only non-ASCII
+    // rows fall back to the UTF-8 map. Requires from/to to be ASCII.
+    template <bool IsConst>
+    static void impl_vectors_mixed(const ColumnString* col_source, const ColumnString* col_from,
+                                   const ColumnString* col_to, ColumnString* col_res) {
+        auto& res_chars = col_res->get_chars();
+        auto& res_offsets = col_res->get_offsets();
+        res_chars.reserve(col_source->get_chars().size());
+        res_offsets.reserve(col_source->get_offsets().size());
+        DCHECK_EQ(col_res->size(), 0);
+        AsciiMap map;
+        std::unordered_map<std::string_view, std::string_view> translate_map;
+        if (IsConst) {
+            const auto& from_str = col_from->get_data_at(0);
+            const auto& to_str = col_to->get_data_at(0);
+            if (!build_translate_map_ascii(map, from_str, to_str)) {
+                // No deletes: whole-column table translate; high bytes (>=128) are
+                // identity in the map so multi-byte UTF-8 sequences are preserved.
+                res_offsets.insert(col_source->get_offsets().begin(),
+                                   col_source->get_offsets().end());
+                res_chars.insert(col_source->get_chars().begin(), col_source->get_chars().end());
+                for (size_t i = 0; i < res_chars.size(); ++i) {
+                    auto c = static_cast<UInt8>(res_chars[i]);
+                    if (c < 128) {
+                        res_chars[i] = static_cast<char>(map[c]);
+                    }
+                }
+                return;
+            }
+            translate_map =
+                    build_translate_map_utf8(from_str.to_string_view(), to_str.to_string_view());
+        }
+
+        std::string row_buf;
+        for (size_t i = 0; i < col_source->size(); ++i) {
+            const auto& source_str = col_source->get_data_at(i);
+            if (!IsConst) {
+                const auto& from_str = col_from->get_data_at(i);
+                const auto& to_str = col_to->get_data_at(i);
+                build_translate_map_ascii(map, from_str, to_str);
+                translate_map = build_translate_map_utf8(from_str.to_string_view(),
+                                                         to_str.to_string_view());
+            }
+            if (bytes_is_ascii(source_str.data, source_str.size)) {
+                // ASCII row: O(n) table lookup, no hashing
+                row_buf.clear();
+                row_buf.resize(source_str.size);
+                auto written =
+                        translate_ascii(source_str, map, reinterpret_cast<UInt8*>(row_buf.data()));
+                row_buf.resize(written);
+                col_res->insert_data(row_buf.data(), row_buf.size());
+            } else {
+                // Non-ASCII row: UTF-8 map (built once when IsConst)
+                auto translated_str = translate_utf8(source_str.to_string_view(), translate_map);
+                col_res->insert_data(translated_str.data(), translated_str.size());
+            }
+        }
+    }
+
     template <bool IsConst>
     static void impl_vectors_ascii(const ColumnString* col_source, const ColumnString* col_from,
                                    const ColumnString* col_to, ColumnString* col_res) {
@@ -1118,9 +1194,10 @@ private:
         for (size_t i = 0, char_size = 0; i < source_str.size(); i += char_size) {
             char_size = get_utf8_byte_length(source_str[i]);
             auto c = source_str.substr(i, char_size);
-            if (translate_map.find(c) != translate_map.end()) {
-                if (!translate_map[c].empty()) {
-                    result.append(translate_map[c]);
+            auto it = translate_map.find(c);
+            if (it != translate_map.end()) {
+                if (!it->second.empty()) {
+                    result.append(it->second);
                 }
             } else {
                 result.append(c);
@@ -1342,65 +1419,81 @@ public:
     size_t get_number_of_arguments() const override { return 0; }
     bool is_variadic() const override { return true; }
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        return std::make_shared<DataTypeString>();
+        auto res = std::make_shared<DataTypeString>();
+        for (const auto& arg : arguments) {
+            if (arg->is_nullable()) {
+                return make_nullable(std::move(res));
+            }
+        }
+        return res;
     }
+
+    // Handle NULL rows directly via ColumnView to avoid evaluating masked integer payloads,
+    // copying shared string columns, or concatenating up to 64 segments per NULL row.
+    bool use_default_implementation_for_nulls() const override { return false; }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        auto res_col = ColumnString::create();
+        const auto& result_col = block.get_by_position(result);
+        if (input_rows_count == 0) {
+            block.replace_by_position(result, result_col.type->create_column());
+            return Status::OK();
+        }
+        const auto nulls = FunctionNullMap::collect<5>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(
+                    result, result_col.type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
+        }
+        const auto* mask = nulls.data();
 
         const size_t arg_size = arguments.size();
-        bool col_const[5];
-        ColumnPtr arg_cols[5];
-        bool all_const = true;
-        for (int i = 1; i < arg_size; ++i) {
-            col_const[i] = is_column_const(*block.get_by_position(arguments[i]).column);
-            all_const = all_const && col_const[i];
-        }
-        std::tie(arg_cols[0], col_const[0]) =
-                unpack_if_const(block.get_by_position(arguments[0]).column);
-        if (arg_size == 3) {
-            default_preprocess_parameter_columns(arg_cols, col_const, {1, 2}, block, arguments);
-        } else if (arg_size == 4) {
-            default_preprocess_parameter_columns(arg_cols, col_const, {1, 2, 3}, block, arguments);
-        } else if (arg_size == 5) {
-            default_preprocess_parameter_columns(arg_cols, col_const, {1, 2, 3, 4}, block,
-                                                 arguments);
-        }
+        const bool result_nullable = result_col.type->is_nullable();
 
-        const auto* bit_col = assert_cast<const ColumnInt128*>(arg_cols[0].get());
-        const auto* on_col = assert_cast<const ColumnString*>(arg_cols[1].get());
-        const auto* off_col = assert_cast<const ColumnString*>(arg_cols[2].get());
-        const ColumnString* sep_col = nullptr;
-        const ColumnInt32* num_bits_col = nullptr;
+        auto res_col = ColumnString::create();
+        auto bit_view =
+                ColumnView<TYPE_LARGEINT>::create(block.get_by_position(arguments[0]).column);
+        auto on_view = ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[1]).column);
+        auto off_view = ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[2]).column);
+        std::optional<ColumnView<TYPE_STRING>> sep_view;
+        std::optional<ColumnView<TYPE_INT>> num_bits_view;
         if (arg_size > 3) {
-            sep_col = assert_cast<const ColumnString*>(arg_cols[3].get());
+            sep_view.emplace(
+                    ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[3]).column));
             if (arg_size == 5) {
-                num_bits_col = assert_cast<const ColumnInt32*>(arg_cols[4].get());
+                num_bits_view.emplace(
+                        ColumnView<TYPE_INT>::create(block.get_by_position(arguments[4]).column));
             }
         }
 
         for (size_t i = 0; i < input_rows_count; ++i) {
-            uint64_t bit =
-                    check_and_get_bit(bit_col->get_element(index_check_const(i, col_const[0])));
+            // Skip rows where any argument is NULL so masked Int128/Int32 slots are never read
+            // and no string concatenation work is wasted on NULL outputs.
+            if (mask && mask[i]) {
+                res_col->insert_default();
+                continue;
+            }
 
-            size_t idx_for_args = all_const ? 0 : i;
-            StringRef on = on_col->get_data_at(idx_for_args);
-            StringRef off = off_col->get_data_at(idx_for_args);
+            uint64_t bit = check_and_get_bit(bit_view.value_at(i));
+            StringRef on = on_view.value_at(i);
+            StringRef off = off_view.value_at(i);
             StringRef separator(",", 1);
             int8_t num_of_bits = 64;
 
-            if (arg_size > 3) {
-                separator = sep_col->get_data_at(idx_for_args);
-                if (arg_size == 5) {
-                    num_of_bits =
-                            check_and_get_num_of_bits(num_bits_col->get_element(idx_for_args));
+            if (sep_view) {
+                separator = sep_view->value_at(i);
+                if (num_bits_view) {
+                    num_of_bits = check_and_get_num_of_bits(num_bits_view->value_at(i));
                 }
             }
 
             execute_single(bit, on, off, separator, num_of_bits, *res_col);
         }
-        block.replace_by_position(result, std::move(res_col));
+        if (result_nullable) {
+            block.replace_by_position(result, nulls.wrap(std::move(res_col)));
+        } else {
+            block.replace_by_position(result, std::move(res_col));
+        }
         return Status::OK();
     }
 
@@ -1429,6 +1522,13 @@ private:
     void execute_single(uint64_t bit, const StringRef& on, const StringRef& off,
                         const StringRef& separator, int8_t num_of_bits,
                         ColumnString& res_col) const {
+        // When num_of_bits == 0 the result is always empty; computing
+        // separator.size * (num_of_bits - 1) below would underflow unsigned size_t (e.g. a
+        // 32-byte separator wraps PODArray's allocation size to 0 and overflows on left padding).
+        if (num_of_bits == 0) {
+            res_col.insert_default();
+            return;
+        }
         ColumnString::Chars data;
         data.reserve(std::max(on.size, off.size) * num_of_bits +
                      separator.size * (num_of_bits - 1));
@@ -1548,7 +1648,7 @@ public:
         }
 
         auto* const_col = context->get_constant_col(1);
-        auto mode_ref = const_col->column_ptr->get_data_at(0);
+        auto mode_ref = const_col->column().get_data_at(0);
         std::string lower_mode = doris::to_lower(std::string(doris::trim(mode_ref.to_string())));
 
         UErrorCode status = U_ZERO_ERROR;

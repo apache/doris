@@ -43,6 +43,7 @@ import java.time.Duration;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * This cache is used to sort the table partitions by range, so we can do binary search to skip
@@ -69,6 +70,32 @@ public class NereidsSortedPartitionsCacheManager {
     public void invalidateTable(String catalog, String db, String table) {
         TableIdentifier key = new TableIdentifier(catalog, db, table);
         partitionCaches.invalidate(key);
+    }
+
+    /** Match the stable ID as well, including entries under a table's previous name. */
+    public void invalidateTable(long tableId) {
+        partitionCaches.asMap().entrySet().removeIf(entry -> entry.getValue().tableId == tableId);
+    }
+
+    /** Single-pass ID-based eviction for a batch of modified tables. */
+    public void invalidateTables(Set<Long> tableIds) {
+        if (tableIds == null || tableIds.isEmpty()) {
+            return;
+        }
+        partitionCaches.asMap().entrySet().removeIf(entry -> tableIds.contains(entry.getValue().tableId));
+    }
+
+    @VisibleForTesting
+    public boolean containsTable(String catalog, String db, String table) {
+        return partitionCaches.getIfPresent(new TableIdentifier(catalog, db, table)) != null;
+    }
+
+    public void invalidateDatabase(String catalog, String db) {
+        partitionCaches.asMap().keySet().removeIf(key -> key.catalog.equals(catalog) && key.db.equals(db));
+    }
+
+    public void invalidateCatalog(String catalog) {
+        partitionCaches.asMap().keySet().removeIf(key -> key.catalog.equals(catalog));
     }
 
     public Optional<SortedPartitionRanges<?>> get(

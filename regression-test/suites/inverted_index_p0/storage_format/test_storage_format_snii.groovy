@@ -449,6 +449,9 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     order_qt_bkd_ge """SELECT id FROM test_storage_format_snii_bkd WHERE score >= 0 ORDER BY id"""
     order_qt_bkd_between """SELECT id FROM test_storage_format_snii_bkd WHERE score BETWEEN -1 AND 50 ORDER BY id"""
     order_qt_bkd_in """SELECT id FROM test_storage_format_snii_bkd WHERE score IN (-100, 0, 100) ORDER BY id"""
+    // NE and NOT IN negate the index answer with the NULL bitmap, so the NULL row must not answer.
+    order_qt_bkd_ne """SELECT id FROM test_storage_format_snii_bkd WHERE score != 0 ORDER BY id"""
+    order_qt_bkd_not_in """SELECT id FROM test_storage_format_snii_bkd WHERE score NOT IN (-100, 0, 100) ORDER BY id"""
 
     // A NULL row owns no point, so it must not answer any comparison, and
     // IS NULL must still find it.
@@ -470,6 +473,8 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     order_qt_bkd_noindex_lt """SELECT id FROM test_storage_format_snii_bkd WHERE score < 1 ORDER BY id"""
     order_qt_bkd_noindex_between """SELECT id FROM test_storage_format_snii_bkd WHERE score BETWEEN -1 AND 50 ORDER BY id"""
     order_qt_bkd_noindex_decimal """SELECT id FROM test_storage_format_snii_bkd WHERE price >= 0.0001 ORDER BY id"""
+    order_qt_bkd_noindex_ne """SELECT id FROM test_storage_format_snii_bkd WHERE score != 0 ORDER BY id"""
+    order_qt_bkd_noindex_not_in """SELECT id FROM test_storage_format_snii_bkd WHERE score NOT IN (-100, 0, 100) ORDER BY id"""
     sql "SET enable_inverted_index_query = true"
 
     // ARRAY<numeric> on SNII: each element is indexed as its own point under the
@@ -571,20 +576,30 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     """
     sql "sync"
 
-    // The nearest neighbour of a probe sitting on row 1's vector is row 1, and
-    // the ordering out from it follows the grid the rows were laid on.
-    order_qt_ann_topn_near_one """
-        SELECT id FROM test_storage_format_snii_ann
-        ORDER BY l2_distance_approximate(embedding, [1.0, 1.0, 1.0, 1.0])
-        LIMIT 3
-    """
-    // A probe at the far corner must pick the far rows instead, so the answer is
-    // driven by the query vector rather than by row order.
-    order_qt_ann_topn_near_nine """
-        SELECT id FROM test_storage_format_snii_ann
-        ORDER BY l2_distance_approximate(embedding, [9.0, 9.0, 9.0, 9.0])
-        LIMIT 2
-    """
+    sql "SET ann_index_max_distance_computations = 0"
+    sql "SET enable_segment_limit_pushdown = true"
+    sql "SET enable_no_need_read_data_opt = true"
+    try {
+        // Reading embedding would let both probes pass without searching the SNII ANN blob.
+        GetDebugPoint().enableDebugPointForAllBEs(
+                "segment_iterator._read_columns_by_index", [column_name: "embedding"])
+        // The nearest neighbour of a probe sitting on row 1's vector is row 1, and
+        // the ordering out from it follows the grid the rows were laid on.
+        order_qt_ann_topn_near_one """
+            SELECT id FROM test_storage_format_snii_ann
+            ORDER BY l2_distance_approximate(embedding, [1.0, 1.0, 1.0, 1.0])
+            LIMIT 3
+        """
+        // A probe at the far corner must pick the far rows instead, so the answer is
+        // driven by the query vector rather than by row order.
+        order_qt_ann_topn_near_nine """
+            SELECT id FROM test_storage_format_snii_ann
+            ORDER BY l2_distance_approximate(embedding, [9.0, 9.0, 9.0, 9.0])
+            LIMIT 2
+        """
+    } finally {
+        GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
+    }
     // The text and BKD indexes in the SAME container must still answer: sealing
     // an ANN blob alongside them must not disturb the metadata groups.
     order_qt_ann_container_text """

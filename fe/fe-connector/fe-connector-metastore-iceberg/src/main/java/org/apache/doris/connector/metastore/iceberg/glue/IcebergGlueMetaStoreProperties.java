@@ -35,9 +35,10 @@ import java.util.Map;
  */
 public final class IcebergGlueMetaStoreProperties extends AbstractMetaStoreProperties {
 
+    // Access-key identifiers follow the diagnostic masking policy of the secret key.
     @ConnectorProperty(names = {"glue.access_key", "aws.glue.access-key",
             "client.credentials-provider.glue.access_key"},
-            required = false, description = "The access key of the AWS Glue.")
+            required = false, sensitive = true, description = "The access key of the AWS Glue.")
     private String glueAccessKey = "";
 
     @ConnectorProperty(names = {"glue.secret_key", "aws.glue.secret-key",
@@ -57,7 +58,10 @@ public final class IcebergGlueMetaStoreProperties extends AbstractMetaStorePrope
             required = false, description = "The region of the AWS Glue.")
     private String glueRegion = "";
 
-    @ConnectorProperty(names = {"aws.glue.session-token"}, required = false, sensitive = true,
+    // Raw provider options reach Iceberg too; the Glue token must survive the S3 fallback.
+    @ConnectorProperty(names = {"aws.glue.session-token", "client.credentials-provider.glue.session_token",
+            "glue.session_token"},
+            required = false, sensitive = true,
             description = "The session token accompanying the AWS Glue access key pair.")
     private String glueSessionToken = "";
 

@@ -23,7 +23,6 @@ include "Types.thrift"
 include "PlanNodes.thrift"
 include "AgentService.thrift"
 include "PaloInternalService.thrift"
-include "DorisExternalService.thrift"
 include "FrontendService.thrift"
 
 struct TTabletStat {
@@ -40,8 +39,6 @@ struct TTabletStat {
     9: optional i64 local_segment_size = 0    // .dat
     10: optional i64 remote_index_size = 0    // .idx
     11: optional i64 remote_segment_size = 0  // .dat
-    // 12: deprecated binlog_size
-    // 13: deprecated binlog_file_num
 }
 
 struct TTabletStatResult {
@@ -427,15 +424,6 @@ service BackendService {
     list<TDiskTrashInfo> get_disk_trash_used_capacity();
 
     Status.TStatus submit_routine_load_task(1:list<TRoutineLoadTask> tasks);
-
-    // doris will build  a scan context for this session, context_id returned if success
-    DorisExternalService.TScanOpenResult open_scanner(1: DorisExternalService.TScanOpenParams params);
-
-    // return the batch_size of data
-    DorisExternalService.TScanBatchResult get_next(1: DorisExternalService.TScanNextBatchParams params);
-
-    // release the context resource associated with the context_id
-    DorisExternalService.TScanCloseResult close_scanner(1: DorisExternalService.TScanCloseParams params);
 
     TStreamLoadRecordResult get_stream_load_record(1: i64 last_stream_record_time);
 

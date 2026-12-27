@@ -20,6 +20,8 @@ package org.apache.doris.nereids.rules.analysis;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteValidator;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.analyzer.Scope;
 import org.apache.doris.nereids.analyzer.UnboundAlias;
@@ -29,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
@@ -38,6 +41,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
@@ -205,7 +209,10 @@ public final class ConnectorChangelogPlanBuilder {
 
     private static Alias bindColumn(ExpressionAnalyzer analyzer, Expression expression, Column column) {
         Expression value = analyzer.analyze(expression);
-        value = TypeCoercionUtils.castIfNotSameType(value, DataType.fromCatalogType(column.getType()));
+        DataType targetType = DataType.fromCatalogType(column.getType());
+        value = ConnectorSpatialWriteNormalizer.normalizeSpatialNullsBeforeBinding(value, targetType);
+        ConnectorSpatialWriteValidator.validate(column, value);
+        value = TypeCoercionUtils.castIfNotSameType(value, targetType);
         return new Alias(value, column.getName());
     }
 
@@ -218,6 +225,7 @@ public final class ConnectorChangelogPlanBuilder {
         private final LogicalPlan child;
         private final CascadesContext context;
         private final ExpressionAnalyzer analyzer;
+        private final Expression targetPresent;
 
         private MergeBuilder(List<Column> schema, ExternalTable targetTable,
                 List<String> primaryKeys,
@@ -229,8 +237,31 @@ public final class ConnectorChangelogPlanBuilder {
             this.primaryKeys = primaryKeys;
             this.mode = mode;
             this.merge = merge;
-            this.child = child;
             this.context = context;
+            if (merge.getNotMatchedClauses().isEmpty()) {
+                // MATCHED-only MERGE uses an INNER JOIN, including matches on NULL-safe keys.
+                this.child = child;
+                this.targetPresent = BooleanLiteral.TRUE;
+            } else {
+                if (!(child instanceof LogicalJoin)) {
+                    throw new AnalysisException("Connector MERGE input must be a logical join");
+                }
+                LogicalJoin<?, ?> join = (LogicalJoin<?, ?>) child;
+                // A nullable primary key cannot distinguish a real target row from the RIGHT
+                // OUTER JOIN's null-extension. Add a non-null marker before the join instead.
+                Alias present = new Alias(new TinyIntLiteral((byte) 1), "__DORIS_CHANGELOG_TARGET_PRESENT__");
+                List<NamedExpression> targetOutput = new ArrayList<>(join.left().getOutput());
+                targetOutput.add(present);
+                this.child = join.withChildren(ImmutableList.of(
+                        new LogicalProject<>(targetOutput, join.left()), join.right()));
+                // Use the join output's nullability, not the marker's non-null pre-join slot.
+                Slot marker = this.child.getOutput().stream()
+                        .filter(slot -> slot.getExprId().equals(present.getExprId())).findFirst()
+                        .orElseThrow(() -> new IllegalStateException("Connector MERGE lost its target marker"));
+                this.targetPresent = new Not(new IsNull(marker));
+            }
+            // Resolve user expressions in the original scope so the private marker cannot shadow
+            // a user column with the same name. The marker expression already uses its bound slot.
             this.analyzer = analyzer(child, context);
         }
 
@@ -259,6 +290,13 @@ public final class ConnectorChangelogPlanBuilder {
                         ? mode.getOperationColumnName() : schema.get(column - 1).getName();
                 Expression value = new NullLiteral(type);
                 for (int index = branches.size() - 1; index >= 0; index--) {
+                    if (column > 0) {
+                        DataType targetType = DataType.fromCatalogType(schema.get(column - 1).getType());
+                        Expression normalized = ConnectorSpatialWriteNormalizer.normalizeSpatialNullsBeforeBinding(
+                                branches.get(index).get(column), targetType);
+                        branches.get(index).set(column, normalized);
+                        ConnectorSpatialWriteValidator.validate(schema.get(column - 1), normalized);
+                    }
                     Expression branchValue = TypeCoercionUtils.castIfNotSameType(
                             branches.get(index).get(column), type);
                     value = MergeUtils.selectBranch(
@@ -284,9 +322,6 @@ public final class ConnectorChangelogPlanBuilder {
             Set<Slot> targetSlots = child.getOutput().stream()
                     .filter(slot -> qualifierEndsWith(slot.getQualifier(), merge.getTargetNameInPlan()))
                     .collect(ImmutableSet.toImmutableSet());
-            if (!(child instanceof LogicalJoin)) {
-                throw new AnalysisException("Connector MERGE input must be a logical join");
-            }
             Expression onClause = ((LogicalJoin<?, ?>) child).getOnClauseCondition()
                     .orElseThrow(() -> new AnalysisException("Connector MERGE requires an ON condition"));
             Map<String, Expression> sourceKeys = Maps.newTreeMap(String.CASE_INSENSITIVE_ORDER);
@@ -398,8 +433,6 @@ public final class ConnectorChangelogPlanBuilder {
         }
 
         private Alias bindBranchLabel() {
-            Expression targetPresent = new Not(new org.apache.doris.nereids.trees.expressions.IsNull(
-                    findTargetSlot(primaryKeys.get(0))));
             Expression matched = new NullLiteral(IntegerType.INSTANCE);
             for (int i = merge.getMatchedClauses().size() - 1; i >= 0; i--) {
                 MergeMatchedClause clause = merge.getMatchedClauses().get(i);

@@ -21,6 +21,8 @@
 #include "core/data_type/data_type_nullable.h"
 
 #include <fmt/format.h>
+#include <gen_cpp/Exprs_types.h>
+#include <gen_cpp/Types_types.h>
 #include <gen_cpp/data.pb.h>
 #include <glog/logging.h>
 #include <streamvbyte.h>
@@ -195,6 +197,19 @@ DataTypes remove_nullable(const DataTypes& types) {
 
 bool have_nullable(const DataTypes& types) {
     return std::ranges::any_of(types, [](const DataTypePtr& type) { return type->is_nullable(); });
+}
+
+#ifdef BE_TEST
+void DataTypeNullable::to_thrift(TTypeDesc& thrift_type, TTypeNode& node) const {
+    nested_data_type->to_thrift(thrift_type, node);
+}
+#endif
+
+Field DataTypeNullable::get_field(const TExprNode& node) const {
+    if (node.node_type == TExprNodeType::NULL_LITERAL) {
+        return Field();
+    }
+    return nested_data_type->get_field(node);
 }
 
 } // namespace doris

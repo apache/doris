@@ -17,6 +17,7 @@
 
 package org.apache.doris.paimon;
 
+import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VarBinaryVector;
@@ -41,7 +42,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.variant.GenericVariant;
 import org.apache.paimon.data.variant.Variant;
 import org.apache.paimon.fs.local.LocalFileIO;
-import org.apache.paimon.schema.SchemaManager;
+import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -54,6 +55,8 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
@@ -65,6 +68,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 public class PaimonArrowBatchAdapterTest {
+
+    @Test
+    @EnabledOnOs(value = OS.MAC, architectures = "x86_64")
+    public void testIntelMacCDataLibrary() {
+        Assertions.assertNotNull(ArrowSchema.class.getResource("/arrow_cdata_jni/x86_64/libarrow_cdata_jni.dylib"));
+    }
 
     @Test
     public void testAllRegularPaimonTypesUseOfficialColumnarAdapter() throws Exception {
@@ -263,7 +272,7 @@ public class PaimonArrowBatchAdapterTest {
                         .column("ts", DataTypes.TIMESTAMP(precision).notNull())
                         .column("detail", DataTypes.ROW(DataTypes.FIELD(0, "t", DataTypes.TIMESTAMP(precision))))
                         .primaryKey("ts").option("bucket", "1").option("file.format", format).build();
-                new SchemaManager(fileIO, path).createTable(schema);
+                new FileSystemSchemaManager(fileIO, path).createTable(schema);
                 Table table = FileStoreTableFactory.create(fileIO, path);
                 PaimonWriteSchema writeSchema = PaimonWriteSchema.create(table.rowType(), new String[] {"ts", "detail"});
                 BatchWriteBuilder builder = table.newBatchWriteBuilder();

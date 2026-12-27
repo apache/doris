@@ -17,10 +17,15 @@
 
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
 
-#include "storage/index/index_common.h"
+#include <mutex>
+
+#include "common/config.h"
+#include "storage/index/index_common_impl.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_fs_directory.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
+#include "storage/index/inverted/clucene/lucene_analyzer_bridge.h"
+#include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/key_coder.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/faststring.h"
@@ -109,15 +114,11 @@ Status InvertedIndexColumnWriter<field_type>::init_bkd_index() {
     return open_index_directory();
 }
 
+// A plain reader on the value: the analyzer applies the index's char filter itself.
 template <FieldType field_type>
 Result<ReaderPtr> InvertedIndexColumnWriter<field_type>::create_char_string_reader(
-        CharFilterMap& char_filter_map) {
-    try {
-        return inverted_index::InvertedIndexAnalyzer::create_reader(char_filter_map);
-    } catch (CLuceneError& e) {
-        return ResultError(Status::Error<doris::ErrorCode::INVERTED_INDEX_CLUCENE_ERROR>(
-                "inverted index create string reader failed: {}", e.what()));
-    }
+        CharFilterMap& /*char_filter_map*/) {
+    return std::make_shared<lucene::util::SStringReader<char>>();
 }
 
 template <FieldType field_type>
@@ -163,7 +164,7 @@ Status InvertedIndexColumnWriter<field_type>::create_field(lucene::document::Fie
     (*field)->setOmitTermFreqAndPositions(
             !(get_parser_phrase_support_string_from_properties(_index_meta->properties()) ==
               INVERTED_INDEX_PARSER_PHRASE_SUPPORT_YES));
-    if (_should_analyzer && should_write_index_norms(*_index_meta)) {
+    if (_write_norms) {
         (*field)->setOmitNorms(false);
     }
 
@@ -191,6 +192,10 @@ Status InvertedIndexColumnWriter<field_type>::create_field(lucene::document::Fie
         if (dict_compression == INVERTED_INDEX_PARSER_TRUE) {
             (*field)->updateFlag(FlagBits::DICT_COMPRESS);
         }
+        // Inside the V3 branch because the sparse norms flag is persisted only by kV3 and later.
+        if (!(*field)->getOmitNorms() && _sparse_norms) {
+            (*field)->updateFlag(FlagBits::SPARSE_NORMS);
+        }
     }
     return Status::OK();
 }
@@ -200,7 +205,8 @@ Result<std::shared_ptr<lucene::analysis::Analyzer>>
 InvertedIndexColumnWriter<field_type>::create_analyzer(
         const InvertedIndexAnalyzerConfig& analyzer_config) {
     try {
-        return inverted_index::InvertedIndexAnalyzer::create_analyzer(&analyzer_config);
+        return std::make_shared<inverted_index::LuceneAnalyzerBridge>(
+                inverted_index::InvertedIndexAnalyzer::create_analyzer(&analyzer_config));
     } catch (CLuceneError& e) {
         return ResultError(Status::Error<doris::ErrorCode::INVERTED_INDEX_ANALYZER_ERROR>(
                 "inverted index create analyzer failed: {}", e.what()));
@@ -212,6 +218,19 @@ InvertedIndexColumnWriter<field_type>::create_analyzer(
 
 template <FieldType field_type>
 Status InvertedIndexColumnWriter<field_type>::init_fulltext_index() {
+    // ARRAY fields are created as rows arrive. Snapshot both settings under set_config's lock
+    // so a config change cannot switch the norms layout halfway through one writer.
+    bool skip_norms_for_variant;
+    bool sparse_norms_for_variant;
+    {
+        std::lock_guard lock(*config::get_mutable_string_config_lock());
+        skip_norms_for_variant = config::inverted_index_skip_norms_for_variant;
+        sparse_norms_for_variant = config::inverted_index_sparse_norms_for_variant;
+    }
+    _write_norms =
+            _should_analyzer && should_write_index_norms(*_index_meta, skip_norms_for_variant);
+    _sparse_norms = should_write_sparse_index_norms(*_index_meta, sparse_norms_for_variant);
+
     _analyzer_config.analyzer_name = get_analyzer_name_from_properties(_index_meta->properties());
     _analyzer_config.parser_type = get_inverted_index_parser_type_from_string(
             get_parser_string_from_properties(_index_meta->properties()));
@@ -372,8 +391,9 @@ void InvertedIndexColumnWriter<field_type>::new_field_char_value(const char* s, 
 }
 
 template <FieldType field_type>
-Status InvertedIndexColumnWriter<field_type>::add_values(const std::string fn, const void* values,
-                                                         size_t count) {
+// Preserve the existing scalar write logic while changing its input type.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity)
+Status InvertedIndexColumnWriter<field_type>::add_values(const uint8_t* values, size_t count) {
     if constexpr (field_is_slice_type(field_type)) {
         DBUG_EXECUTE_IF("InvertedIndexColumnWriter::add_values_field_is_nullptr",
                         { _field = nullptr; })
@@ -404,15 +424,15 @@ Status InvertedIndexColumnWriter<field_type>::add_values(const std::string fn, c
 
 template <FieldType field_type>
 Status InvertedIndexColumnWriter<field_type>::add_array_values(size_t field_size,
-                                                               const void* value_ptr,
+                                                               const uint8_t* value_ptr,
                                                                const uint8_t* nested_null_map,
-                                                               const uint8_t* offsets_ptr,
+                                                               const uint64_t* offsets_ptr,
                                                                size_t count) {
     if (count == 0) {
         // no values to add inverted index
         return Status::OK();
     }
-    const auto* offsets = reinterpret_cast<const uint64_t*>(offsets_ptr);
+    const auto* offsets = offsets_ptr;
     if constexpr (field_is_slice_type(field_type)) {
         DBUG_EXECUTE_IF("InvertedIndexColumnWriter::add_array_values_index_writer_is_nullptr",
                         { _index_writer = nullptr; })
@@ -423,7 +443,7 @@ Status InvertedIndexColumnWriter<field_type>::add_array_values(size_t field_size
         size_t start_off = 0;
         std::vector<ReaderPtr> keep_readers;
         for (size_t i = 0; i < count; ++i) {
-            // nullmap & value ptr-array may not from offsets[i] because olap_convertor make offsets accumulate from _base_offset which may not is 0, but nullmap & value in this segment is from 0, we only need
+            // nullmap & value ptr-array may not from offsets[i] because rebase_offsets makes offsets start from the segment's item ordinal which may not be 0, but nullmap & value in this segment is from 0, we only need
             // every single array row element size to go through the nullmap & value ptr-array, and also can go through the every row in array to keep with _rid++
             auto array_elem_size = offsets[i + 1] - offsets[i];
             // TODO(Amory).later we use object pool to avoid field creation
@@ -433,7 +453,7 @@ Status InvertedIndexColumnWriter<field_type>::add_array_values(size_t field_size
                 if (nested_null_map && nested_null_map[j] == 1) {
                     continue;
                 }
-                auto* v = (Slice*)((const uint8_t*)value_ptr + j * field_size);
+                const auto* v = reinterpret_cast<const Slice*>(value_ptr + j * field_size);
                 if ((!_should_analyzer && v->get_size() > _ignore_above) ||
                     (_should_analyzer && v->empty())) {
                     // is here a null value?

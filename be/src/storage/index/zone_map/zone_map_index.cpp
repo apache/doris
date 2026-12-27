@@ -36,6 +36,7 @@
 #include "storage/index/indexed_column_writer.h"
 #include "storage/olap_common.h"
 #include "storage/segment/encoding_info.h"
+#include "storage/storage_layout.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
 #include "storage/utils.h"
@@ -100,11 +101,12 @@ Status ZoneMap::from_proto(const ZoneMapPB& zone_map, const DataTypePtr& data_ty
             parse_bound(zone_map.max(), zone_map_info.max_value);
         }
 
-        // A max of all 0xff carries past its first byte and ends up all zero, which stands above
-        // nothing. Give up the range instead of ruling out rows with it.
+        // A cut string max that ends in 0x00 may be lower than a row it covers: a writer before the
+        // carry fix wrapped a last 0xff to 0x00, and the current writer carries a max of all 0xff
+        // into all zero. A sound carried raise also ends in 0x00 and cannot be told apart, so give
+        // up the range.
         if (!zone_map_info.pass_all && is_string_type(field_type) &&
-            zone_map.max().size() == MAX_ZONE_MAP_INDEX_SIZE &&
-            zone_map.max().find_first_not_of('\0') == std::string::npos) {
+            zone_map.max().size() == MAX_ZONE_MAP_INDEX_SIZE && zone_map.max().back() == '\0') {
             zone_map_info.pass_all = true;
         }
 
@@ -205,12 +207,20 @@ void TypedZoneMapIndexWriter<Type>::_materialize_page_minmax() {
     if (!_page_zone_map.has_not_null) {
         return;
     }
-    _page_zone_map.min_value = doris::Field::create_field_from_olap_value<Type>(_page_min);
-    _page_zone_map.max_value = doris::Field::create_field_from_olap_value<Type>(_page_max);
+    if constexpr (is_string_type(Type)) {
+        _page_zone_map.min_value =
+                Field::create_field<Type>(String(_page_min.data, _page_min.size));
+        _page_zone_map.max_value =
+                Field::create_field<Type>(String(_page_max.data, _page_max.size));
+    } else {
+        using Layout = StorageLayout<primitive_type_to_storage_field_type(Type)>;
+        _page_zone_map.min_value = Field::create_field<Type>(Layout::to_primitive(_page_min));
+        _page_zone_map.max_value = Field::create_field<Type>(Layout::to_primitive(_page_max));
+    }
 }
 
 template <PrimitiveType Type>
-void TypedZoneMapIndexWriter<Type>::add_values(const void* values, size_t count) {
+void TypedZoneMapIndexWriter<Type>::add_values(const uint8_t* values, size_t count) {
     if (count == 0) {
         return;
     }
@@ -347,7 +357,7 @@ Status TypedZoneMapIndexWriter<Type>::finish(io::FileWriter* file_writer,
 
     for (auto& value : _values) {
         Slice value_slice(value);
-        RETURN_IF_ERROR(writer.add(&value_slice));
+        RETURN_IF_ERROR(writer.add(reinterpret_cast<const uint8_t*>(&value_slice)));
     }
     return writer.finish(meta->mutable_page_zone_maps());
 }

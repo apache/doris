@@ -18,18 +18,30 @@
 package org.apache.doris.mysql.protocol;
 
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.ScalarType;
+import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.Status;
 import org.apache.doris.mysql.MysqlChannel;
+import org.apache.doris.mysql.MysqlProto;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.qe.CommonResultSet;
 import org.apache.doris.qe.CommonResultSet.CommonResultSetMetaData;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.ResultSet;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel.RecordedPacket;
+import org.apache.doris.thrift.TMasterOpRequest;
+import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
@@ -151,23 +163,33 @@ public class MysqlResultSenderTest {
     }
 
     @Test
-    public void testCursorFetchMetadataTerminatorDependsOnConnectorJVersion() throws IOException {
-        List<byte[]> connector82Packets = sendEmptyResultSet(true, "MySQL Connector/J", "8.2.0");
-        Assertions.assertEquals(3, connector82Packets.size());
-        Assertions.assertEquals(0xFE, Byte.toUnsignedInt(connector82Packets.get(2)[0]));
-        Assertions.assertTrue(connector82Packets.get(2).length > 5);
-
-        Assertions.assertEquals(3, sendEmptyResultSet(true, "MySQL Connector Java", "5.1.49").size());
-        Assertions.assertEquals(3, sendEmptyResultSet(true, "MySQL Connector/J", "6.0.6").size());
-        Assertions.assertEquals(3, sendEmptyResultSet(true, "MySQL Connector/J", "9.4.0").size());
-        Assertions.assertEquals(2, sendEmptyResultSet(true, "MySQL Connector/J", "9.5.0").size());
+    public void testCursorFetchMetadataHasNoExtraTerminator() throws IOException {
+        for (String version : new String[] {"8.0.27", "8.4.0", "9.4.0", "9.7.0"}) {
+            Assertions.assertEquals(2, sendEmptyResultSet(true, "MySQL Connector/J", version).size());
+        }
+        Assertions.assertEquals(2, sendEmptyResultSet(true, Collections.emptyMap(), true).size());
         Assertions.assertEquals(2, sendEmptyResultSet(false, "MySQL Connector/J", "8.2.0").size());
-        Assertions.assertEquals(2, sendEmptyResultSet(true, "MariaDB Connector/J", "3.5.6").size());
-        Assertions.assertEquals(3, sendEmptyResultSet(true, Collections.emptyMap(), true).size());
-
         List<byte[]> legacyEofPackets = sendEmptyResultSet(true, "MySQL Connector/J", "8.2.0", false);
         Assertions.assertEquals(3, legacyEofPackets.size());
         Assertions.assertEquals(5, legacyEofPackets.get(2).length);
+    }
+
+    @Test
+    public void testOlderFeKeepsLegacyCursorMetadataFraming() throws IOException {
+        RecordingMysqlChannel channel = newChannel(true);
+        ConnectContext ctx = newContext(channel);
+        TMasterOpRequest request = new TMasterOpRequest();
+        request.setClientDeprecatedEOF(true);
+        request.setCursorFetchRequested(true);
+        MysqlProtocolAdapter.of(ctx).restoreFromForwardRequest(ctx, request);
+        ctx.setConnectAttributes(ImmutableMap.of(
+                "_client_name", "MySQL Connector/J", "_client_version", "8.0.27"));
+        ctx.getResultSender().sendResultSet(new CommonResultSet(
+                new CommonResultSetMetaData(Collections.singletonList(new Column("c", PrimitiveType.INT))),
+                Collections.emptyList()), null, true);
+        List<byte[]> packets = payloads(channel);
+        Assertions.assertEquals(3, packets.size());
+        Assertions.assertEquals(0xFE, Byte.toUnsignedInt(packets.get(2)[0]));
     }
 
     @Test
@@ -219,6 +241,110 @@ public class MysqlResultSenderTest {
     }
 
     @Test
+    public void testFieldListReportsDeclaredNullability() throws IOException {
+        RecordingMysqlChannel channel = newChannel(true);
+        ConnectContext ctx = newContext(channel);
+        Column required = new Column("id", PrimitiveType.INT);
+        required.setIsAllowNull(false);
+        Column optional = new Column("name", PrimitiveType.VARCHAR);
+        optional.setIsAllowNull(true);
+
+        // COM_FIELD_LIST is fed the display schema, so its ColumnDefinition41 packets must carry the
+        // NOT_NULL flag for a source-required column (mysql_list_fields / MySQL clients read it).
+        MysqlProtocolAdapter.of(ctx).resultSender(ctx)
+                .sendFieldList("db1", "tbl1", Lists.newArrayList(required, optional));
+
+        List<byte[]> packets = payloads(channel);
+        Assertions.assertEquals(2, packets.size());
+        Assertions.assertEquals(1, fieldFlags(packets.get(0)) & 1);
+        Assertions.assertEquals(0, fieldFlags(packets.get(1)) & 1);
+    }
+
+    @Test
+    public void testPrepareMetadataKeepsOuterJoinOutputNullable() throws IOException {
+        RecordingMysqlChannel channel = newChannel(true);
+        ConnectContext ctx = newContext(channel);
+        Column required = new Column("id", PrimitiveType.INT);
+        required.setIsAllowNull(false);
+        TableIf table = Mockito.mock(TableIf.class);
+        Mockito.when(table.getName()).thenReturn("r");
+        // The nullable side of an outer join: the output slot is nullable while the original column (which
+        // the prepare metadata packet describes) is NOT NULL.
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, required, Lists.newArrayList("r"))
+                .withNullable(true);
+
+        MysqlProtocolAdapter.of(ctx).resultSender(ctx)
+                .sendStmtPrepareOK(1, Lists.newArrayList(), Lists.newArrayList(output));
+
+        List<byte[]> packets = payloads(channel);
+        Assertions.assertEquals(2, packets.size()); // prepare OK + one column definition
+        Assertions.assertEquals(0, fieldFlags(packets.get(1)) & 1);
+    }
+
+    @Test
+    public void testPrepareMetadataPreservesColumnAliases() throws IOException {
+        RecordingMysqlChannel channel = newChannel(true);
+        ConnectContext ctx = newContext(channel);
+        Column column = new Column("id", PrimitiveType.INT);
+        DatabaseIf database = Mockito.mock(DatabaseIf.class);
+        Mockito.when(database.getFullName()).thenReturn("db1");
+        TableIf table = Mockito.mock(TableIf.class);
+        Mockito.when(table.getName()).thenReturn("tbl1");
+        Mockito.when(table.getDatabase()).thenReturn(database);
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, column, Lists.newArrayList("tbl1"));
+
+        MysqlProtocolAdapter.of(ctx).resultSender(ctx).sendStmtPrepareOK(1, Collections.emptyList(),
+                Lists.newArrayList(new Alias(new ExprId(2), output, "first_alias").toSlot(), output,
+                        new Alias(new ExprId(3), new IntegerLiteral(1), "expr_alias").toSlot(),
+                        new Alias(new ExprId(4), output, "second_alias").toSlot()));
+
+        List<byte[]> packets = payloads(channel);
+        Assertions.assertEquals(5, packets.size()); // prepare OK + four column definitions
+        Assertions.assertEquals(4, packets.get(0)[5]); // num_columns
+        assertFieldNames(packets.get(1), "def", "db1", "tbl1", "tbl1", "first_alias", "id");
+        assertFieldNames(packets.get(2), "def", "db1", "tbl1", "tbl1", "id", "id");
+        assertFieldNames(packets.get(3), "def", "", "", "", "expr_alias");
+        assertFieldNames(packets.get(4), "def", "db1", "tbl1", "tbl1", "second_alias", "id");
+    }
+
+    @Test
+    public void testPrepareMetadataKeepsTableNameConsistent() throws IOException {
+        RecordingMysqlChannel channel = newChannel(true);
+        ConnectContext ctx = newContext(channel);
+        Column column = new Column("id", PrimitiveType.INT);
+        TableIf table = Mockito.mock(TableIf.class);
+        // Simulate a table rename between successive reads after the planner releases its lock.
+        Mockito.when(table.getName()).thenReturn("tbl1", "renamed_tbl");
+        SlotReference output = SlotReference.fromColumn(new ExprId(1), table, column, Lists.newArrayList("tbl1"));
+
+        MysqlProtocolAdapter.of(ctx).resultSender(ctx)
+                .sendStmtPrepareOK(1, Collections.emptyList(), Collections.singletonList(output));
+
+        List<byte[]> packets = payloads(channel);
+        Assertions.assertEquals(2, packets.size());
+        assertFieldNames(packets.get(1), "def", "", "tbl1", "tbl1", "id", "id");
+        Mockito.verify(table).getName();
+    }
+
+    private static void assertFieldNames(byte[] payload, String... names) {
+        ByteBuffer buffer = ByteBuffer.wrap(payload);
+        for (String name : names) {
+            Assertions.assertEquals(name, new String(MysqlProto.readLenEncodedString(buffer), StandardCharsets.UTF_8));
+        }
+    }
+
+    /** The 2-byte flags of a ColumnDefinition41 packet; all fixtures here use one-byte length-encoded names. */
+    private static int fieldFlags(byte[] payload) {
+        int off = 0;
+        for (int i = 0; i < 6; i++) { // catalog, schema, table, org_table, name, org_name
+            off += 1 + (payload[off] & 0xFF);
+        }
+        Assertions.assertEquals(0x0c, payload[off++] & 0xFF);
+        off += 2 + 4 + 1; // charset, column length, column type
+        return (payload[off] & 0xFF) | ((payload[off + 1] & 0xFF) << 8);
+    }
+
+    @Test
     public void testResetClearsTheChannel() {
         MysqlChannel channel = Mockito.mock(MysqlChannel.class);
         ConnectContext ctx = new ConnectContext(new MysqlProtocolAdapter(channel));
@@ -235,6 +361,68 @@ public class MysqlResultSenderTest {
         MysqlProtocolAdapter.of(ctx).resultSender(ctx).sendStmtPrepareOK(
                 1, Collections.singletonList("p"), Collections.emptyList());
         return payloads(channel);
+    }
+
+    @Test
+    public void testCancelledIntermediateStatementSendsOneError() throws IOException {
+        RecordingMysqlChannel channel = newChannel(false);
+        channel.setClientMultiStatements();
+        ConnectContext ctx = newContext(channel);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(executor.getPendingCancelReason())
+                .thenReturn(new Status(TStatusCode.CANCELLED, "cancelled after last batch"));
+        MysqlProtocolAdapter adapter = MysqlProtocolAdapter.of(ctx);
+        ctx.getState().setEof();
+        adapter.finishStatement(ctx, executor, 0, 2);
+        Assertions.assertEquals(MysqlStateType.ERR, ctx.getState().getStateType());
+        // executeQuery stops on ERR, but processOnce still finalizes the command.
+        adapter.finishCommand(ctx, executor);
+        Assertions.assertEquals(1, payloads(channel).size());
+        Assertions.assertEquals(0xff, payloads(channel).get(0)[0] & 0xff);
+        ctx.getState().reset();
+        adapter.beforeStatement(ctx);
+        adapter.finishCommand(ctx, null);
+        Assertions.assertEquals(2, payloads(channel).size());
+        Assertions.assertEquals(0, payloads(channel).get(1)[0] & 0xff);
+        Assertions.assertFalse(ctx.isKilled());
+    }
+
+    @Test
+    public void testCancelledLastBatchCannotFinishSuccessfully() throws IOException {
+        RecordingMysqlChannel channel = newChannel(false);
+        ConnectContext ctx = newContext(channel);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(executor.getPendingCancelReason())
+                .thenReturn(new Status(TStatusCode.CANCELLED, "cancelled during last batch"));
+        ctx.getState().setEof();
+        MysqlProtocolAdapter.of(ctx).finishCommand(ctx, executor);
+        Assertions.assertEquals(MysqlStateType.ERR, ctx.getState().getStateType());
+        Assertions.assertEquals(0xff, payloads(channel).get(0)[0] & 0xff);
+        Assertions.assertFalse(ctx.isKilled());
+
+        // A subsequent command on the same channel has no old executor's cancellation.
+        ctx.getState().reset();
+        MysqlProtocolAdapter.of(ctx).finishCommand(ctx, null);
+        Assertions.assertEquals(MysqlStateType.OK, ctx.getState().getStateType());
+        Assertions.assertEquals(0, payloads(channel).get(1)[0] & 0xff);
+    }
+
+    @Test
+    public void testLateCancellationDoesNotRewriteOkOrNoop() throws IOException {
+        RecordingMysqlChannel channel = newChannel(false);
+        ConnectContext ctx = newContext(channel);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        Mockito.when(executor.getPendingCancelReason())
+                .thenReturn(new Status(TStatusCode.CANCELLED, "late cancellation"));
+        // An INSERT may already have committed; cancellation must not turn its OK into an error.
+        MysqlProtocolAdapter.of(ctx).finishCommand(ctx, executor);
+        Assertions.assertEquals(MysqlStateType.OK, ctx.getState().getStateType());
+        Assertions.assertEquals(0, payloads(channel).get(0)[0] & 0xff);
+        // PREPARE has already sent its response and asks finishCommand not to send another.
+        ctx.getState().setNoop();
+        MysqlProtocolAdapter.of(ctx).finishCommand(ctx, executor);
+        Assertions.assertEquals(MysqlStateType.NOOP, ctx.getState().getStateType());
+        Assertions.assertEquals(1, payloads(channel).size());
     }
 
     private List<byte[]> sendEmptyResultSet(boolean cursorFetchRequested, String clientName,

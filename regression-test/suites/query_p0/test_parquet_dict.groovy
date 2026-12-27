@@ -19,8 +19,10 @@ suite("test_parquet_dict", "p0") {
     try {
         String ak = context.config.otherConfigs.get("ak")
         String sk = context.config.otherConfigs.get("sk")
+        String bucket = getS3BucketName()
+        String s3Endpoint = getS3Endpoint()
         qt_s3_tvf """ SELECT * FROM FILE (
-            "uri" = "https://doris-regression-hk.oss-cn-hongkong.aliyuncs.com/regression/query_p0/test_page_v2.parquet",
+            "uri" = "http://${bucket}.${s3Endpoint}/regression/query_p0/test_page_v2.parquet",
             "s3.access_key"= "${ak}",
             "s3.secret_key" = "${sk}",
             "format" = "parquet"

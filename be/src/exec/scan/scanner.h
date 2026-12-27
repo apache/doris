@@ -56,7 +56,7 @@ public:
     Scanner(RuntimeState* state, ScanLocalStateBase* local_state, int64_t limit,
             RuntimeProfile* profile);
 
-    //only used for FileScanner read one line.
+    // Standalone scanner context used by external row fetches and reader tests.
     Scanner(RuntimeState* state, RuntimeProfile* profile)
             : _state(state), _limit(1), _profile(profile), _total_rf_num(0), _has_prepared(false) {
         DorisMetrics::instance()->scanner_cnt->increment(1);
@@ -67,17 +67,13 @@ public:
         _input_block.clear();
         _conjuncts.clear();
         _projections.clear();
+        _intermediate_projections.clear();
         _origin_block.clear();
         _common_expr_ctxs_push_down.clear();
         DorisMetrics::instance()->scanner_cnt->increment(-1);
     }
 
-    virtual Status init(RuntimeState* state, const VExprContextSPtrs& conjuncts);
-    Status prepare() {
-        SCOPED_RAW_TIMER(&_per_scanner_timer);
-        SCOPED_RAW_TIMER(&_per_scanner_prepare_timer);
-        return _prepare_impl();
-    }
+    Status prepare();
 
     Status open(RuntimeState* state) {
         SCOPED_RAW_TIMER(&_per_scanner_timer);
@@ -170,6 +166,8 @@ protected:
     Status _do_projections(Block* origin_block, Block* output_block);
 
 private:
+    Status _init_projections();
+
     void _start_scan_cpu_timer() {
         _cpu_watch.reset();
         _cpu_watch.start();
@@ -263,6 +261,7 @@ protected:
     const TupleDescriptor* _output_tuple_desc = nullptr;
     std::optional<std::reference_wrapper<const RowDescriptor>> _projection_output_row_descriptor;
     bool _has_projection = false;
+    bool _projections_initialized = false;
 
     // If _input_tuple_desc is set, the scanner will read data into
     // this _input_block first, then convert to the output block.
@@ -318,7 +317,7 @@ protected:
     int64_t _per_scanner_open_timer = 0;
     int64_t _projection_timer = 0;
 
-    bool _should_stop = false;
+    std::atomic_bool _should_stop = false;
 
     // Cached pointer to ScanOperator's remaining-limit counter. Null when
     // this scanner is on the topn path or the query has no LIMIT.
