@@ -30,6 +30,7 @@ import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.util.ClassLoaderUtils;
 
 import com.google.common.base.Strings;
+import com.google.common.collect.ConcurrentHashMultiset;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -58,6 +59,12 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class AuthenticationIntegrationRuntime {
     private static final Logger LOG = LogManager.getLogger(AuthenticationIntegrationRuntime.class);
 
+    // Limit churn at initialization, never at eviction. A replay batch must always be able to
+    // retire every already-warm entry, even when both cleanup workers are busy.
+    private static final int MAX_RETIRING_PER_NAME = 8;
+    private static final int MAX_RETIRING_NAMES = 1024;
+    private final ConcurrentHashMultiset<String> retiring = ConcurrentHashMultiset.create();
+
     // A slow provider must not run close() on the journal thread or under the metadata lock.
     private static final Executor CLEANUP = ThreadPoolManager.newDaemonFixedThreadPool(
             2, Integer.MAX_VALUE, "auth-integration-cleanup", true);
@@ -65,15 +72,19 @@ public class AuthenticationIntegrationRuntime {
     // Each entry owns one configuration generation. Removing it also removes its status, even
     // when a login is still initializing the old generation. Only logins wait for initialization.
     private final class PluginEntry {
+        private final String name;
         private final AtomicInteger references = new AtomicInteger(1); // cache ownership
         private volatile AuthenticationPlugin plugin;
         private volatile String brokenReason;
 
+        private PluginEntry(String name) {
+            this.name = name;
+        }
+
         private synchronized void initialize(AuthenticationIntegration integration) throws AuthenticationException {
             if (plugin == null) {
                 try {
-                    ensurePluginFactoryLoaded(integration.getType());
-                    plugin = pluginManager.createPlugin(integration);
+                    plugin = createPlugin(integration);
                     brokenReason = null;
                 } catch (AuthenticationException e) {
                     brokenReason = Strings.nullToEmpty(e.getMessage());
@@ -82,28 +93,33 @@ public class AuthenticationIntegrationRuntime {
             }
         }
 
+        private void retire() {
+            retiring.add(name);
+            release();
+        }
+
         private void release() {
-            if (references.decrementAndGet() == 0 && plugin != null) {
+            if (references.decrementAndGet() != 0) {
+                return;
+            }
+            if (plugin == null) {
+                retiring.remove(name);
+            } else {
                 CLEANUP.execute(() -> {
                     try {
                         plugin.close();
                     } catch (RuntimeException e) {
-                        LOG.warn("Failed to close authentication plugin", e);
+                        LOG.warn("Failed to close authentication plugin for '{}'", name, e);
+                    } finally {
+                        retiring.remove(name);
                     }
                 });
             }
         }
     }
 
-    private static final class ResolvedAuthenticationPlugin implements AutoCloseable {
-        private final AuthenticationIntegration integration;
-        private final PluginEntry entry;
-
-        private ResolvedAuthenticationPlugin(AuthenticationIntegration integration, PluginEntry entry) {
-            this.integration = integration;
-            this.entry = entry;
-        }
-
+    private record ResolvedAuthenticationPlugin(AuthenticationIntegration integration, PluginEntry entry)
+            implements AutoCloseable {
         @Override
         public void close() {
             entry.release();
@@ -159,9 +175,17 @@ public class AuthenticationIntegrationRuntime {
     public PreparedAuthenticationIntegration prepareAuthenticationIntegration(AuthenticationIntegrationMeta meta)
             throws AuthenticationException {
         AuthenticationIntegration integration = toIntegration(meta);
+        return new PreparedAuthenticationIntegration(integration, createPlugin(integration));
+    }
+
+    private AuthenticationPlugin createPlugin(AuthenticationIntegration integration) throws AuthenticationException {
+        if (retiring.count(integration.getName()) >= MAX_RETIRING_PER_NAME
+                || retiring.elementSet().size() >= MAX_RETIRING_NAMES) {
+            throw new AuthenticationException("Authentication plugin cleanup is still pending for "
+                    + integration.getName(), AuthenticationFailureType.SOURCE_UNAVAILABLE);
+        }
         ensurePluginFactoryLoaded(integration.getType());
-        AuthenticationPlugin plugin = pluginManager.createPlugin(integration);
-        return new PreparedAuthenticationIntegration(integration, plugin);
+        return pluginManager.createPlugin(integration);
     }
 
     public void activatePreparedAuthenticationIntegration(PreparedAuthenticationIntegration prepared) {
@@ -170,9 +194,9 @@ public class AuthenticationIntegrationRuntime {
                 if (previous.plugin == prepared.getPlugin()) {
                     return previous;
                 }
-                previous.release();
+                previous.retire();
             }
-            PluginEntry entry = new PluginEntry();
+            PluginEntry entry = new PluginEntry(name);
             entry.plugin = prepared.getPlugin();
             return entry;
         });
@@ -192,7 +216,7 @@ public class AuthenticationIntegrationRuntime {
     public void removeAuthenticationIntegration(String integrationName) {
         PluginEntry removed = entries.remove(integrationName);
         if (removed != null) {
-            removed.release();
+            removed.retire();
         }
     }
 
@@ -219,7 +243,7 @@ public class AuthenticationIntegrationRuntime {
                     AuthenticationFailureType.MISCONFIGURED);
         }
 
-        AuthenticationOutcome lastFailure = null;
+        AuthenticationOutcome lastOutcome = null;
         boolean anySupported = false;
         boolean secureTransportRequired = false;
         for (AuthenticationIntegrationMeta meta : chain) {
@@ -235,25 +259,16 @@ public class AuthenticationIntegrationRuntime {
                 }
                 anySupported = true;
 
-                AuthenticationOutcome outcome;
                 try {
-                    outcome = toOutcome(integration, plugin.authenticate(request, integration));
+                    lastOutcome = toOutcome(integration, plugin.authenticate(request, integration));
                 } catch (AuthenticationException e) {
-                    outcome = AuthenticationOutcome.of(integration, AuthenticationResult.failure(e));
-                }
-                if (!outcome.isFailure()) {
-                    return outcome;
-                }
-                lastFailure = outcome;
-                if (!shouldContinueInChain(outcome.getAuthResult())) {
-                    return outcome;
+                    lastOutcome = AuthenticationOutcome.of(integration, AuthenticationResult.failure(e));
                 }
             } catch (AuthenticationException e) {
-                AuthenticationResult result = AuthenticationResult.failure(e);
-                lastFailure = AuthenticationOutcome.of(toIntegration(meta), result);
-                if (!shouldContinueInChain(result)) {
-                    return lastFailure;
-                }
+                lastOutcome = AuthenticationOutcome.of(toIntegration(meta), AuthenticationResult.failure(e));
+            }
+            if (!shouldContinueInChain(lastOutcome.getAuthResult())) {
+                return lastOutcome;
             }
         }
 
@@ -261,8 +276,8 @@ public class AuthenticationIntegrationRuntime {
         if (secureTransportRequired) {
             throw new SecureTransportRequiredException();
         }
-        if (lastFailure != null) {
-            return lastFailure;
+        if (lastOutcome != null) {
+            return lastOutcome;
         }
         if (!anySupported) {
             throw new AuthenticationException(
@@ -357,7 +372,7 @@ public class AuthenticationIntegrationRuntime {
                             AuthenticationFailureType.MISCONFIGURED);
                 }
                 entry = entries.compute(name, (key, existing) -> {
-                    PluginEntry selected = existing == null ? new PluginEntry() : existing;
+                    PluginEntry selected = existing == null ? new PluginEntry(key) : existing;
                     selected.references.incrementAndGet();
                     return selected;
                 });
