@@ -71,7 +71,7 @@ suite("test_ivm_unpartitioned_rename_replace") {
         SELECT Status, IvmRefreshMethod
         FROM tasks('type' = 'mv')
         WHERE JobName = '${jobRen}'
-        ORDER BY CreateTime DESC
+        ORDER BY CreateTime DESC, TaskId DESC
         LIMIT 1
     """
     assertEquals("SUCCESS", renTasks[0].Status)
@@ -112,7 +112,7 @@ suite("test_ivm_unpartitioned_rename_replace") {
         SELECT Status, IvmRefreshMethod
         FROM tasks('type' = 'mv')
         WHERE JobName = '${jobRepB}'
-        ORDER BY CreateTime DESC
+        ORDER BY CreateTime DESC, TaskId DESC
         LIMIT 1
     """
     assertEquals("SUCCESS", repTasks[0].Status)

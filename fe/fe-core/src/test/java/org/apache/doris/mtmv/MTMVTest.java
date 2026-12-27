@@ -28,6 +28,7 @@ import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.PartitionKey;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.catalog.RangePartitionInfo;
 import org.apache.doris.catalog.RangePartitionItem;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.SinglePartitionInfo;
@@ -1608,10 +1609,26 @@ public class MTMVTest {
         // Chained rename (simulating REPLACE swap via temporary name): mv_new -> mv_tmp -> mv_swapped
         mtmv.setName("mv_tmp");
         mtmv.setName("mv_swapped");
+        Assertions.assertEquals(1, mtmv.getPartitionStates().size());
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_new"));
+        Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_tmp"));
         MTMVPartitionState swappedState = mtmv.getPartitionStates().get("mv_swapped");
         Assertions.assertNotNull(swappedState);
         Assertions.assertEquals(1L, swappedState.getRefreshEpoch());
         Assertions.assertEquals(1L, swappedState.getLatestEpoch());
+
+        // Partitioned MTMV must leave partitionStates unchanged on setName()
+        MTMV partitionedMtmv = buildSerializableMTMV();
+        partitionedMtmv.getIvmInfo().setEnableIvm(true);
+        Deencapsulation.setField(partitionedMtmv, "name", "part_mv_old");
+        Map<String, Long> partIndexNameToId = Deencapsulation.getField(partitionedMtmv, "indexNameToId");
+        partIndexNameToId.put("part_mv_old", 20L);
+        Deencapsulation.setField(partitionedMtmv, "partitionInfo", new RangePartitionInfo());
+        partitionedMtmv.alterPartitionStates(Collections.singletonMap("p1", cleanState));
+        partitionedMtmv.setName("part_mv_new");
+        Assertions.assertEquals(1, partitionedMtmv.getPartitionStates().size());
+        Assertions.assertTrue(partitionedMtmv.getPartitionStates().containsKey("p1"));
+        Assertions.assertFalse(partitionedMtmv.getPartitionStates().containsKey("part_mv_new"));
     }
 
     /** Runs {@code action} against a mocked edit log and collects the payloads it journals. */
