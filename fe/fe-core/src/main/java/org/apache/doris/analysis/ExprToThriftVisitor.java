@@ -423,6 +423,9 @@ public class ExprToThriftVisitor extends ExprVisitor<Void, TExprNode> {
         msg.match_predicate.setParserStopwords(expr.getInvertedIndexParserStopwords());
         msg.match_predicate.setAnalyzerName(expr.getInvertedIndexAnalyzerName());
         msg.match_predicate.setSearchAnalyzer(expr.getSearchAnalyzer());
+        if (expr.getBoundIndexId() != null) {
+            msg.match_predicate.setIndexId(expr.getBoundIndexId());
+        }
         return null;
     }
 
@@ -681,6 +684,9 @@ public class ExprToThriftVisitor extends ExprVisitor<Void, TExprNode> {
                 Map<String, String> properties = fieldIndexes.get(i).getProperties();
                 if (properties != null && !properties.isEmpty()) {
                     thriftBinding.setIndexProperties(properties);
+                }
+                if (qsPlan.requiresAnalyzerBinding(fieldPath)) {
+                    thriftBinding.setIndexId(fieldIndexes.get(i).getIndexId());
                 }
             }
 

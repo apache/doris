@@ -20,8 +20,14 @@ package org.apache.doris.nereids.rules.exploration.mv;
 import org.apache.doris.alter.AlterJobV2.JobState;
 import org.apache.doris.alter.AlterJobV2Factory;
 import org.apache.doris.alter.RollupJobV2;
+import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.FunctionCallExpr;
+import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
+import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -46,6 +52,7 @@ import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.List;
 
 class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
     private static final String MATCH = "MATCH(body, 'app', '{\"search_analyzer\":\"standard\"}')";
@@ -278,6 +285,49 @@ class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
     }
 
     @Test
+    void rollupColumnKeepsItsAliasAndNeverRebindsToMatchOptions() throws Exception {
+        createTable("CREATE TABLE rollup_column_docs (id INT, body STRING, "
+                + "INDEX idx_body (body) USING INVERTED PROPERTIES('parser' = 'standard')) "
+                + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        String signature = "match_any(STRING, STRING, STRING)";
+        createFunction("CREATE ALIAS FUNCTION " + signature + " WITH PARAMETER(x, y, z) AS "
+                + "starts_with(concat(x, y, z), 'app')");
+        String insert = "INSERT INTO rollup_column_docs VALUES (1, 'app')";
+        try {
+            createMv("CREATE MATERIALIZED VIEW rollup_column AS SELECT id AS doc_id, "
+                    + "IF(match_any(body, 'app', '{\"search_analyzer\":\"standard\"}'), 1, 0) AS hit "
+                    + "FROM rollup_column_docs");
+        } finally {
+            executeSql("DROP FUNCTION IF EXISTS " + signature);
+        }
+        OlapTable table = (OlapTable) Env.getCurrentInternalCatalog().getDbOrMetaException("mv_analyzer")
+                .getTableOrMetaException("rollup_column_docs");
+        MaterializedIndexMeta meta = table.getIndexMetaByIndexId(table.getIndexIdByName("rollup_column"));
+        Column hit = meta.getSchema().get(1);
+        Expr created = hit.getDefineExpr();
+        meta.parseStmt();
+        Assertions.assertSame(created, hit.getDefineExpr());
+        planInsert(insert);
+
+        // After a restart nothing holds the created expression, so the saved SQL binds MATCH options.
+        hit.setDefineExpr(null);
+        meta.parseStmt();
+        assertInsertRejected(insert);
+
+        // A UDF call is stored by name and binds again on every load.
+        List<SlotRef> slots = new ArrayList<>();
+        hit.getDefineExpr().collect(SlotRef.class, slots);
+        hit.setDefineExpr(new FunctionCallExpr("match_any", List.of(slots.get(0), new StringLiteral("app"),
+                new StringLiteral("{\"search_analyzer\":\"standard\"}")), true));
+        assertInsertRejected(insert);
+    }
+
+    private void assertInsertRejected(String insert) {
+        AnalysisException error = Assertions.assertThrows(AnalysisException.class, () -> planInsert(insert));
+        Assertions.assertTrue(error.getMessage().contains(ERROR), error.getMessage());
+    }
+
+    @Test
     void pendingRollupReplayCancelsFilterThatRebindsToMatchOptions() throws Exception {
         long dbId = Env.getCurrentInternalCatalog().getDbOrMetaException("mv_analyzer").getId();
         String sql = "CREATE MATERIALIZED VIEW pending_alias AS SELECT id AS doc_id FROM docs WHERE " + MATCH;
@@ -402,7 +452,11 @@ class MaterializedViewAnalyzerOptionsTest extends TestWithFeService {
         for (int i = 1; i <= 8; i++) {
             options = "CONCAT(IF(CURRENT_DATE() < DATE '2099-01-0" + i + "', ' ', ''), " + options + ")";
         }
-        assertRewriteHook(false, "SELECT id FROM docs WHERE SEARCH('body:app', " + options + ")");
+        String predicate = "SEARCH('body:app', " + options + ")";
+        assertRewriteHook(false, "SELECT id FROM docs WHERE " + predicate);
+        Assertions.assertThrows(AnalysisException.class, () -> validateAsync(predicate));
+        // A view saved before the options existed must stay refreshable.
+        assertRefreshAllowed(predicate);
     }
 
     @Test

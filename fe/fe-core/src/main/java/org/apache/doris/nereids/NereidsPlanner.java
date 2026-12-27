@@ -565,7 +565,7 @@ public class NereidsPlanner extends Planner {
         // Incremental refresh reparses the definition without setting partition predicates.
         if (statementContext.getMvRefreshPredicates().isPresent()
                 || statementContext.getIvmRewriteContext().map(IvmRewriteContext::isIncrementalRefresh).orElse(false)) {
-            MaterializedViewUtils.checkAnalyzerOptions(statementContext);
+            MaterializedViewUtils.checkSelectedAnalyzerOptions(statementContext);
         }
         if (MaterializedViewUtils.containMaterializedViewHook(statementContext)
                 && MaterializedViewUtils.containsAnalyzerOptions(statementContext)) {

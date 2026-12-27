@@ -23,14 +23,17 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.NereidsException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.SqlCacheContext;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
 import org.apache.doris.nereids.load.NereidsStreamLoadTask;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdf;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
@@ -49,6 +52,7 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TPipelineFragmentParams;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
+import org.apache.doris.thrift.TSearchAnalyzer;
 import org.apache.doris.thrift.TStreamLoadPutRequest;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
@@ -67,7 +71,8 @@ class SearchAnalyzerPlanningTest extends TestWithFeService {
     @Override
     protected void runBeforeAll() throws Exception {
         createDatabaseAndUse("analyzer_planning");
-        createTable("CREATE TABLE docs(id INT, body STRING, INDEX idx(body) USING INVERTED "
+        createTable("CREATE TABLE docs(id INT, body STRING, code CHAR(8), INDEX idx(body) USING INVERTED "
+                + "PROPERTIES('parser'='standard'), INDEX idx_code(code) USING INVERTED "
                 + "PROPERTIES('parser'='standard')) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
                 + "PROPERTIES('replication_num'='1')");
         createTable("CREATE TABLE dim(k INT) DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 "
@@ -218,7 +223,7 @@ class SearchAnalyzerPlanningTest extends TestWithFeService {
     }
 
     @Test
-    void expiredAndWithdrawnSupportRejectAnalyzerExpressions() throws Exception {
+    void withdrawnSupportRejectsAnalyzerExpressions() throws Exception {
         NereidsPlanner planner = plan(String.format(MATCH, "standard"));
         CoordinatorContext context = new Coordinator(connectContext, planner, null).getCoordinatorContext();
         TPipelineFragmentParamsList fragments = ThriftPlansBuilder.plansToThrift(context).values().iterator().next();
@@ -227,24 +232,84 @@ class SearchAnalyzerPlanningTest extends TestWithFeService {
         BackendWorker worker = new BackendWorker(InternalCatalog.INTERNAL_CATALOG_ID, backend);
         BackendHbResponse heartbeat = heartbeat();
         backend.handleHbResponse(heartbeat, false);
-        Assertions.assertTrue(backend.isSearchAnalyzerSupported());
         PipelineExecutionTaskBuilder.build(context, Map.of(worker, fragments));
-        // Expire the accepted heartbeat without sleeping or predating the FE process.
-        int interval = Config.heartbeat_interval_second;
-        try {
-            Config.heartbeat_interval_second = 0;
-            Assertions.assertTrue(backend.isAlive());
-            Assertions.assertFalse(backend.isSearchAnalyzerSupported());
-            assertRejected(context, worker, fragments, 1);
-        } finally {
-            Config.heartbeat_interval_second = interval;
-        }
-        Assertions.assertTrue(backend.isSearchAnalyzerSupported());
         heartbeat.setSearchAnalyzerSupported(false);
         backend.handleHbResponse(heartbeat, false);
         Assertions.assertTrue(backend.isAlive());
-        Assertions.assertFalse(backend.isSearchAnalyzerSupported());
         assertRejected(context, worker, fragments, 1);
+    }
+
+    @Test
+    void deletionWaitsForTheSupportCheck() {
+        // The fixture backends never report support.
+        SearchAnalyzerSupport.checkBeforeDelete(plan("body MATCH 'app'"));
+        for (String predicate : List.of(MATCH, SEARCH)) {
+            NereidsPlanner planner = plan(String.format(predicate, "standard"));
+            Assertions.assertThrows(IllegalStateException.class,
+                    () -> SearchAnalyzerSupport.checkBeforeDelete(planner), predicate);
+        }
+
+        Backend supported = new Backend(1, "127.0.0.1", 9050);
+        supported.handleHbResponse(heartbeat(), false);
+        BackendHbResponse legacy = heartbeat();
+        legacy.setSearchAnalyzerSupported(false);
+        Backend unsupported = new Backend(2, "127.0.0.2", 9050);
+        unsupported.handleHbResponse(legacy, false);
+        Backend dead = new Backend(3, "127.0.0.3", 9050);
+        dead.setAlive(false);
+        for (String filter : List.of(String.format(MATCH, "standard"), "id > 1 AND NOT "
+                + String.format(SEARCH, "standard"), "Match_All(body, 'app', '{\"index_analyzer\":\"standard\"}')",
+                "SEARCH('body:app', CONCAT('{\"search_analyzer\":', '\"standard\"}'))")) {
+            Expression parsed = new NereidsParser().parseExpression(filter);
+            SearchAnalyzerSupport.checkBeforeDelete(parsed, List.of(supported, dead));
+            IllegalStateException error = Assertions.assertThrows(IllegalStateException.class,
+                    () -> SearchAnalyzerSupport.checkBeforeDelete(parsed, List.of(supported, unsupported)), filter);
+            Assertions.assertTrue(error.getMessage().contains("backend 2"), error.getMessage());
+        }
+        for (String filter : List.of("body MATCH 'app'", "SEARCH('body:app')", "SEARCH('body:app', '{}')",
+                "SEARCH('body:app', CONCAT('{', '}'))")) {
+            SearchAnalyzerSupport.checkBeforeDelete(new NereidsParser().parseExpression(filter), List.of(unsupported));
+        }
+    }
+
+    @Test
+    void charColumnsAcceptAnalyzerOptions() {
+        for (String predicate : List.of(MATCH, SEARCH)) {
+            NereidsPlanner planner = plan(String.format(predicate, "standard").replace("body", "code"));
+            Assertions.assertTrue(planner.getStatementContext().requiresSearchAnalyzer(), predicate);
+        }
+        NereidsException error = Assertions.assertThrows(NereidsException.class,
+                () -> plan(String.format(MATCH, "standard").replace("body", "id")));
+        Assertions.assertTrue(error.getMessage().contains("CHAR, VARCHAR or STRING"), error.getMessage());
+    }
+
+    @Test
+    void unusedOptionsBranchMayReadAColumn() {
+        NereidsPlanner planner = plan("MATCH(body, 'app', IF(TRUE, '{\"search_analyzer\":\"standard\"}', body))");
+        Assertions.assertTrue(planner.getStatementContext().requiresSearchAnalyzer());
+        NereidsException error = Assertions.assertThrows(NereidsException.class,
+                () -> plan("MATCH(body, 'app', IF(id = 1, '{\"search_analyzer\":\"standard\"}', body))"));
+        Assertions.assertTrue(error.getMessage().contains("constant JSON string"), error.getMessage());
+    }
+
+    @Test
+    void oneStatementNeverMixesTwoGenerationsOfAPolicy() throws Exception {
+        String create = "CREATE INVERTED INDEX ANALYZER planning_recreated PROPERTIES('tokenizer'='keyword')";
+        String drop = "DROP INVERTED INDEX ANALYZER planning_recreated";
+        executeSql(create);
+        StatementContext statement = createStatementCtx("SELECT 1");
+        TSearchAnalyzer first = statement.bindSearchAnalyzer("planning_recreated");
+        Assertions.assertEquals(first, statement.bindSearchAnalyzer("Planning_Recreated"));
+        executeSql(drop);
+        executeSql(create);
+        try {
+            Assertions.assertSame(first, statement.bindSearchAnalyzer("planning_recreated"));
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> statement.bindSearchAnalyzer("PLANNING_RECREATED"));
+            Assertions.assertTrue(error.getMessage().contains("changed during planning"), error.getMessage());
+        } finally {
+            executeSql(drop);
+        }
     }
 
     @Test
@@ -312,22 +377,42 @@ class SearchAnalyzerPlanningTest extends TestWithFeService {
     }
 
     @Test
-    void matchCacheSkipsLookupLimitedByDatabasePrivilege() throws Exception {
+    void cacheTracksUdfsHiddenByDatabasePrivilege() throws Exception {
+        FunctionRegistry registry = Env.getCurrentEnv().getFunctionRegistry();
+        String db = connectContext.getDatabase();
         String user = "analyzer_table_reader";
-        String predicate = "match_any(body, 'app', '{\"search_analyzer\":\"standard\"}')";
         addUser(user, true);
         grantPriv("GRANT SELECT_PRIV ON analyzer_planning.docs TO '" + user + "'@'%'");
-        UserIdentity previous = connectContext.getCurrentUserIdentity();
+        UserIdentity previousUser = connectContext.getCurrentUserIdentity();
+        boolean previousPreference = connectContext.getSessionVariable().preferUdfOverBuiltin;
+        String options = "'{\"search_analyzer\":\"standard\"}'";
         try {
             useUser(user);
-            // A database grant would show this reader a same-name alias that the cached plan never saw.
-            Assertions.assertFalse(plan(predicate).getStatementContext().getSqlCacheContext().orElseThrow()
-                    .supportSqlCache());
+            for (boolean preferUdf : List.of(false, true)) {
+                connectContext.getSessionVariable().preferUdfOverBuiltin = preferUdf;
+                // LOWER looks up UDFs only when they take precedence. MATCH options always do.
+                String name = preferUdf ? "lower" : "match_any";
+                String predicate = preferUdf ? "LOWER(body) = 'app'" : "match_any(body, 'app', " + options + ")";
+                AliasUdf alias = new AliasUdf(name, List.of(StringType.INSTANCE),
+                        new NereidsParser().parseExpression("upper(x)"), List.of("x"),
+                        connectContext.getSessionVariable().getAffectQueryResultInPlanVariables());
+                SqlCacheContext cache = plan(predicate).getStatementContext().getSqlCacheContext().orElseThrow();
+                Assertions.assertTrue(cache.supportSqlCache(), predicate);
+                Assertions.assertTrue(cache.metadataVersionsMatch(), predicate);
+                registry.addUdf(db, name, new AliasUdfBuilder(alias));
+                try {
+                    // A later grant would expose the alias to this reader without changing its version.
+                    Assertions.assertFalse(cache.metadataVersionsMatch(), predicate);
+                    Assertions.assertFalse(plan(predicate).getStatementContext().getSqlCacheContext().orElseThrow()
+                            .supportSqlCache(), predicate);
+                } finally {
+                    registry.dropUdf(db, name, alias.getArgTypes(), false);
+                }
+            }
         } finally {
-            connectContext.setCurrentUserIdentity(previous);
+            connectContext.getSessionVariable().preferUdfOverBuiltin = previousPreference;
+            connectContext.setCurrentUserIdentity(previousUser);
         }
-        Assertions.assertTrue(plan(predicate).getStatementContext().getSqlCacheContext().orElseThrow()
-                .supportSqlCache());
     }
 
     @Test

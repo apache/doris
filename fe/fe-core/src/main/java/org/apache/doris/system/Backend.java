@@ -156,10 +156,11 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
+    @SerializedName("supportsSearchAnalyzer")
+    private volatile boolean supportsSearchAnalyzer;
     // Images cannot prove the current process or transport. Only a fresh runtime heartbeat can grant a lease.
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
-    private transient volatile long searchAnalyzerHeartbeatTimeMs;
     private transient volatile long nativeAvroHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
@@ -286,15 +287,12 @@ public class Backend implements Writable {
         return age <= 3_000L * Config.heartbeat_interval_second;
     }
 
-    public boolean isLanceApproxModeSupported() {
-        return hasFreshCapability(lanceApproxModeHeartbeatTimeMs);
-    }
-
     public boolean isSearchAnalyzerSupported() {
-        return hasFreshCapability(searchAnalyzerHeartbeatTimeMs);
+        return supportsSearchAnalyzer;
     }
 
-    private boolean hasFreshCapability(long heartbeatTimeMs) {
+    public boolean isLanceApproxModeSupported() {
+        long heartbeatTimeMs = lanceApproxModeHeartbeatTimeMs;
         if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
             return false;
         }
@@ -945,10 +943,6 @@ public class Backend implements Writable {
         lanceApproxModeHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isLanceApproxModeSupported() ? hbResponse.getHbTime() : 0;
         isChanged |= previousLanceCapabilityTime != 0 || lanceApproxModeHeartbeatTimeMs != 0;
-        long previousSearchAnalyzerTime = searchAnalyzerHeartbeatTimeMs;
-        searchAnalyzerHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
-                && hbResponse.isSearchAnalyzerSupported() ? hbResponse.getHbTime() : 0;
-        isChanged |= previousSearchAnalyzerTime != 0 || searchAnalyzerHeartbeatTimeMs != 0;
         long previousAvroCapabilityTime = nativeAvroHeartbeatTimeMs;
         // Revoke Avro admission immediately on a legacy, failed or downgraded heartbeat, even
         // while liveness grace still permits scheduling ordinary Parquet/ORC work on this BE.
@@ -960,6 +954,11 @@ public class Backend implements Writable {
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
                 isChanged = true;
                 supportsPaimonRustReader = hbResponse.isPaimonRustReaderSupported();
+            }
+            // A BE downgraded since the last heartbeat rejects the new expression types itself.
+            if (supportsSearchAnalyzer != hbResponse.isSearchAnalyzerSupported()) {
+                isChanged = true;
+                supportsSearchAnalyzer = hbResponse.isSearchAnalyzerSupported();
             }
             if (!this.version.equals(hbResponse.getVersion())) {
                 isChanged = true;
@@ -1077,7 +1076,7 @@ public class Backend implements Writable {
             snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
             snapshot.setNativeFileEncryptionSupported(false);
             snapshot.setLanceApproxModeSupported(false);
-            snapshot.setSearchAnalyzerSupported(false);
+            snapshot.setSearchAnalyzerSupported(supportsSearchAnalyzer);
             return snapshot;
         }
         return response;

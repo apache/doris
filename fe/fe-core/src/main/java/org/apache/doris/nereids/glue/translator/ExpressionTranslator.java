@@ -50,7 +50,6 @@ import org.apache.doris.catalog.FunctionName;
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.OlapTable;
-import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Pair;
 import org.apache.doris.dictionary.Dictionary;
@@ -247,9 +246,8 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
     private Index bindTextIndex(SlotReference slot, String analyzer, String option) {
         Column column = slot.getOriginalColumn().orElse(null);
         OlapTable table = getOlapTableDirectly(slot);
-        if (column == null || table == null || slot.hasSubColPath()
-                || (column.getDataType() != PrimitiveType.STRING && column.getDataType() != PrimitiveType.VARCHAR)) {
-            throw new AnalysisException("Analyzer options require an indexed STRING or VARCHAR column: "
+        if (column == null || table == null || slot.hasSubColPath() || !column.getDataType().isCharFamily()) {
+            throw new AnalysisException("Analyzer options require an indexed CHAR, VARCHAR or STRING column: "
                     + slot.getName());
         }
         List<Index> candidates = table.getMatchingTextIndexes(column, analyzer);

@@ -1790,6 +1790,7 @@ TEST_F(FunctionSearchTest, TestFieldReaderResolverExactIgnoresAnalyzedBindingHin
     field_binding.field_name = "content";
     field_binding.index_properties = analyzed_properties;
     field_binding.__isset.index_properties = true;
+    field_binding.__set_index_id(13);
 
     auto context = std::make_shared<IndexQueryContext>();
     FieldReaderResolver resolver(data_type_with_names, iterators, context, {field_binding});
@@ -1801,6 +1802,43 @@ TEST_F(FunctionSearchTest, TestFieldReaderResolverExactIgnoresAnalyzedBindingHin
     EXPECT_EQ(binding.inverted_reader->get_index_id(), 14);
     EXPECT_EQ(binding.query_type, InvertedIndexQueryType::EQUAL_QUERY);
     EXPECT_TRUE(binding.index_properties.empty());
+}
+
+// A segment written before DROP INDEX and ADD INDEX still holds the dropped index, whose terms may
+// come from another definition of the same analyzer name.
+TEST_F(FunctionSearchTest, TestFieldReaderResolverRejectsAnotherIndexThanTheBoundOne) {
+    const std::map<std::string, std::string> properties {
+            {INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_STANDARD}};
+    auto dropped_index = make_test_inverted_index(13, properties);
+    auto reader = std::make_shared<DummyInvertedIndexReader>(
+            &dropped_index, std::make_shared<RejectingCluceneIndexFileReader>(),
+            segment_v2::InvertedIndexReaderType::FULLTEXT);
+    segment_v2::InvertedIndexIterator iterator;
+    iterator.add_reader(segment_v2::InvertedIndexReaderType::FULLTEXT, reader);
+    std::unordered_map<std::string, IndexFieldNameAndTypePair> data_type_with_names {
+            {"content", {"content", std::make_shared<DataTypeString>()}}};
+    std::unordered_map<std::string, IndexIterator*> iterators {{"content", &iterator}};
+
+    TSearchFieldBinding field_binding;
+    field_binding.field_name = "content";
+    field_binding.__set_index_properties(properties);
+    for (const auto& [index_id, bound] : {std::pair {13, true}, std::pair {14, false}}) {
+        SCOPED_TRACE(index_id);
+        field_binding.__set_index_id(index_id);
+        FieldReaderResolver resolver(data_type_with_names, iterators,
+                                     std::make_shared<IndexQueryContext>(), {field_binding});
+        FieldReaderBinding binding;
+        const auto status =
+                resolver.resolve("content", InvertedIndexQueryType::MATCH_ANY_QUERY, &binding);
+        if (bound) {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(binding.inverted_reader, reader);
+            EXPECT_TRUE(resolver.field_sources().contains(
+                    segment_v2::index_statistics_field(L"content", index_id)));
+        } else {
+            EXPECT_TRUE(status.is<ErrorCode::INVERTED_INDEX_BYPASS>()) << status;
+        }
+    }
 }
 
 TEST_F(FunctionSearchTest, TestFieldReaderResolverVariantBkdDirectReader) {

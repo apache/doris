@@ -1404,18 +1404,32 @@ public class StatementContext implements Closeable {
             // Explicit index selection also uses the new expression type.
             return null;
         }
-        return searchAnalyzers.computeIfAbsent(name, key -> {
-            try {
-                TSearchAnalyzer binding = Env.getCurrentEnv().getIndexPolicyMgr().bindSearchAnalyzer(key);
-                if (binding.isSetPolicyId()) {
-                    // A query-only policy can change without a table version change.
-                    getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
-                }
-                return binding;
-            } catch (DdlException e) {
-                throw new AnalysisException("Invalid search_analyzer '" + key + "': " + e.getMessage(), e);
+        TSearchAnalyzer bound = searchAnalyzers.get(name);
+        if (bound != null) {
+            return bound;
+        }
+        TSearchAnalyzer binding = resolveSearchAnalyzer(name);
+        if (binding.isSetPolicyId()) {
+            // A query-only policy can change without a table version change.
+            getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
+        }
+        // Two spellings can name one policy, which may have been recreated since the first was bound.
+        searchAnalyzers.forEach((earlier, earlierBinding) -> {
+            if (!earlierBinding.equals(resolveSearchAnalyzer(earlier))) {
+                throw new AnalysisException("search_analyzer '" + earlier
+                        + "' changed during planning, retry the query");
             }
         });
+        searchAnalyzers.put(name, binding);
+        return binding;
+    }
+
+    private static TSearchAnalyzer resolveSearchAnalyzer(String name) {
+        try {
+            return Env.getCurrentEnv().getIndexPolicyMgr().bindSearchAnalyzer(name);
+        } catch (DdlException e) {
+            throw new AnalysisException("Invalid search_analyzer '" + name + "': " + e.getMessage(), e);
+        }
     }
 
     public boolean requiresSearchAnalyzer() {

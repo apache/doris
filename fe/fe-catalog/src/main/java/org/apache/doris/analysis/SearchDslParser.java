@@ -1144,7 +1144,7 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
                         throw new IllegalArgumentException("index_analyzers field '" + field
                                 + "' must occur in a TERM, ANY or ALL clause");
                     }
-                    // Keep the DSL spelling for stable plan serialization and Map.hashCode().
+                    // Keep the DSL spelling for stable plan serialization.
                     if (byField.put(analyzedFields.ceiling(field), analyzer) != null) {
                         throw new IllegalArgumentException("Duplicate index_analyzers field '" + field + "'");
                     }
@@ -1232,8 +1232,9 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
 
         @Override
         public int hashCode() {
+            // Field names compare without case, so hash only the analyzers, which are sorted by field.
             return Objects.hash(root, fieldBindings, defaultOperator, minimumShouldMatch,
-                    indexAnalyzers, searchAnalyzer);
+                    new ArrayList<>(indexAnalyzers.values()), searchAnalyzer);
         }
 
         @Override

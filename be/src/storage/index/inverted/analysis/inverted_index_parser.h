@@ -134,6 +134,9 @@ struct InvertedIndexAnalyzerCtx {
     segment_v2::inverted_index::AnalyzerProviderPtr search_analyzer;
     std::string match_predicate_key;
 
+    // The only index allowed to answer the predicate. Without it the keys above select one.
+    std::optional<int64_t> index_id;
+
     segment_v2::inverted_index::TextAnalyzerPtr get_query_analyzer() const {
         return search_analyzer ? search_analyzer->get_analyzer() : get_analyzer();
     }

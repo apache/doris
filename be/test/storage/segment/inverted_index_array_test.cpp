@@ -54,6 +54,7 @@
 #include "storage/index/inverted/clucene/clucene_index_reader.h"
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
+#include "storage/index/inverted/common/query_info.h"
 #include "storage/index/inverted/query/scoring/collection_similarity.h"
 #include "storage/index/inverted/reader/collection_statistics.h"
 #include "storage/index/zone_map/zone_map_index.h"
@@ -1019,10 +1020,11 @@ TEST_F(InvertedIndexArrayTest, SearchExcludesOuterNullArrayPayloadPostings) {
     context->collection_statistics = std::make_shared<CollectionStatistics>();
     // Scores are only used to verify that filtering preserves the remaining
     // scorer values. Keep collection statistics deterministic for this fixture.
+    const auto statistics_field = index_statistics_field(L"0", index_meta.index_id());
     context->collection_statistics->_total_num_docs = 3;
-    context->collection_statistics->_total_num_tokens[L"0"] = 6;
-    context->collection_statistics->_term_doc_freqs[L"0"][L"hit"] = 2;
-    context->collection_statistics->_term_doc_freqs[L"0"][L"payload"] = 2;
+    context->collection_statistics->_total_num_tokens[statistics_field] = 6;
+    context->collection_statistics->_term_doc_freqs[statistics_field][L"hit"] = 2;
+    context->collection_statistics->_term_doc_freqs[statistics_field][L"payload"] = 2;
     iterator.set_context(context);
     auto type = make_nullable(std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>()));
     std::unordered_map<std::string, IndexFieldNameAndTypePair> types {{"arr1", {"0", type}}};

@@ -126,7 +126,7 @@ protected:
                                             uint64_t* document_count) = 0;
     // The name of this index's statistics in the query's CollectionStatistics.
     std::wstring _statistics_field(const std::wstring& field) const {
-        return match_statistics_field(field, _index_meta.index_id());
+        return index_statistics_field(field, _index_meta.index_id());
     }
     // Runs `leaf` over the open index into `out`. With `candidates`, a phrase matches only those
     // rows; with `scoring`, the BM25 values reach the context's collection similarity.

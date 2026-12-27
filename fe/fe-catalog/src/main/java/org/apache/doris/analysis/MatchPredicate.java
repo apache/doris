@@ -76,6 +76,8 @@ public class MatchPredicate extends Predicate {
     private String explicitAnalyzer = "";
     private MatchOptions options;
     private TSearchAnalyzer searchAnalyzer;
+    // The index the options are bound to, null without options.
+    private Long boundIndexId;
 
     private MatchPredicate() {
         // use for serde only
@@ -95,6 +97,7 @@ public class MatchPredicate extends Predicate {
         explicitAnalyzer = other.explicitAnalyzer;
         options = other.options;
         searchAnalyzer = other.searchAnalyzer;
+        boundIndexId = other.boundIndexId;
     }
 
     /**
@@ -116,6 +119,7 @@ public class MatchPredicate extends Predicate {
         super();
         this.options = options;
         this.searchAnalyzer = searchAnalyzer;
+        this.boundIndexId = options == null || invertedIndex == null ? null : invertedIndex.getIndexId();
         this.op = op;
         children.add(e1);
         children.add(e2);
@@ -152,6 +156,10 @@ public class MatchPredicate extends Predicate {
 
     public TSearchAnalyzer getSearchAnalyzer() {
         return searchAnalyzer;
+    }
+
+    public Long getBoundIndexId() {
+        return boundIndexId;
     }
 
     public Operator getOp() {

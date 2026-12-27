@@ -42,6 +42,7 @@ import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.runtime.SearchAnalyzerSupport;
 import org.apache.doris.scheduler.exception.JobException;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -117,6 +118,10 @@ public class ExportMgr {
         try {
             // delete existing files
             if (Boolean.parseBoolean(job.getDeleteExistingFiles())) {
+                if (job.getWhereExpression().isPresent()) {
+                    SearchAnalyzerSupport.checkBeforeDelete(job.getWhereExpression().get(),
+                            Env.getCurrentSystemInfo().getAllBackendsByAllCluster().values());
+                }
                 // Concrete filesystems only accept their native schemes; normalize legacy
                 // compatibility schemes (e.g. cos:// with s3.* properties) before crossing
                 // the plugin boundary.

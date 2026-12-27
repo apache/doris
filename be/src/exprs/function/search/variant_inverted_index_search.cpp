@@ -27,8 +27,10 @@
 
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 
+#include "common/cast_set.h"
 #include "common/exception.h"
 #include "common/logging.h"
 #include "exprs/function/search/function_search.h"
@@ -38,6 +40,7 @@
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/inverted/clucene/inverted_index_searcher.h"
+#include "storage/index/inverted/common/query_info.h"
 #include "storage/index/inverted/common/string_helper.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/index/inverted/query/engine/bit_set_query/bit_set_scorer.h"
@@ -169,11 +172,15 @@ Status FieldReaderResolver::resolve(const std::string& field_name,
                                is_string_type(get_inverted_index_leaf_field_type(column_type));
     auto fb_it = _field_binding_map.find(field_name);
     std::string analyzer_key;
+    std::optional<int64_t> bound_index_id;
     if (is_text_field && effective_query_type != InvertedIndexQueryType::EQUAL_QUERY &&
         fb_it != _field_binding_map.end() && fb_it->second->__isset.index_properties &&
         !fb_it->second->index_properties.empty()) {
         analyzer_key = normalize_analyzer_key(
                 build_analyzer_key_from_properties(fb_it->second->index_properties));
+        if (fb_it->second->__isset.index_id) {
+            bound_index_id = fb_it->second->index_id;
+        }
         if (inverted_index::InvertedIndexAnalyzer::should_analyzer(
                     fb_it->second->index_properties) &&
             effective_query_type == InvertedIndexQueryType::WILDCARD_QUERY) {
@@ -182,7 +189,9 @@ Status FieldReaderResolver::resolve(const std::string& field_name,
     }
 
     Result<InvertedIndexReaderPtr> reader_result;
-    if (column_type) {
+    if (bound_index_id.has_value()) {
+        reader_result = inverted_iterator->select_reader_by_id(*bound_index_id);
+    } else if (column_type) {
         reader_result = inverted_iterator->select_best_reader(column_type, effective_query_type,
                                                               is_text_field ? analyzer_key : "");
     } else {
@@ -301,10 +310,13 @@ Status FieldReaderResolver::resolve(const std::string& field_name,
     }
     _opened_indexes.push_back(std::move(opened));
     resolved.index_source = source;
+    // Two indexes of one field hold different terms, so the scorers name each index on its own.
+    const auto statistics_field = segment_v2::index_statistics_field(
+            resolved.stored_field_wstr, cast_set<int64_t>(inverted_reader->get_index_id()));
     resolved.leaf_compiler =
-            std::make_shared<LazyLeafCompiler>(resolved.stored_field_wstr, binding_key, source);
+            std::make_shared<LazyLeafCompiler>(statistics_field, binding_key, source);
     _binding_sources[binding_key] = source;
-    _field_sources[resolved.stored_field_wstr] = source;
+    _field_sources[statistics_field] = source;
     _sources.emplace_back(std::move(source));
     _cache.emplace(binding_key, resolved);
     if (is_variant_sub) {

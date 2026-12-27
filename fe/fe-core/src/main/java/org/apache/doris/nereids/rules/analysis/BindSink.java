@@ -636,6 +636,9 @@ public class BindSink implements AnalysisRuleFactory {
                     ctx.connectContext.getSessionVariable().getAffectQueryResultInPlanVariables();
             try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(ctx.connectContext,
                     column.getSessionVariables())) {
+                // The SQL below renders MATCH options as an unqualified call, which the writer's database
+                // could bind to its own alias.
+                MaterializedViewUtils.checkStoredMatchOptions(column.getDefineExpr());
                 Expression parsedExpression = expressionParser.parseExpression(
                         column.getDefineExpr().accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITHOUT_TABLE));
                 // the boundSlotExpression is an expression whose slots are bound but function
@@ -643,6 +646,7 @@ public class BindSink implements AnalysisRuleFactory {
                 // for example: to_bitmap.
                 Expression boundExpression = new CustomExpressionAnalyzer(
                         boundSink, ctx.cascadesContext, columnToReplaced).analyze(parsedExpression);
+                MaterializedViewUtils.checkReboundMatchOptions(boundExpression);
                 if (boundExpression instanceof Alias) {
                     boundExpression = ((Alias) boundExpression).child();
                 }

@@ -34,11 +34,13 @@ import org.apache.doris.nereids.rules.analysis.BindRelation;
 import org.apache.doris.nereids.rules.exploration.mv.PartitionIncrementMaintainer.PartitionIncrementCheckContext;
 import org.apache.doris.nereids.rules.exploration.mv.PartitionIncrementMaintainer.PartitionIncrementChecker;
 import org.apache.doris.nereids.rules.exploration.mv.RelatedTableInfo.RelatedTableColumnInfo;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.rules.rewrite.QueryPartitionCollector;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.Match;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -717,6 +719,17 @@ public class MaterializedViewUtils {
         rejectAnalyzerOptions(containsAnalyzerOptions(statementContext));
     }
 
+    /**
+     * Check only the options that this refresh uses. Unlike creation, unselected SEARCH choices are allowed,
+     * so a view saved before the options existed stays refreshable however many choices it has.
+     */
+    public static void checkSelectedAnalyzerOptions(StatementContext statementContext) {
+        // The rewrite may prune a SEARCH before it records its options, as over an empty table.
+        rejectAnalyzerOptions(statementContext.hasSearchAnalyzerOptions()
+                || statementContext.getSearchOptionExpressions().stream()
+                        .anyMatch(options -> hasAnalyzerOptions(FoldConstantRuleOnFE.evaluateWithoutContext(options))));
+    }
+
     /** Sync views stop before SEARCH binding. Apply the query's checks to the selected value. */
     public static void checkSyncAnalyzerOptions(StatementContext statementContext,
             Map<Slot, Expression> projections, Function<Expression, Expression> fold) {
@@ -733,10 +746,20 @@ public class MaterializedViewUtils {
         }
     }
 
-    /** Reject a stored legacy filter whose MATCH carries analyzer options. */
-    public static void checkStoredMatchOptions(Expr filter) {
-        rejectAnalyzerOptions(filter.anyMatch(node ->
-                node instanceof MatchPredicate && ((MatchPredicate) node).getOptions() != null));
+    /** Reject a stored legacy column or filter whose MATCH carries analyzer options. */
+    public static void checkStoredMatchOptions(Expr stored) {
+        rejectAnalyzerOptions(hasMatchOptions(stored));
+    }
+
+    public static boolean hasMatchOptions(Expr stored) {
+        return stored.anyMatch(node ->
+                node instanceof MatchPredicate && ((MatchPredicate) node).getOptions() != null);
+    }
+
+    /** Reject a stored column whose SQL now binds to MATCH options, as after its UDF was dropped. */
+    public static void checkReboundMatchOptions(Expression rebound) {
+        rejectAnalyzerOptions(rebound.anyMatch(node ->
+                node instanceof Match && ((Match) node).getOptions() != null));
     }
 
     private static void rejectAnalyzerOptions(boolean hasOptions) {

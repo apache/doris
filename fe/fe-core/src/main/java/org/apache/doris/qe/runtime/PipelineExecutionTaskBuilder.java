@@ -164,8 +164,7 @@ public class PipelineExecutionTaskBuilder {
 
     private TProtocolFactory fragmentProtocol(BackendWorker worker) {
         Backend backend = worker.getBackend();
-        if (!coordinatorContext.requiresSearchAnalyzer
-                || (isInternalWorker(worker) && backend.isSearchAnalyzerSupported())) {
+        if (!coordinatorContext.requiresSearchAnalyzer || SearchAnalyzerSupport.isSupported(worker)) {
             return new TCompactProtocol.Factory();
         }
         return transport -> new SearchAnalyzerGuard(transport, backend.getId());
@@ -199,8 +198,7 @@ public class PipelineExecutionTaskBuilder {
         public void writeI32(int value) throws TException {
             if (nodeType && (value == TExprNodeType.MATCH_PRED_WITH_OPTIONS.getValue()
                     || value == TExprNodeType.SEARCH_EXPR_WITH_ANALYZERS.getValue())) {
-                throw new IllegalStateException("MATCH and SEARCH analyzer options require an upgraded backend"
-                        + " with a fresh capability heartbeat. Check backend " + backendId);
+                throw SearchAnalyzerSupport.unsupported(backendId);
             }
             super.writeI32(value);
         }

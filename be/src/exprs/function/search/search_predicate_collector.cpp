@@ -200,14 +200,18 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
     ClauseTypeCategory category = get_clause_type_category(clause_type);
     auto query_type = search_query_type(clause_type);
     std::string analyzer_key;
+    std::optional<int64_t> bound_index_id;
     if (query_type != InvertedIndexQueryType::EQUAL_QUERY && field_binding != nullptr &&
         field_binding->__isset.index_properties && !field_binding->index_properties.empty() &&
         is_string_type(candidates.field_type)) {
         analyzer_key = build_analyzer_key_from_properties(field_binding->index_properties);
+        if (field_binding->__isset.index_id) {
+            bound_index_id = field_binding->index_id;
+        }
     }
 
     auto selected_index = select_index_meta(candidates.index_metas, candidates.field_type,
-                                            query_type, analyzer_key);
+                                            query_type, analyzer_key, {}, bound_index_id);
     if (!selected_index.has_value()) {
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "Index statistics collection failed: Cannot select scoring index for search "
@@ -238,12 +242,14 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
 
     std::string lucene_field_name =
             build_field_name(index_meta->col_unique_ids()[0], candidates.index_suffix_path);
-    std::wstring ws_field_name = inverted_index::StringHelper::to_wstring(lucene_field_name);
+    std::wstring lucene_field = inverted_index::StringHelper::to_wstring(lucene_field_name);
+    std::wstring ws_field_name =
+            segment_v2::index_statistics_field(lucene_field, index_meta->index_id());
 
     auto iter = collect_infos->find(ws_field_name);
     if (iter == collect_infos->end()) {
         CollectInfo collect_info;
-        collect_info.lucene_field = ws_field_name;
+        collect_info.lucene_field = std::move(lucene_field);
         RETURN_IF_ERROR(append_scoring_leaf(&collect_info, term_infos));
         preserve_selected_index_metadata(candidates, index_meta, &collect_info);
         (*collect_infos)[ws_field_name] = std::move(collect_info);

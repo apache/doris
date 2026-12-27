@@ -284,7 +284,7 @@ public class FunctionRegistry {
     public List<FunctionBuilder> findUdfBuilder(String dbName, String name) {
         ConnectContext context = ConnectContext.get();
         List<String> scopes = ImmutableList.of(GLOBAL_FUNCTION);
-        boolean hiddenByPrivilege = false;
+        String hiddenScope = null;
         // In the body of a view whose names resolve in the view's saved namespace, an unqualified function has no
         // database of the view to resolve in; the reader's current database would make it depend on who reads it.
         if (context != null && (dbName != null || context.getStatementContext() == null
@@ -293,7 +293,7 @@ public class FunctionRegistry {
             if (dbName == null || !Env.getCurrentEnv().getAccessManager()
                     .checkDbPriv(context, InternalCatalog.INTERNAL_CATALOG_NAME, dbName,
                             PrivPredicate.SELECT)) {
-                hiddenByPrivilege = dbName != null;
+                hiddenScope = dbName;
                 scopes = ImmutableList.of(GLOBAL_FUNCTION);
             } else {
                 scopes = ImmutableList.of(dbName, GLOBAL_FUNCTION);
@@ -306,12 +306,16 @@ public class FunctionRegistry {
         if (context != null && context.getStatementContext() != null) {
             SqlCacheContext cache = context.getStatementContext().getSqlCacheContext().orElse(null);
             if (cache != null) {
-                // A later database grant can expose a database UDF without changing any captured revision.
-                if (hiddenByPrivilege) {
-                    cache.setCannotProcessExpression(true);
-                }
                 for (String scope : scopes) {
                     cache.addUdfDependency(udfVersions.get(Pair.of(scope, lookupName), ignored -> new AtomicLong()));
+                }
+                if (hiddenScope != null) {
+                    cache.addUdfDependency(udfVersions.get(Pair.of(hiddenScope, lookupName),
+                            ignored -> new AtomicLong()));
+                    // A later grant can expose this UDF without changing any captured version.
+                    if (hasUdf(hiddenScope, lookupName)) {
+                        cache.setCannotProcessExpression(true);
+                    }
                 }
             }
         }
@@ -326,6 +330,12 @@ public class FunctionRegistry {
             }
         }
         return ImmutableList.of();
+    }
+
+    private boolean hasUdf(String scope, String name) {
+        synchronized (name2UdfBuilders) {
+            return !CollectionUtils.isEmpty(name2UdfBuilders.getOrDefault(scope, ImmutableMap.of()).get(name));
+        }
     }
 
     private void registerBuiltinFunctions(Map<String, List<FunctionBuilder>> name2Builders) {

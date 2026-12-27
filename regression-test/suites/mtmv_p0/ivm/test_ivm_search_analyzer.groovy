@@ -64,11 +64,13 @@ suite("test_ivm_search_analyzer") {
         def task
         Awaitility.await().atMost(120, SECONDS).pollInterval(1, SECONDS).until {
             def rows = sql """
-                SELECT TaskId, Status FROM tasks('type'='mv')
+                SELECT TaskId, Status, IvmRefreshMethod FROM tasks('type'='mv')
                 WHERE MvId = '${mvId}' ORDER BY CreateTime DESC, TaskId DESC LIMIT 1
             """
             task = rows ? rows[0] : null
+            // The method is set last, so its value means that the whole result is published.
             return task && task[0] != lastTaskId && task[1] in ['SUCCESS', 'FAILED', 'CANCELED']
+                    && !(task[2] in [null, '\\N'])
         }
         lastTaskId = task[0]
     }

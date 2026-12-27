@@ -68,13 +68,8 @@ Status InvertedIndexIterator::read_from_index(const IndexParam& param) {
         return Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>("inverted index bypass");
     });
 
-    // The execution context carries reader selection separately from analyzer execution.
-    const std::string& analyzer_key =
-            (i_param->analyzer_ctx != nullptr) ? i_param->analyzer_ctx->analyzer_key : "";
-    const std::string& legacy_analyzer_key =
-            (i_param->analyzer_ctx != nullptr) ? i_param->analyzer_ctx->legacy_analyzer_key : "";
-    auto reader = DORIS_TRY(select_best_reader(i_param->column_type, i_param->query_type,
-                                               analyzer_key, legacy_analyzer_key));
+    auto reader = DORIS_TRY(
+            select_reader(i_param->column_type, i_param->query_type, i_param->analyzer_ctx));
     if (UNLIKELY(reader == nullptr)) {
         return Status::Error<ErrorCode::INVERTED_INDEX_CLUCENE_ERROR>(
                 "inverted index reader is null");
@@ -208,6 +203,32 @@ Result<InvertedIndexReaderPtr> InvertedIndexIterator::select_best_reader(
     const size_t selected = *selection;
     DORIS_CHECK(selected < _readers.size());
     return _readers[selected];
+}
+
+Result<InvertedIndexReaderPtr> InvertedIndexIterator::select_reader(
+        const DataTypePtr& column_type, InvertedIndexQueryType query_type,
+        const InvertedIndexAnalyzerCtx* analyzer_ctx) {
+    if (analyzer_ctx == nullptr) {
+        return select_best_reader(column_type, query_type, "");
+    }
+    if (analyzer_ctx->index_id.has_value()) {
+        return select_reader_by_id(*analyzer_ctx->index_id);
+    }
+    return select_best_reader(column_type, query_type, analyzer_ctx->analyzer_key,
+                              analyzer_ctx->legacy_analyzer_key);
+}
+
+Result<InvertedIndexReaderPtr> InvertedIndexIterator::select_reader_by_id(int64_t index_id) {
+    for (size_t i = 0; i < _selection_candidates.size(); ++i) {
+        if (_selection_candidates[i].index_id == index_id) {
+            DORIS_CHECK(i < _readers.size());
+            return _readers[i];
+        }
+    }
+    // An old segment may still hold a dropped index with the same analyzer name, whose terms
+    // were cut by another definition.
+    return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>(
+            "Inverted index {} is not in this segment", index_id));
 }
 
 Result<InvertedIndexReaderPtr> InvertedIndexIterator::select_any_reader() {

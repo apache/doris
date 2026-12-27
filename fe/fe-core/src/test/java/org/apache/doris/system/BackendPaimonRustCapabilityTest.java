@@ -63,6 +63,31 @@ public class BackendPaimonRustCapabilityTest {
         Assertions.assertFalse(GsonUtils.GSON.fromJson("{}", Backend.class).isPaimonRustReaderSupported());
     }
 
+    @Test
+    public void testSearchAnalyzerSupportReachesFollowersAndImages() {
+        Backend leader = new Backend(1, "127.0.0.1", 9050);
+        Backend follower = new Backend(1, "127.0.0.1", 9050);
+        for (boolean supported : new boolean[] {true, false, true}) {
+            BackendHbResponse response = heartbeat();
+            response.setSearchAnalyzerSupported(supported);
+            Assertions.assertTrue(leader.handleHbResponse(response, false));
+            String journal = GsonUtils.GSON.toJson(leader.heartbeatForJournal(response));
+            follower.handleHbResponse(GsonUtils.GSON.fromJson(journal, BackendHbResponse.class), true);
+            for (Backend backend : new Backend[] {leader, follower,
+                    GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(follower), Backend.class)}) {
+                Assertions.assertEquals(supported, backend.isSearchAnalyzerSupported());
+            }
+        }
+        // One missed heartbeat leaves the backend alive and its support unchanged.
+        BackendHbResponse failure = new BackendHbResponse(1, "127.0.0.1", leader.getLastUpdateMs(), "fixture failure");
+        leader.handleHbResponse(failure, false);
+        String journal = GsonUtils.GSON.toJson(leader.heartbeatForJournal(failure));
+        follower.handleHbResponse(GsonUtils.GSON.fromJson(journal, BackendHbResponse.class), true);
+        Assertions.assertEquals(leader.isAlive(), follower.isAlive());
+        Assertions.assertTrue(leader.isSearchAnalyzerSupported());
+        Assertions.assertTrue(follower.isSearchAnalyzerSupported());
+    }
+
     private BackendHbResponse heartbeat() {
         return new BackendHbResponse(1, 9060, 8040, 8060, 1000, 1000, "test-version", Tag.VALUE_MIX,
                 0, 0, false, 8070);

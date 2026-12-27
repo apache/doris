@@ -22,6 +22,7 @@ import org.apache.doris.analysis.MVColumnItem;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
 import org.apache.doris.nereids.trees.plans.commands.CreateMaterializedViewCommand;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.qe.AutoCloseSessionVariable;
@@ -211,7 +212,11 @@ public class MaterializedIndexMeta implements GsonPostProcessable {
         int size = columnDefineExprs.size();
         if (size <= schema.size()) {
             for (int i = 0; i < size; ++i) {
-                schema.get(i).setDefineExpr(columnDefineExprs.get(i));
+                Expr defineExpr = columnDefineExprs.get(i);
+                // A dropped alias can make the saved SQL bind to MATCH options. Keep what creation bound.
+                if (schema.get(i).getDefineExpr() == null || !MaterializedViewUtils.hasMatchOptions(defineExpr)) {
+                    schema.get(i).setDefineExpr(defineExpr);
+                }
             }
         } else {
             LOG.warn(String.format("columns size %d in schema is smaller than column define expr size %d",

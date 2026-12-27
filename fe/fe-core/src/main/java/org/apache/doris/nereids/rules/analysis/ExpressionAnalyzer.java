@@ -41,6 +41,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.Origin;
 import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Between;
@@ -1146,7 +1147,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         if (prepare) {
             return bindMatch(all ? new MatchAll(left, right) : new MatchAny(left, right), left, right, context);
         }
-        Expression options = ExpressionUtils.foldConstantArgument(function.child(2));
+        // Fold the whole argument, as an unused IF or CASE branch may read a column.
+        Expression options = FoldConstantRuleOnFE.evaluateWithoutContext(function.child(2));
         if (!(options instanceof StringLikeLiteral)) {
             throw new AnalysisException("MATCH(column, query, options) requires a constant JSON string");
         }
@@ -1167,7 +1169,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private Expression bindMatch(Match match, Expression left, Expression right, ExpressionRewriteContext context) {
         if (match.getOptions() != null && !isMatchColumn(left)) {
-            throw new AnalysisException("MATCH with analyzer options requires a STRING or VARCHAR column");
+            throw new AnalysisException("MATCH with analyzer options requires a CHAR, VARCHAR or STRING column");
         }
         // check child type
         if (!left.getDataType().isStringLikeType()

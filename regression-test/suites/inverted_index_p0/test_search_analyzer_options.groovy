@@ -38,7 +38,6 @@ suite("test_search_analyzer_options", "p0") {
             }
         }
     }
-    waitForPolicySync("""SELECT TOKENIZE('probe', '"analyzer"="search_options_edge"')""")
 
     sql "SET enable_common_expr_pushdown = true"
     sql "SET enable_inverted_index_query = true"
@@ -75,14 +74,15 @@ suite("test_search_analyzer_options", "p0") {
             PROPERTIES ("replication_num"="1", "inverted_index_storage_format"="${format}",
                         "disable_auto_compaction"="true")
         """
-        sql """
+        // The writer may not have the index analyzer yet. A failed INSERT writes nothing, so it can be retried.
+        waitForPolicySync("""
             INSERT INTO search_analyzer_products VALUES
                 (1, 'apple',       'fresh fruit',      'Orchard', 'apple',       'APP'),
                 (2, 'application', 'mobile software',  'Studio',  'application', 'app'),
                 (3, 'apricot',     'mobile case',      'Orchard', 'apricot',     'apx'),
                 (4, 'banana',      'mobile app',       'Orchard', 'banana',      'case'),
                 (5, 'app',         'desktop software', 'Studio',  'app',         'other')
-        """
+        """)
         sql "SYNC"
         // A probe using the bound policy id also detects a BE still serving an older definition.
         waitForPolicySync(policyMatch)
@@ -146,7 +146,9 @@ suite("test_search_analyzer_options", "p0") {
                            ["search", "SEARCH('name:app', '${fields}')"],
                            // The case-sensitive index retains APP, but the query must score app.
                            ["sku", """SEARCH('sku:APP', '{"search_analyzer":"standard"}')"""],
-                           ["multi", "SEARCH('name:app OR description:mobile', '${fields}')"]]) {
+                           ["multi", "SEARCH('name:app OR description:mobile', '${fields}')"],
+                           // Two clauses of one field score with the index that each of them reads.
+                           ["mixed", "SEARCH('name:app OR name:EXACT(apple)', '${fields}')"]]) {
             quickTest("${format}_${query[0]}_score", """
                 SELECT id, ROUND(s, 5) FROM (
                     SELECT id, score() AS s FROM search_analyzer_products
@@ -265,11 +267,6 @@ suite("test_search_analyzer_options", "p0") {
                '{"index_analyzers":{"name":["search_options_edge","standard"]}}')"""
         exception "index_analyzers.name must be a non-empty analyzer name"
     }
-    test {
-        sql """SELECT id, score() AS s FROM search_analyzer_products
-               WHERE SEARCH('name:app OR name:EXACT(apple)', '${fields}') ORDER BY s DESC LIMIT 10"""
-        exception "select different inverted indexes"
-    }
 
     // A light ADD leaves old segments without the new index. Cloud rewrites those segments.
     sql "SET enable_sql_cache = false"
@@ -296,7 +293,7 @@ suite("test_search_analyzer_options", "p0") {
     } else {
         test {
             sql prefixSearch
-            exception "No inverted index found for analyzer 'search_options_edge'"
+            exception "is not in this segment"
         }
         sql "SET enable_match_without_inverted_index = false"
         test {
@@ -317,7 +314,7 @@ suite("test_search_analyzer_options", "p0") {
         test {
             sql """SELECT id FROM search_analyzer_complex
                    WHERE MATCH(${column}, 'red', '{"search_analyzer":"standard"}')"""
-            exception "requires a STRING or VARCHAR column"
+            exception "requires a CHAR, VARCHAR or STRING column"
         }
     }
     for (String field in ["names", "doc", "doc.name"]) {
@@ -326,5 +323,37 @@ suite("test_search_analyzer_options", "p0") {
                    WHERE SEARCH('${field}:red', '{"search_analyzer":"standard"}')"""
             exception "do not support ARRAY or VARIANT"
         }
+    }
+
+    for (String format in ["V3", "SNII"]) {
+        sql "DROP TABLE IF EXISTS search_analyzer_stats"
+        sql """CREATE TABLE search_analyzer_stats (
+                   id INT, code CHAR(16), body STRING,
+                   INDEX idx_code(code) USING INVERTED PROPERTIES("parser"="standard", "lower_case"="false"),
+                   INDEX idx_body_std(body) USING INVERTED PROPERTIES("parser"="standard"),
+                   INDEX idx_body_edge(body) USING INVERTED PROPERTIES("analyzer"="search_options_edge")
+               ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+               PROPERTIES("replication_num"="1", "inverted_index_storage_format"="${format}")"""
+        waitForPolicySync("""INSERT INTO search_analyzer_stats VALUES
+            (1, 'APP', 'app apple'), (2, 'app', 'apple pie'), (3, 'red app', 'app'), (4, NULL, NULL)""")
+        sql "SYNC"
+        quickTest("${format}_char_match", """SELECT id FROM search_analyzer_stats
+            WHERE MATCH(code, 'APP', '{"search_analyzer":"standard"}') ORDER BY id""", true)
+        quickTest("${format}_char_search", """SELECT id FROM search_analyzer_stats
+            WHERE SEARCH('code:APP', '{"search_analyzer":"standard"}') ORDER BY id""", true)
+
+        // Each clause must score with the statistics of its own index, also when both use one column.
+        def scores = { predicate ->
+            sql """SELECT id, score() AS s FROM search_analyzer_stats WHERE ${predicate} ORDER BY s DESC LIMIT 10"""
+        }
+        def std = """MATCH(body, 'app', '{"index_analyzer":"standard","search_analyzer":"standard"}')"""
+        def prefix = """MATCH(body, 'app', '${edge}')"""
+        def expected = [:].withDefault { 0.0d }
+        for (String predicate in [std, prefix]) {
+            scores(predicate).each { expected[it[0]] += it[1] as double }
+        }
+        def combined = scores("${std} AND ${prefix}")
+        assertEquals([1, 3], combined.collect { it[0] }.sort())
+        combined.each { assertEquals(expected[it[0]], it[1] as double, 1e-4d) }
     }
 }
