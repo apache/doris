@@ -217,9 +217,10 @@ public class SimpleScheduler {
             LOG.debug("getHost backendID={}, backendSize={}", backendId, backends.size());
         }
 
+        boolean skipBlacklistCheck = isBlacklistCheckDisabled();
         Backend backend = backends.get(backendId);
 
-        if (isAvailable(backend)) {
+        if (isAvailable(backend, skipBlacklistCheck)) {
             backendIdRef.setRef(backendId);
             return new TNetworkAddress(backend.getHost(), backend.getBePort());
         } else {
@@ -229,7 +230,7 @@ public class SimpleScheduler {
                 }
                 // choose the first alive backend(in analysis stage, the locations are random)
                 Backend candidateBackend = backends.get(location.backend_id);
-                if (isAvailable(candidateBackend)) {
+                if (isAvailable(candidateBackend, skipBlacklistCheck)) {
                     backendIdRef.setRef(location.backend_id);
                     return new TNetworkAddress(candidateBackend.getHost(), candidateBackend.getBePort());
                 }
@@ -239,7 +240,7 @@ public class SimpleScheduler {
         // no backend returned
         throw new UserException(SystemInfoService.NO_SCAN_NODE_BACKEND_AVAILABLE_MSG
                 + getBackendErrorMsg(locations.stream().map(l -> l.backend_id).collect(Collectors.toList()),
-                        backends, locations.size()));
+                        backends, locations.size(), skipBlacklistCheck));
     }
 
     public static TScanRangeLocation getLocation(TScanRangeLocation minLocation,
@@ -250,8 +251,9 @@ public class SimpleScheduler {
         if (CollectionUtils.isEmpty(locations) || backends == null || backends.isEmpty()) {
             throw new UserException("scan range location or candidate backends is empty");
         }
+        boolean skipBlacklistCheck = isBlacklistCheckDisabled();
         Backend backend = backends.get(minLocation.backend_id);
-        if (isAvailable(backend)) {
+        if (isAvailable(backend, skipBlacklistCheck)) {
             backendIdRef.setRef(minLocation.backend_id);
             return minLocation;
         } else {
@@ -261,7 +263,7 @@ public class SimpleScheduler {
                 }
                 // choose the first alive backend(in analysis stage, the locations are random)
                 Backend candidateBackend = backends.get(location.backend_id);
-                if (isAvailable(candidateBackend)) {
+                if (isAvailable(candidateBackend, skipBlacklistCheck)) {
                     backendIdRef.setRef(location.backend_id);
                     return location;
                 }
@@ -271,21 +273,28 @@ public class SimpleScheduler {
         // no backend returned
         throw new UserException(SystemInfoService.NO_SCAN_NODE_BACKEND_AVAILABLE_MSG
                 + getBackendErrorMsg(locations.stream().map(l -> l.backend_id).collect(Collectors.toList()),
-                        backends, locations.size()));
+                        backends, locations.size(), skipBlacklistCheck));
     }
 
     public static TNetworkAddress getHost(ImmutableMap<Long, Backend> backends,
                                           Reference<Long> backendIdRef)
+            throws UserException {
+        return getHost(backends, backendIdRef, isBlacklistCheckDisabled());
+    }
+
+    public static TNetworkAddress getHost(ImmutableMap<Long, Backend> backends,
+                                          Reference<Long> backendIdRef,
+                                          boolean skipBlacklistCheck)
             throws UserException {
         if (backends.isEmpty()) {
             throw new UserException(SystemInfoService.NO_SCAN_NODE_BACKEND_AVAILABLE_MSG);
         }
         long id = nextId.getAndIncrement() % backends.size();
         Map.Entry<Long, Backend> backendEntry = backends.entrySet().stream().skip(id).filter(
-                e -> isAvailable(e.getValue())).findFirst().orElse(null);
+                e -> isAvailable(e.getValue(), skipBlacklistCheck)).findFirst().orElse(null);
         if (backendEntry == null && id > 0) {
             backendEntry = backends.entrySet().stream().limit(id).filter(
-                e -> isAvailable(e.getValue())).findFirst().orElse(null);
+                e -> isAvailable(e.getValue(), skipBlacklistCheck)).findFirst().orElse(null);
         }
         if (backendEntry != null) {
             Backend backend = backendEntry.getValue();
@@ -294,11 +303,12 @@ public class SimpleScheduler {
         }
         // no backend returned
         throw new UserException(SystemInfoService.NO_SCAN_NODE_BACKEND_AVAILABLE_MSG
-                + getBackendErrorMsg(Lists.newArrayList(backends.keySet()), backends, 3));
+                + getBackendErrorMsg(Lists.newArrayList(backends.keySet()), backends, 3, skipBlacklistCheck));
     }
 
     // get the reason why backends can not be chosen.
-    private static String getBackendErrorMsg(List<Long> backendIds, ImmutableMap<Long, Backend> backends, int limit) {
+    private static String getBackendErrorMsg(List<Long> backendIds, ImmutableMap<Long, Backend> backends, int limit,
+            boolean skipBlacklistCheck) {
         List<String> res = Lists.newArrayList();
         for (int i = 0; i < backendIds.size() && i < limit; i++) {
             long beId = backendIds.get(i);
@@ -308,7 +318,7 @@ public class SimpleScheduler {
                 res.add(beId + ": not exist");
             } else if (!be.isAlive()) {
                 res.add(beId + ": not alive");
-            } else if (blackListInfo != null && blackListInfo.isBlacked()) {
+            } else if (!skipBlacklistCheck && blackListInfo != null && blackListInfo.isBlacked()) {
                 res.add(beId + ": in black list(" + blackListInfo.getReasonForBlackList() + ")");
             } else if (!be.isQueryAvailable()) {
                 res.add(beId + ": disable query");
@@ -334,12 +344,28 @@ public class SimpleScheduler {
         blackListInfo.tryAddBlackList(reason);
     }
 
+    public static boolean isBlacklistCheckDisabled() {
+        return isBlacklistCheckDisabled(ConnectContext.get());
+    }
+
+    public static boolean isBlacklistCheckDisabled(ConnectContext ctx) {
+        return ctx != null && ctx.getSessionVariable() != null
+                && ctx.getSessionVariable().isDisableBackendBlackList();
+    }
+
     public static boolean isAvailable(Backend backend) {
+        return isAvailable(backend, isBlacklistCheckDisabled());
+    }
+
+    public static boolean isAvailable(Backend backend, boolean skipBlacklistCheck) {
         if (backend == null) {
             return false;
         }
         if (!backend.isQueryAvailable()) {
             return false;
+        }
+        if (skipBlacklistCheck) {
+            return true;
         }
         BlackListInfo blackListInfo = blacklistBackends.get(backend.getId());
         if (blackListInfo != null && blackListInfo.isBlacked()) {

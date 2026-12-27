@@ -170,7 +170,7 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
             if (selectedBackend != null) {
                 return new BackendWorker(catalogId, selectedBackend);
             }
-            SimpleScheduler.getHost(backends, selectedBackendId);
+            SimpleScheduler.getHost(backends, selectedBackendId, isBlacklistCheckDisabled());
             Backend selctedBackend = backends.get(selectedBackendId.getRef());
             return new BackendWorker(catalogId, selctedBackend);
         } catch (Exception t) {
@@ -210,9 +210,11 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
         List<Backend> candidateList = Lists.newArrayList(candidates);
         Collections.shuffle(candidateList);
         Backend selectedBackend;
+        boolean skipBlacklistCheck = isBlacklistCheckDisabled();
         try {
             selectedBackend = BackendSelectionManager.chooseFirstPreferredLoadBackend(
-                    selectionContext, candidateList, SimpleScheduler::isAvailable);
+                    selectionContext, candidateList,
+                    backend -> SimpleScheduler.isAvailable(backend, skipBlacklistCheck));
         } catch (UserException e) {
             throw new NereidsException(e, false);
         }
@@ -221,6 +223,11 @@ public class BackendDistributedPlanWorkerManager implements DistributedPlanWorke
             selectionContext.getBackendSelectionProfile().recordLoadCoordinator(hint, selectedBackend);
         }
         return selectedBackend;
+    }
+
+    private boolean isBlacklistCheckDisabled() {
+        return SimpleScheduler.isBlacklistCheckDisabled(
+                selectionContext != null ? selectionContext : ConnectContext.get());
     }
 
     @Override

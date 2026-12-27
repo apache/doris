@@ -35,6 +35,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.Map;
 
 class SessionVariableBackendSelectionTest {
 
@@ -146,5 +147,40 @@ class SessionVariableBackendSelectionTest {
                 SessionVariable.ENABLE_LOAD_BACKEND_SELECTION, new StringLiteral("true")));
 
         Assertions.assertTrue(sessionVariable.isEnableLoadBackendSelection());
+    }
+
+    @Test
+    void testDisableBackendBlackListIsSessionOnlyForwardedAndDefaultsToFalse() throws Exception {
+        SessionVariable sessionVariable = new SessionVariable();
+        Assertions.assertFalse(sessionVariable.isDisableBackendBlackList());
+
+        PatternMatcher matcher = PatternMatcherWrapper.createMysqlPattern(
+                SessionVariable.DISABLE_BACKEND_BLACK_LIST, false);
+        List<List<String>> rows = VariableMgr.dump(SetType.SESSION, sessionVariable, matcher);
+        Assertions.assertEquals(1, rows.size());
+        Assertions.assertEquals(SessionVariable.DISABLE_BACKEND_BLACK_LIST, rows.get(0).get(0));
+        Assertions.assertEquals("false", rows.get(0).get(1));
+
+        VariableMgr.setVar(sessionVariable, new SetVar(SetType.SESSION,
+                SessionVariable.DISABLE_BACKEND_BLACK_LIST, new StringLiteral("true")));
+        Assertions.assertTrue(sessionVariable.isDisableBackendBlackList());
+
+        Map<String, String> forwardVars = sessionVariable.getForwardVariables();
+        Assertions.assertEquals("true", forwardVars.get(SessionVariable.DISABLE_BACKEND_BLACK_LIST));
+        SessionVariable forwarded = new SessionVariable();
+        forwarded.setForwardedSessionVariables(forwardVars);
+        Assertions.assertTrue(forwarded.isDisableBackendBlackList());
+
+        Assertions.assertThrows(DdlException.class, () ->
+                VariableMgr.setVar(sessionVariable, new SetVar(SetType.GLOBAL,
+                        SessionVariable.DISABLE_BACKEND_BLACK_LIST, new StringLiteral("true"))));
+
+        Assertions.assertThrows(DdlException.class, () ->
+                VariableMgr.setVar(sessionVariable, new SetVar(SetType.SESSION,
+                        SessionVariable.DISABLE_BACKEND_BLACK_LIST, new StringLiteral("not_a_bool"))));
+
+        VariableMgr.setVar(sessionVariable, new SetVar(SetType.SESSION,
+                SessionVariable.DISABLE_BACKEND_BLACK_LIST, null));
+        Assertions.assertFalse(sessionVariable.isDisableBackendBlackList());
     }
 }

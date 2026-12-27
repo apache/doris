@@ -21,7 +21,10 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Reference;
 import org.apache.doris.common.UserException;
+import org.apache.doris.nereids.trees.plans.distribute.worker.BackendDistributedPlanWorkerManager;
+import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker;
 import org.apache.doris.system.Backend;
+import org.apache.doris.system.BeSelectionPolicy;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRangeLocation;
@@ -223,5 +226,126 @@ public class SimpleSchedulerTest {
         be5.setAlive(true);
         Thread.sleep((Config.heartbeat_interval_second + 5) * 1000);
         Assertions.assertNotNull(SimpleScheduler.getHost(locations.get(0).backend_id, locations, backends, ref));
+    }
+
+    @Test
+    public void testSessionDisableBackendBlackList() throws Exception {
+        boolean originalDisableBlacklist = Config.disable_backend_black_list;
+        Config.disable_backend_black_list = false;
+        Reference<Long> ref = new Reference<>();
+        ImmutableMap<Long, Backend> singleBeMap = ImmutableMap.of(be1.getId(), be1);
+        TScanRangeLocation loc1 = new TScanRangeLocation();
+        loc1.setBackendId(be1.getId());
+        List<TScanRangeLocation> singleLocation = Lists.newArrayList(loc1);
+        TNetworkAddress be1Addr = new TNetworkAddress(be1.getHost(), be1.getBePort());
+
+        ConnectContext bypassCtx = new ConnectContext();
+        bypassCtx.getSessionVariable().setDisableBackendBlackList(true);
+        ConnectContext defaultCtx = new ConnectContext();
+        long testCatalogId = 99999L;
+        BackendDistributedPlanWorkerManager workerManager =
+                new BackendDistributedPlanWorkerManager(bypassCtx, false, false);
+        workerManager.addBackends(testCatalogId, singleBeMap);
+
+        try {
+            Assertions.assertFalse(SimpleScheduler.isBlacklistCheckDisabled(null));
+            ConnectContext.remove();
+            Assertions.assertFalse(SimpleScheduler.isBlacklistCheckDisabled());
+
+            // 1. Alive blacklisted backend: bypassed only in the session with disable_backend_black_list=true.
+            // Also call addToBlacklist under bypassCtx to confirm global blacklisting is not skipped.
+            boolean verifiedAliveBlacklisted = false;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                be1.setAlive(true);
+                be1.setQueryDisabled(false);
+                bypassCtx.setThreadLocalInfo();
+                for (int i = 0; i <= Config.do_add_backend_black_list_threshold_count; i++) {
+                    SimpleScheduler.addToBlacklist(be1.getId(), "session-bypass-test");
+                }
+                boolean availWithBypass = SimpleScheduler.isAvailable(be1);
+                boolean nullAvailWithBypass = SimpleScheduler.isAvailable(null);
+                TNetworkAddress hostWithBypass = SimpleScheduler.getHost(be1.getId(), singleLocation, singleBeMap, ref);
+                TScanRangeLocation locWithBypass = SimpleScheduler.getLocation(loc1, singleLocation, singleBeMap, ref);
+                TNetworkAddress anyHostWithBypass = SimpleScheduler.getHost(singleBeMap, ref);
+                List<Backend> policyWithBypass = new BeSelectionPolicy.Builder()
+                        .needQueryAvailable().build().getCandidateBackends(Lists.newArrayList(be1));
+                String detailsWithBypass = be1.getDetailsForCreateReplica();
+
+                // Verify explicit selectionContext works even when thread-local ConnectContext is unset.
+                ConnectContext.remove();
+                boolean availWithoutCtx = SimpleScheduler.isAvailable(be1);
+                TNetworkAddress explicitBypassHost = SimpleScheduler.getHost(singleBeMap, ref, true);
+                DistributedPlanWorker workerWithBypass = workerManager.randomAvailableWorker(testCatalogId);
+
+                defaultCtx.setThreadLocalInfo();
+                boolean availWithoutBypass = SimpleScheduler.isAvailable(be1);
+                List<Backend> policyWithoutBypass = new BeSelectionPolicy.Builder()
+                        .needQueryAvailable().build().getCandidateBackends(Lists.newArrayList(be1));
+                String detailsWithoutBypass = be1.getDetailsForCreateReplica();
+                if (!availWithoutBypass) {
+                    Assertions.assertTrue(availWithBypass);
+                    Assertions.assertFalse(nullAvailWithBypass);
+                    Assertions.assertEquals(be1Addr, hostWithBypass);
+                    Assertions.assertEquals(loc1, locWithBypass);
+                    Assertions.assertEquals(be1Addr, anyHostWithBypass);
+                    Assertions.assertEquals(1, policyWithBypass.size());
+                    Assertions.assertEquals(be1.getId(), policyWithBypass.get(0).getId());
+                    Assertions.assertFalse(detailsWithBypass.contains("is in black list"));
+                    Assertions.assertFalse(availWithoutCtx);
+                    Assertions.assertEquals(be1Addr, explicitBypassHost);
+                    Assertions.assertEquals(be1.getId(), workerWithBypass.id());
+                    Assertions.assertTrue(policyWithoutBypass.isEmpty());
+                    Assertions.assertTrue(detailsWithoutBypass.contains("is in black list"));
+                    verifiedAliveBlacklisted = true;
+                    break;
+                }
+            }
+            Assertions.assertTrue(verifiedAliveBlacklisted,
+                    "Backend was evicted from blacklist before assertions completed");
+
+            // 2. Query-disabled blacklisted backend: still rejected under bypass, without blaming blacklist.
+            boolean verifiedQueryDisabled = false;
+            for (int attempt = 0; attempt < 5; attempt++) {
+                be1.setAlive(true);
+                be1.setQueryDisabled(true);
+                for (int i = 0; i <= Config.do_add_backend_black_list_threshold_count; i++) {
+                    SimpleScheduler.addToBlacklist(be1.getId(), "query-disabled-test");
+                }
+                bypassCtx.setThreadLocalInfo();
+                boolean availWithBypass = SimpleScheduler.isAvailable(be1);
+                UserException bypassEx = Assertions.assertThrows(UserException.class,
+                        () -> SimpleScheduler.getHost(be1.getId(), singleLocation, singleBeMap, ref));
+                String detailsWithBypass = be1.getDetailsForCreateReplica();
+
+                defaultCtx.setThreadLocalInfo();
+                UserException defaultEx = Assertions.assertThrows(UserException.class,
+                        () -> SimpleScheduler.getHost(be1.getId(), singleLocation, singleBeMap, ref));
+                if (defaultEx.getMessage().contains("in black list")) {
+                    Assertions.assertFalse(availWithBypass);
+                    Assertions.assertTrue(bypassEx.getMessage().contains("disable query"));
+                    Assertions.assertFalse(bypassEx.getMessage().contains("in black list"));
+                    Assertions.assertFalse(detailsWithBypass.contains("is in black list"));
+                    verifiedQueryDisabled = true;
+                    break;
+                }
+            }
+            Assertions.assertTrue(verifiedQueryDisabled,
+                    "Backend was evicted from blacklist before query-disabled assertions completed");
+
+            // 3. Dead backend: still rejected under bypass.
+            be1.setQueryDisabled(false);
+            be1.setAlive(false);
+            bypassCtx.setThreadLocalInfo();
+            Assertions.assertFalse(SimpleScheduler.isAvailable(be1));
+            UserException deadEx = Assertions.assertThrows(UserException.class,
+                    () -> SimpleScheduler.getHost(be1.getId(), singleLocation, singleBeMap, ref));
+            Assertions.assertTrue(deadEx.getMessage().contains("not alive"));
+            Assertions.assertFalse(deadEx.getMessage().contains("in black list"));
+        } finally {
+            be1.setAlive(true);
+            be1.setQueryDisabled(false);
+            Config.disable_backend_black_list = originalDisableBlacklist;
+            ConnectContext.remove();
+        }
     }
 }
