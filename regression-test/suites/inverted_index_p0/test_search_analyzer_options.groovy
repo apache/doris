@@ -25,7 +25,7 @@ suite("test_search_analyzer_options", "p0") {
     // No index uses this analyzer. Recreate it below without rebuilding the table.
     sql "DROP INVERTED INDEX ANALYZER IF EXISTS search_options_query_only"
     sql """CREATE INVERTED INDEX ANALYZER search_options_query_only
-           PROPERTIES ("tokenizer"="keyword", "token_filter"="lowercase")"""
+           PROPERTIES ("tokenizer"="keyword", "token_filter"="lowercase, ")"""
 
     def waitForPolicySync = { String probe ->
         for (int i = 0; ; i++) {
@@ -68,7 +68,7 @@ suite("test_search_analyzer_options", "p0") {
                 INDEX idx_desc_std (description) USING INVERTED PROPERTIES("parser"="standard"),
                 INDEX idx_desc_raw (description) USING INVERTED,
                 INDEX idx_brand (brand) USING INVERTED,
-                INDEX idx_sku (sku) USING INVERTED PROPERTIES(
+                INDEX idx_sku (SKU) USING INVERTED PROPERTIES(
                     "parser"="standard", "lower_case"="false", "char_filter_type"="char_replace",
                     "char_filter_pattern"="x", "char_filter_replacement"="p")
             ) DUPLICATE KEY(id)
@@ -99,6 +99,9 @@ suite("test_search_analyzer_options", "p0") {
         ids("legacy", "name MATCH 'app' USING ANALYZER search_options_edge")
         ids("index_only", """MATCH_ANY(name, 'app', '{"index_analyzer":"search_options_edge"}')""")
         ids("standard", """MATCH(name, 'app', '{"index_analyzer":"standard","search_analyzer":"standard"}')""")
+        // Without index_analyzer, the first tokenized index of the table is used.
+        ids("default_index", """MATCH(name, 'app', '{"search_analyzer":"standard"}')""")
+        ids("default_index_search", """SEARCH('name:app', '{"search_analyzer":"standard"}')""")
         ids("warm", """MATCH(name, 'app', '${edge}')""")
         ids("all", """MATCH_ALL(description, 'mobile software', '{"search_analyzer":"standard"}')""")
         ids("keyword", """MATCH(description, 'mobile software', '${queryOnly}')""")
@@ -149,6 +152,9 @@ suite("test_search_analyzer_options", "p0") {
         // MATCH and SEARCH must score the same single term using the same index statistics.
         for (def query in [["match", "MATCH(name, 'app', '${edge}')"],
                            ["search", "SEARCH('name:app', '${fields}')"],
+                           // Another spelling of the same options is still one predicate.
+                           ["repeated", """SEARCH('name:app', '{"search_analyzer":"standard"}')
+                                           AND SEARCH('name:app', '{"search_analyzer": "standard"}')"""],
                            // The case-sensitive index retains APP, but the query must score app.
                            ["sku", """SEARCH('sku:APP', '{"search_analyzer":"standard"}')"""],
                            ["multi", "SEARCH('name:app OR description:mobile', '${fields}')"]]) {
@@ -229,14 +235,6 @@ suite("test_search_analyzer_options", "p0") {
     quickTest("after_match", policyMatch, true)
     quickTest("after_search", policySearch, true)
 
-    test {
-        sql """SELECT * FROM search_analyzer_products WHERE MATCH(name, 'app', '{"search_analyzer":"standard"}')"""
-        exception "Specify a unique analyzer for this field using index_analyzer"
-    }
-    test {
-        sql """SELECT * FROM search_analyzer_products WHERE SEARCH('name:app', '{"search_analyzer":"standard"}')"""
-        exception "Specify a unique analyzer for this field using index_analyzers"
-    }
     test {
         sql """SELECT * FROM search_analyzer_products WHERE MATCH(brand, 'app', '{"search_analyzer":"standard"}')"""
         exception "No tokenized inverted index"

@@ -136,7 +136,7 @@ class AnalyzerOptionsTest {
         policies.replayCreateIndexPolicy(new IndexPolicy(11, "edge_tok", IndexPolicyTypeEnum.TOKENIZER,
                 ImmutableMap.of("type", "edge_ngram", "min_gram", "1", "max_gram", "10")));
         policies.replayCreateIndexPolicy(new IndexPolicy(12, "edge", IndexPolicyTypeEnum.ANALYZER,
-                ImmutableMap.of("tokenizer", "edge_tok", "token_filter", "lowercase")));
+                ImmutableMap.of("tokenizer", "edge_tok", "token_filter", "lowercase, ")));
         policies.replayCreateIndexPolicy(new IndexPolicy(13, "norm", IndexPolicyTypeEnum.NORMALIZER,
                 ImmutableMap.of("token_filter", "lowercase")));
         TSearchAnalyzer binding = policies.bindSearchAnalyzer("EDGE");
@@ -175,9 +175,14 @@ class AnalyzerOptionsTest {
         TExprNode sole = thrift(ExpressionTranslator.translate(implicit, context));
         Assertions.assertEquals("english", sole.getMatchPredicate().getParserType());
         Assertions.assertEquals("standard", sole.getMatchPredicate().getSearchAnalyzer().getName());
-        table.setIndexes(ImmutableList.of(english, standard, raw));
-        Assertions.assertThrows(AnalysisException.class, () -> ExpressionTranslator.translate(implicit, context));
         MatchAny selected = new MatchAny(ImmutableList.of(slot, query), MatchOptions.parse(BOTH));
+        table.setIndexes(ImmutableList.of(raw, standard, english, index(5, "english")));
+        TExprNode first = thrift(ExpressionTranslator.translate(implicit, context));
+        Assertions.assertEquals(standard.getIndexId(), first.getMatchPredicate().getIndexId());
+        AnalysisException ambiguous = Assertions.assertThrows(AnalysisException.class,
+                () -> ExpressionTranslator.translate(selected, context));
+        Assertions.assertTrue(ambiguous.getMessage().contains("unique analyzer"), ambiguous.getMessage());
+        table.setIndexes(ImmutableList.of(english, standard, raw));
         Match rebuilt = selected.withChildren(ImmutableList.of(slot, query));
         Assertions.assertEquals(selected, rebuilt);
         Assertions.assertTrue(rebuilt.toSql().contains("search_analyzer"));
@@ -219,8 +224,9 @@ class AnalyzerOptionsTest {
         Assertions.assertNotEquals(result, ExpressionTranslator.translate(other, context));
     }
 
+    // An index keeps the column spelling of its own definition.
     private static Index index(long id, String parser) {
-        return new Index(id, "idx_" + parser, ImmutableList.of("name"), IndexType.INVERTED,
+        return new Index(id, "idx_" + parser, ImmutableList.of("NAME"), IndexType.INVERTED,
                 ImmutableMap.of("parser", parser), "");
     }
 

@@ -47,6 +47,7 @@ import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 
@@ -285,6 +286,17 @@ public class RewriteSearchToSlotsTest {
             Assertions.assertEquals(plain, configured, options);
             Assertions.assertEquals(plain.hashCode(), configured.hashCode(), options);
         }
+
+        // A duplicate predicate must be removed whatever the spelling of its analyzer options.
+        List<Object> bound = new ArrayList<>();
+        for (String options : Arrays.asList("{\"search_analyzer\":\"standard\"}",
+                "{\"search_analyzer\": \"standard\"}", "{\"search_analyzer\":\"english\"}")) {
+            bound.add(rewriteMethod.invoke(rewriteRule,
+                    new Search(new StringLiteral("name:alice"), new StringLiteral(options)), scan));
+        }
+        Assertions.assertEquals(bound.get(0), bound.get(1));
+        Assertions.assertEquals(bound.get(0).hashCode(), bound.get(1).hashCode());
+        Assertions.assertNotEquals(bound.get(0), bound.get(2));
     }
 
     @Test

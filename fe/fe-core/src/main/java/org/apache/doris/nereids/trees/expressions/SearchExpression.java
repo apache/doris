@@ -125,14 +125,14 @@ public class SearchExpression extends Expression {
         if (!super.equals(o)) {
             return false;
         }
+        // The plan holds the parsed options, so their JSON spelling does not matter.
         SearchExpression that = (SearchExpression) o;
         return Objects.equals(dslString, that.dslString)
-                && Objects.equals(optionsJson, that.optionsJson)
                 && Objects.equals(qsPlan, that.qsPlan);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), dslString, optionsJson, qsPlan);
+        return Objects.hash(super.hashCode(), dslString, qsPlan);
     }
 }
