@@ -18,6 +18,7 @@
 suite("test_search_analyzer_mv", "p0") {
     sql "SET enable_materialized_view_rewrite = true"
     sql "SET enable_sql_cache = false"
+    sql "SET enable_common_expr_pushdown = true"
     sql "DROP MATERIALIZED VIEW IF EXISTS mv_analyzer_legacy"
     sql "DROP TABLE IF EXISTS mv_analyzer_docs"
     sql """
