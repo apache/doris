@@ -256,7 +256,8 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                     + (analyzer == null ? "" : " for " + option + " '" + analyzer
                             + "'. Specify the analyzer name, not the index name"));
         }
-        if (candidates.size() > 1) {
+        // Without a named analyzer, use the first tokenized index of the table.
+        if (candidates.size() > 1 && analyzer != null) {
             throw new AnalysisException("Multiple tokenized inverted indexes on column '" + column.getName()
                     + "'. Specify a unique analyzer for this field using " + option);
         }

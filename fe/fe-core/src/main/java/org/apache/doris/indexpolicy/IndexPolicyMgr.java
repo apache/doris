@@ -245,6 +245,10 @@ public class IndexPolicyMgr implements Writable, GsonPostProcessable {
         }
         for (String reference : names.split(",")) {
             String name = reference.trim();
+            // CREATE accepts a trailing comma and BE skips the empty name after it.
+            if (name.isEmpty()) {
+                continue;
+            }
             validatePolicyReference(name, type);
             IndexPolicy policy = getPolicyByNameLocked(name);
             components.put(name, policy == null ? 0L : policy.getId());

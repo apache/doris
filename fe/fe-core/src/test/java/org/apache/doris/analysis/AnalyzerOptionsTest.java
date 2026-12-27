@@ -135,7 +135,7 @@ class AnalyzerOptionsTest {
         policies.replayCreateIndexPolicy(new IndexPolicy(11, "edge_tok", IndexPolicyTypeEnum.TOKENIZER,
                 Map.of("type", "edge_ngram", "min_gram", "1", "max_gram", "10")));
         policies.replayCreateIndexPolicy(new IndexPolicy(12, "edge", IndexPolicyTypeEnum.ANALYZER,
-                Map.of("tokenizer", "edge_tok", "token_filter", "lowercase")));
+                Map.of("tokenizer", "edge_tok", "token_filter", "lowercase, ")));
         policies.replayCreateIndexPolicy(new IndexPolicy(13, "norm", IndexPolicyTypeEnum.NORMALIZER,
                 Map.of("token_filter", "lowercase")));
         TSearchAnalyzer binding = policies.bindSearchAnalyzer("EDGE");
@@ -170,9 +170,14 @@ class AnalyzerOptionsTest {
         TExprNode sole = thrift(ExpressionTranslator.translate(implicit, context));
         Assertions.assertEquals("english", sole.getMatchPredicate().getParserType());
         Assertions.assertEquals("standard", sole.getMatchPredicate().getSearchAnalyzer().getName());
-        table.setIndexes(List.of(english, standard, raw));
-        Assertions.assertThrows(AnalysisException.class, () -> ExpressionTranslator.translate(implicit, context));
         MatchAny selected = new MatchAny(List.of(slot, query), MatchOptions.parse(BOTH));
+        table.setIndexes(List.of(raw, standard, english, index(5, "english")));
+        TExprNode first = thrift(ExpressionTranslator.translate(implicit, context));
+        Assertions.assertEquals(standard.getIndexId(), first.getMatchPredicate().getIndexId());
+        AnalysisException ambiguous = Assertions.assertThrows(AnalysisException.class,
+                () -> ExpressionTranslator.translate(selected, context));
+        Assertions.assertTrue(ambiguous.getMessage().contains("unique analyzer"), ambiguous.getMessage());
+        table.setIndexes(List.of(english, standard, raw));
         Match rebuilt = selected.withChildren(List.of(slot, query));
         Assertions.assertEquals(selected, rebuilt);
         Assertions.assertTrue(rebuilt.toSql().contains("search_analyzer"));
