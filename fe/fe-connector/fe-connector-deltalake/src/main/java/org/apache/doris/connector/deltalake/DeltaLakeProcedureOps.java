@@ -37,6 +37,8 @@ import java.util.TreeMap;
 final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
     private static final List<String> PROCEDURES = List.of("optimize", "vacuum", "restore");
     private static final Set<String> RESTORE_ARGUMENTS = Set.of("version", "timestamp");
+    private static final Set<String> VACUUM_ARGUMENTS = Set.of(
+            "retain_hours", "dry_run", "mode", "retention_check_enabled");
     private final DeltaLakeRuntime runtime;
     private final DeltaLakeCatalogProperties properties;
     private final CatalogMetaCache cache;
@@ -70,6 +72,10 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
             return runtime.execute(() -> DeltaRestoreAction.execute(runtime, table, target,
                     () -> cache.invalidateTable(table.getDatabase(), table.getTable())));
         }
+        if (procedure.equals("vacuum")) {
+            VacuumRequest request = vacuumRequest(arguments);
+            return runtime.execute(() -> DeltaVacuumAction.execute(runtime, properties, table, request));
+        }
         if (!arguments.isEmpty()) {
             throw new DorisConnectorException("Unsupported Delta " + name + " arguments: " + arguments.keySet());
         }
@@ -80,6 +86,70 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
             checkMaintenance(procedure, properties, managed, protocolManaged);
             throw new DorisConnectorException("Delta " + procedure + " is not implemented yet");
         });
+    }
+
+    enum VacuumMode {
+        FULL,
+        LITE
+    }
+
+    record VacuumRequest(Double retainHours, boolean dryRun, VacuumMode mode, boolean retentionCheckEnabled) {
+    }
+
+    static VacuumRequest vacuumRequest(Map<String, String> arguments) {
+        Map<String, String> values = normalizeArguments("VACUUM", arguments, VACUUM_ARGUMENTS);
+        Double retainHours = null;
+        if (values.containsKey("retain_hours")) {
+            String raw = values.get("retain_hours");
+            if (raw == null || raw.isBlank()) {
+                throw new DorisConnectorException("Delta VACUUM retain_hours must be a non-negative number");
+            }
+            try {
+                double parsed = Double.parseDouble(raw.trim());
+                if (!Double.isFinite(parsed) || parsed < 0.0 || parsed > (double) (Long.MAX_VALUE / 3_600_000L)) {
+                    throw new DorisConnectorException(
+                            "Delta VACUUM retain_hours must be a finite non-negative number within range: " + raw);
+                }
+                retainHours = parsed;
+            } catch (NumberFormatException e) {
+                throw new DorisConnectorException("Delta VACUUM retain_hours must be a non-negative number: "
+                        + raw, e);
+            }
+        }
+        boolean dryRun = parseStrictBoolean("dry_run", values.get("dry_run"), false);
+        boolean retentionCheck = parseStrictBoolean(
+                "retention_check_enabled", values.get("retention_check_enabled"), true);
+        VacuumMode mode = VacuumMode.FULL;
+        if (values.containsKey("mode")) {
+            String rawMode = values.get("mode");
+            if (rawMode == null) {
+                throw new DorisConnectorException("Delta VACUUM mode must be FULL or LITE");
+            }
+            String normalized = rawMode.trim().toUpperCase(Locale.ROOT);
+            if ("FULL".equals(normalized)) {
+                mode = VacuumMode.FULL;
+            } else if ("LITE".equals(normalized)) {
+                mode = VacuumMode.LITE;
+            } else {
+                throw new DorisConnectorException("Unsupported Delta VACUUM mode: " + rawMode
+                        + " (expected FULL or LITE)");
+            }
+        }
+        return new VacuumRequest(retainHours, dryRun, mode, retentionCheck);
+    }
+
+    private static boolean parseStrictBoolean(String name, String raw, boolean defaultValue) {
+        if (raw == null) {
+            return defaultValue;
+        }
+        String trimmed = raw.trim();
+        if ("true".equalsIgnoreCase(trimmed)) {
+            return true;
+        }
+        if ("false".equalsIgnoreCase(trimmed)) {
+            return false;
+        }
+        throw new DorisConnectorException("Delta VACUUM " + name + " must be 'true' or 'false': " + raw);
     }
 
     static void checkMaintenance(String procedure, DeltaLakeCatalogProperties properties,

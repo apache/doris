@@ -210,7 +210,8 @@ public class ConnectorExecuteAction implements ExecuteAction {
      */
     private ResultSet wrapResult(ConnectorProcedureResult result) {
         List<ConnectorColumn> resultSchema = result.getResultSchema();
-        if (resultSchema == null || resultSchema.isEmpty() || result.getRows().isEmpty()) {
+        if (resultSchema == null || resultSchema.isEmpty()
+                || (result.getRows().isEmpty() && !result.isPreserveEmptyResultSet())) {
             return null;
         }
         List<Column> columns = ConnectorColumnConverter.convertColumns(resultSchema);

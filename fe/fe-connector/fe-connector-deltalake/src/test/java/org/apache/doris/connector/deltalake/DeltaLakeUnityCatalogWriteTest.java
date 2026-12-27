@@ -1267,6 +1267,50 @@ class DeltaLakeUnityCatalogWriteTest {
         }
     }
 
+    @Test
+    void vacuumOnManagedTableGatesByPropertyAndProtectsUnbackfilledStagedCommits() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        Path orphan = warehouse.resolve("table/expired-orphan.parquet");
+        Files.writeString(orphan, "orphan-bytes");
+        Files.setLastModifiedTime(orphan,
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 30L * 24 * 3_600_000L));
+
+        try (var gated = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            appendManaged(gated, 1, false, false);
+            Assertions.assertFalse(Files.exists(logFile(1)));
+            var session = new TestingConnectorSession("v-gated");
+            try (var meta = gated.getMetadata(session)) {
+                var handle = meta.getTableHandle(session, "db", "t").orElseThrow();
+                var err = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> gated.getProcedureOps().execute(session, handle, "vacuum", Map.of(), null, List.of()));
+                Assertions.assertTrue(err.getMessage().contains(DeltaLakeCatalogProperties.MANAGED_MAINTENANCE));
+            }
+            Assertions.assertTrue(Files.exists(orphan));
+        }
+
+        Map<String, String> enabledProps = new HashMap<>(props);
+        enabledProps.put(DeltaLakeCatalogProperties.MANAGED_MAINTENANCE, "true");
+        try (var enabled = new DeltaLakeConnectorProvider().create(enabledProps, new RecordingConnectorContext())) {
+            var session = new TestingConnectorSession("v-enabled");
+            try (var meta = enabled.getMetadata(session)) {
+                var handle = meta.getTableHandle(session, "db", "t").orElseThrow();
+                var dry = enabled.getProcedureOps().execute(
+                        session, handle, "vacuum", Map.of("dry_run", "true"), null, List.of());
+                Assertions.assertEquals(1, dry.getRows().size());
+                Assertions.assertTrue(dry.getRows().get(0).get(0).endsWith("expired-orphan.parquet"));
+
+                var run = enabled.getProcedureOps().execute(
+                        session, handle, "vacuum", Map.of(), null, List.of());
+                Assertions.assertEquals("1", run.getRows().get(0).get(1));
+            }
+            Assertions.assertFalse(Files.exists(orphan));
+            Assertions.assertTrue(Files.exists(
+                    warehouse.resolve("table/part-00000-a-b-c-d-1.c000.snappy.parquet")));
+        }
+    }
+
     private java.nio.file.Path logFile(int version) {
         return warehouse.resolve("table/_delta_log").resolve(String.format("%020d.json", version));
     }

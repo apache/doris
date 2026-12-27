@@ -38,10 +38,26 @@ public final class ConnectorProcedureResult {
 
     private final List<ConnectorColumn> resultSchema;
     private final List<List<String>> rows;
+    private final boolean preserveEmptyResultSet;
 
     public ConnectorProcedureResult(List<ConnectorColumn> resultSchema, List<List<String>> rows) {
+        this(resultSchema, rows, false);
+    }
+
+    private ConnectorProcedureResult(List<ConnectorColumn> resultSchema, List<List<String>> rows,
+            boolean preserveEmptyResultSet) {
         this.resultSchema = Objects.requireNonNull(resultSchema, "resultSchema");
         this.rows = Objects.requireNonNull(rows, "rows");
+        this.preserveEmptyResultSet = preserveEmptyResultSet;
+    }
+
+    /**
+     * Builds an empty (0-row) result that still sends {@code resultSchema} column headers to the client
+     * (e.g. {@code DRY RUN} preview procedures with zero matching items), as opposed to the 2-arg
+     * constructor's legacy {@code (schema, emptyRows)} null-row sentinel used by single-row actions.
+     */
+    public static ConnectorProcedureResult emptyResultSet(List<ConnectorColumn> resultSchema) {
+        return new ConnectorProcedureResult(resultSchema, java.util.Collections.emptyList(), true);
     }
 
     /** The result-column schema (name + type per column). */
@@ -52,5 +68,10 @@ public final class ConnectorProcedureResult {
     /** The result rows; each row's size equals {@link #getResultSchema()} size. */
     public List<List<String>> getRows() {
         return rows;
+    }
+
+    /** Whether an empty {@link #getRows()} list should still be sent as a 0-row {@code ResultSet}. */
+    public boolean isPreserveEmptyResultSet() {
+        return preserveEmptyResultSet;
     }
 }

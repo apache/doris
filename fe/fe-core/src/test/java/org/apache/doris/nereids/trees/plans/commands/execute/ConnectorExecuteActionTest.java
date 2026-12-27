@@ -418,6 +418,26 @@ public class ConnectorExecuteActionTest {
                 "A non-empty schema with zero rows (connector's null-row encoding) wraps to null, like legacy");
     }
 
+    @Test
+    public void executePreservesEmptyResultSetWithColumnsWhenRequested() throws Exception {
+        Fixture f = new Fixture();
+        List<ConnectorColumn> schema = Arrays.asList(
+                new ConnectorColumn("path", ConnectorType.of("STRING"), "p", false, null),
+                new ConnectorColumn("size_bytes", ConnectorType.of("BIGINT"), "s", false, null));
+        Mockito.when(f.procedureOps.execute(Mockito.any(), Mockito.any(), Mockito.anyString(),
+                        Mockito.anyMap(), Mockito.any(), Mockito.anyList()))
+                .thenReturn(ConnectorProcedureResult.emptyResultSet(schema));
+
+        ConnectorExecuteAction action = new ConnectorExecuteAction("vacuum",
+                f.props, Optional.empty(), Optional.empty(), f.table);
+        ResultSet rs = action.execute(f.table);
+        Assertions.assertNotNull(rs);
+        Assertions.assertEquals(2, rs.getMetaData().getColumnCount());
+        Assertions.assertEquals("path", rs.getMetaData().getColumns().get(0).getName());
+        Assertions.assertEquals("size_bytes", rs.getMetaData().getColumns().get(1).getName());
+        Assertions.assertTrue(rs.getResultRows().isEmpty());
+    }
+
     // -------- validate(): engine keeps the ALTER privilege check --------
 
     @Test

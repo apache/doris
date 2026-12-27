@@ -178,6 +178,13 @@ final class DeltaKernelCompat {
             .add("deletionVector", DeletionVectorDescriptor.READ_SCHEMA);
     private static final StructType REFERENCES = new StructType().add("add", FILE_REFERENCE)
             .add("remove", FILE_REFERENCE).add("cdc", new StructType().add("path", StringType.STRING));
+    private static final StructType VACUUM_REMOVE = FILE_REFERENCE.add("deletionTimestamp", LongType.LONG);
+    private static final StructType VACUUM_REFERENCES = new StructType().add("add", FILE_REFERENCE)
+            .add("remove", VACUUM_REMOVE).add("cdc", new StructType().add("path", StringType.STRING));
+    private static final StructType LITE_VACUUM_REFERENCES = new StructType().add("remove", FILE_REFERENCE)
+            .add("cdc", new StructType().add("path", StringType.STRING));
+    private static final StructType VACUUM_CDC_REFERENCES = new StructType()
+            .add("cdc", new StructType().add("path", StringType.STRING));
     private static final Logger LOG = LogManager.getLogger(DeltaKernelCompat.class);
     static final String ENGINE_INFO = "Apache Doris";
     private static final String GLOBAL_ROW_ID_PREFIX = "__DORIS_GLOBAL_ROWID_COL__";
@@ -2209,5 +2216,209 @@ final class DeltaKernelCompat {
         return protocol.getImplicitlyAndExplicitlySupportedReaderWriterFeatures().stream()
                 .filter(feature -> feature.minReaderVersion() > 0)
                 .map(TableFeature::featureName).collect(Collectors.toSet());
+    }
+
+    record VacuumReferences(Set<String> actionPaths, Set<String> diskVectorPaths,
+            OptionalLong latestVersionOutsideRetention, OptionalLong earliestAvailableVersion) {
+    }
+
+    static boolean icebergUniformEnabled(Snapshot snapshot) {
+        String formats = snapshot.getTableProperties().get("delta.universalFormat.enabledFormats");
+        if (formats == null || formats.isBlank()) {
+            return false;
+        }
+        for (String part : formats.split(",")) {
+            if ("iceberg".equalsIgnoreCase(part.trim())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    static Set<String> partitionDirPrefixes(Snapshot snapshot) {
+        Set<String> prefixes = new HashSet<>();
+        boolean mapped = hasColumnMapping(snapshot);
+        for (StructField field : DeltaLakePartitionValues.fields(snapshot)) {
+            addPartitionPrefix(prefixes, field.getName());
+            if (mapped) {
+                addPartitionPrefix(prefixes, ColumnMapping.getPhysicalName(field));
+            }
+        }
+        return Set.copyOf(prefixes);
+    }
+
+    private static void addPartitionPrefix(Set<String> prefixes, String columnName) {
+        prefixes.add(columnName + "=");
+        prefixes.add(appendPath(columnName) + "=");
+    }
+
+    static VacuumReferences collectVacuumReferences(DeltaLakeRuntime runtime, DeltaLakeTableHandle table,
+            Engine engine, Snapshot latest, String tablePath, long cutoffMillis,
+            List<FileStatus> extraStagedLogFiles) throws IOException {
+        Set<String> actionPaths = new HashSet<>();
+        Set<String> diskVectors = new HashSet<>();
+        try (CreateCheckpointIterator batches = new CreateCheckpointIterator(
+                engine, latest.getLogSegment(), Long.MIN_VALUE)) {
+            while (batches.hasNext()) {
+                FilteredColumnarBatch batch = batches.next();
+                StructType schema = batch.getData().getSchema();
+                int add = schema.indexOf("add");
+                int remove = schema.indexOf("remove");
+                try (CloseableIterator<Row> rows = batch.getRows()) {
+                    while (rows.hasNext()) {
+                        Row row = rows.next();
+                        if (!row.isNullAt(add)) {
+                            recordVacuumFileAction(tablePath, row.getStruct(add), actionPaths, diskVectors);
+                        } else if (!row.isNullAt(remove)) {
+                            Row rem = row.getStruct(remove);
+                            int tsOrdinal = rem.getSchema().indexOf("deletionTimestamp");
+                            if (rem.isNullAt(tsOrdinal) || rem.getLong(tsOrdinal) >= cutoffMillis) {
+                                recordVacuumFileAction(tablePath, rem, actionPaths, diskVectors);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        OptionalLong earliestOpt = earliestHistoryVersion(engine, latest);
+        OptionalLong latestOutside = OptionalLong.empty();
+        if (earliestOpt.isPresent() && earliestOpt.getAsLong() <= latest.getVersion()) {
+            long first = earliestOpt.getAsLong();
+            List<FileStatus> deltaFiles = table.commitRange(runtime, engine, first, latest.getVersion())
+                    .getDeltaFiles();
+            long expected = first;
+            for (FileStatus file : deltaFiles) {
+                if (commitVersion(file) != expected++) {
+                    throw new IOException("Incomplete Delta commit history while planning VACUUM at version "
+                            + (expected - 1));
+                }
+            }
+            if (expected != latest.getVersion() + 1) {
+                throw new IOException("Incomplete Delta commit history through version " + latest.getVersion());
+            }
+            DeltaLakeCdfLog log = new DeltaLakeCdfLog(engine, deltaFiles, latest);
+            int retainedStart = log.firstIndexAtOrAfter(cutoffMillis);
+            if (retainedStart > 0) {
+                latestOutside = OptionalLong.of(log.versionAt(retainedStart - 1));
+            }
+            for (int i = retainedStart; i < log.size(); i++) {
+                readVacuumCommitReferences(engine, tablePath, log.fileAt(i), cutoffMillis, false,
+                        actionPaths, diskVectors);
+            }
+            // Always protect CDC files produced by the latest commit even when retain_hours = 0
+            // puts cutoffMillis past latest's commit timestamp, without shielding expired tombstones.
+            if (log.size() > 0 && retainedStart >= log.size()) {
+                readVacuumCommitCdcReferences(engine, log.fileAt(log.size() - 1), actionPaths);
+            }
+        }
+        for (FileStatus staged : extraStagedLogFiles) {
+            readVacuumCommitReferences(engine, tablePath, staged, cutoffMillis, true, actionPaths, diskVectors);
+        }
+        return new VacuumReferences(actionPaths, diskVectors, latestOutside, earliestOpt);
+    }
+
+    private static void readVacuumCommitCdcReferences(Engine engine, FileStatus logFile, Set<String> actionPaths)
+            throws IOException {
+        try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler()
+                .readJsonFiles(singleLogFile(logFile), VACUUM_CDC_REFERENCES, Optional.empty())) {
+            while (batches.hasNext()) {
+                try (CloseableIterator<Row> rows = batches.next().getRows()) {
+                    while (rows.hasNext()) {
+                        Row row = rows.next();
+                        if (!row.isNullAt(0)) {
+                            Row cdc = row.getStruct(0);
+                            if (!cdc.isNullAt(0)) {
+                                actionPaths.add(cdc.getString(0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void readVacuumCommitReferences(Engine engine, String tablePath, FileStatus logFile,
+            long cutoffMillis, boolean protectAllRemovals, Set<String> actionPaths, Set<String> diskVectors)
+            throws IOException {
+        try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler()
+                .readJsonFiles(singleLogFile(logFile), VACUUM_REFERENCES, Optional.empty())) {
+            while (batches.hasNext()) {
+                try (CloseableIterator<Row> rows = batches.next().getRows()) {
+                    while (rows.hasNext()) {
+                        Row row = rows.next();
+                        if (!row.isNullAt(0)) {
+                            recordVacuumFileAction(tablePath, row.getStruct(0), actionPaths, diskVectors);
+                        }
+                        if (!row.isNullAt(1)) {
+                            Row rem = row.getStruct(1);
+                            if (protectAllRemovals || rem.isNullAt(2) || rem.getLong(2) >= cutoffMillis) {
+                                recordVacuumFileAction(tablePath, rem, actionPaths, diskVectors);
+                            }
+                        }
+                        if (!row.isNullAt(2)) {
+                            Row cdc = row.getStruct(2);
+                            if (!cdc.isNullAt(0)) {
+                                actionPaths.add(cdc.getString(0));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    static void collectLiteVacuumCandidates(DeltaLakeRuntime runtime, DeltaLakeTableHandle table,
+            Engine engine, String tablePath, long startVersion, long endVersion,
+            Set<String> candidateActionPaths, Set<String> candidateDiskVectors) throws IOException {
+        List<FileStatus> files = table.commitRange(runtime, engine, startVersion, endVersion).getDeltaFiles();
+        long expected = startVersion;
+        for (FileStatus file : files) {
+            if (commitVersion(file) != expected++) {
+                throw new DorisConnectorException("Delta VACUUM LITE cannot run because commit logs in ["
+                        + startVersion + ", " + endVersion + "] are incomplete; run VACUUM with \"mode\" = \"FULL\"");
+            }
+        }
+        if (expected != endVersion + 1) {
+            throw new DorisConnectorException("Delta VACUUM LITE cannot run because commit logs through version "
+                    + endVersion + " are incomplete; run VACUUM with \"mode\" = \"FULL\"");
+        }
+        for (FileStatus file : files) {
+            try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler()
+                    .readJsonFiles(singleLogFile(file), LITE_VACUUM_REFERENCES, Optional.empty())) {
+                while (batches.hasNext()) {
+                    try (CloseableIterator<Row> rows = batches.next().getRows()) {
+                        while (rows.hasNext()) {
+                            Row row = rows.next();
+                            if (!row.isNullAt(0)) {
+                                recordVacuumFileAction(tablePath, row.getStruct(0),
+                                        candidateActionPaths, candidateDiskVectors);
+                            }
+                            if (!row.isNullAt(1)) {
+                                Row cdc = row.getStruct(1);
+                                if (!cdc.isNullAt(0)) {
+                                    candidateActionPaths.add(cdc.getString(0));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private static void recordVacuumFileAction(String tablePath, Row action,
+            Set<String> actionPaths, Set<String> diskVectors) {
+        StructType schema = action.getSchema();
+        int pathOrdinal = schema.indexOf("path");
+        if (pathOrdinal >= 0 && !action.isNullAt(pathOrdinal)) {
+            actionPaths.add(action.getString(pathOrdinal));
+        }
+        int dvOrdinal = schema.indexOf("deletionVector");
+        if (dvOrdinal >= 0 && !action.isNullAt(dvOrdinal)) {
+            DeletionVectorDescriptor dv = DeletionVectorDescriptor.fromRow(action.getStruct(dvOrdinal));
+            if (!dv.isInline()) {
+                diskVectors.add(dv.getAbsolutePath(tablePath));
+            }
+        }
     }
 }

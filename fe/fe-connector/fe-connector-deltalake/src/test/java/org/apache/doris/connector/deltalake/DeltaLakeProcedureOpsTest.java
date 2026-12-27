@@ -61,24 +61,74 @@ class DeltaLakeProcedureOpsTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
-    void dispatchAndScope() {
-        DeltaLakeTableHandle table = new DeltaLakeTableHandle("db", "t", create());
-        var ops = new DeltaLakeProcedureOps(runtime,
-                DeltaLakeCatalogProperties.of(Map.of("warehouse", location)), null);
-        Assertions.assertEquals(ProcedureExecutionMode.SINGLE_CALL, ops.getExecutionMode("RESTORE"));
-        for (String name : List.of("VaCuUm", "OPTIMIZE")) {
-            Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
-                    () -> ops.execute(null, table, name, Map.of(), null, List.of())).getMessage()
-                    .contains("not implemented"));
+    void validatesVacuumArguments() {
+        var defaults = DeltaLakeProcedureOps.vacuumRequest(Map.of());
+        Assertions.assertNull(defaults.retainHours());
+        Assertions.assertFalse(defaults.dryRun());
+        Assertions.assertEquals(DeltaLakeProcedureOps.VacuumMode.FULL, defaults.mode());
+        Assertions.assertTrue(defaults.retentionCheckEnabled());
+
+        var custom = DeltaLakeProcedureOps.vacuumRequest(Map.of(
+                "ReTaIn_HoUrS", "0.5", "DrY_RuN", "TrUe", "MoDe", "lItE", "ReTeNtIoN_ChEcK_EnAbLeD", "FaLsE"));
+        Assertions.assertEquals(0.5, custom.retainHours());
+        Assertions.assertTrue(custom.dryRun());
+        Assertions.assertEquals(DeltaLakeProcedureOps.VacuumMode.LITE, custom.mode());
+        Assertions.assertFalse(custom.retentionCheckEnabled());
+
+        var kebab = DeltaLakeProcedureOps.vacuumRequest(Map.of(
+                "retain-hours", "24", "DRY-RUN", "true", "retention-check-enabled", "false"));
+        Assertions.assertEquals(24.0, kebab.retainHours());
+        Assertions.assertTrue(kebab.dryRun());
+        Assertions.assertFalse(kebab.retentionCheckEnabled());
+
+        for (Map<String, String> bad : List.of(
+                Map.of("bad", "1"),
+                Map.of("retain_hours", "1", "RETAIN_HOURS", "2"),
+                Map.of("dry_run", "true", "dry-run", "true"),
+                Map.of("retain-hours", "1", "retain_hours", "1"),
+                Map.of("retention-check_enabled", "false"),
+                Map.of("retain_hours", ""),
+                Map.of("retain_hours", "-0.1"),
+                Map.of("retain_hours", "NaN"),
+                Map.of("retain_hours", "Infinity"),
+                Map.of("retain_hours", "abc"),
+                Map.of("dry_run", "1"),
+                Map.of("retention_check_enabled", "yes"),
+                Map.of("mode", "fast"))) {
             Assertions.assertThrows(DorisConnectorException.class,
-                    () -> ops.execute(null, table, name, Map.of("bad", "1"), null, List.of()));
+                    () -> DeltaLakeProcedureOps.vacuumRequest(bad), bad.toString());
         }
-        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
-                () -> ops.execute(null, table, "bad", Map.of(), null, List.of())).getMessage().contains("Unknown"));
+    }
+
+    @Test
+    void dispatchAndScope() {
+        table = warehouse.resolve("db/t");
+        location = table.toUri().toString();
+        DeltaLakeTableHandle handle = new DeltaLakeTableHandle("db", "t", create());
+        var ops = new DeltaLakeProcedureOps(runtime,
+                DeltaLakeCatalogProperties.of(Map.of("warehouse", warehouse.toString())), null);
+        Assertions.assertEquals(ProcedureExecutionMode.SINGLE_CALL, ops.getExecutionMode("RESTORE"));
+        Assertions.assertEquals(ProcedureExecutionMode.SINGLE_CALL, ops.getExecutionMode("VACUUM"));
+        var vacuumResult = ops.execute(null, handle, "VaCuUm", Map.of(), null, List.of());
+        Assertions.assertEquals(1, vacuumResult.getRows().size());
+        Assertions.assertEquals("0", vacuumResult.getRows().get(0).get(1));
         Assertions.assertThrows(DorisConnectorException.class,
-                () -> ops.execute(null, table, "restore", Map.of("version", "0"), null, List.of("p")));
+                () -> ops.execute(null, handle, "VaCuUm", Map.of("bad", "1"), null, List.of()));
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.execute(null, handle, "OPTIMIZE", Map.of(), null, List.of())).getMessage()
+                .contains("not implemented"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.execute(null, handle, "OPTIMIZE", Map.of("bad", "1"), null, List.of()));
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.execute(null, handle, "bad", Map.of(), null, List.of())).getMessage().contains("Unknown"));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.execute(null, handle, "restore", Map.of("version", "0"), null, List.of("p")));
+        Assertions.assertThrows(DorisConnectorException.class,
+                () -> ops.execute(null, handle, "vacuum", Map.of(), null, List.of("p")));
         Assertions.assertThrows(DorisConnectorException.class, () -> ops.execute(null,
-                table.asSystemTable(DeltaLakeTableKind.HISTORY), "restore", Map.of("version", "0"), null, List.of()));
+                handle.asSystemTable(DeltaLakeTableKind.HISTORY), "restore", Map.of("version", "0"), null, List.of()));
+        Assertions.assertThrows(DorisConnectorException.class, () -> ops.execute(null,
+                handle.asSystemTable(DeltaLakeTableKind.HISTORY), "vacuum", Map.of(), null, List.of()));
     }
 
     @Test

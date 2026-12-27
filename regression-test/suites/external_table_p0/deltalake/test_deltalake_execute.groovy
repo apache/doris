@@ -25,7 +25,11 @@ suite("test_deltalake_execute", "p0,external,deltalake,external_docker") {
     sql "create table maintenance (id int)"
     [
         'bad()': 'Unknown Delta Lake procedure',
-        'VaCuUm()': 'not implemented',
+        'vacuum("bad"="1")': 'Unknown Delta VACUUM argument',
+        'vacuum("retain_hours"="24")': '168-hour safety threshold',
+        'vacuum("mode"="invalid")': 'Unsupported Delta VACUUM mode',
+        'vacuum() partition (p)': 'does not support PARTITION',
+        'vacuum() where id=1': 'WHERE condition is not supported',
         'optimize("invalid"="1")': 'Unsupported Delta',
         'restore()': 'exactly one',
         'restore("version"="0","timestamp"="1")': 'exactly one',
