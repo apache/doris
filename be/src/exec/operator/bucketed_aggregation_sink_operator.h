@@ -51,14 +51,19 @@ private:
     friend class BucketedAggSinkOperatorX;
 
     bool _can_defer() const;
+    bool _supports_integer_runs() const;
+    bool _try_integer_runs(const ColumnRawPtrs& keys, uint32_t rows, std::vector<uint32_t>& starts);
+    Status _aggregate_integer_runs(Block* block, ColumnRawPtrs& key_columns,
+                                   const std::vector<uint32_t>& starts);
     Status _defer_rows(Block* block, ColumnRawPtrs& keys, uint32_t rows);
     Status _append_deferred(Block* block, ColumnRawPtrs& keys, uint32_t rows);
     Status _execute_with_serialized_key(Block* block);
     template <typename Method, typename Creator, typename NullCreator>
-    void _probe_bucket(int b, Method& agg_method, typename Method::State& state, Creator& creator,
-                       NullCreator& creator_for_null_key, AggregateDataPtr* places);
+    void _probe_in_input_order(uint32_t num_rows, Method& agg_method, typename Method::State& state,
+                               Creator& creator, NullCreator& creator_for_null_key,
+                               AggregateDataPtr* places, const uint32_t* starts);
     void _emplace_into_hash_table(AggregateDataPtr* places, ColumnRawPtrs& key_columns,
-                                  uint32_t num_rows);
+                                  uint32_t num_rows, const uint32_t* starts = nullptr);
     Status _create_agg_status(AggregateDataPtr data);
     Status _destroy_agg_status(AggregateDataPtr data);
     Status _init_hash_method(const VExprContextSPtrs& probe_exprs);
@@ -89,6 +94,8 @@ private:
     std::vector<BucketFreezePolicy> _freeze;
     uint32_t _block_misses = 0;
     bool _budget_reached = false;
+    bool _integer_runs_eligible = false;
+    IntegerRunSamplingPolicy _run_sampling;
     RuntimeProfile::Counter* _frozen_buckets = nullptr;
     RuntimeProfile::Counter* _bypassed_buckets = nullptr;
     RuntimeProfile::Counter* _probe_hits = nullptr;

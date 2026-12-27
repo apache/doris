@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <limits>
 #include <memory>
 #include <string>
@@ -61,6 +62,11 @@ Status BucketedAggSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& 
     _partition_timer = ADD_TIMER(Base::custom_profile(), "PartitionTime");
     _hash_table_input_counter =
             ADD_COUNTER(Base::custom_profile(), "HashTableInputCount", TUnit::UNIT);
+    for (const auto* name :
+         {"KeySamplePairs", "KeySampleChanges", "KeyRunRows", "KeyRuns", "KeySingleRunRows",
+          "KeyRunDeferredRows", "KeyRunSkipped", "KeyRunRetries", "KeyRunResumes"}) {
+        ADD_COUNTER(custom_profile(), name, TUnit::UNIT);
+    }
     _memory_usage_arena = ADD_COUNTER(custom_profile(), "MemoryUsageArena", TUnit::BYTES);
 
     return Status::OK();
@@ -132,6 +138,9 @@ Status BucketedAggSinkLocalState::open(RuntimeState* state) {
     for (auto& evaluator : p._aggregate_evaluators) {
         _aggregate_evaluators.push_back(evaluator->clone(state, p._pool));
     }
+
+    // The cloned expression and aggregate types are fixed for the lifetime of this sink.
+    _integer_runs_eligible = _supports_integer_runs();
 
     // Set up _bucket_agg_data as pointers into this instance's bucket hash tables.
     _bucket_agg_data.resize(_num_buckets);
@@ -331,6 +340,150 @@ Status BucketedAggSinkLocalState::_append_deferred(Block* block, ColumnRawPtrs& 
     return Status::OK();
 }
 
+// The sample only selects a strategy. Even if it misses every boundary,
+// compare all columns exactly before changing any hash table.
+static bool collect_integer_runs(const ColumnRawPtrs& keys, uint32_t rows,
+                                 std::vector<uint32_t>& starts, RuntimeProfile* profile) {
+    constexpr uint32_t samples = IntegerRunSamplingPolicy::SAMPLE_PAIRS;
+    constexpr uint32_t min_run = 32;
+    DCHECK_GT(rows, samples);
+    auto changed = [&](uint32_t i) {
+        return std::ranges::any_of(
+                keys, [i](const auto* key) { return key->compare_at(i, i - 1, *key, 1) != 0; });
+    };
+    uint32_t changes = 0;
+    for (uint32_t i = 0; i < samples; ++i) {
+        changes +=
+                changed(1 + static_cast<uint32_t>(static_cast<uint64_t>(i) * (rows - 1) / samples));
+    }
+    COUNTER_UPDATE(profile->get_counter("KeySamplePairs"), samples);
+    COUNTER_UPDATE(profile->get_counter("KeySampleChanges"), changes);
+    if (changes > samples / min_run) {
+        return false;
+    }
+
+    starts.push_back(0);
+    uint32_t i = 1;
+    // A 32-byte equality test compares adjacent Int32 keys in groups of eight.
+    // It covers every gap, including the one immediately after a run boundary.
+    const auto* ints = keys.size() == 1 ? check_and_get_column<ColumnInt32>(*keys[0]) : nullptr;
+    while (i < rows) {
+        if (ints && rows - i >= 8 &&
+            std::memcmp(ints->get_data().data() + i - 1, ints->get_data().data() + i,
+                        8 * sizeof(Int32)) == 0) {
+            i += 8;
+            continue;
+        }
+        if (changed(i)) {
+            if (starts.size() >= rows / min_run) {
+                return false;
+            }
+            starts.push_back(i);
+        }
+        ++i;
+    }
+    starts.push_back(rows);
+    return true;
+}
+
+bool BucketedAggSinkLocalState::_supports_integer_runs() const {
+    return std::ranges::all_of(_probe_expr_ctxs,
+                               [](const auto& ctx) {
+                                   const auto& type = ctx->root()->data_type();
+                                   const auto t = type->get_primitive_type();
+                                   return !type->is_nullable() &&
+                                          (t == TYPE_TINYINT || t == TYPE_SMALLINT ||
+                                           t == TYPE_INT || t == TYPE_BIGINT || t == TYPE_LARGEINT);
+                               }) &&
+           std::ranges::all_of(_aggregate_evaluators, [](const auto* eval) {
+               const auto name = eval->get_name();
+               return !eval->is_merge() && eval->is_trivial() &&
+                      (name == "count" || name == "sum" || name == "avg");
+           });
+}
+
+bool BucketedAggSinkLocalState::_try_integer_runs(const ColumnRawPtrs& keys, uint32_t rows,
+                                                  std::vector<uint32_t>& starts) {
+    using Action = IntegerRunSamplingPolicy::Action;
+    const auto action = _run_sampling.next(rows);
+    if (action == Action::IGNORE) {
+        return false;
+    }
+    if (action == Action::SKIP) {
+        COUNTER_UPDATE(custom_profile()->get_counter("KeyRunSkipped"), 1);
+        return false;
+    }
+    const bool accepted = collect_integer_runs(keys, rows, starts, custom_profile());
+    _run_sampling.observe(accepted);
+    if (action == Action::RETRY) {
+        COUNTER_UPDATE(custom_profile()->get_counter("KeyRunRetries"), 1);
+        if (accepted) {
+            COUNTER_UPDATE(custom_profile()->get_counter("KeyRunResumes"), 1);
+        }
+    }
+    return accepted;
+}
+
+Status BucketedAggSinkLocalState::_aggregate_integer_runs(Block* block, ColumnRawPtrs& key_columns,
+                                                          const std::vector<uint32_t>& starts) {
+    const auto rows = starts.back();
+    auto& shared_state = *Base::_shared_state;
+    auto& p = Base::_parent->template cast<BucketedAggSinkOperatorX>();
+    const auto runs = static_cast<uint32_t>(starts.size() - 1);
+    COUNTER_UPDATE(custom_profile()->get_counter("KeyRuns"), runs);
+    COUNTER_UPDATE(custom_profile()->get_counter("KeyRunRows"), rows);
+    if (runs == 1) {
+        COUNTER_UPDATE(custom_profile()->get_counter("KeySingleRunRows"), rows);
+    }
+    // Use the existing key packer and bucket mapping on just the run heads.
+    MutableColumns heads;
+    ColumnRawPtrs compact;
+    for (const auto* key : key_columns) {
+        auto col = key->clone_empty();
+        col->insert_indices_from(*key, starts.data(), starts.data() + runs);
+        compact.push_back(col.get());
+        heads.emplace_back(std::move(col));
+    }
+    _block_misses = 0;
+    if (!shared_state.use_simple_count) {
+        _places.resize(runs);
+        std::fill_n(_places.data(), runs, nullptr);
+    }
+    _emplace_into_hash_table(_places.data(), compact, runs, starts.data());
+    const auto missed_runs = _block_misses;
+    if (missed_runs) {
+        SCOPED_TIMER(_defer_timer);
+        _block_misses = 0;
+        // Expand only misses back to original row numbers. For [A,A,B,B,B]
+        // a deferred head 1 means rows [2,5), not input row 1.
+        for (int b = 0; b < _num_buckets; ++b) {
+            auto& indices = _bucket_row_indices[b];
+            if (indices.empty()) {
+                continue;
+            }
+            DorisVector<uint32_t> expanded;
+            for (auto r : indices) {
+                for (uint32_t j = starts[r]; j < starts[r + 1]; ++j) {
+                    expanded.push_back(j);
+                }
+            }
+            indices.swap(expanded);
+            _block_misses += indices.size();
+        }
+        COUNTER_UPDATE(custom_profile()->get_counter("KeyRunDeferredRows"), _block_misses);
+        RETURN_IF_ERROR(_append_deferred(block, key_columns, _block_misses));
+    }
+    // The regular emplace routine already counted the accepted heads.
+    COUNTER_UPDATE(_hash_table_input_counter, (rows - _block_misses) - (runs - missed_runs));
+    if (!shared_state.use_simple_count && missed_runs < runs) {
+        for (size_t i = 0; i < _aggregate_evaluators.size(); ++i) {
+            RETURN_IF_ERROR(_aggregate_evaluators[i]->execute_run_add(
+                    block, p._offsets_of_aggregate_states[i], _places.data(), starts, *_arena));
+        }
+    }
+    return Status::OK();
+}
+
 Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
     SCOPED_TIMER(_build_timer);
     DCHECK(!_probe_expr_ctxs.empty());
@@ -364,6 +517,10 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
         if (_policy.deferring()) {
             return Status::OK();
         }
+    }
+    std::vector<uint32_t> starts;
+    if (_integer_runs_eligible && _try_integer_runs(key_columns, rows, starts)) {
+        return _aggregate_integer_runs(block, key_columns, starts);
     }
     // Inline COUNT updates mapped counters and never reads the places array.
     if (!shared_state.use_simple_count && _places.size() < rows) {
@@ -401,65 +558,74 @@ Status BucketedAggSinkLocalState::_execute_with_serialized_key(Block* block) {
 }
 
 template <typename Method, typename Creator, typename NullCreator>
-void BucketedAggSinkLocalState::_probe_bucket(int b, Method& agg_method,
-                                              typename Method::State& state, Creator& creator,
-                                              NullCreator& creator_for_null_key,
-                                              AggregateDataPtr* places) {
-    auto& indices = _bucket_row_indices[b];
-    auto& bucket_ht = *std::get<Method>(_bucket_agg_data[b]->method_variant).hash_table;
+void BucketedAggSinkLocalState::_probe_in_input_order(uint32_t num_rows, Method& method,
+                                                      typename Method::State& state,
+                                                      Creator& creator, NullCreator& null_creator,
+                                                      AggregateDataPtr* places,
+                                                      const uint32_t* starts) {
     const bool use_simple_count = _shared_state->use_simple_count;
     const auto limit = Base::_parent->template cast<BucketedAggSinkOperatorX>()._freeze_threshold;
-    auto& policy = _freeze[b];
-    if (policy.bypass()) {
-        _block_misses += indices.size();
-        return;
+    std::array<typename Method::HashMapType*, BUCKETED_AGG_NUM_BUCKETS> tables {};
+    std::array<uint32_t, BUCKETED_AGG_NUM_BUCKETS> probes {};
+    for (int b = 0; b < _num_buckets; ++b) {
+        tables[b] = std::get<Method>(_bucket_agg_data[b]->method_variant).hash_table.get();
+        _bucket_row_indices[b].clear();
     }
-    size_t misses = 0;
-    size_t probes = 0;
-    for (const auto row : indices) {
-        const auto& key = agg_method.keys[row];
-        const auto hash = agg_method.hash_values[row];
-        if (policy.should_freeze(bucket_ht.size(), limit, _budget_reached)) {
+    // A bucket sees the same subsequence of rows as before. Save only deferred rows,
+    // in bucket order, for the existing column gather and COUNT run encoding.
+    for (uint32_t row = 0; row < num_rows; ++row) {
+        const auto hash = method.hash_values[row];
+        const auto b = BucketedAggSharedState::bucket_index(hash, _num_buckets);
+        auto& policy = _freeze[b];
+        if (policy.bypass()) {
+            _bucket_row_indices[b].push_back(row);
+            continue;
+        }
+        auto& table = *tables[b];
+        if (policy.should_freeze(table.size(), limit, _budget_reached)) {
             policy.freeze();
             COUNTER_UPDATE(_frozen_buckets, 1);
         }
+        auto& key = method.keys[row];
         AggregateDataPtr* mapped;
         if (policy.frozen()) {
-            ++probes;
-            auto* found = bucket_ht.find(key, hash);
+            ++probes[b];
+            auto* found = table.find(key, hash);
             if (!found) {
-                // Compact misses into the consumed prefix.
-                indices[misses++] = row;
+                _bucket_row_indices[b].push_back(row);
                 continue;
             }
             mapped = &found->second;
         } else {
-            mapped = state.lazy_emplace_key(bucket_ht, row, agg_method.keys[row], hash, creator,
-                                            creator_for_null_key);
+            mapped = state.lazy_emplace_key(table, row, key, hash, creator, null_creator);
         }
         if (use_simple_count) {
-            ++reinterpret_cast<UInt64&>(*mapped);
+            reinterpret_cast<UInt64&>(*mapped) += starts ? starts[row + 1] - starts[row] : 1;
         } else {
             places[row] = *mapped;
         }
     }
-    indices.resize(misses);
-    _block_misses += misses;
-    if (probes) {
-        COUNTER_UPDATE(_probe_rows, probes);
-        COUNTER_UPDATE(_probe_hits, probes - misses);
-        if (policy.observe_probes(probes, probes - misses, _num_buckets)) {
-            COUNTER_UPDATE(_bypassed_buckets, 1);
+    // Decide bypass only at the block boundary. Bypassed rows are not probes.
+    for (int b = 0; b < _num_buckets; ++b) {
+        const auto misses = _bucket_row_indices[b].size();
+        _block_misses += misses;
+        if (probes[b]) {
+            const auto hits = probes[b] - misses;
+            COUNTER_UPDATE(_probe_rows, probes[b]);
+            COUNTER_UPDATE(_probe_hits, hits);
+            if (_freeze[b].observe_probes(probes[b], hits, _num_buckets)) {
+                COUNTER_UPDATE(_bypassed_buckets, 1);
+            }
         }
     }
 }
 
-// Keep the input string bytes in scan order while routing each probe to its usual bucket.
+// Keep keys in input order while routing each probe to its usual bucket.
 template <typename Method, typename Creator, typename NullCreator, typename ResultHandler>
-static void emplace_strings_in_input_order(const std::vector<BucketedAggDataVariants*>& buckets,
-                                           Method& method, typename Method::State& state,
-                                           uint32_t num_rows, Creator& creator,
-                                           NullCreator& null_creator, ResultHandler& on_mapped) {
+static void emplace_in_input_order(const std::vector<BucketedAggDataVariants*>& buckets,
+                                   Method& method, typename Method::State& state, uint32_t num_rows,
+                                   Creator& creator, NullCreator& null_creator,
+                                   ResultHandler& on_mapped) {
     // Resolve the variant once per bucket. The table object stays put when its slots grow.
     const auto num_buckets = static_cast<int>(buckets.size());
     DCHECK_LE(num_buckets, BUCKETED_AGG_NUM_BUCKETS);
@@ -485,7 +651,8 @@ static void emplace_strings_in_input_order(const std::vector<BucketedAggDataVari
 
 void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* places,
                                                          ColumnRawPtrs& key_columns,
-                                                         uint32_t num_rows) {
+                                                         uint32_t num_rows,
+                                                         const uint32_t* starts) {
     auto& p = Base::_parent->template cast<BucketedAggSinkOperatorX>();
 
     // Use bucket 0's method to compute keys and hash values for all rows.
@@ -542,7 +709,8 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
 
                               auto on_mapped = [&](uint32_t row, auto& mapped) {
                                   if (use_simple_count) {
-                                      ++reinterpret_cast<UInt64&>(mapped);
+                                      reinterpret_cast<UInt64&>(mapped) +=
+                                              starts ? starts[row + 1] - starts[row] : 1;
                                   } else {
                                       places[row] = mapped;
                                   }
@@ -556,11 +724,30 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                                   return;
                               }
 
-                              if constexpr (std::is_same_v<typename HashMethodType::Key,
-                                                           BucketedStringKey>) {
-                                  emplace_strings_in_input_order(_bucket_agg_data, agg_method,
-                                                                 state, num_rows, creator,
-                                                                 creator_for_null_key, on_mapped);
+                              if constexpr (std::is_same_v<typename HashMethodType::HashMapType,
+                                                           AggData<typename HashMethodType::Key>>) {
+                                  if (!_freeze.empty()) {
+                                      _probe_in_input_order(num_rows, agg_method, state, creator,
+                                                            creator_for_null_key, places, starts);
+                                      COUNTER_UPDATE(_hash_table_input_counter,
+                                                     num_rows - _block_misses);
+                                      return;
+                                  }
+                              }
+
+                              const bool integer_keys =
+                                      std::ranges::all_of(_probe_expr_ctxs, [](const auto& ctx) {
+                                          const auto type =
+                                                  ctx->root()->data_type()->get_primitive_type();
+                                          return type == TYPE_TINYINT || type == TYPE_SMALLINT ||
+                                                 type == TYPE_INT || type == TYPE_BIGINT ||
+                                                 type == TYPE_LARGEINT;
+                                      });
+                              if (std::is_same_v<typename HashMethodType::Key, BucketedStringKey> ||
+                                  integer_keys) {
+                                  emplace_in_input_order(_bucket_agg_data, agg_method, state,
+                                                         num_rows, creator, creator_for_null_key,
+                                                         on_mapped);
                                   COUNTER_UPDATE(_hash_table_input_counter, num_rows);
                                   return;
                               }
@@ -590,15 +777,6 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                                           _bucket_agg_data[b]->method_variant);
                                   auto& bucket_ht = *bucket_method.hash_table;
 
-                                  if constexpr (std::is_same_v<
-                                                        typename HashMethodType::HashMapType,
-                                                        AggData<typename HashMethodType::Key>>) {
-                                      if (!_freeze.empty()) {
-                                          _probe_bucket(b, agg_method, state, creator,
-                                                        creator_for_null_key, places);
-                                          continue;
-                                      }
-                                  }
                                   for (size_t j = 0; j < indices.size(); ++j) {
                                       if (j + HASH_MAP_PREFETCH_DIST < indices.size()) {
                                           uint32_t prefetch_row =

@@ -54,6 +54,48 @@ private:
     size_t _rows = 0;
 };
 
+// Sampling belongs to one sink, independently of bucket freezing. For random
+// keys we sample blocks 1, 2, 3, 19, 35, ... . If block 19 contains long runs,
+// block 20 is sampled as usual. Small tails do not advance the schedule.
+class IntegerRunSamplingPolicy {
+public:
+    static constexpr size_t SAMPLE_PAIRS = 256;
+    enum class Action { IGNORE, SKIP, SAMPLE, RETRY };
+
+    Action next(size_t rows) {
+        if (rows <= SAMPLE_PAIRS) {
+            return Action::IGNORE;
+        }
+        if (_remaining != 0) {
+            --_remaining;
+            return Action::SKIP;
+        }
+        return _misses == MISS_LIMIT ? Action::RETRY : Action::SAMPLE;
+    }
+
+    // Only the full boundary check confirms a hit. An optimistic sample that
+    // fails this check must also count toward suspending sampling.
+    void observe(bool accepted) {
+        if (accepted) {
+            _misses = 0;
+            _remaining = 0;
+            return;
+        }
+        if (_misses < MISS_LIMIT) {
+            ++_misses;
+        }
+        if (_misses == MISS_LIMIT) {
+            _remaining = SKIP_BLOCKS;
+        }
+    }
+
+private:
+    static constexpr unsigned char MISS_LIMIT = 3;
+    static constexpr unsigned char SKIP_BLOCKS = 15;
+    unsigned char _misses = 0;
+    unsigned char _remaining = 0;
+};
+
 // One instance per sink and bucket. The key limit is exact, while the memory
 // guard is sampled at block boundaries. Both transitions are monotonic.
 class BucketFreezePolicy {
