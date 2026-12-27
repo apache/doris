@@ -3407,12 +3407,14 @@ TEST_F(CollectionStatisticsTest, SearchTermSelectsOnlyTheRuntimeFullTextIndex) {
 
 // The writers lowercase for a builtin analyzer unless lower_case is "false". The index properties
 // that FE sends with a scan can leave lower_case out, and the scored terms must still be lowercase.
+// A table with a chinese `parser` and no lower_case can have segments older than that default, which
+// keep case, so their terms are collected as well.
 TEST_F(CollectionStatisticsTest, SearchLowercasesForBuiltinAnalyzerWithoutLowerCaseProperty) {
     // Unit tests run from the source root.
     test::set_config(config::inverted_index_dict_path,
                      "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
 
-    const auto scored_terms = [&](const std::string& analyzer,
+    const auto scored_terms = [&](const std::string& property, const std::string& analyzer,
                                   const std::optional<std::string>& lower_case,
                                   const std::string& clause_type) {
         auto tablet_schema = std::make_shared<TabletSchema>();
@@ -3425,7 +3427,7 @@ TEST_F(CollectionStatisticsTest, SearchLowercasesForBuiltinAnalyzerWithoutLowerC
         index._index_id = 10;
         index._index_type = IndexType::INVERTED;
         index._col_unique_ids.push_back(1);
-        index._properties["analyzer"] = analyzer;
+        index._properties[property] = analyzer;
         index._properties["support_phrase"] = "true";
         if (lower_case.has_value()) {
             index._properties["lower_case"] = *lower_case;
@@ -3440,13 +3442,19 @@ TEST_F(CollectionStatisticsTest, SearchLowercasesForBuiltinAnalyzerWithoutLowerC
         return collect_infos.empty() ? std::vector<std::string> {}
                                      : collect_infos.begin()->second.unique_terms;
     };
-    for (const std::string analyzer : {"chinese", "standard", "english", "unicode", "basic"}) {
-        for (const std::string clause_type : {"TERM", "PHRASE", "ANY", "ALL"}) {
-            SCOPED_TRACE(analyzer + " " + clause_type);
-            EXPECT_EQ(scored_terms(analyzer, std::nullopt, clause_type),
-                      std::vector<std::string>({"app"}));
-            EXPECT_EQ(scored_terms(analyzer, "false", clause_type),
-                      std::vector<std::string>({"APP"}));
+    for (const std::string property : {"analyzer", "parser"}) {
+        for (const std::string name : {"chinese", "standard", "english", "unicode", "basic"}) {
+            for (const std::string clause_type : {"TERM", "PHRASE", "ANY", "ALL"}) {
+                SCOPED_TRACE(property + " " + name + " " + clause_type);
+                const bool may_have_older_segments = property == "parser" && name == "chinese";
+                EXPECT_EQ(scored_terms(property, name, std::nullopt, clause_type),
+                          may_have_older_segments ? std::vector<std::string>({"app", "APP"})
+                                                  : std::vector<std::string>({"app"}));
+                EXPECT_EQ(scored_terms(property, name, "true", clause_type),
+                          std::vector<std::string>({"app"}));
+                EXPECT_EQ(scored_terms(property, name, "false", clause_type),
+                          std::vector<std::string>({"APP"}));
+            }
         }
     }
 }

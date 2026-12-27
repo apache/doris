@@ -51,7 +51,7 @@ InvertedIndexAnalyzerCtx build_analyzer_context(
     config.parser_type = get_inverted_index_parser_type_from_string(
             get_parser_string_from_properties(properties));
     config.parser_mode = get_parser_mode_string_from_properties(properties);
-    config.lower_case = get_parser_lowercase_from_properties<true>(properties);
+    config.lower_case = get_query_lowercase_from_properties(properties);
     config.stop_words = get_parser_stopwords_from_properties(properties);
     config.char_filter_map = get_parser_char_filter_map_from_properties(properties);
 
@@ -91,21 +91,27 @@ Result<std::vector<TermInfo>> analyze_plain_query(const std::string& value,
     }
 }
 
+uint32_t register_scoring_term(CollectInfo* collect_info, const TermInfo& term_info) {
+    DORIS_CHECK(collect_info != nullptr);
+    DORIS_CHECK(term_info.is_single_term());
+    const auto& term = term_info.get_single_term();
+    auto [slot, inserted] = collect_info->unique_term_slots.try_emplace(
+            term, static_cast<uint32_t>(collect_info->unique_terms.size()));
+    if (inserted) {
+        collect_info->unique_terms.push_back(term);
+    }
+    return slot->second;
+}
+
 Status append_scoring_leaf(CollectInfo* collect_info, const std::vector<TermInfo>& term_infos) {
     DORIS_CHECK(collect_info != nullptr);
 
     LogicalScoringLeaf leaf;
     leaf.clauses.reserve(term_infos.size());
     for (const auto& term_info : term_infos) {
-        DORIS_CHECK(term_info.is_single_term());
-        const auto& term = term_info.get_single_term();
-        auto [slot, inserted] = collect_info->unique_term_slots.try_emplace(
-                term, static_cast<uint32_t>(collect_info->unique_terms.size()));
-        if (inserted) {
-            collect_info->unique_terms.push_back(term);
-        }
         leaf.clauses.emplace_back(
-                LogicalScoringClause {.df_slot = slot->second, .position = term_info.position});
+                LogicalScoringClause {.df_slot = register_scoring_term(collect_info, term_info),
+                                      .position = term_info.position});
     }
     collect_info->logical_scoring_leaves.emplace_back(std::move(leaf));
     return Status::OK();

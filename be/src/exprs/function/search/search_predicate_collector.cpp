@@ -223,16 +223,30 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
                 field_name);
     }
 
-    const auto& analysis_properties = index_meta->properties();
-
-    std::optional<InvertedIndexAnalyzerCtx> analyzer_ctx;
-    if (inverted_index::InvertedIndexAnalyzer::should_analyzer(analysis_properties)) {
-        auto built_ctx = DORIS_TRY(analyzer_context_from_properties(analysis_properties));
-        analyzer_ctx.emplace(std::move(built_ctx));
+    // The terms this leaf looks up in a segment whose index has these properties.
+    const auto terms_in_segment = [&](const std::map<std::string, std::string>& segment_properties)
+            -> Result<std::vector<TermInfo>> {
+        std::optional<InvertedIndexAnalyzerCtx> analyzer_ctx;
+        if (inverted_index::InvertedIndexAnalyzer::should_analyzer(segment_properties)) {
+            auto built_ctx = analyzer_context_from_properties(segment_properties);
+            if (!built_ctx.has_value()) {
+                return ResultError(std::move(built_ctx.error()));
+            }
+            analyzer_ctx.emplace(std::move(built_ctx.value()));
+        }
+        return leaf_scoring_terms(clause_type, category == ClauseTypeCategory::TOKENIZED,
+                                  category == ClauseTypeCategory::NON_TOKENIZED, value,
+                                  analyzer_ctx);
+    };
+    // The properties of a table older than the default lower_case=true do not tell which of its
+    // segments are as old, so the terms of older and newer segments are both collected.
+    auto properties = index_meta->properties();
+    std::vector<TermInfo> older_term_infos;
+    if (get_query_lowercase_from_properties(properties).empty()) {
+        older_term_infos = DORIS_TRY(terms_in_segment(properties));
+        properties[INVERTED_INDEX_PARSER_LOWERCASE_KEY] = INVERTED_INDEX_PARSER_TRUE;
     }
-    auto term_infos = DORIS_TRY(
-            leaf_scoring_terms(clause_type, category == ClauseTypeCategory::TOKENIZED,
-                               category == ClauseTypeCategory::NON_TOKENIZED, value, analyzer_ctx));
+    auto term_infos = DORIS_TRY(terms_in_segment(properties));
 
     std::string lucene_field_name =
             build_field_name(index_meta->col_unique_ids()[0], candidates.index_suffix_path);
@@ -244,10 +258,13 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
         collect_info.lucene_field = ws_field_name;
         RETURN_IF_ERROR(append_scoring_leaf(&collect_info, term_infos));
         preserve_selected_index_metadata(candidates, index_meta, &collect_info);
-        (*collect_infos)[ws_field_name] = std::move(collect_info);
+        iter = collect_infos->emplace(ws_field_name, std::move(collect_info)).first;
     } else {
         RETURN_IF_ERROR(validate_same_physical_index(iter->second, *index_meta));
         RETURN_IF_ERROR(append_scoring_leaf(&iter->second, term_infos));
+    }
+    for (const auto& term_info : older_term_infos) {
+        register_scoring_term(&iter->second, term_info);
     }
 
     return Status::OK();

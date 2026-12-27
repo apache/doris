@@ -40,6 +40,7 @@
 #include "storage/index/inverted/query/engine/weight.h"
 #include "storage/segment/variant/nested_group_provider.h"
 #include "storage/segment/variant/variant_column_reader.h"
+#include "storage/tablet/tablet_schema.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
@@ -727,9 +728,10 @@ TEST(SearchAnalyzerContextTest, ReportsWrongFamilyComponentAsStatus) {
     EXPECT_TRUE(build_search_analyzer_context(valid, "english").has_value());
 }
 
-// The writers lowercase for a builtin analyzer unless lower_case is "false", so SEARCH must cut its
-// query the same way when the index properties leave lower_case out.
-TEST(SearchAnalyzerContextTest, BuiltinAnalyzerLowercasesWithoutLowerCaseProperty) {
+// SEARCH must change the case of its query as the writer of the segment did. A chinese segment that
+// has a `parser` and no lower_case is older than the default "true" and keeps case. An `analyzer`
+// is newer than that default, so its segments are lowercase even if they do not record it.
+TEST(SearchAnalyzerContextTest, FollowsTheCaseOfTheSegment) {
     // Unit tests run from the source root.
     test::set_config(config::inverted_index_dict_path,
                      "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
@@ -741,10 +743,24 @@ TEST(SearchAnalyzerContextTest, BuiltinAnalyzerLowercasesWithoutLowerCasePropert
                 "APP", *analyzer_ctx.value()->get_analyzer());
         return terms.size() == 1 ? terms[0].get_single_term() : std::string();
     };
-    for (const std::string analyzer : {"chinese", "standard", "english", "unicode", "basic"}) {
-        SCOPED_TRACE(analyzer);
-        EXPECT_EQ(query_term({{"analyzer", analyzer}}), "app");
-        EXPECT_EQ(query_term({{"analyzer", analyzer}, {"lower_case", "false"}}), "APP");
+    const auto recorded = [](const std::map<std::string, std::string>& properties) {
+        TabletIndex declared;
+        declared._index_type = IndexType::INVERTED;
+        declared._properties = properties;
+        TabletIndexPB segment_pb;
+        declared.to_schema_pb(&segment_pb);
+        TabletIndex segment;
+        segment.init_from_pb(segment_pb);
+        return segment.properties();
+    };
+    for (const std::string property : {"analyzer", "parser"}) {
+        for (const std::string name : {"chinese", "standard", "english", "unicode", "basic"}) {
+            SCOPED_TRACE(property + " " + name);
+            const bool older_segment = property == "parser" && name == "chinese";
+            EXPECT_EQ(query_term({{property, name}}), older_segment ? "APP" : "app");
+            EXPECT_EQ(query_term(recorded({{property, name}})), "app");
+            EXPECT_EQ(query_term({{property, name}, {"lower_case", "false"}}), "APP");
+        }
     }
 }
 
