@@ -102,16 +102,23 @@ public:
     // input:
     //     * version: maximum version
     //     * read_schema: schema used to bind delete-predicate column ordinals
+    //     * negated: a scan keeps the rows that no DELETE matches, so it needs the negation of each
+    //       condition. With false, the conditions stay as written and select the deleted rows.
     // output:
     //     * dropped_columns: missing delete-predicate columns in append order
     // return:
     //     * Status::Error<DELETE_INVALID_PARAMETERS>(): input parameters are not valid
     //     * Status::Error<MEM_ALLOC_FAILED>(): alloc memory failed
     Status init(const std::vector<RowsetMetaSharedPtr>& delete_preds, int64_t version,
-                const ReadSchemaSPtr& read_schema, std::vector<TabletColumn>* dropped_columns);
+                const ReadSchemaSPtr& read_schema, std::vector<TabletColumn>* dropped_columns,
+                bool negated = true);
 
     [[nodiscard]] bool empty() const { return _del_conds.empty(); }
 
+    // One entry per DELETE. A row is deleted when it meets every condition of an entry.
+    const std::vector<DeleteConditions>& conditions() const { return _del_conds; }
+
+    // Only for negated conditions.
     void get_delete_conditions_after_version(
             int64_t version, AndBlockColumnPredicate* and_block_column_predicate_ptr,
             std::unordered_map<int32_t, std::vector<std::shared_ptr<const ColumnPredicate>>>*
@@ -142,6 +149,7 @@ private:
                                   std::vector<TabletColumn>* dropped_columns);
 
     bool _is_inited = false;
+    bool _negated = true;
     // DeleteConditions in _del_conds are in 'OR' relationship
     std::vector<DeleteConditions> _del_conds;
     Arena _predicate_arena;

@@ -21,7 +21,6 @@
 #include <vector>
 
 #include "common/status.h"
-#include "core/custom_allocator.h"
 #include "storage/delete/delete_handler.h"
 
 namespace roaring {
@@ -35,17 +34,17 @@ class Segment;
 class RuntimeState;
 class StorageReadOptions;
 
-// Uses the same historical column identities, predicate semantics and version boundaries as a
-// rowset scan. It reads only predicate columns, without a search predicate or scanner range.
+// Finds the rows that light DELETEs hide, with the same historical column identities, predicate
+// semantics and version boundaries as a rowset scan.
 class ScoringDeletePredicates {
 public:
     Status init(const std::vector<RowsetMetaSharedPtr>& predicates, int64_t read_version,
                 const TabletSchemaSPtr& tablet_schema);
-    bool empty() const { return _handler.empty(); }
-    // Returns ascending IDs hidden by predicates, excluding rows already in the bitmap/sign set.
+    // Adds to `hidden` the rows that a DELETE after `rowset_version` removes from the segment.
+    // Reads only the columns of the DELETE conditions, and skips the pages that cannot match.
     Status collect(const std::shared_ptr<segment_v2::Segment>& segment, int64_t rowset_version,
                    const StorageReadOptions& read_options, RuntimeState* state,
-                   const roaring::Roaring& already_hidden, DorisVector<uint32_t>* hidden) const;
+                   roaring::Roaring* hidden) const;
 
 private:
     ReadSchemaSPtr _schema;

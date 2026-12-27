@@ -536,7 +536,6 @@ Status collect_hidden_docs(const RowsetSharedPtr& rowset, const RowsetSegmentVie
     DORIS_CHECK(hidden_rows.version >= 0);
     roaring::Roaring hidden =
             *hidden_rows.delete_bitmap->get_agg(seg.delete_bitmap_key(hidden_rows.version));
-    DorisVector<uint32_t> predicate_docs;
 
     // A row written with the delete sign stays readable until base compaction removes it, while
     // queries filter it out by predicate.
@@ -562,23 +561,29 @@ Status collect_hidden_docs(const RowsetSharedPtr& rowset, const RowsetSegmentVie
         read_options.use_page_cache =
                 hidden_rows.use_page_cache && !config::disable_storage_page_cache;
         RETURN_IF_ERROR(collect_delete_sign_docs(segment, delete_sign, read_options, &hidden));
-        // Every MoW table has a delete-sign column. Its segment stays pinned while light-delete
-        // predicates are read too, after the bitmap/sign set is complete so no row is counted twice.
+        // Every MoW table has a delete-sign column, so the segment is loaded for light DELETEs too.
         if (delete_predicates != nullptr) {
             RETURN_IF_ERROR(delete_predicates->collect(segment, rowset->end_version(), read_options,
-                                                       state, hidden, &predicate_docs));
+                                                       state, &hidden));
         }
     }
 
     hidden_docs->resize(hidden.cardinality());
     hidden.toUint32Array(hidden_docs->data());
-    if (!predicate_docs.empty()) {
-        DorisVector<uint32_t> merged;
-        merged.reserve(hidden_docs->size() + predicate_docs.size());
-        std::ranges::merge(*hidden_docs, predicate_docs, std::back_inserter(merged));
-        hidden_docs->swap(merged);
-    }
     return Status::OK();
+}
+
+// Compiles the DELETE predicates of a scan once for the whole tablet. Returns nullptr without any.
+Result<std::unique_ptr<ScoringDeletePredicates>> compile_delete_predicates(
+        const MowHiddenRows* hidden_rows, const TabletSchemaSPtr& tablet_schema) {
+    if (hidden_rows == nullptr || hidden_rows->delete_predicates == nullptr ||
+        hidden_rows->delete_predicates->empty()) {
+        return nullptr;
+    }
+    auto predicates = std::make_unique<ScoringDeletePredicates>();
+    RETURN_IF_ERROR_RESULT(
+            predicates->init(*hidden_rows->delete_predicates, hidden_rows->version, tablet_schema));
+    return predicates;
 }
 
 } // namespace
@@ -615,23 +620,13 @@ Status CollectionStatistics::collect_full_collection(
     }
 
     const bool use_searcher_cache = state->query_options().enable_inverted_index_searcher_cache;
-    // Compile the captured DELETE predicates once for the whole tablet. The holder also
-    // shares this work across parallel scanners; a scan without light deletes adds no I/O.
-    std::optional<ScoringDeletePredicates> delete_predicates;
-    if (hidden_rows != nullptr && hidden_rows->delete_predicates != nullptr &&
-        !hidden_rows->delete_predicates->empty()) {
-        delete_predicates.emplace();
-        RETURN_IF_ERROR(delete_predicates->init(*hidden_rows->delete_predicates,
-                                                hidden_rows->version, tablet_schema));
-    }
-    const auto* predicate_filter =
-            delete_predicates && !delete_predicates->empty() ? &*delete_predicates : nullptr;
+    const auto delete_predicates = DORIS_TRY(compile_delete_predicates(hidden_rows, tablet_schema));
     for (const auto& rowset : rowsets) {
         DORIS_CHECK(rowset != nullptr);
         for (auto seg : rowset->segments()) {
             auto status =
                     process_segment(rowset, seg, tablet_schema.get(), collect_infos, hidden_rows,
-                                    io_ctx, use_searcher_cache, predicate_filter, state);
+                                    io_ctx, use_searcher_cache, delete_predicates.get(), state);
             if (!status.ok()) {
                 if (tablet_schema->get_inverted_index_storage_format() !=
                             InvertedIndexStorageFormatPB::SNII &&

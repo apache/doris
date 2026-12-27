@@ -117,14 +117,14 @@ Status convert(const DataTypePtr& data_type, const std::list<std::string>& str,
 // Uses serde->from_fe_string to do the parsing, which handles all type-specific
 // conversions (including decimal scale, etc.).
 Status parse_to_predicate(const uint32_t index, const std::string col_name, const DataTypePtr& type,
-                          DeleteHandler::ConditionParseResult& res, Arena& arena,
+                          DeleteHandler::ConditionParseResult& res, bool negated, Arena& arena,
                           std::shared_ptr<ColumnPredicate>& predicate) {
     DCHECK_EQ(res.value_str.size(), 1);
     if (res.condition_op == PredicateType::IS_NULL ||
         res.condition_op == PredicateType::IS_NOT_NULL) {
         predicate = NullPredicate::create_shared(index, col_name,
-                                                 res.condition_op == PredicateType::IS_NOT_NULL,
-                                                 type->get_primitive_type());
+                                                 res.condition_op == PredicateType::IS_NULL,
+                                                 type->get_primitive_type(), negated);
         return Status::OK();
     }
 
@@ -138,22 +138,28 @@ Status parse_to_predicate(const uint32_t index, const std::string col_name, cons
 
     switch (res.condition_op) {
     case PredicateType::EQ:
-        predicate = create_comparison_predicate<PredicateType::EQ>(index, col_name, type, v, true);
+        predicate =
+                create_comparison_predicate<PredicateType::EQ>(index, col_name, type, v, negated);
         return Status::OK();
     case PredicateType::NE:
-        predicate = create_comparison_predicate<PredicateType::NE>(index, col_name, type, v, true);
+        predicate =
+                create_comparison_predicate<PredicateType::NE>(index, col_name, type, v, negated);
         return Status::OK();
     case PredicateType::GT:
-        predicate = create_comparison_predicate<PredicateType::GT>(index, col_name, type, v, true);
+        predicate =
+                create_comparison_predicate<PredicateType::GT>(index, col_name, type, v, negated);
         return Status::OK();
     case PredicateType::GE:
-        predicate = create_comparison_predicate<PredicateType::GE>(index, col_name, type, v, true);
+        predicate =
+                create_comparison_predicate<PredicateType::GE>(index, col_name, type, v, negated);
         return Status::OK();
     case PredicateType::LT:
-        predicate = create_comparison_predicate<PredicateType::LT>(index, col_name, type, v, true);
+        predicate =
+                create_comparison_predicate<PredicateType::LT>(index, col_name, type, v, negated);
         return Status::OK();
     case PredicateType::LE:
-        predicate = create_comparison_predicate<PredicateType::LE>(index, col_name, type, v, true);
+        predicate =
+                create_comparison_predicate<PredicateType::LE>(index, col_name, type, v, negated);
         return Status::OK();
     default:
         return Status::Error<ErrorCode::INVALID_ARGUMENT>("invalid condition operator. operator={}",
@@ -163,21 +169,22 @@ Status parse_to_predicate(const uint32_t index, const std::string col_name, cons
 
 Status parse_to_in_predicate(const uint32_t index, const std::string& col_name,
                              const DataTypePtr& type, DeleteHandler::ConditionParseResult& res,
-                             Arena& arena, std::shared_ptr<ColumnPredicate>& predicate) {
+                             bool negated, Arena& arena,
+                             std::shared_ptr<ColumnPredicate>& predicate) {
     DCHECK_GT(res.value_str.size(), 1);
     switch (res.condition_op) {
     case PredicateType::IN_LIST: {
         std::shared_ptr<HybridSetBase> set;
         RETURN_IF_ERROR(convert(type, res.value_str, set));
-        predicate =
-                create_in_list_predicate<PredicateType::IN_LIST>(index, col_name, type, set, true);
+        predicate = create_in_list_predicate<PredicateType::IN_LIST>(index, col_name, type, set,
+                                                                     negated);
         break;
     }
     case PredicateType::NOT_IN_LIST: {
         std::shared_ptr<HybridSetBase> set;
         RETURN_IF_ERROR(convert(type, res.value_str, set));
         predicate = create_in_list_predicate<PredicateType::NOT_IN_LIST>(index, col_name, type, set,
-                                                                         true);
+                                                                         negated);
         break;
     }
     default:
@@ -551,7 +558,7 @@ Status DeleteHandler::_parse_column_pred(const ReadSchema& read_schema,
         condition.col_unique_id = column->unique_id();
         std::shared_ptr<ColumnPredicate> predicate;
         RETURN_IF_ERROR(parse_to_predicate(column_id, column->name(), column->get_vec_type(),
-                                           condition, _predicate_arena, predicate));
+                                           condition, _negated, _predicate_arena, predicate));
         if (predicate != nullptr) {
             delete_conditions->column_predicate_vec.push_back(predicate);
         }
@@ -613,9 +620,10 @@ Status DeleteHandler::_resolve_column(const ReadSchema& read_schema, int32_t col
 
 Status DeleteHandler::init(const std::vector<RowsetMetaSharedPtr>& delete_preds, int64_t version,
                            const ReadSchemaSPtr& read_schema,
-                           std::vector<TabletColumn>* dropped_columns) {
+                           std::vector<TabletColumn>* dropped_columns, bool negated) {
     DCHECK(!_is_inited) << "reinitialize delete handler.";
     DCHECK(version >= 0) << "invalid parameters. version=" << version;
+    _negated = negated;
     std::vector<TabletColumn> resolved_dropped_columns;
 
     for (const auto& delete_pred : delete_preds) {
@@ -662,7 +670,8 @@ Status DeleteHandler::init(const std::vector<RowsetMetaSharedPtr>& delete_preds,
             condition.col_unique_id = column->unique_id();
             std::shared_ptr<ColumnPredicate> predicate;
             RETURN_IF_ERROR(parse_to_in_predicate(column_id, column->name(), column->get_vec_type(),
-                                                  condition, _predicate_arena, predicate));
+                                                  condition, _negated, _predicate_arena,
+                                                  predicate));
             temp.column_predicate_vec.push_back(predicate);
         }
 
@@ -688,6 +697,7 @@ void DeleteHandler::get_delete_conditions_after_version(
         int64_t version, AndBlockColumnPredicate* and_block_column_predicate_ptr,
         std::unordered_map<int32_t, std::vector<std::shared_ptr<const ColumnPredicate>>>*
                 del_predicates_for_zone_map) const {
+    DORIS_CHECK(_negated);
     for (const auto& del_cond : _del_conds) {
         if (del_cond.filter_version > version) {
             // now, only query support delete column predicate operator

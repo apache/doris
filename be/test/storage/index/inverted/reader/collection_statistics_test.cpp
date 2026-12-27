@@ -24,12 +24,14 @@
 #include <atomic>
 #include <barrier>
 #include <cmath>
+#include <functional>
 #include <future>
 #include <memory>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -4009,6 +4011,20 @@ protected:
         tag.set_length(65535);
         tag.set_index_length(0);
         _schema->append_column(tag);
+        TabletColumn code;
+        code.set_unique_id(21);
+        code.set_name("code");
+        code.set_type(FieldType::OLAP_FIELD_TYPE_CHAR);
+        code.set_is_nullable(true);
+        code.set_length(8);
+        code.set_index_length(8);
+        _schema->append_column(code);
+        TabletColumn unset = key;
+        unset.set_unique_id(22);
+        unset.set_name("unset");
+        unset.set_is_key(false);
+        unset.set_is_nullable(true);
+        _schema->append_column(unset);
         _schema->set_storage_page_size(4096);
 
         const auto file = _path + "/predicate_rows.dat";
@@ -4020,12 +4036,16 @@ protected:
                                                      options, nullptr);
         ASSERT_TRUE(writer.init().ok());
         RowCursor row;
-        ASSERT_TRUE(row.init_scan_key(_schema, std::vector<Field>(2, Field(TYPE_NULL))).ok());
+        ASSERT_TRUE(row.init_scan_key(_schema, std::vector<Field>(4, Field(TYPE_NULL))).ok());
         for (int id = 0; id < kRows; ++id) {
             row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
             row.mutable_field(1) = id % 7 == 0 ? Field(TYPE_NULL)
                                                : Field::create_field<TYPE_STRING>(
                                                          String(id % 2 == 0 ? "drop" : "keep"));
+            row.mutable_field(2) =
+                    id < kFirstCode
+                            ? Field(TYPE_NULL)
+                            : Field::create_field<TYPE_CHAR>("c" + std::to_string(id / 1000));
             ASSERT_TRUE(writer.append_row(row).ok());
         }
         uint64_t index_size = 0;
@@ -4045,52 +4065,152 @@ protected:
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_path).ok());
     }
 
-    RowsetMetaSharedPtr predicate(int64_t version, bool null_condition = false) {
+    struct Condition {
+        std::string column;
+        // As FE writes it into DeletePredicatePB, or "in" and "not in".
+        std::string op;
+        std::vector<std::string> values;
+    };
+
+    // A DELETE that removes the rows meeting every condition.
+    RowsetMetaSharedPtr delete_rows(int64_t version, const std::vector<Condition>& conditions) {
+        DeletePredicatePB predicate;
+        predicate.set_version(-1);
+        for (const auto& [name, op, values] : conditions) {
+            const auto uid = _schema->column(_schema->field_index(name)).unique_id();
+            if (op == "in" || op == "not in") {
+                auto* in_list = predicate.add_in_predicates();
+                in_list->set_column_unique_id(uid);
+                in_list->set_column_name(name);
+                in_list->set_is_not_in(op == "not in");
+                in_list->mutable_values()->Add(values.begin(), values.end());
+            } else {
+                auto* condition = predicate.add_sub_predicates_v2();
+                condition->set_column_unique_id(uid);
+                condition->set_column_name(name);
+                condition->set_op(op);
+                condition->set_cond_value(values.at(0));
+            }
+        }
         auto meta = std::make_shared<RowsetMeta>();
         meta->set_version({version, version});
         meta->set_tablet_schema(_schema);
-        DeletePredicatePB predicate;
-        predicate.set_version(-1);
-        auto* tag = predicate.add_sub_predicates_v2();
-        tag->set_column_unique_id(20);
-        tag->set_column_name("tag");
-        tag->set_op(null_condition ? "IS" : "=");
-        tag->set_cond_value(null_condition ? "NULL" : "drop");
-        if (!null_condition) {
-            auto* id = predicate.add_sub_predicates_v2();
-            id->set_column_unique_id(10);
-            id->set_column_name("id");
-            id->set_op(">=");
-            id->set_cond_value("4090");
-        }
         meta->set_delete_predicate(predicate);
         return meta;
     }
 
+    static bool is_dropped_tag(int id) { return id % 2 == 0 && id % 7 != 0; }
+
+    void expect_hidden(const roaring::Roaring& hidden, const std::function<bool(int)>& expected) {
+        for (int id = 0; id < kRows; ++id) {
+            ASSERT_EQ(expected(id), hidden.contains(id)) << id;
+        }
+        EXPECT_LT(hidden.isEmpty() ? 0 : hidden.maximum(), kRows);
+    }
+
+    // The rows of the segment, written at version 4, that the DELETEs hide.
+    void collect(const std::vector<RowsetMetaSharedPtr>& deletes, roaring::Roaring* hidden) {
+        ScoringDeletePredicates predicates;
+        ASSERT_TRUE(predicates.init(deletes, 100, _schema).ok());
+        StorageReadOptions options(_stats);
+        options.version = {4, 4};
+        const auto status = predicates.collect(_segment, 4, options, nullptr, hidden);
+        ASSERT_TRUE(status.ok()) << status;
+    }
+
+    int64_t pages_read(const std::vector<RowsetMetaSharedPtr>& deletes) {
+        const auto before = _stats.total_pages_num;
+        roaring::Roaring hidden;
+        collect(deletes, &hidden);
+        return _stats.total_pages_num - before;
+    }
+
     static constexpr int kRows = 5003;
+    static constexpr int kFirstCode = 2500;
     std::string _path;
     TabletSchemaSPtr _schema;
     std::shared_ptr<segment_v2::Segment> _segment;
     OlapReaderStatistics _stats;
 };
 
-TEST_F(ScoringDeletePredicatesTest, CompoundPredicateAcrossBatchesExcludesBitmapRows) {
-    ScoringDeletePredicates predicates;
-    ASSERT_TRUE(predicates.init({predicate(5)}, 5, _schema).ok());
-    StorageReadOptions options(_stats);
-    options.version = {4, 4};
-    roaring::Roaring excluded;
-    DorisVector<uint32_t> hidden;
-    excluded.add(4092);
-    excluded.add(1);
-    ASSERT_TRUE(predicates.collect(_segment, 4, options, nullptr, excluded, &hidden).ok());
-    uint64_t expected_count = 0;
-    for (int id = 0; id < kRows; ++id) {
-        const bool expected = id != 4092 && id >= 4090 && id % 2 == 0 && id % 7 != 0;
-        EXPECT_EQ(expected, std::ranges::binary_search(hidden, id)) << id;
-        expected_count += expected;
+TEST_F(ScoringDeletePredicatesTest, CompoundPredicateAcrossBatchesKeepsRowsAlreadyHidden) {
+    roaring::Roaring hidden;
+    hidden.add(4092);
+    hidden.add(1);
+    collect({delete_rows(5, {{"tag", "=", {"drop"}}, {"id", ">=", {"4090"}}})}, &hidden);
+    expect_hidden(hidden, [](int id) { return id == 1 || (id >= 4090 && is_dropped_tag(id)); });
+}
+
+TEST_F(ScoringDeletePredicatesTest, EveryConditionHidesTheRowsItDescribes) {
+    const auto none = [](int) { return false; };
+    const auto all = [](int) { return true; };
+    const std::vector<std::pair<Condition, std::function<bool(int)>>> cases {
+            {{"id", "=", {"4100"}}, [](int id) { return id == 4100; }},
+            {{"id", "!=", {"4100"}}, [](int id) { return id != 4100; }},
+            {{"id", "<<", {"1500"}}, [](int id) { return id < 1500; }},
+            {{"id", "<=", {"1500"}}, [](int id) { return id <= 1500; }},
+            {{"id", ">>", {"4500"}}, [](int id) { return id > 4500; }},
+            {{"id", ">=", {"4500"}}, [](int id) { return id >= 4500; }},
+            {{"id", "in", {"7", "4100"}}, [](int id) { return id == 7 || id == 4100; }},
+            {{"id", "not in", {"7", "4100"}}, [](int id) { return id != 7 && id != 4100; }},
+            {{"id", "=", {"9999"}}, none},
+            {{"id", "is", {"NULL"}}, none},
+            {{"id", "is", {"NOT NULL"}}, all},
+            // A comparison with NULL is never true, so NULL rows only match IS NULL.
+            {{"tag", "=", {"drop"}}, is_dropped_tag},
+            {{"tag", "!=", {"drop"}}, [](int id) { return id % 7 != 0 && !is_dropped_tag(id); }},
+            {{"tag", "not in", {"drop", "x"}},
+             [](int id) { return id % 7 != 0 && !is_dropped_tag(id); }},
+            {{"tag", "is", {"NULL"}}, [](int id) { return id % 7 == 0; }},
+            {{"tag", "is", {"NOT NULL"}}, [](int id) { return id % 7 != 0; }},
+            // CHAR values are stored padded and compared without their padding.
+            {{"code", "=", {"c3"}}, [](int id) { return id / 1000 == 3; }},
+            {{"code", ">>", {"c3"}}, [](int id) { return id >= 4000; }},
+            {{"code", "<=", {"c3"}}, [](int id) { return id >= kFirstCode && id < 4000; }},
+            {{"code", "in", {"c2", "c4"}},
+             [](int id) { return id >= kFirstCode && (id / 1000 == 2 || id / 1000 == 4); }},
+            {{"code", "is", {"NULL"}}, [](int id) { return id < kFirstCode; }},
+            {{"code", "is", {"NOT NULL"}}, [](int id) { return id >= kFirstCode; }},
+            {{"unset", "!=", {"1"}}, none},
+            {{"unset", "not in", {"1", "2"}}, none},
+            {{"unset", "is", {"NOT NULL"}}, none},
+            {{"unset", "is", {"NULL"}}, all},
+    };
+    for (const auto& [condition, expected] : cases) {
+        SCOPED_TRACE(condition.column + " " + condition.op + " " + condition.values.front());
+        roaring::Roaring hidden;
+        collect({delete_rows(5, {condition})}, &hidden);
+        expect_hidden(hidden, expected);
     }
-    EXPECT_EQ(expected_count, hidden.size());
+}
+
+TEST_F(ScoringDeletePredicatesTest, SeveralDeletesHideTheRowsOfEach) {
+    roaring::Roaring hidden;
+    collect({delete_rows(5, {{"id", ">=", {"4990"}}}),
+             delete_rows(6, {{"id", "<<", {"3000"}}, {"code", "=", {"c2"}}}),
+             delete_rows(7, {{"id", "=", {"5"}}}),
+             delete_rows(8, {{"tag", "is", {"NULL"}}, {"id", "<=", {"2600"}}}),
+             delete_rows(9, {{"id", "=", {"9999"}}, {"tag", "=", {"drop"}}})},
+            &hidden);
+    expect_hidden(hidden, [](int id) {
+        return id >= 4990 || (id >= kFirstCode && id < 3000) || id == 5 ||
+               (id % 7 == 0 && id <= 2600);
+    });
+}
+
+TEST_F(ScoringDeletePredicatesTest, ReadsOnlyThePagesThatCanMatch) {
+    const auto delete_id = [this](int64_t version, const std::string& id) {
+        return delete_rows(version, {{"id", "=", {id}}});
+    };
+    // The first read also loads the zone maps and the ordinal index of the column.
+    ASSERT_GT(pages_read({delete_rows(5, {{"id", "!=", {"0"}}})}), 0);
+    ASSERT_GT(pages_read({delete_rows(5, {{"id", "!=", {"0"}}})}), 2);
+
+    EXPECT_EQ(0, pages_read({delete_id(5, "9999")}));
+    EXPECT_EQ(1, pages_read({delete_id(5, "4100")}));
+    EXPECT_EQ(1, pages_read({delete_id(5, "4100"), delete_id(6, "4101")}));
+    EXPECT_EQ(2, pages_read({delete_id(5, "5002"), delete_id(6, "0")}));
+    EXPECT_EQ(0, pages_read({delete_rows(5, {{"id", "=", {"4100"}}, {"code", "=", {"c9"}}})}));
 }
 
 TEST_F(ScoringDeletePredicatesTest, DroppedColumnKeepsItsHistoricalUid) {
@@ -4100,41 +4220,37 @@ TEST_F(ScoringDeletePredicatesTest, DroppedColumnKeepsItsHistoricalUid) {
     replacement.set_unique_id(30);
     current->append_column(replacement);
     ScoringDeletePredicates predicates;
-    ASSERT_TRUE(predicates.init({predicate(5)}, 5, current).ok());
+    ASSERT_TRUE(predicates
+                        .init({delete_rows(5, {{"tag", "=", {"drop"}}, {"id", ">=", {"4090"}}})}, 5,
+                              current)
+                        .ok());
     StorageReadOptions options(_stats);
     options.version = {4, 4};
-    roaring::Roaring excluded;
-    DorisVector<uint32_t> hidden;
-    ASSERT_TRUE(predicates.collect(_segment, 4, options, nullptr, excluded, &hidden).ok());
-    for (int id = 0; id < kRows; ++id) {
-        EXPECT_EQ(id >= 4090 && id % 2 == 0 && id % 7 != 0, std::ranges::binary_search(hidden, id))
-                << id;
-    }
+    roaring::Roaring hidden;
+    ASSERT_TRUE(predicates.collect(_segment, 4, options, nullptr, &hidden).ok());
+    expect_hidden(hidden, [](int id) { return id >= 4090 && is_dropped_tag(id); });
 }
 
 TEST_F(ScoringDeletePredicatesTest, ReadVersionAndRowsetVersionBoundPredicateVisibility) {
-    const std::vector<RowsetMetaSharedPtr> history {predicate(5), predicate(7, true)};
+    const std::vector<RowsetMetaSharedPtr> history {delete_rows(5, {{"tag", "=", {"drop"}}}),
+                                                    delete_rows(7, {{"tag", "is", {"NULL"}}})};
     StorageReadOptions options(_stats);
     options.version = {4, 4};
     ScoringDeletePredicates before_delete;
     ASSERT_TRUE(before_delete.init(history, 4, _schema).ok());
-    EXPECT_TRUE(before_delete.empty());
-    roaring::Roaring excluded;
-    DorisVector<uint32_t> hidden;
-    ASSERT_TRUE(before_delete.collect(_segment, 4, options, nullptr, excluded, &hidden).ok());
-    EXPECT_TRUE(hidden.empty());
+    roaring::Roaring hidden;
+    ASSERT_TRUE(before_delete.collect(_segment, 4, options, nullptr, &hidden).ok());
+    EXPECT_TRUE(hidden.isEmpty());
 
     ScoringDeletePredicates after_delete;
     ASSERT_TRUE(after_delete.init(history, 7, _schema).ok());
-    // A rowset inserted after the compound DELETE only sees the later IS NULL DELETE.
+    // A rowset inserted after the first DELETE only sees the later IS NULL DELETE.
     options.version = {6, 6};
-    ASSERT_TRUE(after_delete.collect(_segment, 6, options, nullptr, excluded, &hidden).ok());
-    for (int id = 0; id < kRows; ++id) {
-        EXPECT_EQ(id % 7 == 0, std::ranges::binary_search(hidden, id)) << id;
-    }
-    hidden.clear();
+    ASSERT_TRUE(after_delete.collect(_segment, 6, options, nullptr, &hidden).ok());
+    expect_hidden(hidden, [](int id) { return id % 7 == 0; });
+    hidden = roaring::Roaring();
     options.version = {7, 7};
-    ASSERT_TRUE(after_delete.collect(_segment, 7, options, nullptr, excluded, &hidden).ok());
-    EXPECT_TRUE(hidden.empty());
+    ASSERT_TRUE(after_delete.collect(_segment, 7, options, nullptr, &hidden).ok());
+    EXPECT_TRUE(hidden.isEmpty());
 }
 } // namespace doris
