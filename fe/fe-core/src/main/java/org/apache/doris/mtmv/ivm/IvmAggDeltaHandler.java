@@ -691,11 +691,12 @@ class IvmAggDeltaHandler {
 
     /**
      * Refreshes slot references inside delta aggregate outputs against {@code newAggChild}'s actual
-     * output slots and recomputes cached signatures for {@link CreateStruct} / {@link ArrayAgg}.
+     * output slots and recomputes cached signatures for {@link CreateStruct}, {@link CreateNamedStruct},
+     * {@link If}, {@link ArrayAgg}, and {@link CollectList}.
      *
      * <p>Incremental stream scans widen non-key columns to {@code nullable=true} (matching the
      * changelog storage layout), whereas {@code IvmAggTarget.getExprArgs()} retains slots captured
-     * from the base scan at normalize time. Rebuilding {@code CreateStruct} and {@code ArrayAgg}
+     * from the base scan at normalize time. Rebuilding struct/conditional/array-agg expressions
      * from refreshed inputs ensures downstream {@code ArrayFilter} / {@code ArrayMap} return types
      * match the struct field nullability produced by BE.
      */
@@ -723,10 +724,18 @@ class IvmAggDeltaHandler {
                     return new CreateNamedStruct(namedStruct.children().toArray(new Expression[0]));
                 } else if (expr instanceof If) {
                     If ifExpr = (If) expr;
-                    if (ifExpr.getFalseValue() instanceof NullLiteral
-                            && !ifExpr.getTrueValue().getDataType().equals(ifExpr.getFalseValue().getDataType())) {
-                        return new If(ifExpr.getCondition(), ifExpr.getTrueValue(),
-                                new NullLiteral(ifExpr.getTrueValue().getDataType()));
+                    Expression trueVal = ifExpr.getTrueValue();
+                    Expression falseVal = ifExpr.getFalseValue();
+                    if (falseVal instanceof NullLiteral && !(trueVal instanceof NullLiteral)
+                            && !trueVal.getDataType().equals(falseVal.getDataType())) {
+                        falseVal = new NullLiteral(trueVal.getDataType());
+                    } else if (trueVal instanceof NullLiteral && !(falseVal instanceof NullLiteral)
+                            && !falseVal.getDataType().equals(trueVal.getDataType())) {
+                        trueVal = new NullLiteral(falseVal.getDataType());
+                    }
+                    if (!ifExpr.getDataType().equals(trueVal.getDataType())
+                            || !ifExpr.getDataType().equals(falseVal.getDataType())) {
+                        return new If(ifExpr.getCondition(), trueVal, falseVal);
                     }
                 } else if (expr instanceof ArrayAgg) {
                     ArrayAgg arrayAgg = (ArrayAgg) expr;
