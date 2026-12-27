@@ -63,6 +63,7 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
                 v VARIANT<PROPERTIES("variant_enable_doc_mode" = "false",
                     "variant_enable_nested_group" = "false",
                     "variant_doc_materialization_min_rows" = "2",
+                    "variant_doc_hash_shard_count" = "1",
                     "variant_max_subcolumns_count" = "3",
                     "variant_max_sparse_column_statistics_size" = "1")>
             ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -87,6 +88,7 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
         sql """CREATE TABLE ${parent} (
             id INT NOT NULL, seq INT NOT NULL,
             v VARIANT<'p': ARRAY<INT>, PROPERTIES("variant_enable_doc_mode"="false",
+                "variant_doc_materialization_min_rows"="0", "variant_max_subcolumns_count"="8",
                 "variant_enable_nested_group"="false", "variant_enable_typed_paths_to_sparse"="false")>
         ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
@@ -95,11 +97,13 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
         sql """INSERT INTO ${parent} VALUES (1,1,parse_to_variant('{"p":[1]}')),
                                             (2,2,parse_to_variant('{"p":[]}'))"""
         trigger_and_wait_compaction(parent, "full", 300)
+        assertTrue(sql("DESC ${parent}").any { it[0] == "v.p.x" })
         def projection = "id, CAST(v['p'] AS STRING) FROM ${parent} ORDER BY id"
         def whole = sql "SELECT /*+SET_VAR(disable_nereids_rules='VARIANT_SUB_PATH_PRUNING')*/ ${projection}"
         assertEquals(whole, sql("SELECT ${projection}"))
 
         // Reintroduce the same keys with different types after their old string leaves disappear.
+        sql "SET enable_add_index_for_new_data = true"
         [["old", false], ["absent", false], ["old", true], ["absent", true]].each { history, indexed ->
             def tblMixed = "variant_prune_mixed_${history}_${indexed}"
             sql "DROP TABLE IF EXISTS ${tblMixed}"
@@ -134,6 +138,11 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
             }
             trigger_and_wait_compaction(tblMixed, "full", 300)
             if (indexed) {
+                // SEARCH also succeeds on the unmerged inputs if full compaction fails.
+                def tablet = sql_return_maparray("SHOW TABLETS FROM ${tblMixed}")[0]
+                def (code, out, err) = opsGet(tablet.CompactionStatus)
+                assert code == 0 : err
+                assert parseJson(out).rowsets.size() == 1 : out
                 assertEquals([[2], [3]], sql(hits))
             } else {
                 quickTest("mixed_rows_${history}", "SELECT id, CAST(v AS STRING) FROM ${tblMixed} ORDER BY id")
@@ -189,6 +198,8 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
             layout("dynamic_${scope}", tbl)
             quickTest("counts_${scope}", "SELECT COUNT(*), COUNT(v['gone']) FROM ${tbl}")
             if (scope == "values") {
+                sql "SET enable_inverted_index_query = true"
+                sql "SET enable_match_without_inverted_index = false"
                 qt_root """SELECT COUNT(*) FROM variant_prune_dynamic_values WHERE v MATCH_ANY 'live'"""
             }
         }
