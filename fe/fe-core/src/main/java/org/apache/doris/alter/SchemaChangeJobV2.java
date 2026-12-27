@@ -211,25 +211,23 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
      * store_row_column on).
      */
     protected boolean shadowStoreRowColumn(OlapTable tbl, List<Column> shadowSchema) {
-        if (shadowSchema.stream().noneMatch(Column::isRowStoreColumn)) {
+        boolean enabled = hasRowStoreChange
+                ? (storeRowColumn || !CollectionUtils.isEmpty(rowStoreColumns))
+                : tbl.storeRowColumn();
+        if (!enabled) {
             return false;
         }
-        if (!hasRowStoreChange) {
-            return tbl.storeRowColumn();
-        }
-        return storeRowColumn || !CollectionUtils.isEmpty(rowStoreColumns);
+        return shadowSchema.stream().anyMatch(Column::isRowStoreColumn);
     }
 
     /**
      * The row_store_column_unique_ids of a shadow index's tablets; empty when the shadow index
      * does not enable row store.
      */
-    protected List<Integer> shadowRowStoreColumnUniqueIds(OlapTable tbl, List<Column> shadowSchema) {
-        if (!shadowStoreRowColumn(tbl, shadowSchema)) {
-            return tbl.getRowStoreColumnsUniqueIds(null);
-        }
-        return tbl.getRowStoreColumnsUniqueIds(hasRowStoreChange
-                ? rowStoreColumns : tbl.getTableProperty().getCopiedRowStoreColumns());
+    protected List<Integer> shadowRowStoreColumnUniqueIds(OlapTable tbl, boolean shadowStoreRowColumn) {
+        return shadowStoreRowColumn
+                ? tbl.getRowStoreColumnsUniqueIds(rowStoreColumns)
+                : tbl.getRowStoreColumnsUniqueIds(null);
     }
 
     public void setAlterIndexInfo(boolean indexChange, List<Index> indexes) {
@@ -326,6 +324,8 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                     KeysType originKeysType = tbl.getKeysTypeByIndexId(originIndexId);
 
                     List<Index> tabletIndexes = originIndexId == tbl.getBaseIndexId() ? indexes : null;
+                    boolean shadowStoreRowColumn = shadowStoreRowColumn(tbl, shadowSchema);
+                    List<Integer> shadowRowStoreColUids = shadowRowStoreColumnUniqueIds(tbl, shadowStoreRowColumn);
 
                     for (Tablet shadowTablet : shadowIdx.getTablets()) {
                         long shadowTabletId = shadowTablet.getId();
@@ -354,9 +354,9 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                                     tbl.getTimeSeriesCompactionTimeThresholdSeconds(),
                                     tbl.getTimeSeriesCompactionEmptyRowsetsThreshold(),
                                     tbl.getTimeSeriesCompactionLevelThreshold(),
-                                    shadowStoreRowColumn(tbl, shadowSchema),
+                                    shadowStoreRowColumn,
                                     binlogConfig,
-                                    shadowRowStoreColumnUniqueIds(tbl, shadowSchema),
+                                    shadowRowStoreColUids,
                                     objectPool,
                                     tbl.rowStorePageSize(),
                                     tbl.variantEnableFlattenNested(), tbl.getVariantEscapeDotsInKeys(),
