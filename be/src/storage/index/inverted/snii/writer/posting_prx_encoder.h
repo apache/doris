@@ -61,9 +61,15 @@ public:
     void clear();
 
 private:
+    // Leaves *built false when the reporter does not admit the memory this needs.
+    Status build_resident(const PostingPositionView& positions, std::span<const uint32_t> freqs,
+                          int level, bool take_optional, const format::PrxWindowLimits& limits,
+                          format::PrxWindowBuildOutcome* outcome, bool* built);
     Status build_replayable(const PostingPositionView& positions, std::span<const uint32_t> freqs,
                             int level, const format::PrxWindowLimits& limits,
                             format::PrxWindowBuildOutcome* outcome);
+    // Moves a replayable result into a buffer of exactly its size.
+    Status make_resident();
 
     MemoryReporter* reporter_;
     MemoryReporter::Reservation resident_reservation_;

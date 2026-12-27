@@ -24,6 +24,7 @@
 #include <cstring>
 #include <fstream>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -656,6 +657,77 @@ Status encode_high_level_positions(MemoryReporter* reporter, const std::vector<u
     ByteSource input {Slice(encoded)};
     std::vector<uint32_t> offsets;
     return format::read_prx_window_csr(&input, decoded, &offsets);
+}
+
+struct EncodedPositions {
+    // The posting memory that the result takes.
+    uint64_t bytes = 0;
+    bool optional_kept = false;
+};
+
+// Encodes the positions of two documents within `limit` bytes, `optional_bytes` of which hold
+// optional memory at first. Returns nothing when that does not fit.
+std::optional<EncodedPositions> encode_positions_within(uint64_t limit, uint64_t optional_bytes,
+                                                        uint32_t positions_per_doc, int level) {
+    const std::vector<uint32_t> freqs(2, positions_per_doc);
+    std::vector<uint32_t> positions(2 * positions_per_doc);
+    std::iota(positions.begin(), positions.begin() + positions_per_doc, 0);
+    std::iota(positions.begin() + positions_per_doc, positions.end(), 0);
+
+    MemoryReporter reporter(nullptr, limit);
+    auto optional = reporter.make_optional_reservation();
+    reporter.add_optional_holder([&] { optional.reset(); });
+    EXPECT_TRUE(optional.set_bytes(optional_bytes).ok());
+    PostingPrxEncoder encoder(&reporter);
+    auto outcome = format::PrxWindowBuildOutcome::kNeedsSplit;
+    const Status status = encoder.build(
+            {.flat = positions, .buffer = nullptr, .offset = 0, .count = positions.size()}, freqs,
+            level, format::kReaderPrxWindowLimits, &outcome);
+    if (!status.ok()) {
+        EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+        return std::nullopt;
+    }
+    EXPECT_EQ(outcome, format::PrxWindowBuildOutcome::kBuilt);
+    ByteSource input(encoder.resident_bytes());
+    std::vector<uint32_t> decoded;
+    std::vector<uint32_t> offsets;
+    EXPECT_TRUE(format::read_prx_window_csr(&input, &decoded, &offsets).ok());
+    EXPECT_EQ(decoded, positions);
+    return EncodedPositions {.bytes = reporter.postings_current_bytes(),
+                             .optional_kept = optional.bytes() == optional_bytes};
+}
+
+// Encodes the same positions with and without optional memory under a range of limits.
+void compare_with_optional_memory(uint32_t positions_per_doc, int level) {
+    constexpr uint64_t kOptional = 64 * 1024;
+    uint32_t kept = 0;
+    uint32_t taken = 0;
+    for (uint64_t limit = kOptional + 8192; limit <= kMiB; limit += 8192) {
+        SCOPED_TRACE(limit);
+        const auto with = encode_positions_within(limit, kOptional, positions_per_doc, level);
+        const auto without = encode_positions_within(limit, 0, positions_per_doc, level);
+        ASSERT_EQ(with.has_value(), without.has_value());
+        if (!with.has_value()) {
+            continue;
+        }
+        EXPECT_LE(with->bytes, without->bytes);
+        const auto beside = encode_positions_within(limit - kOptional, 0, positions_per_doc, level);
+        EXPECT_EQ(with->optional_kept, beside.has_value());
+        ++(with->optional_kept ? kept : taken);
+    }
+    EXPECT_GT(kept, 0U);
+    EXPECT_GT(taken, 0U);
+}
+
+// Optional memory never makes the encoder fail, nor its result larger than without it. It stays
+// when the encoder fits beside it.
+TEST(SniiBoundedPostingCodec, PositionsTakeOptionalMemoryOnlyAsTheLastResort) {
+    for (int level : {-3, -19}) {
+        for (uint32_t positions_per_doc : {200, 400, 2000}) {
+            SCOPED_TRACE(::testing::Message() << level << " " << positions_per_doc);
+            compare_with_optional_memory(positions_per_doc, level);
+        }
+    }
 }
 
 TEST(SniiBoundedPostingCodec, HighCompressionLevelUsesAnExplicitlyLargerWorkspace) {

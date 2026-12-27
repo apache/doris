@@ -893,17 +893,24 @@ Status LogicalIndexWriter::flush_streamed_block_bytes(BlockState* state) {
     PostingByteBuffer plain(memory_reporter_);
     PostingByteBuffer compressed(memory_reporter_);
     RETURN_IF_ERROR(build_streamed_dictionary(state, &plain));
-    // Free the staged postings: compression needs the most posting memory of all steps.
     RETURN_IF_ERROR(state->inline_bytes.clear_reuse());
     RETURN_IF_ERROR(state->inline_lengths.clear_reuse());
-    state->inline_bytes.release();
-    state->inline_lengths.release();
     BlockRecord record;
     record.rel_offset = dict_buf_.size();
     record.n_entries = state->block->n_entries();
     record.first_term = state->block_first_term;
     RETURN_IF_ERROR(plain.checksum(&record.checksum));
-    RETURN_IF_ERROR(compress_inline_dictionary_bytes(&plain, dict_block_zstd_level_, &compressed));
+    Status compressed_status =
+            compress_inline_dictionary_bytes(&plain, dict_block_zstd_level_, &compressed);
+    if (compressed_status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+        // The next block would reuse the staging buffers, but compression needs their room more.
+        state->inline_bytes.release();
+        state->inline_lengths.release();
+        RETURN_IF_ERROR(compressed.clear_reuse());
+        compressed_status =
+                compress_inline_dictionary_bytes(&plain, dict_block_zstd_level_, &compressed);
+    }
+    RETURN_IF_ERROR(compressed_status);
     PostingByteBuffer* selected = &plain;
     if (compressed.size() < plain.size()) {
         selected = &compressed;

@@ -51,7 +51,8 @@ Status append_sink(PostingByteBuffer* buffer, const ByteSink& sink) {
     return buffer->append({sink.view().data(), sink.size()});
 }
 
-Status admit_resident_encoder(uint64_t positions, size_t documents, int level,
+// With `take_optional` the encoder may take the room of optional memory.
+Status admit_resident_encoder(uint64_t positions, size_t documents, int level, bool take_optional,
                               MemoryReporter* reporter, MemoryReporter::Reservation* reservation,
                               bool* admitted) {
     // Cover overlapping candidate vectors, geometric growth, and the one-shot
@@ -71,7 +72,8 @@ Status admit_resident_encoder(uint64_t positions, size_t documents, int level,
     if (!*admitted || reporter == nullptr) {
         return Status::OK();
     }
-    const Status status = reservation->set_bytes(scratch);
+    const Status status =
+            take_optional ? reservation->set_bytes(scratch) : reservation->try_set_bytes(scratch);
     if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
         *admitted = false;
         return Status::OK();
@@ -406,28 +408,80 @@ Status PostingPrxEncoder::build(const PostingPositionView& positions,
         *outcome = format::PrxWindowBuildOutcome::kNeedsSplit;
         return Status::OK();
     }
+    bool built = false;
     if (positions.buffer == nullptr) {
-        bool admitted = false;
-        RETURN_IF_ERROR(admit_resident_encoder(positions.count, freqs.size(), level, reporter_,
-                                               &resident_reservation_, &admitted));
-        if (admitted) {
-            if (positions.offset > positions.flat.size() ||
-                positions.count > positions.flat.size() - positions.offset) {
-                return invalid_position_input("position view exceeds its flat input");
-            }
-            ByteSink sink;
-            RETURN_IF_ERROR(format::try_build_prx_window_flat(
-                    positions.flat.subspan(positions.offset, positions.count), freqs, level, limits,
-                    &sink, outcome));
-            resident_ = sink.take();
-            if (reporter_ != nullptr) {
-                RETURN_IF_ERROR(resident_reservation_.set_bytes(resident_.capacity()));
-            }
+        RETURN_IF_ERROR(build_resident(positions, freqs, level, /*take_optional=*/false, limits,
+                                       outcome, &built));
+        if (built) {
             return Status::OK();
         }
     }
+    const format::PrxZstdBudget budget =
+            limits.zstd_budget == nullptr ? format::PrxZstdBudget {} : *limits.zstd_budget;
     replayable_result_ = true;
-    return build_replayable(positions, freqs, level, limits, outcome);
+    Status status = build_replayable(positions, freqs, level, limits, outcome);
+    if (positions.buffer != nullptr) {
+        return status;
+    }
+    if (status.ok() && *outcome == format::PrxWindowBuildOutcome::kBuilt &&
+        !replayable_.spilled()) {
+        // The caller may keep the result while it reserves more. It must not hold more memory than
+        // the resident encoder leaves behind, or optional memory could make the build fail.
+        return make_resident();
+    }
+    if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+        // Compressing in pieces can need more memory than compressing at once, so the resident
+        // encoder gets another try before the build fails.
+        clear();
+        if (limits.zstd_budget != nullptr) {
+            *limits.zstd_budget = budget;
+        }
+        RETURN_IF_ERROR(build_resident(positions, freqs, level, /*take_optional=*/true, limits,
+                                       outcome, &built));
+        if (built) {
+            return Status::OK();
+        }
+    }
+    return status;
+}
+
+Status PostingPrxEncoder::build_resident(const PostingPositionView& positions,
+                                         std::span<const uint32_t> freqs, int level,
+                                         bool take_optional, const format::PrxWindowLimits& limits,
+                                         format::PrxWindowBuildOutcome* outcome, bool* built) {
+    RETURN_IF_ERROR(admit_resident_encoder(positions.count, freqs.size(), level, take_optional,
+                                           reporter_, &resident_reservation_, built));
+    if (!*built) {
+        return Status::OK();
+    }
+    if (positions.offset > positions.flat.size() ||
+        positions.count > positions.flat.size() - positions.offset) {
+        return invalid_position_input("position view exceeds its flat input");
+    }
+    ByteSink sink;
+    RETURN_IF_ERROR(format::try_build_prx_window_flat(
+            positions.flat.subspan(positions.offset, positions.count), freqs, level, limits, &sink,
+            outcome));
+    resident_ = sink.take();
+    if (reporter_ != nullptr) {
+        RETURN_IF_ERROR(resident_reservation_.set_bytes(resident_.capacity()));
+    }
+    return Status::OK();
+}
+
+Status PostingPrxEncoder::make_resident() {
+    if (reporter_ != nullptr) {
+        const Status status = resident_reservation_.set_bytes(replayable_.size());
+        if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+            return Status::OK();
+        }
+        RETURN_IF_ERROR(status);
+    }
+    const auto bytes = replayable_.resident_bytes();
+    resident_ = std::vector<uint8_t>(bytes.begin(), bytes.end());
+    replayable_.release();
+    replayable_result_ = false;
+    return Status::OK();
 }
 
 Status PostingPrxEncoder::build_replayable(const PostingPositionView& positions,

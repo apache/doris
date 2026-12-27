@@ -132,7 +132,8 @@ void RoundTripBesideOptionalMemory(uint64_t left, bool expect_optional_kept) {
     ASSERT_TRUE(taken.set_bytes(kCap - kOptional - left).ok());
 
     SpillableByteBuffer buf(/*cap_bytes=*/UINT64_MAX, "optional", &reporter);
-    const auto bytes = Pattern(200U << 10, 5);
+    // The read window halves from here to 4 KiB exactly.
+    const auto bytes = Pattern(256U << 10, 5);
     ASSERT_TRUE(buf.append(Slice(bytes)).ok());
     EXPECT_TRUE(buf.spilled());
     EXPECT_EQ(optional.bytes(), kOptional);
@@ -145,10 +146,11 @@ void RoundTripBesideOptionalMemory(uint64_t left, bool expect_optional_kept) {
 }
 
 // Optional memory stays while the buffer can go to disk or read itself back in smaller pieces. Only
-// when not even a small piece fits does the buffer take it.
+// when not even a piece of 4 KiB fits does the buffer take it.
 TEST(SniiSpillableByteBuffer, TakesOptionalMemoryOnlyAsTheLastResort) {
     RoundTripBesideOptionalMemory(64U << 10, /*expect_optional_kept=*/true);
-    RoundTripBesideOptionalMemory(5000, /*expect_optional_kept=*/true);
+    RoundTripBesideOptionalMemory(4096, /*expect_optional_kept=*/true);
+    RoundTripBesideOptionalMemory(4095, /*expect_optional_kept=*/false);
     RoundTripBesideOptionalMemory(100, /*expect_optional_kept=*/false);
 }
 
