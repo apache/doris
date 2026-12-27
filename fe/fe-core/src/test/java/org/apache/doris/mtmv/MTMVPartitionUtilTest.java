@@ -373,8 +373,18 @@ public class MTMVPartitionUtilTest {
         String longAsciiName = MTMVPartitionUtil.generatePartitionName(longAsciiOnly);
         Assertions.assertEquals(50, longAsciiName.length(),
                 "expected 50-char hashed name for 49-letter ASCII value: " + longAsciiName);
-        Assertions.assertTrue(longAsciiName.matches("p_a+_[0-9a-f]{12}"),
+        Assertions.assertTrue(longAsciiName.matches("p_a+__[0-9a-f]{12}"),
                 "expected length-triggered hash suffix: " + longAsciiName);
+
+        // Hashed Unicode-only name uses p__<hash>, so an ASCII key equal to <hash> generates p_<hash> and never collides
+        String beijingName = MTMVPartitionUtil.generatePartitionName(beijing);
+        Assertions.assertTrue(beijingName.matches("p__[0-9a-f]{12}"),
+                "expected p__<hash> for Unicode-only value: " + beijingName);
+        String hashOnlyAscii = beijingName.substring("p__".length());
+        PartitionKeyDesc asciiEqualToHash = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue(hashOnlyAscii))));
+        Assertions.assertEquals("p_" + hashOnlyAscii, MTMVPartitionUtil.generatePartitionName(asciiEqualToHash));
+        Assertions.assertNotEquals(beijingName, MTMVPartitionUtil.generatePartitionName(asciiEqualToHash));
 
         // Numeric suffix fallback on a 50-char candidate must truncate before appending "_1" / "_2"
         Set<String> crowdedLong = Sets.newHashSet(longAsciiName);
@@ -516,6 +526,7 @@ public class MTMVPartitionUtilTest {
         DistributionDescriptor distDescriptor = Mockito.mock(DistributionDescriptor.class);
         Mockito.when(mockMv.getDatabase()).thenReturn(mockDb);
         Mockito.when(mockMv.getName()).thenReturn("mv_test");
+        Mockito.when(mockDb.getTableNullable("mv_test")).thenReturn(mockMv);
         Mockito.when(mockMv.getPartitionInfo()).thenReturn(partInfo);
         Mockito.when(mockMv.getDefaultDistributionInfo()).thenReturn(distInfo);
         Mockito.when(distInfo.toDistributionDesc()).thenReturn(distDesc);
@@ -551,6 +562,43 @@ public class MTMVPartitionUtilTest {
             MTMVPartitionUtil.addPartition(mockMv, compactDate);
         }
         Assertions.assertEquals(Arrays.asList("p_20261101", expectedFallback), attemptedNames);
+    }
+
+    @Test
+    public void testAddPartitionExitsWhenMtmvReplaced() throws DdlException {
+        PartitionKeyDesc compactDate = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("20261101"))));
+
+        MTMV staleMv = Mockito.mock(MTMV.class);
+        MTMV replacementMv = Mockito.mock(MTMV.class);
+        Database mockDb = Mockito.mock(Database.class);
+        DistributionInfo distInfo = Mockito.mock(DistributionInfo.class);
+        DistributionDesc distDesc = Mockito.mock(DistributionDesc.class);
+        DistributionDescriptor distDescriptor = Mockito.mock(DistributionDescriptor.class);
+        Mockito.when(staleMv.getDatabase()).thenReturn(mockDb);
+        Mockito.when(staleMv.getName()).thenReturn("mv_test");
+        Mockito.when(staleMv.checkPartitionNameExist("p_20261101")).thenReturn(false);
+        Mockito.when(staleMv.getDefaultDistributionInfo()).thenReturn(distInfo);
+        Mockito.when(distInfo.toDistributionDesc()).thenReturn(distDesc);
+        Mockito.when(distDesc.toDistributionDescriptor()).thenReturn(distDescriptor);
+
+        // Before Env.addPartition, staleMv is still registered; by the time ERR_SAME_NAME_PARTITION is caught,
+        // mv_test has been replaced by replacementMv. addPartition must exit instead of retrying infinitely.
+        Mockito.when(mockDb.getTableNullable("mv_test")).thenReturn(staleMv, replacementMv);
+
+        Env mockEnv = Mockito.mock(Env.class);
+        Mockito.doThrow(new DdlException("Duplicate partition name p_20261101", ErrorCode.ERR_SAME_NAME_PARTITION))
+                .when(mockEnv).addPartition(Mockito.eq(mockDb), Mockito.eq("mv_test"), Mockito.any(AddPartitionOp.class),
+                        Mockito.eq(false), Mockito.eq(0L), Mockito.eq(true), Mockito.isNull());
+
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(mockEnv);
+            Assertions.assertThrows(DdlException.class,
+                    () -> MTMVPartitionUtil.addPartition(staleMv, compactDate));
+        }
+        Mockito.verify(mockEnv, Mockito.times(1)).addPartition(
+                Mockito.eq(mockDb), Mockito.eq("mv_test"), Mockito.any(AddPartitionOp.class),
+                Mockito.eq(false), Mockito.eq(0L), Mockito.eq(true), Mockito.isNull());
     }
 
     @Test

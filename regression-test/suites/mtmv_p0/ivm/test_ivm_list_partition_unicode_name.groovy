@@ -41,6 +41,7 @@ suite("test_ivm_list_partition_unicode_name") {
     """
 
     // Initial rows already contain colliding Unicode and punctuation partition keys,
+    // a CREATE-time colliding pair ('2026-10-01' and '20261001' both map to primary name p_20261001),
     // plus '2026-11-01' (primary name p_20261101) so the later '20261101' exercises
     // refresh-time occupied-name fallback.
     sql """
@@ -49,7 +50,9 @@ suite("test_ivm_list_partition_unicode_name") {
             (2, '上海', 20),
             (3, 'a-b', 30),
             (4, 'a/b', 40),
-            (10, '2026-11-01', 100)
+            (10, '2026-11-01', 100),
+            (12, '2026-10-01', 120),
+            (13, '20261001', 130)
     """
 
     sql """

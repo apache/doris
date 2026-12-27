@@ -741,12 +741,9 @@ public class MTMVPartitionUtil {
                 .hashString(canonicalPartitionDescKey(desc), StandardCharsets.UTF_8)
                 .toString()
                 .substring(0, PARTITION_HASH_LENGTH);
-        int maxBaseWithUnderscore = MAX_PARTITION_NAME_LENGTH - PARTITION_HASH_LENGTH;
-        int maxPrefixLen = (baseName.length() <= maxBaseWithUnderscore && baseName.endsWith("_"))
-                ? maxBaseWithUnderscore
-                : maxBaseWithUnderscore - 1;
+        int maxPrefixLen = MAX_PARTITION_NAME_LENGTH - PARTITION_HASH_LENGTH - 2;
         String prefix = baseName.length() > maxPrefixLen ? baseName.substring(0, maxPrefixLen) : baseName;
-        return prefix.endsWith("_") ? prefix + hash : prefix + "_" + hash;
+        return prefix.endsWith("_") ? prefix + "_" + hash : prefix + "__" + hash;
     }
 
     private static List<PartitionKeyDesc> sortPartitionDescs(Collection<PartitionKeyDesc> descs) {
@@ -884,7 +881,11 @@ public class MTMVPartitionUtil {
      */
     public static void addPartition(MTMV mtmv, PartitionKeyDesc oldPartitionKeyDesc)
             throws DdlException {
+        Database db = (Database) mtmv.getDatabase();
         while (true) {
+            if (db.getTableNullable(mtmv.getName()) != mtmv) {
+                throw new DdlException("MTMV " + mtmv.getName() + " has been dropped or replaced");
+            }
             String partitionName;
             mtmv.readLock();
             try {
@@ -903,11 +904,14 @@ public class MTMVPartitionUtil {
                     mtmv.getDefaultDistributionInfo().toDistributionDesc().toDistributionDescriptor(),
                     partitionProperties, false);
             try {
-                Env.getCurrentEnv().addPartition((Database) mtmv.getDatabase(), mtmv.getName(), addPartitionClause,
+                Env.getCurrentEnv().addPartition(db, mtmv.getName(), addPartitionClause,
                         false, 0, true, null);
                 return;
             } catch (DdlException e) {
                 if (e.getMysqlErrorCode() == ErrorCode.ERR_SAME_NAME_PARTITION) {
+                    if (db.getTableNullable(mtmv.getName()) != mtmv) {
+                        throw e;
+                    }
                     continue;
                 }
                 if (hasLivePartitionDesc(mtmv, oldPartitionKeyDesc)) {
