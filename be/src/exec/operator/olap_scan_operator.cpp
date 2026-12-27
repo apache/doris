@@ -928,6 +928,12 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         int ranges_per_scanner =
                 std::max(1, (int)ranges->size() /
                                     std::min(scanners_per_tablet, size_based_scanners_per_tablet));
+        // Each scanner reads its key ranges of the whole tablet, so they share the BM25 statistics.
+        std::shared_ptr<TabletCollectionStatistics> tablet_collection_statistics;
+        if (_score_runtime != nullptr) {
+            tablet_collection_statistics =
+                    create_tablet_collection_statistics(_read_sources[scan_range_idx]);
+        }
         int64_t num_ranges = ranges->size();
         for (int64_t i = 0; i < num_ranges;) {
             std::vector<doris::OlapScanRange*> scanner_ranges;
@@ -965,8 +971,7 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                                   palo_scan_range.__isset.end_tso
                                           ? std::make_optional(palo_scan_range.end_tso)
                                           : std::nullopt,
-                                  // Each scanner reads the tablet's entire read source.
-                                  nullptr,
+                                  tablet_collection_statistics,
                           });
             scanners->push_back(std::move(scanner));
         }

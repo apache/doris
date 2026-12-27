@@ -25,9 +25,7 @@
 #include <unordered_set>
 
 #include "common/exception.h"
-#include "core/column/column_vector.h"
 #include "core/custom_allocator.h"
-#include "core/data_type/data_type_factory.hpp"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
@@ -53,7 +51,6 @@
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/rowset.h"
 #include "storage/rowset/rowset_reader.h"
-#include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_loader.h"
 #include "storage/tablet/tablet_meta.h"
@@ -476,114 +473,42 @@ VisibleDocFreq cached_visible_doc_freq(index_query::IndexSource& source,
 
 namespace {
 
-Status collect_delete_sign_docs(const std::shared_ptr<segment_v2::Segment>& segment,
-                                const TabletColumn& delete_sign,
-                                const StorageReadOptions& read_options, roaring::Roaring* hidden) {
-    std::shared_ptr<segment_v2::ColumnReader> column_reader;
-    RETURN_IF_ERROR(
-            segment->get_column_reader_for_pruning(delete_sign, read_options, &column_reader));
-    bool may_hold_deletes = true;
-    if (column_reader->has_zone_map()) {
-        segment_v2::ZoneMap zone_map;
-        RETURN_IF_ERROR(column_reader->get_segment_zone_map(&zone_map));
-        // Any sign other than 0 deletes the row. Bounds the zone map cannot vouch for say
-        // nothing.
-        may_hold_deletes = zone_map.pass_all ||
-                           (zone_map.has_not_null && (zone_map.min_value.get<TYPE_TINYINT>() != 0 ||
-                                                      zone_map.max_value.get<TYPE_TINYINT>() != 0));
-    }
-    if (!may_hold_deletes) {
-        return Status::OK();
-    }
-    std::unique_ptr<segment_v2::ColumnIterator> iterator;
-    RETURN_IF_ERROR(segment->new_column_iterator(delete_sign, &iterator, &read_options));
-    segment_v2::ColumnIteratorOptions iterator_options {
-            .use_page_cache = read_options.use_page_cache,
-            .file_reader = segment->file_reader().get(),
-            .stats = read_options.stats,
-            .io_ctx = read_options.io_ctx,
-    };
-    RETURN_IF_ERROR(iterator->init(iterator_options));
-    RETURN_IF_ERROR(iterator->seek_to_ordinal(0));
-    auto data_type = DataTypeFactory::instance().create_data_type(delete_sign);
-    constexpr size_t kBatch = 4096;
-    for (uint32_t begin = 0; begin < segment->num_rows();) {
-        size_t rows = std::min<size_t>(kBatch, segment->num_rows() - begin);
-        MutableColumnPtr column = data_type->create_column();
-        bool has_null = false;
-        RETURN_IF_ERROR(iterator->next_batch(&rows, column, &has_null));
-        if (rows == 0) {
-            return Status::Corruption("segment {} ended after {} of its {} rows", segment->id(),
-                                      begin, segment->num_rows());
-        }
-        const auto& signs = assert_cast<const ColumnInt8&>(*column).get_data();
-        for (size_t i = 0; i < rows; ++i) {
-            if (signs[i] != 0) {
-                hidden->add(begin + static_cast<uint32_t>(i));
-            }
-        }
-        begin += static_cast<uint32_t>(rows);
-    }
-    return Status::OK();
-}
-
 // The rows of a segment that a scan with `hidden_rows` does not return, ascending.
 Status collect_hidden_docs(const RowsetSharedPtr& rowset, const RowsetSegmentView& seg,
-                           const TabletSchema& tablet_schema, const MowHiddenRows& hidden_rows,
-                           const io::IOContext* io_ctx, DorisVector<uint32_t>* hidden_docs,
-                           const ScoringDeletePredicates* delete_predicates, RuntimeState* state) {
-    DORIS_CHECK(hidden_rows.delete_bitmap != nullptr);
+                           const MowHiddenRows& hidden_rows,
+                           const ScoringDeletePredicates& delete_predicates,
+                           const io::IOContext* io_ctx, RuntimeState* state,
+                           DorisVector<uint32_t>* hidden_docs) {
     DORIS_CHECK(hidden_rows.version >= 0);
-    roaring::Roaring hidden =
-            *hidden_rows.delete_bitmap->get_agg(seg.delete_bitmap_key(hidden_rows.version));
-
-    // A row written with the delete sign stays readable until base compaction removes it, while
-    // queries filter it out by predicate.
-    if (tablet_schema.delete_sign_idx() >= 0) {
-        OlapReaderStatistics stats;
-        SegmentCacheHandle cache_handle;
-        // The delete sign is column data, read as the query reads its columns.
-        io::IOContext data_io_ctx;
-        if (io_ctx != nullptr) {
-            data_io_ctx = *io_ctx;
-        }
-        data_io_ctx.is_inverted_index = false;
-        RETURN_IF_ERROR(SegmentLoader::instance()->load_segment(
-                std::static_pointer_cast<BetaRowset>(rowset), seg.ref(), &cache_handle,
-                hidden_rows.use_segment_cache, false, &stats, &data_io_ctx));
-        DORIS_CHECK(cache_handle.get_segments().size() == 1);
-        const auto& segment = cache_handle.get_segments()[0];
-        const TabletColumn& delete_sign = tablet_schema.column(tablet_schema.delete_sign_idx());
-
-        StorageReadOptions read_options(stats);
-        read_options.version = rowset->version();
-        read_options.io_ctx = data_io_ctx;
-        read_options.use_page_cache =
-                hidden_rows.use_page_cache && !config::disable_storage_page_cache;
-        RETURN_IF_ERROR(collect_delete_sign_docs(segment, delete_sign, read_options, &hidden));
-        // Every MoW table has a delete-sign column, so the segment is loaded for light DELETEs too.
-        if (delete_predicates != nullptr) {
-            RETURN_IF_ERROR(delete_predicates->collect(segment, rowset->end_version(), read_options,
-                                                       state, &hidden));
-        }
+    if (hidden_rows.delete_bitmap != nullptr) {
+        const auto marked_rows =
+                hidden_rows.delete_bitmap->get_agg(seg.delete_bitmap_key(hidden_rows.version));
+        hidden_docs->resize(marked_rows->cardinality());
+        marked_rows->toUint32Array(hidden_docs->data());
+    }
+    if (delete_predicates.empty()) {
+        return Status::OK();
     }
 
-    hidden_docs->resize(hidden.cardinality());
-    hidden.toUint32Array(hidden_docs->data());
-    return Status::OK();
-}
-
-// Compiles the DELETE predicates of a scan once for the whole tablet. Returns nullptr without any.
-Result<std::unique_ptr<ScoringDeletePredicates>> compile_delete_predicates(
-        const MowHiddenRows* hidden_rows, const TabletSchemaSPtr& tablet_schema) {
-    if (hidden_rows == nullptr || hidden_rows->delete_predicates == nullptr ||
-        hidden_rows->delete_predicates->empty()) {
-        return nullptr;
+    // The other hidden rows are found by column data, read as the query reads its columns.
+    DORIS_CHECK(hidden_rows.stats != nullptr);
+    io::IOContext data_io_ctx;
+    if (io_ctx != nullptr) {
+        data_io_ctx = *io_ctx;
     }
-    auto predicates = std::make_unique<ScoringDeletePredicates>();
-    RETURN_IF_ERROR_RESULT(
-            predicates->init(*hidden_rows->delete_predicates, hidden_rows->version, tablet_schema));
-    return predicates;
+    data_io_ctx.is_inverted_index = false;
+    SegmentCacheHandle cache_handle;
+    RETURN_IF_ERROR(SegmentLoader::instance()->load_segment(
+            std::static_pointer_cast<BetaRowset>(rowset), seg.ref(), &cache_handle,
+            hidden_rows.use_segment_cache, false, hidden_rows.stats, &data_io_ctx));
+    DORIS_CHECK(cache_handle.get_segments().size() == 1);
+
+    StorageReadOptions read_options(*hidden_rows.stats);
+    read_options.version = rowset->version();
+    read_options.io_ctx = data_io_ctx;
+    read_options.use_page_cache = hidden_rows.use_page_cache && !config::disable_storage_page_cache;
+    return delete_predicates.collect(cache_handle.get_segments()[0], rowset->end_version(),
+                                     read_options, state, hidden_docs);
 }
 
 } // namespace
@@ -620,13 +545,17 @@ Status CollectionStatistics::collect_full_collection(
     }
 
     const bool use_searcher_cache = state->query_options().enable_inverted_index_searcher_cache;
-    const auto delete_predicates = DORIS_TRY(compile_delete_predicates(hidden_rows, tablet_schema));
+    ScoringDeletePredicates delete_predicates;
+    if (hidden_rows != nullptr) {
+        RETURN_IF_ERROR(delete_predicates.init(hidden_rows->delete_predicates, hidden_rows->version,
+                                               tablet_schema));
+    }
     for (const auto& rowset : rowsets) {
         DORIS_CHECK(rowset != nullptr);
         for (auto seg : rowset->segments()) {
             auto status =
                     process_segment(rowset, seg, tablet_schema.get(), collect_infos, hidden_rows,
-                                    io_ctx, use_searcher_cache, delete_predicates.get(), state);
+                                    delete_predicates, io_ctx, use_searcher_cache, state);
             if (!status.ok()) {
                 if (tablet_schema->get_inverted_index_storage_format() !=
                             InvertedIndexStorageFormatPB::SNII &&
@@ -742,8 +671,8 @@ Status CollectionStatistics::extract_collect_info(
 Status CollectionStatistics::process_segment(
         const RowsetSharedPtr& rowset, const RowsetSegmentView& seg,
         const TabletSchema* tablet_schema, const CollectInfoMap& collect_infos,
-        const MowHiddenRows* hidden_rows, io::IOContext* io_ctx, bool use_searcher_cache,
-        const ScoringDeletePredicates* delete_predicates, RuntimeState* state) {
+        const MowHiddenRows* hidden_rows, const ScoringDeletePredicates& delete_predicates,
+        io::IOContext* io_ctx, bool use_searcher_cache, RuntimeState* state) {
     auto seg_path = DORIS_TRY(seg.path());
     auto rowset_meta = rowset->rowset_meta();
 
@@ -769,8 +698,8 @@ Status CollectionStatistics::process_segment(
     // query's memory.
     DorisVector<uint32_t> hidden_docs;
     if (hidden_rows != nullptr) {
-        RETURN_IF_ERROR(collect_hidden_docs(rowset, seg, *tablet_schema, *hidden_rows, io_ctx,
-                                            &hidden_docs, delete_predicates, state));
+        RETURN_IF_ERROR(collect_hidden_docs(rowset, seg, *hidden_rows, delete_predicates, io_ctx,
+                                            state, &hidden_docs));
     }
 
     if (is_snii) {

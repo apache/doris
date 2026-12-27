@@ -321,9 +321,13 @@ Status ParallelScannerBuilder::_load() {
 std::shared_ptr<TabletCollectionStatistics>
 ParallelScannerBuilder::_create_tablet_collection_statistics(
         const TabletReadSource& entire_read_source) const {
-    if (!_share_tablet_collection_statistics) {
-        return nullptr;
-    }
+    return _share_tablet_collection_statistics
+                   ? create_tablet_collection_statistics(entire_read_source)
+                   : nullptr;
+}
+
+std::shared_ptr<TabletCollectionStatistics> create_tablet_collection_statistics(
+        const TabletReadSource& entire_read_source) {
     std::vector<RowsetSharedPtr> rowsets;
     rowsets.reserve(entire_read_source.rs_splits.size());
     for (const auto& rs_split : entire_read_source.rs_splits) {

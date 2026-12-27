@@ -300,8 +300,9 @@ Status OlapScanner::_prepare_impl() {
 
         // A merge-on-write scan leaves out rows its segments still hold, which replicas drop
         // at different times, so the statistics count only the rows the scan returns.
+        // `skip_delete_bitmap` only brings back the rows the bitmap marks: DELETEs still apply.
         std::optional<MowHiddenRows> hidden_rows;
-        if (_tablet_reader_params.delete_bitmap != nullptr) {
+        if (tablet->need_read_delete_bitmap()) {
             const auto& query_options = _state->query_options();
             hidden_rows = MowHiddenRows {
                     .delete_bitmap = _tablet_reader_params.delete_bitmap,
@@ -309,7 +310,8 @@ Status OlapScanner::_prepare_impl() {
                     .use_segment_cache = !query_options.__isset.enable_segment_cache ||
                                          query_options.enable_segment_cache,
                     .use_page_cache = _state->enable_page_cache(),
-                    .delete_predicates = &_tablet_reader_params.delete_predicates};
+                    .delete_predicates = _tablet_reader_params.delete_predicates,
+                    .stats = _tablet_reader->mutable_stats()};
         }
         const MowHiddenRows* hidden_rows_ptr = hidden_rows ? &*hidden_rows : nullptr;
         if (_tablet_collection_statistics != nullptr) {
