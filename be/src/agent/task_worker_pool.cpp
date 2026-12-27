@@ -828,6 +828,16 @@ void alter_cloud_index_callback(CloudStorageEngine& engine, const TAgentTaskRequ
         status = Status::NotFound("could not find tablet {}", alter_inverted_index_rq.tablet_id);
     }
 
+    if (status.is<OBTAIN_LOCK_FAILED>()) {
+        // Another compaction holds the tablet. The next task report does not list this task, so FE
+        // sends it again.
+        LOG(INFO) << "[index_change]tablet is busy, wait for FE to resend the task, signature="
+                  << req.signature << ", tablet_id=" << alter_inverted_index_rq.tablet_id
+                  << ", job_id=" << alter_inverted_index_rq.job_id << ", reason=" << status;
+        remove_task_info(req.task_type, req.signature);
+        return;
+    }
+
     // Return result to fe
     TFinishTaskRequest finish_task_request;
     finish_task_request.__set_backend(BackendOptions::get_local_backend());

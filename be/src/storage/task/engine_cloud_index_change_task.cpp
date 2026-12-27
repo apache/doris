@@ -17,9 +17,6 @@
 
 #include "storage/task/engine_cloud_index_change_task.h"
 
-#include <algorithm>
-#include <chrono>
-
 #include "cloud/cloud_index_change_compaction.h"
 #include "cloud/cloud_tablet_mgr.h"
 #include "cpp/sync_point.h"
@@ -49,15 +46,7 @@ Result<std::shared_ptr<CloudTablet>> EngineCloudIndexChangeTask::_get_tablet() {
 }
 
 Status EngineCloudIndexChangeTask::execute() {
-    using Clock = std::chrono::steady_clock;
-    const auto deadline =
-            Clock::now() + std::chrono::seconds(config::cloud_index_change_task_timeout_second);
-    auto check_timeout = [&] {
-        return Clock::now() < deadline
-                       ? Status::OK()
-                       : Status::InternalError("index change compaction timeout, tablet_id={}.",
-                                               _tablet_id);
-    };
+    int64_t begin_time = MonotonicSeconds();
     std::string tablet_id_str = " tableid:" + std::to_string(_tablet_id);
     // get tablet
     CloudTabletSPtr tablet = DORIS_TRY(_get_tablet());
@@ -69,7 +58,11 @@ Status EngineCloudIndexChangeTask::execute() {
     RETURN_IF_ERROR(tablet->check_rowset_schema_for_build_index(_columns, _schema_version));
 
     while (true) {
-        RETURN_IF_ERROR(check_timeout());
+        int64_t time_cost = MonotonicSeconds() - begin_time;
+        if (time_cost > config::cloud_index_change_task_timeout_second) {
+            return Status::InternalError("index change compaction timeout, tablet_id={}.",
+                                         _tablet_id);
+        }
 
         // get tablet
         CloudTabletSPtr nested_tablet = DORIS_TRY(_get_tablet());
@@ -95,23 +88,18 @@ Status EngineCloudIndexChangeTask::execute() {
                                                              _index_list, _columns);
 
         std::string err_msg;
-        // Waits for a conflicting compaction on this backend to end. Now and then the task starts
-        // over, as the tablet and the rowset to convert may have changed.
         bool is_register_succ = _engine.register_index_change_compaction(
-                index_change_compact, _tablet_id, is_current_iter_base_compact, err_msg,
-                std::min(deadline, Clock::now() + std::chrono::seconds(30)));
+                index_change_compact, _tablet_id, is_current_iter_base_compact, err_msg);
         if (!is_register_succ) {
-            LOG_EVERY_T(INFO, 60) << "[index_change]register index change compaction failed,"
-                                  << tablet_id_str << ", reason:" << err_msg;
-            continue;
+            return Status::ObtainLockFailed(
+                    "register index change compaction failed, tablet_id={}, {}", _tablet_id,
+                    err_msg);
         }
 
         Defer defer {[&]() {
             _engine.unregister_index_change_compaction(_tablet_id, is_current_iter_base_compact);
             VLOG_DEBUG << "[index_change] unregister compaction , " << tablet_id_str;
         }};
-        // Loading the rowsets and waiting for the tablet can use up the time.
-        RETURN_IF_ERROR(check_timeout());
 
         VLOG_DEBUG << "[index_change] begin prepare index change compact, " << tablet_id_str;
         Status prepare_ret = index_change_compact->prepare_compact();

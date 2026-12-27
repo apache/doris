@@ -20,7 +20,6 @@
 #include <bthread/mutex.h>
 
 #include <chrono>
-#include <condition_variable>
 #include <memory>
 #include <mutex>
 
@@ -190,11 +189,9 @@ public:
 
     Status unregister_compaction_stop_token(CloudTabletSPtr tablet, bool clear_ms);
 
-    // Waits until `deadline` for the compactions that hold the tablet, and fails if one still does.
     bool register_index_change_compaction(std::shared_ptr<CloudIndexChangeCompaction> compact,
                                           int64_t tablet_id, bool is_base_compact,
-                                          std::string& err_reason,
-                                          std::chrono::steady_clock::time_point deadline = {});
+                                          std::string& err_reason);
 
     void unregister_index_change_compaction(int64_t tablet_id, bool is_base_compact);
 
@@ -264,8 +261,6 @@ private:
 
     // ATTN: Compactions in maps depend on `CloudTabletMgr` and `CloudMetaMgr`
     mutable std::mutex _compaction_mtx;
-    // Notified when a compaction releases a tablet, for the index changes that wait for it.
-    std::condition_variable _tablet_released_cv;
     mutable std::mutex _cumu_compaction_delay_mtx;
     // tablet_id -> submitted base compaction, guarded by `_compaction_mtx`
     std::unordered_map<int64_t, std::shared_ptr<CloudBaseCompaction>> _submitted_base_compactions;

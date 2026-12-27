@@ -27,7 +27,6 @@
 #include <rapidjson/stringbuffer.h>
 
 #include <algorithm>
-#include <array>
 #include <memory>
 #include <utility>
 #include <variant>
@@ -52,7 +51,6 @@
 #include "common/signal_handler.h"
 #include "common/status.h"
 #include "core/assert_cast.h"
-#include "cpp/sync_point.h"
 #include "io/cache/block_file_cache_downloader.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/file_cache_common.h"
@@ -746,41 +744,41 @@ void CloudStorageEngine::unregister_index_change_compaction(int64_t tablet_id,
     } else {
         _submitted_index_change_cumu_compaction.erase(tablet_id);
     }
-    _tablet_released_cv.notify_all();
 }
 
 bool CloudStorageEngine::register_index_change_compaction(
         std::shared_ptr<CloudIndexChangeCompaction> compact, int64_t tablet_id,
-        bool is_base_compact, std::string& err_reason,
-        std::chrono::steady_clock::time_point deadline) {
-    std::unique_lock lock(_compaction_mtx);
-    auto& index_changes = is_base_compact ? _submitted_index_change_base_compaction
-                                          : _submitted_index_change_cumu_compaction;
-    std::array<bool, 3> holders {};
-    const bool released = _tablet_released_cv.wait_until(lock, deadline, [&] {
-        if (is_base_compact) {
-            holders = {_submitted_base_compactions.contains(tablet_id),
-                       _submitted_full_compactions.contains(tablet_id),
-                       index_changes.contains(tablet_id)};
+        bool is_base_compact, std::string& err_reason) {
+    std::lock_guard lock(_compaction_mtx);
+    if (is_base_compact) {
+        if (_submitted_base_compactions.contains(tablet_id) ||
+            _submitted_full_compactions.contains(tablet_id) ||
+            _submitted_index_change_base_compaction.contains(tablet_id)) {
+            std::stringstream ss;
+            ss << "reason:" << ((int)_submitted_base_compactions.contains(tablet_id)) << ", "
+               << ((int)_submitted_full_compactions.contains(tablet_id)) << ", "
+               << ((int)_submitted_index_change_base_compaction.contains(tablet_id));
+            err_reason = ss.str();
+            return false;
         } else {
-            // The meta service refuses an index change beside a running full compaction, but not
-            // beside a queued one.
-            holders = {_tablet_preparing_cumu_compaction.contains(tablet_id) ||
-                               _submitted_cumu_compactions.contains(tablet_id),
-                       _executing_full_compactions.contains(tablet_id),
-                       index_changes.contains(tablet_id)};
+            _submitted_index_change_base_compaction[tablet_id] = compact;
+            return true;
         }
-        const bool is_held = holders[0] || holders[1] || holders[2];
-        TEST_SYNC_POINT_CALLBACK("CloudStorageEngine::register_index_change_compaction", &is_held,
-                                 &deadline);
-        return !is_held;
-    });
-    if (!released) {
-        err_reason = fmt::format("reason:{:d}, {:d}, {:d}", holders[0], holders[1], holders[2]);
-        return false;
+    } else {
+        if (_tablet_preparing_cumu_compaction.contains(tablet_id) ||
+            _submitted_cumu_compactions.contains(tablet_id) ||
+            _submitted_index_change_cumu_compaction.contains(tablet_id)) {
+            std::stringstream ss;
+            ss << "reason:" << ((int)_tablet_preparing_cumu_compaction.contains(tablet_id)) << ", "
+               << ((int)_submitted_cumu_compactions.contains(tablet_id)) << ", "
+               << ((int)_submitted_index_change_cumu_compaction.contains(tablet_id));
+            err_reason = ss.str();
+            return false;
+        } else {
+            _submitted_index_change_cumu_compaction[tablet_id] = compact;
+        }
+        return true;
     }
-    index_changes[tablet_id] = std::move(compact);
-    return true;
 }
 
 std::vector<CloudTabletSPtr> CloudStorageEngine::_generate_cloud_compaction_tasks(
@@ -1002,7 +1000,6 @@ Status CloudStorageEngine::_submit_base_compaction_task(const CloudTabletSPtr& t
         tablet->set_last_base_compaction_failure_time(now);
         std::lock_guard lock(_compaction_mtx);
         _submitted_base_compactions.erase(tablet->tablet_id());
-        _tablet_released_cv.notify_all();
         return st;
     }
     // Register task with CompactionTaskTracker as PENDING
@@ -1047,7 +1044,6 @@ Status CloudStorageEngine::_submit_base_compaction_task(const CloudTabletSPtr& t
             g_base_compaction_running_task_count << -1;
             std::lock_guard lock(_compaction_mtx);
             _submitted_base_compactions.erase(tablet->tablet_id());
-            _tablet_released_cv.notify_all();
             DorisMetrics::instance()->base_compaction_task_running_total->increment(-1);
             DorisMetrics::instance()->base_compaction_task_pending_total->set_value(
                     _base_compaction_thread_pool->get_queue_size());
@@ -1077,7 +1073,6 @@ Status CloudStorageEngine::_submit_base_compaction_task(const CloudTabletSPtr& t
         tracker->remove_task(compaction_id);
         std::lock_guard lock(_compaction_mtx);
         _submitted_base_compactions.erase(tablet->tablet_id());
-        _tablet_released_cv.notify_all();
         return Status::InternalError("failed to submit base compaction, tablet_id={}",
                                      tablet->tablet_id());
     }
@@ -1119,7 +1114,6 @@ Status CloudStorageEngine::_submit_cumulative_compaction_task(const CloudTabletS
         }
         std::lock_guard lock(_compaction_mtx);
         _tablet_preparing_cumu_compaction.erase(tablet->tablet_id());
-        _tablet_released_cv.notify_all();
         return st;
     }
     // Register task with CompactionTaskTracker as PENDING
@@ -1172,7 +1166,6 @@ Status CloudStorageEngine::_submit_cumulative_compaction_task(const CloudTabletS
         }
         if (compactions.empty()) { // No compactions on this tablet, erase key
             _submitted_cumu_compactions.erase(it);
-            _tablet_released_cv.notify_all();
             // No cumu compaction on this tablet, reset `last_cumu_no_suitable_version_ms` to enable this tablet to
             // enter the compaction scheduling candidate set. The purpose of doing this is to have at least one BE perform
             // cumu compaction on tablet which has suitable versions for cumu compaction.
@@ -1343,7 +1336,6 @@ Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& t
         tablet->set_last_full_compaction_failure_time(now);
         std::lock_guard lock(_compaction_mtx);
         _submitted_full_compactions.erase(tablet->tablet_id());
-        _tablet_released_cv.notify_all();
         return st;
     }
     // Register task with CompactionTaskTracker as PENDING
@@ -1385,7 +1377,6 @@ Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& t
             g_full_compaction_running_task_count << -1;
             std::lock_guard lock(_compaction_mtx);
             _submitted_full_compactions.erase(tablet->tablet_id());
-            _tablet_released_cv.notify_all();
         }};
         auto st = _request_tablet_global_compaction_lock(ReaderType::READER_FULL_COMPACTION, tablet,
                                                          compaction);
@@ -1410,7 +1401,6 @@ Status CloudStorageEngine::_submit_full_compaction_task(const CloudTabletSPtr& t
         tracker->remove_task(compaction_id);
         std::lock_guard lock(_compaction_mtx);
         _submitted_full_compactions.erase(tablet->tablet_id());
-        _tablet_released_cv.notify_all();
         return Status::InternalError("failed to submit full compaction, tablet_id={}",
                                      tablet->tablet_id());
     }

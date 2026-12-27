@@ -15,12 +15,13 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import org.awaitility.Awaitility
 
 import java.util.concurrent.TimeUnit
 
-// The meta service refuses an index change while a full compaction rewrites the same rowsets, so the
-// change has to wait for the compaction to end.
+// The meta service refuses an index change of a tablet that a full compaction holds. FE has to send
+// the change again until the compaction ends, instead of counting failed tasks.
 suite("test_cloud_index_change_outlasts_compaction", "nonConcurrent") {
     if (!isCloudMode()) {
         return
@@ -30,6 +31,8 @@ suite("test_cloud_index_change_outlasts_compaction", "nonConcurrent") {
     def blockCompaction = "CloudFullCompaction::execute_compact.block"
 
     sql "SET enable_add_index_for_new_data = true"
+    // A MATCH query on a column without an index fails.
+    sql "SET enable_match_without_inverted_index = false"
     sql "DROP TABLE IF EXISTS ${tableName} FORCE"
     sql """
         CREATE TABLE ${tableName} (
@@ -50,7 +53,8 @@ suite("test_cloud_index_change_outlasts_compaction", "nonConcurrent") {
     }
 
     def tablet = sql_return_maparray("SHOW TABLETS FROM ${tableName}")[0]
-    def backend = sql_return_maparray("SHOW BACKENDS").find { it.BackendId == tablet.BackendId }
+    def backends = sql_return_maparray("SHOW BACKENDS")
+    def backend = backends.find { it.BackendId == tablet.BackendId }
     def isCompactionRunning = {
         return !sql("""
             SELECT COMPACTION_ID FROM information_schema.be_compaction_tasks
@@ -63,12 +67,21 @@ suite("test_cloud_index_change_outlasts_compaction", "nonConcurrent") {
             SHOW BUILD INDEX WHERE TableName = "${tableName}" ORDER BY CreateTime DESC LIMIT 1
         """)[0].State
     }
-
     // FE lists the tasks that failed at least once.
     def failedTasks = {
-        return sql("SHOW PROC '/tasks/ALTER_INVERTED_INDEX/${tablet.BackendId}'").collect { it[0] }
+        return backends.collectMany {
+            sql("SHOW PROC '/tasks/ALTER_INVERTED_INDEX/${it.BackendId}'").collect { row -> row[0] }
+        }
     }
     def earlierFailedTasks = failedTasks()
+    // The backend counts a task after its execution, whatever the result.
+    def executedTasks = {
+        def metrics = Http.GET("http://${backend.Host}:${backend.HttpPort}/metrics", false, false)
+        return metrics.readLines().find {
+            it.startsWith("doris_be_thread_pool_task_execution_count_total{") &&
+                    it.contains('"TaskWP_ALTER_INVERTED_INDEX"')
+        }.tokenize().last().toLong()
+    }
 
     GetDebugPoint().clearDebugPointsForAllBEs()
     try {
@@ -81,12 +94,13 @@ suite("test_cloud_index_change_outlasts_compaction", "nonConcurrent") {
         Awaitility.await().atMost(60, TimeUnit.SECONDS)
                 .pollInterval(200, TimeUnit.MILLISECONDS).until { isCompactionRunning() }
 
+        def earlierExecutedTasks = executedTasks()
         sql "DROP INDEX idx_k ON ${tableName}"
-        // The task waits in the backend, so FE does not have to send it again.
-        for (int second = 0; second < 30; ++second) {
-            assertNotEquals("CANCELLED", indexChangeState())
+        // The backend refuses the task at least twice, and FE counts no failure.
+        Awaitility.await().atMost(120, TimeUnit.SECONDS).pollInterval(1, TimeUnit.SECONDS).until {
+            def executed = executedTasks() - earlierExecutedTasks
             assertEquals([], failedTasks() - earlierFailedTasks)
-            sleep(1000)
+            return executed >= 2
         }
         assertTrue(isCompactionRunning())
         assertEquals("RUNNING", indexChangeState())
@@ -94,12 +108,13 @@ suite("test_cloud_index_change_outlasts_compaction", "nonConcurrent") {
         GetDebugPoint().disableDebugPointForAllBEs(blockCompaction)
     }
 
-    Awaitility.await().atMost(60, TimeUnit.SECONDS).pollInterval(200, TimeUnit.MILLISECONDS).until {
+    Awaitility.await().atMost(120, TimeUnit.SECONDS)
+            .pollInterval(200, TimeUnit.MILLISECONDS).until {
         def state = indexChangeState()
         assertNotEquals("CANCELLED", state)
         return state == "FINISHED"
     }
-    // Both the compaction and the index change took effect.
+    // Both the compaction and the index change took effect, and idx_note is the remaining index.
     check_nested_index_file(backend.Host, backend.HttpPort, tablet.TabletId, 2, 1, "V3")
     assertEquals(5, sql("SELECT k FROM ${tableName} WHERE note MATCH 'engineer'").size())
 }

@@ -18,26 +18,36 @@
 #include <gen_cpp/cloud.pb.h>
 #include <gtest/gtest.h>
 
+#include <vector>
+
+#include "agent/task_worker_pool.h"
+#include "agent/utils.h"
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet.h"
+#include "cloud/cloud_tablet_mgr.h"
 #include "common/status.h"
 #include "cpp/sync_point.h"
 #include "json2pb/json_to_pb.h"
+#include "runtime/cluster_info.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/task/engine_cloud_index_change_task.h"
 #include "testutil/test_config.h"
+#include "util/threadpool.h"
 
 namespace doris {
 
 class CloudIndexChangeTaskTest : public testing::Test {
 public:
-    void SetUp() {
+    void SetUp() override {
         _engine = std::make_unique<CloudStorageEngine>(EngineOptions {});
         auto sp = SyncPoint::get_instance();
         sp->enable_processing();
     }
 
-    void TearDown() {}
+    void TearDown() override {
+        SyncPoint::get_instance()->clear_all_call_backs();
+        SyncPoint::get_instance()->disable_processing();
+    }
 
     void init_rs_meta(RowsetMetaSharedPtr& pb1, int64_t start, int64_t end) {
         std::string json_rowset_meta = R"({
@@ -333,6 +343,137 @@ TEST_F(CloudIndexChangeTaskTest, register_task_conflict_test) {
     ret = _engine->register_index_change_compaction(index_change_compact, tablet_id, false,
                                                     err_reason);
     ASSERT_FALSE(ret);
+}
+
+// An index change of a tablet with one rowset to convert.
+class CloudIndexChangeBusyTest : public CloudIndexChangeTaskTest {
+public:
+    void SetUp() override {
+        CloudIndexChangeTaskTest::SetUp();
+        TabletMetaPB tablet_meta_pb;
+        tablet_meta_pb.set_tablet_id(kTabletId);
+        tablet_meta_pb.set_tablet_state(PB_RUNNING);
+        *tablet_meta_pb.mutable_tablet_uid() = TabletUid::gen_uid().to_proto();
+        auto tablet_meta = std::make_shared<TabletMeta>();
+        tablet_meta->init_from_pb(tablet_meta_pb);
+        _engine->tablet_mgr().put_tablet_for_UT(
+                std::make_shared<CloudTablet>(*_engine, tablet_meta));
+        auto rowset_meta = std::make_shared<RowsetMeta>();
+        init_rs_meta(rowset_meta, 2, 2);
+        RowsetSharedPtr rowset =
+                std::make_shared<BetaRowset>(std::make_shared<TabletSchema>(), rowset_meta, "");
+
+        auto* sync_point = SyncPoint::get_instance();
+        sync_point->clear_all_call_backs();
+        mock("CloudMetaMgr::sync_tablet_rowsets", [] { return Status::OK(); });
+        mock("CloudTablet::pick_a_rowset_for_index_change",
+             [this, rowset] { return Result<RowsetSharedPtr>(_is_converted ? nullptr : rowset); });
+        mock("CloudIndexChangeCompaction::execute_compact", [this] {
+            _is_converted = _compaction_result.ok();
+            return _compaction_result;
+        });
+        sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [this](auto&& args) {
+            ++_lock_requests;
+            auto* ret = try_any_cast_ret<Status>(args);
+            ret->second = true;
+            if (_is_busy_in_meta_service) {
+                auto* response = try_any_cast<cloud::StartTabletJobResponse*>(args[1]);
+                response->mutable_status()->set_code(cloud::JOB_TABLET_BUSY);
+                ret->first = Status::InternalError<false>("mock compaction in the meta service");
+            }
+        });
+    }
+
+    template <typename Function>
+    static void mock(const std::string& point, Function function) {
+        SyncPoint::get_instance()->set_call_back(point, [function](auto&& args) {
+            auto* ret = try_any_cast_ret<decltype(function())>(args);
+            ret->first = function();
+            ret->second = true;
+        });
+    }
+
+    static TAlterInvertedIndexReq request() {
+        TAlterInvertedIndexReq request;
+        request.__set_tablet_id(kTabletId);
+        return request;
+    }
+
+    Status execute() { return EngineCloudIndexChangeTask(*_engine, request()).execute(); }
+
+    bool is_registered() const {
+        return _engine->_submitted_index_change_cumu_compaction.contains(kTabletId);
+    }
+
+    static constexpr int64_t kTabletId = 1000;
+    bool _is_converted = false;
+    bool _is_busy_in_meta_service = false;
+    int _lock_requests = 0;
+    Status _compaction_result = Status::OK();
+};
+
+TEST_F(CloudIndexChangeBusyTest, keeps_registration_of_other_task) {
+    std::string reason;
+    ASSERT_TRUE(_engine->register_index_change_compaction(nullptr, kTabletId, false, reason));
+
+    EXPECT_TRUE(execute().is<ErrorCode::OBTAIN_LOCK_FAILED>());
+    EXPECT_TRUE(is_registered());
+    EXPECT_FALSE(_is_converted);
+
+    _engine->unregister_index_change_compaction(kTabletId, false);
+    EXPECT_TRUE(execute().ok());
+    EXPECT_FALSE(is_registered());
+    EXPECT_TRUE(_is_converted);
+}
+
+TEST_F(CloudIndexChangeBusyTest, releases_registration_when_meta_service_is_busy) {
+    _is_busy_in_meta_service = true;
+    EXPECT_TRUE(execute().is<ErrorCode::OBTAIN_LOCK_FAILED>());
+    EXPECT_FALSE(is_registered());
+    EXPECT_FALSE(_is_converted);
+
+    _is_busy_in_meta_service = false;
+    EXPECT_TRUE(execute().ok());
+    EXPECT_TRUE(_is_converted);
+}
+
+// FE sends a task again when the backend neither reports a result nor lists the task.
+TEST_F(CloudIndexChangeBusyTest, refused_task_is_not_reported) {
+    static ClusterInfo cluster_info;
+    MasterServerClient::create(&cluster_info);
+    std::vector<TStatusCode::type> reported;
+    SyncPoint::get_instance()->set_call_back(
+            "MasterServerClient::finish_task", [&reported](auto&& args) {
+                const auto* request = try_any_cast<const TFinishTaskRequest*>(args[0]);
+                reported.push_back(request->task_status.status_code);
+                try_any_cast_ret<Status>(args)->second = true;
+            });
+    TaskWorkerPool workers("index_change_test", 1, [this](const TAgentTaskRequest& task) {
+        alter_cloud_index_callback(*_engine, task);
+    });
+    TAgentTaskRequest task;
+    task.__set_task_type(TTaskType::ALTER_INVERTED_INDEX);
+    task.__set_signature(kTabletId);
+    task.__set_alter_inverted_index_req(request());
+    auto run_task = [&workers, &task] {
+        EXPECT_TRUE(workers.submit_task(task).ok());
+        workers._thread_pool->wait();
+    };
+
+    _is_busy_in_meta_service = true;
+    run_task();
+    run_task();
+    EXPECT_EQ(2, _lock_requests);
+    EXPECT_TRUE(reported.empty());
+
+    _is_busy_in_meta_service = false;
+    _compaction_result = Status::InternalError<false>("mock failed compaction");
+    run_task();
+    EXPECT_EQ(std::vector {TStatusCode::INTERNAL_ERROR}, reported);
+
+    _compaction_result = Status::OK();
+    run_task();
+    EXPECT_EQ((std::vector {TStatusCode::INTERNAL_ERROR, TStatusCode::OK}), reported);
 }
 
 } // namespace doris
