@@ -61,6 +61,7 @@ import org.apache.logging.log4j.Logger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -83,6 +84,10 @@ public class MTMVPartitionUtil {
     // use this "pn_" prefix instead: string values always yield a "p_" name (second char '_'), so a "pn_"
     // name (second char 'n') can never collide, keeping the real-NULL and 'NULL'-string partitions distinct.
     private static final String PARTITION_NAME_NULL_PREFIX = "pn_";
+    private static final int MAX_PARTITION_NAME_LENGTH = 50;
+    private static final int PARTITION_HASH_LENGTH = 12;
+    private static final Pattern DATE_OR_DATETIME_PATTERN =
+            Pattern.compile("^\\d{4}-?\\d{2}-?\\d{2}([ T]\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?)?$");
 
     private static final List<MTMVRelatedPartitionDescGeneratorService> partitionDescGenerators = ImmutableList
             .of(
@@ -203,9 +208,10 @@ public class MTMVPartitionUtil {
             throws AnalysisException {
         List<AllPartitionDesc> res = Lists.newArrayList();
         HashMap<String, String> partitionProperties = Maps.newHashMap();
-        Set<PartitionKeyDesc> relatedPartitionDescs = generateRelatedPartitionDescs(mvPartitionInfo, mvProperties,
-                partitionColumns, Maps.newHashMap())
-                .keySet();
+        List<PartitionKeyDesc> relatedPartitionDescs = Lists.newArrayList(
+                generateRelatedPartitionDescs(mvPartitionInfo, mvProperties,
+                        partitionColumns, Maps.newHashMap()).keySet());
+        relatedPartitionDescs.sort(Comparator.comparing(MTMVPartitionUtil::canonicalPartitionDescKey));
         Set<String> usedPartitionNames = Sets.newHashSet();
         for (PartitionKeyDesc partitionKeyDesc : relatedPartitionDescs) {
             String partitionName = generateUniquePartitionName(partitionKeyDesc, usedPartitionNames);
@@ -615,9 +621,6 @@ public class MTMVPartitionUtil {
         return true;
     }
 
-    private static final int MAX_PARTITION_NAME_LENGTH = 50;
-    private static final int PARTITION_HASH_LENGTH = 12;
-
     /**
      * like p_00000101_20170201
      *
@@ -677,13 +680,15 @@ public class MTMVPartitionUtil {
                 if (StringUtils.isEmpty(str)) {
                     return true;
                 }
+                if (DATE_OR_DATETIME_PATTERN.matcher(str).matches()) {
+                    continue;
+                }
                 for (int i = 0; i < str.length(); i++) {
                     char ch = str.charAt(i);
                     boolean isAsciiAlphaNum = (ch >= 'a' && ch <= 'z')
                             || (ch >= 'A' && ch <= 'Z')
                             || (ch >= '0' && ch <= '9');
-                    boolean isCommonTimestampSep = (ch == ' ' || ch == ':' || ch == '.');
-                    if (!isAsciiAlphaNum && !isCommonTimestampSep) {
+                    if (!isAsciiAlphaNum) {
                         return true;
                     }
                 }
@@ -697,8 +702,10 @@ public class MTMVPartitionUtil {
                 .hashString(canonicalPartitionDescKey(desc), StandardCharsets.UTF_8)
                 .toString()
                 .substring(0, PARTITION_HASH_LENGTH);
-        boolean endsWithUnderscore = baseName.endsWith("_");
-        int maxPrefixLen = MAX_PARTITION_NAME_LENGTH - PARTITION_HASH_LENGTH - (endsWithUnderscore ? 0 : 1);
+        int maxBaseWithUnderscore = MAX_PARTITION_NAME_LENGTH - PARTITION_HASH_LENGTH;
+        int maxPrefixLen = (baseName.length() <= maxBaseWithUnderscore && baseName.endsWith("_"))
+                ? maxBaseWithUnderscore
+                : maxBaseWithUnderscore - 1;
         String prefix = baseName.length() > maxPrefixLen ? baseName.substring(0, maxPrefixLen) : baseName;
         return prefix.endsWith("_") ? prefix + hash : prefix + "_" + hash;
     }

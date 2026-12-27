@@ -48,6 +48,7 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -337,6 +338,37 @@ public class MTMVPartitionUtilTest {
         String second = MTMVPartitionUtil.generateUniquePartitionName(compact, used);
         Assertions.assertNotEquals(first, second);
         Assertions.assertTrue(second.length() <= 50);
+
+        // ISO DATE and DATETIME LIST partitions preserve existing readable names without hashing
+        PartitionKeyDesc dateList = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("2024-01-01"))));
+        PartitionKeyDesc dtList = PartitionKeyDesc.createIn(
+                Collections.singletonList(Collections.singletonList(new PartitionValue("2024-01-01 00:00:00"))));
+        Assertions.assertEquals("p_20240101", MTMVPartitionUtil.generatePartitionName(dateList));
+        Assertions.assertEquals("p_20240101000000", MTMVPartitionUtil.generatePartitionName(dtList));
+
+        // Over-50-char truncation with trailing underscore (baseName length > 38 && endsWith("_"))
+        String longAscii = "a".repeat(38);
+        PartitionKeyDesc longWithUnicode = PartitionKeyDesc.createIn(Arrays.asList(
+                Collections.singletonList(new PartitionValue(longAscii)),
+                Collections.singletonList(new PartitionValue("北京"))));
+        String truncatedName = MTMVPartitionUtil.generatePartitionName(longWithUnicode);
+        Assertions.assertTrue(truncatedName.length() <= 50,
+                "truncated name exceeds 50 chars: " + truncatedName + " (" + truncatedName.length() + ")");
+
+        // Numeric suffix fallback (_1, _2) when both candidate and hashed name already exist
+        Set<String> crowded = Sets.newHashSet();
+        String baseCand = MTMVPartitionUtil.generatePartitionName(plain);
+        crowded.add(baseCand);
+        String hashedCand = MTMVPartitionUtil.generateUniquePartitionName(plain, crowded);
+        crowded.add(hashedCand);
+        String suffix1 = MTMVPartitionUtil.generateUniquePartitionName(plain, crowded);
+        Assertions.assertTrue(suffix1.endsWith("_1"), "expected _1 suffix: " + suffix1);
+        Assertions.assertTrue(suffix1.length() <= 50);
+        crowded.add(suffix1);
+        String suffix2 = MTMVPartitionUtil.generateUniquePartitionName(plain, crowded);
+        Assertions.assertTrue(suffix2.endsWith("_2"), "expected _2 suffix: " + suffix2);
+        Assertions.assertTrue(suffix2.length() <= 50);
     }
 
     @Test
