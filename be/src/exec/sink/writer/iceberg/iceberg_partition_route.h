@@ -17,11 +17,11 @@
 
 #pragma once
 
-#include <algorithm>
 #include <array>
+#include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <optional>
-#include <span>
 #include <string_view>
 
 #include "core/block/block.h"
@@ -35,169 +35,154 @@
 
 namespace doris::iceberg {
 
-// The transformed block owns the data and null maps for the duration of dispatch.
-struct PartitionRouteField {
-    const IColumn* values;
-    const UInt8* nulls;
+// The node-based writer map owns these groups. Rehashing the map and growing a
+// permutation both preserve the address of the group for the entire dispatch.
+struct PartitionRows {
+    explicit PartitionRows(size_t first) : positions {first} {}
+    PartitionRows(const PartitionRows&) = delete;
+    PartitionRows& operator=(const PartitionRows&) = delete;
 
-    std::optional<StringRef> value_at(size_t row) const {
-        if (nulls && nulls[row]) {
-            return std::nullopt;
-        }
-        return values->get_data_at(row);
-    }
+    IColumn::Permutation positions;
+    // Exact key for one INT (NULL is outside the 32-bit range). Other keys
+    // store a hash and require comparing the representative row on a match.
+    uint64_t tag = 0;
+    PartitionRows* children[2] {};
 };
 
-// Tuple keys borrow the first matching row from the transformed block.
-struct PartitionRouteHash {
-    std::span<const PartitionRouteField> fields;
+// Index the first row of each pending writer. Only a canonical writer lookup
+// can create a group. The index borrows the transformed block and allocates no nodes.
+class PartitionRouteIndex {
+public:
+    explicit PartitionRouteIndex(const Block& block) : _block(block) {
+        static_assert(sizeof(PartitionRouteIndex) <= 3 * 1024);
+        size_t dynamic = 0;
+        Field key {};
+        for (size_t i = 0; i < _block.columns(); ++i) {
+            auto field = _describe(i);
+            if (i < _fields.size()) {
+                _fields[i] = field;
+            }
+            if (field.values) {
+                key = field;
+                ++dynamic;
+            }
+        }
+        if (dynamic == 1) {
+            _ints = check_and_get_column<ColumnInt32>(key.values);
+            _nulls = key.nulls;
+        }
+    }
 
-    size_t operator()(size_t row) const {
+    struct Lookup {
+        PartitionRows* match;
+        PartitionRows** vacant;
+        uint64_t tag;
+
+        void insert(PartitionRows& group) const {
+            if (vacant) {
+                group.tag = tag;
+                *vacant = &group;
+            }
+        }
+    };
+
+    Lookup find(size_t row) {
+        const uint64_t tag = _ints ? _int_key(row) : _hash(row);
+        const uint64_t hash = _ints ? int_hash64(tag) : tag;
+        auto** link = &_roots[hash % _roots.size()];
+        // The low bits select a root. Each descent consumes one more bit.
+        // Even identical full hashes cannot turn a bucket into an unbounded scan.
+        for (unsigned bit = ROOT_BITS; *link; ++bit) {
+            auto* group = *link;
+            if (group->tag == tag && (_ints || _equal(group->positions[0], row))) {
+                return {group, nullptr, tag};
+            }
+            if (bit == 64) {
+                return {nullptr, nullptr, tag};
+            }
+            link = &group->children[(hash >> bit) & 1];
+        }
+        return {nullptr, link, tag};
+    }
+
+private:
+    struct Field {
+        const IColumn* values;
+        const UInt8* nulls;
+        enum class Floating { NONE, FLOAT32, FLOAT64 } floating;
+
+        std::optional<StringRef> at(size_t row) const {
+            if (nulls && nulls[row]) {
+                return std::nullopt;
+            }
+            // Iceberg formats every NaN as "NaN". Empty bytes are unambiguous
+            // within a fixed-width float field. Preserve the sign of zero.
+            if ((floating == Floating::FLOAT64 &&
+                 std::isnan(static_cast<const ColumnFloat64*>(values)->get_data()[row])) ||
+                (floating == Floating::FLOAT32 &&
+                 std::isnan(static_cast<const ColumnFloat32*>(values)->get_data()[row]))) {
+                return StringRef("", 0);
+            }
+            return values->get_data_at(row);
+        }
+    };
+
+    Field _describe(size_t i) const {
+        const auto* column = _block.get_by_position(i).column.get();
+        // Static and retained void fields are constant within the block.
+        if (is_column_const(*column)) {
+            return {};
+        }
+        const UInt8* nulls = nullptr;
+        if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+            nulls = nullable->get_null_map_data().data();
+            column = &nullable->get_nested_column();
+        }
+        auto type = is_column<ColumnFloat64>(column)   ? Field::Floating::FLOAT64
+                    : is_column<ColumnFloat32>(column) ? Field::Floating::FLOAT32
+                                                       : Field::Floating::NONE;
+        return {column, nulls, type};
+    }
+
+    // Inline descriptors are a convenience, not a limit on key width.
+    Field _field(size_t i) const { return i < _fields.size() ? _fields[i] : _describe(i); }
+
+    uint64_t _int_key(size_t row) const {
+        return _nulls && _nulls[row] ? (1ULL << 32) : static_cast<uint32_t>(_ints->get_data()[row]);
+    }
+
+    uint64_t _hash(size_t row) const {
         size_t seed = 0;
-        for (const auto& field : fields) {
-            const auto value = field.value_at(row);
-            // Frame each field separately. NULL, empty strings and equal prefixes of
-            // different lengths must not systematically fall into the same bucket.
+        for (size_t i = 0; i < _block.columns(); ++i) {
+            auto field = _field(i);
+            if (!field.values) {
+                continue;
+            }
+            auto value = field.at(row);
             HashUtil::hash_combine(seed, value ? value->size : std::string_view::npos);
-            if (value && value->size != 0) {
+            if (value && value->size) {
                 seed = HashUtil::xxHash64WithSeed(value->data, value->size, seed);
             }
         }
         return seed;
     }
+
+    bool _equal(size_t a, size_t b) const {
+        for (size_t i = 0; i < _block.columns(); ++i) {
+            auto field = _field(i);
+            if (field.values && field.at(a) != field.at(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static constexpr unsigned ROOT_BITS = 8;
+    std::array<PartitionRows*, 1 << ROOT_BITS> _roots {};
+    std::array<Field, 16> _fields;
+    const Block& _block;
+    const ColumnInt32* _ints = nullptr;
+    const UInt8* _nulls = nullptr;
 };
-
-struct PartitionRouteEqual {
-    std::span<const PartitionRouteField> fields;
-
-    bool operator()(size_t lhs, size_t rhs) const {
-        return std::ranges::all_of(fields, [lhs, rhs](const PartitionRouteField& field) {
-            return field.value_at(lhs) == field.value_at(rhs);
-        });
-    }
-};
-
-// Optional index for one dispatch. Never allocate or resize on behalf of the cache.
-// The writer owns the row lists in a node-based map, whose references survive rehash.
-class PartitionRouteCache {
-public:
-    explicit PartitionRouteCache(const Block& transformed, const auto& partitions) {
-        for (size_t i = 0; i < transformed.columns(); ++i) {
-            const auto* column = transformed.get_by_position(i).column.get();
-            // Static and void fields still participate in the canonical writer key.
-            if (partitions[i].source_idx() < 0 || is_column_const(*column)) {
-                continue;
-            }
-            if (_field_count == _fields.size()) {
-                // Never use a prefix of a wide key.
-                _disabled = true;
-                return;
-            }
-            if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
-                _fields[_field_count++] = {&nullable->get_nested_column(),
-                                           nullable->get_null_map_data().data()};
-            } else {
-                _fields[_field_count++] = {column, nullptr};
-            }
-        }
-        if (_field_count == 1) {
-            _int_keys = check_and_get_column<ColumnInt32>(_fields[0].values);
-        }
-    }
-
-    struct Slot {
-        IColumn::Permutation* positions = nullptr;
-        uint32_t row = 0;
-        uint32_t tag = 0;
-    };
-
-    // A null slot means bypass. An empty slot becomes a hit only after the caller
-    // resolves the real writer and records the first row in its list.
-    Slot* probe(uint32_t row) {
-        if (_disabled) {
-            return nullptr;
-        }
-        if (_int_keys) {
-            if (_fields[0].nulls && _fields[0].nulls[row]) {
-                return &_null_slot;
-            }
-            return _probe_int(static_cast<uint32_t>(_int_keys->get_data()[row]));
-        }
-        const std::span fields(_fields.data(), _field_count);
-        const size_t hash = PartitionRouteHash {fields}(row);
-        const auto tag = static_cast<uint32_t>(hash);
-        auto matches = [&](const Slot& slot) {
-            return slot.tag == tag && PartitionRouteEqual {fields}(slot.row, row);
-        };
-        for (size_t i = 0; i < MAX_PROBES; ++i) {
-            auto& slot = _slots[(hash + i) % _slots.size()];
-            if (!slot.positions) {
-                slot.row = row;
-                slot.tag = tag;
-                return &slot;
-            }
-            if (matches(slot)) {
-                return &slot;
-            }
-        }
-
-        // Give hot keys outside the probe window a second chance without evicting
-        // primary entries. Use different hash bits for keys sharing a starting slot.
-        auto& overflow = _overflow[(hash / _slots.size()) % _overflow.size()];
-        if (!overflow.positions || !matches(overflow)) {
-            overflow = {.row = row, .tag = tag};
-        }
-        return &overflow;
-    }
-
-private:
-    // An INT tag is the entire key. Keep all keys up to the default writer limit
-    // instead of letting colliding hot keys evict each other. The index is at most
-    // half full, so even a miss at capacity can stop at an empty entry.
-    Slot* _probe_int(uint32_t key) {
-        const size_t hash = int_hash64(key);
-        // An odd stride visits every bucket in a power-of-two index, even when
-        // many keys share their low hash bits.
-        const size_t step = (hash / _int_index.size()) | 1;
-        size_t pos = hash % _int_index.size();
-        while (auto index = _int_index[pos]) {
-            auto& slot = _slots[index - 1];
-            if (slot.tag == key) {
-                return &slot;
-            }
-            pos = (pos + step) % _int_index.size();
-        }
-        if (_int_count == _slots.size()) {
-            // A higher writer limit can expose more keys. Keep their reuse best-effort
-            // without displacing any of the first CAPACITY distinct INTs.
-            auto& overflow = _overflow[(hash / _slots.size()) % _overflow.size()];
-            if (overflow.tag != key) {
-                overflow = {.tag = key};
-            }
-            return &overflow;
-        }
-        auto& slot = _slots[_int_count];
-        slot.tag = key;
-        _int_index[pos] = ++_int_count;
-        return &slot;
-    }
-
-    // Fixed storage independent of block size and writer limits.
-    static constexpr size_t MAX_PROBES = 8;
-    static constexpr size_t CAPACITY = 128;
-    static_assert(CAPACITY <= UINT8_MAX && (CAPACITY & (CAPACITY - 1)) == 0);
-    std::array<Slot, CAPACITY> _slots;
-    // One-based slot numbers, zero means empty. Only used for a single INT field.
-    std::array<uint8_t, 2 * CAPACITY> _int_index {};
-    std::array<Slot, 8> _overflow;
-    Slot _null_slot;
-    std::array<PartitionRouteField, 8> _fields {};
-    size_t _field_count = 0;
-    const ColumnInt32* _int_keys = nullptr;
-    uint8_t _int_count = 0;
-    bool _disabled = false;
-};
-
-static_assert(sizeof(PartitionRouteCache) <= 3 * 1024);
 
 } // namespace doris::iceberg
