@@ -23,6 +23,8 @@ suite("test_match_condition_cache", "p0") {
     sql "SET enable_profile = true"
     sql "SET profile_level = 2"
     sql "SET enable_inverted_index_query = true"
+    // The condition cache covers only predicates pushed down to the scan.
+    sql "SET enable_common_expr_pushdown = true"
 
     sql "DROP TABLE IF EXISTS test_match_condition_cache"
     sql """
