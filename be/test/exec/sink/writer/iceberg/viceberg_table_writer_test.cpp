@@ -551,18 +551,27 @@ TEST(VIcebergTableWriterTest, ReuseIntegerRoutesOnlyWithinOneBlock) {
     }
 }
 
-static void check_int_routes(const std::vector<Int32>& values, bool fail_format = false) {
+enum class RouteFormatFailure { NONE, BAD_ALLOC, DORIS_MEM_ALLOC };
+
+static void check_int_routes(const std::vector<Int32>& values,
+                             RouteFormatFailure failure = RouteFormatFailure::NONE) {
+    static constexpr char allocation_error[] = "injected Iceberg key allocation failure";
     class CountingIdentity : public IdentityPartitionColumnTransform {
     public:
         using IdentityPartitionColumnTransform::IdentityPartitionColumnTransform;
         std::string to_human_string(const DataTypePtr type, const std::any& value) const override {
-            if (++formats == fail_at) {
-                throw std::bad_alloc();
+            if (++formats == 2) {
+                if (fault == RouteFormatFailure::BAD_ALLOC) {
+                    throw std::bad_alloc();
+                }
+                if (fault == RouteFormatFailure::DORIS_MEM_ALLOC) {
+                    throw Exception(ErrorCode::MEM_ALLOC_FAILED, allocation_error);
+                }
             }
             return IdentityPartitionColumnTransform::to_human_string(type, value);
         }
         mutable size_t formats = 0;
-        size_t fail_at = 0;
+        RouteFormatFailure fault = RouteFormatFailure::NONE;
     };
     const iceberg::PartitionField field(2, 1000, "p", "identity");
     TDataSink sink;
@@ -595,11 +604,19 @@ static void check_int_routes(const std::vector<Int32>& values, bool fail_format 
         writers.emplace(value, part);
     }
     counter->formats = 0;
-    counter->fail_at = fail_format ? 2 : 0;
-    auto status = writer._write_prepared_block(block);
-    if (fail_format) {
-        ASSERT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
+    counter->fault = failure;
+    // The scheduler's exception wrapper would also translate a leaked MEM_ALLOC_FAILED.
+    Status status;
+    ASSERT_NO_THROW(status = writer._write_prepared_block(block));
+    if (failure != RouteFormatFailure::NONE) {
+        if (failure == RouteFormatFailure::DORIS_MEM_ALLOC) {
+            ASSERT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code()) << status;
+            EXPECT_NE(std::string::npos, status.to_string().find(allocation_error));
+        } else {
+            ASSERT_EQ(ErrorCode::MEM_ALLOC_FAILED, status.code()) << status;
+        }
         EXPECT_EQ(2, counter->formats);
+        EXPECT_EQ(1, writers.at(values.front())->checks);
         for (const auto& [value, part] : writers) {
             EXPECT_TRUE(part->ids.empty()) << value;
         }
@@ -614,14 +631,14 @@ static void check_int_routes(const std::vector<Int32>& values, bool fail_format 
 }
 
 TEST(VIcebergTableWriterTest, RouteCollidingIntKeysOncePerBlock) {
-    // The ten keys shared an initial slot. The final pair also shared an overflow slot.
+    // These keys share two roots. Alternate the final pair under the same root.
     constexpr std::array<Int32, 10> keys {0, 170, 422, 568, 577, 1221, 1256, 1282, 1337, 2203};
     std::vector<Int32> values(4096);
     for (size_t i = 0; i < values.size(); ++i) {
         values[i] = keys[i < 8 ? i : 8 + i % 2];
     }
     ASSERT_NO_FATAL_FAILURE(check_int_routes(values));
-    // After filling the former table, 128 and 129 evicted one another on every row.
+    // Visit 128 distinct partitions before alternating two new keys in the same block.
     for (size_t i = 0; i < values.size(); ++i) {
         values[i] = i < 128 ? i : 128 + i % 2;
     }
@@ -637,7 +654,11 @@ TEST(VIcebergTableWriterTest, ReuseEarlierAndLateIntKeysBeyondRootCount) {
 }
 
 TEST(VIcebergTableWriterTest, KeyAllocationFailureDoesNotFlushPendingRows) {
-    ASSERT_NO_FATAL_FAILURE(check_int_routes({1, 1, 2}, true));
+    ASSERT_NO_FATAL_FAILURE(check_int_routes({1, 1, 2}, RouteFormatFailure::BAD_ALLOC));
+}
+
+TEST(VIcebergTableWriterTest, DorisKeyAllocationFailureReturnsMemoryLimitBeforeFlush) {
+    ASSERT_NO_FATAL_FAILURE(check_int_routes({1, 1, 2}, RouteFormatFailure::DORIS_MEM_ALLOC));
 }
 
 TEST(VIcebergTableWriterTest, ReadNullableConstantsAtNonzeroPositions) {
@@ -972,7 +993,7 @@ TEST(VIcebergTableWriterTest, ReuseRoutesAcrossKeyWidths) {
 }
 
 TEST(VIcebergTableWriterTest, ReuseCollidingTupleRoutes) {
-    // These tuples collided in the previous bounded cache and evicted hot routes.
+    // Vary only the last field and revisit tuples that share a root.
     const std::array<Int32, 18> keys {19,  19,  21,  110, 142, 148, 199, 239, 264,
                                       320, 439, 320, 439, 469, 469, 320, 320, 19};
     ASSERT_NO_FATAL_FAILURE(check_repeated_partition_routes(8, keys));
