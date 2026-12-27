@@ -24,8 +24,11 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <string>
+#include <thread>
 
+#include "common/config.h"
 #include "common/object_pool.h"
 #include "common/status.h"
 #include "core/column/column_decimal.h"
@@ -39,6 +42,7 @@
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
+#include "testutil/test_config.h"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -136,6 +140,46 @@ TEST_F(BloomFilterFuncTest, DestroyReceivedDirectoryUnderDifferentLimiter) {
     EXPECT_EQ(memory.limiter_mem_tracker(), other.get());
     EXPECT_EQ(owner->consumption(), 0);
     EXPECT_EQ(other->consumption(), 0);
+}
+
+TEST_F(BloomFilterFuncTest, DirectoryKeepsOwnerAliveUntilClose) {
+    BlockBloomFilter filter;
+    std::weak_ptr<MemTrackerLimiter> observer;
+    {
+        auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::OTHER, "BloomOwner");
+        observer = owner;
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        ASSERT_TRUE(filter.init(12, 0).ok());
+    }
+    EXPECT_FALSE(observer.expired());
+    filter.close();
+    EXPECT_TRUE(observer.expired());
+}
+
+DORIS_TEST_CONFIG(BloomFilterFuncTest, CloseOnFreshWorkerDoesNotAttachOwner) {
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+TEST_F(BloomFilterFuncTest, CloseOnFreshWorkerDoesNotAttachOwner) {
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "BloomOwner");
+    BlockBloomFilter filter;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        ASSERT_TRUE(filter.init(12, 0).ok());
+    }
+    ASSERT_EQ(owner->_address_sanitizers.size(), 1);
+    std::thread worker([&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        // The first attachment would allocate storage for a snapshot in the noexcept deleter.
+        ASSERT_EQ(memory._last_attach_snapshots_stack.capacity(), 0);
+        filter.close();
+        EXPECT_EQ(memory._last_attach_snapshots_stack.capacity(), 0);
+    });
+    worker.join();
+    EXPECT_EQ(owner->consumption(), 0);
+    EXPECT_TRUE(owner->_address_sanitizers.empty());
+    EXPECT_TRUE(owner->_error_address_sanitizers.empty());
 }
 
 TEST_F(BloomFilterFuncTest, ReinitializeDirectoryUnderDifferentLimiter) {

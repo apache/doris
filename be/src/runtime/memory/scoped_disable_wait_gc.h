@@ -24,12 +24,15 @@ namespace doris {
 // Keep allocator limit checks active, but never wait for GC in the guarded scope.
 class ScopedDisableWaitGC {
 public:
-    ScopedDisableWaitGC()
-            : _memory(*thread_context()->thread_mem_tracker_mgr), _wait_gc(_memory.wait_gc()) {
-        _memory.disable_wait_gc();
+    explicit ScopedDisableWaitGC(bool disable)
+            : _memory(*thread_context()->thread_mem_tracker_mgr),
+              _restore_wait_gc(disable && _memory.wait_gc()) {
+        if (_restore_wait_gc) {
+            _memory.disable_wait_gc();
+        }
     }
     ~ScopedDisableWaitGC() {
-        if (_wait_gc) {
+        if (_restore_wait_gc) {
             _memory.enable_wait_gc();
         }
     }
@@ -39,7 +42,7 @@ public:
 
 private:
     ThreadMemTrackerMgr& _memory;
-    const bool _wait_gc;
+    const bool _restore_wait_gc;
 };
 
 } // namespace doris

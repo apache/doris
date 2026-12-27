@@ -34,6 +34,7 @@
 #include "common/status.h"
 #include "core/allocator.h"
 #include "core/allocator_fwd.h"
+#include "core/allocator_with_limiter.h"
 #include "exprs/block_bloom_filter.hpp"
 #include "runtime/thread_context.h"
 // IWYU pragma: no_include <emmintrin.h>
@@ -56,10 +57,7 @@ BlockBloomFilter::BlockBloomFilter()
 BlockBloomFilter::~BlockBloomFilter() = default;
 
 void BlockBloomFilter::DirectoryDeleter::operator()(Bucket* directory) const noexcept {
-    // A snapshot of an old runtime filter can outlive the query attachment on its worker.
-    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
-    Allocator<false> {}.free(directory, bytes);
-    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    free_with_limiter(directory, bytes, *tracker);
 }
 
 Status BlockBloomFilter::init_internal(const int log_space_bytes, uint32_t hash_seed) {
@@ -88,6 +86,8 @@ Status BlockBloomFilter::init_internal(const int log_space_bytes, uint32_t hash_
                                                    .tracker = memory.limiter_mem_tracker_sptr()});
     RETURN_IF_CATCH_EXCEPTION(directory.reset(
             static_cast<Bucket*>(Allocator<false> {}.alloc(bytes, kBucketByteSize))));
+    // Publish the charge before another worker can release the directory.
+    memory.flush_untracked_mem();
     _directory = std::move(directory);
 
     _hash_seed = hash_seed;

@@ -73,8 +73,9 @@ Status RuntimeFilterConsumer::publish_remote(
             continue;
         }
         if (consumer.get() == first) {
-            // Probe expression acquisition needs the same consumer lock.
-            ScopedDisableWaitGC no_gc_wait;
+            // Only Bloom allocation turns a limit violation into an error here.
+            // Keep GC waits for IN payloads, including IN_OR_BLOOM sent as IN.
+            ScopedDisableWaitGC no_gc_wait(request.filter_type() == PFilterType::BLOOM_FILTER);
             RETURN_IF_ERROR(first->_wrapper->assign(request, data));
         }
         consumer->signal(first);

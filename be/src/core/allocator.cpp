@@ -30,6 +30,8 @@
 // Allocator is used by too many files. For compilation speed, put dependencies in `.cpp` as much as possible.
 #include "common/compiler_util.h"
 #include "common/status.h"
+#include "core/allocator_fwd.h"
+#include "core/allocator_with_limiter.h"
 #include "cpp/sync_point.h"
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/jemalloc_control.h"
@@ -387,6 +389,28 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         MemoryAllocator::free(buf);
     }
     release_memory(size);
+}
+
+void free_with_limiter(void* buf, size_t size, MemTrackerLimiter& owner) noexcept {
+    // Look up an existing context only. Creating one or pushing an attachment snapshot can
+    // allocate memory, which is unsafe in a deleter.
+    auto* ctx = pthread_context_ptr_init ? thread_context_ptr : nullptr;
+    if (bthread_self() != 0) {
+        ctx = static_cast<ThreadContext*>(bthread_getspecific(btls_key));
+    }
+    if (ctx && ctx->thread_local_handle_count > 0 &&
+        ctx->thread_mem_tracker_mgr->limiter_mem_tracker() == &owner) {
+        // Preserve the current reservation and consumer trackers on the original limiter.
+        Allocator<false> {}.free(buf, size);
+        ctx->thread_mem_tracker_mgr->flush_untracked_mem();
+        return;
+    }
+
+    // Allocator<false> uses the default heap and accounts the requested byte count.
+    // Leave the releasing worker's reservations, consumers and address records untouched.
+    owner.remove_address_sanitizers(buf, size);
+    DefaultMemoryAllocator::free(buf);
+    owner.release(size);
 }
 
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
