@@ -68,15 +68,13 @@ suite("test_ivm_row_store_alter") {
     sql """REFRESH MATERIALIZED VIEW mv_ivm_row_store_hash INCREMENTAL"""
     waitingMTMVTaskFinished(jobName)
 
-    def taskRows = sql_return_maparray """
-        SELECT Status, IvmRefreshMethod, IvmFallbackReason
+    qt_after_row_store_task """
+        SELECT Status, IvmRefreshMethod
         FROM tasks('type' = 'mv')
         WHERE JobName = '${jobName}'
-        ORDER BY CreateTime DESC
+        ORDER BY CreateTime DESC, TaskId DESC
         LIMIT 1
     """
-    assertEquals("SUCCESS", taskRows[0].Status)
-    assertEquals("INCREMENTAL", taskRows[0].IvmRefreshMethod)
 
     order_qt_after_row_store_incr """SELECT id, grp, val FROM mv_ivm_row_store_hash ORDER BY id"""
 }

@@ -523,20 +523,6 @@ class IvmPlanSignGeneratorTest extends IvmDeltaTestBase {
                         + signature.getCanonicalString().length());
     }
 
-    private Plan normalizePlan(Plan queryPlan) {
-        ConnectContext ctx = newConnectContext();
-        JobContext jobContext = newJobContextForRoot(queryPlan, ctx);
-        return new IvmNormalizeUniqKeysMTMV().normalize(queryPlan, jobContext);
-    }
-
-    private IvmPlanSignature signatureForPlan(Plan queryPlan) {
-        return signatureForSinkChild(normalizePlan(queryPlan));
-    }
-
-    private IvmPlanSignature signatureForSinkChild(Plan child) {
-        return signatureForSinkChild(child, child.getOutput(), ImmutableSet.of(Column.IVM_ROW_ID_COL));
-    }
-
     @Test
     void testRowStoreHiddenColumnDoesNotChangeLayoutSignature() {
         LogicalOlapScan scan = buildMowScan(101L, "t_row_store");
@@ -563,6 +549,20 @@ class IvmPlanSignGeneratorTest extends IvmDeltaTestBase {
 
         Assertions.assertEquals(sigWithoutRowStore.getSha256(), sigWithRowStore.getSha256());
         Assertions.assertFalse(sigWithRowStore.getCanonicalString().contains(Column.ROW_STORE_COL));
+    }
+
+    private Plan normalizePlan(Plan queryPlan) {
+        ConnectContext ctx = newConnectContext();
+        JobContext jobContext = newJobContextForRoot(queryPlan, ctx);
+        return new IvmNormalizeUniqKeysMTMV().normalize(queryPlan, jobContext);
+    }
+
+    private IvmPlanSignature signatureForPlan(Plan queryPlan) {
+        return signatureForSinkChild(normalizePlan(queryPlan));
+    }
+
+    private IvmPlanSignature signatureForSinkChild(Plan child) {
+        return signatureForSinkChild(child, child.getOutput(), ImmutableSet.of(Column.IVM_ROW_ID_COL));
     }
 
     private IvmPlanSignature signatureForSinkChild(Plan child, List<Slot> targetTableSlots, Set<String> keyColNames) {
