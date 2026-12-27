@@ -437,12 +437,19 @@ Status execute_typed_cast(RuntimeState* state, const ColumnPtr& source,
                           const DataTypePtr& source_type, const DataTypePtr& target_type,
                           size_t rows, ForcedNulls forced_nulls, ColumnPtr* output) {
     // Skip parsing strings hidden by SQL NULLs, including missing materialized paths.
-    const bool parse_array = source_type->get_primitive_type() == TYPE_STRING &&
-                             target_type->get_primitive_type() == TYPE_ARRAY;
+    const NullMap::value_type* parent_null_map = nullptr;
+    if (source_type->get_primitive_type() == TYPE_STRING &&
+        target_type->get_primitive_type() == TYPE_ARRAY && !forced_nulls.empty()) {
+        // Nested casts can carry the same mask twice. The nullable wrapper already
+        // uses the source mask and would allocate a duplicate to merge them.
+        const auto& inner = assert_cast<const ColumnNullable&>(*source).get_null_map_data();
+        if (!std::ranges::equal(inner, forced_nulls)) {
+            parent_null_map = forced_nulls.data();
+        }
+    }
     const DataTypePtr nullable_source = make_nullable(source_type);
-    return execute_non_strict_scalar_cast(
-            state, source, nullable_source, target_type, "variant-v2-typed", rows, output,
-            parse_array && !forced_nulls.empty() ? forced_nulls.data() : nullptr);
+    return execute_non_strict_scalar_cast(state, source, nullable_source, target_type,
+                                          "variant-v2-typed", rows, output, parent_null_map);
 }
 
 } // namespace
