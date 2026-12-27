@@ -737,11 +737,19 @@ TEST(SearchAnalyzerContextTest, FollowsTheCaseOfTheSegment) {
                      "./contrib/clucene/src/contribs-lib/CLucene/analysis/jieba/dict");
 
     const auto query_term = [](std::map<std::string, std::string> properties) {
+        const auto single_term = [](const std::vector<segment_v2::TermInfo>& terms) {
+            return terms.size() == 1 ? terms[0].get_single_term() : std::string();
+        };
         auto analyzer_ctx = build_search_analyzer_context(properties, "");
         EXPECT_TRUE(analyzer_ctx.has_value());
-        const auto terms = segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
-                "APP", *analyzer_ctx.value()->get_analyzer());
-        return terms.size() == 1 ? terms[0].get_single_term() : std::string();
+        const auto term =
+                single_term(segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                        "APP", *analyzer_ctx.value()->get_analyzer()));
+        // A query without an analyzer context is analyzed by the properties alone.
+        EXPECT_EQ(single_term(segment_v2::inverted_index::InvertedIndexAnalyzer::get_analyse_result(
+                          "APP", properties)),
+                  term);
+        return term;
     };
     const auto recorded = [](const std::map<std::string, std::string>& properties) {
         TabletIndex declared;
