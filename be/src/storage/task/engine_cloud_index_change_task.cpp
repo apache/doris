@@ -17,6 +17,8 @@
 
 #include "storage/task/engine_cloud_index_change_task.h"
 
+#include <chrono>
+
 #include "cloud/cloud_index_change_compaction.h"
 #include "cloud/cloud_tablet_mgr.h"
 #include "cpp/sync_point.h"
@@ -87,20 +89,22 @@ Status EngineCloudIndexChangeTask::execute() {
                 std::make_shared<CloudIndexChangeCompaction>(_engine, tablet, _schema_version,
                                                              _index_list, _columns);
 
+        std::string err_msg;
+        // Waits for a conflicting compaction to end, and starts over every few seconds to check the
+        // task timeout and the tablet.
+        bool is_register_succ = _engine.register_index_change_compaction(
+                index_change_compact, _tablet_id, is_current_iter_base_compact, err_msg,
+                std::chrono::seconds(5));
+        if (!is_register_succ) {
+            LOG_EVERY_T(INFO, 60) << "[index_change]register index change compaction failed,"
+                                  << tablet_id_str << ", reason:" << err_msg;
+            continue;
+        }
+
         Defer defer {[&]() {
             _engine.unregister_index_change_compaction(_tablet_id, is_current_iter_base_compact);
             VLOG_DEBUG << "[index_change] unregister compaction , " << tablet_id_str;
         }};
-
-        std::string err_msg;
-        bool is_register_succ = _engine.register_index_change_compaction(
-                index_change_compact, _tablet_id, is_current_iter_base_compact, err_msg);
-        if (!is_register_succ) {
-            LOG_EVERY_T(INFO, 60) << "[index_change]register index change compaction failed,"
-                                  << tablet_id_str << ", reason:" << err_msg;
-            sleep(30);
-            continue;
-        }
 
         VLOG_DEBUG << "[index_change] begin prepare index change compact, " << tablet_id_str;
         Status prepare_ret = index_change_compact->prepare_compact();

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <fmt/format.h>
 #include <gen_cpp/AgentService_types.h>
 #include <gen_cpp/cloud.pb.h>
 #include <gen_cpp/olap_file.pb.h>
@@ -23,6 +24,7 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -50,7 +52,9 @@
 #include "storage/rowset/rowset_meta.h"
 #include "storage/storage_policy.h"
 #include "storage/tablet/tablet_meta.h"
+#include "storage/task/engine_cloud_index_change_task.h"
 #include "testutil/test_config.h"
+#include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 #include "util/time.h"
@@ -540,6 +544,193 @@ TEST_F(CloudCompactionTest, cumulative_global_lock_failure_keeps_thread_count_ba
 
     EXPECT_FALSE(_engine.has_cumu_compaction(tablet->tablet_id()));
     EXPECT_EQ(_engine._cumu_compaction_thread_pool_used_threads, 0);
+}
+
+// The rowsets are enough to prepare every kind of compaction.
+static CloudTabletSPtr create_tablet_to_compact(CloudStorageEngine& engine,
+                                                const TabletMeta& tablet_meta, int64_t tablet_id) {
+    auto meta = std::make_shared<TabletMeta>(tablet_meta);
+    meta->_tablet_id = tablet_id;
+    auto tablet = std::make_shared<CloudTablet>(engine, meta);
+    std::vector<RowsetSharedPtr> rowsets;
+    for (int64_t version = 0; version < 8; ++version) {
+        rowsets.push_back(create_rowset(Version(version, version), 3, false, 16 * 1024 * 1024));
+    }
+    std::unique_lock lock(tablet->get_header_lock());
+    tablet->add_rowsets(std::move(rowsets), false, lock);
+    return tablet;
+}
+
+static TAlterInvertedIndexReq create_index_change_request(int64_t tablet_id) {
+    TAlterInvertedIndexReq request;
+    request.__set_tablet_id(tablet_id);
+    request.__set_schema_version(1);
+    for (int i = 0; i < 2; ++i) {
+        TColumnType type;
+        type.__set_type(TPrimitiveType::INT);
+        TColumn column;
+        column.__set_column_name("c" + std::to_string(i));
+        column.__set_col_unique_id(i);
+        column.__set_column_type(type);
+        request.columns.push_back(std::move(column));
+    }
+    return request;
+}
+
+static void mock_tablet_of_index_change(SyncPoint* sync_point, const CloudTabletSPtr& tablet) {
+    sync_point->set_call_back("CloudMetaMgr::sync_tablet_rowsets", [](auto&& outcome) {
+        try_any_cast_ret<Status>(outcome)->second = true;
+    });
+    sync_point->set_call_back("EngineCloudIndexChangeTask::_get_tablet", [tablet](auto&& outcome) {
+        auto* result = try_any_cast_ret<Result<std::shared_ptr<CloudTablet>>>(outcome);
+        result->second = true;
+        result->first = tablet;
+    });
+}
+
+TEST_F(CloudCompactionTest, index_change_task_resumes_when_conflicting_compaction_ends) {
+    CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, 13000);
+    ASSERT_TRUE(ThreadPoolBuilder("CumuCompactionTaskThreadPoolTest")
+                        .set_min_threads(1)
+                        .set_max_threads(1)
+                        .build(&_engine._cumu_compaction_thread_pool)
+                        .ok());
+
+    CountDownLatch compaction_started(1);
+    CountDownLatch end_compaction(1);
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&] {
+        sync_point->clear_all_call_backs();
+        sync_point->disable_processing();
+    }};
+    mock_tablet_of_index_change(sync_point, tablet);
+    sync_point->set_call_back("CloudMetaMgr::prepare_tablet_job", [&](auto&& outcome) {
+        compaction_started.count_down();
+        end_compaction.wait();
+        auto* result = try_any_cast_ret<Status>(outcome);
+        result->second = true;
+        result->first = Status::InternalError<false>("mock global compaction lock failure");
+    });
+    // An index change that finds no rowset to convert is finished.
+    sync_point->set_call_back("CloudIndexChangeCompaction::prepare_compact", [](auto&& outcome) {
+        try_any_cast_ret<Status>(outcome)->second = true;
+    });
+
+    Defer always_end_compaction {[&] { end_compaction.count_down(); }};
+    ASSERT_TRUE(_engine.submit_compaction_task(tablet, CompactionType::CUMULATIVE_COMPACTION).ok());
+    ASSERT_TRUE(compaction_started.wait_for(std::chrono::seconds(10)));
+    TAlterInvertedIndexReq request = create_index_change_request(tablet->tablet_id());
+    auto index_change = std::async(std::launch::async, [&] {
+        return EngineCloudIndexChangeTask(_engine, request).execute();
+    });
+    EXPECT_EQ(index_change.wait_for(std::chrono::milliseconds(200)), std::future_status::timeout);
+
+    end_compaction.count_down();
+    EXPECT_EQ(index_change.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    Status status = index_change.get();
+    EXPECT_TRUE(status.ok()) << status;
+}
+
+DORIS_TEST_CONFIG(CloudCompactionTest, refused_index_change_task_keeps_registration_of_another) {
+    config::cloud_index_change_task_timeout_second = 1;
+}
+
+TEST_F(CloudCompactionTest, refused_index_change_task_keeps_registration_of_another) {
+    CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, 13001);
+    const int64_t tablet_id = tablet->tablet_id();
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&] {
+        sync_point->clear_all_call_backs();
+        sync_point->disable_processing();
+    }};
+    mock_tablet_of_index_change(sync_point, tablet);
+
+    std::string reason;
+    ASSERT_TRUE(_engine.register_index_change_compaction(nullptr, tablet_id, false, reason));
+    TAlterInvertedIndexReq request = create_index_change_request(tablet_id);
+    Status status = EngineCloudIndexChangeTask(_engine, request).execute();
+    EXPECT_NE(status.to_string().find("timeout"), std::string::npos) << status;
+    EXPECT_FALSE(_engine.register_index_change_compaction(nullptr, tablet_id, false, reason));
+}
+
+// A base compaction asks the file cache, which the test does not have, for the size of its input.
+DORIS_TEST_CONFIG(CloudCompactionTest,
+                  waiting_index_change_registers_when_compaction_releases_tablet) {
+    config::enable_file_cache = false;
+}
+
+TEST_F(CloudCompactionTest, waiting_index_change_registers_when_compaction_releases_tablet) {
+    for (auto* pool :
+         {&_engine._cumu_compaction_thread_pool, &_engine._base_compaction_thread_pool}) {
+        ASSERT_TRUE(ThreadPoolBuilder("CompactionTaskThreadPoolTest")
+                            .set_min_threads(1)
+                            .set_max_threads(1)
+                            .build(pool)
+                            .ok());
+    }
+    auto* sync_point = SyncPoint::get_instance();
+    sync_point->enable_processing();
+    Defer clear_sync_point {[&] {
+        sync_point->clear_all_call_backs();
+        sync_point->disable_processing();
+    }};
+
+    int64_t tablet_id = 13100;
+    for (auto type : {CompactionType::CUMULATIVE_COMPACTION, CompactionType::BASE_COMPACTION,
+                      CompactionType::FULL_COMPACTION}) {
+        // A compaction holds its tablet both while it is prepared and while it runs.
+        for (bool ends_in_preparation : {true, false}) {
+            SCOPED_TRACE(fmt::format("compaction type {}, ends in preparation: {}",
+                                     static_cast<int>(type), ends_in_preparation));
+            CloudTabletSPtr tablet = create_tablet_to_compact(_engine, *_tablet_meta, ++tablet_id);
+            const bool is_base = type != CompactionType::CUMULATIVE_COMPACTION;
+            if (is_base) {
+                tablet->set_cumulative_layer_point(8);
+            }
+
+            CountDownLatch compaction_started(1);
+            CountDownLatch end_compaction(1);
+            sync_point->clear_all_call_backs();
+            sync_point->set_call_back("CloudMetaMgr::sync_tablet_rowsets", [](auto&& outcome) {
+                try_any_cast_ret<Status>(outcome)->second = true;
+            });
+            sync_point->set_call_back(ends_in_preparation ? "CloudMetaMgr::sync_tablet_rowsets"
+                                                          : "CloudMetaMgr::prepare_tablet_job",
+                                      [&](auto&& outcome) {
+                                          compaction_started.count_down();
+                                          end_compaction.wait();
+                                          auto* result = try_any_cast_ret<Status>(outcome);
+                                          result->second = true;
+                                          result->first =
+                                                  Status::InternalError<false>("mock failure");
+                                      });
+            auto compaction = std::async(std::launch::async, [&] {
+                return _engine.submit_compaction_task(tablet, type);
+            });
+            Defer always_end_compaction {[&] { end_compaction.count_down(); }};
+            ASSERT_TRUE(compaction_started.wait_for(std::chrono::seconds(10)));
+
+            std::string reason;
+            EXPECT_FALSE(
+                    _engine.register_index_change_compaction(nullptr, tablet_id, is_base, reason));
+            EXPECT_FALSE(reason.empty());
+            auto index_change = std::async(std::launch::async, [&] {
+                std::string ignored;
+                return _engine.register_index_change_compaction(nullptr, tablet_id, is_base,
+                                                                ignored, std::chrono::seconds(30));
+            });
+            EXPECT_EQ(index_change.wait_for(std::chrono::milliseconds(50)),
+                      std::future_status::timeout);
+
+            end_compaction.count_down();
+            EXPECT_EQ(compaction.get().ok(), !ends_in_preparation);
+            EXPECT_EQ(index_change.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+            EXPECT_TRUE(index_change.get());
+            _engine.unregister_index_change_compaction(tablet_id, is_base);
+        }
+    }
 }
 
 static RowsetSharedPtr create_delete_rowset(Version version) {
