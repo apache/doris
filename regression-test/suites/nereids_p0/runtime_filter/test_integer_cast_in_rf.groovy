@@ -24,6 +24,7 @@ suite("test_integer_cast_in_rf") {
     sql "set enable_runtime_filter_prune=false"
     sql "set runtime_filter_wait_infinitely=true"
     sql "set runtime_filter_type='IN_OR_BLOOM_FILTER'"
+    sql "set runtime_filter_max_in_num=100"
     sql "set parallel_pipeline_task_num=1"
     sql "set enable_sql_cache=false"
     sql "set enable_condition_cache=false"
@@ -55,22 +56,44 @@ suite("test_integer_cast_in_rf") {
         assertEquals([[0L, null]], query("=", "b.flag = 2"))
         assertEquals([[3L, 3L]], query("=", "b.flag > 0 and p.id between 0 and 9999"))
 
-        // Results alone cannot detect a full scan. Both out-of-range extremes and
-        // 2^32 must be discarded, even though truncating them could match probe keys.
-        assertEquals([[6L, 6L]], query("=", "b.flag > 0"))
-        def queryId = sql("select last_query_id()")[0][0]
-        def profile = new ProfileAction(context).getProfile(queryId, ["KeyRanges:"])
-        def keys = profile.readLines().find { it.contains("KeyRanges:") && it.contains("[7 : 7]") }
-        assertNotNull(keys, "Expected point scan keys for the INT probe, query ${queryId}")
-        assertEquals(5, keys.count("ScanKey="))
+        def probeKeys = { String filterType ->
+            assertEquals([[6L, 6L]], query("=", "b.flag > 0"))
+            def queryId = sql("select last_query_id()")[0][0]
+            def profile = new ProfileAction(context).getProfile(queryId, ["KeyRanges:", "Info: Consumer:"])
+            // The BIGINT build scan has its own full range. Inspect only the INT probe.
+            def scan = profile.split(/OLAP_SCAN_OPERATOR\(/).find {
+                it.contains("KeyRanges:") && it.readLines().first().contains("table_name=${probe}(")
+            }
+            assertNotNull(scan, "Missing probe scan for query ${queryId}")
+            def consumer = scan.readLines().find { it.contains("Info: Consumer:") }
+            assertNotNull(consumer, "Missing runtime filter for query ${queryId}")
+            assertTrue(consumer.contains("type: ${filterType},") && consumer.contains("state: APPLIED"),
+                    "Expected ${filterType} for query ${queryId}, got ${consumer}")
+            def ranges = scan.readLines().find { it.contains("KeyRanges:") }
+            return ranges.split("KeyRanges:", 2)[1].trim()
+        }
+
+        // Eight distinct non-null build values meet the limit. Three are outside INT.
+        sql "set max_pushdown_conditions_per_column=8"
+        def keys = probeKeys("IN_OR_BLOOM_FILTER(IN_FILTER)")
+        assertEquals(5, keys.count("ScanKey="), keys)
         [-2147483648L, -1L, 7L, 9321L, 2147483647L].each { id ->
             assertTrue(keys.contains("[${id} : ${id}]"), keys)
         }
 
-        sql "set max_pushdown_conditions_per_column=2"
-        assertEquals([[6L, 6L]], query("=", "b.flag > 0"))
+        // Check the original set size, before discarding out-of-range keys.
+        def fullRange = "ScanKeys:ScanKey=[null : 2147483647]"
+        sql "set max_pushdown_conditions_per_column=7"
+        assertEquals(fullRange, probeKeys("IN_OR_BLOOM_FILTER(IN_FILTER)"))
+
+        // Make pushdown eligible again so only the Bloom representation prevents point keys.
+        sql "set max_pushdown_conditions_per_column=8"
+        sql "set runtime_filter_max_in_num=2"
+        assertEquals(fullRange, probeKeys("IN_OR_BLOOM_FILTER(BLOOM_FILTER)"))
+
+        sql "set runtime_filter_max_in_num=100"
         sql "set runtime_filter_type='BLOOM_FILTER'"
-        assertEquals([[6L, 6L]], query("=", "b.flag > 0"))
+        assertEquals(fullRange, probeKeys("BLOOM_FILTER"))
     } finally {
         sql "drop table if exists ${probe}"
         sql "drop table if exists ${build}"
