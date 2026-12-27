@@ -44,3 +44,13 @@
 3	6
 5	10
 
+-- !project_index_false --
+1	true
+
+-- !filter_index_false --
+
+-- !project_index_true --
+1	true
+
+-- !filter_index_true --
+

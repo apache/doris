@@ -50,11 +50,13 @@ void ScanBatchVirtualColumns::store(int cid, const ColumnPtr& result) {
     _columns.emplace(cid, result);
 }
 
-void ScanBatchVirtualColumns::publish_columns(Block& block) {
+void ScanBatchVirtualColumns::publish_columns(Block& block,
+                                              std::vector<uint32_t>& materialized_block_ordinals) {
     DCHECK_EQ(_block, &block);
     for (auto& [cid, column] : _columns) {
         DCHECK(check_and_get_column<ColumnNothing>(block.get_by_position(cid).column.get()));
         block.replace_by_position(cid, std::move(column));
+        materialized_block_ordinals.push_back(cid);
     }
 }
 } // namespace doris

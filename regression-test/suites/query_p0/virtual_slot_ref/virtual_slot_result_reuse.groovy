@@ -95,4 +95,36 @@ suite("virtual_slot_result_reuse") {
     sql "set experimental_enable_virtual_slot_for_cse=false"
     qt_without_virtual_slot both
     qt_arithmetic_without_virtual_slot arithmetic
+
+    // A scalar comparison treats -0.0 and +0.0 as equal. The second reference
+    // must see the same value as the first reference, even with an inverted index.
+    sql "set experimental_enable_virtual_slot_for_cse=true"
+    sql "set enable_condition_cache=false"
+    sql "drop table if exists virtual_slot_index_reuse"
+    sql """
+        CREATE TABLE virtual_slot_index_reuse (
+            id INT NOT NULL, a ARRAY<DOUBLE> NOT NULL, flag BOOLEAN NOT NULL,
+            INDEX inv(a) USING INVERTED
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num"="1")
+    """
+    sql "INSERT INTO virtual_slot_index_reuse VALUES (1, array(cast('-0.0' AS DOUBLE)), true)"
+    def containsZero = "array_contains(a, CAST(0.0 AS DOUBLE))"
+    def projected = """
+        SELECT id, ${containsZero} FROM virtual_slot_index_reuse
+        WHERE ${containsZero} = flag ORDER BY id
+    """
+    explain {
+        sql projected
+        verbose true
+        contains "virtualColumn=array_contains("
+    }
+    for (def useIndex : [false, true]) {
+        sql "set enable_inverted_index_query=${useIndex}"
+        "qt_project_index_${useIndex}"(projected)
+        "qt_filter_index_${useIndex}" """
+            SELECT id FROM virtual_slot_index_reuse
+            WHERE ${containsZero} = flag AND NOT ${containsZero} ORDER BY id
+        """
+    }
 }

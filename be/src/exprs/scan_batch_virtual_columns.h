@@ -18,7 +18,9 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <map>
+#include <vector>
 
 #include "core/column/column.h"
 #include "core/custom_allocator.h"
@@ -53,8 +55,8 @@ public:
     bool lookup(int cid, ColumnPtr& result) const;
     void store(int cid, const ColumnPtr& result);
 
-    // Publish only when projection will see the same complete batch.
-    void publish_columns(Block& block);
+    // Register only the columns we publish. Slots evaluated on a subset remain placeholders.
+    void publish_columns(Block& block, std::vector<uint32_t>& materialized_block_ordinals);
 
 private:
     const Block* _block;

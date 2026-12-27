@@ -51,9 +51,12 @@ suite("ann_range_virtual_slot_reuse") {
     """
     qt_range "${rangeQuery} ORDER BY id"
 
-    // The row-dependent bound needs the raw vector. The projection must still
-    // return the distance that the range index prepared for the same slot.
+    // The row-dependent bound uses the raw vector. Compare with the same query
+    // without virtual slots. Both paths project the distance used by the residual.
     def residual = "${rangeQuery} AND ${distance} > min_dist ORDER BY id"
+    sql "set experimental_enable_virtual_slot_for_cse = false"
+    qt_scalar_residual residual
+    sql "set experimental_enable_virtual_slot_for_cse = true"
     explain {
         sql residual
         verbose true
@@ -65,9 +68,7 @@ suite("ann_range_virtual_slot_reuse") {
     // evaluate the residual would incorrectly keep that row.
     qt_reject "${rangeQuery} AND ${distance} > min_dist + 1.01 ORDER BY id"
 
-    // Fill the ANN range cache. Tag only the second scan so its profile proves
-    // a cache hit. The residual reads the raw vector, but row 0 must still
-    // project the SQ4 distance (333 after scaling), even on the cache hit.
+    // A range cache hit must give the same result as a cold scan with this residual.
     sql "set enable_ann_index_result_cache = true"
     sql "set enable_profile = true"
     sql "set profile_level = 2"

@@ -309,8 +309,8 @@ TEST(SegmentIteratorVirtualColumnTest, ShareAcrossConjunctsAndOutputOnlyWithinOn
     }
 }
 
-TEST(SegmentIteratorVirtualColumnTest, ReevaluateAfterFilteringOrLimit) {
-    auto schema = make_tablet_schema();
+TEST(SegmentIteratorVirtualColumnTest, FilterCachedColumnsAndReevaluateOnlyAfterTruncation) {
+    auto schema = make_tablet_schema(3);
     auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
     auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
     OlapReaderStatistics stats;
@@ -319,75 +319,100 @@ TEST(SegmentIteratorVirtualColumnTest, ReevaluateAfterFilteringOrLimit) {
         StorageReadOptions options(stats);
         options.read_limit = use_limit ? 1 : 0;
         SegmentIterator iter(segment, read_schema, options);
-        // Two rows suffice. Either the predicate removes row 1 or the limit does.
+        // Keep rows 0 and 2, or let the read limit truncate all three rows to one.
         auto expr = std::make_shared<CountingVirtualColumn>();
         expr->keep_all = use_limit;
-        auto ref = make_counting_virtual_ref(expr);
-        iter._common_expr_ctxs_push_down = {ref, ref};
+        auto other = std::make_shared<CountingVirtualColumn>();
+        other->keep_all = true;
+        auto output = std::make_shared<CountingVirtualColumn>();
+        iter._common_expr_ctxs_push_down = {make_counting_virtual_ref(other, 1),
+                                            make_counting_virtual_ref(expr)};
         iter._virtual_column_exprs[0] = std::make_shared<VExprContext>(expr);
+        iter._virtual_column_exprs[1] = std::make_shared<VExprContext>(other);
+        iter._virtual_column_exprs[2] = std::make_shared<VExprContext>(output);
         Block block;
         block.insert({ColumnNothing::create(0), expr->data_type(), "virtual_column"});
-        uint16_t rowids[] = {0, 1};
-        iter._selected_size = 2;
+        block.insert({ColumnNothing::create(0), other->data_type(), "other"});
+        block.insert({ColumnNothing::create(0), output->data_type(), "output"});
+        uint16_t rowids[] = {3, 7, 11};
+        iter._selected_size = 3;
         ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
-        // Filtering updates the mask. Both predicates still see the same two rows.
         ASSERT_EQ(expr->calls, 1);
+        ASSERT_EQ(other->calls, 1);
+        ASSERT_EQ(output->calls, 0);
         ASSERT_TRUE(iter._apply_read_limit_to_selected_rows(&block, iter._selected_size).ok());
-        ASSERT_EQ(iter._selected_size, 1);
+        ASSERT_EQ(iter._selected_size, use_limit ? 1 : 2);
+        EXPECT_EQ(rowids[0], 3);
+        if (!use_limit) {
+            EXPECT_EQ(rowids[1], 11);
+        }
         ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
-        EXPECT_EQ(expr->calls, 2);
-        ASSERT_EQ(block.rows(), 1);
-        EXPECT_TRUE(block.get_by_position(0).column->get_bool(0));
+        EXPECT_EQ(expr->calls, use_limit ? 2 : 1);
+        EXPECT_EQ(other->calls, use_limit ? 2 : 1);
+        EXPECT_EQ(output->calls, 1);
+        for (size_t cid = 0; cid < block.columns(); ++cid) {
+            const auto& column = block.get_by_position(cid).column;
+            ASSERT_EQ(column->size(), iter._selected_size);
+            EXPECT_TRUE(column->get_bool(0));
+            if (!use_limit) {
+                // Both cached columns retain row 2. Only the output expression runs on two rows.
+                EXPECT_EQ(column->get_bool(1), cid != 2);
+            }
+        }
     }
 }
 
-TEST(SegmentIteratorVirtualColumnTest, PreserveIndexResultForConjunctOrProjection) {
+TEST(SegmentIteratorVirtualColumnTest, ReuseFirstResultAcrossIndexedAndScalarReferences) {
     auto schema = make_tablet_schema();
     auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
     auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
     OlapReaderStatistics stats;
     StorageReadOptions options(stats);
-    for (bool index_in_filter : {true, false}) {
-        SCOPED_TRACE(index_in_filter);
+    for (bool index_first : {true, false}) {
+        SCOPED_TRACE(index_first);
         SegmentIterator iter(segment, read_schema, options);
         auto index = std::make_shared<IndexExecContext>(
                 iter._index_iterators, iter._storage_name_and_type,
                 iter._common_expr_index_exec_status, nullptr, segment.get(),
                 ColumnIteratorOptions {}, read_schema);
-        // One row distinguishes the two sources. Scalar evaluation returns true.
-        // Only the second conjunct or the projection has an exact bitmap with no hits.
-        // The slot id is the same, but the bitmap belongs to that expression alone.
+        // The index and the scalar function both match positions 0 and 2. The first
+        // reference supplies the slot for the second conjunct and the projection.
         auto scalar = std::make_shared<CountingVirtualColumn>();
         auto indexed = std::make_shared<CountingVirtualColumn>();
+        indexed->fail = true; // Only the prepared bitmap can supply this expression.
+        auto matches = std::make_shared<roaring::Roaring>();
+        matches->add(3);
+        matches->add(11);
         index->set_index_result_for_expr(
-                indexed.get(), InvertedIndexResultBitmap(std::make_shared<roaring::Roaring>(),
-                                                         std::make_shared<roaring::Roaring>()));
-        auto first = make_counting_virtual_ref(scalar);
+                indexed.get(),
+                InvertedIndexResultBitmap(matches, std::make_shared<roaring::Roaring>()));
+        auto first = make_counting_virtual_ref(index_first ? indexed : scalar);
+        auto second = make_counting_virtual_ref(index_first ? scalar : indexed);
         first->set_index_context(index);
-        iter._common_expr_ctxs_push_down = {first};
-        if (index_in_filter) {
-            auto second = make_counting_virtual_ref(indexed);
-            second->set_index_context(index);
-            iter._common_expr_ctxs_push_down.push_back(second);
-        }
-        auto projection = std::make_shared<VExprContext>(indexed);
+        second->set_index_context(index);
+        iter._common_expr_ctxs_push_down = {first, second};
+        auto projection = std::make_shared<VExprContext>(index_first ? scalar : indexed);
         projection->set_index_context(index);
         iter._virtual_column_exprs[0] = projection;
-        iter._block_rowids = {3};
-        uint16_t rowids[] = {0};
-        iter._selected_size = 1;
+        iter._block_rowids = {3, 7, 11};
+        uint16_t rowids[] = {0, 1, 2};
+        iter._selected_size = 3;
         Block block;
         block.insert({ColumnNothing::create(0), scalar->data_type(), "v"});
         ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
-        EXPECT_EQ(scalar->calls, 1);
-        if (index_in_filter) {
-            EXPECT_EQ(iter._selected_size, 0);
-        } else {
-            ASSERT_EQ(iter._selected_size, 1);
-            iter._output_index_result_column({projection}, rowids, iter._selected_size);
-            ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
-            EXPECT_FALSE(block.get_by_position(0).column->get_bool(0));
-        }
+        ASSERT_EQ(iter._selected_size, 2);
+        EXPECT_EQ(rowids[0], 0);
+        EXPECT_EQ(rowids[1], 2);
+        // Filtering a shared result must leave the original bitmap column intact.
+        const auto& prepared = index->get_index_result_column().at(indexed.get());
+        ASSERT_EQ(prepared->size(), 3);
+        EXPECT_FALSE(prepared->get_bool(1));
+        iter._output_index_result_column({projection}, rowids, iter._selected_size);
+        ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
+        ASSERT_EQ(block.rows(), 2);
+        EXPECT_TRUE(block.get_by_position(0).column->get_bool(0));
+        EXPECT_TRUE(block.get_by_position(0).column->get_bool(1));
+        EXPECT_EQ(scalar->calls, index_first ? 0 : 1);
         EXPECT_EQ(indexed->calls, 0);
     }
 }
@@ -636,8 +661,8 @@ TEST(SegmentIteratorVirtualColumnTest, ReuseNestedSlotsInEitherBlockOrder) {
         SCOPED_TRACE(inner);
         StorageReadOptions options(stats);
         int outer = 1 - inner;
-        // One row. The literal models the constant produced by IF(f, 'x', 'z')
-        // on a uniform batch. The filter sees TRIM('abc', 'x') in either order.
+        // The literal models a constant produced by IF on a uniform batch.
+        // TRIM removes every character of the first string. Only the second row survives.
         auto literal =
                 VLiteral::create_shared(text, Field::create_field<TYPE_STRING>(std::string("x")));
         auto arg = make_counting_virtual_ref(literal, inner)->root();
@@ -655,6 +680,7 @@ TEST(SegmentIteratorVirtualColumnTest, ReuseNestedSlotsInEitherBlockOrder) {
         ASSERT_TRUE(predicate->prepare(&state, RowDescriptor {}).ok());
         ASSERT_TRUE(predicate->open(&state).ok());
         SegmentIterator iter(segment, read_schema, options);
+        iter._common_expr_ordinals = {2};
         iter._virtual_column_exprs[inner] = std::make_shared<VExprContext>(literal);
         auto& projection = iter._virtual_column_exprs[outer];
         ASSERT_TRUE(predicate->clone(&state, projection).ok());
@@ -664,12 +690,16 @@ TEST(SegmentIteratorVirtualColumnTest, ReuseNestedSlotsInEitherBlockOrder) {
         block.insert({ColumnNothing::create(0), text, "v0"});
         block.insert({ColumnNothing::create(0), text, "v1"});
         auto strings = ColumnString::create();
+        strings->insert_data("xxx", 3);
         strings->insert_data("abc", 3);
         block.insert({std::move(strings), text, "s"});
-        uint16_t rowids[] = {0};
-        iter._selected_size = 1;
+        uint16_t rowids[] = {0, 1};
+        iter._selected_size = 2;
         ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
         ASSERT_EQ(iter._selected_size, 1);
+        EXPECT_EQ(rowids[0], 1);
+        ASSERT_TRUE(is_column_const(*block.get_by_position(inner).column));
+        EXPECT_EQ(block.get_by_position(inner).column->size(), 1);
         EXPECT_EQ(trim->calls, 1);
         // Expand the inner constant for output without running TRIM again.
         ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());

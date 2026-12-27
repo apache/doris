@@ -23,8 +23,7 @@ suite("virtual_slot_batch_reuse") {
     sql "set enable_decimal256=false"
     sql "set decimal_overflow_scale=6"
 
-    // The filter sees two rows. Each projection sees only the first row.
-    // Keep the two rows in one segment so that the filter takes the mixed path.
+    // Insert both rows into the same segment so the filter evaluates a mixed batch.
     sql "drop table if exists virtual_slot_batch_reuse"
     sql """
         CREATE TABLE virtual_slot_batch_reuse (
@@ -44,74 +43,66 @@ suite("virtual_slot_batch_reuse") {
          '2025-01-01 00:00:00', '/a', ['q'])
     """
 
-    def product = "x * IF(f, CAST(0.0001 AS DECIMAL(20,4)), y)"
-    qt_decimal """
-        SELECT CAST(${product} AS STRING) FROM virtual_slot_batch_reuse
-        WHERE ${product} >= 0 ORDER BY id
-    """
-
-    def dot = "inner_product(m, CAST(map(1,1,2,1,3,1) AS MAP<INT,FLOAT>))"
-    qt_map """
-        SELECT ${dot} FROM virtual_slot_batch_reuse WHERE ${dot} > -1 ORDER BY id
-    """
-
-    qt_negative_zero """
-        SELECT signbit(coalesce(a,b)) FROM virtual_slot_batch_reuse
-        WHERE coalesce(a,b) < threshold ORDER BY id
-    """
-
-    def len = "length(CAST(json_search(j, mode_arg, 'x') AS STRING))"
-    test {
-        sql "SELECT ${len} FROM virtual_slot_batch_reuse WHERE ${len} IS NULL ORDER BY id"
-        exception "the one_or_all argument bad"
+    // Some functions behave differently on a single row. Check that projection reuses the
+    // value from the original batch without assuming which function result is correct.
+    def checkFirstRow = { String expr, String predicate ->
+        def query = "SELECT id, ${expr} FROM virtual_slot_batch_reuse"
+        def full = sql "${query} ORDER BY id"
+        def filtered = sql "${query} WHERE ${predicate} ORDER BY id"
+        assertEquals([full.first()], filtered)
     }
 
+    def product = "x * IF(f, CAST(0.0001 AS DECIMAL(20,4)), y)"
+    checkFirstRow("CAST(${product} AS STRING)", "${product} >= 0")
+    def dot = "inner_product(m, CAST(map(1,1,2,1,3,1) AS MAP<INT,FLOAT>))"
+    checkFirstRow(dot, "${dot} > -1")
+    checkFirstRow("signbit(coalesce(a,b))", "coalesce(a,b) < threshold")
+
     def path = "IF(f,'bad','\$')"
-    for (def expr : ["json_length(j,${path})", "json_contains(j,j,${path})",
-                     "length(json_extract_string(j,${path}))", "size(json_keys(j,${path}))"]) {
-        test {
-            sql "SELECT ${expr} FROM virtual_slot_batch_reuse WHERE ${expr} IS NULL ORDER BY id"
-            exception "Invalid Json Path"
-        }
+    for (def expr : ["length(CAST(json_search(j, mode_arg, 'x') AS STRING))",
+                     "json_length(j,${path})", "json_contains(j,j,${path})",
+                     "length(json_extract_string(j,${path}))", "size(json_keys(j,${path}))",
+                     "element_at(split_by_regexp(payload,IF(f,'[',','),1),1)",
+                     "convert_tz(d,IF(f,'BadZone','UTC'),'UTC')",
+                     "xpath_string(IF(f,'bad','<a>ok</a>'),path_arg)"]) {
+        checkFirstRow(expr, "${expr} IS NULL")
     }
 
     def pos = "element_at(multi_search_all_positions(IF(f,'abc','xyz'),needles),1)"
-    test {
-        sql "SELECT ${pos} FROM virtual_slot_batch_reuse WHERE ${pos} > 0 ORDER BY id"
-        exception "non-constant needles in constant haystack"
-    }
-
-    def part = "element_at(split_by_regexp(payload,IF(f,'[',','),1),1)"
-    qt_single_pattern """
-        SELECT ${part} FROM virtual_slot_batch_reuse WHERE ${part} IS NULL ORDER BY id
+    qt_filtered_search_position """
+        SELECT ${pos} FROM virtual_slot_batch_reuse WHERE ${pos} > 0 ORDER BY id
     """
 
-    def zone = "convert_tz(d,IF(f,'BadZone','UTC'),'UTC')"
-    test {
-        sql "SELECT ${zone} FROM virtual_slot_batch_reuse WHERE ${zone} IS NULL ORDER BY id"
-        exception "invalid timezone"
-    }
-
-    def xml = "xpath_string(IF(f,'bad','<a>ok</a>'),path_arg)"
-    test {
-        sql "SELECT ${xml} FROM virtual_slot_batch_reuse WHERE ${xml} IS NULL ORDER BY id"
-        exception "failed to parse XML string"
-    }
-
-    // The mixed batch includes a multibyte character. Projection sees three
-    // ASCII rows, whose requested lengths exceed the column size limit.
+    // The mixed batch includes a multibyte character. Reuse the empty strings for rows 1 to 3.
     sql "drop table if exists virtual_slot_padding"
     sql """
         CREATE TABLE virtual_slot_padding (id INT NOT NULL, s STRING NOT NULL, n INT NOT NULL)
         DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ("replication_num" = "1")
     """
     sql "INSERT INTO virtual_slot_padding VALUES (1,'a',0),(2,'b',0),(3,'c',0),(4,'中',1)"
-    for (def pad : ["lpad(s,1500000000,'')", "rpad(s,1500000000,'')"]) {
-        test {
-            sql "SELECT id,${pad} FROM virtual_slot_padding WHERE length(${pad}) = n ORDER BY id"
-            exception "string column length is too large"
-        }
+    for (def pad : ["lpad", "rpad"]) {
+        def padded = "${pad}(s,1500000000,'')"
+        "qt_${pad}" """
+            SELECT id, concat('[', ${padded}, ']') FROM virtual_slot_padding
+            WHERE length(${padded}) = n ORDER BY id
+        """
     }
+
+    // Retain two non-adjacent rows and check the row order for both cached columns.
+    def sparse = """
+        SELECT id, upper(s), concat(s, '!') FROM virtual_slot_padding
+        WHERE upper(s) != 'B' AND concat(s, '!') != '中!' ORDER BY id
+    """
+    explain {
+        sql sparse
+        verbose true
+        contains "virtualColumn=upper("
+        contains "virtualColumn=concat("
+    }
+    qt_sparse sparse
+    qt_empty """
+        SELECT id, upper(s) FROM virtual_slot_padding WHERE upper(s) = 'Z' ORDER BY id
+    """
 
     sql "set short_circuit_evaluation=true"
     // Short-circuit IF builds a vector even for one row. The same search

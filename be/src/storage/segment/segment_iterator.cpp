@@ -3522,8 +3522,7 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
                                              Block* block) {
     SCOPED_RAW_TIMER(&_opts.stats->expr_filter_ns);
     DCHECK(!_common_expr_ctxs_push_down.empty());
-    const bool has_index_results =
-            _output_index_result_column(_common_expr_ctxs_push_down, sel_rowid_idx, selected_size);
+    _output_index_result_column(_common_expr_ctxs_push_down, sel_rowid_idx, selected_size);
 
     uint16_t original_size = selected_size;
     _opts.stats->expr_cond_input_rows += original_size;
@@ -3533,13 +3532,8 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
     auto* __restrict filter_data = filter.data();
-    // Index results belong to individual expressions. For example, ARRAY_CONTAINS
-    // can use an inverted index in one conjunct and scalar evaluation in another.
-    // An ANN range search also registers a bitmap. Its prepared distance must
-    // take precedence over a distance computed from the raw vector.
     std::optional<ScanBatchVirtualColumns> virtual_columns;
-    if (!_virtual_column_exprs.empty() && !has_index_results && !_score_runtime &&
-        !_ann_topn_runtime) {
+    if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime) {
         virtual_columns.emplace(block, selected_size);
     }
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
@@ -3555,7 +3549,8 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
 
     std::vector<uint32_t> materialized_block_ordinals;
-    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size());
+    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size() +
+                                        _virtual_column_exprs.size());
     for (auto ordinal : _predicate_ordinals) {
         if (ordinal < _schema->num_block_columns()) {
             materialized_block_ordinals.push_back(ordinal);
@@ -3564,17 +3559,18 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
     selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
-    // Cached columns cover the original rows. Lazy reads can replace placeholder MAP
-    // keys and must not copy STRUCT fields still shared with cached results.
-    if (!_lazy_pruned_ordinals.empty() || selected_size != original_size ||
+    // Lazy reads can replace placeholder MAP keys or copy shared STRUCT fields.
+    // A later read limit can also truncate the selected rows.
+    if (!_lazy_pruned_ordinals.empty() ||
         (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
         virtual_columns.reset();
     }
+    if (virtual_columns) {
+        // Apply the same mask to cached results and their inputs before projection.
+        virtual_columns->publish_columns(*block, materialized_block_ordinals);
+    }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
-    if (virtual_columns) {
-        virtual_columns->publish_columns(*block);
-    }
     _opts.stats->rows_expr_cond_filtered += original_size - selected_size;
     return Status::OK();
 }
@@ -3621,20 +3617,18 @@ uint16_t SegmentIterator::_evaluate_common_expr_filter(uint16_t* sel_rowid_idx,
     }
 }
 
-bool SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_ctxs,
+void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_ctxs,
                                                   uint16_t* sel_rowid_idx, uint16_t select_size) {
     SCOPED_RAW_TIMER(&_opts.stats->output_index_result_column_timer);
     if (select_size == 0) {
-        return false;
+        return;
     }
-    bool has_index_results = false;
     for (const auto& expr_ctx : expr_ctxs) {
         auto index_ctx = expr_ctx->get_index_context();
         if (index_ctx == nullptr) {
             continue;
         }
         for (auto& inverted_index_result_bitmap_for_expr : index_ctx->get_index_result_bitmap()) {
-            has_index_results = true;
             const auto* expr = inverted_index_result_bitmap_for_expr.first;
             const auto& result_bitmap = inverted_index_result_bitmap_for_expr.second;
             const auto& index_result_bitmap = result_bitmap.get_data_bitmap();
@@ -3680,7 +3674,6 @@ bool SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_
             }
         }
     }
-    return has_index_results;
 }
 
 // Dictionary codes are initially assigned in dictionary insertion order, so their numeric order

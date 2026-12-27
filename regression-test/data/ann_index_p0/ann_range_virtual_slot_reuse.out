@@ -2,11 +2,14 @@
 -- !range --
 0	333
 
+-- !scalar_residual --
+0	0
+
 -- !residual --
-0	333
+0	0
 
 -- !reject --
 
 -- !warm_residual --
-0	333
+0	0
 
