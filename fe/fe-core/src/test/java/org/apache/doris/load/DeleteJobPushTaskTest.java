@@ -55,18 +55,42 @@ public class DeleteJobPushTaskTest extends TestWithFeService {
         createTable("CREATE TABLE test.t_rename (k1 INT, v1 VARCHAR(20), INDEX idx_v1 (v1) USING INVERTED) "
                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
         OlapTable table = getTable("t_rename");
-        // Loading an image gives the table and its base index meta separate Index objects.
-        List<Index> reloaded = table.getIndexes().stream()
-                .map(index -> GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(index), Index.class))
-                .collect(Collectors.toList());
-        table.getIndexMetaByIndexId(table.getBaseIndexId()).setIndexes(reloaded);
+        separateIndexObjects(table);
         alterTableSync("ALTER TABLE test.t_rename RENAME COLUMN v1 v2");
 
-        List<TOlapTableIndex> indexes = pushRequest(table).getIndexList();
-        Assertions.assertEquals(1, indexes.size());
-        Assertions.assertEquals(Collections.singletonList("v2"), indexes.get(0).getColumns());
-        Assertions.assertEquals(Collections.singletonList(table.getColumn("v2").getUniqueId()),
-                indexes.get(0).getColumnUniqueIds());
+        assertOnlyIndex(table, table.getBaseIndexId(), "v2", pushRequests(table));
+    }
+
+    @Test
+    public void testPushTaskSendsRenamedIndexColumnOfRollup() throws Exception {
+        createTable("CREATE TABLE test.t_rollup (k1 INT, k2 INT, v1 VARCHAR(20)) DUPLICATE KEY(k1, k2) "
+                + "DISTRIBUTED BY HASH(k1) BUCKETS 1 ROLLUP (r1 (k2, k1, v1), r2 (k2, k1)) "
+                + "PROPERTIES ('replication_num' = '1')");
+        alterTableSync("ALTER TABLE test.t_rollup ADD INDEX idx_v1 (v1) USING INVERTED");
+        OlapTable table = getTable("t_rollup");
+        table.getIndexMetaByIndexId(table.getIndexIdByName("r2")).setIndexes(null);
+        separateIndexObjects(table);
+        alterTableSync("ALTER TABLE test.t_rollup RENAME COLUMN v1 v2");
+
+        Map<Long, TPushReq> requests = pushRequests(table);
+        assertOnlyIndex(table, table.getBaseIndexId(), "v2", requests);
+        assertOnlyIndex(table, table.getIndexIdByName("r1"), "v2", requests);
+        // A rollup without indexes must not get the table's.
+        Assertions.assertTrue(requests.get(table.getIndexIdByName("r2")).getIndexList().isEmpty());
+    }
+
+    @Test
+    public void testPushTaskKeepsIndexColumnsAfterDispatch() throws Exception {
+        createTable("CREATE TABLE test.t_swap (k1 INT, a INT, b INT, INDEX idx_b (b) USING INVERTED) "
+                + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        OlapTable table = getTable("t_swap");
+        int indexedColumn = table.getColumn("b").getUniqueId();
+
+        // The columns were captured before these changes, so the index must still name b.
+        TOlapTableIndex index = pushRequests(table, "ALTER TABLE test.t_swap RENAME COLUMN a tmp",
+                "ALTER TABLE test.t_swap RENAME COLUMN b a").get(table.getBaseIndexId()).getIndexList().get(0);
+        Assertions.assertEquals(Collections.singletonList("b"), index.getColumns());
+        Assertions.assertEquals(Collections.singletonList(indexedColumn), index.getColumnUniqueIds());
     }
 
     @Test
@@ -75,7 +99,9 @@ public class DeleteJobPushTaskTest extends TestWithFeService {
                 + "DUPLICATE KEY(k1) DISTRIBUTED BY HASH(k1) BUCKETS 1 "
                 + "PROPERTIES ('replication_num' = '1', 'bloom_filter_columns' = 'v1')");
 
-        Map<String, Boolean> bloomFilterColumns = pushRequest(getTable("t_bf")).getColumnsDesc().stream()
+        OlapTable table = getTable("t_bf");
+        Map<String, Boolean> bloomFilterColumns = pushRequests(table).get(table.getBaseIndexId()).getColumnsDesc()
+                .stream()
                 .collect(Collectors.toMap(TColumn::getColumnName, TColumn::isIsBloomFilterColumn));
         Assertions.assertTrue(bloomFilterColumns.get("v1"));
         Assertions.assertFalse(bloomFilterColumns.get("v2"));
@@ -89,8 +115,23 @@ public class DeleteJobPushTaskTest extends TestWithFeService {
         return Env.getCurrentInternalCatalog().getDbOrMetaException("test");
     }
 
-    // Dispatches a DELETE on k1 and returns the request for the only replica.
-    private TPushReq pushRequest(OlapTable table) throws Exception {
+    // Loading an image gives the table and each index meta separate Index objects.
+    private void separateIndexObjects(OlapTable table) {
+        table.getIndexIdToMeta().values().forEach(meta -> meta.setIndexes(meta.getIndexes().stream()
+                .map(index -> GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(index), Index.class))
+                .collect(Collectors.toList())));
+    }
+
+    private void assertOnlyIndex(OlapTable table, long indexId, String column, Map<Long, TPushReq> requests) {
+        List<TOlapTableIndex> indexes = requests.get(indexId).getIndexList();
+        Assertions.assertEquals(1, indexes.size());
+        Assertions.assertEquals(Collections.singletonList(column), indexes.get(0).getColumns());
+        int uniqueId = table.getIndexMetaByIndexId(indexId).getColumnByName(column).getUniqueId();
+        Assertions.assertEquals(Collections.singletonList(uniqueId), indexes.get(0).getColumnUniqueIds());
+    }
+
+    // Dispatches a DELETE on k1, runs the statements, and returns the request for each index's only replica.
+    private Map<Long, TPushReq> pushRequests(OlapTable table, String... statementsAfterDispatch) throws Exception {
         Predicate condition = new BinaryPredicate(BinaryPredicate.Operator.EQ,
                 new SlotRef(null, "k1"), new IntLiteral(1));
         DeleteJob job = DeleteJob.newBuilder().buildWithNereids(new DeleteJob.BuildParams(getDatabase(), table,
@@ -98,9 +139,11 @@ public class DeleteJobPushTaskTest extends TestWithFeService {
                 Collections.singletonList(condition)));
         try {
             job.dispatch();
+            for (String statement : statementsAfterDispatch) {
+                alterTableSync(statement);
+            }
             Set<PushTask> tasks = Deencapsulation.getField(job, "pushTasks");
-            Assertions.assertEquals(1, tasks.size());
-            return tasks.iterator().next().toThrift();
+            return tasks.stream().collect(Collectors.toMap(PushTask::getIndexId, PushTask::toThrift));
         } finally {
             job.cleanUp();
         }
