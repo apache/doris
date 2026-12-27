@@ -351,13 +351,14 @@ void classify_value(RuntimeState* state, ScalarGroups& groups, size_t row, Varia
 Status execute_non_strict_scalar_cast(RuntimeState* state, const ColumnPtr& source,
                                       const DataTypePtr& source_type,
                                       const DataTypePtr& target_type, const char* source_name,
-                                      size_t rows, ColumnPtr* output) {
+                                      size_t rows, ColumnPtr* output,
+                                      const NullMap::value_type* parent_null_map = nullptr) {
     const DataTypePtr nullable_target = make_nullable(target_type);
     ColumnWithTypeAndName source_column {source, source_type, source_name};
     ColumnWithTypeAndName target_column {nullable_target->create_column(), nullable_target,
                                          "variant-v2-result"};
     WrapperType wrapper = bind_cast_executor(CastOptions {}, source_type, nullable_target);
-    Status status = wrapper(state, source_column, target_column, rows, nullptr);
+    Status status = wrapper(state, source_column, target_column, rows, parent_null_map);
     if (!status.ok()) {
         if (status.is<ErrorCode::INVALID_ARGUMENT>()) {
             *output = make_all_null_column(target_type, rows);
@@ -434,10 +435,14 @@ Status assemble_groups(RuntimeState* state, const ScalarGroups& groups,
 
 Status execute_typed_cast(RuntimeState* state, const ColumnPtr& source,
                           const DataTypePtr& source_type, const DataTypePtr& target_type,
-                          size_t rows, ColumnPtr* output) {
+                          size_t rows, ForcedNulls forced_nulls, ColumnPtr* output) {
+    // Skip parsing strings hidden by SQL NULLs, including missing materialized paths.
+    const bool parse_array = source_type->get_primitive_type() == TYPE_STRING &&
+                             target_type->get_primitive_type() == TYPE_ARRAY;
     const DataTypePtr nullable_source = make_nullable(source_type);
-    return execute_non_strict_scalar_cast(state, source, nullable_source, target_type,
-                                          "variant-v2-typed", rows, output);
+    return execute_non_strict_scalar_cast(
+            state, source, nullable_source, target_type, "variant-v2-typed", rows, output,
+            parse_array && !forced_nulls.empty() ? forced_nulls.data() : nullptr);
 }
 
 } // namespace
@@ -503,12 +508,13 @@ Status cast_scalar_to_variant(const ColumnPtr& source, const DataTypePtr& source
 Status cast_typed_variant_to_scalar(RuntimeState* state, const ColumnVariantV2& source,
                                     const DataTypePtr& target_type, size_t rows,
                                     ForcedNulls forced_nulls, ColumnPtr* output) {
-    if (!source.is_typed() || source.size() != rows) {
+    if (!source.is_typed() || source.size() != rows ||
+        (!forced_nulls.empty() && forced_nulls.size() != rows)) {
         return Status::InternalError("Expected a typed Variant V2 source with {} rows", rows);
     }
     ColumnPtr converted;
     RETURN_IF_ERROR(execute_typed_cast(state, source.typed_column().get_ptr(), source.typed_type(),
-                                       target_type, rows, &converted));
+                                       target_type, rows, forced_nulls, &converted));
     return apply_forced_nulls(std::move(converted), forced_nulls, output);
 }
 
