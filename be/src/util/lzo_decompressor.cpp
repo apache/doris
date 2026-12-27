@@ -71,6 +71,24 @@ Status LzopDecompressor::init() {
     return Status::OK();
 }
 
+Status LzopDecompressor::decompress_block(const uint8_t* input, uint32_t compressed_size,
+                                          uint8_t* output, uint32_t uncompressed_size) {
+    const auto* src = reinterpret_cast<const char*>(input);
+    auto* dst = reinterpret_cast<char*>(output);
+    try {
+        const auto written =
+                orc::lzoDecompress(src, src + compressed_size, dst, dst + uncompressed_size);
+        // Only a complete block can be checksummed and published at its declared size.
+        if (written != uncompressed_size) {
+            return Status::Corruption("LZOP block decoded to {} bytes, expected {}", written,
+                                      uncompressed_size);
+        }
+    } catch (const orc::ParseError& err) {
+        return Status::InternalError("Lzo decompression failed: {}", err.what());
+    }
+    return Status::OK();
+}
+
 Status LzopDecompressor::decompress(uint8_t* input, uint32_t input_len, size_t* input_bytes_read,
                                     uint8_t* output, uint32_t output_max_len,
                                     size_t* decompressed_len, bool* stream_end,
@@ -171,18 +189,9 @@ Status LzopDecompressor::decompress(uint8_t* input, uint32_t input_len, size_t* 
         memmove(output, ptr, compressed_size);
         ptr += compressed_size;
     } else {
-        try {
-            *decompressed_len =
-                    orc::lzoDecompress((const char*)ptr, (const char*)(ptr + compressed_size),
-                                       (char*)output, (char*)(output + uncompressed_size));
-        } catch (const orc::ParseError& err) {
-            std::stringstream ss;
-            ss << "Lzo decompression failed: " << err.what();
-            return Status::InternalError(ss.str());
-        }
-
+        RETURN_IF_ERROR(decompress_block(ptr, compressed_size, output, uncompressed_size));
         RETURN_IF_ERROR(checksum(_header_info.output_checksum_type, "decompressed", out_checksum,
-                                 output, *decompressed_len));
+                                 output, uncompressed_size));
         ptr += compressed_size;
     }
 

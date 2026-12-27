@@ -19,7 +19,6 @@ package org.apache.doris.datasource.iceberg;
 
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.BoolLiteral;
-import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.DecimalLiteral;
@@ -54,6 +53,7 @@ import org.apache.doris.common.security.authentication.ExecutionAuthenticator;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.iceberg.source.IcebergTableQueryInfo;
 import org.apache.doris.datasource.metacache.CacheSpec;
@@ -666,15 +666,7 @@ public class IcebergUtils {
     }
 
     private static SlotRef convertDorisExprToSlotRef(Expr expr) {
-        SlotRef slotRef = null;
-        if (expr instanceof SlotRef) {
-            slotRef = (SlotRef) expr;
-        } else if (expr instanceof CastExpr) {
-            if (expr.getChild(0) instanceof SlotRef) {
-                slotRef = (SlotRef) expr.getChild(0);
-            }
-        }
-        return slotRef;
+        return ExternalUtil.getSlotForPredicatePushdown(expr);
     }
 
     public static PartitionSpec solveIcebergPartitionSpec(PartitionDesc partitionDesc, Schema schema)

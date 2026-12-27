@@ -17,10 +17,25 @@
 
 package org.apache.doris.nereids.rules.rewrite;
 
+import org.apache.doris.catalog.AggStateType;
+import org.apache.doris.catalog.ArrayType;
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
@@ -31,6 +46,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Field;
+import java.util.Collections;
 
 /**
  * Regression test:
@@ -57,6 +73,81 @@ class ShortCircuitPointQueryTest extends TestWithFeService
                 + "  \"light_schema_change\" = \"true\",\n"
                 + "  \"store_row_column\" = \"true\"\n"
                 + ");");
+        createTable("CREATE TABLE nested_point (k INT NOT NULL, s STRUCT<a:INT>, v STRING, "
+                + "items ARRAY<INT>, attrs MAP<INT,INT>) UNIQUE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 "
+                + "PROPERTIES ('replication_num'='1', 'enable_unique_key_merge_on_write'='true', "
+                + "'light_schema_change'='true', 'store_row_column'='true')");
+    }
+
+    @Test
+    void complexInputsUseNormalScanEvenWhenTheResultIsScalar() {
+        for (String expr : new String[] {"s", "struct_element(s, 'a')", "items[1]", "attrs[1]", "v, s"}) {
+            rewrite("select " + expr + " from nested_point where k = 1");
+            Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery(), expr);
+        }
+    }
+
+    @Test
+    void scalarSlotWithNestedOriginUsesNormalScan() {
+        LogicalResultSinkToShortCircuitPointQuery rule = new LogicalResultSinkToShortCircuitPointQuery();
+        SlotReference array = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                null, new Column("items", ArrayType.create(Type.INT)), Collections.emptyList());
+        Slot projected = array.withNullableAndDataType(true, IntegerType.INSTANCE);
+        Assertions.assertFalse(rule.supportsProjection(Collections.singleton(projected)));
+
+        SlotReference field = new SlotReference("s", IntegerType.INSTANCE).withSubPath(Collections.singletonList("a"));
+        Assertions.assertFalse(rule.supportsProjection(Collections.singleton(field)));
+    }
+
+    @Test
+    void storedAggregateStateKeepsPointLookup() {
+        // A stored aggregate state encodes its arguments as a binary value, even for a typed slot.
+        Column state = new Column("a", new AggStateType("sum", true,
+                Collections.singletonList(Type.INT), Collections.singletonList(false)));
+        SlotReference slot = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(),
+                null, state, Collections.emptyList());
+        Assertions.assertTrue(new LogicalResultSinkToShortCircuitPointQuery()
+                .supportsProjection(Collections.singleton(slot)));
+    }
+
+    @Test
+    void hiddenColumnsUseNormalScan() {
+        boolean showHidden = connectContext.getSessionVariable().showHiddenColumns();
+        try {
+            connectContext.getSessionVariable().setShowHiddenColumns(true);
+            rewrite("select * from tbl_point_query where `key` = 1");
+            Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
+        } finally {
+            connectContext.getSessionVariable().setShowHiddenColumns(showHidden);
+        }
+    }
+
+    @Test
+    void sinkWithoutProjectChecksTheSelectedColumn() throws Exception {
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) database.getTableOrMetaException("nested_point");
+        for (String column : new String[] {"s", "v"}) {
+            // Build the sink directly so a surviving Project cannot satisfy the other rule instead.
+            LogicalOlapScan scan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), table);
+            Slot key = scan.getOutput().stream().filter(slot -> slot.getName().equals("k")).findFirst().get();
+            Slot output = scan.getOutput().stream().filter(slot -> slot.getName().equals(column)).findFirst().get();
+            LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(
+                    Collections.singleton(new EqualTo(key, new IntegerLiteral(1))), scan);
+            LogicalResultSink<LogicalFilter<LogicalOlapScan>> sink = new LogicalResultSink<>(
+                    Collections.singletonList(output), filter);
+            PlanChecker checker = PlanChecker.from(connectContext, sink);
+            checker.applyTopDown(new LogicalResultSinkToShortCircuitPointQuery());
+            Assertions.assertEquals(column.equals("v"),
+                    checker.getCascadesContext().getStatementContext().isShortCircuitQuery(), column);
+        }
+    }
+
+    @Test
+    void scalarInputsOnATableWithComplexColumnsStillUsePointLookup() {
+        for (String expr : new String[] {"v", "length(v)", "k + 1", "ifnull(v, 'empty')"}) {
+            rewrite("select " + expr + " from nested_point where k = 1");
+            Assertions.assertTrue(connectContext.getStatementContext().isShortCircuitQuery(), expr);
+        }
     }
 
     @Test

@@ -72,14 +72,19 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         createPk("credential_values", "v INT", "")
         sql "INSERT INTO credential_values VALUES (1,11)"
         check("select id,v from credential_values", [[1,11]], true)
-        ["'s3.credentials_provider_type'='ANONYMOUS'",
-         "'s3.role_arn'='arn:aws:iam::123456789012:role/example'",
-         "'s3.session_token'='expired-example-token'"].eachWithIndex { extra, index ->
+        def credentialConflicts = [
+            "'s3.credentials_provider_type'='ANONYMOUS'",
+            "'s3.role_arn'='arn:aws:iam::123456789012:role/example'",
+            // Keep the token visible to the Rust selector. S3A needs the fixture's static keys
+            // because MinIO rejects the expired token before the JNI baseline can list databases.
+            "'s3.session_token'='expired-example-token', " +
+                    "'fs.s3a.aws.credentials.provider'='org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider'"
+        ]
+        credentialConflicts.eachWithIndex { extra, index ->
             def crossedCatalog = "${catalog}_credentials_${index}"
             sql "DROP CATALOG IF EXISTS ${crossedCatalog}"
             try {
                 // Select S3 explicitly: endpoint guessing would choose MinIO and ignore S3 auth modes.
-                // Hadoop chooses static keys first; conflicting settings must retain that identity.
                 sql """CREATE CATALOG ${crossedCatalog} PROPERTIES (
                     'type'='paimon', 'paimon.catalog.type'='filesystem', 'fs.s3.support'='true',
                     'warehouse'='s3://warehouse/wh', 's3.endpoint'='http://${endpoint}:${port}',

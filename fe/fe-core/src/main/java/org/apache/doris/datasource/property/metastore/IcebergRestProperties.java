@@ -264,7 +264,7 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
         icebergRestCredentialsProviderMode =
                 AwsCredentialsProviderMode.fromString(icebergRestCredentialsProviderType);
         buildRules().validate();
-        if (shouldUseS3PropertiesForRestCredentials()) {
+        if (shouldUseS3PropertiesForRestCredentials() && Strings.isBlank(icebergRestAccessKeyId)) {
             if (isOssTables()) {
                 ossProperties = OSSProperties.of(origProps);
             } else {
@@ -419,7 +419,8 @@ public class IcebergRestProperties extends AbstractIcebergProperties {
             icebergRestCatalogProperties.put("rest.sigv4-enabled", icebergRestSigV4Enabled);
             icebergRestCatalogProperties.put("rest.signing-region", icebergRestSigningRegion);
 
-            if (shouldUseS3PropertiesForRestCredentials()) {
+            // Explicit REST signing credentials belong to the catalog even when FileIO has its own keys.
+            if (shouldUseS3PropertiesForRestCredentials() && Strings.isBlank(icebergRestAccessKeyId)) {
                 if (isOssTables()) {
                     IcebergAwsClientCredentialsProperties.putCredentialProviderProperties(
                             icebergRestCatalogProperties, ossProperties.getAccessKey(), ossProperties.getSecretKey(),

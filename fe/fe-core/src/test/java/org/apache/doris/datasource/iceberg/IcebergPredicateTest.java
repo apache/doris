@@ -19,6 +19,7 @@ package org.apache.doris.datasource.iceberg;
 
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.BoolLiteral;
+import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.CompoundPredicate.Operator;
 import org.apache.doris.analysis.DateLiteral;
@@ -66,6 +67,29 @@ public class IcebergPredicateTest {
                 Types.NestedField.required(8, "c_ts", Types.TimestampType.withoutZone()),
                 Types.NestedField.required(10, "c_str", Types.StringType.get())
         );
+    }
+
+    @Test
+    public void testColumnToStringCastStaysLocal() throws Exception {
+        SlotRef id = new SlotRef(null, "c_int");
+        id.setType(Type.INT);
+        StringLiteral bound = new StringLiteral("100");
+        Expr direct = new CastExpr(Type.STRING, id, null);
+        Expr nested = new CastExpr(Type.STRING, new CastExpr(Type.BIGINT, id, null), null);
+        for (Expr cast : new Expr[] {direct, nested}) {
+            Assert.assertNull(IcebergUtils.convertToIcebergExpr(
+                    new BinaryPredicate(BinaryPredicate.Operator.GE, cast, bound), schema));
+            Assert.assertNull(IcebergUtils.convertToIcebergExpr(
+                    new BinaryPredicate(BinaryPredicate.Operator.LE, bound, cast), schema));
+            Assert.assertNull(IcebergUtils.convertToIcebergExpr(
+                    new InPredicate(cast, Lists.newArrayList(bound), false), schema));
+        }
+        Assert.assertNotNull(IcebergUtils.convertToIcebergExpr(
+                new BinaryPredicate(BinaryPredicate.Operator.GE, id, new IntLiteral(100)), schema));
+        SlotRef text = new SlotRef(null, "c_str");
+        text.setType(Type.STRING);
+        Assert.assertNotNull(IcebergUtils.convertToIcebergExpr(new BinaryPredicate(BinaryPredicate.Operator.GE,
+                new CastExpr(Type.STRING, text, null), bound), schema));
     }
 
     @Test

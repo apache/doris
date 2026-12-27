@@ -34,6 +34,7 @@ import org.apache.doris.analysis.LikePredicate.Operator;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.EsResource;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.thrift.TExprOpcode;
 
 import com.fasterxml.jackson.core.JsonGenerator;
@@ -74,9 +75,9 @@ public final class QueryBuilders {
         CompoundPredicate compoundPredicate = (CompoundPredicate) expr;
         switch (compoundPredicate.getOp()) {
             case AND: {
-                QueryBuilder left = toEsDsl(compoundPredicate.getChild(0), notPushDownList, fieldsContext,
+                QueryBuilder left = buildEsDsl(compoundPredicate.getChild(0), notPushDownList, fieldsContext,
                         builderOptions, column2typeMap);
-                QueryBuilder right = toEsDsl(compoundPredicate.getChild(1), notPushDownList, fieldsContext,
+                QueryBuilder right = buildEsDsl(compoundPredicate.getChild(1), notPushDownList, fieldsContext,
                         builderOptions, column2typeMap);
                 if (left != null && right != null) {
                     return QueryBuilders.boolQuery().must(left).must(right);
@@ -85,9 +86,9 @@ public final class QueryBuilders {
             }
             case OR: {
                 int beforeSize = notPushDownList.size();
-                QueryBuilder left = toEsDsl(compoundPredicate.getChild(0), notPushDownList, fieldsContext,
+                QueryBuilder left = buildEsDsl(compoundPredicate.getChild(0), notPushDownList, fieldsContext,
                         builderOptions, column2typeMap);
-                QueryBuilder right = toEsDsl(compoundPredicate.getChild(1), notPushDownList, fieldsContext,
+                QueryBuilder right = buildEsDsl(compoundPredicate.getChild(1), notPushDownList, fieldsContext,
                         builderOptions, column2typeMap);
                 int afterSize = notPushDownList.size();
                 if (left != null && right != null) {
@@ -100,7 +101,7 @@ public final class QueryBuilders {
                 return null;
             }
             case NOT: {
-                QueryBuilder child = toEsDsl(compoundPredicate.getChild(0), notPushDownList, fieldsContext,
+                QueryBuilder child = buildEsDsl(compoundPredicate.getChild(0), notPushDownList, fieldsContext,
                         builderOptions, column2typeMap);
                 if (child != null) {
                     return QueryBuilders.boolQuery().mustNot(child);
@@ -273,10 +274,21 @@ public final class QueryBuilders {
         if (expr == null) {
             return null;
         }
+        // ES strips every cast, so STRING -> INT -> STRING would compare '0150' instead of '150'.
+        // Keep the original conjunct for EsScanNode, including any enclosing NOT or OR.
+        if (ExternalUtil.containsColumnCastToString(expr)) {
+            notPushDownList.add(expr);
+            return null;
+        }
+        return buildEsDsl(expr, notPushDownList, fieldsContext, builderOptions, column2typeMap);
+    }
+
+    private static QueryBuilder buildEsDsl(Expr expr, List<Expr> notPushDownList, Map<String, String> fieldsContext,
+            BuilderOptions builderOptions, Map<String, String> column2typeMap) {
         // esquery functionCallExpr will be rewritten to castExpr in where clause rewriter,
         // so we get the functionCallExpr here.
         if (expr instanceof CastExpr) {
-            return toEsDsl(expr.getChild(0), notPushDownList, fieldsContext, builderOptions, column2typeMap);
+            return buildEsDsl(expr.getChild(0), notPushDownList, fieldsContext, builderOptions, column2typeMap);
         }
         // CompoundPredicate, `between` also converted to CompoundPredicate.
         if (expr instanceof CompoundPredicate) {

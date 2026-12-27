@@ -241,6 +241,33 @@ public class QueryBuildersTest {
     }
 
     @Test
+    public void testColumnCastsThroughNonStringStayLocal() {
+        SlotRef code = new SlotRef(null, "code");
+        code.setType(Type.STRING);
+        Expr number = new CastExpr(Type.INT, code, null);
+        Expr text = new CastExpr(Type.STRING, number, null);
+        Expr bound = new StringLiteral("100");
+        Expr range = new BinaryPredicate(Operator.GE, text, bound);
+        Expr plain = new BinaryPredicate(Operator.GE, new CastExpr(Type.STRING, code, null), bound);
+        List<Expr> residuals = new ArrayList<>();
+        BuilderOptions options = BuilderOptions.builder().build();
+        for (Expr predicate : Arrays.asList(range, new BinaryPredicate(Operator.LE, bound, text),
+                new InPredicate(text, Collections.singletonList(bound), false),
+                new CompoundPredicate(CompoundPredicate.Operator.NOT, range, null),
+                new CompoundPredicate(CompoundPredicate.Operator.OR, range, plain))) {
+            residuals.clear();
+            Assertions.assertNull(QueryBuilders.toEsDsl(predicate, residuals, Collections.emptyMap(),
+                    options, Collections.emptyMap()));
+            Assertions.assertEquals(Collections.singletonList(predicate), residuals);
+        }
+
+        residuals.clear();
+        Assertions.assertNotNull(QueryBuilders.toEsDsl(plain, residuals, Collections.emptyMap(),
+                options, Collections.emptyMap()));
+        Assertions.assertTrue(residuals.isEmpty());
+    }
+
+    @Test
     public void testCastConvertEsDsl() {
         FloatLiteral floatLiteral = new FloatLiteral(3.14);
         CastExpr castExpr = new CastExpr(Type.INT, floatLiteral, null);

@@ -30,6 +30,7 @@ import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.thrift.TExprOpcode;
 
 import com.google.common.collect.ImmutableMap;
@@ -324,15 +325,7 @@ public class TrinoConnectorPredicateConverter {
     }
 
     private SlotRef convertExprToSlotRef(Expr expr) {
-        SlotRef slotRef = null;
-        if (expr instanceof SlotRef) {
-            slotRef = (SlotRef) expr;
-        } else if (expr instanceof CastExpr) {
-            if (expr.getChild(0) instanceof SlotRef) {
-                slotRef = (SlotRef) expr.getChild(0);
-            }
-        }
-        return slotRef;
+        return ExternalUtil.getSlotForPredicatePushdown(expr);
     }
 
     private LiteralExpr convertExprToLiteral(Expr expr) {

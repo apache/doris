@@ -21,6 +21,7 @@ import org.apache.doris.analysis.AddPartitionFieldClause;
 import org.apache.doris.analysis.DropPartitionFieldClause;
 import org.apache.doris.analysis.ReplacePartitionFieldClause;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.UserException;
@@ -48,6 +49,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
+import java.net.URI;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -115,6 +117,43 @@ public abstract class IcebergExternalCatalog extends ExternalCatalog {
     @Override
     public void checkProperties() throws DdlException {
         checkProperties(catalogProperty);
+    }
+
+    @Override
+    public void checkWhenCreating() throws DdlException {
+        checkGcsEndpoint(catalogProperty.getProperties());
+        super.checkWhenCreating();
+    }
+
+    @Override
+    public void validatePropertiesBeforeUpdateUnlocked(
+            Map<String, String> currentProperties, Map<String, String> updatedProperties) throws DdlException {
+        // The endpoint probe can block on the network and must run outside the catalog manager lock.
+        checkGcsEndpoint(updatedProperties);
+    }
+
+    private static void checkGcsEndpoint(Map<String, String> properties) throws DdlException {
+        String value = properties.get("gcs.service.host");
+        if (value == null || value.trim().isEmpty()) {
+            return;
+        }
+        SecurityChecker checker = SecurityChecker.getInstance();
+        if (!checker.isEnabled()) {
+            return;
+        }
+        try {
+            String endpoint = value.trim();
+            URI uri = URI.create(endpoint.contains("://") ? endpoint : "https://" + endpoint);
+            if (uri.getHost() == null) {
+                throw new IllegalArgumentException();
+            }
+            int defaultPort = "http".equalsIgnoreCase(uri.getScheme()) ? 80 : 443;
+            checker.checkEndpointForSsrf(uri.getHost(), uri.getPort() == -1 ? defaultPort : uri.getPort());
+        } catch (IllegalArgumentException e) {
+            throw new DdlException("Invalid Iceberg gcs.service.host");
+        } catch (Exception e) {
+            throw new DdlException(e.getMessage(), e);
+        }
     }
 
     @Override

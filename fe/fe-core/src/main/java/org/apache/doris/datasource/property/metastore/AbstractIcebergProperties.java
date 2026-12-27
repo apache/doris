@@ -134,6 +134,7 @@ public abstract class AbstractIcebergProperties extends MetastoreProperties {
     public void initNormalizeAndCheckProps() {
         super.initNormalizeAndCheckProps();
         IcebergGoogleCredentialValidator.validate(origProps);
+        S3Properties.validateCredentialTuple(origProps);
     }
 
     /**

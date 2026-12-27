@@ -30,6 +30,7 @@ import org.apache.doris.analysis.InPredicate;
 import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
@@ -39,6 +40,7 @@ import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.ExternalFunctionRules;
 import org.apache.doris.datasource.ExternalScanNode;
+import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.jdbc.JdbcExternalTable;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.jdbc.client.JdbcClientConfig;
@@ -522,6 +524,16 @@ public class JdbcScanNode extends ExternalScanNode {
     }
 
     private static boolean shouldPushDownConjunct(TOdbcTableType tableType, Expr expr) {
+        // Remote escape rules can change a text literal, including one inside CASE.
+        // Reject the conjunct before SQL rendering so its LIMIT also stays local.
+        if (expr.contains((Expr child) -> child instanceof StringLiteral
+                && child.getStringValue().indexOf('\\') >= 0)) {
+            return false;
+        }
+        // External SQL erases CAST, so a numeric source would apply its own ordering before LIMIT.
+        if (ExternalUtil.containsColumnCastToString(expr)) {
+            return false;
+        }
         // PostgreSQL instants outside the Doris range become NULL during decoding. Remote null
         // checks and even column comparisons can therefore disagree with the values Doris sees.
         if (tableType == TOdbcTableType.POSTGRESQL

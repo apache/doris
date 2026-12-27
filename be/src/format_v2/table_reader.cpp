@@ -1718,7 +1718,7 @@ Status TableReader::create_file_reader(std::unique_ptr<FileReader>* reader) {
         // CSV has no embedded schema. TableReader owns table-level mapping, while CsvReader needs
         // only the physical file slots plus scan text parameters to build a file-local schema.
         // Non-file columns such as partitions/defaults/virtual row ids are intentionally excluded
-        // from `_file_slot_descs` and are materialized during finalize_chunk().
+        // from `_file_slot_descs` and are materialized during materialize_output().
         *reader = std::make_unique<format::csv::CsvReader>(
                 _system_properties, _current_task->data_file, _io_ctx, _scanner_profile,
                 _scan_params, *_file_slot_descs, _current_range_compress_type,
@@ -1812,7 +1812,7 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
     _metadata_aggregate_result.reset();
     _remaining_table_level_count = -1;
     _remaining_file_level_count = -1;
-    _current_split_uses_metadata_count = false;
+    _current_split_uses_aggregate_pushdown = false;
     _current_reader_reached_eof = false;
     RETURN_IF_ERROR(_evaluate_partition_prune_conjuncts(options.partition_prune_conjuncts,
                                                         &_current_split_pruned));
@@ -1842,7 +1842,7 @@ Status TableReader::prepare_split(const SplitReadOptions& options) {
         DORIS_CHECK(options.current_range.table_format_params.table_level_row_count >= -1);
         _remaining_table_level_count =
                 options.current_range.table_format_params.table_level_row_count;
-        _current_split_uses_metadata_count = _is_table_level_count_active();
+        _current_split_uses_aggregate_pushdown = _is_table_level_count_active();
     }
     if (_is_table_level_count_active()) {
         return Status::OK();
@@ -1858,7 +1858,7 @@ Status TableReader::build_physical_splits(const FileScanSplit& source_split,
     splits->clear();
     *was_split = false;
     if ((_format != FileFormat::PARQUET && _format != FileFormat::ORC) || _current_split_pruned ||
-        _current_split_uses_metadata_count || _current_task == nullptr) {
+        _current_split_uses_aggregate_pushdown || _current_task == nullptr) {
         return Status::OK();
     }
     SCOPED_TIMER(_profile.create_reader_timer);

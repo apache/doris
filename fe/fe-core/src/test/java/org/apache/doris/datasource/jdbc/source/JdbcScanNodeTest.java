@@ -20,6 +20,7 @@ package org.apache.doris.datasource.jdbc.source;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.BinaryPredicate.Operator;
 import org.apache.doris.analysis.BoolLiteral;
+import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.Expr;
@@ -35,6 +36,8 @@ import org.apache.doris.analysis.VarBinaryLiteral;
 import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TOdbcTableType;
 
 import mockit.Expectations;
@@ -47,6 +50,56 @@ import java.util.Arrays;
 import java.util.List;
 
 public class JdbcScanNodeTest {
+
+    @Test
+    public void testBackslashTextStaysLocal() throws Exception {
+        Method method = JdbcScanNode.class.getDeclaredMethod("shouldPushDownConjunct",
+                TOdbcTableType.class, Expr.class);
+        method.setAccessible(true);
+        SlotRef slot = new SlotRef(null, "path_text");
+        slot.setType(Type.STRING);
+        StringLiteral path = new StringLiteral("dir\\notes");
+        Expr eq = new BinaryPredicate(Operator.EQ, slot, path);
+        Expr plain = new BinaryPredicate(Operator.EQ, slot, new StringLiteral("notes"));
+        for (TOdbcTableType dialect : Arrays.asList(TOdbcTableType.MYSQL, TOdbcTableType.CLICKHOUSE,
+                TOdbcTableType.POSTGRESQL)) {
+            Assert.assertEquals(true, method.invoke(null, dialect, plain));
+            Assert.assertEquals(false, method.invoke(null, dialect, eq));
+            Assert.assertEquals(false, method.invoke(null, dialect,
+                    new InPredicate(slot, Arrays.asList(new StringLiteral("notes"), path), false)));
+            Assert.assertEquals(false, method.invoke(null, dialect,
+                    new CompoundPredicate(CompoundPredicate.Operator.OR, plain, eq)));
+        }
+    }
+
+    @Test
+    public void testColumnCastToStringStaysLocalWithCastPushdownEnabled() throws Exception {
+        Method method = JdbcScanNode.class.getDeclaredMethod("shouldPushDownConjunct",
+                TOdbcTableType.class, Expr.class);
+        method.setAccessible(true);
+        try (AutoCloseConnectContext context = new AutoCloseConnectContext(new ConnectContext())) {
+            context.connectContext.getSessionVariable().enableJdbcCastPredicatePushDown = true;
+            SlotRef id = new SlotRef(null, "id");
+            id.setType(Type.INT);
+            SlotRef code = new SlotRef(null, "code");
+            code.setType(Type.STRING);
+            Expr bound = new StringLiteral("100");
+            Expr direct = new CastExpr(Type.STRING, id, null);
+            Expr nested = new CastExpr(Type.STRING, new CastExpr(Type.INT, code, null), null);
+            Expr range = new BinaryPredicate(Operator.GE, direct, bound);
+            Expr numeric = new BinaryPredicate(Operator.GT, new CastExpr(Type.BIGINT, id, null), new IntLiteral(0));
+            for (Expr predicate : Arrays.asList(range, new BinaryPredicate(Operator.LE, bound, nested),
+                    new InPredicate(nested, Arrays.asList(bound), false),
+                    new CompoundPredicate(CompoundPredicate.Operator.OR, range, numeric))) {
+                Assert.assertEquals(false, method.invoke(null, TOdbcTableType.MYSQL, predicate));
+            }
+            Assert.assertEquals(true, method.invoke(null, TOdbcTableType.MYSQL, numeric));
+            Assert.assertEquals(true, method.invoke(null, TOdbcTableType.MYSQL,
+                    new BinaryPredicate(Operator.EQ, new CastExpr(Type.STRING, code, null), bound)));
+            Assert.assertEquals(true, method.invoke(null, TOdbcTableType.MYSQL,
+                    new BinaryPredicate(Operator.EQ, code, new CastExpr(Type.STRING, new IntLiteral(1), null))));
+        }
+    }
 
     @Test
     public void testZonedTimestampCalendarFunctionsStayLocal() throws Exception {

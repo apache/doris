@@ -17,15 +17,19 @@
 
 package org.apache.doris.datasource.property.metastore;
 
+import org.apache.doris.datasource.iceberg.GlueAwsClientFactory;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
 import org.apache.doris.datasource.property.storage.S3Properties;
 import org.apache.doris.datasource.property.storage.StorageProperties;
+import org.apache.doris.iceberg.DorisS3FileIOAwsClientFactory;
 
+import com.amazonaws.glue.catalog.credentials.ConfigurationAWSCredentialsProvider2x;
 import lombok.Getter;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.aws.AwsClientProperties;
 import org.apache.iceberg.aws.AwsProperties;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.catalog.Catalog;
@@ -63,6 +67,13 @@ public class IcebergGlueMetaStoreProperties extends AbstractIcebergProperties {
     @Override
     public Catalog initCatalog(String catalogName, Map<String, String> catalogProps,
                                List<StorageProperties> storagePropertiesList) {
+        configureGlueCatalog(catalogProps);
+        // Resolver selection and its FileIO must use the same Hadoop identity, including XML resources.
+        Configuration conf = createHadoopConfiguration(storagePropertiesList);
+        return buildIcebergCatalog(catalogName, catalogProps, conf);
+    }
+
+    void configureGlueCatalog(Map<String, String> catalogProps) {
         appendS3Props(catalogProps);
         appendGlueProps(catalogProps);
         catalogProps.put("client.region", glueProperties.glueRegion);
@@ -70,9 +81,6 @@ public class IcebergGlueMetaStoreProperties extends AbstractIcebergProperties {
         // can not set
         catalogProps.remove(CatalogUtil.ICEBERG_CATALOG_TYPE);
         catalogProps.put(CatalogProperties.CATALOG_IMPL, CatalogUtil.ICEBERG_CATALOG_GLUE);
-        // Resolver selection and its FileIO must use the same Hadoop identity, including XML resources.
-        Configuration conf = createHadoopConfiguration(storagePropertiesList);
-        return buildIcebergCatalog(catalogName, catalogProps, conf);
     }
 
     private void appendS3Props(Map<String, String> props) {
@@ -88,8 +96,21 @@ public class IcebergGlueMetaStoreProperties extends AbstractIcebergProperties {
 
         if (StringUtils.isNotBlank(glueProperties.glueAccessKey) && StringUtils
                 .isNotBlank(glueProperties.glueSecretKey)) {
-            props.put("client.credentials-provider",
-                    "com.amazonaws.glue.catalog.credentials.ConfigurationAWSCredentialsProvider2x");
+            // A global provider takes precedence over S3 keys. Only Glue clients should use the
+            // metadata provider, and the scanner must be able to load the S3 factory without FE classes.
+            String clientFactory = props.get(AwsProperties.CLIENT_FACTORY);
+            String s3Factory = props.get(S3FileIOProperties.CLIENT_FACTORY);
+            boolean defaultS3Factory = StringUtils.isEmpty(s3Factory)
+                    || DorisS3FileIOAwsClientFactory.class.getName().equals(s3Factory);
+            if (!Boolean.parseBoolean(props.get(AwsProperties.GLUE_LAKEFORMATION_ENABLED)) && defaultS3Factory
+                    && (clientFactory == null || GlueAwsClientFactory.class.getName().equals(clientFactory))) {
+                props.put(AwsProperties.CLIENT_FACTORY, GlueAwsClientFactory.class.getName());
+                props.put(S3FileIOProperties.CLIENT_FACTORY, DorisS3FileIOAwsClientFactory.class.getName());
+            } else {
+                // Explicit factories and Lake Formation retain their existing provider contract.
+                props.put(AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER,
+                        ConfigurationAWSCredentialsProvider2x.class.getName());
+            }
             props.put("client.credentials-provider.glue.access_key", glueProperties.glueAccessKey);
             props.put("client.credentials-provider.glue.secret_key", glueProperties.glueSecretKey);
             props.put("aws.catalog.credentials.provider.factory.class",

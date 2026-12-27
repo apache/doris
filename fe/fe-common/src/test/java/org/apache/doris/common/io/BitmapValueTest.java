@@ -99,6 +99,96 @@ public class BitmapValueTest {
     }
 
     @Test
+    public void testEmptyXorBitmapOwnsResult() {
+        BitmapValue right = new BitmapValue();
+        right.add(20);
+        right.add(30);
+        BitmapValue result = new BitmapValue();
+
+        result.xor(right);
+        Assert.assertEquals(right, result);
+        result.add(40);
+        Assert.assertFalse(right.contains(40));
+    }
+
+    @Test
+    public void testSingleXorBitmap() {
+        BitmapValue right = new BitmapValue();
+        right.add(20);
+        right.add(30);
+        BitmapValue disjoint = new BitmapValue();
+        disjoint.add(Long.MAX_VALUE);
+
+        disjoint.xor(right);
+        Assert.assertEquals(3, disjoint.cardinality());
+        Assert.assertTrue(disjoint.contains(Long.MAX_VALUE));
+        Assert.assertTrue(disjoint.contains(20));
+        Assert.assertTrue(disjoint.contains(30));
+        Assert.assertEquals(2, right.cardinality());
+
+        BitmapValue overlapping = new BitmapValue();
+        overlapping.add(20);
+        overlapping.xor(right);
+        Assert.assertEquals(1, overlapping.cardinality());
+        Assert.assertTrue(overlapping.contains(30));
+        Assert.assertTrue(right.contains(20));
+    }
+
+    private static BitmapValue cachedMixedBitmap(long highValue) {
+        BitmapValue bitmap = new BitmapValue();
+        bitmap.add(1);
+        bitmap.add(highValue);
+        // Populate both cumulative counts before a set operation changes either bucket.
+        Assert.assertEquals(2, bitmap.cardinality());
+        return bitmap;
+    }
+
+    @Test
+    public void testOrDeserializedMixedHighWords() throws IOException {
+        BitmapValue left = cachedMixedBitmap(Long.MIN_VALUE);
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        cachedMixedBitmap(Long.MIN_VALUE + 1).serialize(new DataOutputStream(bytes));
+        BitmapValue right = new BitmapValue();
+        right.deserialize(new DataInputStream(new ByteArrayInputStream(bytes.toByteArray())));
+
+        left.or(right);
+        Assert.assertEquals(3, left.cardinality());
+        Assert.assertTrue(left.contains(Long.MIN_VALUE + 1));
+    }
+
+    @Test
+    public void testAndCachedMixedHighWords() {
+        BitmapValue left = cachedMixedBitmap(Long.MIN_VALUE);
+        left.and(cachedMixedBitmap(Long.MIN_VALUE + 1));
+        Assert.assertEquals(1, left.cardinality());
+        Assert.assertTrue(left.contains(1));
+    }
+
+    @Test
+    public void testAndNotCachedMixedHighWords() {
+        BitmapValue left = cachedMixedBitmap(Long.MIN_VALUE);
+        left.not(cachedMixedBitmap(Long.MIN_VALUE + 1));
+        Assert.assertEquals(1, left.cardinality());
+        Assert.assertTrue(left.contains(Long.MIN_VALUE));
+    }
+
+    @Test
+    public void testAddAfterAndRemovesLastAddedBucket() {
+        BitmapValue left = new BitmapValue();
+        left.add(1);
+        left.add(2);
+        left.add(Long.MIN_VALUE);
+        BitmapValue right = new BitmapValue();
+        right.add(1);
+        right.add(2);
+
+        left.and(right);
+        left.add(Long.MIN_VALUE + 1);
+        Assert.assertEquals(3, left.cardinality());
+        Assert.assertTrue(left.contains(Long.MIN_VALUE + 1));
+    }
+
+    @Test
     public void testBitmapValueAnd() {
         // empty and empty
         BitmapValue bitmapValue1 = new BitmapValue();

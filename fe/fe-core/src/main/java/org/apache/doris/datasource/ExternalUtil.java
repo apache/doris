@@ -17,7 +17,10 @@
 
 package org.apache.doris.datasource;
 
+import org.apache.doris.analysis.CastExpr;
+import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.MapType;
@@ -41,6 +44,35 @@ import java.util.Map;
 import java.util.Set;
 
 public class ExternalUtil {
+    public static boolean containsColumnCastToString(Expr expr) {
+        return expr.contains(ExternalUtil::isColumnCastToString);
+    }
+
+    private static boolean isColumnCastToString(Expr expr) {
+        if (!(expr instanceof CastExpr) || !expr.getType().isStringType()
+                || expr.getChild(0).getType().isStringType()) {
+            return false;
+        }
+        // A nested cast can change both the representation and order even if the source is text.
+        Expr source = expr.getChild(0);
+        while (source instanceof CastExpr) {
+            source = source.getChild(0);
+        }
+        return source instanceof SlotRef;
+    }
+
+    public static SlotRef getSlotForPredicatePushdown(Expr expr) {
+        if (expr instanceof SlotRef) {
+            return (SlotRef) expr;
+        }
+        if (!(expr instanceof CastExpr) || !(expr.getChild(0) instanceof SlotRef)) {
+            return null;
+        }
+        // Dropping a cast to text can reverse the ordering used for pruning:
+        // '15' >= '100' is true even though 15 >= 100 is false.
+        return isColumnCastToString(expr) ? null : (SlotRef) expr.getChild(0);
+    }
+
     private static TField getExternalSchema(Column column) {
         TField root = new TField();
         root.setName(column.getName());
