@@ -2222,6 +2222,7 @@ TEST_F(CollectionStatisticsTest, SearchStatisticsUseSelectedIndexAndQueryAnalyze
     TSearchFieldBinding field;
     field.__set_field_name("content");
     field.__set_index_properties(selected._properties);
+    field.__set_index_id(12);
     schema->append_index(std::move(selected));
     TabletIndex keyword;
     keyword._index_id = 13;
@@ -2266,10 +2267,27 @@ TEST_F(CollectionStatisticsTest, SearchStatisticsUseSelectedIndexAndQueryAnalyze
     ASSERT_EQ(1, infos.begin()->second.index_meta->index_id());
     ASSERT_TRUE(collector.collect(runtime_state_.get(), schema, exact, &infos).ok());
     field.__set_index_properties({{"parser", "standard"}});
+    field.__set_index_id(1);
     param.__set_field_bindings({field});
     node.__set_search_param(param);
     st = collector.collect(runtime_state_.get(), schema, VSearchExpr::create_shared(node), &infos);
     EXPECT_EQ(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, st.code());
+
+    // Options that bind another field leave this one to the ordinary selection, which may mix indexes.
+    infos.clear();
+    field.__set_field_name("other");
+    param.__set_field_bindings({field});
+    param.__isset.search_analyzer = false;
+    TSearchClause exact_clause = param.root;
+    exact_clause.__set_clause_type("EXACT");
+    TSearchClause both;
+    both.__set_clause_type("OR");
+    both.__set_children({exact_clause, param.root});
+    param.__set_root(both);
+    node.__set_search_param(param);
+    st = collector.collect(runtime_state_.get(), schema, VSearchExpr::create_shared(node), &infos);
+    EXPECT_TRUE(st.ok()) << st;
+    EXPECT_TRUE(infos.begin()->second.has_multiple_indexes);
 }
 
 TEST_F(CollectionStatisticsTest, SearchRejectsNumericBkdScoring) {

@@ -1558,6 +1558,7 @@ TEST_F(VSearchExprTest, BoundSearchPreservesMissingReaderError) {
     test_node.search_param.field_bindings[0].index_properties[INVERTED_INDEX_PARSER_KEY] =
             INVERTED_INDEX_PARSER_ENGLISH;
     test_node.search_param.field_bindings[0].__isset.index_properties = true;
+    test_node.search_param.field_bindings[0].__set_index_id(2);
 
     auto expr = VSearchExpr::create_shared(test_node);
     expr->add_child(create_slot_ref(0, "title"));
@@ -1592,7 +1593,8 @@ TEST_F(VSearchExprTest, BoundSearchPreservesMissingReaderError) {
     EXPECT_FALSE(status.ok());
     EXPECT_EQ(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, status.code());
     EXPECT_NE(status.to_string().find("cannot fall back"), std::string::npos);
-    EXPECT_NE(status.to_string().find("No inverted index found for analyzer"), std::string::npos);
+    EXPECT_NE(status.to_string().find("Inverted index 2 is not in this segment"),
+              std::string::npos);
     EXPECT_FALSE(status_map[0][expr.get()]);
 
     VExprSPtr child = expr;
@@ -1610,7 +1612,7 @@ TEST_F(VSearchExprTest, BoundSearchPreservesMissingReaderError) {
         status = compound->evaluate_inverted_index(context.get(), 256);
         EXPECT_FALSE(status.ok());
         EXPECT_EQ(ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, status.code());
-        EXPECT_NE(status.to_string().find("No inverted index found for analyzer"),
+        EXPECT_NE(status.to_string().find("Inverted index 2 is not in this segment"),
                   std::string::npos);
     }
 }

@@ -72,6 +72,7 @@ import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.Rule;
 import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.rules.analysis.SessionVarGuardRewriter.AddSessionVarGuardRewriter;
+import org.apache.doris.nereids.rules.exploration.mv.MaterializedViewUtils;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
@@ -597,6 +598,9 @@ public class BindSink implements AnalysisRuleFactory {
                     ctx.connectContext.getSessionVariable().getAffectQueryResultInPlanVariables();
             try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(ctx.connectContext,
                     column.getSessionVariables())) {
+                // The SQL below renders MATCH options as an unqualified call, which the writer's database
+                // could bind to its own alias.
+                MaterializedViewUtils.checkStoredMatchOptions(column.getDefineExpr());
                 Expression parsedExpression = expressionParser.parseExpression(
                         column.getDefineExpr().toSqlWithoutTbl());
                 // the boundSlotExpression is an expression whose slots are bound but function
@@ -604,6 +608,7 @@ public class BindSink implements AnalysisRuleFactory {
                 // for example: to_bitmap.
                 Expression boundExpression = new CustomExpressionAnalyzer(
                         boundSink, ctx.cascadesContext, columnToReplaced).analyze(parsedExpression);
+                MaterializedViewUtils.checkReboundMatchOptions(boundExpression);
                 if (boundExpression instanceof Alias) {
                     boundExpression = ((Alias) boundExpression).child();
                 }
@@ -1492,7 +1497,7 @@ public class BindSink implements AnalysisRuleFactory {
 
         public List<Expression> createPartitionExprList() {
             return olapTable.getPartitionInfo().getPartitionExprs().stream()
-                    .map(expr -> analyze(expr.toSql())).collect(Collectors.toList());
+                    .map(expr -> analyze(expr.toSql(), new StatementContext())).collect(Collectors.toList());
         }
 
         public Map<Long, Expression> createSyncMvWhereClause() {
@@ -1504,7 +1509,14 @@ public class BindSink implements AnalysisRuleFactory {
                     if (entry.getKey() == baseIndexId || entry.getValue().getWhereClause() == null) {
                         continue;
                     }
-                    Expression predicate = analyze(entry.getValue().getWhereClause().toSqlWithoutTbl());
+                    // The SQL below renders MATCH options as an unqualified call, which the writer's database
+                    // could bind to its own alias. Check the stored predicate before that round trip.
+                    MaterializedViewUtils.checkStoredMatchOptions(entry.getValue().getWhereClause());
+                    StatementContext statementContext = new StatementContext();
+                    Expression predicate = analyze(entry.getValue().getWhereClause().toSqlWithoutTbl(),
+                            statementContext);
+                    // The stored SQL is bound again here. A dropped alias can make it bind to MATCH options.
+                    MaterializedViewUtils.checkAnalyzerOptions(statementContext);
                     predicate = predicate.accept(new AddSessionVarGuardRewriter(
                             entry.getValue().getSessionVariables()), Boolean.FALSE);
                     mvWhereClauses.put(entry.getKey(), predicate);
@@ -1513,11 +1525,10 @@ public class BindSink implements AnalysisRuleFactory {
             return mvWhereClauses;
         }
 
-        private Expression analyze(String exprSql) {
+        private Expression analyze(String exprSql, StatementContext statementContext) {
             Expression expression = new NereidsParser().parseExpression(exprSql);
             Expression boundSlotExpression = SlotReplacer.INSTANCE.replace(expression, nereidsSlotReplaceMap);
             Scope scope = new Scope(Lists.newArrayList(nereidsSlotReplaceMap.values()));
-            StatementContext statementContext = new StatementContext();
             LogicalEmptyRelation dummyPlan = new LogicalEmptyRelation(
                     statementContext.getNextRelationId(), new ArrayList<>());
             CascadesContext cascadesContext = CascadesContext.initContext(

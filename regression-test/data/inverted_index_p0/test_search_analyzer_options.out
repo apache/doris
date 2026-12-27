@@ -140,6 +140,10 @@
 2	0.43094
 5	0.68326
 
+-- !V2_sku_score --
+2	0.87547
+3	0.87547
+
 -- !V2_multi_score --
 1	0.58534
 2	0.96994
@@ -312,6 +316,10 @@
 2	0.43094
 5	0.68326
 
+-- !V3_sku_score --
+2	0.87547
+3	0.87547
+
 -- !V3_multi_score --
 1	0.58534
 2	0.96994
@@ -375,6 +383,21 @@
 2
 5
 
+-- !prepared_match_if_0 --
+1
+2
+5
+
+-- !prepared_match_if_1 --
+1
+2
+5
+
+-- !prepared_match_if_2 --
+1
+2
+5
+
 -- !before_match --
 
 -- !before_search --
@@ -391,4 +414,20 @@
 4
 
 -- !existing_index --
+
+-- !V2_char_match --
+2
+3
+
+-- !V2_char_search --
+2
+3
+
+-- !V3_char_match --
+2
+3
+
+-- !V3_char_search --
+2
+3
 

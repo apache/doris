@@ -87,6 +87,9 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node)
     _analyzer_ctx->analyzer_key = resolved.analyzer_key;
     _analyzer_ctx->analyzer_name = resolved.provider_name;
     _analyzer_ctx->parser_type = resolved.parser_type;
+    if (node.match_predicate.__isset.index_id) {
+        _analyzer_ctx->index_id = node.match_predicate.index_id;
+    }
 
     int64_t policy_id = 0;
     if (_analyzer_ctx->requires_analysis()) {

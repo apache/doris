@@ -125,6 +125,7 @@ import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.cache.Cache;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.qe.cache.SqlCache;
+import org.apache.doris.qe.runtime.SearchAnalyzerSupport;
 import org.apache.doris.resource.computegroup.ComputeGroupMgr;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
@@ -1532,6 +1533,9 @@ public class StmtExecutor {
                 throw new UserException(cancelReason.getErrorMsg());
             }
             if (outFileClause != null) {
+                if (outFileClause.shouldDeleteExistingFiles()) {
+                    SearchAnalyzerSupport.checkBeforeDelete((NereidsPlanner) planner);
+                }
                 deleteExistingOutfileFilesInFe(outFileClause);
             }
             coordBase.exec();

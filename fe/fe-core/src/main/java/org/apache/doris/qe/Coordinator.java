@@ -85,6 +85,7 @@ import org.apache.doris.proto.Types;
 import org.apache.doris.proto.Types.PUniqueId;
 import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.QueryStatisticsItem.FragmentInstanceInfo;
+import org.apache.doris.qe.runtime.SearchAnalyzerSupport;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.resource.workloadgroup.QueryQueue;
@@ -337,6 +338,8 @@ public class Coordinator implements CoordInterface {
         return executionProfile;
     }
 
+    private boolean requiresSearchAnalyzer;
+
     // True if all scan node are ExternalScanNode.
     private boolean isAllExternalScan = true;
 
@@ -371,6 +374,7 @@ public class Coordinator implements CoordInterface {
             queryOptions.setEnableLocalShuffle(false);
         } else {
             distributedPlans = ((NereidsPlanner) planner).getDistributedPlans();
+            requiresSearchAnalyzer = ((NereidsPlanner) planner).getStatementContext().requiresSearchAnalyzer();
         }
 
         setFromUserProperty(context);
@@ -796,6 +800,9 @@ public class Coordinator implements CoordInterface {
         Status status = getQueryStatus();
         if (!status.ok()) {
             throw new UserException(status.getErrorMsg());
+        }
+        if (requiresSearchAnalyzer) {
+            SearchAnalyzerSupport.checkCurrentCluster();
         }
         // LoadTask does not have context, not controlled by queue now
         if (context != null) {

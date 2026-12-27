@@ -69,6 +69,14 @@ public:
             const DataTypePtr& column_type, InvertedIndexQueryType query_type,
             const std::string& analyzer_key, const std::string& legacy_analyzer_key = "");
 
+    // Selects the reader that answers `query_type` for `analyzer_ctx`, which may be null.
+    [[nodiscard]] Result<InvertedIndexReaderPtr> select_reader(
+            const DataTypePtr& column_type, InvertedIndexQueryType query_type,
+            const InvertedIndexAnalyzerCtx* analyzer_ctx);
+
+    // Returns the reader of one index, or INVERTED_INDEX_BYPASS when the segment lacks it.
+    [[nodiscard]] Result<InvertedIndexReaderPtr> select_reader_by_id(int64_t index_id);
+
     [[nodiscard]] Result<InvertedIndexReaderPtr> select_any_reader();
 
     // Temporary compatibility for variant fields whose runtime binding has no type.

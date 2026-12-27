@@ -234,6 +234,7 @@ final class FlightSqlQuerySchema {
                     if (preparing) {
                         statementContext.getIdToComparisonSlot().forEach((id, slot) ->
                                 parameterTypes.putIfAbsent(id, slot.getDataType()));
+                        statementContext.getPlaceholderTypes().forEach(parameterTypes::putIfAbsent);
                     }
                     for (Slot slot : analyzed.getOutput()) {
                         fields.add(field(slot.getName(), slot.getDataType().toCatalogDataType(), slot.nullable(),

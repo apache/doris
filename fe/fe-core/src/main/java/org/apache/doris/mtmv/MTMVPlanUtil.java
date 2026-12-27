@@ -399,7 +399,7 @@ public class MTMVPlanUtil {
         DistributionDescriptor distribution = new DistributionDescriptor(defaultDistributionInfo.getType().equals(
                 DistributionInfoType.HASH), defaultDistributionInfo.getAutoBucket(),
                 defaultDistributionInfo.getBucketNum(), Lists.newArrayList(mtmv.getDistributionColumnNames()));
-        return analyzeQuery(ctx, mtmv.getMvProperties(), querySql, mtmvPartitionDefinition, distribution, null,
+        return analyzeQueryInternal(ctx, mtmv.getMvProperties(), querySql, mtmvPartitionDefinition, distribution, null,
                 mtmv.getTableProperty().getProperties(), keys, logicalPlan);
     }
 
@@ -407,8 +407,19 @@ public class MTMVPlanUtil {
             String querySql,
             MTMVPartitionDefinition mvPartitionDefinition, DistributionDescriptor distribution,
             List<SimpleColumnDefinition> simpleColumnDefinitions, Map<String, String> properties, List<String> keys,
-            LogicalPlan
-                    logicalQuery) throws UserException {
+            LogicalPlan logicalQuery) throws UserException {
+        MTMVAnalyzeQueryInfo queryInfo = analyzeQueryInternal(ctx, mvProperties, querySql, mvPartitionDefinition,
+                distribution, simpleColumnDefinitions, properties, keys, logicalQuery);
+        // A new view may not have analyzer options even in a choice that is not selected today.
+        MaterializedViewUtils.checkAnalyzerOptions(ctx.getStatementContext());
+        return queryInfo;
+    }
+
+    private static MTMVAnalyzeQueryInfo analyzeQueryInternal(ConnectContext ctx, Map<String, String> mvProperties,
+            String querySql,
+            MTMVPartitionDefinition mvPartitionDefinition, DistributionDescriptor distribution,
+            List<SimpleColumnDefinition> simpleColumnDefinitions, Map<String, String> properties, List<String> keys,
+            LogicalPlan logicalQuery) throws UserException {
         try (StatementContext statementContext = ctx.getStatementContext()) {
             NereidsPlanner planner = new NereidsPlanner(statementContext);
             // this is for expression column name infer when not use alias
@@ -428,6 +439,7 @@ public class MTMVPlanUtil {
                 ctx.getSessionVariable().setDisableNereidsRules(String.join(",", tempDisableRules));
                 statementContext.invalidCache(SessionVariable.DISABLE_NEREIDS_RULES);
             }
+            MaterializedViewUtils.checkSelectedAnalyzerOptions(statementContext);
             // can not contain Random function
             analyzeExpressions(planner.getAnalyzedPlan(), mvProperties);
             // can not contain partition or tablets

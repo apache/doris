@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_search_analyzer_options", "p0") {
     sql """CREATE INVERTED INDEX TOKENIZER IF NOT EXISTS search_options_edge_tokenizer
            PROPERTIES ("type"="edge_ngram", "min_gram"="1", "max_gram"="10", "token_chars"="letter")"""
@@ -38,7 +40,6 @@ suite("test_search_analyzer_options", "p0") {
             }
         }
     }
-    waitForPolicySync("""SELECT TOKENIZE('probe', '"analyzer"="search_options_edge"')""")
 
     sql "SET enable_common_expr_pushdown = true"
     sql "SET enable_inverted_index_query = true"
@@ -75,14 +76,15 @@ suite("test_search_analyzer_options", "p0") {
             PROPERTIES ("replication_num"="1", "inverted_index_storage_format"="${format}",
                         "disable_auto_compaction"="true")
         """
-        sql """
+        // The writer may not have the index analyzer yet. A failed INSERT writes nothing, so it can be retried.
+        waitForPolicySync("""
             INSERT INTO search_analyzer_products VALUES
                 (1, 'apple',       'fresh fruit',      'Orchard', 'apple',       'APP'),
                 (2, 'application', 'mobile software',  'Studio',  'application', 'app'),
                 (3, 'apricot',     'mobile case',      'Orchard', 'apricot',     'apx'),
                 (4, 'banana',      'mobile app',       'Orchard', 'banana',      'case'),
                 (5, 'app',         'desktop software', 'Studio',  'app',         'other')
-        """
+        """)
         sql "SYNC"
         // A probe using the bound policy id also detects a BE still serving an older definition.
         waitForPolicySync(policyMatch)
@@ -147,6 +149,8 @@ suite("test_search_analyzer_options", "p0") {
         // MATCH and SEARCH must score the same single term using the same index statistics.
         for (def query in [["match", "MATCH(name, 'app', '${edge}')"],
                            ["search", "SEARCH('name:app', '${fields}')"],
+                           // The case-sensitive index retains APP, but the query must score app.
+                           ["sku", """SEARCH('sku:APP', '{"search_analyzer":"standard"}')"""],
                            ["multi", "SEARCH('name:app OR description:mobile', '${fields}')"]]) {
             quickTest("${format}_${query[0]}_score", """
                 SELECT id, ROUND(s, 5) FROM (
@@ -179,7 +183,9 @@ suite("test_search_analyzer_options", "p0") {
         sql "SET enable_common_expr_pushdown = true"
         def cases = [
             ["match", "MATCH(name, ?, ?)", "app", edge, '{"index_analyzer":"search_options_edge"}'],
-            ["search", "SEARCH(?, ?)", "name:app", fields, '{"index_analyzers":{"name":"search_options_edge"}}']
+            ["search", "SEARCH(?, ?)", "name:app", fields, '{"index_analyzers":{"name":"search_options_edge"}}'],
+            // PREPARE cannot judge the options here, as they are valid only for the bound value.
+            ["match_if", "MATCH(name, ?, IF(? = 'standard', '${edge}', NULL))", "app", "standard", "standard"]
         ]
         for (def entry in cases) {
             try (def statement = prepareStatement(
@@ -196,6 +202,18 @@ suite("test_search_analyzer_options", "p0") {
     // Identical SQL and table version, but the query analyzer changes from one token to two.
     quickTest("before_match", policyMatch, true)
     quickTest("before_search", policySearch, true)
+    // A repeated SEARCH with options must read its bitmap from the query cache.
+    sql "SET enable_inverted_index_query_cache = true"
+    sql "SET enable_condition_cache = false"
+    sql "SET enable_profile = true"
+    sql "SET profile_level = 2"
+    sql policySearch.replace("SELECT id", "SELECT id, 'warm'")
+    def token = UUID.randomUUID().toString()
+    sql policySearch.replace("SELECT id", "SELECT id, '${token}'")
+    def profile = new ProfileAction(context).getProfileBySql(token, ["InvertedIndexQueryCacheHit"])
+    assertTrue((profile =~ /InvertedIndexQueryCacheHit: (\d+)/).findAll().any { (it[1] as long) > 0 },
+            "Expected a query cache hit: ${profile}")
+    sql "SET enable_profile = false"
     sql "DROP INVERTED INDEX ANALYZER search_options_query_only"
     test {
         sql policyMatch
@@ -286,20 +304,22 @@ suite("test_search_analyzer_options", "p0") {
     def prefixMatch = """SELECT id FROM search_analyzer_products
                          WHERE MATCH(description, 'mob', '${edge}') ORDER BY id"""
     def prefixSearch = """SELECT id FROM search_analyzer_products WHERE SEARCH('description:mob',
-                          '{"index_analyzers":{"description":"search_options_edge"},"search_analyzer":"standard"}')"""
+                          '{"index_analyzers":{"description":"search_options_edge"},"search_analyzer":"standard"}')
+                          ORDER BY id"""
     sql "SET enable_match_without_inverted_index = true"
     qt_unbuilt_fallback prefixMatch
     qt_existing_index """SELECT id FROM search_analyzer_products
                          WHERE MATCH(description, 'mob', '{"index_analyzer":"standard"}') ORDER BY id"""
     if (isCloudMode()) {
         sql "SET enable_match_without_inverted_index = false"
-        assertEquals([[2], [3], [4]], sql("${prefixSearch} ORDER BY id"))
+        assertEquals([[2], [3], [4]], sql(prefixSearch))
         assertEquals([[2], [3], [4]], sql(prefixMatch))
     } else {
         for (String suffix in ["", " OR id = 1"]) {
             test {
-                sql "${prefixSearch}${suffix}"
-                exception "No inverted index found for analyzer 'search_options_edge'"
+                sql """SELECT id FROM search_analyzer_products WHERE SEARCH('description:mob',
+                       '{"index_analyzers":{"description":"search_options_edge"},"search_analyzer":"standard"}')${suffix}"""
+                exception "is not in this segment"
             }
         }
         sql "SET enable_match_without_inverted_index = false"
@@ -321,7 +341,7 @@ suite("test_search_analyzer_options", "p0") {
         test {
             sql """SELECT id FROM search_analyzer_complex
                    WHERE MATCH(${column}, 'red', '{"search_analyzer":"standard"}')"""
-            exception "requires a STRING or VARCHAR column"
+            exception "requires a CHAR, VARCHAR or STRING column"
         }
     }
     for (String field in ["names", "doc", "doc.name"]) {
@@ -329,6 +349,33 @@ suite("test_search_analyzer_options", "p0") {
             sql """SELECT id FROM search_analyzer_complex
                    WHERE SEARCH('${field}:red', '{"search_analyzer":"standard"}')"""
             exception "do not support ARRAY or VARIANT"
+        }
+    }
+
+    for (String format in ["V2", "V3"]) {
+        sql "DROP TABLE IF EXISTS search_analyzer_stats"
+        sql """CREATE TABLE search_analyzer_stats (
+                   id INT, code CHAR(16), body STRING,
+                   INDEX idx_code(code) USING INVERTED PROPERTIES("parser"="standard", "lower_case"="false"),
+                   INDEX idx_body_std(body) USING INVERTED PROPERTIES("parser"="standard"),
+                   INDEX idx_body_edge(body) USING INVERTED PROPERTIES("analyzer"="search_options_edge")
+               ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+               PROPERTIES("replication_num"="1", "inverted_index_storage_format"="${format}")"""
+        waitForPolicySync("""INSERT INTO search_analyzer_stats VALUES
+            (1, 'APP', 'app apple'), (2, 'app', 'apple pie'), (3, 'red app', 'app'), (4, NULL, NULL)""")
+        sql "SYNC"
+        quickTest("${format}_char_match", """SELECT id FROM search_analyzer_stats
+            WHERE MATCH(code, 'APP', '{"search_analyzer":"standard"}') ORDER BY id""", true)
+        quickTest("${format}_char_search", """SELECT id FROM search_analyzer_stats
+            WHERE SEARCH('code:APP', '{"search_analyzer":"standard"}') ORDER BY id""", true)
+
+        // One field keeps one set of statistics, so predicates on two of its indexes cannot be scored together.
+        test {
+            sql """SELECT id, score() AS s FROM search_analyzer_stats
+                   WHERE MATCH(body, 'app', '{"index_analyzer":"standard","search_analyzer":"standard"}')
+                       AND MATCH(body, 'app', '${edge}')
+                   ORDER BY s DESC LIMIT 10"""
+            exception "select different inverted indexes"
         }
     }
 }

@@ -61,6 +61,7 @@ import org.apache.doris.nereids.trees.plans.TableId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.GlobalVariable;
@@ -193,6 +194,8 @@ public class StatementContext implements Closeable {
     // map placeholder id to comparison slot, which will used to replace conjuncts
     // directly
     private final Map<PlaceholderId, SlotReference> idToComparisonSlot = new TreeMap<>();
+    // Function parameters can have a required type without a comparison slot.
+    private final Map<PlaceholderId, DataType> placeholderTypes = new TreeMap<>();
 
     // collect all hash join conditions to compute node connectivity in join graph
     private final List<Expression> joinFilters = new ArrayList<>();
@@ -269,6 +272,9 @@ public class StatementContext implements Closeable {
     // typically
     // for high speed/concurrency point queries
     private boolean isShortCircuitQuery;
+    // Track explicit MATCH/SEARCH options before MV rewrite, even if a projection is pushed into a scan.
+    private boolean hasSearchAnalyzerOptions;
+    private final List<Expression> searchOptionExpressions = new ArrayList<>();
     private boolean requiresSearchAnalyzer;
     private final Map<String, TSearchAnalyzer> searchAnalyzers = new HashMap<>();
 
@@ -428,6 +434,7 @@ public class StatementContext implements Closeable {
         StatementContext next = copyExpressionState(connectContext, showQuery);
         // Carry over the short-circuit state used to execute the cached prepared plan.
         next.idToComparisonSlot.putAll(idToComparisonSlot);
+        next.placeholderTypes.putAll(placeholderTypes);
         next.isShortCircuitQuery = isShortCircuitQuery;
         next.hasNondeterministic = hasNondeterministic;
         return next;
@@ -706,6 +713,18 @@ public class StatementContext implements Closeable {
         return supplier.get();
     }
 
+    public List<Expression> getSearchOptionExpressions() {
+        return searchOptionExpressions;
+    }
+
+    public void recordSearchAnalyzerOptions() {
+        hasSearchAnalyzerOptions = true;
+    }
+
+    public boolean hasSearchAnalyzerOptions() {
+        return hasSearchAnalyzerOptions;
+    }
+
     /** All fragments of one statement must agree on the query analyzer's identity. */
     public synchronized TSearchAnalyzer bindSearchAnalyzer(String name) {
         requiresSearchAnalyzer = true;
@@ -713,18 +732,32 @@ public class StatementContext implements Closeable {
             // Explicit index selection also uses the new expression type.
             return null;
         }
-        return searchAnalyzers.computeIfAbsent(name, key -> {
-            try {
-                TSearchAnalyzer binding = Env.getCurrentEnv().getIndexPolicyMgr().bindSearchAnalyzer(key);
-                if (binding.isSetPolicyId()) {
-                    // A query-only policy can change without a table version change.
-                    getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
-                }
-                return binding;
-            } catch (DdlException e) {
-                throw new AnalysisException("Invalid search_analyzer '" + key + "': " + e.getMessage(), e);
+        TSearchAnalyzer bound = searchAnalyzers.get(name);
+        if (bound != null) {
+            return bound;
+        }
+        TSearchAnalyzer binding = resolveSearchAnalyzer(name);
+        if (binding.isSetPolicyId()) {
+            // A query-only policy can change without a table version change.
+            getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
+        }
+        // Two spellings can name one policy, which may have been recreated since the first was bound.
+        searchAnalyzers.forEach((earlier, earlierBinding) -> {
+            if (!earlierBinding.equals(resolveSearchAnalyzer(earlier))) {
+                throw new AnalysisException("search_analyzer '" + earlier
+                        + "' changed during planning, retry the query");
             }
         });
+        searchAnalyzers.put(name, binding);
+        return binding;
+    }
+
+    private static TSearchAnalyzer resolveSearchAnalyzer(String name) {
+        try {
+            return Env.getCurrentEnv().getIndexPolicyMgr().bindSearchAnalyzer(name);
+        } catch (DdlException e) {
+            throw new AnalysisException("Invalid search_analyzer '" + name + "': " + e.getMessage(), e);
+        }
     }
 
     public boolean requiresSearchAnalyzer() {
@@ -785,6 +818,10 @@ public class StatementContext implements Closeable {
 
     public Map<PlaceholderId, Expression> getIdToPlaceholderRealExpr() {
         return idToPlaceholderRealExpr;
+    }
+
+    public Map<PlaceholderId, DataType> getPlaceholderTypes() {
+        return placeholderTypes;
     }
 
     public Map<PlaceholderId, SlotReference> getIdToComparisonSlot() {

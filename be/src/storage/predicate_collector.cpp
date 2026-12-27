@@ -19,6 +19,8 @@
 
 #include <glog/logging.h>
 
+#include <algorithm>
+#include <optional>
 #include <vector>
 
 #include "common/exception.h"
@@ -86,7 +88,16 @@ Result<const TabletIndex*> select_index_meta(const std::vector<const TabletIndex
                                              FieldType field_type,
                                              InvertedIndexQueryType query_type,
                                              std::string_view analyzer_key,
-                                             std::string_view legacy_analyzer_key) {
+                                             std::string_view legacy_analyzer_key,
+                                             std::optional<int64_t> index_id) {
+    if (index_id.has_value()) {
+        const auto bound = std::ranges::find(index_metas, *index_id, &TabletIndex::index_id);
+        if (bound == index_metas.end()) {
+            return ResultError(Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>(
+                    "Inverted index {} is not in the tablet schema", *index_id));
+        }
+        return *bound;
+    }
     std::vector<InvertedIndexSelectionCandidate> candidates;
     candidates.reserve(index_metas.size());
     InvertedIndexSelectionKeyIndex key_index;
@@ -310,7 +321,8 @@ Status MatchPredicateCollector::collect(RuntimeState* state, const TabletSchemaS
         DORIS_CHECK(match_analyzer_ctx != nullptr);
         const auto* selected = DORIS_TRY(select_index_meta(
                 index_metas, column.type(), match_query_type(expr->op()),
-                match_analyzer_ctx->analyzer_key, match_analyzer_ctx->legacy_analyzer_key));
+                match_analyzer_ctx->analyzer_key, match_analyzer_ctx->legacy_analyzer_key,
+                match_analyzer_ctx->index_id));
         index_metas = {selected};
     }
     for (const auto* index_meta : index_metas) {
@@ -436,8 +448,10 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
             query_type = InvertedIndexQueryType::MATCH_ALL_QUERY;
         }
         auto analyzer_key = analyzers ? analyzers->index_key(field_name, query_type) : "";
-        const auto* selected = DORIS_TRY(
-                select_index_meta(index_metas, column.type(), query_type, analyzer_key, ""));
+        const auto index_id =
+                analyzers ? analyzers->index_id(field_name, query_type) : std::nullopt;
+        const auto* selected = DORIS_TRY(select_index_meta(index_metas, column.type(), query_type,
+                                                           analyzer_key, "", index_id));
         index_metas = {selected};
     }
 
@@ -467,7 +481,8 @@ Status SearchPredicateCollector::collect_from_leaf(const TSearchClause& clause, 
         std::wstring ws_field_name = StringHelper::to_wstring(lucene_field_name);
 
         RETURN_IF_ERROR(collect_scoring_terms(collect_infos, ws_field_name, index_meta,
-                                              analyzers != nullptr, owned_index_metas, term_infos));
+                                              analyzers && analyzers->binds(field_name),
+                                              owned_index_metas, term_infos));
     }
 
     return Status::OK();

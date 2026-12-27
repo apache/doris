@@ -174,6 +174,9 @@ public class SearchPredicate extends Predicate {
                 if (properties != null && !properties.isEmpty()) {
                     thriftBinding.setIndexProperties(properties);
                 }
+                if (qsPlan.requiresAnalyzerBinding(fieldPath)) {
+                    thriftBinding.setIndexId(fieldIndexes.get(i).getIndexId());
+                }
             }
 
             bindings.add(thriftBinding);

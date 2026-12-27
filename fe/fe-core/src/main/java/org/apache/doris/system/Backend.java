@@ -50,7 +50,6 @@ import org.apache.logging.log4j.Logger;
 import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
-import java.lang.management.ManagementFactory;
 import java.security.SecureRandom;
 import java.util.ArrayList;
 import java.util.Arrays;
@@ -65,7 +64,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class Backend implements Writable {
     private static final Logger LOG = LogManager.getLogger(Backend.class);
-    private static final long PROCESS_START_TIME_MS = ManagementFactory.getRuntimeMXBean().getStartTime();
 
     // Represent a meaningless IP
     public static final String DUMMY_IP = "0.0.0.0";
@@ -149,8 +147,8 @@ public class Backend implements Writable {
     private long beMemory = 0;
     @SerializedName("supportsPaimonRustReader")
     private volatile boolean supportsPaimonRustReader;
-    // A persisted backend image cannot attest the current process supports analyzer overrides.
-    private transient volatile long searchAnalyzerHeartbeatTimeMs;
+    @SerializedName("supportsSearchAnalyzer")
+    private volatile boolean supportsSearchAnalyzer;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -268,12 +266,7 @@ public class Backend implements Writable {
     }
 
     public boolean isSearchAnalyzerSupported() {
-        long heartbeatTimeMs = searchAnalyzerHeartbeatTimeMs;
-        if (!isAlive() || heartbeatTimeMs < PROCESS_START_TIME_MS) {
-            return false;
-        }
-        long age = Math.abs(System.currentTimeMillis() - heartbeatTimeMs);
-        return age <= 3_000L * Config.heartbeat_interval_second;
+        return supportsSearchAnalyzer;
     }
 
     public int getBePort() {
@@ -888,17 +881,17 @@ public class Backend implements Writable {
      * return true if any port changed, or alive state is changed.
      */
     public boolean handleHbResponse(BackendHbResponse hbResponse, boolean isReplay) {
-        long previousSearchAnalyzerTime = searchAnalyzerHeartbeatTimeMs;
-        searchAnalyzerHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
-                && hbResponse.isSearchAnalyzerSupported() ? hbResponse.getHbTime() : 0;
-        // Renew on followers each round and revoke on the first missing or failed heartbeat,
-        // even while liveness grace still allows ordinary work.
-        boolean isChanged = previousSearchAnalyzerTime != 0 || searchAnalyzerHeartbeatTimeMs != 0;
+        boolean isChanged = false;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
                 isChanged = true;
                 supportsPaimonRustReader = hbResponse.isPaimonRustReaderSupported();
+            }
+            // A BE downgraded since the last heartbeat rejects the new expression types itself.
+            if (supportsSearchAnalyzer != hbResponse.isSearchAnalyzerSupported()) {
+                isChanged = true;
+                supportsSearchAnalyzer = hbResponse.isSearchAnalyzerSupported();
             }
             if (!this.version.equals(hbResponse.getVersion())) {
                 isChanged = true;
@@ -998,21 +991,6 @@ public class Backend implements Writable {
         }
 
         return isChanged;
-    }
-
-    BackendHbResponse heartbeatForJournal(BackendHbResponse response) {
-        if (response.getStatus() == HbStatus.BAD && isAlive()) {
-            // BAD replay bypasses liveness grace, including on older FEs. Replicate the resulting alive
-            // state with capability zero; retain the original failure for leader-side eviction/diagnostics.
-            BackendHbResponse snapshot = new BackendHbResponse(id, bePort, httpPort, brpcPort,
-                    lastUpdateMs, lastStartTime, version, nodeRoleTag.value,
-                    backendStatus.currentFragmentNum, backendStatus.lastFragmentUpdateTime,
-                    backendStatus.isShutdown, arrowFlightSqlPort, beMemory);
-            snapshot.setPaimonRustReaderSupported(supportsPaimonRustReader);
-            snapshot.setSearchAnalyzerSupported(false);
-            return snapshot;
-        }
-        return response;
     }
 
     public void setTabletMaxCompactionScore(long compactionScore) {

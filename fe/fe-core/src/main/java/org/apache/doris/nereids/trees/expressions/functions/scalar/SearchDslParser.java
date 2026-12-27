@@ -42,8 +42,8 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
+import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Set;
 import java.util.TreeMap;
@@ -160,6 +160,11 @@ public class SearchDslParser {
      */
     public static QsPlan parseDsl(String dsl, @Nullable String defaultField, @Nullable String defaultOperator) {
         return parseDslStandardMode(dsl, defaultField, defaultOperator);
+    }
+
+    /** Inspect the options before the search DSL is folded and bound to scan slots. */
+    public static boolean hasAnalyzerOptions(@Nullable String optionsJson) {
+        return optionsJson != null && parseOptions(optionsJson).hasAnalyzerOptions();
     }
 
     /**
@@ -1184,7 +1189,7 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
         @JsonInclude(JsonInclude.Include.NON_NULL)
         private final String searchAnalyzer;
         // Only TERM, ANY and ALL consume analyzed query text, even on a field shared with EXACT.
-        private final Set<String> analyzedFields;
+        private final NavigableSet<String> analyzedFields;
 
         public QsPlan(QsNode root, List<QsFieldBinding> fieldBindings) {
             this(root, fieldBindings, null, null);
@@ -1213,7 +1218,7 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
             this.searchAnalyzer = searchAnalyzer;
             if (indexAnalyzers == null && searchAnalyzer == null) {
                 this.indexAnalyzers = Collections.emptyMap();
-                this.analyzedFields = Collections.emptySet();
+                this.analyzedFields = Collections.emptyNavigableSet();
                 return;
             }
             this.analyzedFields = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
@@ -1221,14 +1226,15 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
             if (searchAnalyzer != null && analyzedFields.isEmpty()) {
                 throw new IllegalArgumentException("search_analyzer requires a TERM, ANY or ALL clause");
             }
-            Map<String, String> byField = new TreeMap<>();
+            Map<String, String> byField = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
             if (indexAnalyzers != null) {
                 indexAnalyzers.forEach((field, analyzer) -> {
                     if (!analyzedFields.contains(field)) {
                         throw new IllegalArgumentException("index_analyzers field '" + field
                                 + "' must occur in a TERM, ANY or ALL clause");
                     }
-                    if (byField.put(field.toLowerCase(Locale.ROOT), analyzer) != null) {
+                    // Keep the DSL spelling for stable plan serialization.
+                    if (byField.put(analyzedFields.ceiling(field), analyzer) != null) {
                         throw new IllegalArgumentException("Duplicate index_analyzers field '" + field + "'");
                     }
                 });
@@ -1267,7 +1273,7 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
         }
 
         public String getIndexAnalyzer(String field) {
-            return indexAnalyzers.get(field.toLowerCase(Locale.ROOT));
+            return indexAnalyzers.get(field);
         }
 
         public boolean requiresAnalyzerBinding(String field) {
@@ -1315,8 +1321,9 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
 
         @Override
         public int hashCode() {
+            // Field names compare without case, so hash only the analyzers, which are sorted by field.
             return Objects.hash(root, fieldBindings, defaultOperator, minimumShouldMatch,
-                    indexAnalyzers, searchAnalyzer);
+                    new ArrayList<>(indexAnalyzers.values()), searchAnalyzer);
         }
 
         @Override
@@ -1886,6 +1893,10 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
         @JsonProperty("type")
         private String type = "best_fields";  // "best_fields" (default) or "cross_fields"
 
+        private boolean hasAnalyzerOptions() {
+            return searchAnalyzer != null || indexAnalyzers != null;
+        }
+
         @JsonSetter("search_analyzer")
         public void setSearchAnalyzer(JsonNode name) {
             searchAnalyzer = MatchOptions.analyzerName("search_analyzer", name);
@@ -2086,7 +2097,7 @@ MATCH_ALL_DOCS, // Matches all documents (used for pure NOT query rewriting)
             }
             // Only opt-in queries require unambiguous JSON. Legacy options have always used
             // Jackson's default handling of duplicate keys and trailing input.
-            if (options.searchAnalyzer != null || options.indexAnalyzers != null) {
+            if (options.hasAnalyzerOptions()) {
                 JSON_MAPPER.reader().with(JsonParser.Feature.STRICT_DUPLICATE_DETECTION)
                         .with(DeserializationFeature.FAIL_ON_TRAILING_TOKENS).readTree(optionsJson);
             }

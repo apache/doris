@@ -74,6 +74,29 @@ class AnalyzerOptionsTest {
     }
 
     @Test
+    void indexAnalyzerFieldsUseTheSameComparisonThroughout() {
+        // Dotless i compares equal to i under CASE_INSENSITIVE_ORDER but stays distinct when lowercased.
+        String dsl = "title:app";
+        String options = "{\"index_analyzers\":{\"tıtle\":\"standard\"}}";
+        QsPlan plan = SearchDslParser.parseDsl(dsl, options);
+        Assertions.assertEquals("standard", plan.getIndexAnalyzer("TITLE"));
+        Assertions.assertTrue(plan.requiresAnalyzerBinding("title"));
+        Assertions.assertEquals(plan, QsPlan.fromJson(plan.toJson()));
+        QsPlan ascii = SearchDslParser.parseDsl(dsl, options.replace('ı', 'i'));
+        Assertions.assertEquals(ascii, plan);
+        Assertions.assertEquals(ascii.hashCode(), plan.hashCode());
+        // Binding rewrites the field to the column's spelling but keeps the index_analyzers key.
+        QsPlan bound = SearchDslParser.parseDsl("Title:app", options.replace("tıtle", "TITLE"));
+        bound.getRoot().setField("title");
+        bound.getFieldBindings().get(0).setFieldName("title");
+        QsPlan restored = QsPlan.fromJson(bound.toJson());
+        Assertions.assertEquals(bound, restored);
+        Assertions.assertEquals(bound.hashCode(), restored.hashCode());
+        Assertions.assertThrows(IllegalArgumentException.class, () -> SearchDslParser.parseDsl(dsl,
+                "{\"index_analyzers\":{\"tıtle\":\"unknown\",\"title\":\"standard\"}}"));
+    }
+
+    @Test
     void legacyOptionsKeepTheirExistingParserBehavior() {
         String duplicate = "{\"default_operator\":\"and\",\"default_operator\":\"or\"";
         QsPlan plan = SearchDslParser.parseDsl("name:app", duplicate + "}");
@@ -165,10 +188,12 @@ class AnalyzerOptionsTest {
         Assertions.assertEquals(TExprNodeType.MATCH_PRED_WITH_OPTIONS, match.getNodeType());
         Assertions.assertEquals("english", match.getMatchPredicate().getParserType());
         Assertions.assertEquals("standard", match.getMatchPredicate().getSearchAnalyzer().getName());
+        Assertions.assertEquals(english.getIndexId(), match.getMatchPredicate().getIndexId());
         Assertions.assertTrue(context.getStatementContext().requiresSearchAnalyzer());
         TExprNode old = thrift(ExpressionTranslator.translate(legacy, context));
         Assertions.assertEquals(TExprNodeType.MATCH_PRED, old.getNodeType());
         Assertions.assertFalse(old.getMatchPredicate().isSetSearchAnalyzer());
+        Assertions.assertFalse(old.getMatchPredicate().isSetIndexId());
 
         String dsl = "name:app";
         String options = "{\"index_analyzers\":{\"name\":\"english\"},\"search_analyzer\":\"standard\"}";
@@ -181,11 +206,16 @@ class AnalyzerOptionsTest {
                 .getSlotIndex());
         Assertions.assertEquals("english", node.getSearchParam().getFieldBindings().get(0)
                 .getIndexProperties().get("parser"));
+        Assertions.assertEquals(english.getIndexId(), node.getSearchParam().getFieldBindings().get(0).getIndexId());
         Assertions.assertEquals("standard", node.getSearchParam().getSearchAnalyzer().getName());
         String indexOnly = "{\"index_analyzers\":{\"name\":\"english\"}}";
         SearchExpression other = new SearchExpression(dsl, Optional.of(indexOnly),
                 SearchDslParser.parseDsl(dsl, indexOnly), ImmutableList.of(slot));
         Assertions.assertNotEquals(search, other);
+        SearchExpression plain = new SearchExpression(dsl, Optional.empty(),
+                SearchDslParser.parseDsl(dsl, (String) null), ImmutableList.of(slot));
+        Assertions.assertFalse(thrift(ExpressionTranslator.translate(plain, context)).getSearchParam()
+                .getFieldBindings().get(0).isSetIndexId());
         Assertions.assertNotEquals(result, ExpressionTranslator.translate(other, context));
     }
 

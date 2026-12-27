@@ -23,6 +23,7 @@
 
 #include <limits>
 #include <memory>
+#include <optional>
 #include <utility>
 
 #include "common/config.h"
@@ -105,8 +106,9 @@ Result<InvertedIndexAnalyzerCtxSPtr> build_search_analyzer_context(
 
 SearchAnalyzerBinding::SearchAnalyzerBinding(const TSearchParam& param) {
     for (const auto& field : param.field_bindings) {
-        if (field.__isset.index_properties &&
-            inverted_index::InvertedIndexAnalyzer::should_analyzer(field.index_properties)) {
+        // Fields without an index ID keep the ordinary reader selection.
+        if (field.__isset.index_id) {
+            index_ids.emplace(field.field_name, field.index_id);
             index_analyzers.emplace(field.field_name,
                                     build_analyzer_key_from_properties(field.index_properties));
         }
@@ -129,6 +131,15 @@ std::string SearchAnalyzerBinding::index_key(const std::string& field,
     }
     auto it = index_analyzers.find(field);
     return it == index_analyzers.end() ? std::string {} : it->second;
+}
+
+std::optional<int64_t> SearchAnalyzerBinding::index_id(const std::string& field,
+                                                       InvertedIndexQueryType type) const {
+    if (index_key(field, type).empty()) {
+        return std::nullopt;
+    }
+    auto it = index_ids.find(field);
+    return it == index_ids.end() ? std::nullopt : std::optional<int64_t> {it->second};
 }
 
 FieldReaderResolver::FieldReaderResolver(
@@ -199,6 +210,8 @@ Status FieldReaderResolver::resolve(const std::string& field_name,
             column_type != nullptr && is_string_type(column_type->get_storage_field_type());
     auto fb_it = _field_binding_map.find(field_name);
     std::string analyzer_key = _analyzers ? _analyzers->index_key(field_name, query_type) : "";
+    const auto bound_index_id =
+            _analyzers ? _analyzers->index_id(field_name, query_type) : std::nullopt;
     if (is_text_field && is_variant_sub && fb_it != _field_binding_map.end() &&
         fb_it->second->__isset.index_properties && !fb_it->second->index_properties.empty()) {
         analyzer_key = normalize_analyzer_key(
@@ -212,7 +225,9 @@ Status FieldReaderResolver::resolve(const std::string& field_name,
     }
 
     Result<InvertedIndexReaderPtr> reader_result;
-    if (column_type) {
+    if (bound_index_id.has_value()) {
+        reader_result = inverted_iterator->select_reader_by_id(*bound_index_id);
+    } else if (column_type) {
         reader_result = inverted_iterator->select_best_reader(column_type, effective_query_type,
                                                               is_text_field ? analyzer_key : "");
     } else {
@@ -257,8 +272,9 @@ Status FieldReaderResolver::resolve(const std::string& field_name,
     resolved.inverted_reader = inverted_reader;
     resolved.binding_key = binding_key;
     resolved.state = SearchFieldBindingState::BOUND;
-    if ((!_analyzers || !analyzer_key.empty()) && fb_it != _field_binding_map.end() &&
-        fb_it->second->__isset.index_properties && !fb_it->second->index_properties.empty()) {
+    if ((!_analyzers || !_analyzers->binds(field_name) || !analyzer_key.empty()) &&
+        fb_it != _field_binding_map.end() && fb_it->second->__isset.index_properties &&
+        !fb_it->second->index_properties.empty()) {
         resolved.index_properties = fb_it->second->index_properties;
     } else {
         resolved.index_properties = inverted_reader->get_index_properties();

@@ -24,6 +24,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <roaring/roaring.hh>
 #include <string>
 #include <unordered_map>
@@ -100,9 +101,13 @@ Result<InvertedIndexAnalyzerCtxSPtr> build_search_analyzer_context(
 struct SearchAnalyzerBinding {
     explicit SearchAnalyzerBinding(const TSearchParam& param);
     std::string index_key(const std::string& field, InvertedIndexQueryType type) const;
+    std::optional<int64_t> index_id(const std::string& field, InvertedIndexQueryType type) const;
+    // Whether the options select the index or the query analyzer of this field.
+    bool binds(const std::string& field) const { return index_ids.contains(field); }
 
     std::shared_ptr<const InvertedIndexAnalyzerCtx> query;
     std::unordered_map<std::string, std::string> index_analyzers;
+    std::unordered_map<std::string, int64_t> index_ids;
 };
 
 class FieldReaderResolver {

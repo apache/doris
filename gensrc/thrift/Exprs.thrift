@@ -189,6 +189,7 @@ struct TMatchPredicate {
   5: optional string parser_stopwords = "";
   6: optional string analyzer_name = "";
   7: optional TSearchAnalyzer search_analyzer
+  8: optional i64 index_id    // The index the planner bound the options to
 }
 
 struct TLiteralPredicate {
@@ -280,6 +281,7 @@ struct TSearchFieldBinding {
   4: optional string subcolumn_path       // Subcolumn path for variant fields (e.g., "subcolumn" or "sub1.sub2")
   5: optional bool is_variant_subcolumn   // True if this is a variant subcolumn access
   6: optional map<string, string> index_properties  // Index properties (parser, lower_case, etc.) from FE Index lookup
+  7: optional i64 index_id    // The index the planner bound the analyzer options to
 }
 
 struct TSearchParam {

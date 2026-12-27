@@ -40,6 +40,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.Origin;
 import org.apache.doris.nereids.rules.expression.AbstractExpressionRewriteRule;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
@@ -82,6 +83,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregat
 import org.apache.doris.nereids.trees.expressions.functions.agg.SupportMultiDistinct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Search;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
@@ -92,6 +94,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.typecoercion.ImplicitCastInputTypes;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.types.ArrayType;
@@ -548,13 +551,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitUnboundFunction(UnboundFunction unboundFunction, ExpressionRewriteContext context) {
-        if (unboundFunction.arity() == 3 && StringUtils.isEmpty(unboundFunction.getDbName())) {
-            String name = unboundFunction.getName();
-            if ("match".equalsIgnoreCase(name) || "match_any".equalsIgnoreCase(name)
-                    || "match_all".equalsIgnoreCase(name)) {
-                return bindMatchFunction(unboundFunction, context);
-            }
-        }
+        UnboundFunction original = unboundFunction;
         unboundFunction = preProcessUnboundFunction(unboundFunction, context);
 
         // bind function
@@ -562,6 +559,18 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         List<Object> arguments = constructUnboundFunctionArguments(unboundFunction);
         String dbName = unboundFunction.getDbName();
         if (StringUtils.isEmpty(dbName)) {
+            // Before MATCH options existed, a three-argument call could already resolve to a UDF.
+            // Preserve that binding even when the third argument also looks like valid options.
+            if (isMatchFunction(unboundFunction)
+                    && functionRegistry.findUdfBuilder(dbName, unboundFunction.getName()).stream()
+                            .noneMatch(candidate -> candidate.canApply(arguments))) {
+                // A later same-name UDF would change this binding, and the SQL cache does not track that.
+                if (wantToParseSqlFromSqlCache) {
+                    context.cascadesContext.getStatementContext().getSqlCacheContext()
+                            .ifPresent(cache -> cache.setCannotProcessExpression(true));
+                }
+                return bindMatchFunction(original, unboundFunction, context);
+            }
             // we will change arithmetic function like add(), subtract(), bitnot()
             // to the corresponding objects rather than BoundFunction.
             if (ArithmeticFunctionBinder.INSTANCE.isBinaryArithmetic(unboundFunction.getName())) {
@@ -636,10 +645,19 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             if (sqlCacheContext.isPresent()) {
                 sqlCacheContext.get().setCannotProcessExpression(true);
             }
-            // we do type coercion in build function in alias function, so it's ok to return directly.
+            // The alias body was bound without the caller's statement context. Inspect it after substitution.
+            if (context != null && buildResult.first.containsType(Search.class, Match.class)) {
+                buildResult.first.foreach(node -> {
+                    if (node instanceof Search) {
+                        recordSearchOptions((Search) node, context);
+                    } else if (node instanceof Match && ((Match) node).getOptions() != null) {
+                        context.cascadesContext.getStatementContext().recordSearchAnalyzerOptions();
+                    }
+                });
+            }
             return buildResult.first;
         } else {
-            Expression castFunction = TypeCoercionUtils.processBoundFunction((BoundFunction) buildResult.first);
+            Expression castFunction = processBoundFunction((BoundFunction) buildResult.first, context);
             if (castFunction instanceof RewriteWhenAnalyze) {
                 castFunction = ((RewriteWhenAnalyze) castFunction).rewriteWhenAnalyze();
             }
@@ -650,7 +668,28 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     @Override
     public Expression visitBoundFunction(BoundFunction boundFunction, ExpressionRewriteContext context) {
         boundFunction = (BoundFunction) super.visitBoundFunction(boundFunction, context);
-        return TypeCoercionUtils.processBoundFunction(boundFunction);
+        return processBoundFunction(boundFunction, context);
+    }
+
+    private Expression processBoundFunction(BoundFunction function, ExpressionRewriteContext context) {
+        Expression bound = TypeCoercionUtils.processBoundFunction(function);
+        if (context != null && bound instanceof Search) {
+            recordSearchOptions((Search) bound, context);
+        }
+        return bound;
+    }
+
+    // Keep the original option argument before filters are simplified or moved into a subquery comparison.
+    private void recordSearchOptions(Search search, ExpressionRewriteContext context) {
+        if (search.arity() != 2) {
+            return;
+        }
+        Expression options = search.child(1);
+        if (currentPlan instanceof LogicalFilter && !options.getInputSlots().isEmpty()) {
+            // Resolve projected constants before an empty input can remove the entire filter.
+            options = ExpressionUtils.shuttleExpressionWithLineage(options, currentPlan.child(0));
+        }
+        context.cascadesContext.getStatementContext().getSearchOptionExpressions().add(options);
     }
 
     @Override
@@ -954,19 +993,47 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 inSubquery.isNot());
     }
 
-    private Expression bindMatchFunction(UnboundFunction function, ExpressionRewriteContext context) {
-        Expression argument = function.child(2);
-        Expression options = ExpressionUtils.foldConstantArgument(argument.accept(this, context));
-        if (function.isDistinct() || !(options instanceof StringLikeLiteral)) {
+    private boolean isFlightParameterAnalysis(ExpressionRewriteContext context) {
+        return context != null && ConnectContext.get() != null
+                && ConnectContext.get().getConnectType() == ConnectContext.ConnectType.ARROW_FLIGHT_SQL
+                && !context.cascadesContext.getStatementContext().getPlaceholders().isEmpty();
+    }
+
+    private boolean isMatchFunction(UnboundFunction function) {
+        String name = function.getName();
+        return function.arity() == 3 && ("match".equalsIgnoreCase(name)
+                || "match_any".equalsIgnoreCase(name) || "match_all".equalsIgnoreCase(name));
+    }
+
+    private boolean isMatchColumn(Expression left) {
+        return left instanceof SlotReference && left.getDataType().isStringLikeType()
+                && !((SlotReference) left).hasSubColPath();
+    }
+
+    private Expression bindMatchFunction(UnboundFunction original, UnboundFunction function,
+            ExpressionRewriteContext context) {
+        Expression left = function.child(0);
+        Expression right = function.child(1);
+        Expression argument = original.child(2);
+        boolean prepare = context != null && context.cascadesContext.getStatementContext().isPrepareStage()
+                && argument.anyMatch(Placeholder.class::isInstance);
+        if (function.isDistinct()) {
             throw new AnalysisException("MATCH(column, query, options) requires a constant JSON string");
         }
+        if (argument instanceof Placeholder && isFlightParameterAnalysis(context)) {
+            context.cascadesContext.getStatementContext().getPlaceholderTypes()
+                    .put(((Placeholder) argument).getPlaceholderId(), StringType.INSTANCE);
+        }
         boolean all = "match_all".equalsIgnoreCase(function.getName());
-        // PREPARE only needs the output schema. visitPlaceholder supplies a temporary numeric
-        // string there. EXECUTE re-analyzes the original function with the actual JSON value.
-        if (context != null && context.cascadesContext.getStatementContext().isPrepareStage()
-                && argument.anyMatch(Placeholder.class::isInstance)) {
-            return visitMatch(all ? new MatchAll(function.child(0), function.child(1))
-                    : new MatchAny(function.child(0), function.child(1)), context);
+        // MySQL supplies a temporary string and Flight supplies a typed placeholder. Both
+        // re-analyze the original expression with the actual JSON string after binding.
+        if (prepare) {
+            return bindMatch(all ? new MatchAll(left, right) : new MatchAny(left, right), left, right, context);
+        }
+        // Fold the whole argument, as an unused IF or CASE branch may read a column.
+        Expression options = FoldConstantRuleOnFE.evaluateWithoutContext(function.child(2));
+        if (!(options instanceof StringLikeLiteral)) {
+            throw new AnalysisException("MATCH(column, query, options) requires a constant JSON string");
         }
         MatchOptions parsed;
         try {
@@ -975,17 +1042,17 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             throw new AnalysisException(e.getMessage(), e);
         }
         List<Expression> children = function.children().subList(0, 2);
-        return visitMatch(all ? new MatchAll(children, parsed) : new MatchAny(children, parsed), context);
+        return bindMatch(all ? new MatchAll(children, parsed) : new MatchAny(children, parsed), left, right, context);
     }
 
     @Override
     public Expression visitMatch(Match match, ExpressionRewriteContext context) {
-        Expression left = match.left().accept(this, context);
-        Expression right = match.right().accept(this, context);
+        return bindMatch(match, match.left().accept(this, context), match.right().accept(this, context), context);
+    }
 
-        if (match.getOptions() != null && (!(left instanceof SlotReference)
-                || !left.getDataType().isStringLikeType() || ((SlotReference) left).hasSubColPath())) {
-            throw new AnalysisException("MATCH with analyzer options requires a STRING or VARCHAR column");
+    private Expression bindMatch(Match match, Expression left, Expression right, ExpressionRewriteContext context) {
+        if (match.getOptions() != null && !isMatchColumn(left)) {
+            throw new AnalysisException("MATCH with analyzer options requires a CHAR, VARCHAR or STRING column");
         }
         // check child type
         if (!left.getDataType().isStringLikeType()
@@ -1008,6 +1075,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
         if (left.getDataType().isVariantType()) {
             left = new Cast(left, right.getDataType());
+        }
+
+        if (context != null && match.getOptions() != null) {
+            context.cascadesContext.getStatementContext().recordSearchAnalyzerOptions();
         }
         return match.withChildren(left, right);
     }
