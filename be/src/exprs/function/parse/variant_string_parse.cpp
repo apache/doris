@@ -25,14 +25,18 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <string_view>
 #include <utility>
 
 #include "common/config.h"
 #include "common/exception.h"
+#include "core/custom_allocator.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
+#include "runtime/thread_context.h"
+#include "util/defer_op.h"
 #include "util/json/simd_json_parser.h"
 #include "util/string_parser.hpp"
 #include "util/utf8_check.h"
@@ -163,7 +167,9 @@ public:
     // DOM rejects the entire document for an integer outside int64/uint64. On Demand
     // exposes the original tokens without rounding. Keep DOM validation for other scalars.
     bool collect_large_integers(std::string_view json, SimdJSONParser& parser) {
-        const auto first = json.find_first_not_of(" \t\r\n");
+        // Like DOM, skip one leading BOM. iterate() handles it on the original input.
+        const auto first =
+                json.find_first_not_of(" \t\r\n", json.starts_with("\xEF\xBB\xBF") ? 3 : 0);
         if (first == std::string_view::npos) {
             return false;
         }
@@ -171,12 +177,30 @@ public:
             return add_large_integer(json.substr(first));
         }
         try {
-            simdjson::padded_string input(json);
+            const size_t capacity = json.size() + simdjson::SIMDJSON_PADDING;
+            auto input = make_unique_buffer<char>(capacity);
+            std::memcpy(input.get(), json.data(), json.size());
+            std::memset(input.get() + json.size(), 0, simdjson::SIMDJSON_PADDING);
+
+            // simdjson 3.11 allocates its own strings (5/3 bytes per byte), uint32
+            // indexes and depth stacks (container, array flag and optional token pointer).
+            // Round up for padding and alignment. The input copy is already tracked.
+            const int64_t scratch =
+                    6 * (capacity + 64) +
+                    simdjson::DEFAULT_MAX_DEPTH * (sizeof(uint64_t) + sizeof(bool) + sizeof(void*));
+            auto& manager = thread_context()->thread_mem_tracker_mgr;
+            manager->flush_untracked_mem();
+            THROW_IF_ERROR(manager->limiter_mem_tracker()->check_limit(scratch));
+            CONSUME_THREAD_MEM_TRACKER(scratch);
+            Defer release_scratch([&] { RELEASE_THREAD_MEM_TRACKER(scratch); });
             simdjson::ondemand::parser reader;
-            simdjson::ondemand::document doc = reader.iterate(input);
+            simdjson::ondemand::document doc = reader.iterate(input.get(), json.size(), capacity);
             bool found = false;
             return collect_tokens(doc.get_value(), 0, parser, found) && doc.at_end() && found;
-        } catch (const simdjson::simdjson_error&) {
+        } catch (const simdjson::simdjson_error& error) {
+            if (error.error() == simdjson::MEMALLOC) {
+                throw Exception(ErrorCode::MEM_ALLOC_FAILED, "Cannot allocate Variant JSON parser");
+            }
             return false;
         }
     }
