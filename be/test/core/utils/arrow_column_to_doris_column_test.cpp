@@ -24,6 +24,7 @@
 #include <arrow/result.h>
 #include <arrow/util/bit_util.h>
 #include <assert.h>
+#include <cctz/time_zone.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 #include <stdint.h>
@@ -85,7 +86,7 @@ ArrowCppType string_to_arrow_datetime(std::shared_ptr<ArrowType> type, const std
     if constexpr (std::is_same_v<ArrowType, arrow::TimestampType>) {
         arrow::TimeUnit::type unit = type->unit();
         VecDateTimeValue vdtv;
-        vdtv.from_unixtime(unix_seconds, "UTC");
+        vdtv.from_unixtime(unix_seconds, cctz::utc_time_zone());
         vdtv.unix_timestamp(&unix_seconds, type->timezone());
         switch (unit) {
         case arrow::TimeUnit::SECOND:

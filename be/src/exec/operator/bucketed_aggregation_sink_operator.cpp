@@ -530,7 +530,7 @@ Status BucketedAggSinkOperatorX::sink_impl(RuntimeState* state, Block* in_block,
         ss->num_sinks_finished.fetch_add(1, std::memory_order_release);
         ss->state_generation.fetch_add(1, std::memory_order_release);
         for (int i = 0; i < static_cast<int>(ss->source_deps.size()); i++) {
-            local_state._dependency->set_ready_to_read(i);
+            ss->set_ready_to_read(i);
         }
     }
     return Status::OK();

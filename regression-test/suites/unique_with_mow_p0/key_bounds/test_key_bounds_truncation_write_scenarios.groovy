@@ -40,7 +40,7 @@ suite("test_key_bounds_truncation_write_scenarios", "nonConcurrent") {
         def tablets = sql_return_maparray("show tablets from ${tblName};")
         for (def tabletStat : tablets) {
             def compactionStatusUrl = tabletStat.CompactionStatus
-            def jsonMeta = Http.GET(compactionStatusUrl, true, false)
+            def jsonMeta = Http.opsGet(compactionStatusUrl, true, false)
             logger.info("${jsonMeta.rowsets}")
         }
     }
@@ -51,7 +51,7 @@ suite("test_key_bounds_truncation_write_scenarios", "nonConcurrent") {
             def metaUrl = tabletStat.MetaUrl
             def tabletId = tabletStat.TabletId
             logger.info("begin curl ${metaUrl}")
-            def jsonMeta = Http.GET(metaUrl, true, false)
+            def jsonMeta = Http.opsGet(metaUrl, true, false)
             for (def meta : jsonMeta.rs_metas) {
                 int end_version = meta.end_version
                 if (version != -1 && version != end_version) { 

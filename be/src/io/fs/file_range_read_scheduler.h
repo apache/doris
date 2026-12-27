@@ -36,6 +36,7 @@
 namespace doris {
 
 class MemTrackerLimiter;
+class TUniqueId;
 class ThreadPool;
 
 namespace io {

@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.statistics.model.Statistics;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableList.Builder;
@@ -90,10 +91,10 @@ public class JoinUtils {
         double memLimit = sessionVariable.getMaxExecMemByte();
         double rowsLimit = sessionVariable.getBroadcastRowCountLimit();
         double brMemlimit = sessionVariable.getBroadcastHashtableMemLimitPercentage();
-        double datasize = join.getGroupExpression().get().child(1)
-                .getStatistics().computeSize(join.right().getOutput());
-        double rowCount = join.getGroupExpression().get().child(1).getStatistics().getRowCount();
-        return rowCount <= rowsLimit && datasize <= memLimit * brMemlimit;
+        Statistics build = join.getGroupExpression().get().child(1).getStatistics();
+        // A one-row fallback for a historical snapshot gives no bound on the build size.
+        return !build.hasUnknownSnapshotRowCount() && build.getRowCount() <= rowsLimit
+                && build.computeSize(join.right().getOutput()) <= memLimit * brMemlimit;
     }
 
     /**
@@ -201,8 +202,7 @@ public class JoinUtils {
     public static boolean shouldBucketShuffleJoin(AbstractPhysicalJoin<PhysicalPlan, PhysicalPlan> join) {
         if (isStorageBucketed(join.right().getPhysicalProperties())) {
             return true;
-        } else if (SessionVariable.canUseNereidsDistributePlanner()
-                && isStorageBucketed(join.left().getPhysicalProperties())) {
+        } else if (isStorageBucketed(join.left().getPhysicalProperties())) {
             return true;
         }
         return false;

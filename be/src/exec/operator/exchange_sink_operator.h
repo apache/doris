@@ -138,7 +138,7 @@ private:
     std::vector<RuntimeProfile::Counter*> _wait_channel_timer;
 
     // Sender instance id, unique within a fragment.
-    int _sender_id;
+    int _sender_id = 0;
     std::shared_ptr<BroadcastPBlockHolderMemLimiter> _broadcast_pb_mem_limiter;
 
     size_t _rpc_channels_num = 0;
@@ -167,14 +167,14 @@ private:
     std::vector<std::shared_ptr<Dependency>> _local_channels_dependency;
     std::unique_ptr<PartitionerBase> _partitioner;
     std::unique_ptr<ExchangeWriterBase> _writer;
-    size_t _partition_count;
+    size_t _partition_count = 0;
 
     std::shared_ptr<Dependency> _finish_dependency;
 
     // for shuffle data by partition and tablet
 
     RuntimeProfile::Counter* _add_partition_request_timer = nullptr;
-    TPartitionType::type _part_type;
+    TPartitionType::type _part_type = TPartitionType::UNPARTITIONED;
 
     std::atomic<bool> _reach_limit = false;
     int _last_local_channel_idx = -1;

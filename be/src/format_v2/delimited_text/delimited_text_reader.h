@@ -23,7 +23,7 @@
 #include <vector>
 
 #include "core/data_type_serde/data_type_serde.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
 #include "util/slice.h"
@@ -49,7 +49,7 @@ public:
 
     Status init(RuntimeState* state) override;
     // Discover the first record without FE slots or skipping a configured header.
-    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema);
+    Status infer_schema(RuntimeState* state, std::vector<ColumnDefinition>* schema) override;
     Status get_schema(std::vector<ColumnDefinition>* file_schema) const override;
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
@@ -177,6 +177,7 @@ protected:
     DelimitedTextProfile _text_profile;
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     Status _build_requested_columns(const FileScanRequest& request,
                                     std::vector<RequestedColumn>* columns) const;
     Status _open_file();
@@ -202,7 +203,7 @@ private:
     static constexpr size_t PROFILE_SAMPLE_INTERVAL = 1024;
     uint64_t _read_line_calls = 0;
     bool _sample_current_line = false;
-    // Zero means use the runtime default until TableReader supplies its predicted row cap.
+    // Zero means use the runtime default until NativeTableReader supplies its predicted row cap.
     size_t _batch_size = 0;
     std::string _reader_name;
 };

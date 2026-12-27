@@ -23,13 +23,16 @@ import com.github.benmanes.caffeine.cache.AsyncLoadingCache;
 import com.github.benmanes.caffeine.cache.LoadingCache;
 import com.google.common.collect.Lists;
 import com.google.common.testing.FakeTicker;
+import com.google.common.util.concurrent.MoreExecutors;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayDeque;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Queue;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
@@ -211,45 +214,38 @@ public class CacheFactoryTest {
     }
 
     @Test
-    public void testAsyncLoadingCacheWithExpireAfterWrite() throws InterruptedException, ExecutionException {
+    public void testAsyncLoadingCacheWithExpireAfterWrite() throws Exception {
         FakeTicker ticker = new FakeTicker();
-        AtomicLong counter = new AtomicLong(0);
         CacheFactory cacheFactory = new CacheFactory(
-                OptionalLong.of(60L),
-                OptionalLong.of(10),
-                1000,
-                false,
-                ticker::read);
-        CacheValueLoader loader = new CacheValueLoader(counter);
-        AsyncLoadingCache<Integer, Optional<CacheValue>> loadingCache = cacheFactory.buildAsyncCache(loader, executor);
-        CompletableFuture<Optional<CacheValue>> futureValue = loadingCache.get(1);
-        Assertions.assertFalse(futureValue.isDone());
-        Assertions.assertEquals("value1", futureValue.get().get().getValue());
-        Assertions.assertEquals(1, counter.get());
-        futureValue = loadingCache.get(1);
-        Assertions.assertTrue(futureValue.isDone());
-        Assertions.assertEquals("value1", futureValue.get().get().getValue());
-        Assertions.assertEquals(1, counter.get());
-        // advance 11 seconds to pass the refreshAfterWrite
+                OptionalLong.of(60L), OptionalLong.of(10L), 1000, false, ticker::read);
+        Queue<CompletableFuture<Optional<CacheValue>>> loads = new ArrayDeque<>();
+        AsyncLoadingCache<Integer, Optional<CacheValue>> loadingCache = cacheFactory.buildAsyncCache(
+                (key, unusedExecutor) -> {
+                    CompletableFuture<Optional<CacheValue>> loaded = new CompletableFuture<>();
+                    loads.add(loaded);
+                    return loaded;
+                }, MoreExecutors.newDirectExecutorService());
+
+        CompletableFuture<Optional<CacheValue>> initial = loadingCache.get(1);
+        Assertions.assertFalse(initial.isDone());
+        loads.remove().complete(Optional.of(new CacheValue("initial")));
+        Assertions.assertEquals("initial", initial.get(5, TimeUnit.SECONDS).get().getValue());
+        Assertions.assertEquals("initial", loadingCache.get(1).join().get().getValue());
+        Assertions.assertTrue(loads.isEmpty());
+
         ticker.advance(11, TimeUnit.SECONDS);
-        // trigger refresh
-        futureValue = loadingCache.get(1);
-        // refresh in background, so still get value1
-        Assertions.assertTrue(futureValue.isDone());
-        Assertions.assertEquals("value1", futureValue.get().get().getValue());
-        // sleep longer to wait for refresh
-        Thread.sleep(2500);
-        futureValue = loadingCache.get(1);
-        Assertions.assertEquals("value1", futureValue.get().get().getValue());
-        // refreshed, so counter +1
-        Assertions.assertEquals(2, counter.get());
-        // advance 61 seconds to pass the expireAfterAccess
+        Assertions.assertEquals("initial", loadingCache.get(1).join().get().getValue());
+        Assertions.assertEquals("initial", loadingCache.get(1).join().get().getValue());
+        Assertions.assertEquals(1, loads.size());
+        loads.remove().complete(Optional.of(new CacheValue("refreshed")));
+        Assertions.assertEquals("refreshed", loadingCache.get(1).join().get().getValue());
+
         ticker.advance(61, TimeUnit.SECONDS);
-        futureValue = loadingCache.get(1);
-        Assertions.assertFalse(futureValue.isDone());
-        Assertions.assertEquals("value1", futureValue.get().get().getValue());
-        // expired, so counter +1
-        Assertions.assertEquals(3, counter.get());
+        CompletableFuture<Optional<CacheValue>> reloaded = loadingCache.get(1);
+        Assertions.assertFalse(reloaded.isDone());
+        loads.remove().complete(Optional.of(new CacheValue("reloaded")));
+        Assertions.assertEquals("reloaded", reloaded.get(5, TimeUnit.SECONDS).get().getValue());
+        Assertions.assertTrue(loads.isEmpty());
     }
 
     @Test

@@ -22,7 +22,9 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.ivm.IvmPlanSignEvaluator;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundVariable;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.CastException;
@@ -71,6 +73,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Database;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Date;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.EncryptKeyRef;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.LastQueryId;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
@@ -97,6 +100,7 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -181,6 +185,7 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
                 matches(NullSafeEqual.class, this::visitNullSafeEqual),
                 matches(Not.class, this::visitNot),
                 matches(Database.class, this::visitDatabase),
+                matches(IvmPlanSignatureFunc.class, this::visitIvmPlanSignatureFunc),
                 matches(CurrentUser.class, this::visitCurrentUser),
                 matches(CurrentCatalog.class, this::visitCurrentCatalog),
                 matches(User.class, this::visitUser),
@@ -391,6 +396,33 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
     }
 
     @Override
+    public Expression visitIvmPlanSignatureFunc(IvmPlanSignatureFunc func, ExpressionRewriteContext context) {
+        IvmPlanSignatureFunc rewritten = rewriteChildren(func, context);
+        if (!foldContextDependentExpressions) {
+            return rewritten;
+        }
+        StatementContext callerStmtCtx = context.cascadesContext.getStatementContext();
+        if (callerStmtCtx != null) {
+            if (callerStmtCtx.isPrepareStage()) {
+                return rewritten;
+            }
+            callerStmtCtx.getSqlCacheContext().ifPresent(cache -> cache.setCannotProcessExpression(true));
+        }
+        Expression arg = rewritten.child();
+        if (arg instanceof NullLiteral) {
+            return new NullLiteral(StringType.INSTANCE);
+        }
+        if (!(arg instanceof StringLikeLiteral)) {
+            throw new AnalysisException("ivm_plan_signature requires a constant string argument");
+        }
+        String qualifiedMvName = ((StringLikeLiteral) arg).getStringValue();
+        ConnectContext ctx = context.cascadesContext.getConnectContext();
+        return IvmPlanSignEvaluator.evaluate(ctx, callerStmtCtx, qualifiedMvName)
+                .<Expression>map(StringLiteral::new)
+                .orElseGet(() -> new NullLiteral(StringType.INSTANCE));
+    }
+
+    @Override
     public Expression visitCurrentUser(CurrentUser currentUser, ExpressionRewriteContext context) {
         if (!foldContextDependentExpressions) {
             return currentUser;
@@ -571,11 +603,12 @@ public class FoldConstantRuleOnFE extends AbstractExpressionRewriteRule
         //     }
         // }
         try {
-            // TODO: support no throw exception in `checkedCastTo` and return Optional<Expression>
-            if ((dataType.isVariantType() && cast.child().getDataType().isTimeStampNsType())
+            // The NS representation in VARIANT is implemented only by the BE evaluator.
+            if ((child.getDataType().isTimeStampNsType() && dataType.isVariantType())
                     || (cast.child().getDataType().isStringLikeType() && dataType.isComplexType())) {
                 return cast;
             }
+            // TODO: support no throw exception in `checkedCastTo` and return Optional<Expression>
             Expression castResult = ((Literal) child).checkedCastTo(dataType, strictCast);
             if (!Objects.equals(castResult, cast) && !Objects.equals(castResult, child)) {
                 castResult = rewrite(castResult, context);

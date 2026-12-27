@@ -56,7 +56,7 @@ suite("test_row_ttl_empty_blocks", "nonConcurrent") {
                     "SELECT k FROM row_ttl_empty_blocks WHERE v2 IN ('10002','20002','30002') ORDER BY k")
                 if (!isCloudMode()) {
                     def metaUrl = sql_return_maparray("SHOW TABLETS FROM row_ttl_empty_blocks")[0].MetaUrl
-                    def (code, out, err) = curl("GET", metaUrl)
+                    def (code, out, err) = opsGet(metaUrl)
                     assertEquals(0, code)
                     def physicalRows = parseJson(out.trim()).rs_metas.sum { it.num_rows as long }
                     "qt_physical_survivors_${vertical}_${unique}"("SELECT ${physicalRows} AS physical_rows")
@@ -73,7 +73,7 @@ suite("test_row_ttl_empty_blocks", "nonConcurrent") {
                     "SELECT k FROM row_ttl_empty_blocks WHERE v2 IN ('10002','20002','30002') ORDER BY k")
                 if (!isCloudMode()) {
                     def metaUrl = sql_return_maparray("SHOW TABLETS FROM row_ttl_empty_blocks")[0].MetaUrl
-                    def (code, out, err) = curl("GET", metaUrl)
+                    def (code, out, err) = opsGet(metaUrl)
                     assertEquals(0, code)
                     def physicalRows = parseJson(out.trim()).rs_metas.sum { it.num_rows as long }
                     "qt_physical_after_write_${vertical}_${unique}"("SELECT ${physicalRows} AS physical_rows")

@@ -40,12 +40,6 @@ class TStreamLoadRecordResult;
 class TDiskTrashInfo;
 class TCheckStorageFormatResult;
 class TRoutineLoadTask;
-class TScanBatchResult;
-class TScanCloseParams;
-class TScanCloseResult;
-class TScanNextBatchParams;
-class TScanOpenParams;
-class TScanOpenResult;
 class TSnapshotRequest;
 class TStatus;
 class TTabletStatResult;
@@ -85,15 +79,6 @@ public:
 
     void submit_routine_load_task(TStatus& t_status,
                                   const std::vector<TRoutineLoadTask>& tasks) override;
-
-    // used for external service, open means start the scan procedure
-    void open_scanner(TScanOpenResult& result_, const TScanOpenParams& params) override;
-
-    // used for external service, external use getNext to fetch data batch after batch until eos = true
-    void get_next(TScanBatchResult& result_, const TScanNextBatchParams& params) override;
-
-    // used for external service, close some context and release resource related with this context
-    void close_scanner(TScanCloseResult& result_, const TScanCloseParams& params) override;
 
     ////////////////////////////////////////////////////////////////////////////
     // begin local backend functions

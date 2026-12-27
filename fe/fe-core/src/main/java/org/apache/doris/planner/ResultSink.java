@@ -30,6 +30,7 @@ import org.apache.doris.thrift.TResultSinkType;
  */
 public class ResultSink extends DataSink {
     private final PlanNodeId exchNodeId;
+    private final boolean arrowFlightSqlMapAsList;
     private TResultSinkType resultSinkType = TResultSinkType.MYSQL_PROTOCOL;
 
     public ResultSink(PlanNodeId exchNodeId) {
@@ -37,8 +38,13 @@ public class ResultSink extends DataSink {
     }
 
     public ResultSink(PlanNodeId exchNodeId, TResultSinkType resultSinkType) {
+        this(exchNodeId, resultSinkType, false);
+    }
+
+    public ResultSink(PlanNodeId exchNodeId, TResultSinkType resultSinkType, boolean arrowFlightSqlMapAsList) {
         this.exchNodeId = exchNodeId;
         this.resultSinkType = resultSinkType;
+        this.arrowFlightSqlMapAsList = arrowFlightSqlMapAsList;
     }
 
     @Override
@@ -58,6 +64,7 @@ public class ResultSink extends DataSink {
         tResultSink.setType(resultSinkType);
         if (resultSinkType == TResultSinkType.ARROW_FLIGHT_PROTOCOL) {
             tResultSink.setEnableArrowTypeMetadata(true);
+            tResultSink.setArrowFlightSqlMapAsList(arrowFlightSqlMapAsList);
         }
         result.setResultSink(tResultSink);
         return result;

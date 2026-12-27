@@ -40,19 +40,25 @@ namespace doris::snii::bkd {
 
 // Caller-owned buffers reused across queries. A new scratch is also valid for any query.
 struct BkdQueryScratch {
-    // Raw bytes of the leaf currently being examined, as read from bkd_data.
+    // Raw bytes of the leaves currently being examined, as read from bkd_data.
     std::vector<uint8_t> leaf_bytes;
     // The boundary-leaf decode (values + doc ids). Keeps its capacity across
     // leaves.
     DecodedLeafBlock decoded;
     // The whole-leaf-hit decode (doc ids only).
     std::vector<uint32_t> doc_ids;
+    std::vector<LeafValueRun> runs;
     // Doc ids gathered across consecutive whole-leaf hits, SORTED before they
     // reach the bitmap. Leaves are ordered by value, so their doc ids arrive in
     // arbitrary order, and roaring inserts sorted input far more cheaply.
     std::vector<uint32_t> gathered;
     // Ping-pong buffer for the radix sort of `gathered`.
     std::vector<uint32_t> radix_scratch;
+    // A wide range sets the doc ids of its whole-leaf hits here instead of sorting them: one bit
+    // per doc id, in whole roaring containers of 1024 words.
+    std::vector<uint64_t> doc_bits;
+    // The image `doc_bits` is loaded into a bitmap through.
+    std::vector<char> bitmap_image;
     // lookup_many's probe values, ordered and deduplicated internally.
     std::vector<Slice> probes;
 };
@@ -60,8 +66,10 @@ struct BkdQueryScratch {
 // Holds a validated, immutable bkd_index and a borrowed FileReader for bkd_data. The file must outlive this reader; queries use caller-owned scratch for concurrent access.
 class BkdReader {
 public:
-    // Validates section extents and the full bkd_index before publishing the reader. Unsupported versions return INVERTED_INDEX_NOT_SUPPORTED; malformed data returns INVERTED_INDEX_FILE_CORRUPTED, leaving out unchanged.
-    static Status open(io::FileReader* file, const BkdSections& sections,
+    // Validates section extents, the full bkd_index and bkd_leaf_crc before publishing the reader. Unsupported versions return INVERTED_INDEX_NOT_SUPPORTED; malformed data returns INVERTED_INDEX_FILE_CORRUPTED, leaving out unchanged.
+    // Every doc id in the index is below `doc_id_end`. A query that meets a leaf doc id at or past
+    // it fails with INVERTED_INDEX_FILE_CORRUPTED instead of returning a row that does not exist.
+    static Status open(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end,
                        std::unique_ptr<BkdReader>* out);
 
     ~BkdReader() = default;
@@ -109,10 +117,15 @@ public:
     size_t memory_usage() const { return sizeof(*this) + block_.heap_bytes(); }
 
 private:
-    BkdReader(io::FileReader* file, const BkdSections& sections);
+    BkdReader(io::FileReader* file, const BkdSections& sections, uint32_t doc_id_end);
 
-    // Reads the leaf extent established by the validated directory.
-    Status read_leaf(uint32_t index, std::vector<uint8_t>* buffer) const;
+    // Reads the extents of leaves [first, end), which lie next to each other in bkd_data, as
+    // established by the validated directory, and checks each leaf against its crc32c when the index
+    // has them.
+    Status read_leaves(uint32_t first, uint32_t end, std::vector<uint8_t>* buffer) const;
+    // Decodes the whole-leaf hits between two boundary leaves into `hits`.
+    Status add_whole_leaves(uint32_t first, uint32_t end, roaring::Roaring* hits,
+                            BkdQueryScratch* scratch) const;
 
     // Decodes and filters a boundary leaf, which may contain both matching and non-matching values.
     Status scan_boundary_leaf(uint32_t index, Slice lower, bool lower_inclusive, Slice upper,
@@ -121,6 +134,8 @@ private:
 
     io::FileReader* const file_;
     const BkdSections sections_;
+    // Every doc id a query returns is below this.
+    const uint32_t doc_id_end_;
     // The whole hot sub-file, decoded once. Immutable, owns its arrays, holds no
     // cursor.
     BkdIndexBlockReader block_;

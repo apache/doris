@@ -21,6 +21,7 @@
 #include "core/data_type/data_type_decimal.h"
 
 #include <fmt/format.h>
+#include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/data.pb.h>
 #include <gen_cpp/types.pb.h>
 #include <streamvbyte.h>
@@ -221,6 +222,33 @@ void DataTypeDecimal<T>::to_protobuf(PTypeDesc* ptype, PTypeNode* node,
                                      PScalarType* scalar_type) const {
     scalar_type->set_precision(precision);
     scalar_type->set_scale(scale);
+}
+
+template <PrimitiveType T>
+Field DataTypeDecimal<T>::get_field(const TExprNode& node) const {
+    DCHECK_EQ(node.node_type, TExprNodeType::DECIMAL_LITERAL);
+    DCHECK(node.__isset.decimal_literal);
+    // decimalv2
+    if constexpr (T == TYPE_DECIMALV2) {
+        DecimalV2Value value;
+        if (value.parse_from_str(node.decimal_literal.value.c_str(),
+                                 cast_set<int>(node.decimal_literal.value.size())) == E_DEC_OK) {
+            return Field::create_field<TYPE_DECIMALV2>(std::move(value));
+        } else {
+            throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT,
+                                   "Invalid decimal(scale: {}) value: {}", value.scale(),
+                                   node.decimal_literal.value);
+        }
+    } else {
+        // decimal
+        FieldType val;
+        if (!parse_from_string(node.decimal_literal.value, &val)) {
+            throw doris::Exception(doris::ErrorCode::INVALID_ARGUMENT,
+                                   "Invalid value: {} for type {}", node.decimal_literal.value,
+                                   do_get_name());
+        };
+        return Field::create_field<T>(std::move(val));
+    }
 }
 
 template class DataTypeDecimal<TYPE_DECIMAL32>;

@@ -79,6 +79,9 @@ Status VSortedRunMerger::prepare(
                         supplier, _ordering_expr, _is_asc_order, _nulls_first, ready_checker));
             }
         }
+    } catch (const doris::Exception& e) {
+        // The cursor fetches its first block here. Preserve the supplier's error, e.g. a memory limit.
+        return e.to_status();
     } catch (const std::exception& e) {
         return Status::Cancelled(e.what());
     }
@@ -126,7 +129,7 @@ Status VSortedRunMerger::get_next(Block* output_block, bool* eos) {
         DCHECK(!current->eof());
         DCHECK(current->block_ptr() != nullptr);
         while (_offset != 0) {
-            auto process_rows = std::min(current->rows - current->pos, (int)_offset);
+            auto process_rows = std::min<size_t>(current->rows - current->pos, _offset);
             current->next(process_rows);
             _offset -= process_rows;
             if (current->is_last(0)) {

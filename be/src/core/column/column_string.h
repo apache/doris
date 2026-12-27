@@ -548,6 +548,8 @@ public:
     void update_crc32c_single(size_t start, size_t end, uint32_t& hash,
                               const uint8_t* __restrict null_map) const override;
 
+    void update_equal_flags(EqualFlags& flags, const uint8_t* __restrict null_map) const override;
+
     void update_hashes_with_value(uint64_t* __restrict hashes,
                                   const uint8_t* __restrict null_data) const override {
         auto s = size();
@@ -596,9 +598,11 @@ public:
         sanity_check_simple();
     }
 
-    int compare_at(size_t n, size_t m, const IColumn& rhs_,
-                   int /*nan_direction_hint*/) const override {
-        const ColumnStr<T>& rhs = assert_cast<const ColumnStr<T>&>(rhs_);
+    int compare_at(size_t n, size_t m, const IColumn& rhs, int nan_direction_hint) const override {
+        return compare_at(n, m, assert_cast<const ColumnStr<T>&>(rhs), nan_direction_hint);
+    }
+
+    int compare_at(size_t n, size_t m, const ColumnStr<T>& rhs, int /*nan_direction_hint*/) const {
         return memcmp_small_allow_overflow15(chars.data() + offset_at(n), size_at(n),
                                              rhs.chars.data() + rhs.offset_at(m), rhs.size_at(m));
     }
@@ -640,8 +644,6 @@ public:
                           uint8_t* __restrict filter) const override;
 
     ColumnPtr convert_column_if_overflow() override;
-
-    void erase(size_t start, size_t length) override;
 
     void deserialize(StringRef* keys, const size_t num_rows) override;
     void serialize(StringRef* keys, const size_t num_rows) const override;

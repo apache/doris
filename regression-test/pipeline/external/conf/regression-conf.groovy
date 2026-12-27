@@ -73,10 +73,8 @@ excludeSuites = "000_the_start_sentinel_do_not_touch," + // keep this line as th
     "test_index_failure_injection," +
     "test_information_schema_external," +
     "test_profile," +
-    "test_paimon_gcs," +
     "test_refresh_mtmv," +
     "test_spark_load," +
-    "test_paimon_gcs," +
     "test_stream_stub_fault_injection," +
     "test_iceberg_overwrite_with_wrong_partition," +
     "zzz_the_end_sentinel_do_not_touch" // keep this line as the last line
@@ -153,6 +151,10 @@ enableRefactorParamsTest=true
 // iceberg test config
 iceberg_rest_uri_port=18181
 iceberg_scan_planning_rest_uri_port=18182
+// Avoid the hms_port suffix: shared CI rewrites it for the default Hive service.
+iceberg_encryption_metastore_port=18383
+iceberg_encryption_kms_port=18384
+iceberg_encryption_fixture_port=18385
 iceberg_rest_uri_port_s3=19181
 iceberg_rest_uri_port_oss=19182
 iceberg_rest_uri_port_cos=19183
@@ -161,7 +163,10 @@ iceberg_rest_uri_port_gcs=19185
 iceberg_rest_uri_port_hdfs=19186
 iceberg_rest_hdfs_port=20020
 iceberg_minio_port=19001
+lance_rest_port=19102
 enableIcebergTest=true
+// Positive suites provision their own TLS-protected, encryption-enabled engines.
+enableIcebergEncryptionNativeRead=true
 
 // polaris rest catalog config
 polaris_rest_uri_port=20181
@@ -175,15 +180,6 @@ es_8_port=39200
 
 cacheDataPath = "/data/regression/"
 
-s3Source = "aliyun"
-s3Endpoint = "oss-cn-hongkong-internal.aliyuncs.com"
-
-// for multi cloud test case, eg. paimon_base_filesystem
-aliYunAk="***********"
-aliYunSk="***********"
-txYunAk="***********"
-txYunSk="***********"
-
 // max compute catalog test config
 enableMaxComputeTest=true
 
@@ -191,7 +187,32 @@ max_failure_num=50
 
 externalEnvIp="127.0.0.1"
 
+// External starts the standalone MinIO fixture with a writable test-bucket.
+// Keep its export writes separate from the regression input bucket.
+exportMinioPort = 19000
+exportMinioBucket = "test-bucket"
+exportMinioRegion = "us-east-1"
+exportMinioAccessKey = "minioadmin"
+exportMinioSecretKey = "minioadmin"
+
 enablePaimonTest=true
+// The provider list selects suites. Each suite prepares its own Paimon table.
+def paimonHmsProviders = ["hdfs", "oss", "obs", "cos", "s3", "gcs"]
+def allPaimonHmsProviders = paimonHmsProviders + ["kerberos"]
+def configuredPaimonHmsProviders = System.getenv("PAIMON_HMS_PROVIDERS")
+if (configuredPaimonHmsProviders != null) {
+    paimonHmsProviders = configuredPaimonHmsProviders.replaceAll(/\s+/, "").split(",", -1).toList()
+    if (!allPaimonHmsProviders.containsAll(paimonHmsProviders)
+            || paimonHmsProviders.toSet().size() != paimonHmsProviders.size()) {
+        throw new IllegalArgumentException("PAIMON_HMS_PROVIDERS must list distinct providers from ${allPaimonHmsProviders}")
+    }
+}
+def excludedPaimonHmsSuites = (allPaimonHmsProviders - paimonHmsProviders).collect {
+    "test_paimon_hms_catalog_${it}"
+}
+if (excludedPaimonHmsSuites) {
+    excludeSuites += "," + excludedPaimonHmsSuites.join(",")
+}
 
 hdfs_port=8020
 
@@ -205,10 +226,33 @@ db2_11_port=50000
 // trino-connector catalog test config
 enableTrinoConnectorTest = true
 
+// The external pipeline starts the MongoDB fixture; native suites must execute by default.
+// Keep this independent of the optional, separately installed Trino MongoDB plugin.
+enableMongoDBNativeTest = true
+// These matrices must run in External, including the default streaming split-assignment path.
+enableMongoSplitTest = true
+enableMongoReadParameterTest = true
+def mongodbCiState = new File(System.getenv("MONGODB_CI_STATE_DIR") ?:
+        new File(System.getProperty("DORIS_HOME", "."),
+                "docker/thirdparties/docker-compose/mongodb/.ci-state").path, "regression.json")
+if (mongodbCiState.isFile()) {
+    def mongodbCiConnections = new groovy.json.JsonSlurper().parse(mongodbCiState)
+    mongodb_split_uri = mongodbCiConnections.mongodb_split_uri
+    mongodb_replica_uri = mongodbCiConnections.mongodb_replica_uri
+    mongodb_mongos_uri = mongodbCiConnections.mongodb_mongos_uri
+}
+mongodb_port = 27017
+mongodb_user = "mongodb_test"
+mongodb_password = "mongodb_test"
+
 // kerberos docker config
 enableKerberosTest = true
 kerberosHmsPort=9883
 kerberosHdfsPort=8820
+// Hive, Iceberg and Paimon remote suites use the first Kerberos stack.
+kerberosPrimaryHmsPort=9583
+kerberosPrimaryHdfsPort=8520
+kerberosPrimaryKeytabDir="/keytabs"
 enableNonCatalogKerberosTest = true
 
 
@@ -223,3 +267,70 @@ hudiHmsPort=19083
 hudiMinioPort=19100
 hudiMinioAccessKey="minio"
 hudiMinioSecretKey="minio123"
+
+// Keep rootless CI exclusions opt-in; other external-test environments are unchanged.
+// Do not append a second private excludeSuites assignment after loading this file.
+// Assertion, storage-access, dependency and memory failures must be reported.
+if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
+    // Both original External groups are part of CI; the choice is source-owned.
+    testGroups = "external,external_docker"
+    // Temporary environment exclusions using the existing suite-name filter.
+    // Re-enable after the rootless execution prerequisites are reviewed and validated.
+    excludeSuites += "," + [
+        // sudo/Docker fixture; requires case changes for rootless CI
+        "test_single_hive_kerberos",
+        // sudo/Docker fixture; requires case changes for rootless CI
+        "test_two_hive_kerberos",
+        // root SSH/SCP or remote filesystem prerequisite
+        "test_parquet_meta_tvf"
+    ].join(",")
+}
+
+// Reviewed defaults for CI using the unmodified framework and rootless runtime.
+// Preserve other environments; addresses, local paths, credentials and build IDs are injected at deployment.
+if (System.getenv("DORIS_CI_PRISTINE_FRAMEWORK") == "true") {
+    s3FixtureProtocol = "https"
+    ciFixtureStsEnabled = true
+    ciScopedDynamicFixturesEnabled = true
+    ciFixtureProfile = "external"
+    // Preserve the existing local filesystem contract for the rootless external lane.
+    backendFilesystemTransport = "local-rootless"
+    ciTrinoLocalDispatchEnabled = true
+    backendLocalPathAllowlist = "[\"/tmp/test_export_view\"]"
+}
+
+// The CI job may supply these conf values through its deployment environment.
+// A sibling regression-conf-custom.groovy overrides them for other deployments.
+def deploymentKeys = [
+    "fixtureStorageProvider",
+    "ossBucket", "ossEndpoint", "ossRegion", "ossAccessKey", "ossSecretKey",
+    "cosBucket", "cosEndpoint", "cosRegion", "cosAccessKey", "cosSecretKey",
+    "obsBucket", "obsEndpoint", "obsRegion", "obsAccessKey", "obsSecretKey",
+    "awsBucket", "awsEndpoint", "awsRegion", "awsAccessKey", "awsSecretKey", "awsGlueEndpoint",
+    "gcsBucket", "gcsEndpoint", "gcsRegion", "gcsAccessKey", "gcsSecretKey",
+    "azureContainer", "azureBlobEndpoint", "azureDfsEndpoint", "azureRegion", "azureAccountName", "azureAccountKey",
+    "ossHdfsAccessKey", "ossHdfsSecretKey",
+    "s3Source", "s3Provider", "s3BucketName", "s3Endpoint", "s3Region", "ak", "sk",
+    "enableGCS",
+    "enableMaxComputeTest", "mcEndpoint", "mcDefaultProject", "mcCrossProject", "mcSchemaProject",
+    "mcWriteProject", "mcAccessKey", "mcSecretKey", "mcStorageQuota",
+    "dlf_uid", "dlf_catalog_id", "dlf_endpoint", "dlf_region", "dlf_access_key", "dlf_secret_key",
+    "dlfWarehouse", "icebergDlfWarehouse", "icebergEqualDeleteWarehouse",
+    "ossHdfsBucket", "ossHdfsEndpoint", "ossHdfsRegion",
+    "externalEnvIp", "hive2HmsPort", "hive3HmsPort", "hive3HdfsPort", "hive3ServerPort",
+    "kerberosPrimaryHmsPort", "kerberosPrimaryHdfsPort", "kerberosPrimaryKeytabDir",
+    "enableExternalHiveTest", "enableExternalIcebergTest", "enableOssHdfsHmsCatalogTest",
+    "iceberg_rest_uri_port_s3", "emrHmsProps",
+    "paimonDlfWarehouseOnOssHdfsQueryTable", "paimonDlfWarehouseOnOssHdfsQueryCount",
+    "paimonDlfOnOssHdfsCatalogOldProperties", "paimonDlfOnOssHdfsCatalogNewProperties1",
+    "paimonDlfOnOssHdfsCatalogNewProperties2",
+    "ciFixtureBaseUrl", "ciBackupRepositoryEnabled", "ciBackupRepositoryBucket",
+    "ciBackupRepositoryEndpoint", "ciBackupRepositoryRegion",
+    "ciBackupRepositoryProfile", "ciBackupRepositoryPrefix"
+]
+deploymentKeys.each { key ->
+    String value = System.getenv(key)
+    if (value?.trim()) {
+        this.setProperty(key, value)
+    }
+}

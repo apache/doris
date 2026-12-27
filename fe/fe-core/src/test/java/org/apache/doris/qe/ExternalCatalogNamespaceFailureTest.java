@@ -23,6 +23,7 @@ import org.apache.doris.catalog.NameSpaceContext;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.test.TestExternalCatalog;
@@ -215,7 +216,7 @@ public class ExternalCatalogNamespaceFailureTest extends TestWithFeService {
         CascadesContext cascadesContext = CascadesContext.initContext(statement,
                 new NereidsParser().parseSingle("SELECT 1"), PhysicalProperties.ANY);
         return Deencapsulation.invoke(new BindRelation(), "parseAndAnalyzeExternalView", viewTable,
-                viewCatalog.getName(), DATABASE, sql, cascadesContext);
+                viewCatalog.getName(), DATABASE, new ConnectorViewDefinition(sql, "doris", List.of()), cascadesContext);
     }
 
     private void assertNamespace(NameSpaceContext saved) {

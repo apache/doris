@@ -43,6 +43,21 @@ import java.util.Optional;
 public class IcebergScanRangeTest {
 
     @Test
+    public void onlyOrdinaryDeleteFreeRangesSupportBeRefinement() {
+        IcebergScanRange normal = new IcebergScanRange.Builder().path("s3://b/data.parquet").build();
+        Assertions.assertTrue(normal.supportsBeSplitRefinement());
+        Assertions.assertFalse(new IcebergScanRange.Builder().path("s3://b/data.parquet")
+                .deleteFiles(Collections.singletonList(IcebergScanRange.DeleteFile.positionDelete("s3://b/delete.parquet",
+                        TFileFormatType.FORMAT_PARQUET, 0L, 1L, 10L)))
+                .build().supportsBeSplitRefinement());
+        Assertions.assertFalse(new IcebergScanRange.Builder().path("/dummyPath")
+                .serializedSplit("system-task").build().supportsBeSplitRefinement());
+        Assertions.assertFalse(new IcebergScanRange.Builder().path("s3://b/delete.parquet")
+                .positionDeleteSysTableSplit(1, TFileFormatType.FORMAT_PARQUET, "s3://b/delete.parquet")
+                .build().supportsBeSplitRefinement());
+    }
+
+    @Test
     public void metadataTasksUseTaskIdentityAndNativeRangesKeepFileIdentity() {
         IcebergScanRange first = new IcebergScanRange.Builder().path("/dummyPath")
                 .serializedSplit("task-a").build();
@@ -134,6 +149,16 @@ public class IcebergScanRangeTest {
         range.populateRangeParams(formatDesc, rangeDesc);
         rangeDesc.setTableFormatParams(formatDesc);
         return rangeDesc;
+    }
+
+    @Test
+    public void populateAvroRangeOverridesScanLevelParquet() {
+        IcebergScanRange range = new IcebergScanRange.Builder()
+                .path("s3://bucket/data.avro").fileFormat("avro").build();
+        TFileRangeDesc desc = new TFileRangeDesc();
+        desc.setFormatType(TFileFormatType.FORMAT_PARQUET);
+        populate(range, desc);
+        Assertions.assertEquals(TFileFormatType.FORMAT_AVRO, desc.getFormatType());
     }
 
     @Test

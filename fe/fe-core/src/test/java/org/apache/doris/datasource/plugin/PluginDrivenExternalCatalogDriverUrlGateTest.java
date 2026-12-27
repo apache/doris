@@ -146,6 +146,18 @@ public class PluginDrivenExternalCatalogDriverUrlGateTest {
     }
 
     @Test
+    public void alterRejectsDriverUrlWithPaddedJdbcFlavor() {
+        Map<String, String> stored = props("paimon", "paimon.jdbc.driver_url",
+                "file://" + ALLOWED_DIR + "/mysql.jar");
+        stored.put("paimon.catalog.type", " JDBC ");
+        TestCatalog catalog = new TestCatalog(stored);
+
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(stored,
+                        Collections.singletonMap("paimon.jdbc.driver_url", "https://drivers.example/probe.jar")));
+    }
+
+    @Test
     public void alterRejectsJdbcPrefixedAliasDriverUrl() {
         // The holder strips the "jdbc." prefix, short spelling winning when both are present — so with
         // "driver_url" also stored this update is dead config that never loads. The gate still checks

@@ -24,11 +24,13 @@ import org.apache.doris.thrift.HeartbeatService;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.utframe.MockedBackendFactory.BeThriftService;
 
+import com.google.common.io.Closer;
 import io.grpc.Server;
 import io.grpc.ServerBuilder;
 import org.apache.thrift.TProcessor;
 
 import java.io.IOException;
+import java.net.ServerSocket;
 
 /*
  * Mocked Backend
@@ -61,7 +63,13 @@ public class MockedBackend {
             HeartbeatService.Iface hbService,
             BeThriftService backendService, PBackendServiceGrpc.PBackendServiceImplBase pBackendService)
             throws IOException {
+        this(host, heartbeatPort, thriftPort, brpcPort, httpPort, hbService, backendService,
+                createBrpcService(brpcPort, pBackendService));
+        backendService.init();
+    }
 
+    private MockedBackend(String host, int heartbeatPort, int thriftPort, int brpcPort, int httpPort,
+            HeartbeatService.Iface hbService, BeThriftService backendService, Server server) throws IOException {
         this.host = host;
         this.heartbeatPort = heartbeatPort;
         this.thriftPort = thriftPort;
@@ -70,10 +78,44 @@ public class MockedBackend {
 
         createHeartbeatService(heartbeatPort, hbService);
         createBeThriftService(thriftPort, backendService);
-        createBrpcService(brpcPort, pBackendService);
+        backendServer = server;
 
         backendService.setBackend(this);
-        backendService.init();
+    }
+
+    // Keep both listeners bound until Thrift takes ownership. Only the advertised HTTP and Arrow
+    // ports have no listener in a mocked backend.
+    static MockedBackend startOnEphemeralPorts(String host, int httpPort, int arrowFlightSqlPort,
+            TNetworkAddress feAddress, BeThriftService service) throws IOException {
+        // On success the servers own the sockets. Roll back partial startup before the caller retries.
+        Closer rollback = Closer.create();
+        try {
+            Server grpc = createBrpcService(0, new MockedBackendFactory.DefaultPBackendServiceImpl()).start();
+            rollback.register(grpc::shutdownNow);
+            ServerSocket heartbeat = rollback.register(new ServerSocket(0));
+            ServerSocket thrift = rollback.register(new ServerSocket(0));
+            HeartbeatService.Iface handler = new MockedBackendFactory.DefaultHeartbeatServiceImpl(
+                    thrift.getLocalPort(), httpPort, grpc.getPort(), arrowFlightSqlPort);
+            MockedBackend backend = new MockedBackend(host, heartbeat.getLocalPort(), thrift.getLocalPort(),
+                    grpc.getPort(), httpPort, handler, service, grpc);
+            backend.setFeAddress(feAddress);
+            backend.beThriftServer.start(thrift);
+            rollback.register(backend.beThriftServer::stop);
+            backend.heartbeatServer.start(heartbeat);
+            rollback.register(backend.heartbeatServer::stop);
+            service.init();
+            return backend;
+        } catch (IOException | RuntimeException | Error e) {
+            try (Closer ignored = rollback) {
+                throw e;
+            }
+        }
+    }
+
+    void stop() {
+        heartbeatServer.stop();
+        beThriftServer.stop();
+        backendServer.shutdownNow();
     }
 
     public void setFeAddress(TNetworkAddress feAddress) {
@@ -123,8 +165,9 @@ public class MockedBackend {
         beThriftServer = new ThriftServer(beThriftPort, tprocessor);
     }
 
-    private void createBrpcService(int brpcPort, PBackendServiceGrpc.PBackendServiceImplBase pBackendServiceImpl) {
-        backendServer = ServerBuilder.forPort(brpcPort)
+    private static Server createBrpcService(int brpcPort,
+            PBackendServiceGrpc.PBackendServiceImplBase pBackendServiceImpl) {
+        return ServerBuilder.forPort(brpcPort)
                 .addService(pBackendServiceImpl).build();
     }
 }

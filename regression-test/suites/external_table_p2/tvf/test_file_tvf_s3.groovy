@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.StorageConfig
+
 suite("test_file_tvf_s3", "p2") {
 
     def export_table_name = "test_file_tvf_s3"
@@ -90,19 +92,20 @@ suite("test_file_tvf_s3", "p2") {
      *****************************      TEST COS & COSN    *************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("txYunAk")
-        sk = context.config.otherConfigs.get("txYunSk")
-        s3_endpoint = "cos.ap-beijing.myqcloud.com"
-        region = "ap-beijing"
-        bucket = "doris-build-1308700295";
+        ak = requireConf("cosAccessKey")
+        sk = requireConf("cosSecretKey")
+        s3_endpoint = requireConf("cosEndpoint")
+        String authority = StorageConfig.endpointAuthority(s3_endpoint)
+        region = requireConf("cosRegion")
+        bucket = requireConf("cosBucket");
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("http://${s3_endpoint}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "true");
+        file_s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
+        file_s3_tvf("http://${authority}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "true");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "true");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
@@ -116,19 +119,21 @@ suite("test_file_tvf_s3", "p2") {
      *****************************      TEST OSS    ********************************************************
      *******************************************************************************************************/
      try {
-        ak = context.config.otherConfigs.get("aliYunAk")
-        sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = "oss-cn-hongkong.aliyuncs.com"
-        region = "oss-cn-hongkong"
-        bucket = "doris-regression-hk";
+        ak = requireConf("ossAccessKey")
+        sk = requireConf("ossSecretKey")
+        s3_endpoint = requireConf("ossEndpoint")
+        String authority = StorageConfig.endpointAuthority(s3_endpoint)
+        String endpointKey = StorageConfig.ossTvfEndpointKey(authority)
+        region = requireConf("ossRegion")
+        bucket = requireConf("ossBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", endpointKey, "s3.access_key" , "s3.secret_key", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", endpointKey, "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", endpointKey, "s3.access_key" , "s3.secret_key", "s3.region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
 
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
 
@@ -145,22 +150,24 @@ suite("test_file_tvf_s3", "p2") {
      *****************************      TEST OBS    ********************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("hwYunAk")
-        sk = context.config.otherConfigs.get("hwYunSk")
-        s3_endpoint = "obs.cn-north-4.myhuaweicloud.com"
-        region = "cn-north-4"
-        bucket = "doris-build";
+        ak = requireConf("obsAccessKey")
+        sk = requireConf("obsSecretKey")
+        s3_endpoint = requireConf("obsEndpoint")
+        String authority = StorageConfig.endpointAuthority(s3_endpoint)
+        region = requireConf("obsRegion")
+        bucket = requireConf("obsBucket");
 
 
         outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
-        file_s3_tvf("http://${bucket}.${s3_endpoint}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("http://${s3_endpoint}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "true");
+        file_s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
+        file_s3_tvf("http://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
+        // OBS requires the bucket in the host for both HTTP and HTTPS.
+        file_s3_tvf("https://${bucket}.${authority}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-        file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "true");
+        file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "false");
         file_s3_tvf("s3://${bucket}", "s3.endpoint", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
         file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
         file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
@@ -170,27 +177,25 @@ suite("test_file_tvf_s3", "p2") {
     /*******************************************************************************************************
      *****************************      TEST AWS      *****************************************************
      *******************************************************************************************************/
-    try {
-        ak = context.config.otherConfigs.get("AWSAK")
-        sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = "s3.ap-northeast-1.amazonaws.com"
-        region = "ap-northeast-1"
-        bucket = "selectdb-qa-datalake-test"
+    ak = requireConf("awsAccessKey")
+    sk = requireConf("awsSecretKey")
+    s3_endpoint = requireConf("awsEndpoint")
+    String authority = StorageConfig.endpointAuthority(s3_endpoint)
+    region = requireConf("awsRegion")
+    bucket = requireConf("awsBucket")
+    String awsEndpointKey = StorageConfig.awsTvfEndpointKey(s3_endpoint, region)
+    boolean awsPathStyle = bucket.contains(".")
+    String awsUrl = StorageConfig.fixtureUrl("S3", bucket, authority, "http", awsPathStyle)
+    outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
 
-        if (ak != null && sk != null) {
-            outfile_url = outfile_to_S3(bucket, s3_endpoint, region, ak, sk)
-
-            file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "region", "false");
-            file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
-            file_s3_tvf("http://${bucket}.${s3_endpoint}", "", "s3.access_key" , "s3.secret_key", "s3.region", "false");
-            file_s3_tvf("http://${bucket}.${s3_endpoint}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-            file_s3_tvf("http://${s3_endpoint}/${bucket}", "", "s3.access_key" , "s3.secret_key", "region", "true");
-            file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-            file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "true");
-            file_s3_tvf("s3://${bucket}", "s3.endpoint", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
-            file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-            file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
-        }
-    } finally {
-    }
+    file_s3_tvf(awsUrl, awsEndpointKey, "s3.access_key" , "s3.secret_key", "region", awsPathStyle);
+    file_s3_tvf(awsUrl, awsEndpointKey, "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", awsPathStyle);
+    file_s3_tvf(awsUrl, awsEndpointKey, "s3.access_key" , "s3.secret_key", "s3.region", awsPathStyle);
+    file_s3_tvf(awsUrl, "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", awsPathStyle);
+    file_s3_tvf("http://${authority}/${bucket}", awsEndpointKey, "s3.access_key" , "s3.secret_key", "region", "true");
+    file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
+    file_s3_tvf("s3://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "s3.region", "true");
+    file_s3_tvf("s3://${bucket}", "s3.endpoint", "AWS_ACCESS_KEY" , "AWS_SECRET_KEY", "region", "false");
+    file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
+    file_s3_tvf("cos://${bucket}", "s3.endpoint", "s3.access_key" , "s3.secret_key", "region", "false");
 }

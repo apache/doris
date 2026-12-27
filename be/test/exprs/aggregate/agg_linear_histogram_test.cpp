@@ -19,12 +19,16 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <cstdint>
+#include <cstring>
+
 #include "core/arena.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_number.h"
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "gtest/gtest_pred_impl.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -362,6 +366,114 @@ TEST_F(AggLinearHistogramTest, test_with_data) {
     test_agg_linear_histogram<DataTypeDecimal64>(5, 0.5, 0.25);
     test_agg_linear_histogram<DataTypeDecimal128>(5, 0.5, 0.25);
     test_agg_linear_histogram<DataTypeDecimal256>(5, 0.5, 0.25);
+}
+
+TEST_F(AggLinearHistogramTest, test_empty_state_serialize_initialized) {
+    DataTypes data_types = {std::make_shared<DataTypeInt32>(), std::make_shared<DataTypeFloat64>()};
+    AggregateFunctionSimpleFactory factory = AggregateFunctionSimpleFactory::instance();
+    auto agg_function =
+            factory.get("linear_histogram", data_types, nullptr, false, -1, {.column_names = {""}});
+    ASSERT_NE(agg_function, nullptr);
+
+    std::unique_ptr<char[]> memory(new char[agg_function->size_of_data()]);
+    AggregateDataPtr place = memory.get();
+    std::memset(place, 0xAA, agg_function->size_of_data());
+    agg_function->create(place);
+    Defer destroy([&] { agg_function->destroy(place); });
+
+    constexpr size_t kEmptySerializedSize = 4 * sizeof(double) + sizeof(size_t);
+    constexpr size_t kSingleBucketSerializedSize =
+            kEmptySerializedSize + sizeof(int32_t) + sizeof(size_t);
+
+    auto assert_zero_serialized = [&](AggregateDataPtr state) {
+        ColumnString buf;
+        VectorBufferWriter buf_writer(buf);
+        agg_function->serialize(state, buf_writer);
+        buf_writer.commit();
+
+        StringRef serialized = buf.get_data_at(0);
+        ASSERT_EQ(serialized.size, kEmptySerializedSize);
+        VectorBufferReader buf_reader(serialized);
+        double offset = 1.0;
+        double interval = 1.0;
+        double lower = 1.0;
+        double upper = 1.0;
+        size_t bucket_size = 1;
+        buf_reader.read_binary(offset);
+        buf_reader.read_binary(interval);
+        buf_reader.read_binary(lower);
+        buf_reader.read_binary(upper);
+        buf_reader.read_binary(bucket_size);
+
+        EXPECT_EQ(offset, 0.0);
+        EXPECT_EQ(interval, 0.0);
+        EXPECT_EQ(lower, 0.0);
+        EXPECT_EQ(upper, 0.0);
+        EXPECT_EQ(bucket_size, 0u);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(assert_zero_serialized(place));
+
+    ColumnString non_zero_buf;
+    VectorBufferWriter non_zero_writer(non_zero_buf);
+    non_zero_writer.write_binary(2.5);         // offset
+    non_zero_writer.write_binary(10.0);        // interval
+    non_zero_writer.write_binary(1.5);         // lower
+    non_zero_writer.write_binary(99.5);        // upper
+    non_zero_writer.write_binary(size_t {1});  // bucket_size
+    non_zero_writer.write_binary(int32_t {3}); // key
+    non_zero_writer.write_binary(size_t {7});  // count
+    non_zero_writer.commit();
+
+    StringRef non_zero_serialized = non_zero_buf.get_data_at(0);
+    ASSERT_EQ(non_zero_serialized.size, kSingleBucketSerializedSize);
+    VectorBufferReader non_zero_reader(non_zero_serialized);
+    agg_function->deserialize(place, non_zero_reader, _agg_arena_pool);
+
+    {
+        auto decoded_result = ColumnString::create();
+        agg_function->insert_result_into(place, *decoded_result);
+        ASSERT_EQ(decoded_result->size(), 1u);
+        EXPECT_EQ(decoded_result->get_data_at(0).to_string(),
+                  "{\"num_buckets\":1,\"buckets\":[{\"lower\":32.5,\"upper\":42.5,\"count\":7,"
+                  "\"acc_count\":7}]}");
+    }
+
+    {
+        ColumnString populated_buf;
+        VectorBufferWriter populated_writer(populated_buf);
+        agg_function->serialize(place, populated_writer);
+        populated_writer.commit();
+
+        StringRef populated_serialized = populated_buf.get_data_at(0);
+        ASSERT_EQ(populated_serialized.size, kSingleBucketSerializedSize);
+        VectorBufferReader populated_reader(populated_serialized);
+        double offset = 0.0;
+        double interval = 0.0;
+        double lower = 0.0;
+        double upper = 0.0;
+        size_t bucket_size = 0;
+        int32_t key = 0;
+        size_t count = 0;
+        populated_reader.read_binary(offset);
+        populated_reader.read_binary(interval);
+        populated_reader.read_binary(lower);
+        populated_reader.read_binary(upper);
+        populated_reader.read_binary(bucket_size);
+        populated_reader.read_binary(key);
+        populated_reader.read_binary(count);
+
+        EXPECT_DOUBLE_EQ(offset, 2.5);
+        EXPECT_DOUBLE_EQ(interval, 10.0);
+        EXPECT_DOUBLE_EQ(lower, 1.5);
+        EXPECT_DOUBLE_EQ(upper, 99.5);
+        EXPECT_EQ(bucket_size, 1u);
+        EXPECT_EQ(key, 3);
+        EXPECT_EQ(count, 7u);
+    }
+
+    agg_function->reset(place);
+    ASSERT_NO_FATAL_FAILURE(assert_zero_serialized(place));
 }
 
 } // namespace doris

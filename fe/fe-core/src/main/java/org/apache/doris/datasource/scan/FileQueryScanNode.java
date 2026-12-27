@@ -80,12 +80,16 @@ import lombok.Getter;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
+import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -351,8 +355,15 @@ public abstract class FileQueryScanNode extends FileScanNode {
         return params;
     }
 
+    /** Finalizes connector bindings after query-wide FILE resource IDs have been assigned. */
+    public void prepareBlobReadResources() {
+    }
+
     // Set some parameters of scan to support different types of file data sources
     protected void setScanParams(TFileRangeDesc rangeDesc, Split split) {
+    }
+
+    protected void prepareScanRangeParams(Map<String, String> locationProperties) throws UserException {
     }
 
     @Override
@@ -402,6 +413,12 @@ public abstract class FileQueryScanNode extends FileScanNode {
         // for JNI, only need to set properties
         if (fileFormatType == TFileFormatType.FORMAT_JNI) {
             params.setProperties(locationProperties);
+        }
+
+        // Connector metadata must be final before batch producers or eager split planning see it.
+        prepareScanRangeParams(locationProperties);
+        if (params.isSetProperties()) {
+            setStoragePropertiesIfNecessary(locationProperties);
         }
 
         int numBackends = backendPolicy.numBackends();
@@ -471,7 +488,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 scanBackendIds.add(backend.getId());
             }
         } else {
-            List<Split> inputSplits = getSplits(numBackends);
+            List<Split> inputSplits = splitForBackendParallelism(getSplits(numBackends), numBackends);
             if (ConnectContext.get().getExecutor() != null) {
                 ConnectContext.get().getExecutor().getSummaryProfile().setGetSplitsFinishTime();
             }
@@ -532,6 +549,8 @@ public abstract class FileQueryScanNode extends FileScanNode {
         // override it with the actual format carried by an individual split.
         rangeDesc.setFormatType(params.getFormatType());
         setScanParams(rangeDesc, fileSplit);
+        setTargetSplitSize(rangeDesc, sessionVariable,
+                !wouldRunSerialOnBe() && supportsBeSplitRefinement(fileSplit));
         rangeDesc.setFileCacheAdmission(admissionResult);
 
         curLocations.getScanRange().getExtScanRange().getFileScanRange().addToRanges(rangeDesc);
@@ -541,6 +560,138 @@ public abstract class FileQueryScanNode extends FileScanNode {
         location.setServer(new TNetworkAddress(backend.getHost(), backend.getBePort()));
         curLocations.addToLocations(location);
         return curLocations;
+    }
+
+    protected boolean supportsBeSplitRefinement(FileSplit split) {
+        return true;
+    }
+
+    protected boolean supportsFeSplitRefinement(FileSplit split) {
+        return isColumnarFormat(params.getFormatType()) && supportsBeSplitRefinement(split);
+    }
+
+    List<Split> splitForBackendParallelism(List<Split> splits, int numBackends) throws UserException {
+        int desiredSplits = sessionVariable.getMaxFileSplitNum() > 0
+                ? Math.min(numBackends, sessionVariable.getMaxFileSplitNum()) : numBackends;
+        if (splits.size() >= desiredSplits || coarseSplitSizeForBeRefinement() <= 0
+                || isTableLevelCountStarPushdown()) {
+            return splits;
+        }
+
+        // BE physical children stay on their source BE. Retain a bounded number of FE ranges
+        // for cross-BE placement without listing files again or making already ample plans finer.
+        PriorityQueue<FileSplit> candidates = new PriorityQueue<>(
+                Comparator.comparingLong(FileSplit::getLength).reversed());
+        List<Split> result = new ArrayList<>();
+        for (Split split : splits) {
+            FileSplit fileSplit = (FileSplit) split;
+            if (supportsFeSplitRefinement(fileSplit) && getFileCompressType(fileSplit) == TFileCompressType.PLAIN) {
+                candidates.add(fileSplit);
+            } else {
+                result.add(split);
+            }
+        }
+        while (!candidates.isEmpty() && result.size() + candidates.size() < desiredSplits) {
+            FileSplit largest = candidates.poll();
+            long half = largest.getLength() / 2;
+            // Avoid replacing one coarse range with tiny FE tasks merely to reach every BE.
+            if (half < sessionVariable.getFileSplitSizeOnBe()) {
+                result.add(largest);
+                break;
+            }
+            candidates.add(largest.withRange(largest.getStart(), half));
+            candidates.add(largest.withRange(largest.getStart() + half, largest.getLength() - half));
+        }
+        result.addAll(candidates);
+        return result;
+    }
+
+    protected long coarseSplitSizeForBeRefinement() {
+        return isCoarseSplitPlanningEnabled(sessionVariable) && !wouldRunSerialOnBe()
+                ? sessionVariable.getFileSplitSizeOnFe() : -1;
+    }
+
+    protected long selectFeSplitSizeForBe(long fallbackSize, TFileFormatType format, boolean supportsBeSplit) {
+        long coarseSize = coarseSplitSizeForBeRefinement();
+        return supportsBeSplit && isColumnarFormat(format) && coarseSize > 0 ? coarseSize : fallbackSize;
+    }
+
+    static void setTargetSplitSize(TFileRangeDesc rangeDesc, SessionVariable sessionVariable) {
+        setTargetSplitSize(rangeDesc, sessionVariable, true);
+    }
+
+    private static void setTargetSplitSize(TFileRangeDesc rangeDesc, SessionVariable sessionVariable,
+            boolean supportsBeSplit) {
+        if (supportsBeSplit && canSetBeSplitTarget(rangeDesc, sessionVariable)) {
+            rangeDesc.setTargetSplitSize(sessionVariable.getFileSplitSizeOnBe());
+        }
+    }
+
+    private boolean wouldRunSerialOnBe() {
+        // Match BE ScanLocalState's external small-LIMIT rule before enlarging FE ranges.
+        return sessionVariable.enableAdaptivePipelineTaskSerialReadOnLimit && conjuncts.isEmpty()
+                && getLimit() > 0 && getLimit() <= sessionVariable.adaptivePipelineTaskSerialReadOnLimit;
+    }
+
+    static boolean canSetBeSplitTarget(TFileRangeDesc rangeDesc, SessionVariable sessionVariable) {
+        if (!isCoarseSplitPlanningEnabled(sessionVariable) || !rangeDesc.isSetFormatType()
+                || !isColumnarFormat(rangeDesc.getFormatType())) {
+            return false;
+        }
+        return !rangeDesc.isSetTableFormatParams() || !rangeDesc.getTableFormatParams().isSetTableLevelRowCount()
+                || rangeDesc.getTableFormatParams().getTableLevelRowCount() < 0;
+    }
+
+    // These FE planning gates do not authorize BE refinement: an omitted target only disables coalescing.
+    private static boolean isCoarseSplitPlanningEnabled(SessionVariable sessionVariable) {
+        // enable_file_scanner_v2 is a deprecated compatibility variable; all file scans use V2.
+        return sessionVariable.maxFileScannersConcurrency != 1 && sessionVariable.getFileSplitSizeOnFe() > 0
+                && sessionVariable.getFileSplitSizeOnBe() > 0;
+    }
+
+    private static boolean isColumnarFormat(TFileFormatType format) {
+        // Protected markers retain the physical row groups/stripes needed by BE coalescing.
+        return format == TFileFormatType.FORMAT_PARQUET || format == TFileFormatType.FORMAT_PARQUET_PME
+                || format == TFileFormatType.FORMAT_ORC || format == TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES;
+    }
+
+    protected void prepareNativeFileSystemParams(Map<String, String> locationProperties) {
+        // Native connector tables can mix HDFS and object-store partitions. The scan params are
+        // serialized once, before a later batch can reveal the other transport.
+        // The connector flattens both transports into one map. HDFS forwards unknown keys
+        // to Hadoop. Hive can also supply raw provider aliases alongside canonical AWS keys.
+        // Keep native gs.* separate from Hadoop fs.gs.* and retain both OSS-HDFS namespaces.
+        Map<String, String> hdfsProperties = new HashMap<>();
+        locationProperties.forEach((key, value) -> {
+            String name = key.toLowerCase(Locale.ROOT);
+            if (!name.startsWith("aws_") && !name.startsWith("s3.") && !name.startsWith("fs.s3a.")
+                    && !name.startsWith("s3a.") && !name.startsWith("cos.") && !name.startsWith("obs.")
+                    && !name.startsWith("gs.")
+                    && (!name.startsWith("oss.") || name.startsWith("oss.hdfs."))
+                    && !name.startsWith("fs.s3.") && !name.startsWith("fs.s3n.")
+                    && !name.equals("use_path_style") && !name.equals("provider")) {
+                hdfsProperties.put(key, value);
+            }
+        });
+        params.setHdfsParams(HdfsResource.generateHdfsParam(hdfsProperties));
+        setStoragePropertiesIfNecessary(locationProperties);
+    }
+
+    private boolean storagePropertiesInitialized;
+
+    private void setStoragePropertiesIfNecessary(Map<String, String> locationProperties) {
+        synchronized (params) {
+            if (!storagePropertiesInitialized) {
+                // Producers may discover object-store ranges after HDFS ranges. Merge storage
+                // settings once without replacing the connector metadata published before them.
+                Map<String, String> properties = new HashMap<>(locationProperties);
+                if (params.isSetProperties()) {
+                    properties.putAll(params.getProperties());
+                }
+                params.setProperties(properties);
+                storagePropertiesInitialized = true;
+            }
+        }
     }
 
     private void setLocationPropertiesIfNecessary(Backend selectedBackend, TFileType locationType,
@@ -553,7 +704,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
             }
 
             if (locationType == TFileType.FILE_BROKER) {
-                params.setProperties(locationProperties);
+                setStoragePropertiesIfNecessary(locationProperties);
 
                 if (!params.isSetBrokerAddresses()) {
                     List<FsBroker> brokers;
@@ -576,10 +727,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
                     }
                 }
             }
-        } else if ((locationType == TFileType.FILE_S3 || locationType == TFileType.FILE_LOCAL
-                || locationType == TFileType.FILE_HTTP)
-                && !params.isSetProperties()) {
-            params.setProperties(locationProperties);
+        } else if (locationType == TFileType.FILE_S3 || locationType == TFileType.FILE_LOCAL
+                || locationType == TFileType.FILE_HTTP) {
+            setStoragePropertiesIfNecessary(locationProperties);
         }
 
         if (!params.isSetFileType()) {

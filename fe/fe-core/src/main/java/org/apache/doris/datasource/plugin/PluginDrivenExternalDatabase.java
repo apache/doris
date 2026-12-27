@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.plugin;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorDatabaseMetadata;
@@ -25,6 +26,10 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.qe.ConnectContext;
+
+import java.util.function.Function;
 
 /**
  * Generic {@link ExternalDatabase} for plugin-driven catalogs.
@@ -42,6 +47,40 @@ public class PluginDrivenExternalDatabase extends ExternalDatabase<PluginDrivenE
     public PluginDrivenExternalDatabase(ExternalCatalog extCatalog, long id,
             String name, String remoteName) {
         super(extCatalog, id, name, remoteName);
+    }
+
+    /**
+     * Reports a missing table, first letting a catalog that reads views through SUPPORTS_VIEW_METADATA explain the
+     * miss (for example a Hive view its settings hide). Only this path, where a miss is an error, asks the connector:
+     * {@link #getTableNullable} answers null without it, so existence checks (CREATE TABLE, DROP IF EXISTS) and the
+     * first lookup of a system table such as {@code t$snapshots} make no extra metastore call.
+     */
+    @Override
+    public <E extends Exception> PluginDrivenExternalTable getTableOrException(String tableName,
+            Function<String, E> e) throws E {
+        PluginDrivenExternalTable table = getTableNullable(tableName);
+        if (table != null) {
+            return table;
+        }
+        explainLookupMiss(tableName);
+        throw e.apply(tableName);
+    }
+
+    // The connector explains a miss only to a caller who may see the name; others get the plain error, as before.
+    private void explainLookupMiss(String tableName) {
+        ConnectContext context = ConnectContext.get();
+        if (!(extCatalog instanceof PluginDrivenExternalCatalog catalog)
+                || !catalog.hasConnectorCapability(ConnectorCapability.SUPPORTS_VIEW_METADATA) || context == null
+                || !Env.getCurrentEnv().getAccessManager()
+                        .checkTblPriv(context, catalog.getName(), getFullName(), tableName, PrivPredicate.SHOW)) {
+            return;
+        }
+        ConnectorSession session = catalog.buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, catalog.getConnector());
+        PluginDrivenExternalTable.withPluginContextClassLoader(metadata, () -> {
+            metadata.checkViewLookupMiss(session, getRemoteName(), tableName);
+            return null;
+        });
     }
 
     @Override

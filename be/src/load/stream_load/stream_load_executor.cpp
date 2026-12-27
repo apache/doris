@@ -41,6 +41,7 @@
 #include "common/metrics/doris_metrics.h"
 #include "common/status.h"
 #include "common/utils.h"
+#include "cpp/sync_point.h"
 #include "load/message_body_sink.h"
 #include "load/stream_load/new_load_stream_mgr.h"
 #include "load/stream_load/stream_load_context.h"
@@ -173,7 +174,7 @@ Status StreamLoadExecutor::execute_plan_fragment(
 
         if (ctx->need_commit_self && ctx->body_sink != nullptr) {
             if (ctx->body_sink->cancelled() || !status->ok()) {
-                ctx->status = *status;
+                ctx->status.update(*status);
                 this->rollback_txn(ctx.get());
             } else {
                 static_cast<void>(this->commit_txn(ctx.get()));
@@ -293,7 +294,7 @@ Status StreamLoadExecutor::pre_commit_txn(StreamLoadContext* ctx) {
         if (status.is<PUBLISH_TIMEOUT>()) {
             ctx->need_rollback = false;
         }
-        ctx->status = status;
+        ctx->status.update(status);
         return status;
     }
     // precommit success, set need_rollback to false
@@ -380,13 +381,14 @@ Status StreamLoadExecutor::commit_txn(StreamLoadContext* ctx) {
     // Return if this transaction is committed successful; otherwise, we need try
     // to
     // rollback this transaction
+    TEST_SYNC_POINT_CALLBACK("StreamLoadExecutor::commit_txn::result", &result);
     Status status(Status::create(result.status));
     if (!status.ok()) {
         LOG(WARNING) << "commit transaction failed, errmsg=" << status << ", " << ctx->brief();
         if (status.is<PUBLISH_TIMEOUT>()) {
             ctx->need_rollback = false;
         }
-        ctx->status = status;
+        ctx->status.update(status);
         return status;
     }
     // commit success, set need_rollback to false
@@ -405,7 +407,7 @@ void StreamLoadExecutor::rollback_txn(StreamLoadContext* ctx) {
     }
     request.__set_tbl(ctx->table);
     request.__set_txnId(ctx->txn_id);
-    request.__set_reason(ctx->status.to_string());
+    request.__set_reason(ctx->status.status().to_string());
     request.__set_tbls(ctx->table_list);
     request.__set_label(ctx->label);
 

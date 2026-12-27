@@ -36,7 +36,7 @@ suite("test_cloud_mow_delete_bitmap_lock_case", "nonConcurrent") {
         for (String id in backendId_to_backendIP.keySet()) {
             def beIp = backendId_to_backendIP.get(id)
             def bePort = backendId_to_backendHttpPort.get(id)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
+            def (code, out, err) = update_be_config(beIp, bePort, paramName, paramValue)
             assertTrue(out.contains("OK"))
         }
     }
@@ -53,7 +53,7 @@ suite("test_cloud_mow_delete_bitmap_lock_case", "nonConcurrent") {
                 continue
             }
             def original_value = savedParams.get(paramName)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, original_value))
+            def (code, out, err) = update_be_config(beIp, bePort, paramName, original_value)
             assertTrue(out.contains("OK"))
         }
     }
@@ -65,7 +65,7 @@ suite("test_cloud_mow_delete_bitmap_lock_case", "nonConcurrent") {
             def beIp = backendId_to_backendIP.get(id)
             def bePort = backendId_to_backendHttpPort.get(id)
             // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
+            def (code, out, err) = show_be_config(beIp, bePort, paramName)
             assertTrue(code == 0)
             assertTrue(out.contains(paramName))
             // parsing
@@ -148,23 +148,7 @@ suite("test_cloud_mow_delete_bitmap_lock_case", "nonConcurrent") {
     def getTabletStatus = { be_host, be_http_port, tablet_id ->
         boolean running = true
         Thread.sleep(1000)
-        StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/show?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
+        def (code, out) = be_show_tablet_status(be_host, be_http_port, tablet_id.toString())
         logger.info("Get tablet status:  =" + code + ", out=" + out)
         assertEquals(code, 0)
         def tabletStatus = parseJson(out.trim())
@@ -175,23 +159,7 @@ suite("test_cloud_mow_delete_bitmap_lock_case", "nonConcurrent") {
         boolean running = true
         do {
             Thread.sleep(100)
-            StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/run_status?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-            String command = sb.toString()
-            logger.info(command)
-            def process = command.execute()
-            def code = process.waitFor()
-            def out = process.getText()
+            def (code, out) = be_get_compaction_status(be_host, be_http_port, tablet_id.toString())
             logger.info("Get compaction status: code=" + code + ", out=" + out)
             assertEquals(code, 0)
             def compactionStatus = parseJson(out.trim())
@@ -737,7 +705,7 @@ suite("test_cloud_mow_delete_bitmap_lock_case", "nonConcurrent") {
                     }
                 }
                 def readTablet = {
-                    def (code, out, err) = curl('GET', tablet.CompactionStatus.toString(), null, 5, '', '', 1)
+                    def (code, out, err) = opsGet(tablet.CompactionStatus.toString(), 5, 1)
                     assertEquals(0, code, "cannot read tablet ${tabletId}")
                     parseJson(out)
                 }

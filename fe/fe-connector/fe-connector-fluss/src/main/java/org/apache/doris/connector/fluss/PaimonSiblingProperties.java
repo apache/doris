@@ -119,6 +119,11 @@ final class PaimonSiblingProperties {
         }
         Map<String, String> lakeOptions = new LinkedHashMap<>(clusterLakeOptions);
         lakeOptions.putAll(catalogLakeOverrides);
+        // The gateway owns the sibling flavor; an overlay must not enable an unsupported JDBC loader.
+        if (lakeOptions.containsKey(PAIMON_CATALOG_TYPE)) {
+            throw new DorisConnectorException("Lake option '" + PAIMON_CATALOG_TYPE
+                    + "' is reserved; configure the lake metastore through '" + FLUSS_METASTORE + "'");
+        }
         String catalogType = dorisCatalogType(lakeOptions.remove(FLUSS_METASTORE));
 
         String warehouse = lakeOptions.remove(WAREHOUSE);

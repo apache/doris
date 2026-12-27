@@ -346,8 +346,11 @@ public:
                         res &= *index_result;
                     }
 
-                    if (res.get_data_bitmap()->isEmpty()) {
-                        break; // Early exit if result is empty
+                    // Stop only once every row is FALSE. A NULL row can still become FALSE in a
+                    // later branch: NULL AND FALSE is FALSE, so NOT (NULL AND FALSE) keeps it.
+                    if (res.get_data_bitmap()->isEmpty() &&
+                        (res.get_null_bitmap() == nullptr || res.get_null_bitmap()->isEmpty())) {
+                        break;
                     }
                 } else {
                     all_pass = false;
@@ -475,11 +478,11 @@ public:
             MutableColumnPtr mutable_result_column;
             uint8_t* __restrict result_data_column = nullptr;
             const uint8_t* __restrict other_data_column = rhs_data_column;
-            if (lhs_column->use_count() == 1) {
+            if (lhs_column->is_exclusive()) {
                 mutable_result_column = IColumn::mutate(std::move(lhs_column));
                 result_data_column =
                         assert_cast<ColumnUInt8*>(mutable_result_column.get())->get_data().data();
-            } else if (rhs_column->use_count() == 1) {
+            } else if (rhs_column->is_exclusive()) {
                 mutable_result_column = IColumn::mutate(std::move(rhs_column));
                 result_data_column =
                         assert_cast<ColumnUInt8*>(mutable_result_column.get())->get_data().data();

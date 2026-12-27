@@ -33,6 +33,7 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.metric.MetricRepo;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.system.Backend;
 import org.apache.doris.system.SystemInfoService;
 
@@ -256,6 +257,59 @@ public class CloudTabletRebalancerTest {
 
         int expectedHashCode = 31 * (31 + Long.hashCode(tabletId)) + clusterId.hashCode();
         Assertions.assertEquals(expectedHashCode, infightTablet.hashCode());
+    }
+
+    @Test
+    public void testMissingBackendCleanupPreservesSameTabletInOtherCluster() throws Exception {
+        CloudSystemInfoService systemInfoService = Mockito.mock(CloudSystemInfoService.class);
+        Backend recentlyDeadBackend = Mockito.mock(Backend.class);
+        Mockito.when(systemInfoService.getComputeGroupById(Mockito.anyString())).thenReturn(null);
+        Mockito.when(systemInfoService.getBackend(10L)).thenReturn(null);
+        Mockito.when(systemInfoService.getBackend(20L)).thenReturn(recentlyDeadBackend);
+        Mockito.when(recentlyDeadBackend.isAlive()).thenReturn(false);
+        Mockito.when(recentlyDeadBackend.getLastUpdateMs()).thenReturn(System.currentTimeMillis());
+
+        TestRebalancer rebalancer = new TestRebalancer(systemInfoService);
+        setField(rebalancer, "clusterToBes", Collections.emptyMap());
+        setField(rebalancer, "globalBalanceTypeEnum", BalanceTypeEnum.ASYNC_WARMUP);
+        Class<?> tabletClass = Arrays.stream(CloudTabletRebalancer.class.getDeclaredClasses())
+                .filter(nestedClass -> nestedClass.getSimpleName().equals("InfightTablet"))
+                .findFirst().orElseThrow();
+        Constructor<?> tabletConstructor = tabletClass.getDeclaredConstructor(long.class, String.class);
+        tabletConstructor.setAccessible(true);
+        Class<?> taskClass = Arrays.stream(CloudTabletRebalancer.class.getDeclaredClasses())
+                .filter(nestedClass -> nestedClass.getSimpleName().equals("InfightTask"))
+                .findFirst().orElseThrow();
+        Constructor<?> taskConstructor = taskClass.getDeclaredConstructor(CloudTabletRebalancer.class);
+        taskConstructor.setAccessible(true);
+        Object missingClusterKey = tabletConstructor.newInstance(50_001L, "missing-cluster");
+        Object existingClusterKey = tabletConstructor.newInstance(50_001L, "existing-cluster");
+        Object missingBackendTask = taskConstructor.newInstance(rebalancer);
+        Object existingBackendTask = taskConstructor.newInstance(rebalancer);
+        Field destBeField = taskClass.getDeclaredField("destBe");
+        destBeField.setAccessible(true);
+        destBeField.setLong(missingBackendTask, 10L);
+        destBeField.setLong(existingBackendTask, 20L);
+        Field tabletIdField = taskClass.getDeclaredField("pickedTabletId");
+        tabletIdField.setAccessible(true);
+        tabletIdField.set(missingBackendTask, 50_001L);
+        tabletIdField.set(existingBackendTask, 50_001L);
+        Map<Object, Object> inflightTasks = new ConcurrentHashMap<>();
+        inflightTasks.put(missingClusterKey, missingBackendTask);
+        inflightTasks.put(existingClusterKey, existingBackendTask);
+        setField(rebalancer, "tabletToInfightTask", inflightTasks);
+
+        Env env = Mockito.mock(Env.class);
+        EditLog editLog = Mockito.mock(EditLog.class);
+        Mockito.when(env.getEditLog()).thenReturn(editLog);
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+
+            rebalancer.checkInflightWarmUpCacheAsync();
+        }
+
+        Assertions.assertFalse(inflightTasks.containsKey(missingClusterKey));
+        Assertions.assertTrue(inflightTasks.containsKey(existingClusterKey));
     }
 
     @Test

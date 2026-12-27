@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-#include "cpp/obj-client/auth/gcp/gcp_token_provider.h"
+#include "cpp/obj-storage/auth/gcp/gcp_token_provider.h"
 
 #include <gtest/gtest.h>
 #include <openssl/evp.h>
@@ -43,6 +43,7 @@
 #include "service/http/http_headers.h"
 #include "service/http/http_request.h"
 #include "service/http/http_status.h"
+#include "testutil/scoped_temp_dir.h"
 
 namespace doris {
 namespace {
@@ -70,14 +71,16 @@ public:
 
 class GcpTokenProviderTest : public testing::Test {
 protected:
+    doris::test::ScopedTempDirectory scoped_temp_dir_ {"gcp_token_provider"};
+
     void SetUp() override {
         for (size_t i = 0; i < ENV_NAMES.size(); ++i) {
             const char* value = std::getenv(ENV_NAMES[i]);
             saved_env[i] = value == nullptr ? std::nullopt : std::optional<std::string>(value);
             unsetenv(ENV_NAMES[i]);
         }
-        char path[] = "/tmp/doris_gcp_adc_XXXXXX";
-        int fd = mkstemp(path);
+        std::string path = (scoped_temp_dir_.path() / "adc_XXXXXX").string();
+        int fd = mkstemp(path.data());
         ASSERT_GE(fd, 0);
         close(fd);
         adc_path = path;
@@ -167,9 +170,18 @@ protected:
         EXPECT_EQ(std::string(payload["aud"].GetString()), token_uri);
     }
 
-    static constexpr std::array<const char*, 3> ENV_NAMES {
-            "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GCLOUD_ADC_PATH_OVERRIDE",
-            "GOOGLE_CLOUD_CPP_EXPERIMENTAL_DISABLE_SELF_SIGNED_JWT"};
+    static constexpr std::array<const char*, 11> ENV_NAMES {
+            "GOOGLE_APPLICATION_CREDENTIALS",
+            "GOOGLE_GCLOUD_ADC_PATH_OVERRIDE",
+            "GOOGLE_CLOUD_CPP_EXPERIMENTAL_DISABLE_SELF_SIGNED_JWT",
+            "http_proxy",
+            "HTTP_PROXY",
+            "https_proxy",
+            "HTTPS_PROXY",
+            "all_proxy",
+            "ALL_PROXY",
+            "no_proxy",
+            "NO_PROXY"};
     std::array<std::optional<std::string>, ENV_NAMES.size()> saved_env;
     std::string adc_path;
     std::string private_key;

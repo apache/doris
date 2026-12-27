@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#pragma once
+
 #include <gen_cpp/DataSinks_types.h>
 #include <gen_cpp/Descriptors_types.h>
 #include <gmock/gmock-actions.h>
@@ -33,6 +35,8 @@
 #include "exec/spill/spill_file_manager.h"
 #include "runtime/runtime_profile.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -81,13 +85,13 @@ class SpillableDebugPointHelper {
 public:
     SpillableDebugPointHelper(const std::string name)
             : _enable_debug_points(config::enable_debug_points), _debug_point_name(name) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->add(name);
     }
 
     ~SpillableDebugPointHelper() {
         DebugPoints::instance()->remove(_debug_point_name);
-        config::enable_debug_points = _enable_debug_points;
+        test::set_config(config::enable_debug_points, _enable_debug_points);
     }
 
 private:
@@ -114,5 +118,10 @@ public:
     std::shared_ptr<PipelineTask> pipeline_task;
     DescriptorTbl* desc_tbl;
     static constexpr uint32_t TEST_PARTITION_COUNT = 8;
+
+private:
+    test::ScopedTempDirectory _spill_dir {"spillable_operator"};
+    std::unique_ptr<SpillFileManager> _spill_file_manager;
+    SpillFileManager* _previous_spill_file_manager = nullptr;
 };
 } // namespace doris

@@ -8,6 +8,7 @@
 #include <glog/logging.h>
 
 #include <cstdint>
+#include <functional>
 #include <iostream>
 #include <memory>
 #include <string>
@@ -135,6 +136,7 @@ namespace ErrorCode {
     E(WORKLOAD_GROUP_MEMORY_EXCEEDED, -258, false);          \
     E(PROCESS_MEMORY_EXCEEDED, -259, false);                 \
     E(INVALID_INPUT_SYNTAX, -260, false);                    \
+    E(SPLIT_PRUNED, -261, false);                            \
     E(CE_CMD_PARAMS_ERROR, -300, true);                      \
     E(CE_BUFFER_TOO_SMALL, -301, true);                      \
     E(CE_CMD_NOT_VALID, -302, true);                         \
@@ -453,6 +455,13 @@ public:
 
     static Status OK() { return {}; }
 
+    // Pruning is a normal prepare_split outcome. Propagate it without allocating an error message.
+    static Status SplitPruned() {
+        Status status;
+        status._code = ErrorCode::SPLIT_PRUNED;
+        return status;
+    }
+
     template <bool stacktrace = true, typename... Args>
     static Status FatalError(std::string_view msg, Args&&... args) {
 #ifndef NDEBUG
@@ -562,8 +571,6 @@ public:
 
     std::string_view msg() const { return _err_msg ? _err_msg->_msg : std::string_view(""); }
 
-    std::pair<int, std::string> retrieve_error_msg() { return {_code, std::move(_err_msg->_msg)}; }
-
 private:
     int _code;
     struct ErrMsg {
@@ -601,14 +608,29 @@ public:
         return true;
     }
 
+    // Check condition(current, incoming) and replace the full status under the same lock.
+    // Unlike update(), this permits replacing an error with another error or OK, e.g.
+    // a successful compaction clears the previous memory-limit error.
+    // The condition must not call methods that lock this AtomicStatus or retain its arguments.
+    bool update_if(const Status& new_status,
+                   const std::function<bool(const Status&, const Status&)>& condition) {
+        std::lock_guard lock(mutex_);
+        if (!condition(error_st_, new_status)) {
+            return false;
+        }
+        error_st_ = new_status;
+        error_code_.store(static_cast<int16_t>(new_status.code()), std::memory_order_release);
+        return true;
+    }
+
     void reset() {
         std::lock_guard l(mutex_);
         error_st_ = Status::OK();
         error_code_ = 0;
     }
 
-    // will copy a new status object to avoid concurrency
-    // This stauts could only be called when ok==false
+    // Return a synchronized snapshot, including OK. If update_if() or reset() can run
+    // concurrently, an earlier ok() check does not guarantee this snapshot's error code.
     Status status() const {
         std::lock_guard l(mutex_);
         return error_st_;

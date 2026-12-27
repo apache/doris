@@ -21,9 +21,12 @@
 #include <gtest/gtest.h>
 
 #include <chrono>
+#include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "common/config.h"
@@ -50,6 +53,8 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "testutil/variant_util.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -58,26 +63,18 @@
 namespace doris {
 using namespace ErrorCode;
 
-static const uint32_t MAX_PATH_LEN = 1024;
 static StorageEngine* l_engine = nullptr;
 static const std::string lTestDir = "./data_test/data/segcompaction_test";
 constexpr static std::string_view tmp_dir = "./data_test/tmp";
 
 class SegCompactionTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 public:
     SegCompactionTest() = default;
 
     void SetUp() {
-        config::enable_segcompaction = true;
-        config::tablet_map_shard_size = 1;
-        config::txn_map_shard_size = 1;
-        config::txn_shard_size = 1;
-        config::inverted_index_fd_number_limit_percent = 0;
-
-        char buffer[MAX_PATH_LEN];
-        EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
-        config::storage_root_path = std::string(buffer) + "/data_test";
-
         auto st = io::global_local_filesystem()->delete_directory(config::storage_root_path);
         ASSERT_TRUE(st.ok()) << st;
         st = io::global_local_filesystem()->create_directory(config::storage_root_path);
@@ -92,7 +89,7 @@ public:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // use memory limit
         int64_t inverted_index_cache_limit = 0;
@@ -130,11 +127,10 @@ public:
         sync_point->disable_processing();
         sync_point->clear_all_call_backs();
         sync_point->clear_trace();
-        config::enable_segcompaction = false;
         ExecEnv* exec_env = doris::ExecEnv::GetInstance();
         l_engine = nullptr;
         exec_env->set_storage_engine(nullptr);
-        exec_env->set_inverted_index_searcher_cache(nullptr);
+        exec_env->set_inverted_index_searcher_cache(_previous_searcher_cache);
     }
 
 protected:
@@ -252,13 +248,9 @@ protected:
             (*properties)[INVERTED_INDEX_PARSER_KEY] = INVERTED_INDEX_PARSER_UNICODE;
         }
     }
-    // use different id to avoid conflict
-    void create_rowset_writer_context(int64_t id, TabletSchemaSPtr tablet_schema,
+    void create_rowset_writer_context(TabletSchemaSPtr tablet_schema,
                                       RowsetWriterContext* rowset_writer_context) {
-        RowsetId rowset_id;
-        rowset_id.init(id);
-        // rowset_writer_context->data_dir = _data_dir.get();
-        rowset_writer_context->rowset_id = rowset_id;
+        rowset_writer_context->rowset_id = l_engine->next_rowset_id();
         rowset_writer_context->tablet_id = 12345;
         rowset_writer_context->tablet_schema_hash = 1111;
         rowset_writer_context->partition_id = 10;
@@ -351,16 +343,17 @@ protected:
         return tablet_schema;
     }
 
-    // `wait_for_segcompaction` sleeps between flushes so the async worker gets to start:
+    // `wait_for_segcompaction` lets the async worker finish before the next flush:
     // BetaRowsetWriter::_close_file_writers cancels a task that has not started yet, which would
     // leave a rowset uncompacted for timing reasons rather than for the reason under test.
-    void write_variant_rowset(int64_t id, const TabletSchemaSPtr& tablet_schema,
-                              bool wait_for_segcompaction, RowsetSharedPtr* rowset) {
+    void write_variant_rowset(const TabletSchemaSPtr& tablet_schema, bool wait_for_segcompaction,
+                              RowsetSharedPtr* rowset) {
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(id, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         ASSERT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
 
         const bool with_variant =
                 tablet_schema->column(1).type() == FieldType::OLAP_FIELD_TYPE_VARIANT;
@@ -388,7 +381,7 @@ protected:
             ASSERT_TRUE(add_block_with_columns(rowset_writer.get(), &block, &columns).ok());
             ASSERT_TRUE(rowset_writer->flush().ok());
             if (wait_for_segcompaction) {
-                sleep(1);
+                ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
             }
         }
         ASSERT_EQ(Status::OK(), rowset_writer->build(*rowset));
@@ -406,8 +399,7 @@ protected:
         reader_context.read_schema = read_schema;
         ASSERT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         reader_context.stats = &_stats;
 
@@ -434,8 +426,20 @@ protected:
 
 private:
     std::unique_ptr<DataDir> _data_dir;
+    InvertedIndexSearcherCache* const _previous_searcher_cache =
+            ExecEnv::GetInstance()->get_inverted_index_searcher_cache();
     std::unique_ptr<InvertedIndexSearcherCache> _inverted_index_searcher_cache;
 };
+
+// The suite's storage engine lives in ./data_test.
+DORIS_TEST_SUITE_CONFIG(SegCompactionTest) {
+    config::enable_segcompaction = true;
+    config::tablet_map_shard_size = 1;
+    config::txn_map_shard_size = 1;
+    config::txn_shard_size = 1;
+    config::inverted_index_fd_number_limit_percent = 0;
+    config::storage_root_path = std::filesystem::current_path().string() + "/data_test";
+}
 
 // A segcompaction failure that is not one of the retryable ones (out of memory, reader or
 // writer init) terminates the write job, and build() must surface that instead of returning
@@ -446,23 +450,23 @@ private:
 // build() reports SEGCOMPACTION_FAILED rather than CHECK_LINES_ERROR because the worker
 // hands the writer a bare error code, losing the original status. That is existing
 // behavior; this test pins the failure reaching build(), not the code it arrives as.
-TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
+DORIS_TEST_CONFIG(SegCompactionTest, FatalSegcompactionFailsBuild) {
     config::segcompaction_candidate_max_rows = 10;
     config::segcompaction_batch_size = 2;
-
-    const auto origin_enable_debug_points = config::enable_debug_points;
     config::enable_debug_points = true;
+}
+
+TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
     DebugPoints::instance()->add("SegcompactionWorker._check_correctness_wrong_sum_src_row");
-    Defer defer([origin_enable_debug_points]() {
+    Defer defer([]() {
         DebugPoints::instance()->remove("SegcompactionWorker._check_correctness_wrong_sum_src_row");
-        config::enable_debug_points = origin_enable_debug_points;
     });
 
     auto tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, DUP_KEYS);
 
     RowsetWriterContext writer_context;
-    create_rowset_writer_context(10046, tablet_schema, &writer_context);
+    create_rowset_writer_context(tablet_schema, &writer_context);
     auto writer_result = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
     ASSERT_TRUE(writer_result.has_value()) << writer_result.error();
     auto rowset_writer = std::move(writer_result).value();
@@ -478,16 +482,27 @@ TEST_F(SegCompactionTest, FatalSegcompactionFailsBuild) {
         ASSERT_TRUE(rowset_writer->flush().ok());
     }
 
+    // build() cancels a segcompaction that has not started yet, and a cancelled one never hits
+    // the injected failure, so wait until the job has run and recorded it.
+    auto* beta_rowset_writer = dynamic_cast<BetaRowsetWriter*>(rowset_writer.get());
+    ASSERT_NE(beta_rowset_writer, nullptr);
+    for (int i = 0; i < 10000 && beta_rowset_writer->_segcompaction_status.load() == OK; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    ASSERT_NE(beta_rowset_writer->_segcompaction_status.load(), OK) << "segcompaction never ran";
+
     RowsetSharedPtr rowset;
-    // build() waits for the inflight segcompaction, so the failure is visible by the time it
-    // returns; no polling is needed.
     const auto status = rowset_writer->build(rowset);
     EXPECT_FALSE(status.ok()) << "expected the fatal segcompaction to fail the build";
     EXPECT_EQ(status.code(), SEGCOMPACTION_FAILED) << status;
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionThenRead) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    config::segcompaction_batch_size = 10;
+}
+
 TEST_F(SegCompactionTest, SegCompactionThenRead) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, DUP_KEYS);
@@ -495,16 +510,14 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
     RowsetSharedPtr rowset;
     const int num_segments = 15;
     const uint32_t rows_per_segment = 4096;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
-    config::segcompaction_batch_size = 10;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10047, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -526,25 +539,26 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("10047_0.dat");
-        ls.push_back("10047_1.dat");
-        ls.push_back("10047_2.dat");
-        ls.push_back("10047_3.dat");
-        ls.push_back("10047_4.dat");
-        ls.push_back("10047_5.dat");
-        ls.push_back("10047_6.dat");
-        ls.push_back("10047_0.idx");
-        ls.push_back("10047_1.idx");
-        ls.push_back("10047_2.idx");
-        ls.push_back("10047_3.idx");
-        ls.push_back("10047_4.idx");
-        ls.push_back("10047_5.idx");
-        ls.push_back("10047_6.idx");
+        ls.push_back(rowset_name + "_0.dat");
+        ls.push_back(rowset_name + "_1.dat");
+        ls.push_back(rowset_name + "_2.dat");
+        ls.push_back(rowset_name + "_3.dat");
+        ls.push_back(rowset_name + "_4.dat");
+        ls.push_back(rowset_name + "_5.dat");
+        ls.push_back(rowset_name + "_6.dat");
+        ls.push_back(rowset_name + "_0.idx");
+        ls.push_back(rowset_name + "_1.idx");
+        ls.push_back(rowset_name + "_2.idx");
+        ls.push_back(rowset_name + "_3.idx");
+        ls.push_back(rowset_name + "_4.idx");
+        ls.push_back(rowset_name + "_5.idx");
+        ls.push_back(rowset_name + "_6.idx");
         EXPECT_TRUE(check_dir(ls));
     }
 
@@ -559,8 +573,7 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         reader_context.stats = &_stats;
 
@@ -613,22 +626,26 @@ TEST_F(SegCompactionTest, SegCompactionThenRead) {
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    // Use the batch size assumed by this case's expected segment layout.
+    config::segcompaction_batch_size = 10;
+}
+
 TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, DUP_KEYS);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10048, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -724,7 +741,7 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
         num_segments = 1;
         rows_per_segment = 6400;
@@ -743,46 +760,50 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_ooooOOoOooooooooO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
         // ooooOOoOooooooooO
-        ls.push_back("10048_0.dat"); // oooo
-        ls.push_back("10048_1.dat"); // O
-        ls.push_back("10048_2.dat"); // O
-        ls.push_back("10048_3.dat"); // o
-        ls.push_back("10048_4.dat"); // O
-        ls.push_back("10048_5.dat"); // oooooooo
-        ls.push_back("10048_6.dat"); // O
-        ls.push_back("10048_0.idx"); // oooo
-        ls.push_back("10048_1.idx"); // O
-        ls.push_back("10048_2.idx"); // O
-        ls.push_back("10048_3.idx"); // o
-        ls.push_back("10048_4.idx"); // O
-        ls.push_back("10048_5.idx"); // oooooooo
-        ls.push_back("10048_6.idx"); // O
+        ls.push_back(rowset_name + "_0.dat"); // oooo
+        ls.push_back(rowset_name + "_1.dat"); // O
+        ls.push_back(rowset_name + "_2.dat"); // O
+        ls.push_back(rowset_name + "_3.dat"); // o
+        ls.push_back(rowset_name + "_4.dat"); // O
+        ls.push_back(rowset_name + "_5.dat"); // oooooooo
+        ls.push_back(rowset_name + "_6.dat"); // O
+        ls.push_back(rowset_name + "_0.idx"); // oooo
+        ls.push_back(rowset_name + "_1.idx"); // O
+        ls.push_back(rowset_name + "_2.idx"); // O
+        ls.push_back(rowset_name + "_3.idx"); // o
+        ls.push_back(rowset_name + "_4.idx"); // O
+        ls.push_back(rowset_name + "_5.idx"); // oooooooo
+        ls.push_back(rowset_name + "_6.idx"); // O
         EXPECT_TRUE(check_dir(ls));
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above
+    config::segcompaction_batch_size = 5;
+}
+
 TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, DUP_KEYS);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-    config::segcompaction_batch_size = 5;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10049, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         // for segment "i", row "rid"
@@ -878,42 +899,45 @@ TEST_F(SegCompactionTest, SegCompactionInterleaveWithBig_OoOoO) {
             EXPECT_TRUE(s.ok());
             s = rowset_writer->flush();
             EXPECT_EQ(Status::OK(), s);
-            sleep(1);
+            ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         }
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("10049_0.dat"); // O
-        ls.push_back("10049_1.dat"); // o
-        ls.push_back("10049_2.dat"); // O
-        ls.push_back("10049_3.dat"); // o
-        ls.push_back("10049_4.dat"); // O
-        ls.push_back("10049_0.idx"); // O
-        ls.push_back("10049_1.idx"); // o
-        ls.push_back("10049_2.idx"); // O
-        ls.push_back("10049_3.idx"); // o
-        ls.push_back("10049_4.idx"); // O
+        ls.push_back(rowset_name + "_0.dat"); // O
+        ls.push_back(rowset_name + "_1.dat"); // o
+        ls.push_back(rowset_name + "_2.dat"); // O
+        ls.push_back(rowset_name + "_3.dat"); // o
+        ls.push_back(rowset_name + "_4.dat"); // O
+        ls.push_back(rowset_name + "_0.idx"); // O
+        ls.push_back(rowset_name + "_1.idx"); // o
+        ls.push_back(rowset_name + "_2.idx"); // O
+        ls.push_back(rowset_name + "_3.idx"); // o
+        ls.push_back(rowset_name + "_4.idx"); // O
         EXPECT_TRUE(check_dir(ls));
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    config::segcompaction_batch_size = 3;
+}
+
 TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, UNIQUE_KEYS);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
-    config::segcompaction_batch_size = 3;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10051, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         uint32_t k1 = 0;
@@ -945,7 +969,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         // segment#1
         k1 = k2 = 2;
         k3 = 1;
@@ -969,7 +993,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#2
         k1 = k2 = 3;
@@ -994,7 +1018,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#3
         k1 = k2 = 4;
@@ -1019,7 +1043,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#4
         k1 = k2 = 25;
@@ -1032,7 +1056,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#5
         k1 = k2 = 26;
@@ -1045,18 +1069,19 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("10051_0.dat");
-        ls.push_back("10051_1.dat");
-        ls.push_back("10051_2.dat");
-        ls.push_back("10051_3.dat");
-        ls.push_back("10051_0.idx");
-        ls.push_back("10051_1.idx");
-        ls.push_back("10051_2.idx");
-        ls.push_back("10051_3.idx");
+        ls.push_back(rowset_name + "_0.dat");
+        ls.push_back(rowset_name + "_1.dat");
+        ls.push_back(rowset_name + "_2.dat");
+        ls.push_back(rowset_name + "_3.dat");
+        ls.push_back(rowset_name + "_0.idx");
+        ls.push_back(rowset_name + "_1.idx");
+        ls.push_back(rowset_name + "_2.idx");
+        ls.push_back(rowset_name + "_3.idx");
         EXPECT_TRUE(check_dir(ls));
     }
 
@@ -1071,8 +1096,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         reader_context.stats = &_stats;
         reader_context.is_unique = true;
@@ -1127,8 +1151,12 @@ TEST_F(SegCompactionTest, SegCompactionThenReadUniqueTableSmall) {
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, CreateSegCompactionWriter) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    config::segcompaction_batch_size = 3;
+}
+
 TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
-    config::enable_segcompaction = true;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     TabletSchemaPB schema_pb;
     schema_pb.set_keys_type(KeysType::DUP_KEYS);
@@ -1146,12 +1174,9 @@ TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
     tablet_schema.reset(new TabletSchema);
     tablet_schema->init_from_pb(schema_pb);
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-    // rows_per_segment
-    config::segcompaction_batch_size = 3;
     {
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10052, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
@@ -1168,23 +1193,25 @@ TEST_F(SegCompactionTest, CreateSegCompactionWriter) {
     }
 }
 
+DORIS_TEST_CONFIG(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
+    config::segcompaction_candidate_max_rows = 6000; // set threshold above rows_per_segment
+    config::segcompaction_batch_size = 3;
+}
+
 TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
-    config::enable_segcompaction = true;
     Status s;
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     create_tablet_schema(tablet_schema, AGG_KEYS);
 
     RowsetSharedPtr rowset;
-    config::segcompaction_candidate_max_rows = 6000; // set threshold above
-                                                     // rows_per_segment
-    config::segcompaction_batch_size = 3;
     { // write `num_segments * rows_per_segment` rows to rowset
         RowsetWriterContext writer_context;
-        create_rowset_writer_context(10052, tablet_schema, &writer_context);
+        create_rowset_writer_context(tablet_schema, &writer_context);
 
         auto res = RowsetFactory::create_rowset_writer(*l_engine, writer_context, false);
         EXPECT_TRUE(res.has_value()) << res.error();
         auto rowset_writer = std::move(res).value();
+        auto& beta_writer = static_cast<BetaRowsetWriter&>(*rowset_writer);
         EXPECT_EQ(Status::OK(), s);
 
         uint32_t k1 = 0;
@@ -1217,7 +1244,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
         // segment#1
         k1 = k2 = 2;
         k3 = 1;
@@ -1241,7 +1268,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#2
         k1 = k2 = 3;
@@ -1266,7 +1293,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#3
         k1 = k2 = 4;
@@ -1291,7 +1318,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#4
         k1 = k2 = 25;
@@ -1304,7 +1331,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         // segment#5
         k1 = k2 = 26;
@@ -1317,18 +1344,19 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         EXPECT_TRUE(s.ok());
         s = rowset_writer->flush();
         EXPECT_EQ(Status::OK(), s);
-        sleep(1);
+        ASSERT_EQ(Status::OK(), beta_writer._wait_flying_segcompaction());
 
         EXPECT_EQ(Status::OK(), rowset_writer->build(rowset));
+        const auto rowset_name = writer_context.rowset_id.to_string();
         std::vector<std::string> ls;
-        ls.push_back("10052_0.dat");
-        ls.push_back("10052_1.dat");
-        ls.push_back("10052_2.dat");
-        ls.push_back("10052_3.dat");
-        ls.push_back("10052_0.idx");
-        ls.push_back("10052_1.idx");
-        ls.push_back("10052_2.idx");
-        ls.push_back("10052_3.idx");
+        ls.push_back(rowset_name + "_0.dat");
+        ls.push_back(rowset_name + "_1.dat");
+        ls.push_back(rowset_name + "_2.dat");
+        ls.push_back(rowset_name + "_3.dat");
+        ls.push_back(rowset_name + "_0.idx");
+        ls.push_back(rowset_name + "_1.idx");
+        ls.push_back(rowset_name + "_2.idx");
+        ls.push_back(rowset_name + "_3.idx");
         EXPECT_TRUE(check_dir(ls));
     }
 
@@ -1343,8 +1371,7 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         reader_context.stats = &_stats;
         // reader_context.is_unique = true;
@@ -1404,18 +1431,11 @@ TEST_F(SegCompactionTest, SegCompactionThenReadAggTableSmall) {
 // as its schema has a variant column, so a variant rowset keeps every segment it flushed. The
 // variant-free rowset is the control: same rows, same thresholds, and that one does get merged.
 TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
-    const auto saved_candidate_max_rows = config::segcompaction_candidate_max_rows;
-    const auto saved_batch_size = config::segcompaction_batch_size;
-    Defer restore_config([&] {
-        config::segcompaction_candidate_max_rows = saved_candidate_max_rows;
-        config::segcompaction_batch_size = saved_batch_size;
-    });
-    config::enable_segcompaction = true;
-    config::segcompaction_candidate_max_rows = kVariantRowsPerSegment * 2;
-    config::segcompaction_batch_size = 5;
-
+    // Match the control's compaction threshold to the fixture's segment size.
+    test::set_config(config::segcompaction_candidate_max_rows, kVariantRowsPerSegment * 2);
+    test::set_config(config::segcompaction_batch_size, 5);
     RowsetSharedPtr plain_rowset;
-    ASSERT_NO_FATAL_FAILURE(write_variant_rowset(10060, create_variant_tablet_schema(false),
+    ASSERT_NO_FATAL_FAILURE(write_variant_rowset(create_variant_tablet_schema(false),
                                                  /*wait_for_segcompaction=*/true, &plain_rowset));
     ASSERT_NE(plain_rowset, nullptr);
     EXPECT_LT(plain_rowset->rowset_meta()->num_segments(), kVariantSegments);
@@ -1424,7 +1444,7 @@ TEST_F(SegCompactionTest, VariantRowsetIsNeverSegmentCompacted) {
     // No task is ever submitted for the variant rowset, so there is nothing to wait for.
     auto variant_schema = create_variant_tablet_schema(true);
     RowsetSharedPtr variant_rowset;
-    ASSERT_NO_FATAL_FAILURE(write_variant_rowset(10061, variant_schema,
+    ASSERT_NO_FATAL_FAILURE(write_variant_rowset(variant_schema,
                                                  /*wait_for_segcompaction=*/false,
                                                  &variant_rowset));
     ASSERT_NE(variant_rowset, nullptr);

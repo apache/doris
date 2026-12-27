@@ -235,20 +235,25 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
     @Override
     public Map<String, ConnectorColumnHandle> getColumnHandles(
             ConnectorSession session, ConnectorTableHandle handle) {
-        HudiTableHandle hudiHandle = (HudiTableHandle) handle;
-        ConnectorTableSchema schema = getTableSchema(session, handle);
-        List<String> partKeyNames = hudiHandle.getPartitionKeyNames();
+        return columnHandlesFromSchema((HudiTableHandle) handle, getTableSchema(session, handle));
+    }
 
+    @Override
+    public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorMvccSnapshot snapshot) {
+        // Renamed or retyped columns need the field IDs and names from the pinned schema.
+        return columnHandlesFromSchema((HudiTableHandle) handle, getTableSchema(session, handle, snapshot));
+    }
+
+    private static Map<String, ConnectorColumnHandle> columnHandlesFromSchema(
+            HudiTableHandle hudiHandle, ConnectorTableSchema schema) {
+        List<String> partitionKeys = hudiHandle.getPartitionKeyNames();
         Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>();
         for (ConnectorColumn col : schema.getColumns()) {
-            boolean isPartKey = partKeyNames != null
-                    && partKeyNames.contains(col.getName());
-            // Thread the Hudi InternalSchema field id (set by getSchemaFromMetaClient) onto the handle so
-            // schema-evolution reads match old files BY FIELD ID (HD-C4b). UNSET (-1) when unresolved -> the
-            // scan-level dict is gated OFF for the whole scan (per-file BY_NAME), not per-column.
-            handles.put(col.getName(),
-                    new HudiColumnHandle(col.getName(),
-                            col.getType().getTypeName(), isPartKey, col.getUniqueId()));
+            // An unresolved field ID keeps the entire scan on name-based matching.
+            handles.put(col.getName(), new HudiColumnHandle(
+                    col.getName(), col.getType().getTypeName(), partitionKeys.contains(col.getName()),
+                    col.getUniqueId()));
         }
         return handles;
     }
@@ -1374,7 +1379,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
             }
         } else if (expr instanceof ConnectorComparison) {
             ConnectorComparison cmp = (ConnectorComparison) expr;
-            if (cmp.getOperator() == ConnectorComparison.Operator.EQ) {
+            if (cmp.getOperator() == ConnectorComparison.Operator.EQ && isScalarLiteral(cmp.getRight())) {
                 String colName = extractColumnName(cmp.getLeft());
                 String value = extractLiteralValue(cmp.getRight());
                 if (colName != null && value != null && partKeySet.contains(colName)) {
@@ -1383,12 +1388,15 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
             }
         } else if (expr instanceof ConnectorIn) {
             ConnectorIn inExpr = (ConnectorIn) expr;
-            if (!inExpr.isNegated()) {
+            // Skipping an item that is not a partition value would narrow the list and drop the partitions
+            // that item matches, so an IN prunes only when every item is a scalar literal.
+            if (!inExpr.isNegated() && inExpr.getInList().stream().allMatch(HudiConnectorMetadata::isScalarLiteral)) {
                 String colName = extractColumnName(inExpr.getValue());
                 if (colName != null && partKeySet.contains(colName)) {
                     List<String> values = new ArrayList<>();
                     for (ConnectorExpression item : inExpr.getInList()) {
                         String val = extractLiteralValue(item);
+                        // A NULL item matches no partition.
                         if (val != null) {
                             values.add(val);
                         }
@@ -1407,12 +1415,29 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
             // TIMESTAMPTZ literals carry UTC fields across the SPI, but partition text is session-local.
             // String equality could discard matching partitions; leave instant comparisons to typed FE/BE
             // filtering. applyFilter retains the original expression as its remaining filter.
-            if ("TIMESTAMPTZ".equals(column.getType().getTypeName())) {
+            // UUID partition paths may use uppercase or compact text for the same typed value.
+            // Keep UUID comparisons in typed filtering rather than pruning by raw path spelling.
+            if ("TIMESTAMPTZ".equals(column.getType().getTypeName())
+                    || "UUID".equals(column.getType().getTypeName())) {
                 return null;
             }
             return column.getColumnName();
         }
         return null;
+    }
+
+    /**
+     * Whether {@code expr} is a literal that can stand for a partition value. A literal of type ARRAY, MAP or
+     * STRUCT arrives only as the operand of a CAST the engine stripped, as in {@code p = CAST([true] AS STRING)},
+     * and its value is not the text that cast yields (an ARRAY arrives as an element list), so it never prunes.
+     */
+    private static boolean isScalarLiteral(ConnectorExpression expr) {
+        if (!(expr instanceof ConnectorLiteral)) {
+            return false;
+        }
+        String typeName = ((ConnectorLiteral) expr).getType().getTypeName();
+        return !"ARRAY".equalsIgnoreCase(typeName) && !"MAP".equalsIgnoreCase(typeName)
+                && !"STRUCT".equalsIgnoreCase(typeName);
     }
 
     private String extractLiteralValue(ConnectorExpression expr) {

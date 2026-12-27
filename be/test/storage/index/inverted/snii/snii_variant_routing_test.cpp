@@ -36,6 +36,7 @@
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/tmp_file_dirs_util.h"
 #include "util/slice.h"
 
 namespace doris::segment_v2 {
@@ -61,9 +62,12 @@ protected:
         paths.emplace_back(kTmpRoot, 1024 * 1024);
         auto tmp_file_dirs = std::make_unique<TmpFileDirs>(paths);
         ASSERT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
-        // ExecEnv retains this owner process-wide, so its root outlives the suite.
+        _suite_tmp_file_dirs.install(std::move(tmp_file_dirs));
     }
+
+    static void TearDownTestSuite() { _suite_tmp_file_dirs.restore(); }
+
+    inline static test::ScopedTmpFileDirs _suite_tmp_file_dirs;
 
     void SetUp() override {
         auto fs = io::global_local_filesystem();
@@ -141,8 +145,9 @@ TEST_F(SniiVariantRoutingTest, StringAndNumericSubColumnsRouteAndCoexistInOneCon
     std::vector<const TabletIndex*> parent_indexes {&parent_index};
     TabletIndexes text_indexes;
     TabletIndexes numeric_indexes;
-    ASSERT_TRUE(variant_util::inherit_index(parent_indexes, text_indexes, text_column));
-    ASSERT_TRUE(variant_util::inherit_index(parent_indexes, numeric_indexes, numeric_column));
+    ASSERT_TRUE(variant_util::inherit_index(parent_indexes, text_indexes, text_column, false));
+    ASSERT_TRUE(
+            variant_util::inherit_index(parent_indexes, numeric_indexes, numeric_column, false));
     ASSERT_EQ(1u, text_indexes.size());
     ASSERT_EQ(1u, numeric_indexes.size());
     const TabletIndex* text_index = text_indexes[0].get();
@@ -209,12 +214,13 @@ TEST_F(SniiVariantRoutingTest, StringAndNumericSubColumnsRouteAndCoexistInOneCon
     ASSERT_TRUE((*text_reader)->lookup("alpha", &found, &entry, &frq_base, &prx_base).ok());
     EXPECT_TRUE(found);
 
-    auto numeric_reader = index_file_reader.open_snii_bkd_index(numeric_index, nullptr);
+    const auto num_rows = static_cast<uint32_t>(numeric_values.size());
+    auto numeric_reader = index_file_reader.open_snii_bkd_index(numeric_index, nullptr, num_rows);
     ASSERT_TRUE(numeric_reader.has_value()) << numeric_reader.error();
 
     // Cross-lookups under the WRONG kind must not accidentally succeed -- that would be exactly
     // the collision the suffix keying exists to prevent.
-    auto wrong_kind_blob = index_file_reader.open_snii_bkd_index(text_index, nullptr);
+    auto wrong_kind_blob = index_file_reader.open_snii_bkd_index(text_index, nullptr, num_rows);
     EXPECT_FALSE(wrong_kind_blob.has_value());
     auto wrong_kind_text = index_file_reader.open_snii_index(numeric_index);
     EXPECT_FALSE(wrong_kind_text.has_value());

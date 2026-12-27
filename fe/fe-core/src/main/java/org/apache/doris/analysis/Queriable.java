@@ -28,8 +28,6 @@ import java.util.List;
 public interface Queriable {
     boolean hasOutFileClause();
 
-    OutFileClause getOutFileClause();
-
     boolean isExplain();
 
     ExplainOptions getExplainOptions();

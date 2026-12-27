@@ -34,6 +34,8 @@ import java.util.List;
  *     already include views. A metastore listing that returns views alongside tables needs nothing here; a
  *     catalog that keeps views in a separate namespace does.</li>
  * <li>{@link #dropView} — only for {@code DROP VIEW} support.</li>
+ * <li>{@link #alterViewDialect} — only for {@code ALTER VIEW ... ADD/MODIFY DIALECT}, which the engine runs only for
+ *     a connector declaring {@link ConnectorCapability#SUPPORTS_VIEW_DIALECT_WRITE}.</li>
  * </ul>
  */
 public interface ConnectorViewOps {
@@ -71,6 +73,29 @@ public interface ConnectorViewOps {
     }
 
     /**
+     * Loads a coherent view snapshot. The engine reads views through this method only when the connector
+     * declares {@link ConnectorCapability#SUPPORTS_VIEW_METADATA}; the default wraps {@link #getViewDefinition},
+     * so a connector that implements only the original SPI keeps its definition and name-resolution behavior.
+     */
+    default ConnectorViewMetadata getViewMetadata(ConnectorSession session, String dbName, String viewName) {
+        return ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.LEGACY, dbName, viewName,
+                getViewDefinition(session, dbName, viewName));
+    }
+
+    /**
+     * Explains a relation lookup that found nothing, for a name that may be a view this catalog does not serve,
+     * such as a Hive view its settings hide. To report a reason, throw a {@link DorisConnectorException} carrying
+     * it; returning normally lets the engine report the name as not found. The engine calls it only for connectors
+     * declaring {@link ConnectorCapability#SUPPORTS_VIEW_METADATA}, only where the miss is reported as an error,
+     * and only for a caller with SHOW privilege on the name.
+     *
+     * @param dbName the remote name of the database that was searched
+     * @param viewName the name as the statement looked it up, which need not exist remotely
+     */
+    default void checkViewLookupMiss(ConnectorSession session, String dbName, String viewName) {
+    }
+
+    /**
      * Drops the named view. Connectors that expose views (declaring {@link ConnectorCapability#SUPPORTS_VIEW})
      * override this; callers route a DROP through {@link #viewExists} so the default — for view-less
      * connectors — is unreachable and fails loud as a guard.
@@ -80,5 +105,21 @@ public interface ConnectorViewOps {
     @ConnectorMustImplement(when = "the connector supports DROP VIEW")
     default void dropView(ConnectorSession session, String dbName, String viewName) {
         throw new DorisConnectorException("DROP VIEW not supported");
+    }
+
+    /**
+     * Writes one dialect's SQL into a new version of the named view, as {@link ConnectorViewDialectChange} describes.
+     * The engine calls it only for connectors declaring {@link ConnectorCapability#SUPPORTS_VIEW_DIALECT_WRITE}, after
+     * it has validated the SQL against {@code change.base()}. It fails with a {@link DorisConnectorException} that
+     * says why when the catalog's configuration cannot protect the commit against other writers, when the view is no
+     * longer at that version, when another engine changed the view while the commit ran, or when the outcome of the
+     * commit is unknown; in none of these cases does it retry.
+     *
+     * @throws DorisConnectorException if the connector does not support it, or the view could not be changed
+     */
+    @ConnectorMustImplement(when = "the connector declares SUPPORTS_VIEW_DIALECT_WRITE")
+    default void alterViewDialect(ConnectorSession session, String dbName, String viewName,
+            ConnectorViewDialectChange change) {
+        throw new DorisConnectorException("ALTER VIEW ... DIALECT not supported");
     }
 }

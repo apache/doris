@@ -152,6 +152,15 @@ Status OlapScanLocalState::_init_profile() {
     _tablets_pruned_by_tso_counter =
             ADD_COUNTER(custom_profile(), "TabletsPrunedByTso", TUnit::UNIT);
     _process_conjunct_timer = ADD_TIMER(custom_profile(), "ProcessConjunctTime");
+    // Match FileCacheProfileReporter so realtime bytes retain their level-1 hierarchy.
+    static const char* cache_profile = "FileCache";
+    ADD_TIMER(_segment_profile, cache_profile);
+    _bytes_scanned_from_cache = ADD_CHILD_COUNTER_WITH_LEVEL(
+            _segment_profile, "BytesScannedFromCache", TUnit::BYTES, cache_profile, 1);
+    _bytes_scanned_from_remote = ADD_CHILD_COUNTER_WITH_LEVEL(
+            _segment_profile, "BytesScannedFromRemote", TUnit::BYTES, cache_profile, 1);
+    _bytes_write_into_cache = ADD_CHILD_COUNTER_WITH_LEVEL(_segment_profile, "BytesWriteIntoCache",
+                                                           TUnit::BYTES, cache_profile, 1);
     _read_compressed_counter = ADD_COUNTER(_segment_profile, "CompressedBytesRead", TUnit::BYTES);
     _read_uncompressed_counter =
             ADD_COUNTER(_segment_profile, "UncompressedBytesRead", TUnit::BYTES);
@@ -870,10 +879,6 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         scanner_builder.set_scan_parallelism_by_per_segment(_use_scan_parallelism_by_per_segment());
 
         RETURN_IF_ERROR(scanner_builder.build_scanners(*scanners));
-        for (auto& scanner : *scanners) {
-            auto* olap_scanner = assert_cast<OlapScanner*>(scanner.get());
-            RETURN_IF_ERROR(olap_scanner->init(state(), _conjuncts));
-        }
 
         const OlapReaderStatistics* stats = scanner_builder.builder_stats();
         io::FileCacheProfileReporter cache_profile(_segment_profile.get());
@@ -963,7 +968,6 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                                   // Each scanner reads the tablet's entire read source.
                                   nullptr,
                           });
-            RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
             scanners->push_back(std::move(scanner));
         }
     }
@@ -1007,8 +1011,8 @@ Status OlapScanLocalState::_sync_cloud_tablets(RuntimeState* state) {
                     }
                     Defer defer([&] {
                         if (_pending_tablets_num.fetch_sub(1) == 1) {
-                            _cloud_tablet_dependency->set_ready();
                             _sync_cloud_tablets_watcher.stop();
+                            _cloud_tablet_dependency->set_ready();
                         }
                     });
                     auto tablet =
@@ -1043,8 +1047,7 @@ Status OlapScanLocalState::prepare(RuntimeState* state) {
     _read_sources.resize(_scan_ranges.size());
 
     if (config::is_cloud_mode()) {
-        if (!_cloud_tablet_dependency ||
-            _cloud_tablet_dependency->is_blocked_by(nullptr) != nullptr) {
+        if (!_cloud_tablet_dependency || !_cloud_tablet_dependency->ready()) {
             // Remote tablet still in-flight.
             return Status::OK();
         }
@@ -1417,6 +1420,12 @@ Status OlapScanLocalState::_build_key_ranges_and_filters() {
                 // In either case, predicates with negation semantics (effective NE / NOT_IN_LIST)
                 // are never subsumed by scan key ranges and must always be preserved.
                 auto can_erase_predicate = [is_fixed_value_range](const ColumnPredicate& pred) {
+                    // Static scan keys do not capture runtime bounds. For example, a full-range
+                    // key cannot replace a TopN predicate that later tightens to k1 <= 100.
+                    // Keep the shared predicate installed so readers can observe later updates.
+                    if (pred.is_runtime_filter()) {
+                        return false;
+                    }
                     PredicateType pt = pred.type();
                     bool opposite = pred.opposite();
 

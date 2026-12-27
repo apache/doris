@@ -45,6 +45,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.mockito.InOrder;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -105,7 +106,8 @@ class BackendHeartbeatHandlerTest {
         mockedFrontendOptions.when(FrontendOptions::getLocalHostAddress).thenReturn(OLD_IP);
 
         Mockito.when(dnsCache.get(HOST)).thenReturn(OLD_IP);
-        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class))).thenReturn(client);
+        // DNS changes the socket address, but the pool must retain the logical peer identity.
+        Mockito.when(pool.borrowObject(Mockito.any(TNetworkAddress.class), Mockito.anyString())).thenReturn(client);
         Mockito.when(client.heartbeat(Mockito.any(TMasterInfo.class))).thenReturn(success(123L));
         backend = new Backend(1L, HOST, 9050);
         Mockito.when(nodeMgr.getBackend(backend.getId())).thenReturn(backend);
@@ -140,9 +142,9 @@ class BackendHeartbeatHandlerTest {
         Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
         Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
         TNetworkAddress address = new TNetworkAddress(OLD_IP, 9050);
-        Mockito.verify(pool, Mockito.times(2)).borrowObject(address);
-        Mockito.verify(pool, Mockito.times(2)).returnObject(address, client);
-        Mockito.verify(pool, Mockito.never()).clearPool(Mockito.any());
+        Mockito.verify(pool, Mockito.times(2)).borrowObject(address, HOST);
+        Mockito.verify(pool, Mockito.times(2)).returnObject(address, client, HOST);
+        Mockito.verify(pool, Mockito.never()).clearPool(Mockito.any(), Mockito.anyString());
         ArgumentCaptor<TMasterInfo> requests = ArgumentCaptor.forClass(TMasterInfo.class);
         Mockito.verify(client, Mockito.times(2)).heartbeat(requests.capture());
         for (TMasterInfo request : requests.getAllValues()) {
@@ -157,8 +159,50 @@ class BackendHeartbeatHandlerTest {
         status.addToErrorMsgs("the host recorded in master does not map to this BE");
         Mockito.when(client.heartbeat(Mockito.any())).thenReturn(new THeartbeatResult(status, new TBackendInfo()));
         Assertions.assertEquals(HbStatus.BAD, heartbeat().getStatus());
-        Mockito.verify(pool, Mockito.times(2)).invalidateObject(new TNetworkAddress(OLD_IP, 9050), client);
-        Mockito.verify(pool, Mockito.never()).returnObject(Mockito.any(), Mockito.any());
+        Mockito.verify(pool, Mockito.times(2)).invalidateObject(new TNetworkAddress(OLD_IP, 9050), client, HOST);
+        Mockito.verify(pool, Mockito.never()).returnObject(Mockito.any(), Mockito.any(), Mockito.anyString());
+    }
+
+    @Test
+    void testDeadBackendIsLookedUpBeforeTheFirstPing() throws Exception {
+        // The BE Pod was recreated: DNS already has its new IP, DNSCache still the old one.
+        AtomicReference<String> resolvedIp = new AtomicReference<>(OLD_IP);
+        Mockito.when(dnsCache.get(HOST)).thenAnswer(invocation -> resolvedIp.get());
+        Mockito.doAnswer(invocation -> {
+            resolvedIp.set(NEW_IP);
+            return null;
+        }).when(dnsCache).refreshAndWait(HOST, HeartbeatMgr.BE_DNS_REFRESH_WAIT_MS);
+        backend.setAlive(false);
+        Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
+        InOrder inOrder = Mockito.inOrder(dnsCache, pool);
+        inOrder.verify(dnsCache).refreshAndWait(HOST, HeartbeatMgr.BE_DNS_REFRESH_WAIT_MS);
+        inOrder.verify(pool).borrowObject(new TNetworkAddress(NEW_IP, 9050), HOST);
+        Mockito.verify(pool, Mockito.never()).borrowObject(new TNetworkAddress(OLD_IP, 9050), HOST);
+    }
+
+    @Test
+    void testFailedPingLooksTheBackendUpBeforeRetrying() throws Exception {
+        AtomicReference<String> resolvedIp = new AtomicReference<>(OLD_IP);
+        Mockito.when(dnsCache.get(HOST)).thenAnswer(invocation -> resolvedIp.get());
+        Mockito.doAnswer(invocation -> {
+            resolvedIp.set(NEW_IP);
+            return null;
+        }).when(dnsCache).refreshAndWait(HOST, HeartbeatMgr.BE_DNS_REFRESH_WAIT_MS);
+        Mockito.when(client.heartbeat(Mockito.any())).thenThrow(new TException("connect timed out"))
+                .thenReturn(success(123L));
+        backend.setAlive(true);
+        Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
+        InOrder inOrder = Mockito.inOrder(dnsCache, pool);
+        inOrder.verify(pool).borrowObject(new TNetworkAddress(OLD_IP, 9050), HOST);
+        inOrder.verify(dnsCache).refreshAndWait(HOST, HeartbeatMgr.BE_DNS_REFRESH_WAIT_MS);
+        inOrder.verify(pool).borrowObject(new TNetworkAddress(NEW_IP, 9050), HOST);
+    }
+
+    @Test
+    void testHealthyBackendIsNotLookedUpAgain() throws Exception {
+        backend.setAlive(true);
+        Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
+        Mockito.verify(dnsCache, Mockito.never()).refreshAndWait(Mockito.anyString(), Mockito.anyLong());
     }
 
     @Test
@@ -167,8 +211,8 @@ class BackendHeartbeatHandlerTest {
                 .thenReturn(success(123L));
         Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
         TNetworkAddress address = new TNetworkAddress(OLD_IP, 9050);
-        Mockito.verify(pool).invalidateObject(address, client);
-        Mockito.verify(pool).returnObject(address, client);
+        Mockito.verify(pool).invalidateObject(address, client, HOST);
+        Mockito.verify(pool).returnObject(address, client, HOST);
     }
 
     @Test
@@ -185,7 +229,7 @@ class BackendHeartbeatHandlerTest {
         Config.enable_fqdn_mode = false;
         backend = new Backend(1L, OLD_IP, 9050);
         Assertions.assertEquals(HbStatus.OK, heartbeat().getStatus());
-        Mockito.verify(pool).borrowObject(new TNetworkAddress(OLD_IP, 9050));
+        Mockito.verify(pool).borrowObject(new TNetworkAddress(OLD_IP, 9050), OLD_IP);
         Mockito.verifyNoInteractions(dnsCache);
     }
 
@@ -195,7 +239,7 @@ class BackendHeartbeatHandlerTest {
         Mockito.when(nodeMgr.getBackend(backend.getId())).thenReturn(null);
         mgr.clearRemovedBackendHeartbeatPools();
         mgr.clearRemovedBackendHeartbeatPools();
-        Mockito.verify(pool).clearPool(new TNetworkAddress(OLD_IP, 9050));
+        Mockito.verify(pool).clearPool(new TNetworkAddress(OLD_IP, 9050), HOST);
     }
 
     @Test
@@ -254,8 +298,9 @@ class BackendHeartbeatHandlerTest {
     }
 
     private void clearRealPool(int port) {
-        ClientPool.backendHeartbeatPool.clearPool(new TNetworkAddress(OLD_IP, port));
-        ClientPool.backendHeartbeatPool.clearPool(new TNetworkAddress(NEW_IP, port));
+        // Clearing only the IP misses the peer-specific key and leaves its idle socket open.
+        ClientPool.backendHeartbeatPool.clearPool(new TNetworkAddress(OLD_IP, port), HOST);
+        ClientPool.backendHeartbeatPool.clearPool(new TNetworkAddress(NEW_IP, port), HOST);
     }
 
     private static class HeartbeatEndpoint implements AutoCloseable {

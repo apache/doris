@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "cloud/config.h"
+#include "testutil/test_config.h"
 #include "util/time.h"
 
 namespace doris::cloud {
@@ -476,41 +477,19 @@ TEST_F(TableRpcThrottlerTest, IndependentRpcTypes) {
 
 class MSBackpressureHandlerTest : public testing::Test {
 protected:
-    void SetUp() override {
-        _saved_enable = config::enable_ms_backpressure_handling;
-        _saved_dry_run = config::enable_ms_backpressure_handling_dry_run;
-        config::enable_ms_backpressure_handling_dry_run = false;
-        _saved_upgrade_interval = config::ms_backpressure_upgrade_interval_ms;
-        _saved_downgrade_interval = config::ms_backpressure_downgrade_interval_ms;
-        _saved_top_k = config::ms_backpressure_upgrade_top_k;
-        _saved_ratio = config::ms_backpressure_throttle_ratio;
-        _saved_floor = config::ms_rpc_table_qps_limit_floor;
-    }
-
-    void TearDown() override {
-        config::enable_ms_backpressure_handling = _saved_enable;
-        config::enable_ms_backpressure_handling_dry_run = _saved_dry_run;
-        config::ms_backpressure_upgrade_interval_ms = _saved_upgrade_interval;
-        config::ms_backpressure_downgrade_interval_ms = _saved_downgrade_interval;
-        config::ms_backpressure_upgrade_top_k = _saved_top_k;
-        config::ms_backpressure_throttle_ratio = _saved_ratio;
-        config::ms_rpc_table_qps_limit_floor = _saved_floor;
-    }
-
 private:
-    bool _saved_enable;
-    bool _saved_dry_run;
-    int32_t _saved_upgrade_interval;
-    int32_t _saved_downgrade_interval;
-    int32_t _saved_top_k;
-    double _saved_ratio;
-    double _saved_floor;
 };
 
-TEST_F(MSBackpressureHandlerTest, DisabledWhenActualAndDryRunAreOff) {
+DORIS_TEST_SUITE_CONFIG(MSBackpressureHandlerTest) {
+    config::enable_ms_backpressure_handling_dry_run = false;
+}
+
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, DisabledWhenActualAndDryRunAreOff) {
     config::enable_ms_backpressure_handling = false;
     config::enable_ms_backpressure_handling_dry_run = false;
+}
 
+TEST_F(MSBackpressureHandlerTest, DisabledWhenActualAndDryRunAreOff) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
@@ -519,13 +498,15 @@ TEST_F(MSBackpressureHandlerTest, DisabledWhenActualAndDryRunAreOff) {
     EXPECT_FALSE(handler.on_ms_busy());
 }
 
-TEST_F(MSBackpressureHandlerTest, OnMsBusyTriggersUpgrade) {
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, OnMsBusyTriggersUpgrade) {
     config::enable_ms_backpressure_handling = true;
     config::ms_backpressure_upgrade_interval_ms = 0; // No cooldown
     config::ms_backpressure_upgrade_top_k = 3;
     config::ms_backpressure_throttle_ratio = 0.5;
     config::ms_rpc_table_qps_limit_floor = 1.0;
+}
 
+TEST_F(MSBackpressureHandlerTest, OnMsBusyTriggersUpgrade) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
@@ -542,10 +523,12 @@ TEST_F(MSBackpressureHandlerTest, OnMsBusyTriggersUpgrade) {
     EXPECT_GE(handler.seconds_since_last_ms_busy(), 0);
 }
 
-TEST_F(MSBackpressureHandlerTest, UpgradeIntervalRespected) {
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, UpgradeIntervalRespected) {
     config::enable_ms_backpressure_handling = true;
     config::ms_backpressure_upgrade_interval_ms = 100000; // Long cooldown
+}
 
+TEST_F(MSBackpressureHandlerTest, UpgradeIntervalRespected) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
@@ -557,9 +540,11 @@ TEST_F(MSBackpressureHandlerTest, UpgradeIntervalRespected) {
     EXPECT_FALSE(handler.on_ms_busy());
 }
 
-TEST_F(MSBackpressureHandlerTest, BeforeAndAfterRpc) {
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, BeforeAndAfterRpc) {
     config::enable_ms_backpressure_handling = true;
+}
 
+TEST_F(MSBackpressureHandlerTest, BeforeAndAfterRpc) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
@@ -577,9 +562,11 @@ TEST_F(MSBackpressureHandlerTest, BeforeAndAfterRpc) {
     handler.after_rpc(LoadRelatedRpc::COMMIT_ROWSET, 12345);
 }
 
-TEST_F(MSBackpressureHandlerTest, BeforeRpcWithThrottle) {
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, BeforeRpcWithThrottle) {
     config::enable_ms_backpressure_handling = true;
+}
 
+TEST_F(MSBackpressureHandlerTest, BeforeRpcWithThrottle) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
@@ -602,11 +589,13 @@ TEST_F(MSBackpressureHandlerTest, BeforeRpcWithThrottle) {
     EXPECT_DOUBLE_EQ(t2.qps_limit, 1.0);
 }
 
-TEST_F(MSBackpressureHandlerTest, DryRunWorksWithoutActualEnforcement) {
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, DryRunWorksWithoutActualEnforcement) {
     config::enable_ms_backpressure_handling = false;
     config::enable_ms_backpressure_handling_dry_run = true;
     config::ms_backpressure_upgrade_interval_ms = 0;
+}
 
+TEST_F(MSBackpressureHandlerTest, DryRunWorksWithoutActualEnforcement) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
@@ -628,10 +617,12 @@ TEST_F(MSBackpressureHandlerTest, DryRunWorksWithoutActualEnforcement) {
     handler.after_rpc(LoadRelatedRpc::UPDATE_DELETE_BITMAP, 500);
 }
 
-TEST_F(MSBackpressureHandlerTest, SecondsSinceLastMsBusy) {
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, SecondsSinceLastMsBusy) {
     config::enable_ms_backpressure_handling = true;
     config::ms_backpressure_upgrade_interval_ms = 0;
+}
 
+TEST_F(MSBackpressureHandlerTest, SecondsSinceLastMsBusy) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
@@ -645,11 +636,13 @@ TEST_F(MSBackpressureHandlerTest, SecondsSinceLastMsBusy) {
     EXPECT_GE(handler.seconds_since_last_ms_busy(), 0);
 }
 
-TEST_F(MSBackpressureHandlerTest, UpgradeIntervalWithRepeatTrigger) {
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, UpgradeIntervalWithRepeatTrigger) {
     config::enable_ms_backpressure_handling = true;
     config::ms_backpressure_upgrade_interval_ms = 100;      // 100ms cooldown
     config::ms_backpressure_downgrade_interval_ms = 600000; // Large, avoid interference
+}
 
+TEST_F(MSBackpressureHandlerTest, UpgradeIntervalWithRepeatTrigger) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
@@ -667,14 +660,16 @@ TEST_F(MSBackpressureHandlerTest, UpgradeIntervalWithRepeatTrigger) {
     EXPECT_TRUE(handler.on_ms_busy());
 }
 
-TEST_F(MSBackpressureHandlerTest, DowngradeAfterInterval) {
+DORIS_TEST_CONFIG(MSBackpressureHandlerTest, DowngradeAfterInterval) {
     config::enable_ms_backpressure_handling = true;
     config::ms_backpressure_upgrade_interval_ms = 0;      // No cooldown
     config::ms_backpressure_downgrade_interval_ms = 1000; // 1s downgrade
     config::ms_backpressure_upgrade_top_k = 3;
     config::ms_backpressure_throttle_ratio = 0.5;
     config::ms_rpc_table_qps_limit_floor = 1.0;
+}
 
+TEST_F(MSBackpressureHandlerTest, DowngradeAfterInterval) {
     TableRpcQpsRegistry registry;
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);

@@ -141,6 +141,66 @@ size_t LevelDecoder::get_levels(level_t* levels, size_t n) {
     return 0;
 }
 
+Status LevelDecoder::read_flat_nulls(uint8_t* nulls, size_t count, size_t* null_count) {
+    DCHECK_EQ(_max_level, 1);
+    if (count > _num_levels) {
+        return Status::Corruption("Too few definition levels for flat Parquet batch");
+    }
+    *null_count = 0;
+    _can_rewind = false;
+    if (_encoding != tparquet::Encoding::RLE) {
+        for (size_t i = 0; i < count; ++i) {
+            const auto level = get_next();
+            if (level < 0) {
+                return Status::Corruption("Invalid Parquet definition level");
+            }
+            nulls[i] = level == 0;
+            *null_count += nulls[i];
+        }
+        _can_rewind = false;
+        return Status::OK();
+    }
+
+    size_t written = 0;
+    if (_has_buffered_level && count > 0) {
+        // A preceding range skip may have looked one logical row ahead.
+        nulls[written++] = _buffered_level == 0;
+        *null_count += nulls[0];
+        _has_buffered_level = false;
+    }
+    while (written < count) {
+        const auto repeats = _rle_decoder.NextNumRepeats();
+        if (repeats > 0) {
+            const auto run = std::min<size_t>(repeats, count - written);
+            const auto value = _rle_decoder.GetRepeatedValue(cast_set<int32_t>(run));
+            if (value > 1) {
+                return Status::Corruption("Invalid repeated Parquet definition level");
+            }
+            memset(nulls + written, value == 0, run);
+            *null_count += value == 0 ? run : 0;
+            written += run;
+        } else {
+            uint16_t levels[256];
+            const auto literals = _rle_decoder.NextNumLiterals();
+            const auto run = std::min<size_t>(
+                    {static_cast<size_t>(literals), count - written, std::size(levels)});
+            if (run == 0 || !_rle_decoder.GetLiteralValues(cast_set<int32_t>(run), levels)) {
+                return Status::Corruption("Truncated Parquet definition levels");
+            }
+            // Literal values occupy exactly one bit. Only RLE repeated values have padding.
+            size_t missing = 0;
+            for (size_t i = 0; i < run; ++i) {
+                nulls[written + i] = levels[i] == 0;
+                missing += levels[i] == 0;
+            }
+            *null_count += missing;
+            written += run;
+        }
+    }
+    _num_levels -= count;
+    return Status::OK();
+}
+
 size_t LevelDecoder::get_next_run(level_t* val, size_t max_run) {
     DORIS_CHECK(val != nullptr);
     _can_rewind = false;

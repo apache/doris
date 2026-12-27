@@ -24,6 +24,7 @@
 
 #include "gtest/gtest_pred_impl.h"
 #include "load/stream_load/stream_load_context.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 using namespace doris::io;
@@ -38,9 +39,11 @@ protected:
     virtual void TearDown() {}
 };
 
-TEST_F(MultiTablePipeTest, append_json) {
+DORIS_TEST_CONFIG(MultiTablePipeTest, append_json) {
     config::multi_table_batch_plan_threshold = 3;
+}
 
+TEST_F(MultiTablePipeTest, append_json) {
     std::string data1 = "test_table_1|data1";
     std::string data2 = "test_table_2|data2";
     std::string data3 = "test_table_1|data3";

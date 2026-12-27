@@ -18,7 +18,6 @@
 #pragma once
 
 #include <butil/macros.h>
-#include <gen_cpp/BackendService_types.h>
 #include <gen_cpp/Types_types.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -37,6 +36,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "storage/data_dir_info.h"
 #include "storage/olap_common.h"
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_meta.h"
@@ -45,10 +45,14 @@ namespace doris {
 
 class DataDir;
 class CumulativeCompactionPolicy;
+class ActiveTabletCollector;
 class MemTracker;
 class TCreateTabletReq;
 class TTablet;
 class TTabletInfo;
+class TTabletStat;
+class TTabletStatResult;
+class TCheckStorageFormatResult;
 
 // TabletManager provides get, add, delete tablet method for storage engine
 // NOTE: If you want to add a method that needs to hold meta-lock before you can call it,
@@ -88,7 +92,7 @@ public:
                     all_cumulative_compaction_policies);
 
     TabletSharedPtr get_tablet(TTabletId tablet_id, bool include_deleted = false,
-                               std::string* err = nullptr);
+                               std::string* err = nullptr, bool* missing = nullptr);
 
     TabletSharedPtr get_tablet(TTabletId tablet_id, TabletUid tablet_uid,
                                bool include_deleted = false, std::string* err = nullptr);
@@ -140,7 +144,8 @@ public:
     //        Status::Error<INVALID_ARGUMENT>(), if tables is null
     Status report_tablet_info(TTabletInfo* tablet_info);
 
-    void build_all_report_tablets_info(std::map<TTabletId, TTablet>* tablets_info);
+    void build_all_report_tablets_info(std::map<TTabletId, TTablet>* tablets_info,
+                                       ActiveTabletCollector* active = nullptr);
 
     Status start_trash_sweep();
 
@@ -203,7 +208,7 @@ private:
 
     TabletSharedPtr _get_tablet_unlocked(TTabletId tablet_id);
     TabletSharedPtr _get_tablet_unlocked(TTabletId tablet_id, bool include_deleted,
-                                         std::string* err);
+                                         std::string* err, bool* missing = nullptr);
 
     TabletSharedPtr _internal_create_tablet_unlocked(const TCreateTabletReq& request,
                                                      const bool is_schema_change,
@@ -272,8 +277,7 @@ private:
     std::mutex _gc_tablets_lock;
 
     std::mutex _tablet_stat_cache_mutex;
-    std::shared_ptr<std::vector<TTabletStat>> _tablet_stat_list_cache =
-            std::make_shared<std::vector<TTabletStat>>();
+    std::shared_ptr<std::vector<TTabletStat>> _tablet_stat_list_cache;
 
     tablet_map_t& _get_tablet_map(TTabletId tablet_id);
 

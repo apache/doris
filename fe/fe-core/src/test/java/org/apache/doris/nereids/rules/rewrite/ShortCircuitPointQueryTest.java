@@ -21,12 +21,18 @@ import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Tablet;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.util.MemoPatternMatchSupported;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.qe.ConnectContext;
@@ -35,6 +41,8 @@ import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+
+import java.util.Collections;
 
 /**
  * Regression test:
@@ -48,6 +56,7 @@ class ShortCircuitPointQueryTest extends TestWithFeService
 
     @Override
     protected void runBeforeAll() throws Exception {
+        Config.enable_feature_changelog = true;
         createDatabase("test");
         useDatabase("test");
         createTable("CREATE TABLE `tbl_point_query` (\n"
@@ -78,6 +87,113 @@ class ShortCircuitPointQueryTest extends TestWithFeService
                 + "  \"light_schema_change\" = \"true\",\n"
                 + "  \"store_row_column\" = \"true\"\n"
                 + ");");
+        createTable("CREATE TABLE nested_point (k INT NOT NULL, s STRUCT<a:INT>, v STRING, "
+                + "items ARRAY<INT>, attrs MAP<INT,INT>) UNIQUE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1 "
+                + "PROPERTIES ('replication_num'='1', 'enable_unique_key_merge_on_write'='true', "
+                + "'light_schema_change'='true', 'store_row_column'='true')");
+        // Carries both __DORIS_VERSION_COL__ and __DORIS_COMMIT_TSO_COL__.
+        createTable("CREATE TABLE `tbl_changelog_point_query` (\n"
+                + "  `key` int(11) NULL,\n"
+                + "  `v1` varchar(30) NULL\n"
+                + ") ENGINE=OLAP\n"
+                + "UNIQUE KEY(`key`)\n"
+                + "DISTRIBUTED BY HASH(`key`) BUCKETS 1\n"
+                + "PROPERTIES (\n"
+                + "  \"replication_num\" = \"1\",\n"
+                + "  \"enable_unique_key_merge_on_write\" = \"true\",\n"
+                + "  \"light_schema_change\" = \"true\",\n"
+                + "  \"store_row_column\" = \"true\",\n"
+                + "  \"changelog.enable\" = \"true\"\n"
+                + ");");
+    }
+
+    @Test
+    void complexInputsUseNormalScanEvenWhenTheResultIsScalar() {
+        for (String expr : new String[] {"s", "struct_element(s, 'a')", "items[1]", "attrs[1]", "v, s"}) {
+            rewrite("select " + expr + " from nested_point where k = 1");
+            Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery(), expr);
+        }
+    }
+
+    @Test
+    void storedAggregateStateKeepsPointLookup() throws Exception {
+        boolean previous = Config.enable_non_aggregate_table_state_types;
+        try {
+            Config.enable_non_aggregate_table_state_types = true;
+            createTable("CREATE TABLE state_point (k INT NOT NULL, v INT) UNIQUE KEY(k) "
+                    + "DISTRIBUTED BY HASH(k) BUCKETS 1 PROPERTIES ('replication_num'='1', "
+                    + "'enable_unique_key_merge_on_write'='true', 'store_row_column'='true')");
+            alterTableSync("ALTER TABLE state_point ADD COLUMN a AGG_STATE<SUM(INT NOT NULL)>");
+            rewrite("select sum_finalize(a) from state_point where k = 1");
+            Assertions.assertTrue(connectContext.getStatementContext().isShortCircuitQuery());
+        } finally {
+            Config.enable_non_aggregate_table_state_types = previous;
+        }
+    }
+
+    @Test
+    void sinkWithoutProjectChecksTheSelectedColumn() throws Exception {
+        Database database = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) database.getTableOrMetaException("nested_point");
+        for (String column : new String[] {"s", "v"}) {
+            // Build the sink directly so a surviving Project cannot satisfy the other rule instead.
+            LogicalOlapScan scan = new LogicalOlapScan(StatementScopeIdGenerator.newRelationId(), table);
+            Slot key = scan.getOutput().stream().filter(slot -> slot.getName().equals("k")).findFirst().get();
+            Slot output = scan.getOutput().stream().filter(slot -> slot.getName().equals(column)).findFirst().get();
+            LogicalFilter<LogicalOlapScan> filter = new LogicalFilter<>(
+                    Collections.singleton(new EqualTo(key, new IntegerLiteral(1))), scan);
+            LogicalResultSink<LogicalFilter<LogicalOlapScan>> sink = new LogicalResultSink<>(
+                    Collections.singletonList(output), filter);
+            PlanChecker checker = PlanChecker.from(connectContext, sink);
+            checker.applyTopDown(new LogicalResultSinkToShortCircuitPointQuery());
+            Assertions.assertEquals(column.equals("v"),
+                    checker.getCascadesContext().getStatementContext().isShortCircuitQuery(), column);
+        }
+    }
+
+    @Test
+    void scalarInputsOnATableWithComplexColumnsStillUsePointLookup() {
+        for (String expr : new String[] {"v", "length(v)", "k + 1", "ifnull(v, 'empty')"}) {
+            rewrite("select " + expr + " from nested_point where k = 1");
+            Assertions.assertTrue(connectContext.getStatementContext().isShortCircuitQuery(), expr);
+        }
+    }
+
+    @Test
+    void testHiddenColumnsDoNotUseShortCircuit() {
+        // The row store returned 0 for __DORIS_VERSION_COL__ and __DORIS_COMMIT_TSO_COL__ instead
+        // of the rowset version and commit TSO.
+        rewrite("select __DORIS_VERSION_COL__ from tbl_changelog_point_query where `key` = 1");
+        Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
+
+        rewrite("select __DORIS_COMMIT_TSO_COL__, v1 from tbl_changelog_point_query where `key` = 1");
+        Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
+
+        rewrite("select __DORIS_COMMIT_TSO_COL__ + 1 from tbl_changelog_point_query where `key` = 1");
+        Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
+
+        rewrite("select __DORIS_DELETE_SIGN__, v1 from tbl_changelog_point_query where `key` = 1");
+        Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
+
+        // show_hidden_columns makes `select *` return hidden columns as well.
+        boolean originalShowHidden = connectContext.getSessionVariable().showHiddenColumns();
+        try {
+            connectContext.getSessionVariable().setShowHiddenColumns(true);
+            rewrite("select * from tbl_changelog_point_query where `key` = 1");
+            Assertions.assertFalse(connectContext.getStatementContext().isShortCircuitQuery());
+        } finally {
+            connectContext.getSessionVariable().setShowHiddenColumns(originalShowHidden);
+        }
+    }
+
+    @Test
+    void testQueryWithoutHiddenColumnsUsesShortCircuit() {
+        // `select *` skips hidden columns by default.
+        rewrite("select * from tbl_changelog_point_query where `key` = 1");
+        Assertions.assertTrue(connectContext.getStatementContext().isShortCircuitQuery());
+
+        rewrite("select v1 from tbl_changelog_point_query where `key` = 1");
+        Assertions.assertTrue(connectContext.getStatementContext().isShortCircuitQuery());
     }
 
     @Test

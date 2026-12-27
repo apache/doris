@@ -28,6 +28,7 @@
 #include "core/column/column_vector.h"
 #include "storage/iterator/block_reader.h"
 #include "storage/iterator/vcollect_iterator.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -144,9 +145,6 @@ TEST_F(EstimateCollectedEnoughTest, SingleRowScalesCorrectly) {
 
 class CollectedEnoughWithColumnsTest : public testing::Test {
 protected:
-    void SetUp() override { _saved_adaptive = config::enable_adaptive_batch_size; }
-    void TearDown() override { config::enable_adaptive_batch_size = _saved_adaptive; }
-
     // Replicate the logic of Level1Iterator::collected_enough_rows() with a
     // configurable budget, so we can test the column-byte integration path
     // without instantiating a Level1Iterator (private inner class).
@@ -177,43 +175,56 @@ protected:
         }
         return cols;
     }
-
-    bool _saved_adaptive = false;
 };
 
 // Config disabled → always false regardless of data.
-TEST_F(CollectedEnoughWithColumnsTest, DisabledConfigReturnsFalse) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, DisabledConfigReturnsFalse) {
     config::enable_adaptive_batch_size = false;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, DisabledConfigReturnsFalse) {
     auto cols = make_int32_columns(2, 100);
     // 2 cols × 100 rows × 4 bytes = 800 bytes; budget = 100 bytes (well below)
     EXPECT_FALSE(collected_enough_rows_sim(cols, 0, /*budget=*/100));
 }
 
 // Config enabled, budget = 0 → always false.
-TEST_F(CollectedEnoughWithColumnsTest, ZeroBudgetReturnsFalse) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, ZeroBudgetReturnsFalse) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, ZeroBudgetReturnsFalse) {
     auto cols = make_int32_columns(2, 100);
     EXPECT_FALSE(collected_enough_rows_sim(cols, 0, /*budget=*/0));
 }
 
 // Empty columns → present_rows = 0 → cannot estimate → false.
-TEST_F(CollectedEnoughWithColumnsTest, EmptyColumnsReturnsFalse) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, EmptyColumnsReturnsFalse) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, EmptyColumnsReturnsFalse) {
     MutableColumns empty;
     EXPECT_FALSE(collected_enough_rows_sim(empty, 10, /*budget=*/1024));
 }
 
 // Columns with zero rows → present_rows = 0 → false.
-TEST_F(CollectedEnoughWithColumnsTest, ZeroRowColumnsReturnsFalse) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, ZeroRowColumnsReturnsFalse) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, ZeroRowColumnsReturnsFalse) {
     auto cols = make_int32_columns(3, 0);
     EXPECT_FALSE(collected_enough_rows_sim(cols, 5, /*budget=*/100));
 }
 
 // Single Int32 column, 256 rows → 1024 bytes.
 // Budget = 1024 → already met → true (no pending rows needed).
-TEST_F(CollectedEnoughWithColumnsTest, SingleColumnExactBudgetMet) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, SingleColumnExactBudgetMet) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, SingleColumnExactBudgetMet) {
     auto cols = make_int32_columns(1, 256);
     // 256 rows × 4 bytes = 1024 bytes
     EXPECT_EQ(Block::columns_byte_size(cols), 1024);
@@ -222,8 +233,11 @@ TEST_F(CollectedEnoughWithColumnsTest, SingleColumnExactBudgetMet) {
 
 // Single Int32 column, 255 rows → 1020 bytes < 1024 budget.
 // No pending rows → not enough → false.
-TEST_F(CollectedEnoughWithColumnsTest, SingleColumnBelowBudgetNoPending) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, SingleColumnBelowBudgetNoPending) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, SingleColumnBelowBudgetNoPending) {
     auto cols = make_int32_columns(1, 255);
     EXPECT_EQ(Block::columns_byte_size(cols), 1020);
     EXPECT_FALSE(collected_enough_rows_sim(cols, 0, /*budget=*/1024));
@@ -231,8 +245,11 @@ TEST_F(CollectedEnoughWithColumnsTest, SingleColumnBelowBudgetNoPending) {
 
 // Single Int32 column, 255 rows → 1020 bytes. With 1 pending row:
 // bytes_per_row = 1020/255 = 4, predicted = 1020 * 256 / 255 = 1024 → meets budget.
-TEST_F(CollectedEnoughWithColumnsTest, SingleColumnBelowBudgetWithPending) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, SingleColumnBelowBudgetWithPending) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, SingleColumnBelowBudgetWithPending) {
     auto cols = make_int32_columns(1, 255);
     EXPECT_TRUE(collected_enough_rows_sim(cols, 1, /*budget=*/1024));
 }
@@ -240,8 +257,11 @@ TEST_F(CollectedEnoughWithColumnsTest, SingleColumnBelowBudgetWithPending) {
 // Multi-column: 4 Int32 columns × 100 rows = 1600 bytes.
 // Budget = 2000 → not met. With 25 pending rows:
 // predicted = 1600 * 125 / 100 = 2000 → meets budget.
-TEST_F(CollectedEnoughWithColumnsTest, MultiColumnPredictionMeetsBudget) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, MultiColumnPredictionMeetsBudget) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, MultiColumnPredictionMeetsBudget) {
     auto cols = make_int32_columns(4, 100);
     EXPECT_EQ(Block::columns_byte_size(cols), 1600);
     EXPECT_FALSE(collected_enough_rows_sim(cols, 0, /*budget=*/2000));
@@ -251,8 +271,11 @@ TEST_F(CollectedEnoughWithColumnsTest, MultiColumnPredictionMeetsBudget) {
 // Multi-column: just one row below the prediction threshold.
 // 4 cols × 100 rows = 1600 bytes, 24 pending rows:
 // predicted = 1600 * 124 / 100 = 1984 < 2000 → false.
-TEST_F(CollectedEnoughWithColumnsTest, MultiColumnOneBelowPrediction) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, MultiColumnOneBelowPrediction) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, MultiColumnOneBelowPrediction) {
     auto cols = make_int32_columns(4, 100);
     EXPECT_FALSE(collected_enough_rows_sim(cols, 24, /*budget=*/2000));
 }
@@ -260,9 +283,11 @@ TEST_F(CollectedEnoughWithColumnsTest, MultiColumnOneBelowPrediction) {
 // Variable-width column: ColumnString with known data sizes.
 // ColumnString::byte_size() = chars_size + offsets_size.
 // Each offset is sizeof(IColumn::Offset) = 8 bytes (64-bit).
-TEST_F(CollectedEnoughWithColumnsTest, StringColumnByteSizeIntegration) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, StringColumnByteSizeIntegration) {
     config::enable_adaptive_batch_size = true;
+}
 
+TEST_F(CollectedEnoughWithColumnsTest, StringColumnByteSizeIntegration) {
     auto str_col = ColumnString::create();
     // Insert 10 strings of 10 chars each → chars = 100 bytes, offsets = 10 * 8 = 80.
     // Total byte_size = 180 bytes.
@@ -284,9 +309,11 @@ TEST_F(CollectedEnoughWithColumnsTest, StringColumnByteSizeIntegration) {
 }
 
 // Mixed columns: Int32 + String together.
-TEST_F(CollectedEnoughWithColumnsTest, MixedColumnTypes) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, MixedColumnTypes) {
     config::enable_adaptive_batch_size = true;
+}
 
+TEST_F(CollectedEnoughWithColumnsTest, MixedColumnTypes) {
     auto int_col = ColumnInt32::create();
     auto str_col = ColumnString::create();
     for (int i = 0; i < 50; ++i) {
@@ -319,8 +346,11 @@ TEST_F(CollectedEnoughWithColumnsTest, MixedColumnTypes) {
 }
 
 // Large number of rows to verify no integer issues with real column byte sizes.
-TEST_F(CollectedEnoughWithColumnsTest, LargeRowCountInt32) {
+DORIS_TEST_CONFIG(CollectedEnoughWithColumnsTest, LargeRowCountInt32) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(CollectedEnoughWithColumnsTest, LargeRowCountInt32) {
     auto cols = make_int32_columns(1, 100000);
     // 100000 × 4 = 400000 bytes
     EXPECT_EQ(Block::columns_byte_size(cols), 400000);
@@ -342,37 +372,46 @@ TEST_F(CollectedEnoughWithColumnsTest, LargeRowCountInt32) {
 
 class BlockReaderByteBudgetTest : public testing::Test {
 protected:
-    void SetUp() override { _saved_adaptive = config::enable_adaptive_batch_size; }
-    void TearDown() override { config::enable_adaptive_batch_size = _saved_adaptive; }
-    bool _saved_adaptive = false;
 };
 
 // When adaptive is enabled, preferred_block_size_bytes() returns the configured value.
-TEST_F(BlockReaderByteBudgetTest, ReturnsConfiguredBytesWhenEnabled) {
+DORIS_TEST_CONFIG(BlockReaderByteBudgetTest, ReturnsConfiguredBytesWhenEnabled) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(BlockReaderByteBudgetTest, ReturnsConfiguredBytesWhenEnabled) {
     BlockReader reader;
     reader._reader_context.preferred_block_size_bytes = 65536;
     EXPECT_EQ(reader.preferred_block_size_bytes(), 65536);
 }
 
 // When adaptive is disabled, preferred_block_size_bytes() returns 0 regardless.
-TEST_F(BlockReaderByteBudgetTest, ReturnsZeroWhenDisabled) {
+DORIS_TEST_CONFIG(BlockReaderByteBudgetTest, ReturnsZeroWhenDisabled) {
     config::enable_adaptive_batch_size = false;
+}
+
+TEST_F(BlockReaderByteBudgetTest, ReturnsZeroWhenDisabled) {
     BlockReader reader;
     reader._reader_context.preferred_block_size_bytes = 65536;
     EXPECT_EQ(reader.preferred_block_size_bytes(), 0);
 }
 
 // Default value of preferred_block_size_bytes in reader context is 8MB.
-TEST_F(BlockReaderByteBudgetTest, DefaultIs8MB) {
+DORIS_TEST_CONFIG(BlockReaderByteBudgetTest, DefaultIs8MB) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(BlockReaderByteBudgetTest, DefaultIs8MB) {
     BlockReader reader;
     EXPECT_EQ(reader.preferred_block_size_bytes(), 8388608UL);
 }
 
 // Virtual dispatch: BlockReader override is reachable through a TabletReader pointer.
-TEST_F(BlockReaderByteBudgetTest, VirtualDispatchThroughTabletReaderPtr) {
+DORIS_TEST_CONFIG(BlockReaderByteBudgetTest, VirtualDispatchThroughTabletReaderPtr) {
     config::enable_adaptive_batch_size = true;
+}
+
+TEST_F(BlockReaderByteBudgetTest, VirtualDispatchThroughTabletReaderPtr) {
     BlockReader concrete;
     concrete._reader_context.preferred_block_size_bytes = 99999;
     TabletReader* base = &concrete;

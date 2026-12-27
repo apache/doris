@@ -36,9 +36,8 @@ import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.MockedBackendFactory.DefaultBeThriftServiceImpl;
-import org.apache.doris.utframe.MockedBackendFactory.DefaultHeartbeatServiceImpl;
-import org.apache.doris.utframe.MockedBackendFactory.DefaultPBackendServiceImpl;
 import org.apache.doris.utframe.MockedFrontend.EnvVarNotSetException;
 import org.apache.doris.utframe.MockedFrontend.FeStartException;
 import org.apache.doris.utframe.MockedFrontend.NotInitException;
@@ -70,6 +69,8 @@ public class UtFrameUtils {
     // Help to create a mocked ConnectContext.
     public static ConnectContext createDefaultCtx(UserIdentity userIdentity, String remoteIp) throws IOException {
         ConnectContext ctx = new ConnectContext();
+        UUID queryId = UUID.randomUUID();
+        ctx.setQueryId(new TUniqueId(queryId.getMostSignificantBits(), queryId.getLeastSignificantBits()));
         ctx.setCurrentUserIdentity(userIdentity);
         ctx.setRemoteIP(remoteIp);
         ctx.setEnv(Env.getCurrentEnv());
@@ -147,7 +148,6 @@ public class UtFrameUtils {
         }
 
         int feHttpPort = findValidPort();
-        int feRpcPort = findValidPort();
         int feQueryPort = findValidPort();
         int arrowFlightSqlPort = findValidPort();
         int feEditLogPort = findValidPort();
@@ -157,14 +157,13 @@ public class UtFrameUtils {
         Map<String, String> feConfMap = Maps.newHashMap();
         // set additional fe config
         feConfMap.put("http_port", String.valueOf(feHttpPort));
-        feConfMap.put("rpc_port", String.valueOf(feRpcPort));
         feConfMap.put("query_port", String.valueOf(feQueryPort));
         feConfMap.put("arrow_flight_sql_port", String.valueOf(arrowFlightSqlPort));
         feConfMap.put("edit_log_port", String.valueOf(feEditLogPort));
         feConfMap.put("tablet_create_timeout_second", "10");
         frontend.init(dorisHome + "/" + runningDir, feConfMap);
         frontend.start(new String[0]);
-        return feRpcPort;
+        return frontend.getRpcPort();
     }
 
     public static void createDorisCluster(String runningDir) throws InterruptedException, NotInitException,
@@ -236,19 +235,11 @@ public class UtFrameUtils {
     }
 
     private static Backend createBackendWithoutRetry(String beHost, int feRpcPort) throws IOException {
-        int beHeartbeatPort = findValidPort();
-        int beThriftPort = findValidPort();
-        int beBrpcPort = findValidPort();
         int beHttpPort = findValidPort();
         int beArrowFlightSqlPort = findValidPort();
-
-        // start be
         MockedBackendFactory.BeThriftService beThriftService = new DefaultBeThriftServiceImpl();
-        MockedBackend backend = MockedBackendFactory.createBackend(beHost, beHeartbeatPort, beThriftPort, beBrpcPort,
-                beHttpPort, beArrowFlightSqlPort, new DefaultHeartbeatServiceImpl(beThriftPort, beHttpPort, beBrpcPort, beArrowFlightSqlPort),
-                beThriftService, new DefaultPBackendServiceImpl());
-        backend.setFeAddress(new TNetworkAddress("127.0.0.1", feRpcPort));
-        backend.start();
+        MockedBackend backend = MockedBackend.startOnEphemeralPorts(beHost, beHttpPort, beArrowFlightSqlPort,
+                new TNetworkAddress("127.0.0.1", feRpcPort), beThriftService);
 
         // add be
         Backend be = new Backend(Env.getCurrentEnv().getNextId(), backend.getHost(), backend.getHeartbeatPort());
@@ -261,9 +252,9 @@ public class UtFrameUtils {
         disks.put(diskInfo1.getRootPath(), diskInfo1);
         be.setDisks(ImmutableMap.copyOf(disks));
         be.setAlive(true);
-        be.setBePort(beThriftPort);
+        be.setBePort(backend.getBeThriftPort());
         be.setHttpPort(beHttpPort);
-        be.setBrpcPort(beBrpcPort);
+        be.setBrpcPort(backend.getBrpcPort());
         be.setArrowFlightSqlPort(beArrowFlightSqlPort);
         beThriftService.setBackendInFe(be);
         Env.getCurrentSystemInfo().addBackend(be);

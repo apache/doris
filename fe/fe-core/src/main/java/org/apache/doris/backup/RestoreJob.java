@@ -23,6 +23,7 @@ import org.apache.doris.backup.BackupJobInfo.BackupPartitionInfo;
 import org.apache.doris.backup.BackupJobInfo.BackupTabletInfo;
 import org.apache.doris.backup.RestoreFileMapping.IdChain;
 import org.apache.doris.backup.Status.ErrCode;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DataProperty;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.Env;
@@ -66,8 +67,11 @@ import org.apache.doris.common.util.DynamicPartitionUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.plans.commands.BackupCommand;
 import org.apache.doris.nereids.trees.plans.commands.RestoreCommand;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.persist.ColocatePersistInfo;
 import org.apache.doris.persist.gson.GsonPostProcessable;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -101,6 +105,7 @@ import com.google.common.collect.HashMultimap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
+import com.google.common.collect.Sets;
 import com.google.common.collect.Table.Cell;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.collections4.CollectionUtils;
@@ -273,7 +278,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         properties.put(PROP_CLEAN_TABLES, String.valueOf(isCleanTables));
         properties.put(PROP_CLEAN_PARTITIONS, String.valueOf(isCleanPartitions));
         properties.put(PROP_ATOMIC_RESTORE, String.valueOf(isAtomicRestore));
-        properties.put(PROP_FORCE_REPLACE, String.valueOf(isForceReplace));
+        properties.put(PROP_FORCE_REPLACE, String.valueOf(this.isForceReplace));
     }
 
     public RestoreJob(String label, String backupTs, long dbId, String dbName, BackupJobInfo jobInfo, boolean allowLoad,
@@ -759,7 +764,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                 BackupHandler.SIGNATURE_VERSION, intersectPartNames);
                         String remoteTblSignature = remoteOlapTbl.getSignature(
                                 BackupHandler.SIGNATURE_VERSION, intersectPartNames);
-                        if (!localTblSignature.equals(remoteTblSignature)) {
+                        if (!localTblSignature.equals(remoteTblSignature)
+                                || !aggStateSignatures(localOlapTbl).equals(aggStateSignatures(remoteOlapTbl))
+                                || (!isAtomicRestore && !localOlapTbl.hasSameStorageSchema(remoteOlapTbl))) {
                             if (isForceReplace) {
                                 LOG.info("Table {} already exists but with different schema, will force replace, "
                                         + "local table: {}, remote table: {}",
@@ -871,6 +878,10 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                 }
                             }
                         }
+                    } catch (AnalysisException e) {
+                        status = new Status(ErrCode.COMMON_ERROR,
+                                "Failed to compare schemas for table " + tableName + ": " + e.getMessage());
+                        return;
                     } finally {
                         localOlapTbl.readUnlock();
                     }
@@ -1192,21 +1203,39 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         }
 
         // add restored tables
-        for (Table tbl : restoredTbls) {
-            if (!db.writeLockIfExist()) {
-                status = new Status(ErrCode.COMMON_ERROR, "Database " + db.getFullName() + " has been dropped");
-                return;
-            }
-            tbl.writeLock();
-            try {
-                if (!db.registerTable(tbl)) {
-                    status = new Status(ErrCode.COMMON_ERROR, "Table " + tbl.getName()
-                            + " already exist in db: " + db.getFullName());
+        Set<Long> restoredViewIds = Sets.newHashSet();
+        Set<FullTableName> restoredViewNames = Sets.newHashSet();
+        try {
+            for (Table tbl : restoredTbls) {
+                if (!db.writeLockIfExist()) {
+                    status = new Status(ErrCode.COMMON_ERROR, "Database " + db.getFullName() + " has been dropped");
                     return;
                 }
-            } finally {
-                tbl.writeUnlock();
-                db.writeUnlock();
+                tbl.writeLock();
+                try {
+                    FullTableName viewName = null;
+                    if (tbl.getType() == TableType.VIEW && db.getTableNullable(tbl.getName()) == null) {
+                        viewName = new FullTableName(
+                                InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), tbl.getName());
+                        env.invalidateSqlMetadataVersionsAboutTable(tbl.getId(), viewName);
+                    }
+                    if (!db.registerTable(tbl)) {
+                        status = new Status(ErrCode.COMMON_ERROR, "Table " + tbl.getName()
+                                + " already exist in db: " + db.getFullName());
+                        return;
+                    }
+                    if (viewName != null) {
+                        restoredViewIds.add(tbl.getId());
+                        restoredViewNames.add(viewName);
+                    }
+                } finally {
+                    tbl.writeUnlock();
+                    db.writeUnlock();
+                }
+            }
+        } finally {
+            if (!restoredViewIds.isEmpty()) {
+                env.evictSqlCacheAboutTables(restoredViewIds, restoredViewNames);
             }
         }
 
@@ -1219,6 +1248,20 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         metaPreparedTime = System.currentTimeMillis();
         setState(RestoreJobState.SNAPSHOTING);
         // No log here, PENDING state restore job will redo this method
+    }
+
+    /** The table signature omits AGG_STATE details. Compare the effective types for every index by name. */
+    @VisibleForTesting
+    static com.google.common.collect.Table<String, String, DataType> aggStateSignatures(OlapTable table) {
+        com.google.common.collect.Table<String, String, DataType> signatures = HashBasedTable.create();
+        table.getIndexNameToId().forEach((indexName, indexId) -> {
+            for (Column column : table.getSchemaByIndexId(indexId, true)) {
+                if (column.getType().isAggStateType()) {
+                    signatures.put(indexName, column.getName(), DataType.fromCatalogType(column.getType()));
+                }
+            }
+        });
+        return signatures;
     }
 
     private Status bindLocalAndRemoteOlapTableReplicas(
@@ -1492,7 +1535,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                             localTbl.getRowStoreColumnsUniqueIds(rowStoreColumns),
                             objectPool,
                             localTbl.rowStorePageSize(),
-                            localTbl.variantEnableFlattenNested(),
+                            localTbl.variantEnableFlattenNested(), localTbl.getVariantEscapeDotsInKeys(),
                             localTbl.storagePageSize(), localTbl.getTDEAlgorithm(),
                             localTbl.storageDictPageSize(),
                             localTbl.getColumnSeqMapping(),
@@ -1755,37 +1798,53 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
 
 
         // restored tables
-        for (Table restoreTbl : restoredTbls) {
-            db.writeLock();
-            restoreTbl.writeLock();
-            try {
-                db.registerTable(restoreTbl);
-            } finally {
-                restoreTbl.writeUnlock();
-                db.writeUnlock();
-            }
-            if (restoreTbl.getType() != TableType.OLAP) {
-                continue;
-            }
-            OlapTable olapRestoreTbl = (OlapTable) restoreTbl;
-            olapRestoreTbl.writeLock();
-            try {
-                // modify tablet inverted index
-                for (Partition restorePart : olapRestoreTbl.getPartitions()) {
-                    for (MaterializedIndex restoreIdx : restorePart.getMaterializedIndices(IndexExtState.VISIBLE)) {
-                        int schemaHash = olapRestoreTbl.getSchemaHashByIndexId(restoreIdx.getId());
-                        for (Tablet restoreTablet : restoreIdx.getTablets()) {
-                            TabletMeta tabletMeta = new TabletMeta(db.getId(), restoreTbl.getId(), restorePart.getId(),
-                                    restoreIdx.getId(), schemaHash, TStorageMedium.HDD, restoreIdx.isChangelog());
-                            Env.getCurrentInvertedIndex().addTablet(restoreTablet.getId(), tabletMeta);
-                            for (Replica restoreReplica : restoreTablet.getReplicas()) {
-                                Env.getCurrentInvertedIndex().addReplica(restoreTablet.getId(), restoreReplica);
+        Set<Long> restoredViewIds = Sets.newHashSet();
+        Set<FullTableName> restoredViewNames = Sets.newHashSet();
+        try {
+            for (Table restoreTbl : restoredTbls) {
+                db.writeLock();
+                restoreTbl.writeLock();
+                try {
+                    if (restoreTbl.getType() == TableType.VIEW) {
+                        FullTableName viewName = new FullTableName(
+                                InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), restoreTbl.getName());
+                        env.invalidateSqlMetadataVersionsAboutTable(restoreTbl.getId(), viewName);
+                        restoredViewIds.add(restoreTbl.getId());
+                        restoredViewNames.add(viewName);
+                    }
+                    db.registerTable(restoreTbl);
+                } finally {
+                    restoreTbl.writeUnlock();
+                    db.writeUnlock();
+                }
+                if (restoreTbl.getType() != TableType.OLAP) {
+                    continue;
+                }
+                OlapTable olapRestoreTbl = (OlapTable) restoreTbl;
+                olapRestoreTbl.writeLock();
+                try {
+                    // modify tablet inverted index
+                    for (Partition restorePart : olapRestoreTbl.getPartitions()) {
+                        for (MaterializedIndex restoreIdx : restorePart.getMaterializedIndices(IndexExtState.VISIBLE)) {
+                            int schemaHash = olapRestoreTbl.getSchemaHashByIndexId(restoreIdx.getId());
+                            for (Tablet restoreTablet : restoreIdx.getTablets()) {
+                                TabletMeta tabletMeta = new TabletMeta(db.getId(), restoreTbl.getId(),
+                                        restorePart.getId(), restoreIdx.getId(), schemaHash, TStorageMedium.HDD,
+                                        restoreIdx.isChangelog());
+                                Env.getCurrentInvertedIndex().addTablet(restoreTablet.getId(), tabletMeta);
+                                for (Replica restoreReplica : restoreTablet.getReplicas()) {
+                                    Env.getCurrentInvertedIndex().addReplica(restoreTablet.getId(), restoreReplica);
+                                }
                             }
                         }
                     }
+                } finally {
+                    olapRestoreTbl.writeUnlock();
                 }
-            } finally {
-                olapRestoreTbl.writeUnlock();
+            }
+        } finally {
+            if (!restoredViewIds.isEmpty()) {
+                env.evictSqlCacheAboutTables(restoredViewIds, restoredViewNames);
             }
         }
 
@@ -2213,6 +2272,9 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                                 partId, tblId, entry.getValue());
                     }
                 }
+                FullTableName fullName = new FullTableName(
+                        InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), olapTbl.getName());
+                env.invalidateTableMetadataForRestore(olapTbl.getId(), fullName);
             } finally {
                 tbl.writeUnlock();
             }
@@ -2254,10 +2316,8 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     protected void updateOlapTablesVersion(Database db, boolean isReplay) {
-        if (Env.getCurrentEnv().invalidCacheForCloud()) {
-            return;
-        }
-
+        Set<Long> changedTableIds = Sets.newHashSet();
+        Set<FullTableName> changedTableNames = Sets.newHashSet();
         for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
             Table tbl = db.getTableNullable(jobInfo.getAliasByOriginNameIfSet(tableName));
             if (tbl == null) {
@@ -2273,11 +2333,23 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 continue;
             }
             try {
-                long nextVersion = olapTbl.getNextVersion();
-                olapTbl.updateVisibleVersionAndTime(nextVersion, System.currentTimeMillis());
+                if (Config.isNotCloudMode()) {
+                    long nextVersion = olapTbl.getNextVersion();
+                    olapTbl.updateVisibleVersionAndTime(nextVersion, System.currentTimeMillis());
+                }
+                FullTableName fullName = new FullTableName(
+                        InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), olapTbl.getName());
+                // Fence SQL, sorted-partition, and simple-aggregate caches in O(1) under lock;
+                // defer cache-wide sweeps to one batched pass after releasing all locks.
+                env.invalidateTableMetadataForRestore(olapTbl.getId(), fullName);
+                changedTableIds.add(olapTbl.getId());
+                changedTableNames.add(fullName);
             } finally {
                 olapTbl.writeUnlock();
             }
+        }
+        if (!changedTableIds.isEmpty()) {
+            env.onTablesChangedAfterRestoreRevisionUpdate(changedTableIds, changedTableNames, true);
         }
     }
 
@@ -2515,46 +2587,60 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
             setTableStateToNormalAndUpdateProperties(db, false, isReplay);
 
             // remove restored tbls
-            for (Table restoreTbl : restoredTbls) {
-                if (isAtomicRestore
-                        && (restoreTbl.getType() == TableType.OLAP || restoreTbl.getType() == TableType.VIEW)
-                        && !restoreTbl.getName().startsWith(ATOMIC_RESTORE_TABLE_PREFIX)) {
-                    // In atomic restore, a table registered to db must have a name with the prefix,
-                    // otherwise, it has not been registered and can be ignored here.
-                    continue;
-                }
-                LOG.info("remove restored table when cancelled: {}", restoreTbl.getName());
-                if (db.writeLockIfExist()) {
-                    try {
-                        if (restoreTbl.getType() == TableType.OLAP) {
-                            OlapTable restoreOlapTable = (OlapTable) restoreTbl;
-                            restoreOlapTable.writeLock();
-                            try {
-                                for (Partition part : restoreOlapTable.getPartitions()) {
-                                    for (MaterializedIndex idx
-                                            : part.getMaterializedIndices(IndexExtState.VISIBLE, true)) {
-                                        for (Tablet tablet : idx.getTablets()) {
-                                            Env.getCurrentInvertedIndex().deleteTablet(tablet.getId());
+            Set<Long> cleanedViewIds = Sets.newHashSet();
+            Set<FullTableName> cleanedViewNames = Sets.newHashSet();
+            try {
+                for (Table restoreTbl : restoredTbls) {
+                    if (isAtomicRestore
+                            && (restoreTbl.getType() == TableType.OLAP || restoreTbl.getType() == TableType.VIEW)
+                            && !restoreTbl.getName().startsWith(ATOMIC_RESTORE_TABLE_PREFIX)) {
+                        // In atomic restore, a table registered to db must have a name with the prefix,
+                        // otherwise, it has not been registered and can be ignored here.
+                        continue;
+                    }
+                    LOG.info("remove restored table when cancelled: {}", restoreTbl.getName());
+                    if (db.writeLockIfExist()) {
+                        try {
+                            if (restoreTbl.getType() == TableType.OLAP) {
+                                OlapTable restoreOlapTable = (OlapTable) restoreTbl;
+                                restoreOlapTable.writeLock();
+                                try {
+                                    for (Partition part : restoreOlapTable.getPartitions()) {
+                                        for (MaterializedIndex idx
+                                                : part.getMaterializedIndices(IndexExtState.VISIBLE, true)) {
+                                            for (Tablet tablet : idx.getTablets()) {
+                                                Env.getCurrentInvertedIndex().deleteTablet(tablet.getId());
+                                            }
                                         }
                                     }
+                                    db.unregisterTable(restoreTbl.getName());
+                                } finally {
+                                    restoreTbl.writeUnlock();
                                 }
-                                db.unregisterTable(restoreTbl.getName());
-                            } finally {
-                                restoreTbl.writeUnlock();
+                            } else if (restoreTbl.getType() == TableType.VIEW) {
+                                restoreTbl.writeLock();
+                                try {
+                                    db.unregisterTable(restoreTbl.getName());
+                                    FullTableName viewName = new FullTableName(
+                                            InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(),
+                                            restoreTbl.getName());
+                                    env.invalidateSqlMetadataVersionsAboutTable(restoreTbl.getId(), viewName);
+                                    cleanedViewIds.add(restoreTbl.getId());
+                                    cleanedViewNames.add(viewName);
+                                } finally {
+                                    restoreTbl.writeUnlock();
+                                }
                             }
-                        } else if (restoreTbl.getType() == TableType.VIEW) {
-                            restoreTbl.writeLock();
-                            try {
-                                db.unregisterTable(restoreTbl.getName());
-                            } finally {
-                                restoreTbl.writeUnlock();
-                            }
+                        } finally {
+                            db.writeUnlock();
                         }
-                    } finally {
-                        db.writeUnlock();
                     }
-                }
 
+                }
+            } finally {
+                if (!cleanedViewIds.isEmpty()) {
+                    env.evictSqlCacheAboutTables(cleanedViewIds, cleanedViewNames);
+                }
             }
 
             // remove restored partitions
@@ -2593,150 +2679,197 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
     }
 
     private Status atomicReplaceOlapTables(Database db, boolean isReplay) {
-        for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
-            String originName = jobInfo.getAliasByOriginNameIfSet(tableName);
-            if (GlobalVariable.isStoredTableNamesLowerCase()) {
-                originName = originName.toLowerCase();
-            }
-            String aliasName = tableAliasWithAtomicRestore(originName);
-
-            if (!db.writeLockIfExist()) {
-                return Status.OK;
-            }
-            try {
-                Table newTbl = db.getTableNullable(aliasName);
-                if (newTbl == null) {
-                    LOG.warn("replace table from {} to {}, but the temp table is not found" + " isAtomicRestore: {}",
-                            aliasName, originName, isAtomicRestore);
-                    return new Status(ErrCode.COMMON_ERROR, "replace table failed, the temp table "
-                            + aliasName + " is not found");
+        Set<Long> replacedOlapIds = Sets.newHashSet();
+        Set<FullTableName> replacedOlapNames = Sets.newHashSet();
+        try {
+            for (String tableName : jobInfo.backupOlapTableObjects.keySet()) {
+                String originName = jobInfo.getAliasByOriginNameIfSet(tableName);
+                if (GlobalVariable.isStoredTableNamesLowerCase()) {
+                    originName = originName.toLowerCase();
                 }
-                if (newTbl.getType() != TableType.OLAP) {
-                    LOG.warn(
-                            "replace table from {} to {}, but the temp table is not OLAP, it type is {}"
-                                    + " isAtomicRestore: {}",
-                            aliasName, originName, newTbl.getType(), isAtomicRestore);
-                    return new Status(ErrCode.COMMON_ERROR, "replace table failed, the temp table " + aliasName
-                            + " is not OLAP table, it is " + newTbl.getType());
-                }
+                String aliasName = tableAliasWithAtomicRestore(originName);
 
-                OlapTable originOlapTbl = null;
-                Table originTbl = db.getTableNullable(originName);
-                if (originTbl != null) {
-                    if (originTbl.getType() != TableType.OLAP) {
-                        LOG.warn(
-                                "replace table from {} to {}, but the origin table is not OLAP, it type is {}"
-                                        + " isAtomicRestore: {}",
-                                aliasName, originName, originTbl.getType(), isAtomicRestore);
-                        return new Status(ErrCode.COMMON_ERROR, "replace table failed, the origin table "
-                                + originName + " is not OLAP table, it is " + originTbl.getType());
-                    }
-                    originOlapTbl = (OlapTable) originTbl; // save the origin olap table, then drop it.
+                if (!db.writeLockIfExist()) {
+                    return Status.OK;
                 }
-
-                // replace the table.
-                OlapTable newOlapTbl = (OlapTable) newTbl;
-                newOlapTbl.writeLock();
                 try {
-                    // rename new table name to origin table name and add the new table to database.
-                    db.unregisterTable(aliasName);
-                    newOlapTbl.checkAndSetName(originName, false);
-                    db.unregisterTable(originName);
-                    db.registerTable(newOlapTbl);
-
-                    // set the olap table state to normal immediately for querying
-                    newOlapTbl.setState(OlapTableState.NORMAL);
-                    LOG.info(
-                            "restore with replace table {} name to {}, and set state to normal, origin table={}"
-                                    + " isAtomicRestore: {}",
-                            newOlapTbl.getId(), originName, originOlapTbl == null ? -1L : originOlapTbl.getId(),
-                            isAtomicRestore);
-                } catch (DdlException e) {
-                    LOG.warn("restore with replace table {} name from {} to {}, isAtomicRestore: {}",
-                            newOlapTbl.getId(), aliasName, originName, isAtomicRestore, e);
-                    return new Status(ErrCode.COMMON_ERROR, "replace table from " + aliasName + " to " + originName
-                            + " failed, reason=" + e.getMessage());
-                } finally {
-                    newOlapTbl.writeUnlock();
-                }
-
-                if (originOlapTbl != null) {
-                    // The origin table is not used anymore, need to drop all its tablets.
-                    originOlapTbl.writeLock();
-                    try {
-                        LOG.info("drop the origin olap table {}. table={}" + " isAtomicRestore: {}",
-                                originOlapTbl.getName(), originOlapTbl.getId(), isAtomicRestore);
-                        Env.getCurrentEnv().onEraseOlapTable(db.getId(), originOlapTbl, isReplay);
-                    } finally {
-                        originOlapTbl.writeUnlock();
+                    Table newTbl = db.getTableNullable(aliasName);
+                    if (newTbl == null) {
+                        LOG.warn("replace table from {} to {}, but the temp table is not found"
+                                + " isAtomicRestore: {}", aliasName, originName, isAtomicRestore);
+                        return new Status(ErrCode.COMMON_ERROR, "replace table failed, the temp table "
+                                + aliasName + " is not found");
                     }
+                    if (newTbl.getType() != TableType.OLAP) {
+                        LOG.warn(
+                                "replace table from {} to {}, but the temp table is not OLAP, it type is {}"
+                                        + " isAtomicRestore: {}",
+                                aliasName, originName, newTbl.getType(), isAtomicRestore);
+                        return new Status(ErrCode.COMMON_ERROR, "replace table failed, the temp table " + aliasName
+                                + " is not OLAP table, it is " + newTbl.getType());
+                    }
+
+                    OlapTable originOlapTbl = null;
+                    Table originTbl = db.getTableNullable(originName);
+                    if (originTbl != null) {
+                        if (originTbl.getType() != TableType.OLAP) {
+                            LOG.warn(
+                                    "replace table from {} to {}, but the origin table is not OLAP, it type is {}"
+                                            + " isAtomicRestore: {}",
+                                    aliasName, originName, originTbl.getType(), isAtomicRestore);
+                            return new Status(ErrCode.COMMON_ERROR, "replace table failed, the origin table "
+                                    + originName + " is not OLAP table, it is " + originTbl.getType());
+                        }
+                        originOlapTbl = (OlapTable) originTbl; // save the origin olap table, then drop it.
+                    }
+
+                    // replace the table.
+                    OlapTable newOlapTbl = (OlapTable) newTbl;
+                    String dbFullName = db.getFullName();
+                    FullTableName aliasFullName = new FullTableName(
+                            InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, aliasName);
+                    FullTableName originFullName = new FullTableName(
+                            InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, originName);
+                    newOlapTbl.writeLock();
+                    try {
+                        // rename new table name to origin table name and add the new table to database.
+                        db.unregisterTable(aliasName);
+                        newOlapTbl.checkAndSetName(originName, false);
+                        db.unregisterTable(originName);
+                        // Fence retired alias and origin identities BEFORE exposing the replacement
+                        // so a concurrent reader of the newly registered table does not race with
+                        // a late revision bump.
+                        env.invalidateTableMetadataForRestore(newOlapTbl.getId(), aliasFullName);
+                        env.invalidateTableMetadataForRestore(
+                                originOlapTbl != null ? originOlapTbl.getId() : -1L, originFullName);
+                        db.registerTable(newOlapTbl);
+                        replacedOlapIds.add(newOlapTbl.getId());
+                        replacedOlapNames.add(aliasFullName);
+                        replacedOlapNames.add(originFullName);
+                        if (originOlapTbl != null) {
+                            replacedOlapIds.add(originOlapTbl.getId());
+                        }
+
+                        // set the olap table state to normal immediately for querying
+                        newOlapTbl.setState(OlapTableState.NORMAL);
+                        LOG.info(
+                                "restore with replace table {} name to {}, and set state to normal, origin table={}"
+                                        + " isAtomicRestore: {}",
+                                newOlapTbl.getId(), originName, originOlapTbl == null ? -1L : originOlapTbl.getId(),
+                                isAtomicRestore);
+                    } catch (DdlException e) {
+                        LOG.warn("restore with replace table {} name from {} to {}, isAtomicRestore: {}",
+                                newOlapTbl.getId(), aliasName, originName, isAtomicRestore, e);
+                        return new Status(ErrCode.COMMON_ERROR, "replace table from " + aliasName + " to " + originName
+                                + " failed, reason=" + e.getMessage());
+                    } finally {
+                        newOlapTbl.writeUnlock();
+                    }
+
+                    if (originOlapTbl != null) {
+                        // The origin table is not used anymore, need to drop all its tablets.
+                        originOlapTbl.writeLock();
+                        try {
+                            LOG.info("drop the origin olap table {}. table={}" + " isAtomicRestore: {}",
+                                    originOlapTbl.getName(), originOlapTbl.getId(), isAtomicRestore);
+                            Env.getCurrentEnv().onEraseOlapTable(db.getId(), originOlapTbl, isReplay);
+                        } finally {
+                            originOlapTbl.writeUnlock();
+                        }
+                    }
+                } finally {
+                    db.writeUnlock();
                 }
-            } finally {
-                db.writeUnlock();
+            }
+        } finally {
+            if (!replacedOlapIds.isEmpty()) {
+                env.onTablesChangedAfterRestoreRevisionUpdate(replacedOlapIds, replacedOlapNames, false);
             }
         }
-        for (BackupJobInfo.BackupViewInfo backupViewInfo : jobInfo.newBackupObjects.views) {
-            String originName = jobInfo.getAliasByOriginNameIfSet(backupViewInfo.name);
-            if (GlobalVariable.isStoredTableNamesLowerCase()) {
-                originName = originName.toLowerCase();
-            }
-            String aliasName = tableAliasWithAtomicRestore(originName);
-
-            if (!db.writeLockIfExist()) {
-                return Status.OK;
-            }
-            try {
-                Table newTbl = db.getTableNullable(aliasName);
-                if (newTbl == null) {
-                    LOG.warn("replace view from {} to {}, but the temp view is not found" + " isAtomicRestore: {}",
-                            aliasName, originName, isAtomicRestore);
-                    return new Status(ErrCode.COMMON_ERROR, "replace view failed, the temp view "
-                            + aliasName + " is not found");
+        Set<Long> replacedViewIds = Sets.newHashSet();
+        Set<FullTableName> replacedViewNames = Sets.newHashSet();
+        try {
+            for (BackupJobInfo.BackupViewInfo backupViewInfo : jobInfo.newBackupObjects.views) {
+                String originName = jobInfo.getAliasByOriginNameIfSet(backupViewInfo.name);
+                if (GlobalVariable.isStoredTableNamesLowerCase()) {
+                    originName = originName.toLowerCase();
                 }
-                if (newTbl.getType() != TableType.VIEW) {
-                    LOG.warn(
-                            "replace view from {} to {}, but the temp view is not VIEW, it type is {}"
-                                    + " isAtomicRestore: {}",
-                            aliasName, originName, newTbl.getType(), isAtomicRestore);
-                    return new Status(ErrCode.COMMON_ERROR, "replace view failed, the temp view " + aliasName
-                            + " is not OLAP, it is " + newTbl.getType());
-                }
+                String aliasName = tableAliasWithAtomicRestore(originName);
 
-                View originViewTbl = null;
-                Table originTbl = db.getTableNullable(originName);
-                if (originTbl != null) {
-                    if (originTbl.getType() != TableType.VIEW) {
-                        LOG.warn(
-                                "replace view from {} to {}, but the origin view is not VIEW, it type is {}"
-                                        + " isAtomicRestore: {}",
-                                aliasName, originName, originTbl.getType(), isAtomicRestore);
-                        return new Status(ErrCode.COMMON_ERROR, "replace view failed, the origin view "
-                                + originName + " is not VIEW, it is " + originTbl.getType());
-                    }
-                    originViewTbl = (View) originTbl; // save the origin view, then drop it.
+                if (!db.writeLockIfExist()) {
+                    return Status.OK;
                 }
-
-                // replace the view.
-                View newViewTbl = (View) newTbl;
-                newViewTbl.writeLock();
                 try {
-                    // rename new view name to origin view name and add the new view to database.
-                    db.unregisterTable(aliasName);
-                    db.unregisterTable(originName);
-                    newViewTbl.setName(originName);
-                    db.registerTable(newViewTbl);
+                    Table newTbl = db.getTableNullable(aliasName);
+                    if (newTbl == null) {
+                        LOG.warn("replace view from {} to {}, but the temp view is not found" + " isAtomicRestore: {}",
+                                aliasName, originName, isAtomicRestore);
+                        return new Status(ErrCode.COMMON_ERROR, "replace view failed, the temp view "
+                                + aliasName + " is not found");
+                    }
+                    if (newTbl.getType() != TableType.VIEW) {
+                        LOG.warn(
+                                "replace view from {} to {}, but the temp view is not VIEW, it type is {}"
+                                        + " isAtomicRestore: {}",
+                                aliasName, originName, newTbl.getType(), isAtomicRestore);
+                        return new Status(ErrCode.COMMON_ERROR, "replace view failed, the temp view " + aliasName
+                                + " is not OLAP, it is " + newTbl.getType());
+                    }
 
-                    LOG.info(
-                            "restore with replace view {} name to {}, origin view={}"
-                                    + " isAtomicRestore: {}",
-                            newViewTbl.getId(), originName,
-                            originViewTbl == null ? -1L : originViewTbl.getId(),
-                            isAtomicRestore);
+                    View originViewTbl = null;
+                    Table originTbl = db.getTableNullable(originName);
+                    if (originTbl != null) {
+                        if (originTbl.getType() != TableType.VIEW) {
+                            LOG.warn(
+                                    "replace view from {} to {}, but the origin view is not VIEW, it type is {}"
+                                            + " isAtomicRestore: {}",
+                                    aliasName, originName, originTbl.getType(), isAtomicRestore);
+                            return new Status(ErrCode.COMMON_ERROR, "replace view failed, the origin view "
+                                    + originName + " is not VIEW, it is " + originTbl.getType());
+                        }
+                        originViewTbl = (View) originTbl; // save the origin view, then drop it.
+                    }
+
+                    // replace the view.
+                    View newViewTbl = (View) newTbl;
+                    newViewTbl.writeLock();
+                    try {
+                        // rename new view name to origin view name and add the new view to database.
+                        db.unregisterTable(aliasName);
+                        db.unregisterTable(originName);
+                        newViewTbl.setName(originName);
+                        String dbFullName = db.getFullName();
+                        FullTableName aliasFullName = new FullTableName(
+                                InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, aliasName);
+                        FullTableName originFullName = new FullTableName(
+                                InternalCatalog.INTERNAL_CATALOG_NAME, dbFullName, originName);
+                        env.invalidateSqlMetadataVersionsAboutTable(newViewTbl.getId(), aliasFullName);
+                        env.invalidateSqlMetadataVersionsAboutTable(newViewTbl.getId(), originFullName);
+                        if (originViewTbl != null) {
+                            env.invalidateSqlMetadataVersionsAboutTable(originViewTbl.getId(), originFullName);
+                            replacedViewIds.add(originViewTbl.getId());
+                        }
+                        db.registerTable(newViewTbl);
+                        replacedViewIds.add(newViewTbl.getId());
+                        replacedViewNames.add(aliasFullName);
+                        replacedViewNames.add(originFullName);
+
+                        LOG.info(
+                                "restore with replace view {} name to {}, origin view={}"
+                                        + " isAtomicRestore: {}",
+                                newViewTbl.getId(), originName,
+                                originViewTbl == null ? -1L : originViewTbl.getId(),
+                                isAtomicRestore);
+                    } finally {
+                        newViewTbl.writeUnlock();
+                    }
                 } finally {
-                    newViewTbl.writeUnlock();
+                    db.writeUnlock();
                 }
-            } finally {
-                db.writeUnlock();
+            }
+        } finally {
+            if (!replacedViewIds.isEmpty()) {
+                env.evictSqlCacheAboutTables(replacedViewIds, replacedViewNames);
             }
         }
 
@@ -2799,6 +2932,11 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
                 }
                 if (committed) {
                     olapTbl.analyze(db.getName());
+                    // Fence SQL, sorted-partition, and simple-aggregate caches under lock as soon
+                    // as the restored partitions become NORMAL, before releasing the table lock.
+                    FullTableName fullName = new FullTableName(
+                            InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), olapTbl.getName());
+                    env.invalidateTableMetadataForRestore(olapTbl.getId(), fullName);
                 }
             } finally {
                 tbl.writeUnlock();
@@ -2823,7 +2961,7 @@ public class RestoreJob extends AbstractJob implements GsonPostProcessable {
         isCleanTables = Boolean.parseBoolean(properties.get(PROP_CLEAN_TABLES));
         isCleanPartitions = Boolean.parseBoolean(properties.get(PROP_CLEAN_PARTITIONS));
         isAtomicRestore = Boolean.parseBoolean(properties.get(PROP_ATOMIC_RESTORE));
-        isForceReplace = Boolean.parseBoolean(properties.get(PROP_FORCE_REPLACE));
+        isForceReplace = isAtomicRestore && Boolean.parseBoolean(properties.get(PROP_FORCE_REPLACE));
         showState = state;
     }
 

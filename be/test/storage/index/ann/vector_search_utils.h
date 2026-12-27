@@ -39,9 +39,11 @@
 #include "runtime/exec_env.h"
 #include "storage/index/ann/ann_index.h"
 #include "storage/index/ann/ann_index_iterator.h"
+#include "storage/index/ann/ann_index_storage.h"
 #include "storage/index/index_common.h"
 #include "storage/index/index_compound_reader.h"
 #include "storage/index/index_file_reader.h"
+#include "storage/index/index_fs_directory.h"
 #include "storage/index/index_writer.h"
 #include "storage/tablet/tablet_schema.h"
 // Add CLucene RAM Directory header
@@ -113,6 +115,15 @@ std::unique_ptr<doris::segment_v2::IndexSearchResult> perform_doris_index_range_
         segment_v2::VectorIndex* index, const float* query_vector, float radius,
         const segment_v2::IndexSearchParameters& params);
 
+// Saves and loads a vector index through the CLucene ANN adapters over a test directory, which is
+// how V1/V2 keep an ANN index. The source is dropped on return, which is safe here only because a
+// Lucene input reads the directory itself, and the caller keeps the directory alive for as long as
+// the index (IVF_ON_DISK keeps reading ann.ivfdata through such an input).
+Status save_to_directory(segment_v2::VectorIndex* index,
+                         std::shared_ptr<lucene::store::Directory> dir);
+Status load_from_directory(segment_v2::VectorIndex* index,
+                           std::shared_ptr<lucene::store::Directory> dir);
+
 class MockIndexFileReader : public ::doris::segment_v2::IndexFileReader {
 public:
     MockIndexFileReader()
@@ -121,9 +132,9 @@ public:
 
     MOCK_METHOD2(init, doris::Status(int, const doris::io::IOContext* io_ctx));
 
-    MOCK_CONST_METHOD2(
-            open, Result<std::unique_ptr<DorisCompoundReader, doris::segment_v2::DirectoryDeleter>>(
-                          const doris::TabletIndex*, const doris::io::IOContext*));
+    MOCK_CONST_METHOD2(open_ann_source,
+                       Result<std::unique_ptr<doris::segment_v2::AnnIndexSource>>(
+                               const doris::TabletIndex*, const doris::io::IOContext*));
 };
 
 class MockTabletSchema : public doris::TabletIndex {};
@@ -151,9 +162,14 @@ public:
 
 class MockAnnIndexIterator : public doris::segment_v2::AnnIndexIterator {
 public:
-    MockAnnIndexIterator() : doris::segment_v2::AnnIndexIterator(nullptr) {}
+    MockAnnIndexIterator() : doris::segment_v2::AnnIndexIterator(nullptr) {
+        // Search-only tests provide results without a physical index. Load-error tests override this.
+        ON_CALL(*this, load_index()).WillByDefault(testing::Return(Status::OK()));
+    }
 
     ~MockAnnIndexIterator() override = default;
+
+    MOCK_METHOD(Status, load_index, (), (override));
 
     MOCK_METHOD(Status, read_from_index, (const doris::segment_v2::IndexParam& param), (override));
     MOCK_METHOD(Status, range_search,
@@ -230,7 +246,6 @@ protected:
         // std::cout << "+++++++++++++++++++ desc tbl end\n";
         _runtime_state.set_desc_tbl(_desc_tbl);
 
-        config::max_depth_of_expr_tree = 1000;
         doris::TSlotRef slot_ref;
         slot_ref.slot_id = 0;
         slot_ref.__isset.is_virtual_slot = true;
@@ -366,4 +381,11 @@ private:
     std::string _distance_function_call_thrift =
             R"xxx({"1":{"lst":["rec",11,{"1":{"i32":20},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":2},"20":{"i32":-1},"26":{"rec":{"1":{"rec":{"2":{"str":"l2_distance_approximate"}}},"2":{"i32":0},"3":{"lst":["rec",2,{"1":{"lst":["rec",2,{"1":{"i32":1},"4":{"tf":1},"5":{"lst":["tf",1,1]}},{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}},{"1":{"lst":["rec",2,{"1":{"i32":1},"4":{"tf":1},"5":{"lst":["tf",1,1]}},{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}]},"4":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"5":{"tf":0},"7":{"str":"l2_distance_approximate(array<float>, array<float>)"},"9":{"rec":{"1":{"str":""}}},"11":{"i64":0},"13":{"tf":1},"14":{"tf":0},"15":{"tf":0},"16":{"i64":360}}},"29":{"tf":0}},{"1":{"i32":16},"2":{"rec":{"1":{"lst":["rec",2,{"1":{"i32":1},"4":{"tf":1},"5":{"lst":["tf",1,1]}},{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"15":{"rec":{"1":{"i32":1},"2":{"i32":0},"3":{"i32":1},"4":{"tf":0}}},"20":{"i32":-1},"29":{"tf":0},"36":{"str":"embedding"}},{"1":{"i32":21},"2":{"rec":{"1":{"lst":["rec",2,{"1":{"i32":1},"4":{"tf":1},"5":{"lst":["tf",1,1]}},{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":8},"20":{"i32":-1},"28":{"i32":7},"29":{"tf":0}},{"1":{"i32":8},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"9":{"rec":{"1":{"dbl":1}}},"20":{"i32":-1},"29":{"tf":0}},{"1":{"i32":8},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"9":{"rec":{"1":{"dbl":2}}},"20":{"i32":-1},"29":{"tf":0}},{"1":{"i32":8},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"9":{"rec":{"1":{"dbl":3}}},"20":{"i32":-1},"29":{"tf":0}},{"1":{"i32":8},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"9":{"rec":{"1":{"dbl":4}}},"20":{"i32":-1},"29":{"tf":0}},{"1":{"i32":8},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"9":{"rec":{"1":{"dbl":5}}},"20":{"i32":-1},"29":{"tf":0}},{"1":{"i32":8},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"9":{"rec":{"1":{"dbl":6}}},"20":{"i32":-1},"29":{"tf":0}},{"1":{"i32":8},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"9":{"rec":{"1":{"dbl":7}}},"20":{"i32":-1},"29":{"tf":0}},{"1":{"i32":8},"2":{"rec":{"1":{"lst":["rec",1,{"1":{"i32":0},"2":{"rec":{"1":{"i32":7},"5":{"i32":0}}}}]},"3":{"i64":-1}}},"4":{"i32":0},"9":{"rec":{"1":{"dbl":8}}},"20":{"i32":-1},"29":{"tf":0}}]}})xxx";
 };
+
+// The config VectorSearchTest and every suite built on it start from: each calls this from its
+// DORIS_TEST_SUITE_CONFIG (VectorSearchTest's own is in vector_search_utils.cpp, since its tests
+// are spread over several files).
+inline void declare_vector_search_test_config() {
+    config::max_depth_of_expr_tree = 1000;
+}
 } // namespace doris

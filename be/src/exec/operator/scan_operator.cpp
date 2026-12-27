@@ -72,6 +72,14 @@ bool ScanLocalState<Derived>::should_run_serial() const {
     return _parent->cast<typename Derived::Parent>()._should_run_serial;
 }
 
+static void sort_conjuncts_by_cost(const RuntimeState* state, VExprContextSPtrs& conjuncts) {
+    if (state->enable_adjust_conjunct_order_by_cost() && conjuncts.size() > 1) {
+        std::ranges::stable_sort(conjuncts, [](const auto& a, const auto& b) {
+            return a->execute_cost() < b->execute_cost();
+        });
+    }
+}
+
 Status ScanLocalStateBase::update_late_arrival_runtime_filter(RuntimeState* state,
                                                               int& arrived_rf_num) {
     // Lock needed because _conjuncts can be accessed concurrently by multiple scanner threads.
@@ -79,30 +87,35 @@ Status ScanLocalStateBase::update_late_arrival_runtime_filter(RuntimeState* stat
     size_t conjuncts_before = _conjuncts.size();
     RETURN_IF_ERROR(_helper.try_append_late_arrival_runtime_filter(
             state, _parent->operator_row_desc_before_projection(), arrived_rf_num, _conjuncts));
-    VExprContextSPtrs new_conjuncts;
-    if (_conjuncts.size() > conjuncts_before) {
-        new_conjuncts.assign(_conjuncts.begin() + conjuncts_before, _conjuncts.end());
-    }
-    if (state->enable_adjust_conjunct_order_by_cost()) {
-        std::ranges::stable_sort(_conjuncts, [](const auto& a, const auto& b) {
-            return a->execute_cost() < b->execute_cost();
-        });
-    }
-    if (new_conjuncts.empty()) {
+    // A disabled filter can advance arrived_rf_num without adding a conjunct.
+    if (_conjuncts.size() == conjuncts_before) {
         return Status::OK();
     }
-    // Partition projection executes the shared expression tree. Keep it serialized with
-    // clone_conjunct_ctxs(), whose VExprContext::clone() opens that same tree.
+    VExprContextSPtrs new_conjuncts(_conjuncts.begin() + conjuncts_before, _conjuncts.end());
+    sort_conjuncts_by_cost(state, _conjuncts);
+    // Prune only with the new filters, before a scanner can snapshot them. Earlier
+    // snapshots can already be opening their own thread-local state without this lock.
     return _on_runtime_filter_update(new_conjuncts);
 }
 
-Status ScanLocalStateBase::clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts) {
-    // Lock needed because _conjuncts can be accessed concurrently by multiple scanner threads
-    LockGuard lock(_conjuncts_lock);
-    scanner_conjuncts.resize(_conjuncts.size());
-    for (size_t i = 0; i != _conjuncts.size(); ++i) {
-        RETURN_IF_ERROR(_conjuncts[i]->clone(_state, scanner_conjuncts[i]));
+Status ScanLocalStateBase::clone_conjunct_ctxs(VExprContextSPtrs& scanner_conjuncts,
+                                               int& applied_rf_num) {
+    DCHECK(scanner_conjuncts.empty());
+    if (_helper.runtime_filter_nums() == 0) {
+        // No scanner can append or reorder predicates in this case.
+        return VExpr::clone_if_not_exists(_conjuncts, _state, scanner_conjuncts);
     }
+    VExprContextSPtrs snapshot;
+    int snapshot_rf_num;
+    {
+        LockGuard lock(_conjuncts_lock);
+        snapshot = _conjuncts;
+        snapshot_rf_num = _helper.applied_rf_num();
+    }
+    // Thread-local open can compile a regex. Let other workers append filters meanwhile;
+    // keep the snapshot's count so the next refresh notices any intervening arrival.
+    RETURN_IF_ERROR(VExpr::clone_if_not_exists(snapshot, _state, scanner_conjuncts));
+    applied_rf_num = snapshot_rf_num;
     return Status::OK();
 }
 
@@ -964,6 +977,15 @@ Status ScanLocalStateBase::_normalize_is_null_predicate(
         return Status::OK();
     }
 
+    // A Variant cast can introduce NULLs for non-NULL stored values, so `CAST(v AS T) IS NULL`
+    // is not equivalent to `v IS NULL`. Keep the null test in the expression tree instead of
+    // pushing a NullPredicate down on the source Variant column.
+    if (root->children()[0]->node_type() == TExprNodeType::CAST_EXPR &&
+        VExpr::expr_without_cast(root->children()[0])->data_type()->get_primitive_type() ==
+                PrimitiveType::TYPE_VARIANT) {
+        return Status::OK();
+    }
+
     auto fn_call = assert_cast<VectorizedFnCall*>(root.get());
     if (fn_call->fn().name.function_name == "is_null_pred") {
         pred = NullPredicate::create_shared(
@@ -987,6 +1009,11 @@ Status ScanLocalStateBase::_normalize_is_null_predicate(
 
 template <typename Derived>
 Status ScanLocalState<Derived>::_prepare_scanners() {
+    if (_helper.runtime_filter_nums() > 0) {
+        // Order the residual conjuncts before scanners clone them. For example, an early RF
+        // can be cheaper than an existing predicate even though it was appended after it.
+        sort_conjuncts_by_cost(state(), _conjuncts);
+    }
     std::list<ScannerSPtr> scanners;
     RETURN_IF_ERROR(_init_scanners(&scanners));
     // Init scanner wrapper
@@ -1067,6 +1094,9 @@ Status ScanLocalState<Derived>::_init_profile() {
     _scan_timer = ADD_TIMER(_scanner_profile, profile::SCANNER_GET_BLOCK_TIME);
     _scan_cpu_timer = ADD_TIMER(_scanner_profile, profile::SCANNER_CPU_TIME);
     _filter_timer = ADD_TIMER(_scanner_profile, profile::SCANNER_FILTER_TIME);
+    _projection_init_timer = ADD_TIMER(_scanner_profile, profile::PROJECTION_INIT_TIME);
+    _projection_init_scanner_count =
+            ADD_COUNTER(_scanner_profile, profile::PROJECTION_INIT_SCANNER_COUNT, TUnit::UNIT);
 
     // time of scan thread to wait for worker thread of the thread pool
     _scanner_wait_worker_timer = ADD_TIMER(custom_profile(), profile::SCANNER_WORKER_WAIT_TIME);
@@ -1263,20 +1293,17 @@ Status ScanOperatorX<LocalStateType>::prepare(RuntimeState* state) {
         _slot_id_to_slot_desc[slot->id()] = slot;
     }
     for (auto id : _topn_filter_source_node_ids) {
+        auto& predicate = state->get_query_ctx()->get_runtime_predicate(id);
+        const SlotDescriptor* slot = nullptr;
         int cid = -1;
-        if (state->get_query_ctx()->get_runtime_predicate(id).target_is_slot(node_id())) {
-            auto s = _slot_id_to_slot_desc[state->get_query_ctx()
-                                                   ->get_runtime_predicate(id)
-                                                   .get_texpr(node_id())
-                                                   .nodes[0]
-                                                   .slot_ref.slot_id];
-            DCHECK(s != nullptr);
-            if (can_push_down_column_predicate(s)) {
-                cid = _output_tuple_desc->get_column_id(s->id());
+        if (predicate.target_is_slot(node_id())) {
+            slot = _slot_id_to_slot_desc[predicate.get_texpr(node_id()).nodes[0].slot_ref.slot_id];
+            DCHECK(slot != nullptr);
+            if (can_push_down_column_predicate(slot)) {
+                cid = _output_tuple_desc->get_column_id(slot->id());
             }
         }
-        RETURN_IF_ERROR(state->get_query_ctx()->get_runtime_predicate(id).init_target(
-                node_id(), _slot_id_to_slot_desc, cid));
+        RETURN_IF_ERROR(predicate.init_target(node_id(), slot, cid));
     }
 
     RETURN_IF_CANCELLED(state);

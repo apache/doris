@@ -27,7 +27,7 @@ import java.net.URLDecoder
 
 suite("test_http_tvf", "p0") {
     def dataRoot = Paths.get(context.config.dataPath).toAbsolutePath().normalize()
-    // Served under mutable/: files whose content a case replaces between two queries.
+    // Serve generated fixtures and files that change between queries under mutable/.
     def mutableRoot = Files.createTempDirectory("test_http_tvf_mutable").toAbsolutePath().normalize()
     HttpServer httpServer = HttpServer.create(new InetSocketAddress("0.0.0.0", 0), 0)
 
@@ -151,9 +151,12 @@ suite("test_http_tvf", "p0") {
     String httpServerHost = context.config.otherConfigs.get("httpTvfHost")
     if (httpServerHost == null || httpServerHost.trim().isEmpty()) {
         httpServerHost = context.config.otherConfigs.get("externalEnvIp")
-    }
-    if (httpServerHost == null || httpServerHost.trim().isEmpty()) {
-        httpServerHost = InetAddress.getLocalHost().getHostAddress()
+        // A loopback or wildcard externalEnvIp would point a BE on another host at itself.
+        if (httpServerHost == null || httpServerHost.trim().isEmpty()
+                || InetAddress.getByName(httpServerHost).isLoopbackAddress()
+                || InetAddress.getByName(httpServerHost).isAnyLocalAddress()) {
+            httpServerHost = InetAddress.getLocalHost().getHostAddress()
+        }
     }
     String httpBaseUrl = "http://${httpServerHost}:${httpServer.address.port}"
     def httpUrl = { String relativePath -> "${httpBaseUrl}/${relativePath}" }
@@ -239,14 +242,14 @@ suite("test_http_tvf", "p0") {
         );
     """
 
-    // The Spark INT96 fixture stores timestamps normalized to UTC; the golden uses Asia/Shanghai.
-    // Specify the INT96 timezone explicitly instead of relying on the reader's default semantics.
+    // The golden retains the fixture's stored INT96 wall-clock values. Use UTC to avoid
+    // shifting timestamp map keys by eight hours when the session uses Asia/Shanghai.
     qt_sql08 """
         select * from
         http(
             "uri" = "${httpUrl("external_table_p0/tvf/t.parquet")}",
             "format" = "parquet",
-            "hive.parquet.time-zone" = "Asia/Shanghai"
+            "hive.parquet.time-zone" = "UTC"
         ) order by id limit 10;
     """
 
@@ -255,7 +258,7 @@ suite("test_http_tvf", "p0") {
         http(
             "uri" = "${httpUrl("external_table_p0/tvf/t.parquet")}",
             "format" = "parquet",
-            "hive.parquet.time-zone" = "Asia/Shanghai"
+            "hive.parquet.time-zone" = "UTC"
         ) order by id limit 10;
     """
 
@@ -264,7 +267,7 @@ suite("test_http_tvf", "p0") {
         http(
             "uri" = "${httpUrl("external_table_p0/tvf/t.parquet")}",
             "format" = "parquet",
-            "hive.parquet.time-zone" = "Asia/Shanghai"
+            "hive.parquet.time-zone" = "UTC"
         );
     """
 
@@ -349,75 +352,82 @@ suite("test_http_tvf", "p0") {
         );
     """
 
-    // hf
-    def hfCountOneFile = sql """
+    // Keep the CSV, JSON, and alternating Parquet reads independent of cloud storage.
+    def csvRows = ["prompt"] + (1..204).collect { "Regression fixture prompt ${it}".toString() }
+    Files.write(mutableRoot.resolve("prompts.csv"), csvRows)
+    Files.writeString(mutableRoot.resolve("metadata.json"), '{"fixture":{"name":"http-tvf","version":1}}\n')
+    def promptsUrl = httpUrl("mutable/prompts.csv")
+    def metadataUrl = httpUrl("mutable/metadata.json")
+    def parquetUrl = httpUrl("external_table_p0/tvf/t.parquet")
+    def otherParquetUrl = httpUrl("external_table_p0/tvf/tvf_count_data_rows.parquet")
+    qt_sql15 """
         select count(*) from
         http(
-            "uri" = "hf://datasets/fka/awesome-chatgpt-prompts/blob/main/prompts.csv",
-            "format" = "csv"
+            "uri" = "${promptsUrl}",
+            "format" = "csv",
+            "skip_lines" = "1"
         );
     """
-    assertTrue(Long.parseLong(hfCountOneFile[0][0].toString()) > 0)
 
-    def hfCountWildcard = sql """
+    qt_sql16 """
         select count(*) from
         http(
-            "uri" = "hf://datasets/fka/awesome-chatgpt-prompts/blob/main/*.csv",
-            "format" = "csv"
+            "uri" = "${promptsUrl}",
+            "format" = "csv",
+            "skip_lines" = "1"
         );
     """
-    assertTrue(Long.parseLong(hfCountWildcard[0][0].toString()) > 0)
     
     qt_sql17 """
         desc function
         http(
-            "uri" = "hf://datasets/fka/awesome-chatgpt-prompts/blob/main/*.csv",
-            "format" = "csv"
+            "uri" = "${promptsUrl}",
+            "format" = "csv",
+            "skip_lines" = "1"
         );
     """
 
-    // branch
     qt_sql18 """
         select * from
         http(
-            "uri" = "hf://datasets/stanfordnlp/imdb@script/dataset_infos.json",
+            "uri" = "${metadataUrl}",
             "format" = "json"
         );
     """
 
     qt_sql19 """
-        select * from
+        select id from
         http(
-            "uri" = "hf://datasets/stanfordnlp/imdb@main/plain_text/test-00000-of-00001.parquet",
+            "uri" = "${parquetUrl}",
             "format" = "parquet"
-        ) order by text limit 1;
+        ) order by 1 limit 1;
     """
 
-    // wildcard
     qt_sql20 """
-        select * from
+        select id from
         http(
-            "uri" = "hf://datasets/stanfordnlp/imdb@main/*/test-00000-of-00001.parquet",
+            "uri" = "${parquetUrl}",
             "format" = "parquet"
-        ) order by text limit 1;
+        ) order by 1 limit 1;
     """
 
     qt_sql21 """
-        select * from
+        select id from
         http(
-            "uri" = "hf://datasets/stanfordnlp/imdb@main/*/*.parquet",
+            "uri" = "${otherParquetUrl}",
             "format" = "parquet"
-        ) order by text limit 1;
+        ) order by 1 limit 1;
     """
 
-    qt_sql21 """
-        select * from
+    qt_sql22 """
+        select id from
         http(
-            "uri" = "hf://datasets/stanfordnlp/imdb@main/**/test-00000-of-0000[1].parquet",
+            "uri" = "${parquetUrl}",
             "format" = "parquet"
-        ) order by text limit 1;
+        ) order by 1 limit 1;
     """
     } finally {
         httpServer.stop(0)
+        mutableRoot.toFile().deleteDir()
     }
 }
