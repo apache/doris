@@ -54,8 +54,8 @@ class RowDescriptor;
 namespace doris {
 
 Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
-                                                const PathInData& relative_path,
-                                                bool* absent) const {
+                                                const PathInData& relative_path, bool* absent,
+                                                bool use_rowset_template) const {
     DORIS_CHECK(_segment != nullptr);
     DORIS_CHECK_GE(read_ordinal, 0);
     DORIS_CHECK_LT(static_cast<size_t>(read_ordinal), _read_schema->num_read_columns());
@@ -90,8 +90,11 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
         }
         ancestor.resize(dot);
     }
+    // Only SEARCH with a writing schema can verify a path beyond the sparse statistics cap.
+    const bool verify_sparse_keys = use_rowset_template && _segment->has_rowset_schema();
     // Avoid a fallible key-index read when the loaded metadata already rules out absence.
-    if (in_doc || stats->has_nested_group || reader->is_exceeded_sparse_column_limit() ||
+    if (in_doc || stats->has_nested_group ||
+        (!verify_sparse_keys && reader->is_exceeded_sparse_column_limit()) ||
         reader->exist_in_sparse_column(relative_path) ||
         reader->get_subcolumn_meta_by_path(relative_path) != nullptr) {
         *absent = false;
@@ -100,7 +103,8 @@ Status IndexExecContext::is_variant_path_absent(int32_t read_ordinal,
     bool has_prefix = false;
     RETURN_IF_ERROR(reader->has_prefix_path(relative_path, &has_prefix, _column_iter_opts.stats,
                                             &_column_iter_opts.io_ctx));
-    *absent = !has_prefix;
+    *absent = !has_prefix && !DORIS_TRY(reader->sparse_stats_may_hide_path(
+                                     relative_path, _column_iter_opts, verify_sparse_keys));
     return Status::OK();
 }
 

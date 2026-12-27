@@ -22,11 +22,13 @@
 #include <glog/logging.h>
 #include <sys/types.h>
 
+#include <atomic>
 #include <cstddef> // for size_t
 #include <cstdint> // for uint32_t
 #include <functional>
 #include <map>
 #include <memory> // for unique_ptr
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -301,7 +303,8 @@ private:
     FieldType _meta_type = FieldType::OLAP_FIELD_TYPE_NONE;
     FieldType _meta_children_column_type = FieldType::OLAP_FIELD_TYPE_NONE;
     bool _meta_is_nullable = false;
-    bool _use_index_page_cache = false;
+    // Iterators can disable caching while other queries seek on the same reader.
+    std::atomic<bool> _use_index_page_cache = false;
     int _be_exec_version = -1;
 
     PagePointer _meta_dict_page;
@@ -616,6 +619,14 @@ public:
     bool is_nullable() { return _reader->is_nullable(); }
 
     bool is_all_dict_encoding() const override { return _is_all_dict_encoding; }
+
+    // DICT pages share these words. Empty until this iterator loads a dictionary.
+    std::span<const StringRef> loaded_dictionary() const {
+        if (!_dict_decoder) {
+            return {};
+        }
+        return {_dict_word_info.get(), _dict_decoder->count()};
+    }
 
     Status init_prefetcher(const SegmentPrefetchParams& params) override;
     void collect_prefetchers(

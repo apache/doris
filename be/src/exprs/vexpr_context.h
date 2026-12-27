@@ -113,7 +113,7 @@ public:
     // index iterator proves nothing: `v.a` may live in the sparse or doc-value column, or in a
     // segment written before its index existed. Requires a segment.
     Status is_variant_path_absent(int32_t read_ordinal, const PathInData& relative_path,
-                                  bool* absent) const;
+                                  bool* absent, bool use_rowset_template = false) const;
 
     bool has_index_result_for_expr(const VExpr* expr) const {
         return _index_result_bitmap.contains(expr);

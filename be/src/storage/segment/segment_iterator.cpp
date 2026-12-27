@@ -1775,6 +1775,13 @@ bool SegmentIterator::_apply_approx_index_result(VExprContext* expr_ctx) {
 }
 
 bool SegmentIterator::_count_on_index_fastpath_safe() const {
+    // Rebinding a CLucene field can recover matches in an older segment. If
+    // COUNT also reads another column or path, it needs the real matching row
+    // IDs to check NULLs. The term frequency alone cannot supply those IDs.
+    if (_index_query_context != nullptr && !_index_query_context->renamed_variant_fields.empty() &&
+        _schema->num_block_columns() > 1) {
+        return false;
+    }
     CountOnIndexFastpathFacts facts;
     facts.is_count_on_index_agg = _opts.push_down_agg_type_opt == TPushAggOp::COUNT_ON_INDEX;
     facts.has_column_predicates = !_col_predicates.empty();
@@ -2258,6 +2265,37 @@ Status SegmentIterator::_init_index_iterators() {
                 }
                 inverted_indexs_holder = variant_reader->find_subcolumn_tablet_indexes(
                         column, data_type, _opts.stats);
+                // The index suffix is already resolved by parent uid. CLucene additionally
+                // looks up a field within that index, e.g. 1.v.s before v became payload.
+                const auto& schema = *_segment->tablet_schema();
+                const auto& root = schema.column_by_uid(column.parent_unique_id());
+                const auto format = schema.get_inverted_index_storage_format();
+                if (!inverted_indexs_holder.empty() &&
+                    root.variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
+                    format != InvertedIndexStorageFormatPB::V1) {
+                    const auto& stored = variant_reader->stored_root_name();
+                    const auto& name = stored.empty() ? root.name_lower_case() : stored;
+                    const bool remap_suffix = name != root.name_lower_case() ||
+                                              (variant_reader->path_encoding() == 1) !=
+                                                      schema.variant_escape_dots_in_keys();
+                    // A backfilled schema can point both template and inherited indexes at
+                    // the new name. The reader returned private copies of the selected indexes.
+                    if (remap_suffix || column.path_info_ptr()->get_parts().front().key != name) {
+                        const auto path =
+                                name + "." + column.path_info_ptr()->copy_pop_front().get_path();
+                        if (remap_suffix) {
+                            for (auto& index : inverted_indexs_holder) {
+                                index->set_escaped_escaped_index_suffix_path(
+                                        path, variant_reader->path_encoding() == 1);
+                            }
+                        }
+                        if (format != InvertedIndexStorageFormatPB::SNII) {
+                            _index_query_context->renamed_variant_fields.emplace(
+                                    _storage_name_and_type[cid].first,
+                                    std::to_string(column.parent_unique_id()) + "." + path);
+                        }
+                    }
+                }
                 // Extract raw pointers from shared_ptr for iteration
                 for (const auto& index_ptr : inverted_indexs_holder) {
                     inverted_indexs.push_back(index_ptr.get());
@@ -3811,6 +3849,8 @@ Status SegmentIterator::_apply_expr_zonemap_to_row_ranges(const VExprContextSPtr
 }
 
 void SegmentIterator::_calculate_common_expr_index_exec_status() {
+    bool has_variant = false;
+    bool has_combined_output = false;
     for (const auto& root_expr_ctx : _common_expr_ctxs_push_down) {
         const auto& root_expr = root_expr_ctx->root();
         if (root_expr == nullptr) {
@@ -3887,6 +3927,24 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
                 }
             }
         }
+
+        if (_opts.push_down_agg_type_opt == TPushAggOp::COUNT_ON_INDEX) {
+            const bool combined = combines_index_results(*root_expr);
+            for (const auto& [cid, _] : _common_expr_to_slotref_map.at(root_expr_ctx.get())) {
+                const auto& column = *_schema->column(cid);
+                const bool extracted = column.is_extracted_column();
+                has_variant |= extracted || column.is_variant_type();
+                const auto uid = extracted ? column.parent_unique_id() : column.unique_id();
+                has_combined_output |= combined && _output_column_uids.contains(uid);
+            }
+        }
+    }
+
+    // SEARCH and compound predicates can match rows with NULL operands.
+    // AND may split a VARIANT match and the counted operand into different
+    // conjuncts. Keep real values for this segment so COUNT sees those NULLs.
+    if (has_variant && has_combined_output) {
+        _opts.push_down_agg_type_opt = TPushAggOp::NONE;
     }
 }
 

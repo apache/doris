@@ -5727,9 +5727,27 @@ TEST_F(VariantColumnWriterReaderTest, test_read_doc_compact_from_doc_value_bucke
     EXPECT_TRUE(st.ok()) << st.msg();
     EXPECT_TRUE(dynamic_cast<HierarchicalDataIterator*>(root_it.get()) != nullptr);
 
+    // A missing TEXT leaf with the same name as a doc bucket must use default fill.
+    TabletColumn text_leaf;
+    text_leaf.set_name(parent_column.name_lower_case() + ".__DORIS_VARIANT_DOC_VALUE__.b0");
+    text_leaf.set_path_info(PathInData(text_leaf.name()));
+    text_leaf.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    text_leaf.set_parent_unique_id(parent_column.unique_id());
+    text_leaf.set_is_nullable(true);
+    ColumnIteratorUPtr text_it;
+    auto before = stats.variant_subtree_default_iter_count;
+    ASSERT_TRUE(
+            variant_column_reader
+                    ->new_iterator(&text_it, &text_leaf, &storage_read_opts, &column_reader_cache)
+                    .ok());
+    ASSERT_NE(text_it, nullptr);
+    EXPECT_EQ(dynamic_cast<segment_v2::VariantDocValueCompactIterator*>(text_it.get()), nullptr);
+    EXPECT_EQ(stats.variant_subtree_default_iter_count, before + 1);
+
     // 6. Read and validate each doc value bucket column: should choose ReadKind::DOC_COMPACT.
     for (int bucket = 0; bucket < kDocBuckets; ++bucket) {
-        TabletColumn doc_bucket_col = variant_util::create_doc_value_column(parent_column, bucket);
+        TabletColumn doc_bucket_col =
+                variant_util::create_doc_value_compaction_column(parent_column, bucket);
         ColumnIteratorUPtr it;
         st = variant_column_reader->new_iterator(&it, &doc_bucket_col, &storage_read_opts,
                                                  &column_reader_cache);
@@ -5958,9 +5976,10 @@ TEST_P(VariantSpecializedWriterCompatibilityTest, doc_compact_writer_round_trip)
     storage_read_opts.io_ctx.reader_type = ReaderType::READER_BASE_COMPACTION;
     set_variant_read_facts(storage_read_opts, _tablet_schema);
 
-    TabletColumn doc_bucket_map = variant_util::create_doc_value_column(parent_column, kBucket);
+    TabletColumn doc_bucket_col =
+            variant_util::create_doc_value_compaction_column(parent_column, kBucket);
     ColumnIteratorUPtr it;
-    st = variant_column_reader->new_iterator(&it, &doc_bucket_map, &storage_read_opts,
+    st = variant_column_reader->new_iterator(&it, &doc_bucket_col, &storage_read_opts,
                                              &column_reader_cache);
     EXPECT_TRUE(st.ok()) << st.msg();
     EXPECT_TRUE(dynamic_cast<segment_v2::VariantDocValueCompactIterator*>(it.get()) != nullptr);

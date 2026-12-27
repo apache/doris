@@ -203,7 +203,20 @@ ScoringIndexCandidates resolve_text_scoring_index_candidates(const TabletSchemaS
     ScoringIndexCandidates candidates {.field_type = scoring_leaf_type(column),
                                        .index_suffix_path = column.suffix_path(),
                                        .index_metas = tablet_schema->inverted_indexs(column),
-                                       .owned_index_metas = {}};
+                                       .owned_index_metas = {},
+                                       .variant_relative_path = {}};
+    // A transient leaf need not have its own serialization version. Use its query root,
+    // even when the tablet schema already has an index for the extracted column.
+    if (column.is_extracted_column() &&
+        tablet_schema->has_column_unique_id(column.parent_unique_id()) &&
+        tablet_schema->column_by_uid(column.parent_unique_id()).variant_serialize_type() ==
+                VariantSerializeTypePB::VARIANT_SERIALIZE_V2) {
+        const auto relative = column.path_info_ptr()->copy_pop_front();
+        if (!relative.empty()) {
+            // Keep the separator so an empty member (v['']) is distinct from no subpath.
+            candidates.variant_relative_path = "." + relative.get_path();
+        }
+    }
 
     // The collector has tablet-schema context but no segment-side variant
     // inference. Resolve only shapes that are deterministic from schema:
@@ -238,7 +251,7 @@ ScoringIndexCandidates resolve_text_scoring_index_candidates(const TabletSchemaS
     candidates.field_type = FieldType::OLAP_FIELD_TYPE_STRING;
     const auto parent_indexes = tablet_schema->inverted_indexs(column.parent_unique_id());
     for (const auto* index : parent_indexes) {
-        if (!index->field_pattern().empty()) {
+        if (index->is_variant_values_index() || !index->field_pattern().empty()) {
             continue;
         }
         auto owned_index = std::make_shared<TabletIndex>(*index);
@@ -266,6 +279,7 @@ void preserve_selected_index_metadata(const ScoringIndexCandidates& candidates,
     DORIS_CHECK(selected_index != nullptr);
     DORIS_CHECK(collect_info != nullptr);
     collect_info->index_meta = selected_index;
+    collect_info->variant_relative_path = candidates.variant_relative_path;
     for (const auto& owned_index : candidates.owned_index_metas) {
         if (owned_index.get() == selected_index) {
             collect_info->owned_index_meta = owned_index;

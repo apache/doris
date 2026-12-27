@@ -250,12 +250,8 @@ public class RewriteSearchToSlots extends OneRewriteRuleFactory {
             return;
         }
         if (node.getField() != null) {
-            for (Map.Entry<String, String> entry : normalized.entrySet()) {
-                if (entry.getKey().equalsIgnoreCase(node.getField())) {
-                    node.setField(entry.getValue());
-                    break;
-                }
-            }
+            // Parent slots are already normalized. JSON path components are case-sensitive.
+            node.setField(normalized.getOrDefault(node.getField(), node.getField()));
         }
         if (node.getChildren() != null) {
             for (SearchDslParser.QsNode child : node.getChildren()) {

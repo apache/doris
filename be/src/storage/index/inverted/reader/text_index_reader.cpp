@@ -585,7 +585,9 @@ Status TextIndexReader::_count_from_df(const IndexQueryContextPtr& context,
     }
     uint64_t df = 0;
     uint64_t document_count = 0;
-    RETURN_IF_ERROR(_term_document_frequency(column_name, index, term, &df, &document_count));
+    // The count-only path bypasses _run_leaf but must consult the same dictionary field.
+    RETURN_IF_ERROR(_term_document_frequency(context->physical_field(column_name), index, term, &df,
+                                             &document_count));
     // The fabricated ids lie inside the index's document domain, which lies inside the segment;
     // the segment's own row count is the one bound a corrupt image cannot move.
     if (df > document_count) {

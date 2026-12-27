@@ -18,6 +18,8 @@
 #pragma once
 
 #include <memory>
+#include <string>
+#include <unordered_map>
 
 namespace roaring {
 class Roaring;
@@ -45,6 +47,15 @@ struct IndexQueryContext {
     CollectionStatisticsPtr collection_statistics;
     CollectionSimilarityPtr collection_similarity;
     std::shared_ptr<const roaring::Roaring> delete_bitmap;
+
+    // Local to this segment and scan. A shared reader for 1.v.s can serve both a scan
+    // started before the rename and another whose logical field is now 1.payload.s.
+    std::unordered_map<std::string, std::string> renamed_variant_fields;
+
+    const std::string& physical_field(const std::string& logical) const {
+        auto it = renamed_variant_fields.find(logical);
+        return it == renamed_variant_fields.end() ? logical : it->second;
+    }
 
     size_t query_limit = 0;
     bool is_asc = false;
