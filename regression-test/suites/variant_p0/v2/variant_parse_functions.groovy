@@ -24,6 +24,22 @@ suite("variant_parse_functions", "p0,nonConcurrent") {
             CAST(parse_to_variant('42') AS INT), CAST(parse_to_variant('"json string"') AS STRING)
     """
 
+    def wide = "99999999999999999999999999999"
+    def mixed = """{"n":${wide},"i":-9223372036854775808,"u":18446744073709551615,"f":1.25,"e":1e-5,"s":"${wide}"}"""
+    ["parse_to_variant", "try_parse_to_variant"].each { fn ->
+        def row = sql """SELECT /*+SET_VAR(enable_fold_constant_by_be=false)*/
+                ${fn}('{"n":${wide}}'), variant_type(v['n']), CAST(v['n'] AS DECIMAL(38,0)),
+                variant_type(v['i']), CAST(v['i'] AS BIGINT),
+                variant_type(v['u']), CAST(v['u'] AS DECIMAL(38,0)),
+                variant_type(v['f']), CAST(v['f'] AS DOUBLE),
+                variant_type(v['e']), CAST(v['e'] AS DOUBLE),
+                variant_type(v['s']), CAST(v['s'] AS STRING)
+            FROM (SELECT ${fn}('${mixed}') AS v) t"""
+        assertEquals(['{"n":' + wide + '}', 'decimal', wide, 'bigint', '-9223372036854775808',
+                      'decimal', '18446744073709551615', 'double', '1.25', 'double', '1.0E-5',
+                      'string', wide], row[0]*.toString())
+    }
+
     def nullableInput = """SELECT 1 AS id, CAST(NULL AS STRING) AS payload
             UNION ALL SELECT 2 AS id, 'null' AS payload
             UNION ALL SELECT 3 AS id, '{"k":1}' AS payload"""

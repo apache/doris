@@ -284,6 +284,47 @@ TEST(FunctionVariantParseTest, DistinguishesSqlNullJsonNullEmptyAndConst) {
     EXPECT_EQ(variant_json_at(constant_result.output, 3), "[1,2]");
 }
 
+TEST(FunctionVariantParseTest, ExactWideIntegers) {
+    const DataTypePtr string_type = std::make_shared<DataTypeString>();
+    const std::string maximum(38, '9');
+    const std::vector<std::string> valid = {
+            "18446744073709551616",
+            "-9223372036854775809",
+            maximum,
+            "-" + maximum,
+            R"({"n":18446744073709551616})",
+            R"([1.25,{"a":-9223372036854775809,"b":"18446744073709551616"},true,null])"};
+    for (const auto* name : {"parse_to_variant", "try_parse_to_variant"}) {
+        ExecutionResult result =
+                execute_parse(name, make_strings(valid), string_type, valid.size());
+        ASSERT_TRUE(result.status.ok()) << result.status.to_string();
+        for (size_t i = 0; i < valid.size(); ++i) {
+            ASSERT_FALSE(is_sql_null_at(result.output, i));
+            EXPECT_EQ(variant_json_at(result.output, i), valid[i]);
+        }
+    }
+
+    const std::vector<std::string> rows = {R"({"a":18446744073709551616,"a":1})",
+                                           "[18446744073709551616,01]",
+                                           R"([18446744073709551616,"k":1}])",
+                                           "[18446744073709551616\v]",
+                                           "1844674407370955161０",
+                                           "[18446744073709551616,1e999]",
+                                           "018446744073709551616",
+                                           "[18446744073709551616] false",
+                                           "18446744073709551616 2",
+                                           "[-" + maximum + "0]",
+                                           R"({"a":18446744073709551616})"};
+    ExecutionResult result =
+            execute_parse("try_parse_to_variant", make_strings(rows), string_type, rows.size());
+    ASSERT_TRUE(result.status.ok()) << result.status.to_string();
+    for (size_t i = 0; i + 1 < rows.size(); ++i) {
+        EXPECT_TRUE(is_sql_null_at(result.output, i)) << rows[i];
+    }
+    ASSERT_FALSE(is_sql_null_at(result.output, rows.size() - 1));
+    EXPECT_EQ(variant_json_at(result.output, rows.size() - 1), rows.back());
+}
+
 TEST(FunctionVariantParseTest, StrictFailureDoesNotPublishPartialBatch) {
     const DataTypePtr string_type = std::make_shared<DataTypeString>();
     ExecutionResult result =
@@ -348,13 +389,13 @@ TEST(FunctionVariantParseTest, ConfiguredInputValidationUsesFailOrOuterNull) {
         EXPECT_TRUE(is_sql_null_at(null.output, 0));
     }
     {
-        // The DOM parser cannot read an integer beyond 64 bits, so the document is invalid JSON.
-        ExecutionResult fail = execute_parse(
-                "parse_to_variant", make_strings({"18446744073709551616"}), string_type, 1);
+        const std::string overflow = "1" + std::string(38, '0');
+        ExecutionResult fail =
+                execute_parse("parse_to_variant", make_strings({overflow}), string_type, 1);
         EXPECT_FALSE(fail.status.ok());
         ExecutionResult null =
-                execute_parse("try_parse_to_variant",
-                              make_strings({R"({"n":18446744073709551616})"}), string_type, 1);
+                execute_parse("try_parse_to_variant", make_strings({R"({"n":-)" + overflow + "}"}),
+                              string_type, 1);
         ASSERT_TRUE(null.status.ok()) << null.status.to_string();
         EXPECT_TRUE(is_sql_null_at(null.output, 0));
     }
