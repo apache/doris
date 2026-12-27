@@ -66,7 +66,9 @@ import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 
 class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
@@ -362,12 +364,12 @@ class IvmDeltaRewriteHelperTest extends IvmDeltaTestBase {
 
         // Non-key NOT NULL target columns with nullable upstream slots must be guarded only when
         // both dml_factor < 0 and slot IS NULL, preserving original slots on live rows.
-        java.util.Map<String, Slot> guardedSlots = new java.util.LinkedHashMap<>();
+        Map<String, Slot> guardedSlots = new LinkedHashMap<>();
         guardedSlots.put("mx", maxIntSlot);
         guardedSlots.put("mn", minStrSlot);
         guardedSlots.put("md", maxDtSlot);
         guardedSlots.put("av", avgSlot);
-        for (java.util.Map.Entry<String, Slot> entry : guardedSlots.entrySet()) {
+        for (Map.Entry<String, Slot> entry : guardedSlots.entrySet()) {
             String col = entry.getKey();
             Slot origSlot = entry.getValue();
             Expression expr = findAliasChild(finalProject, col);
