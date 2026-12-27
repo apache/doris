@@ -34,6 +34,7 @@
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
 #include "util/json/simd_json_parser.h"
+#include "util/string_parser.hpp"
 #include "util/utf8_check.h"
 
 namespace doris {
@@ -159,7 +160,94 @@ public:
         }
     }
 
+    // DOM rejects the entire document for an integer outside int64/uint64. On Demand
+    // exposes the original tokens without rounding. Keep DOM validation for other scalars.
+    bool collect_large_integers(std::string_view json, SimdJSONParser& parser) {
+        const auto first = json.find_first_not_of(" \t\r\n");
+        if (first == std::string_view::npos) {
+            return false;
+        }
+        if (json[first] != '[' && json[first] != '{') {
+            return add_large_integer(json.substr(first));
+        }
+        try {
+            simdjson::padded_string input(json);
+            simdjson::ondemand::parser reader;
+            simdjson::ondemand::document doc = reader.iterate(input);
+            bool found = false;
+            return collect_tokens(doc.get_value(), 0, parser, found) && doc.at_end() && found;
+        } catch (const simdjson::simdjson_error&) {
+            return false;
+        }
+    }
+
 private:
+    bool add_large_integer(std::string_view token) {
+        token = token.substr(0, token.find_last_not_of(" \t\r\n") + 1);
+        const auto digits = token.substr(token.starts_with('-') ? 1 : 0);
+        if (digits.size() < 19 || digits.size() > 38 || digits.front() == '0' ||
+            digits.find_first_not_of("0123456789") != std::string_view::npos) {
+            return false;
+        }
+        StringParser::ParseResult result;
+        const auto value =
+                StringParser::string_to_int<__int128>(token.data(), token.size(), &result);
+        if (result != StringParser::PARSE_SUCCESS ||
+            (value >= std::numeric_limits<int64_t>::min() &&
+             value <= std::numeric_limits<uint64_t>::max())) {
+            return false;
+        }
+        _builder.add_largeint(value);
+        return true;
+    }
+
+    bool collect_tokens(simdjson::ondemand::value value, uint32_t depth, SimdJSONParser& parser,
+                        bool& found) {
+        variant_json::require_json_depth(depth);
+        switch (value.type()) {
+        case simdjson::ondemand::json_type::array: {
+            auto scope = _builder.start_array();
+            for (auto child : value.get_array()) {
+                if (!collect_tokens(child.value(), depth + 1, parser, found)) {
+                    return false;
+                }
+            }
+            scope.finish();
+            return true;
+        }
+        case simdjson::ondemand::json_type::object: {
+            auto scope = _builder.start_object();
+            for (simdjson::ondemand::field field : value.get_object()) {
+                const auto key = field.unescaped_key().value();
+                require_json_key_length(key, _options.max_json_key_length);
+                scope.add_key(to_string_ref(key));
+                if (!collect_tokens(field.value(), depth + 1, parser, found)) {
+                    return false;
+                }
+            }
+            scope.finish();
+            return true;
+        }
+        case simdjson::ondemand::json_type::string:
+            // Consume the string so On Demand cannot skip a following colon as part of a key.
+            _builder.add_string(to_string_ref(value.get_string().value()));
+            return true;
+        default: {
+            const auto token = value.raw_json_token();
+            SimdJSONParser::Element scalar;
+            if (parser.parse(token.data(), token.size(), scalar)) {
+                collect(scalar, depth);
+                return true;
+            }
+            if (!add_large_integer(token)) {
+                return false;
+            }
+            found = true;
+            return true;
+        }
+        }
+    }
+
     void collect_array(const SimdJSONParser::Array& array, uint32_t depth) {
         auto scope = _builder.start_array();
         for (SimdJSONParser::Element child : array) {
@@ -387,6 +475,11 @@ struct JsonStringToVariantEncoder::Impl {
         SimdJSONParser::Element root;
         if (json.size == 0 || !parser.parse(json.data, json.size, root)) {
             if (options.throw_on_invalid_json) {
+                if (options.allow_large_integers && json.size >= 20 &&
+                    JsonTreeCollector(row, options).collect_large_integers(json, parser)) {
+                    row.finish();
+                    return;
+                }
                 throw Exception(ErrorCode::INVALID_ARGUMENT, "Failed to parse JSON as Variant");
             }
             row.add_string(json);
