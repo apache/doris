@@ -87,6 +87,23 @@ public class TabletTest {
         tablet.addReplica(replica3);
     }
 
+    @Test
+    public void testPairedReplicaUsesFreeBackendBeforeDeletingOfflineReplica() {
+        tablet.setChangelogTabletId(2L);
+        tablet.getReplicas().forEach(replica -> replica.adminUpdateVersionInfo(100L, -1L, 100L, 0L));
+        ReplicaAllocation allocation = new ReplicaAllocation((short) 3);
+        infoService.getBackend(3L).setAlive(false);
+        Assertions.assertEquals(Tablet.TabletStatus.REPLICA_MISSING,
+                tablet.getHealth(infoService, 100L, allocation, List.of(1L, 2L, 4L)).status);
+
+        // With no free backend the existing repair path must still handle a bad replica.
+        infoService.getBackend(3L).setAlive(true);
+        infoService.getBackend(4L).setAlive(false);
+        replica3.setBad(true);
+        Assertions.assertEquals(Tablet.TabletStatus.FORCE_REDUNDANT,
+                tablet.getHealth(infoService, 100L, allocation, List.of(1L, 2L, 3L)).status);
+    }
+
     @AfterEach
     public void tearDown() {
         mockedEnvStatic.close();
