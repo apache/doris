@@ -433,7 +433,7 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
     // Snapshot the row limit before the predictor adjusts it on the first batch.
     _initial_block_row_max = _opts.block_row_max;
 
-    _init_virtual_column_exprs();
+    _virtual_column_exprs = _opts.virtual_column_exprs;
     _score_runtime = _opts.score_runtime;
     _ann_topn_runtime = _opts.ann_topn_runtime;
 
@@ -487,18 +487,6 @@ Status SegmentIterator::_init_impl(const StorageReadOptions& opts) {
             _opts.virtual_column_exprs.size(), _common_expr_ctxs_push_down.size());
     _initialize_predicate_results();
     return Status::OK();
-}
-
-static bool contains_virtual_slot_ref(const VExprSPtr& expr) {
-    return expr->is_virtual_slot_ref() ||
-           std::ranges::any_of(expr->children(), contains_virtual_slot_ref);
-}
-
-void SegmentIterator::_init_virtual_column_exprs() {
-    _virtual_column_exprs = _opts.virtual_column_exprs;
-    _has_nested_virtual_columns = std::ranges::any_of(_virtual_column_exprs, [](const auto& entry) {
-        return contains_virtual_slot_ref(entry.second->root());
-    });
 }
 
 void SegmentIterator::_init_column_states() {
@@ -3576,10 +3564,9 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
     selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
-    // A smaller batch can change constant folding, results and argument validation.
-    // Nested slots must be materialized in order. For example, TRIM(s, v) can see
-    // a constant v during filtering but an expanded column during projection.
-    if (_has_nested_virtual_columns || selected_size != original_size ||
+    // Cached columns cover the original rows. Lazy reads can replace placeholder MAP
+    // keys and must not copy STRUCT fields still shared with cached results.
+    if (!_lazy_pruned_ordinals.empty() || selected_size != original_size ||
         (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
         virtual_columns.reset();
     }

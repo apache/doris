@@ -23,3 +23,10 @@ ab
 -- !lazy_fields --
 a	42
 
+-- !lazy_keys --
+true
+false
+
+-- !nested_trim --
+d	c
+

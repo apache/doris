@@ -196,7 +196,6 @@ private:
     inline bool _inverted_index_not_support_pred_type(const PredicateType& type);
 
     void _init_column_states();
-    void _init_virtual_column_exprs();
     void _rebuild_scan_predicate_states();
     void _mark_common_expr_states(const VExprSPtr& expr, bool runtime_generated);
     void _mark_common_expr_column(ColumnId ordinal, bool runtime_generated);
@@ -497,7 +496,6 @@ private:
 
     // cid to virtual column expr
     std::map<ColumnId, VExprContextSPtr> _virtual_column_exprs;
-    bool _has_nested_virtual_columns = false;
 
     IndexQueryContextPtr _index_query_context;
 

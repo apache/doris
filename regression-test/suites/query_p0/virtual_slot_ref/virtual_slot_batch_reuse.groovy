@@ -159,4 +159,42 @@ suite("virtual_slot_batch_reuse") {
         contains "all access paths: [s.a, s.b]"
     }
     qt_lazy_fields lazyFields
+
+    // Both rows survive the NULL check. The keys become available only after filtering.
+    sql "set enable_fold_constant_by_be=false"
+    sql "drop table if exists virtual_slot_lazy_map"
+    sql """
+        CREATE TABLE virtual_slot_lazy_map (
+            id INT NOT NULL, m MAP<STRING,INT> NULL
+        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num" = "1")
+    """
+    sql "INSERT INTO virtual_slot_lazy_map VALUES (1, map('a',1)), (2, map('b',2))"
+    def lazyKeys = """
+        SELECT map_contains_key(m,'a') FROM virtual_slot_lazy_map
+        WHERE map_contains_key(m,'a') IS NOT NULL ORDER BY id
+    """
+    explain {
+        sql lazyKeys
+        verbose true
+        contains "virtualColumn=map_contains_key("
+        contains "predicate access paths: [m.NULL]"
+        contains "all access paths: [m.KEYS, m.NULL]"
+    }
+    qt_lazy_keys lazyKeys
+
+    // A single NULL input makes CONCAT_WS return a constant. Reuse both slots
+    // before expanding that constant for output, regardless of their order.
+    def suffix = "concat_ws('',lower(s),'c')"
+    def nestedTrim = """
+        SELECT trim(payload,${suffix}), ${suffix} FROM virtual_slot_batch_reuse
+        WHERE id = 2 AND length(trim(payload,${suffix})) >= threshold ORDER BY id
+    """
+    explain {
+        sql nestedTrim
+        verbose true
+        contains "virtualColumn=concat_ws("
+        contains "virtualColumn=trim("
+    }
+    qt_nested_trim nestedTrim
 }

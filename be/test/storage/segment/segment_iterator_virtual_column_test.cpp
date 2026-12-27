@@ -28,10 +28,12 @@
 #include "core/column/column_nothing.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "exprs/scan_batch_virtual_columns.h"
 #include "exprs/short_circuit_evaluation_expr.h"
 #include "exprs/vectorized_fn_call.h"
@@ -46,6 +48,7 @@
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/olap_common.h"
 #include "storage/schema.h"
+#include "storage/segment/column_reader.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/segment_iterator.h"
 #include "storage/tablet/tablet_schema.h"
@@ -554,7 +557,73 @@ TEST(SegmentIteratorVirtualColumnTest, DifferentBlockOrInputSizeBypassesReuse) {
     EXPECT_EQ(expr->calls, 3);
 }
 
-TEST(SegmentIteratorVirtualColumnTest, MaterializeNestedSlotsInBlockOrder) {
+TEST(SegmentIteratorVirtualColumnTest, ReleaseSharedStructFieldBeforeLazyRead) {
+    class ReadSecondField final : public ColumnIterator {
+    public:
+        Status seek_to_ordinal(ordinal_t) override { return Status::OK(); }
+        ordinal_t get_current_ordinal() const override { return 0; }
+        Status read_by_rowids(const rowid_t*, size_t, MutableColumnPtr& dst) override {
+            auto& field = assert_cast<ColumnStruct&>(*dst).get_column(1);
+            assert_cast<ColumnInt32&>(field).get_data()[0] = 42;
+            return Status::OK();
+        }
+    };
+
+    RuntimeState state;
+    auto schema = make_tablet_schema(2);
+    auto read_schema = std::make_shared<::doris::ReadSchema>(schema->columns());
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    SegmentIterator iter(nullptr, read_schema, options);
+    auto text = std::make_shared<DataTypeString>();
+    auto type = std::make_shared<DataTypeStruct>(
+            DataTypes {text, std::make_shared<DataTypeInt32>()}, Strings {"a", "b"});
+    auto key = VLiteral::create_shared(text, Field::create_field<TYPE_STRING>(std::string("a")));
+    auto field = make_virtual_function("element_at", make_nullable(text),
+                                       {VSlotRef::create_shared(0, 0, 0, type, "s"), key});
+    auto slot = make_counting_virtual_ref(field, 1)->root();
+    assert_cast<VirtualSlotRef&>(*slot)._slot_id = -1;
+    auto predicate = std::make_shared<VExprContext>(make_virtual_function(
+            "gt", make_nullable(std::make_shared<DataTypeUInt8>()), {slot, key}));
+    ASSERT_TRUE(field->prepare(&state, RowDescriptor {}, predicate.get()).ok());
+    ASSERT_TRUE(predicate->prepare(&state, RowDescriptor {}).ok());
+    ASSERT_TRUE(predicate->open(&state).ok());
+    auto& projection = iter._virtual_column_exprs[1];
+    ASSERT_TRUE(predicate->clone(&state, projection).ok());
+    projection->set_root(field);
+    iter._common_expr_ctxs_push_down = {predicate, predicate};
+    iter._common_expr_ordinals = {0};
+    iter._lazy_pruned_ordinals = {0};
+    iter._column_iterators.resize(1);
+    iter._column_iterators[0] = std::make_unique<ReadSecondField>();
+    iter._block_rowids = {0};
+    iter._sel_rowid_idx = {0};
+    iter._selected_size = 1;
+
+    Block block;
+    auto values = type->create_column();
+    auto& fields = assert_cast<ColumnStruct&>(*values);
+    fields.get_column(0).insert_data("abc", 3);
+    fields.get_column(1).insert_default();
+    const auto* chars = fields.get_column(0).get_data_at(0).data;
+    block.insert({std::move(values), type, "s"});
+    block.insert({ColumnNothing::create(0), field->data_type(), "v"});
+
+    ASSERT_TRUE(iter._execute_common_expr(iter._sel_rowid_idx.data(), iter._selected_size, &block)
+                        .ok());
+    ASSERT_EQ(iter._selected_size, 1);
+    EXPECT_EQ(field->calls, 1);
+    // ELEMENT_AT shares s.a. Recovering s.b must not copy the string buffer.
+    ASSERT_TRUE(iter._read_lazy_pruned_columns(&block).ok());
+    const auto& recovered = assert_cast<const ColumnStruct&>(*block.get_by_position(0).column);
+    EXPECT_EQ(recovered.get_column(0).get_data_at(0).data, chars);
+    EXPECT_EQ(recovered.get_column(1).get_int(0), 42);
+    ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
+    EXPECT_EQ(field->calls, 2);
+    EXPECT_EQ(block.get_by_position(1).column->get_data_at(0).to_string(), "abc");
+}
+
+TEST(SegmentIteratorVirtualColumnTest, ReuseNestedSlotsInEitherBlockOrder) {
     RuntimeState state;
     auto schema = make_tablet_schema(3);
     auto segment = std::make_shared<Segment>(0, RowsetId(), schema, InvertedIndexFileInfo());
@@ -585,12 +654,11 @@ TEST(SegmentIteratorVirtualColumnTest, MaterializeNestedSlotsInBlockOrder) {
         ASSERT_TRUE(trim->prepare(&state, RowDescriptor {}, predicate.get()).ok());
         ASSERT_TRUE(predicate->prepare(&state, RowDescriptor {}).ok());
         ASSERT_TRUE(predicate->open(&state).ok());
-        options.virtual_column_exprs[inner] = std::make_shared<VExprContext>(literal);
-        auto& projection = options.virtual_column_exprs[outer];
+        SegmentIterator iter(segment, read_schema, options);
+        iter._virtual_column_exprs[inner] = std::make_shared<VExprContext>(literal);
+        auto& projection = iter._virtual_column_exprs[outer];
         ASSERT_TRUE(predicate->clone(&state, projection).ok());
         projection->set_root(trim);
-        SegmentIterator iter(segment, read_schema, options);
-        iter._init_virtual_column_exprs();
         iter._common_expr_ctxs_push_down = {predicate, predicate};
         Block block;
         block.insert({ColumnNothing::create(0), text, "v0"});
@@ -603,16 +671,12 @@ TEST(SegmentIteratorVirtualColumnTest, MaterializeNestedSlotsInBlockOrder) {
         ASSERT_TRUE(iter._execute_common_expr(rowids, iter._selected_size, &block).ok());
         ASSERT_EQ(iter._selected_size, 1);
         EXPECT_EQ(trim->calls, 1);
-        // Only an earlier slot has already expanded its constant to a full column.
-        // TRIM requires a constant second argument and must still validate it.
-        auto status = iter._materialization_of_virtual_column(&block);
-        if (inner == 0) {
-            EXPECT_NE(status.to_string().find("function trim must be constant"), std::string::npos);
-        } else {
-            ASSERT_TRUE(status.ok()) << status;
-            EXPECT_EQ(block.get_by_position(outer).column->get_data_at(0).to_string(), "abc");
-        }
-        EXPECT_EQ(trim->calls, 2);
+        // Expand the inner constant for output without running TRIM again.
+        ASSERT_TRUE(iter._materialization_of_virtual_column(&block).ok());
+        EXPECT_EQ(trim->calls, 1);
+        EXPECT_FALSE(is_column_const(*block.get_by_position(inner).column));
+        EXPECT_EQ(block.get_by_position(inner).column->get_data_at(0).to_string(), "x");
+        EXPECT_EQ(block.get_by_position(outer).column->get_data_at(0).to_string(), "abc");
     }
 }
 
