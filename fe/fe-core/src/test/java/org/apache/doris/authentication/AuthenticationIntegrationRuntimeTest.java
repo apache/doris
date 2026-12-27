@@ -103,10 +103,10 @@ class AuthenticationIntegrationRuntimeTest {
         AuthenticationPluginManager pluginManager = Mockito.mock(AuthenticationPluginManager.class);
         Mockito.when(pluginManager.hasFactory("aws_iam")).thenReturn(true);
         Mockito.when(pluginManager.hasFactory("ldap")).thenReturn(true);
-        Mockito.when(pluginManager.getPlugin(Mockito.argThat(
+        Mockito.when(pluginManager.createPlugin(Mockito.argThat(
                 integration -> integration != null && integration.getType().equals("aws_iam"))))
                 .thenReturn(iamPlugin);
-        Mockito.when(pluginManager.getPlugin(Mockito.argThat(
+        Mockito.when(pluginManager.createPlugin(Mockito.argThat(
                 integration -> integration != null && integration.getType().equals("ldap"))))
                 .thenReturn(ldapPlugin);
 
@@ -275,12 +275,10 @@ class AuthenticationIntegrationRuntimeTest {
         pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers));
         AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
         AuthenticationIntegrationMeta meta = meta("broken", "recording", map("marker", "rebuild"));
+        runtime.activatePreparedAuthenticationIntegration(runtime.prepareAuthenticationIntegration(meta));
+        runtime.clearAuthenticationIntegrations();
 
-        Map<String, AuthenticationIntegrationMeta> snapshot = new LinkedHashMap<>();
-        snapshot.put(meta.getName(), meta);
-        runtime.rebuildAuthenticationIntegrations(snapshot);
-
-        Assertions.assertTrue(initializedMarkers.isEmpty());
+        Assertions.assertEquals(List.of("rebuild"), initializedMarkers);
         Assertions.assertNull(runtime.getRuntimeState("broken"));
         Assertions.assertNull(runtime.getBrokenReason("broken"));
     }

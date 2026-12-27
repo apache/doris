@@ -32,10 +32,13 @@ import org.apache.doris.authentication.handler.AuthenticationPluginManager;
 import org.apache.doris.authentication.spi.AuthenticationPlugin;
 import org.apache.doris.authentication.spi.AuthenticationPluginFactory;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.journal.JournalEntity;
 
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -44,10 +47,6 @@ import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
-import java.nio.charset.StandardCharsets;
-import java.util.ArrayList;
-import java.util.Collections;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CountDownLatch;
@@ -57,356 +56,178 @@ import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 
 class EditLogAuthenticationIntegrationReplayTest {
-    private static final String CREATE_USER = "'root'@'%'";
-    private static final String ALTER_USER = "'admin'@'%'";
+    private static final String USER = "'root'@'%'";
+    private final AuthenticationPluginFactory factory = Mockito.mock(AuthenticationPluginFactory.class);
+    private final AuthenticationPlugin first = Mockito.mock(AuthenticationPlugin.class);
+    private final AuthenticationPlugin second = Mockito.mock(AuthenticationPlugin.class);
+    private final AuthenticationPluginManager plugins = new AuthenticationPluginManager();
+    private final AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(plugins);
+    private final Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
+    private final ExecutorService executor = Executors.newFixedThreadPool(2);
+    private final CountDownLatch started = new CountDownLatch(1);
+    private final CountDownLatch resume = new CountDownLatch(1);
+    private AuthenticationIntegrationMeta v1;
+    private AuthenticationIntegrationMeta v2;
+    private MockedStatic<Env> current;
 
-    @Test
-    void testWarmCacheReplayPreservesCommentOnlyAlterAndEvictsOnConfigAlterAndDrop() throws Exception {
-        List<String> initializedMarkers = Collections.synchronizedList(new ArrayList<>());
-        List<String> closedMarkers = Collections.synchronizedList(new ArrayList<>());
-        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
-        pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers, closedMarkers));
-        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
-        AuthenticationIntegrationMgr mgr = new AuthenticationIntegrationMgr();
-
-        Env env = newEnv(mgr, runtime);
-        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
-            envStatic.when(Env::getCurrentEnv).thenReturn(env);
-
-            AuthenticationIntegrationMeta created = AuthenticationIntegrationMeta.fromCreateSql(
-                    "corp_auth", map("type", "recording", "marker", "v1"), "initial", CREATE_USER);
-            EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, created));
-
-            AuthenticationOutcome v1Outcome = runtime.authenticate(
-                    Collections.singletonList(mgr.getAuthenticationIntegration("corp_auth")), request());
-            Assertions.assertTrue(v1Outcome.isSuccess());
-            Assertions.assertEquals("v1", v1Outcome.getPrincipal().orElseThrow().getAuthenticator());
-            Assertions.assertEquals(Collections.singletonList("v1"), initializedMarkers);
-            Assertions.assertTrue(closedMarkers.isEmpty());
-
-            // Comment-only ALTER replay updates metadata without evicting or closing the cached plugin.
-            AuthenticationIntegrationMeta commentOnly = created.withComment("updated comment", ALTER_USER);
-            EditLog.loadJournal(env, 2L, entity(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, commentOnly));
-            Assertions.assertEquals("updated comment",
-                    mgr.getAuthenticationIntegration("corp_auth").getComment());
-            Assertions.assertTrue(closedMarkers.isEmpty());
-            Assertions.assertEquals(AuthenticationIntegrationRuntime.RuntimeState.AVAILABLE,
-                    runtime.getRuntimeState("corp_auth"));
-
-            AuthenticationOutcome afterComment = runtime.authenticate(
-                    Collections.singletonList(mgr.getAuthenticationIntegration("corp_auth")), request());
-            Assertions.assertTrue(afterComment.isSuccess());
-            Assertions.assertEquals(Collections.singletonList("v1"), initializedMarkers);
-
-            // Property-changing ALTER replay evicts v1 so the next login reloads v2.
-            AuthenticationIntegrationMeta altered = commentOnly.withAlterProperties(
-                    map("marker", "v2"), ALTER_USER);
-            EditLog.loadJournal(env, 3L, entity(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, altered));
-            Assertions.assertEquals(Collections.singletonList("v1"), closedMarkers);
-            Assertions.assertNull(runtime.getRuntimeState("corp_auth"));
-
-            AuthenticationOutcome v2Outcome = runtime.authenticate(
-                    Collections.singletonList(mgr.getAuthenticationIntegration("corp_auth")), request());
-            Assertions.assertTrue(v2Outcome.isSuccess());
-            Assertions.assertEquals("v2", v2Outcome.getPrincipal().orElseThrow().getAuthenticator());
-            Assertions.assertEquals(2, initializedMarkers.size());
-
-            // DROP replay removes metadata and evicts and closes v2.
-            EditLog.loadJournal(env, 4L, entity(
-                    OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
-                    new DropAuthenticationIntegrationOperationLog("corp_auth")));
-            Assertions.assertNull(mgr.getAuthenticationIntegration("corp_auth"));
-            Assertions.assertNull(runtime.getRuntimeState("corp_auth"));
-            Assertions.assertEquals(2, closedMarkers.size());
-            Assertions.assertEquals("v2", closedMarkers.get(1));
-        }
-    }
-
-    @Test
-    void testConcurrentLoginCannotReplacePluginAfterAlterReplay() throws Exception {
-        assertConcurrentLoginAfterReplay(false);
-    }
-
-    @Test
-    void testConcurrentLoginCannotRepopulateCacheAfterDropReplay() throws Exception {
-        assertConcurrentLoginAfterReplay(true);
-    }
-
-    private void assertConcurrentLoginAfterReplay(boolean drop) throws Exception {
-        List<String> initialized = Collections.synchronizedList(new ArrayList<>());
-        List<String> closed = Collections.synchronizedList(new ArrayList<>());
-        AuthenticationPluginManager plugins = Mockito.spy(new AuthenticationPluginManager());
-        plugins.registerFactory(new RecordingPluginFactory(initialized, closed));
-        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(plugins);
-        Env env = newEnv(new AuthenticationIntegrationMgr(), runtime);
-        AuthenticationIntegrationMeta v1 = AuthenticationIntegrationMeta.fromCreateSql(
-                "corp_auth", map("type", "recording", "marker", "v1"), null, CREATE_USER);
-        AuthenticationIntegrationMeta v2 = v1.withAlterProperties(map("marker", "v2"), ALTER_USER);
-        EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1));
-
-        CountDownLatch lookupStarted = new CountDownLatch(1);
-        CountDownLatch resumeLookup = new CountDownLatch(1);
-        ExecutorService executor = Executors.newSingleThreadExecutor();
-        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
-            envStatic.when(Env::getCurrentEnv).thenReturn(env);
-            runtime.authenticate(Collections.singletonList(v1), request());
-            // Park the first login after reading v1, before it can touch the plugin cache.
-            Mockito.doAnswer(invocation -> {
-                if (lookupStarted.getCount() > 0) {
-                    lookupStarted.countDown();
-                    Assertions.assertTrue(resumeLookup.await(30, TimeUnit.SECONDS));
-                }
-                return invocation.callRealMethod();
-            }).when(plugins).hasFactory("recording");
-            Future<AuthenticationOutcome> login = executor.submit(() -> {
-                // Mockito static mocks only apply to the thread that registered them.
-                try (MockedStatic<Env> workerEnv = Mockito.mockStatic(Env.class)) {
-                    workerEnv.when(Env::getCurrentEnv).thenReturn(env);
-                    return runtime.authenticate(Collections.singletonList(v1), request());
-                }
-            });
-            Assertions.assertTrue(lookupStarted.await(30, TimeUnit.SECONDS));
-            if (drop) {
-                EditLog.loadJournal(env, 2L, entity(OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
-                        new DropAuthenticationIntegrationOperationLog(v1.getName())));
-            } else {
-                EditLog.loadJournal(env, 2L, entity(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, v2));
-                AuthenticationOutcome newer = runtime.authenticate(Collections.singletonList(v2), request());
-                Assertions.assertEquals("v2", newer.getPrincipal().orElseThrow().getAuthenticator());
-            }
-            resumeLookup.countDown();
-            AuthenticationOutcome outcome = login.get(30, TimeUnit.SECONDS);
-            if (drop) {
-                Assertions.assertTrue(outcome.isFailure());
-                Assertions.assertEquals(AuthenticationFailureType.MISCONFIGURED,
-                        outcome.getAuthResult().getException().getFailureType());
-                Assertions.assertEquals(0, plugins.getCachedPluginCount());
-                Assertions.assertNull(runtime.getRuntimeState(v1.getName()));
-                Assertions.assertNull(runtime.getBrokenReason(v1.getName()));
-                EditLog.loadJournal(env, 3L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v2));
-            } else {
-                Assertions.assertEquals("v2", outcome.getPrincipal().orElseThrow().getAuthenticator());
-            }
-            AuthenticationOutcome next = runtime.authenticate(Collections.singletonList(v2), request());
-            Assertions.assertEquals("v2", next.getPrincipal().orElseThrow().getAuthenticator());
-            Assertions.assertEquals(List.of("v1", "v2"), initialized);
-            Assertions.assertEquals(Collections.singletonList("v1"), closed);
-        } finally {
-            resumeLookup.countDown();
-            executor.shutdownNow();
-        }
-    }
-
-    @Test
-    void testLoadAuthenticationIntegrationsRebuildsWarmRuntimeCache() throws Exception {
-        List<String> initializedMarkers = Collections.synchronizedList(new ArrayList<>());
-        List<String> closedMarkers = Collections.synchronizedList(new ArrayList<>());
-        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
-        pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers, closedMarkers));
-        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
-        AuthenticationIntegrationMgr initialMgr = new AuthenticationIntegrationMgr();
-
-        Env env = newEnv(initialMgr, runtime);
-        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
-            envStatic.when(Env::getCurrentEnv).thenReturn(env);
-
-            AuthenticationIntegrationMeta oldMeta = AuthenticationIntegrationMeta.fromCreateSql(
-                    "corp_auth", map("type", "recording", "marker", "old_v1"), null, CREATE_USER);
-            EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, oldMeta));
-            AuthenticationOutcome beforeLoad = runtime.authenticate(
-                    Collections.singletonList(initialMgr.getAuthenticationIntegration("corp_auth")), request());
-            Assertions.assertEquals("old_v1", beforeLoad.getPrincipal().orElseThrow().getAuthenticator());
-
-            AuthenticationIntegrationMgr imageMgr = new AuthenticationIntegrationMgr();
-            imageMgr.replayCreateAuthenticationIntegration(AuthenticationIntegrationMeta.fromCreateSql(
-                    "corp_auth", map("type", "recording", "marker", "img_v2"), null, CREATE_USER));
-
-            ByteArrayOutputStream bos = new ByteArrayOutputStream();
-            try (DataOutputStream dos = new DataOutputStream(bos)) {
-                imageMgr.write(dos);
-            }
-            try (DataInputStream dis = new DataInputStream(new ByteArrayInputStream(bos.toByteArray()))) {
-                long checksum = env.loadAuthenticationIntegrations(dis, 42L);
-                Assertions.assertEquals(42L, checksum);
-            }
-
-            Assertions.assertEquals(Collections.singletonList("old_v1"), closedMarkers);
-            Assertions.assertNull(runtime.getRuntimeState("corp_auth"));
-
-            AuthenticationOutcome afterLoad = runtime.authenticate(
-                    Collections.singletonList(
-                            env.getAuthenticationIntegrationMgr().getAuthenticationIntegration("corp_auth")),
-                    request());
-            Assertions.assertTrue(afterLoad.isSuccess());
-            Assertions.assertEquals("img_v2", afterLoad.getPrincipal().orElseThrow().getAuthenticator());
-        }
-    }
-
-    @Test
-    void testReplayAndImageLoadSurviveRuntimeExceptionFromPluginClose() throws Exception {
-        List<String> initializedMarkers = Collections.synchronizedList(new ArrayList<>());
-        List<String> closedMarkers = Collections.synchronizedList(new ArrayList<>());
-        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
-        pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers, closedMarkers));
-        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
-        AuthenticationIntegrationMgr mgr = new AuthenticationIntegrationMgr();
-
-        Env env = newEnv(mgr, runtime);
-        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
-            envStatic.when(Env::getCurrentEnv).thenReturn(env);
-
-            AuthenticationIntegrationMeta v1 = AuthenticationIntegrationMeta.fromCreateSql(
-                    "flaky_auth",
-                    map("type", "recording", "marker", "flaky_v1", "fail_close", "true"),
-                    null,
-                    CREATE_USER);
-            EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1));
-            AuthenticationOutcome outcome1 = runtime.authenticate(
-                    Collections.singletonList(mgr.getAuthenticationIntegration("flaky_auth")), request());
-            Assertions.assertEquals("flaky_v1", outcome1.getPrincipal().orElseThrow().getAuthenticator());
-
-            // ALTER and DROP must complete cleanly even though close() throws RuntimeException.
-            AuthenticationIntegrationMeta v2 = v1.withAlterProperties(
-                    map("marker", "flaky_v2", "fail_close", "true"), ALTER_USER);
-            Assertions.assertDoesNotThrow(() -> EditLog.loadJournal(
-                    env, 2L, entity(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, v2)));
-            AuthenticationOutcome outcome2 = runtime.authenticate(
-                    Collections.singletonList(mgr.getAuthenticationIntegration("flaky_auth")), request());
-            Assertions.assertEquals("flaky_v2", outcome2.getPrincipal().orElseThrow().getAuthenticator());
-
-            Assertions.assertDoesNotThrow(() -> EditLog.loadJournal(env, 3L, entity(
-                    OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
-                    new DropAuthenticationIntegrationOperationLog("flaky_auth"))));
-            Assertions.assertNull(mgr.getAuthenticationIntegration("flaky_auth"));
-            Assertions.assertEquals(2, closedMarkers.size());
-        }
-    }
-
-    @Test
-    void testIdempotentReplayPreservesAlreadyMatchingCachedPlugin() throws Exception {
-        List<String> initializedMarkers = Collections.synchronizedList(new ArrayList<>());
-        List<String> closedMarkers = Collections.synchronizedList(new ArrayList<>());
-        AuthenticationPluginManager pluginManager = new AuthenticationPluginManager();
-        pluginManager.registerFactory(new RecordingPluginFactory(initializedMarkers, closedMarkers));
-        AuthenticationIntegrationRuntime runtime = new AuthenticationIntegrationRuntime(pluginManager);
-        AuthenticationIntegrationMgr mgr = new AuthenticationIntegrationMgr();
-
-        Env env = newEnv(mgr, runtime);
-        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class)) {
-            envStatic.when(Env::getCurrentEnv).thenReturn(env);
-
-            AuthenticationIntegrationMeta v1 = AuthenticationIntegrationMeta.fromCreateSql(
-                    "same_auth", map("type", "recording", "marker", "v1"), null, CREATE_USER);
-            EditLog.loadJournal(env, 1L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1));
-            runtime.authenticate(
-                    Collections.singletonList(mgr.getAuthenticationIntegration("same_auth")), request());
-
-            // Replaying CREATE with identical runtime config keeps the already matching cached plugin.
-            EditLog.loadJournal(env, 2L, entity(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1));
-            runtime.authenticate(
-                    Collections.singletonList(mgr.getAuthenticationIntegration("same_auth")), request());
-
-            Assertions.assertEquals(Collections.singletonList("v1"), initializedMarkers);
-            Assertions.assertTrue(closedMarkers.isEmpty());
-        }
-    }
-
-    private static Env newEnv(AuthenticationIntegrationMgr mgr, AuthenticationIntegrationRuntime runtime) {
-        Env env = Mockito.mock(Env.class, Mockito.CALLS_REAL_METHODS);
-        Deencapsulation.setField(env, "authenticationIntegrationMgr", mgr);
+    @BeforeEach
+    void setUp() throws Exception {
+        current = Mockito.mockStatic(Env.class);
+        current.when(Env::getCurrentEnv).thenReturn(env);
+        Deencapsulation.setField(env, "authenticationIntegrationMgr", new AuthenticationIntegrationMgr());
         Deencapsulation.setField(env, "authenticationIntegrationRuntime", runtime);
         Deencapsulation.setField(env, "roleMappingMgr", new RoleMappingMgr());
-        return env;
+        Mockito.when(factory.name()).thenReturn("recording");
+        Mockito.when(factory.create()).thenReturn(first, second);
+        plugins.registerFactory(factory);
+        recordMarker(first);
+        recordMarker(second);
+        v1 = AuthenticationIntegrationMeta.fromCreateSql(
+                "corp", Map.of("type", "recording", "marker", "v1"), null, USER);
+        v2 = v1.withAlterProperties(Map.of("marker", "v2"), USER);
+        replay(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1);
     }
 
-    private static JournalEntity entity(short opCode, org.apache.doris.common.io.Writable data) {
-        JournalEntity entity = new JournalEntity();
-        entity.setOpCode(opCode);
-        entity.setData(data);
-        return entity;
+    @AfterEach
+    void tearDown() {
+        resume.countDown();
+        executor.shutdownNow();
+        current.close();
     }
 
-    private static AuthenticationRequest request() {
-        return AuthenticationRequest.builder()
-                .username("alice")
-                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD)
-                .credential("secret".getBytes(StandardCharsets.UTF_8))
-                .build();
+    // Report the configuration captured at initialization, just as LDAP retains its client.
+    private void recordMarker(AuthenticationPlugin plugin) throws Exception {
+        Mockito.when(plugin.supports(Mockito.any())).thenReturn(true);
+        Mockito.doAnswer(call -> {
+            AuthenticationIntegration config = call.getArgument(0);
+            Mockito.when(plugin.authenticate(Mockito.any(), Mockito.any())).thenReturn(
+                    AuthenticationResult.success(BasicPrincipal.builder().name("alice")
+                            .authenticator(config.getProperty("marker", "missing")).build()));
+            return null;
+        }).when(plugin).initialize(Mockito.any(AuthenticationIntegration.class));
     }
 
-    private static Map<String, String> map(String... kv) {
-        Map<String, String> result = new LinkedHashMap<>();
-        for (int i = 0; i < kv.length; i += 2) {
-            result.put(kv[i], kv[i + 1]);
-        }
-        return result;
+    private void replay(short op, Writable data) {
+        JournalEntity journal = new JournalEntity();
+        journal.setOpCode(op);
+        journal.setData(data);
+        EditLog.loadJournal(env, 1L, journal);
     }
 
-    private static final class RecordingPluginFactory implements AuthenticationPluginFactory {
-        private final List<String> initializedMarkers;
-        private final List<String> closedMarkers;
-
-        private RecordingPluginFactory(List<String> initializedMarkers, List<String> closedMarkers) {
-            this.initializedMarkers = initializedMarkers;
-            this.closedMarkers = closedMarkers;
-        }
-
-        @Override
-        public String name() {
-            return "recording";
-        }
-
-        @Override
-        public AuthenticationPlugin create() {
-            return new RecordingPlugin(initializedMarkers, closedMarkers);
-        }
+    private AuthenticationOutcome login() throws Exception {
+        AuthenticationRequest request = AuthenticationRequest.builder().username("alice")
+                .credentialType(CredentialType.CLEAR_TEXT_PASSWORD).credential(new byte[] {1}).build();
+        return runtime.authenticate(List.of(v1), request);
     }
 
-    private static final class RecordingPlugin implements AuthenticationPlugin {
-        private final List<String> initializedMarkers;
-        private final List<String> closedMarkers;
-        private String marker;
-        private boolean failClose;
-
-        private RecordingPlugin(List<String> initializedMarkers, List<String> closedMarkers) {
-            this.initializedMarkers = initializedMarkers;
-            this.closedMarkers = closedMarkers;
-        }
-
-        @Override
-        public String name() {
-            return "recording";
-        }
-
-        @Override
-        public void initialize(AuthenticationIntegration integration) {
-            marker = integration.getProperty("marker", "missing");
-            failClose = Boolean.parseBoolean(integration.getProperty("fail_close", "false"));
-            initializedMarkers.add(marker);
-        }
-
-        @Override
-        public void close() {
-            if (marker != null) {
-                closedMarkers.add(marker);
+    private Future<AuthenticationOutcome> startLogin() throws Exception {
+        Future<AuthenticationOutcome> login = executor.submit(() -> {
+            try (MockedStatic<Env> worker = Mockito.mockStatic(Env.class)) {
+                worker.when(Env::getCurrentEnv).thenReturn(env);
+                return login();
             }
-            if (failClose) {
-                throw new IllegalStateException("Simulated close failure for " + marker);
-            }
-        }
+        });
+        Assertions.assertTrue(started.await(10, TimeUnit.SECONDS));
+        return login;
+    }
 
-        @Override
-        public boolean supports(AuthenticationRequest request) {
+    private void pause() throws Exception {
+        started.countDown();
+        Assertions.assertTrue(resume.await(30, TimeUnit.SECONDS));
+    }
+
+    @Test
+    void testWarmCacheReplay() throws Exception {
+        Assertions.assertEquals("v1", login().getPrincipal().orElseThrow().getAuthenticator());
+        replay(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1);
+        replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, v1.withComment("updated", USER));
+        Assertions.assertEquals("updated", login().getIntegration().getComment().orElseThrow());
+        Mockito.verify(factory).create();
+        Mockito.verify(first, Mockito.never()).close();
+
+        Mockito.doThrow(new IllegalStateException("close failed")).when(first).close();
+        replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, v2);
+        Assertions.assertNull(runtime.getRuntimeState("corp"));
+        Assertions.assertEquals("v2", login().getPrincipal().orElseThrow().getAuthenticator());
+        Mockito.verify(first, Mockito.timeout(5000)).close();
+        replay(OperationType.OP_DROP_AUTHENTICATION_INTEGRATION, new DropAuthenticationIntegrationOperationLog("corp"));
+        Assertions.assertNull(env.getAuthenticationIntegrationMgr().getAuthenticationIntegration("corp"));
+        Assertions.assertNull(runtime.getRuntimeState("corp"));
+        Mockito.verify(second, Mockito.timeout(5000)).close();
+    }
+
+    @Test
+    void testReplayDoesNotWaitForPluginInitialization() throws Exception {
+        Mockito.doAnswer(call -> {
+            pause();
+            return null;
+        }).when(first).initialize(Mockito.any(AuthenticationIntegration.class));
+        Future<AuthenticationOutcome> pending = startLogin();
+        AuthenticationIntegrationMeta comment = v1.withComment("updated", USER);
+        executor.submit(() -> replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, comment))
+                .get(5, TimeUnit.SECONDS);
+        replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, v2);
+        Assertions.assertEquals("v2", login().getPrincipal().orElseThrow().getAuthenticator());
+        resume.countDown();
+        Assertions.assertEquals("v2",
+                pending.get(10, TimeUnit.SECONDS).getPrincipal().orElseThrow().getAuthenticator());
+        Mockito.verify(first, Mockito.timeout(5000)).close();
+        Mockito.verify(factory, Mockito.times(2)).create();
+    }
+
+    @Test
+    void testDropDuringInitialization() throws Exception {
+        Mockito.doAnswer(call -> {
+            pause();
+            return null;
+        }).when(first).initialize(Mockito.any(AuthenticationIntegration.class));
+        Future<AuthenticationOutcome> pending = startLogin();
+        replay(OperationType.OP_DROP_AUTHENTICATION_INTEGRATION, new DropAuthenticationIntegrationOperationLog("corp"));
+        resume.countDown();
+        Assertions.assertEquals(AuthenticationFailureType.MISCONFIGURED,
+                pending.get(10, TimeUnit.SECONDS).getAuthResult().getException().getFailureType());
+        Mockito.verify(first, Mockito.timeout(5000)).close();
+        Assertions.assertNull(runtime.getRuntimeState("corp"));
+        Assertions.assertNull(runtime.getBrokenReason("corp"));
+        replay(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v2);
+        Assertions.assertEquals("v2", login().getPrincipal().orElseThrow().getAuthenticator());
+    }
+
+    @Test
+    void testReplayDefersCloseUntilLoginFinishes() throws Exception {
+        AuthenticationIntegrationRuntime.PreparedAuthenticationIntegration prepared =
+                runtime.prepareAuthenticationIntegration(v1);
+        runtime.activatePreparedAuthenticationIntegration(prepared);
+        Mockito.when(first.supports(Mockito.any())).thenAnswer(call -> {
+            pause();
             return true;
-        }
+        });
+        Future<AuthenticationOutcome> pending = startLogin();
+        // Reinstalling the same instance must preserve the active login's reference.
+        runtime.activatePreparedAuthenticationIntegration(prepared);
+        replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, v2);
+        Assertions.assertEquals("v2", login().getPrincipal().orElseThrow().getAuthenticator());
+        Mockito.verify(first, Mockito.never()).close();
+        resume.countDown();
+        Assertions.assertEquals("v1",
+                pending.get(10, TimeUnit.SECONDS).getPrincipal().orElseThrow().getAuthenticator());
+        Mockito.verify(first, Mockito.timeout(5000)).close();
+    }
 
-        @Override
-        public AuthenticationResult authenticate(
-                AuthenticationRequest request, AuthenticationIntegration integration) {
-            return AuthenticationResult.success(BasicPrincipal.builder()
-                    .name(request.getUsername())
-                    .authenticator(marker)
-                    .build());
+    @Test
+    void testImageClearsWarmRuntime() throws Exception {
+        Assertions.assertEquals("v1", login().getPrincipal().orElseThrow().getAuthenticator());
+        AuthenticationIntegrationMgr image = new AuthenticationIntegrationMgr();
+        image.replayUpsertAuthenticationIntegration(v2, new AuthenticationIntegrationRuntime());
+        ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+        try (DataOutputStream out = new DataOutputStream(bytes)) {
+            image.write(out);
         }
+        try (DataInputStream in = new DataInputStream(new ByteArrayInputStream(bytes.toByteArray()))) {
+            Assertions.assertEquals(42L, env.loadAuthenticationIntegrations(in, 42L));
+        }
+        Mockito.verify(first, Mockito.timeout(5000)).close();
+        Assertions.assertNull(runtime.getRuntimeState("corp"));
+        Assertions.assertEquals("v2", login().getPrincipal().orElseThrow().getAuthenticator());
     }
 }

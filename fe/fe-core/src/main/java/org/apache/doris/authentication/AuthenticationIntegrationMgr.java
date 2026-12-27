@@ -160,43 +160,17 @@ public class AuthenticationIntegrationMgr implements Writable {
         }
     }
 
-    public void replayCreateAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
-        replayCreateAuthenticationIntegration(meta, null);
-    }
-
-    public void replayCreateAuthenticationIntegration(
+    public void replayUpsertAuthenticationIntegration(
             AuthenticationIntegrationMeta meta, AuthenticationIntegrationRuntime runtime) {
         writeLock();
         try {
-            nameToIntegration.put(meta.getName(), meta);
-            if (runtime != null) {
-                runtime.replayUpsertAuthenticationIntegration(meta);
+            AuthenticationIntegrationMeta previous = nameToIntegration.put(meta.getName(), meta);
+            if (!meta.hasSameRuntimeConfig(previous)) {
+                runtime.markAuthenticationIntegrationDirty(meta.getName());
             }
         } finally {
             writeUnlock();
         }
-    }
-
-    public void replayAlterAuthenticationIntegration(AuthenticationIntegrationMeta meta) {
-        replayAlterAuthenticationIntegration(meta, null);
-    }
-
-    public void replayAlterAuthenticationIntegration(
-            AuthenticationIntegrationMeta meta, AuthenticationIntegrationRuntime runtime) {
-        writeLock();
-        try {
-            AuthenticationIntegrationMeta previous = nameToIntegration.get(meta.getName());
-            nameToIntegration.put(meta.getName(), meta);
-            if (runtime != null && (previous == null || !previous.hasSameRuntimeConfig(meta))) {
-                runtime.replayUpsertAuthenticationIntegration(meta);
-            }
-        } finally {
-            writeUnlock();
-        }
-    }
-
-    public void replayDropAuthenticationIntegration(DropAuthenticationIntegrationOperationLog log) {
-        replayDropAuthenticationIntegration(log, null);
     }
 
     public void replayDropAuthenticationIntegration(
@@ -204,9 +178,7 @@ public class AuthenticationIntegrationMgr implements Writable {
         writeLock();
         try {
             nameToIntegration.remove(log.getIntegrationName());
-            if (runtime != null) {
-                runtime.removeAuthenticationIntegration(log.getIntegrationName());
-            }
+            runtime.removeAuthenticationIntegration(log.getIntegrationName());
         } finally {
             writeUnlock();
         }

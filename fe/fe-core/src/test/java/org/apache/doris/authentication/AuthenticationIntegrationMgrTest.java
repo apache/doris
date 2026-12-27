@@ -197,15 +197,15 @@ class AuthenticationIntegrationMgrTest {
                 "corp_ldap", map("type", "ldap", "ldap.server", "ldap://old"), null, CREATE_USER);
         AuthenticationIntegrationMeta meta2 = meta1.withAlterProperties(map("ldap.server", "ldap://new"), ALTER_USER);
 
-        mgr.replayCreateAuthenticationIntegration(meta1);
-        mgr.replayAlterAuthenticationIntegration(meta2);
+        mgr.replayUpsertAuthenticationIntegration(meta1, runtime);
+        mgr.replayUpsertAuthenticationIntegration(meta2, runtime);
 
         Map<String, AuthenticationIntegrationMeta> copy = mgr.getAuthenticationIntegrations();
         Assertions.assertEquals(1, copy.size());
         Assertions.assertThrows(UnsupportedOperationException.class,
                 () -> copy.put("x", meta1));
 
-        mgr.replayDropAuthenticationIntegration(new DropAuthenticationIntegrationOperationLog("corp_ldap"));
+        mgr.replayDropAuthenticationIntegration(new DropAuthenticationIntegrationOperationLog("corp_ldap"), runtime);
         Assertions.assertTrue(mgr.getAuthenticationIntegrations().isEmpty());
     }
 
@@ -236,7 +236,7 @@ class AuthenticationIntegrationMgrTest {
                         "ldap.server", "ldap://127.0.0.1:389"),
                 "comment",
                 CREATE_USER);
-        mgr.replayCreateAuthenticationIntegration(meta);
+        mgr.replayUpsertAuthenticationIntegration(meta, runtime);
 
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         try (DataOutputStream dos = new DataOutputStream(bos)) {
