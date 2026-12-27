@@ -134,11 +134,34 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
     // Will be updated periodically by calling updateKafkaPartitions();
     private List<Integer> newCurrentKafkaPartition = Lists.newArrayList();
 
+    // Same as KafkaShareConsumerPool::LOCK_KEEP_MS in BE.
+    private static final long SHARE_RETRY_DELAY_MS = 30_000L;
+
     @SerializedName(value = "useShareConsumer")
     private boolean useShareConsumer;
 
     public boolean isUseShareConsumer() {
         return useShareConsumer;
+    }
+
+    private static void checkShareJob(CreateRoutineLoadInfo info) throws DdlException {
+        if (Config.isCloudMode()) {
+            throw new DdlException("Share consumption is experimental and does not support cloud mode");
+        }
+        // The default is 256 tasks, which only the partition count limits. Kafka admits 200 share readers.
+        if (!info.getJobProperties().containsKey(CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY)) {
+            throw new DdlException(CreateRoutineLoadInfo.DESIRED_CONCURRENT_NUMBER_PROPERTY
+                    + " is required with share consumption");
+        }
+    }
+
+    @Override
+    protected TransactionState.TxnStatusChangeReason parseAbortReason(String reason) {
+        // The reason also quotes the last error, which may contain another keyword such as TIMEOUT.
+        if (useShareConsumer && reason.contains("PAUSE:")) {
+            return TransactionState.TxnStatusChangeReason.PAUSE;
+        }
+        return super.parseAbortReason(reason);
     }
 
     public KafkaRoutineLoadJob() {
@@ -446,6 +469,11 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         KafkaTaskInfo kafkaTaskInfo = new KafkaTaskInfo(oldKafkaTaskInfo,
                 ((KafkaProgress) progress).getPartitionIdToOffset(oldKafkaTaskInfo.getPartitions()), isMultiTable());
         kafkaTaskInfo.setDelaySchedule(delaySchedule || oldKafkaTaskInfo.isDelaySchedule());
+        if (useShareConsumer && delaySchedule) {
+            // The failed reader still holds its record locks, so an earlier retry only adds group members.
+            kafkaTaskInfo.setLastScheduledTime(Math.max(kafkaTaskInfo.getLastScheduledTime(),
+                    System.currentTimeMillis() + SHARE_RETRY_DELAY_MS - maxBatchIntervalS * 1000));
+        }
         // remove old task
         routineLoadTaskInfoList.remove(routineLoadTaskInfo);
         // add new task
@@ -731,8 +759,8 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         KafkaDataSourceProperties kafkaDataSourceProperties
                 = (KafkaDataSourceProperties) info.getDataSourceProperties();
         useShareConsumer = kafkaDataSourceProperties.isUseShareConsumer();
-        if (useShareConsumer && Config.isCloudMode()) {
-            throw new DdlException("Share consumption is experimental and does not support cloud mode");
+        if (useShareConsumer) {
+            checkShareJob(info);
         }
         if (MapUtils.isNotEmpty(kafkaDataSourceProperties.getCustomKafkaProperties())) {
             setCustomKafkaProperties(kafkaDataSourceProperties.getCustomKafkaProperties());
@@ -780,7 +808,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         Map<String, String> dataSourceProperties = Maps.newHashMap();
         dataSourceProperties.put("brokerList", brokerList);
         dataSourceProperties.put("topic", topic);
-        dataSourceProperties.put("consumerType", useShareConsumer ? "share" : "standard");
+        if (useShareConsumer) {
+            dataSourceProperties.put("consumerType", "share");
+        }
         List<Integer> sortedPartitions = Lists.newArrayList(currentKafkaPartitions);
         Collections.sort(sortedPartitions);
         dataSourceProperties.put("currentKafkaPartitions", Joiner.on(",").join(sortedPartitions));
@@ -806,8 +836,9 @@ public class KafkaRoutineLoadJob extends RoutineLoadJob {
         Map<String, String> dataSourceProperties = Maps.newHashMap();
         dataSourceProperties.put("kafka_broker_list", brokerList);
         dataSourceProperties.put("kafka_topic", topic);
-        dataSourceProperties.put(KafkaDataSourceProperties.KAFKA_CONSUMER_TYPE,
-                useShareConsumer ? "share" : "standard");
+        if (useShareConsumer) {
+            dataSourceProperties.put(KafkaDataSourceProperties.KAFKA_CONSUMER_TYPE, "share");
+        }
         return dataSourceProperties;
     }
 

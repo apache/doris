@@ -17,6 +17,8 @@
 
 package org.apache.doris.load.routineload;
 
+import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.load.loadv2.LoadTask;
 import org.apache.doris.load.routineload.kafka.KafkaRoutineLoadJob;
@@ -160,6 +162,30 @@ public class RoutineLoadShowCreateRoundTripTest extends TestWithFeService {
         Assertions.assertEquals('\\', job.getEscape());
         Assertions.assertTrue(job.getEmptyFieldAsNull());
         Assertions.assertEquals("it's the \"csv\" job", Deencapsulation.getField(job, "comment"));
+    }
+
+    @Test
+    public void testShareJob() throws Exception {
+        String source = "FROM KAFKA (\n"
+                + "'kafka_broker_list' = '127.0.0.1:9092',\n"
+                + "'kafka_topic' = 'topic_share',\n"
+                + "'kafka_consumer_type' = 'share',\n"
+                + "'property.group.id' = 'share_group'\n"
+                + ")";
+        KafkaRoutineLoadJob job = assertRoundTrip("CREATE ROUTINE LOAD rl_db.job_share ON dup_tbl\n"
+                + "PROPERTIES ('desired_concurrent_number' = '9')\n" + source);
+        Assertions.assertTrue(job.isUseShareConsumer());
+
+        DdlException e = Assertions.assertThrows(DdlException.class, () -> createJob(
+                "CREATE ROUTINE LOAD rl_db.job_share ON dup_tbl\n" + source));
+        Assertions.assertTrue(e.getMessage().contains("desired_concurrent_number is required"), e.getMessage());
+
+        String blocked = source.replace("'property.group.id'",
+                "'property.sasl.kerberos.keytab' = '/tmp/k', 'property.group.id'");
+        AnalysisException blockedError = Assertions.assertThrows(AnalysisException.class, () -> createJob(
+                "CREATE ROUTINE LOAD rl_db.job_share ON dup_tbl\n"
+                        + "PROPERTIES ('desired_concurrent_number' = '9')\n" + blocked));
+        Assertions.assertTrue(blockedError.getMessage().contains("sasl.kerberos.keytab"), blockedError.getMessage());
     }
 
     // UPDATE_FLEXIBLE_COLUMNS leaves partial_columns false, the only thing the statement used to carry.

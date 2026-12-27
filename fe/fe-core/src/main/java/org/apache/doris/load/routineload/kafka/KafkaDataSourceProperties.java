@@ -51,10 +51,8 @@ public class KafkaDataSourceProperties extends AbstractDataSourceProperties {
     private static final Logger LOG = LogManager.getLogger(KafkaDataSourceProperties.class);
 
     public static final String KAFKA_CONSUMER_TYPE = "kafka_consumer_type";
-    private static final String LEGACY_KAFKA_CONSUMER_MODE = "kafka_consumer_mode";
 
     @Getter
-    @SerializedName(value = "useShareConsumer")
     private boolean useShareConsumer;
 
     private static final String ENDPOINT_REGEX = "[-A-Za-z0-9+&@#/%?=~_|!:,.;]+[-A-Za-z0-9+&@#/%=~_|]";
@@ -104,7 +102,6 @@ public class KafkaDataSourceProperties extends AbstractDataSourceProperties {
             new ImmutableSet.Builder<String>().add(KafkaConfiguration.KAFKA_BROKER_LIST.getName())
                     .add(KafkaConfiguration.KAFKA_TOPIC.getName())
                     .add(KAFKA_CONSUMER_TYPE)
-                    .add(LEGACY_KAFKA_CONSUMER_MODE)
                     .add(KafkaConfiguration.KAFKA_PARTITIONS.getName())
                     .add(KafkaConfiguration.KAFKA_OFFSETS.getName())
                     .add(KafkaConfiguration.KAFKA_DEFAULT_OFFSETS.getName())
@@ -166,25 +163,9 @@ public class KafkaDataSourceProperties extends AbstractDataSourceProperties {
         // This should be done before check partition and offsets, because we need KAFKA_DEFAULT_OFFSETS,
         // which is in custom properties.
         analyzeCustomProperties();
-        if (originalDataSourceProperties.containsKey(KAFKA_CONSUMER_TYPE)
-                && originalDataSourceProperties.containsKey(LEGACY_KAFKA_CONSUMER_MODE)) {
-            throw new AnalysisException("Specify only kafka_consumer_type");
+        if (originalDataSourceProperties.containsKey(KAFKA_CONSUMER_TYPE)) {
+            analyzeConsumerType(originalDataSourceProperties.get(KAFKA_CONSUMER_TYPE));
         }
-        String consumerType = originalDataSourceProperties.getOrDefault(KAFKA_CONSUMER_TYPE, "standard");
-        if (originalDataSourceProperties.containsKey(LEGACY_KAFKA_CONSUMER_MODE)) {
-            consumerType = originalDataSourceProperties.get(LEGACY_KAFKA_CONSUMER_MODE);
-            if ("classic".equalsIgnoreCase(consumerType)) {
-                consumerType = "standard";
-            }
-        }
-        if (!"standard".equalsIgnoreCase(consumerType) && !"share".equalsIgnoreCase(consumerType)) {
-            throw new AnalysisException("kafka_consumer_type must be standard or share");
-        }
-        if (isAlter() && (originalDataSourceProperties.containsKey(KAFKA_CONSUMER_TYPE)
-                || originalDataSourceProperties.containsKey(LEGACY_KAFKA_CONSUMER_MODE))) {
-            throw new AnalysisException("kafka_consumer_type cannot be altered");
-        }
-        useShareConsumer = "share".equalsIgnoreCase(consumerType);
         if (useShareConsumer) {
             validateShareConsumerProperties();
             return;
@@ -224,6 +205,16 @@ public class KafkaDataSourceProperties extends AbstractDataSourceProperties {
 
     }
 
+    private void analyzeConsumerType(String consumerType) throws AnalysisException {
+        if (isAlter()) {
+            throw new AnalysisException(KAFKA_CONSUMER_TYPE + " cannot be altered");
+        }
+        if (!"standard".equalsIgnoreCase(consumerType) && !"share".equalsIgnoreCase(consumerType)) {
+            throw new AnalysisException(KAFKA_CONSUMER_TYPE + " must be standard or share");
+        }
+        useShareConsumer = "share".equalsIgnoreCase(consumerType);
+    }
+
     private void validateShareConsumerProperties() throws AnalysisException {
         if (multiTable) {
             throw new AnalysisException("Share consumption does not support multi-table load");
@@ -240,6 +231,10 @@ public class KafkaDataSourceProperties extends AbstractDataSourceProperties {
                     || key.startsWith(AWS_PROPERTY_PREFIX)) {
                 throw new AnalysisException(key + " is not supported with share consumption");
             }
+        }
+        if (customKafkaProperties.containsKey("isolation.level")) {
+            throw new AnalysisException("property.isolation.level is not supported with share consumption, "
+                    + "set share.isolation.level on the Kafka share group");
         }
         for (Map.Entry<String, String> entry : customKafkaProperties.entrySet()) {
             if (entry.getValue().startsWith("FILE:") || entry.getKey().equals("sasl.oauthbearer.config")
