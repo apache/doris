@@ -74,7 +74,7 @@ final class DeltaLakeConnector implements Connector {
 
     @Override
     public ConnectorProcedureOps getProcedureOps() {
-        return new DeltaLakeProcedureOps(runtime(), properties);
+        return new DeltaLakeProcedureOps(runtime(), properties, metaCache);
     }
 
     @Override

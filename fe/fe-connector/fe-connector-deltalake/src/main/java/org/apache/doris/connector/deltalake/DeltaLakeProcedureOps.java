@@ -18,6 +18,7 @@
 
 package org.apache.doris.connector.deltalake;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -38,8 +39,10 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
     private static final Set<String> RESTORE_ARGUMENTS = Set.of("version", "timestamp");
     private final DeltaLakeRuntime runtime;
     private final DeltaLakeCatalogProperties properties;
+    private final CatalogMetaCache cache;
 
-    DeltaLakeProcedureOps(DeltaLakeRuntime runtime, DeltaLakeCatalogProperties properties) {
+    DeltaLakeProcedureOps(DeltaLakeRuntime runtime, DeltaLakeCatalogProperties properties, CatalogMetaCache cache) {
+        this.cache = cache;
         this.runtime = runtime;
         this.properties = properties;
     }
@@ -63,8 +66,11 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
             throw new DorisConnectorException("Delta " + name + " does not support PARTITION or WHERE");
         }
         if (procedure.equals("restore")) {
-            restoreTarget(session, arguments);
-        } else if (!arguments.isEmpty()) {
+            RestoreTarget target = restoreTarget(session, arguments);
+            return runtime.execute(() -> DeltaRestoreAction.execute(runtime, table, target,
+                    () -> cache.invalidateTable(table.getDatabase(), table.getTable())));
+        }
+        if (!arguments.isEmpty()) {
             throw new DorisConnectorException("Unsupported Delta " + name + " arguments: " + arguments.keySet());
         }
         return runtime.execute(() -> {

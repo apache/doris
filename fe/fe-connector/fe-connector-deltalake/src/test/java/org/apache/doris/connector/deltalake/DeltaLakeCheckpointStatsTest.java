@@ -145,6 +145,22 @@ class DeltaLakeCheckpointStatsTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(stats, JSON.readTree(erased.getString(RemoveFile.FULL_SCHEMA.indexOf("stats"))));
     }
 
+    @ParameterizedTest
+    @CsvSource({"single", "multipart", "v2"})
+    void restoreRecoversParsedStatisticsFromHistoricalCheckpoint(String format) throws Exception {
+        fixture(format, false);
+        var target = TableManager.loadSnapshot(location).atVersion(1).build(runtime.engine);
+        log(3, Map.of("remove", Map.of("path", name(QUERY, 1), "dataChange", true,
+                "deletionTimestamp", System.currentTimeMillis())));
+        Snapshot head = latest();
+        var plan = DeltaLakeRestorePlan.build(runtime.engine, head, target,
+                DeltaLakeProcedureOps.restoreTarget(null, Map.of("version", "1")));
+        Assertions.assertEquals(1, plan.additions().size());
+        Row restored = plan.additions().iterator().next();
+        Assertions.assertEquals(JSON.valueToTree(STATS), JSON.readTree(new AddFile(restored).getStatsJson()
+                .orElseThrow()));
+    }
+
     @Test
     void rejectsCheckpointWithoutMetadataRatherThanUsingTheLatestSchema() throws Exception {
         Snapshot snapshot = fixture("missing", false);

@@ -78,6 +78,10 @@ interface DeltaLakeTableResolver extends Closeable {
     default void afterAlter(Engine engine, DeltaLakeTableHandle handle) {
     }
 
+    default void afterRestore(Engine engine, DeltaLakeTableHandle handle, Snapshot previous) {
+        afterAlter(engine, handle);
+    }
+
     default Engine engine(DeltaLakeTableReference reference, Engine defaultEngine) {
         return defaultEngine;
     }

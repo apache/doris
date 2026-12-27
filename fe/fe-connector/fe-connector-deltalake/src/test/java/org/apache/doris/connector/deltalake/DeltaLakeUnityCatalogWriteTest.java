@@ -374,6 +374,29 @@ class DeltaLakeUnityCatalogWriteTest {
     }
 
     @Test
+    void restoreManagedSchemaRecoversRatifiedCommit() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
+                var metadata = connector.getMetadata(null)) {
+            var session = new TestingConnectorSession("alter");
+            var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
+            metadata.addColumn(session, table, new ConnectorColumn("added",
+                    org.apache.doris.connector.spi.ConnectorType.of("INT"), "", true, null), null);
+            var next = new TestingConnectorSession("restore");
+            var current = metadata.getTableHandle(next, "db", "t").orElseThrow();
+            conflictAfterRatify.set(true);
+            connector.getProcedureOps().execute(next, current, "RESTORE", Map.of("version", "0"), null, List.of());
+            Assertions.assertEquals(2, catalogVersion.get());
+            Assertions.assertFalse(Files.exists(logFile(2)));
+            var read = new TestingConnectorSession("after-restore");
+            var restored = metadata.getTableHandle(read, "db", "t").orElseThrow();
+            Assertions.assertFalse(metadata.getColumnHandles(read, restored).containsKey("added"));
+        }
+    }
+
+    @Test
     void creationIdentityRejectsAReplacementRegistrationAtTheSameDeltaLocation() throws Exception {
         try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
                 var metadata = connector.getMetadata(null)) {

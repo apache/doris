@@ -63,7 +63,8 @@ class DeltaLakeProcedureOpsTest extends DeltaLakeWriteTestBase {
     @Test
     void dispatchAndScope() {
         DeltaLakeTableHandle table = new DeltaLakeTableHandle("db", "t", create());
-        var ops = new DeltaLakeProcedureOps(runtime, DeltaLakeCatalogProperties.of(Map.of("warehouse", location)));
+        var ops = new DeltaLakeProcedureOps(runtime,
+                DeltaLakeCatalogProperties.of(Map.of("warehouse", location)), null);
         Assertions.assertEquals(ProcedureExecutionMode.SINGLE_CALL, ops.getExecutionMode("RESTORE"));
         for (String name : List.of("VaCuUm", "OPTIMIZE")) {
             Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
