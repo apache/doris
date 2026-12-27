@@ -40,8 +40,10 @@ class PostingByteBuffer {
 public:
     static constexpr size_t kDefaultBufferBytes = 64 * 1024;
 
+    // Only a buffer with `keep_checksum` can return its checksum().
     explicit PostingByteBuffer(MemoryReporter* reporter = nullptr,
-                               size_t buffer_bytes = kDefaultBufferBytes);
+                               size_t buffer_bytes = kDefaultBufferBytes,
+                               bool keep_checksum = false);
     ~PostingByteBuffer();
     PostingByteBuffer(const PostingByteBuffer&) = delete;
     PostingByteBuffer& operator=(const PostingByteBuffer&) = delete;
@@ -78,7 +80,9 @@ private:
     MemoryReporter::Reservation reservation_;
     MemoryReporter::Reservation path_reservation_;
     std::unique_ptr<uint8_t[]> buffer_;
-    const size_t buffer_limit_;
+    // The flag shares the limit's word, so that it does not add to what writers reserve.
+    const size_t buffer_limit_ : 63;
+    const bool keep_checksum_ : 1;
     size_t capacity_ = 0;
     size_t buffered_ = 0;
     uint64_t size_ = 0;

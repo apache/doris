@@ -977,7 +977,8 @@ Status LogicalIndexWriter::flush_streamed_block_bytes(BlockState* state) {
         RETURN_IF_ERROR(flush_block(state->block.get(), state->block_first_term));
         return state->inline_lengths.clear_reuse();
     }
-    PostingByteBuffer plain(memory_reporter_);
+    PostingByteBuffer plain(memory_reporter_, PostingByteBuffer::kDefaultBufferBytes,
+                            /*keep_checksum=*/true);
     PostingByteBuffer compressed(memory_reporter_);
     uint32_t checksum = 0;
     Status dict_status = build_streamed_dictionary(state, &plain, &checksum);

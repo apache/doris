@@ -328,7 +328,7 @@ PostingPrxEncoder::PostingPrxEncoder(MemoryReporter* reporter, bool keep_small_b
           keep_small_buffers_(keep_small_buffers),
           resident_reservation_(reporter == nullptr ? MemoryReporter::Reservation()
                                                     : reporter->make_postings_reservation()),
-          replayable_(reporter) {}
+          replayable_(reporter, PostingByteBuffer::kDefaultBufferBytes, /*keep_checksum=*/true) {}
 
 void PostingPrxEncoder::clear() {
     if (small_) {

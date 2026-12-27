@@ -49,13 +49,15 @@ Status truncated_posting_bytes() {
 
 } // namespace
 
-PostingByteBuffer::PostingByteBuffer(MemoryReporter* reporter, size_t buffer_bytes)
+PostingByteBuffer::PostingByteBuffer(MemoryReporter* reporter, size_t buffer_bytes,
+                                     bool keep_checksum)
         : reporter_(reporter),
           reservation_(reporter == nullptr ? MemoryReporter::Reservation()
                                            : reporter->make_postings_reservation()),
           path_reservation_(reporter == nullptr ? MemoryReporter::Reservation()
                                                 : reporter->make_postings_reservation()),
-          buffer_limit_(buffer_bytes) {
+          buffer_limit_(buffer_bytes),
+          keep_checksum_(keep_checksum) {
     DORIS_CHECK(buffer_bytes != 0);
 }
 
@@ -136,7 +138,9 @@ Status PostingByteBuffer::flush() {
         if (reporter_ != nullptr) {
             reporter_->record_postings_io(0, static_cast<uint64_t>(written));
         }
-        flushed_crc_ = crc32c_extend(flushed_crc_, Slice(buffer_.get(), written));
+        if (keep_checksum_) {
+            flushed_crc_ = crc32c_extend(flushed_crc_, Slice(buffer_.get(), written));
+        }
         // The file already holds these bytes, so a retry after a short write
         // continues with the unwritten tail instead of repeating the prefix.
         buffered_ -= static_cast<size_t>(written);
@@ -268,6 +272,7 @@ Status PostingByteBuffer::stream_into(io::FileWriter* destination) {
 }
 
 uint32_t PostingByteBuffer::checksum() const {
+    DORIS_CHECK(keep_checksum_);
     return crc32c_extend(flushed_crc_, Slice(buffer_.get(), buffered_));
 }
 
