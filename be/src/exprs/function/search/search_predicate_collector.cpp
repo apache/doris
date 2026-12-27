@@ -90,13 +90,18 @@ Result<ScoringIndexCandidates> resolve_search_scoring_index_candidates(
     const auto path = (v2 ? parent_column.name_lower_case() : field_binding->parent_field_name) +
                       "." + field_binding->subcolumn_path;
     const auto& storage_name = v2 ? path : field_name;
-    const int32_t storage_index = tablet_schema->field_index(storage_name);
     const bool empty_member = field_binding->subcolumn_path.empty();
-    // A dotted scalar can have the very same name as a V2 extracted column.
-    if (storage_index >= 0 && (v2 || !empty_member)) {
+    int32_t storage_index = tablet_schema->field_index(storage_name);
+    // A dotted scalar can hide v[''] in the name map. Use the scanner's path
+    // lookup for that V2 collision. V1 must retain its exact name binding.
+    if (v2 && empty_member && storage_index >= 0 &&
+        !tablet_schema->column(storage_index).is_extracted_column()) {
+        storage_index = tablet_schema->field_index(PathInData(path));
+    }
+    if (storage_index >= 0) {
         const auto& stored = tablet_schema->column(storage_index);
-        if (!v2 || (stored.is_extracted_column() &&
-                    stored.parent_unique_id() == parent_column.unique_id())) {
+        if ((!v2 && !empty_member) || (stored.is_extracted_column() &&
+                                       stored.parent_unique_id() == parent_column.unique_id())) {
             return resolve_text_scoring_index_candidates(tablet_schema, stored);
         }
     }
