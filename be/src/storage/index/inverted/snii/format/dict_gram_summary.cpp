@@ -32,7 +32,6 @@ namespace {
 constexpr size_t kTableEntryBytes = 2 * sizeof(uint32_t);
 constexpr size_t kCrcBytes = sizeof(uint32_t);
 constexpr size_t kMinSlots = size_t {1} << 11;
-constexpr size_t kMinRunsCapacity = 8;
 // Grams go into the summary in batches, so that the memory they need can be fetched ahead.
 constexpr size_t kGramBatch = 256;
 constexpr size_t kPrefetchDistance = 8;
@@ -99,35 +98,38 @@ bool DictGramSummaryBuilder::reserve_bytes(size_t bytes, const ReserveBytes& res
 }
 
 bool DictGramSummaryBuilder::reserve_row(const ReserveBytes& reserve) {
-    const bool chunks_full = n_rows_ == n_row_chunks_ * kRowsPerChunk;
-    const bool slots_full = (n_rows_ + 1) * 2 > slots_.size();
-    if (!chunks_full && !slots_full) {
-        return true;
-    }
-    // At most half of the slots are taken, so that many rows need a bit.
-    const size_t n_slots = slots_full ? std::max(kMinSlots, slots_.size() * 2) : 0;
-    const size_t n_words = n_slots / 2 / 64;
-    // The old slots stay until the new ones are filled.
-    if (!reserve_bytes(resident_bytes() + (chunks_full ? sizeof(RowChunk) : 0) +
-                               (n_slots + n_words) * sizeof(uint64_t),
-                       reserve)) {
+    // The table grows first, so its old slots are gone when the rows grow.
+    if ((n_rows_ + 1) * 2 > slots_.size() && !grow_slots(reserve)) {
         return false;
     }
-    if (chunks_full) {
-        row_chunks_[n_row_chunks_++] = std::make_unique<RowChunk>();
+    if (n_rows_ < n_row_chunks_ * kRowsPerChunk) {
+        return true;
     }
-    if (slots_full) {
-        std::vector<uint64_t> old_slots(n_slots, 0);
-        old_slots.swap(slots_);
-        for (const uint64_t entry : old_slots) {
-            if (entry != 0) {
-                slots_[find_slot(static_cast<uint32_t>(entry >> 32))] = entry;
-            }
+    if (!reserve_bytes(resident_bytes() + sizeof(RowChunk), reserve)) {
+        return false;
+    }
+    row_chunks_[n_row_chunks_++] = std::make_unique<RowChunk>();
+    return true;
+}
+
+bool DictGramSummaryBuilder::grow_slots(const ReserveBytes& reserve) {
+    // At most half of the slots are taken, so that many rows need a bit.
+    const size_t n_slots = std::max(kMinSlots, slots_.size() * 2);
+    const size_t n_words = n_slots / 2 / 64;
+    // The old slots stay until the new ones are filled.
+    if (!reserve_bytes(resident_bytes() + (n_slots + n_words) * sizeof(uint64_t), reserve)) {
+        return false;
+    }
+    std::vector<uint64_t> old_slots(n_slots, 0);
+    old_slots.swap(slots_);
+    for (const uint64_t entry : old_slots) {
+        if (entry != 0) {
+            slots_[find_slot(static_cast<uint32_t>(entry >> 32))] = entry;
         }
-        std::vector<uint64_t> in_block(n_words, 0);
-        std::ranges::copy(in_block_, in_block.begin());
-        in_block_.swap(in_block);
     }
+    std::vector<uint64_t> in_block(n_words, 0);
+    std::ranges::copy(in_block_, in_block.begin());
+    in_block_.swap(in_block);
     return true;
 }
 
@@ -142,7 +144,7 @@ bool DictGramSummaryBuilder::reserve_closed_run(Row* row, const ReserveBytes& re
     if (size <= capacity) {
         return true;
     }
-    const size_t grown = std::max({size, capacity * 2, kMinRunsCapacity});
+    const size_t grown = std::max(size, capacity * 2);
     // The old bytes stay until they are moved.
     if (!reserve_bytes(resident_bytes() + grown, reserve)) {
         return false;
@@ -179,7 +181,11 @@ bool DictGramSummaryBuilder::add_block(uint32_t ordinal, std::span<const DictEnt
             }
         }
     }
-    return add_codes(std::span(codes).first(n_codes), reserve);
+    if (!add_codes(std::span(codes).first(n_codes), reserve)) {
+        return false;
+    }
+    reserved_bytes_ = resident_bytes();
+    return true;
 }
 
 bool DictGramSummaryBuilder::add_codes(std::span<const uint32_t> codes,

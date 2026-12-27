@@ -93,8 +93,9 @@ public:
     using ReserveBytes = std::function<size_t(size_t bytes)>;
 
     // Adds block `ordinal` (one more than the previous call's, the first is 0) with the keys of its
-    // entries. Memory is reserved before it is allocated. Returns false when `reserve` refuses, or
-    // when the keys hold more than kDictGramSummaryMaxGrams grams; the builder is of no use then.
+    // entries. Memory is reserved before it is allocated, and the builder keeps only
+    // resident_bytes() of it afterwards. Returns false when `reserve` refuses, or when the keys
+    // hold more than kDictGramSummaryMaxGrams grams; the builder is of no use then.
     bool add_block(uint32_t ordinal, std::span<const DictEntry> entries,
                    const ReserveBytes& reserve);
 
@@ -146,6 +147,7 @@ private:
     bool reserve_bytes(size_t bytes, const ReserveBytes& reserve);
     // Makes room for one more row.
     bool reserve_row(const ReserveBytes& reserve);
+    bool grow_slots(const ReserveBytes& reserve);
     // Makes room for the open run of `row` among its closed runs.
     bool reserve_closed_run(Row* row, const ReserveBytes& reserve);
     static void close_run(Row* row);

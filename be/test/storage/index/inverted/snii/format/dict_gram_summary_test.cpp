@@ -324,8 +324,46 @@ TEST(SniiDictGramSummary, ReservesMemoryBeforeAllocatingIt) {
 #endif
         ASSERT_TRUE(added);
         ASSERT_LE(builder.resident_bytes(), reserved) << "block " << ordinal;
+        reserved = builder.resident_bytes();
     }
     EXPECT_EQ(builder.n_grams(), 6000U);
+}
+
+// The rows and the table both have to grow for gram 4097.
+TEST(SniiDictGramSummary, RowsGrowAfterTheOldTableIsGone) {
+    std::vector<std::string> keys;
+    for (uint32_t gram = 0; gram < 4097; ++gram) {
+        keys.push_back(key_of(0x10000U + gram));
+    }
+    DictGramSummaryBuilder builder;
+    size_t largest = 0;
+    ASSERT_TRUE(builder.add_block(0, entries_of(keys), [&](size_t bytes) {
+        largest = std::max(largest, bytes);
+        return bytes;
+    }));
+    // The share of a compaction limited to 24 MiB.
+    EXPECT_LE(largest, (size_t {24} << 20) / 64);
+}
+
+// The closed runs start at the size of the first one, so many grams with few runs stay small.
+TEST(SniiDictGramSummary, ClosedRunsDoubleFromTheirFirstSize) {
+    DictGramSummaryBuilder builder;
+    add_block(&builder, 0, {"key"});
+    const size_t empty = builder.resident_bytes();
+    std::vector<size_t> sizes;
+    for (uint32_t ordinal = 1; ordinal <= 44 * 200; ++ordinal) {
+        const size_t before = builder.resident_bytes();
+        if (ordinal % 200 == 0) {
+            add_block(&builder, ordinal, {"key"});
+        } else {
+            add_block(&builder, ordinal, {});
+        }
+        if (builder.resident_bytes() != before) {
+            sizes.push_back(builder.resident_bytes() - empty);
+        }
+    }
+    // The first run takes two bytes and the others three.
+    EXPECT_EQ(sizes, (std::vector<size_t> {2, 5, 10, 20, 40, 80, 160}));
 }
 
 TEST(SniiDictGramSummary, StopsWhenAReservationIsRefused) {

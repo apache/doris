@@ -793,17 +793,24 @@ Status LogicalIndexWriter::add_block_grams(const DictBlockBuilder& block) {
             return 0;
         }
         // The spare bytes keep the many small growths of the summary from each reserving again.
-        const uint64_t reserved = std::min<uint64_t>(
+        uint64_t reserved = std::min<uint64_t>(
                 gram_summary_budget_bytes_,
                 needed + std::max<uint64_t>(needed / 8, kDictGramSummaryMinSpareBytes));
         if (memory_reporter_ != nullptr) {
             status = gram_summary_reservation_.set_bytes(reserved);
+            if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+                reserved = needed;
+                status = gram_summary_reservation_.set_bytes(reserved);
+            }
         }
         return status.ok() ? reserved : 0;
     };
     if (!gram_summary_->add_block(static_cast<uint32_t>(blocks_.size() - 1), block.entries(),
                                   reserve)) {
         abandon_gram_summary();
+    } else if (memory_reporter_ != nullptr) {
+        // The spare bytes go back, since the next terms cannot do without memory.
+        status = gram_summary_reservation_.set_bytes(gram_summary_->resident_bytes());
     }
     if (status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
         return Status::OK();
