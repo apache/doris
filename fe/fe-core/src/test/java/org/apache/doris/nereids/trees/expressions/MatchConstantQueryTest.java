@@ -17,11 +17,23 @@
 
 package org.apache.doris.nereids.trees.expressions;
 
+import org.apache.doris.alter.AlterJobV2;
+import org.apache.doris.alter.AlterJobV2Factory;
+import org.apache.doris.alter.RollupJobV2;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.PrimitiveType;
+import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.nereids.parser.NereidsParser;
+import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateMTMVInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.PlanChecker;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.thrift.TStorageType;
 import org.apache.doris.utframe.TestWithFeService;
@@ -35,8 +47,12 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.List;
+import java.util.Optional;
 
 class MatchConstantQueryTest extends TestWithFeService {
+    // A view that could be created before the check.
+    private static final OriginStatement EXISTING_VIEW = new OriginStatement("CREATE MATERIALIZED VIEW mv_existing AS "
+            + "SELECT id AS mv_id, IF(txt MATCH_ANY q, 1, 0) AS mv_hit FROM mv_docs WHERE txt MATCH_ANY q", 0);
 
     @Override
     protected void runBeforeAll() throws Exception {
@@ -79,7 +95,11 @@ class MatchConstantQueryTest extends TestWithFeService {
             "SELECT id, txt MATCH NULL FROM docs",
             "SELECT id FROM docs WHERE txt MATCH 'apple' OR id = 1",
             "SELECT id, IF(txt MATCH q, 1, 0) FROM docs_view",
-            "SELECT a.id, a.txt MATCH 'apple' FROM docs a FULL OUTER JOIN docs b ON a.id = b.id"
+            "SELECT a.id, a.txt MATCH 'apple' FROM docs a FULL OUTER JOIN docs b ON a.id = b.id",
+            // FE does not fold these, but they have one value in a statement.
+            "SELECT id, txt MATCH CAST(MAP_SIZE({'k': 1}) AS STRING) FROM docs",
+            "SELECT id, txt MATCH CAST(CAST(CAST('10:10:10' AS TIME) AS DATETIME) AS STRING) FROM docs",
+            "SELECT id, txt MATCH ARRAY_JOIN(ARRAY_MAP(x -> LOWER(x), ['APPLE']), ' ') FROM docs"
     })
     void testAllowsConstantMatchQuery(String sql) {
         Assertions.assertDoesNotThrow(() -> plan(sql));
@@ -93,32 +113,100 @@ class MatchConstantQueryTest extends TestWithFeService {
                 + String.format(select, "q")));
         assertRejected(() -> createMv("CREATE MATERIALIZED VIEW mv_filter"
                 + " AS SELECT id AS mv_id, txt AS mv_txt FROM mv_docs WHERE txt MATCH_ANY q"));
+        // The branch that reads a column is never taken.
         Assertions.assertDoesNotThrow(() -> createMv("CREATE MATERIALIZED VIEW mv_constant"
-                + String.format(select, "'apple'")));
+                + String.format(select, "IF(FALSE, q, 'apple')")));
+        Assertions.assertDoesNotThrow(() -> createMv("CREATE MATERIALIZED VIEW IF NOT EXISTS mv_constant"
+                + String.format(select, "q")));
     }
 
     // Loads into a view that was created before the check still need its filter and column expressions.
     @Test
     void testLoadsExistingSyncMaterializedViewDefinition() throws Exception {
-        List<Column> schema = ImmutableList.of(
-                new Column("mv_id", PrimitiveType.INT), new Column("mv_hit", PrimitiveType.TINYINT));
+        List<Column> schema = existingViewSchema();
         MaterializedIndexMeta meta = new MaterializedIndexMeta(1, schema, 0, 0, (short) 1, TStorageType.COLUMN,
-                KeysType.DUP_KEYS, new OriginStatement("CREATE MATERIALIZED VIEW mv_existing AS "
-                        + "SELECT id AS mv_id, IF(txt MATCH_ANY q, 1, 0) AS mv_hit FROM mv_docs "
-                        + "WHERE txt MATCH_ANY q", 0),
-                null, "match_constant_query", Maps.newHashMap());
+                KeysType.DUP_KEYS, EXISTING_VIEW, null, "match_constant_query", Maps.newHashMap());
         meta.parseStmt();
         Assertions.assertNotNull(meta.getWhereClause());
         Assertions.assertNotNull(schema.get(1).getDefineExpr());
     }
 
     @Test
+    void testLoadsPendingJobOfExistingSyncMaterializedView() throws Exception {
+        long dbId = Env.getCurrentInternalCatalog().getDbOrMetaException("match_constant_query").getId();
+        RollupJobV2 job = AlterJobV2Factory.createRollupJobV2("", 1, dbId, 1, "mv_docs", 1, 1, 2, "mv_docs",
+                "mv_existing", existingViewSchema(), new Column("mv_where", PrimitiveType.BOOLEAN), 1, 1,
+                KeysType.DUP_KEYS, (short) 1, EXISTING_VIEW, Maps.newHashMap());
+        RollupJobV2 loaded = (RollupJobV2) GsonUtils.GSON.fromJson(
+                GsonUtils.GSON.toJson(job, AlterJobV2.class), AlterJobV2.class);
+        // Loading a job clears the context of this thread.
+        connectContext.setThreadLocalInfo();
+        Assertions.assertEquals(AlterJobV2.JobState.PENDING, loaded.getJobState());
+        List<Column> schema = Deencapsulation.getField(loaded, "rollupSchema");
+        Assertions.assertNotNull(schema.get(1).getDefineExpr());
+        Column where = Deencapsulation.getField(loaded, "whereColumn");
+        Assertions.assertNotNull(where.getDefineExpr());
+    }
+
+    private static List<Column> existingViewSchema() {
+        return ImmutableList.of(new Column("mv_id", PrimitiveType.INT), new Column("mv_hit", PrimitiveType.TINYINT));
+    }
+
+    @Test
     void testChecksGeneratedColumnDefinition() {
-        String table = "CREATE TABLE %s (id INT, txt STRING, q STRING, hit BOOLEAN AS (txt MATCH_ANY %s)) "
+        String table = "CREATE TABLE IF NOT EXISTS %s "
+                + "(id INT, txt STRING, q STRING, hit BOOLEAN AS (txt MATCH_ANY %s)) "
                 + "DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')";
         assertRejected(() -> createTable(String.format(table, "generated_varying", "q")));
         Assertions.assertDoesNotThrow(
-                () -> createTable(String.format(table, "generated_constant", "CONCAT('app', 'le')")));
+                () -> createTable(String.format(table, "generated_constant", "IF(FALSE, q, 'apple')")));
+        Assertions.assertDoesNotThrow(() -> createTable(String.format(table, "generated_constant", "q")));
+    }
+
+    @Test
+    void testChecksStoredQueryUnlessItsTableExists() {
+        String select = " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1') "
+                + "AS SELECT id, IF(txt MATCH_ANY %s, 1, 0) AS hit FROM docs";
+        String view = "CREATE MATERIALIZED VIEW IF NOT EXISTS %s BUILD DEFERRED REFRESH COMPLETE ON MANUAL" + select;
+        assertRejected(() -> createMvByNereids(String.format(view, "async_mv", "q")));
+        Assertions.assertDoesNotThrow(() -> createMvByNereids(String.format(view, "async_mv", "'apple'")));
+        Assertions.assertDoesNotThrow(() -> createMvByNereids(String.format(view, "async_mv", "q")));
+
+        String table = "CREATE TABLE IF NOT EXISTS %s" + select;
+        assertRejected(() -> createTable(String.format(table, "ctas", "q")));
+        Assertions.assertDoesNotThrow(() -> createTable(String.format(table, "docs", "q")));
+    }
+
+    // Another session can drop the table after this statement was analyzed and before it creates anything.
+    @Test
+    void testChecksDefinitionWhenExistingTableIsDroppedMeanwhile() throws Exception {
+        String properties = " DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES ('replication_num' = '1')";
+        String query = " AS SELECT id, IF(txt MATCH_ANY q, 1, 0) AS hit FROM docs";
+        String columns = " (id INT, txt STRING, q STRING, hit BOOLEAN AS (txt MATCH_ANY q)) DUPLICATE KEY(id)";
+        for (String statement : ImmutableList.of(
+                "CREATE TABLE IF NOT EXISTS dropped" + columns + properties,
+                "CREATE TABLE IF NOT EXISTS dropped" + properties + query,
+                "CREATE MATERIALIZED VIEW IF NOT EXISTS dropped BUILD DEFERRED REFRESH COMPLETE ON MANUAL"
+                        + properties + query)) {
+            createTable("CREATE TABLE dropped (id INT)" + properties);
+            createStatementCtx(statement);
+            LogicalPlan command = new NereidsParser().parseSingle(statement);
+            CreateTableInfo info;
+            if (command instanceof CreateMTMVCommand) {
+                info = ((CreateMTMVCommand) command).getCreateMTMVInfo();
+                ((CreateMTMVInfo) info).analyze(connectContext);
+            } else {
+                info = ((CreateTableCommand) command).getCreateTableInfo();
+                Optional<LogicalPlan> ctasQuery = ((CreateTableCommand) command).getCtasQuery();
+                if (ctasQuery.isPresent()) {
+                    ((CreateTableCommand) command).validateCreateTableAsSelect(connectContext, ctasQuery.get());
+                } else {
+                    info.validate(connectContext);
+                }
+            }
+            dropTable("dropped", true);
+            assertRejected(() -> Env.getCurrentEnv().createTable(info));
+        }
     }
 
     private void plan(String sql) {

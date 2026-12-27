@@ -789,6 +789,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
         if (createTableInfo.isIfNotExists()) {
             // Existing IF NOT EXISTS targets are required no-ops; validate only when a create will be attempted.
+            createTableInfo.checkNewDefinition();
             validateCreateTableProperties(createTableInfo);
         }
         ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter

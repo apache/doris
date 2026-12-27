@@ -215,6 +215,7 @@ public class MaterializedViewHandler extends AlterHandler {
                         createMvCommand.getMVName(), olapTable.getName());
                 return;
             }
+            createMvCommand.checkNewDefinition();
             // check no duplicate column name in full schema
             Set<String> allColumnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
             for (Column column : olapTable.getFullSchema()) {

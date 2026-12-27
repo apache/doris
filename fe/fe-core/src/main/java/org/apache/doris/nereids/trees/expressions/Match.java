@@ -23,6 +23,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.exceptions.UnboundException;
+import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.functions.PropagateNullable;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
 import org.apache.doris.nereids.types.BooleanType;
@@ -138,7 +139,12 @@ public abstract class Match extends BinaryOperator implements PropagateNullable,
     /** BE analyzes the query text of a MATCH once per batch, so the text cannot vary by row. */
     public static void checkQueryIsConstant(Expression expression) {
         expression.foreach(expr -> {
-            if (expr instanceof Match && !((Match) expr).right().isConstant()) {
+            if (!(expr instanceof Match)) {
+                return;
+            }
+            // Definitions are not folded yet: a branch that is never taken can still hold a column.
+            Expression query = FoldConstantRuleOnFE.evaluateWithoutContext(((Match) expr).right());
+            if (!query.getInputSlots().isEmpty() || query.containsVolatileExpression()) {
                 throw new AnalysisException("MATCH requires a constant query, but the query varies by row in: "
                         + ((Match) expr).toSql());
             }

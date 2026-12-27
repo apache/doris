@@ -80,6 +80,51 @@ suite("test_match_varying_query") {
         SELECT id, IF(txt MATCH text, 1, 0)
         FROM (SELECT id, txt, 'banana' AS text FROM test_match_varying_query) t
     """
+    // BE computes this text for every row, and it is the same in each.
+    order_qt_constant_column """
+        SELECT id, plain MATCH CONCAT('apple', CAST(MAP_SIZE({'k': 1}) AS STRING)),
+               plain MATCH ARRAY_JOIN(ARRAY_MAP(x -> LOWER(x), ['APPLE']), ' ')
+        FROM test_match_varying_query
+    """
     order_qt_null_query "SELECT id, txt MATCH NULL FROM test_match_varying_query"
     order_qt_filter "SELECT id FROM test_match_varying_query WHERE txt MATCH 'banana' OR id = 4"
+
+    // A branch that is never taken does not make the query vary. Loads evaluate the stored definition.
+    sql """
+        CREATE TABLE test_match_varying_query_generated (
+            id INT, txt STRING, q STRING, hit BOOLEAN AS (txt MATCH IF(FALSE, q, 'apple'))
+        ) DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_allocation" = "tag.location.default: 1")
+    """
+    create_sync_mv(context.dbName, "test_match_varying_query_generated", "mv_match_constant_query", """
+        SELECT id AS mv_id, IF(txt MATCH IF(FALSE, q, 'banana'), 1, 0) AS mv_hit
+        FROM test_match_varying_query_generated""")
+    sql """
+        INSERT INTO test_match_varying_query_generated (id, txt, q) VALUES
+            (1, 'apple', 'apple'), (2, 'banana', 'banana'), (3, 'apple', 'banana')
+    """
+    streamLoad {
+        table "test_match_varying_query_generated"
+        set 'column_separator', ','
+        set 'columns', 'id, txt, q'
+        inputText "4,apple,apple\n5,banana,banana\n6,apple,banana\n"
+        time 10000
+    }
+    sql "sync"
+    order_qt_generated "SELECT id, hit FROM test_match_varying_query_generated"
+    order_qt_mv "SELECT * FROM test_match_varying_query_generated INDEX mv_match_constant_query"
+
+    // IF NOT EXISTS keeps an existing object, so the new definition is not checked.
+    sql """
+        CREATE MATERIALIZED VIEW IF NOT EXISTS mv_match_constant_query AS
+        SELECT id AS mv_id, IF(txt MATCH q, 1, 0) AS mv_hit FROM test_match_varying_query_generated
+    """
+    sql """
+        CREATE TABLE IF NOT EXISTS test_match_varying_query_generated (
+            id INT, txt STRING, q STRING, hit BOOLEAN AS (txt MATCH q)
+        ) DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_allocation" = "tag.location.default: 1")
+    """
 }

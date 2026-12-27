@@ -543,6 +543,15 @@ Status FunctionMatchBase::execute_impl(FunctionContext* context, Block& block,
                                        size_t input_rows_count) const {
     ColumnPtr& column_ptr = block.get_by_position(arguments[1]).column;
     DataTypePtr& type_ptr = block.get_by_position(arguments[1]).type;
+    // The query text of the first row is analyzed for the whole block.
+    if (!is_column_const(*column_ptr)) {
+        for (size_t row = 1; row < column_ptr->size(); ++row) {
+            if (column_ptr->compare_at(row, 0, *column_ptr, 1) != 0) {
+                return Status::InvalidArgument(
+                        "MATCH requires a constant query, but the query varies by row");
+            }
+        }
+    }
 
     auto format_options = DataTypeSerDe::get_default_format_options();
     auto time_zone = cctz::utc_time_zone();

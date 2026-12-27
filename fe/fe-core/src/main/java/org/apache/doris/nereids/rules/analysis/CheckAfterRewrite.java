@@ -62,13 +62,18 @@ public class CheckAfterRewrite extends OneAnalysisRuleFactory {
 
     @Override
     public Rule build() {
-        return any().then(plan -> {
+        return any().thenApply(ctx -> {
+            Plan plan = ctx.root;
             checkAllSlotReferenceFromChildren(plan);
             checkUnexpectedExpression(plan);
             checkMetricTypeIsUsedCorrectly(plan);
             CheckAnalysis.checkKeyTypes(plan);
             checkMatchIsUsedCorrectly(plan);
-            checkMatchQueryIsConstant(plan);
+            try {
+                checkMatchQueryIsConstant(plan);
+            } catch (AnalysisException e) {
+                ctx.statementContext.reportStoredQueryError(e);
+            }
             return null;
         }).toRule(RuleType.CHECK_ANALYSIS);
     }

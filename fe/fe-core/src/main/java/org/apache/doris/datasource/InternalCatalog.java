@@ -1324,6 +1324,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                     "table[{}] is in atomic restore, please cancel the restore operation firstly",
                     ErrorCode.ERR_TABLE_EXISTS_ERROR, tableName);
         }
+        createTableInfo.checkNewDefinition();
 
         // Only olap can reach here: validateCreateTableEngine already rejected every other name during
         // analysis, including the retired odbc/mysql/broker and the external engines a user aimed at the wrong

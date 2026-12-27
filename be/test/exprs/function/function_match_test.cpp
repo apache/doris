@@ -909,7 +909,7 @@ TEST(FunctionMatchTest, null_array_elements_do_not_match_hidden_payload) {
     check_match(FunctionMatchPhraseEdge {});
 }
 
-// The query text is analyzed once per block, so a query that varies by row must be refused.
+// The query text is analyzed once per block. It may be stored for every row, but it cannot vary.
 TEST(FunctionMatchTest, rejects_query_that_varies_by_row) {
     TQueryOptions query_options;
     query_options.__set_enable_match_without_inverted_index(true);
@@ -942,12 +942,17 @@ TEST(FunctionMatchTest, rejects_query_that_varies_by_row) {
         const auto status = execute(strings({"apple", "banana", "banana"}), varying);
         EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
 
-        Block constant;
-        ASSERT_TRUE(execute(ColumnConst::create(strings({"apple"}), 3), constant).ok());
-        const auto& result = assert_cast<const ColumnUInt8&>(*constant.get_by_position(2).column);
-        EXPECT_EQ(result.get_element(0), 1);
-        EXPECT_EQ(result.get_element(1), 0);
-        EXPECT_EQ(result.get_element(2), 1);
+        for (const auto& query : std::vector<ColumnPtr> {ColumnConst::create(strings({"apple"}), 3),
+                                                         strings({"apple", "apple", "apple"})}) {
+            Block constant;
+            const auto constant_status = execute(query, constant);
+            ASSERT_TRUE(constant_status.ok()) << constant_status;
+            const auto& result =
+                    assert_cast<const ColumnUInt8&>(*constant.get_by_position(2).column);
+            EXPECT_EQ(result.get_element(0), 1);
+            EXPECT_EQ(result.get_element(1), 0);
+            EXPECT_EQ(result.get_element(2), 1);
+        }
     };
 
     check_match(FunctionMatchAny {});

@@ -165,6 +165,7 @@ public class CreateTableInfo {
     // get when validate
     private Map<ColumnDefinition, Map<IndexType, List<IndexDefinition>>> columnToIndexes = new HashMap<>();
     private TInvertedIndexFileStorageFormat invertedIndexFileStorageFormat;
+    private AnalysisException definitionError;
 
     /**
      * constructor for create table
@@ -1179,6 +1180,18 @@ public class CreateTableInfo {
         return properties;
     }
 
+    /** Keeps an error that matters only if the object is created, not if IF NOT EXISTS keeps an existing one. */
+    public void setDefinitionError(AnalysisException definitionError) {
+        this.definitionError = definitionError;
+    }
+
+    /** Throws the kept error. Catalogs call this once they know that the object does not exist. */
+    public void checkNewDefinition() {
+        if (definitionError != null) {
+            throw definitionError;
+        }
+    }
+
     private void generatedColumnCommonCheck() {
         for (ColumnDefinition column : columns) {
             if (keysType == KeysType.AGG_KEYS && column.getGeneratedColumnDesc().isPresent()
@@ -1235,7 +1248,11 @@ public class CreateTableInfo {
                             + Utils.convertFirstChar(e.getMessage()));
                 }
                 checkExpressionInGeneratedColumn(expr, column, nameToColumnDefinition);
-                Match.checkQueryIsConstant(expr);
+                try {
+                    Match.checkQueryIsConstant(expr);
+                } catch (AnalysisException e) {
+                    setDefinitionError(e);
+                }
                 TypeCoercionUtils.checkCanCastTo(expr.getDataType(), column.getType());
                 ExpressionToExpr translator = new ExpressionToExpr(i, translateMap);
                 Expr e = expr.accept(translator, planTranslatorContext);

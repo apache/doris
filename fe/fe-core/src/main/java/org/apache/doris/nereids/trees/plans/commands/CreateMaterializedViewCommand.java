@@ -142,8 +142,6 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
     public void run(ConnectContext ctx, StmtExecutor executor) throws Exception {
         originStatement = executor.getOriginStmt();
         validate(ctx);
-        // validate() also runs when FE loads existing views, where an error would lose their data.
-        definitionExprs.forEach(Match::checkQueryIsConstant);
         ctx.getEnv().createMaterializedView(this);
     }
 
@@ -196,6 +194,14 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
 
     public MVColumnItem getWhereClauseItem() {
         return whereClauseItem;
+    }
+
+    /**
+     * Checks that apply only when a new view is created. validate() also runs when FE loads existing views,
+     * where an error would lose their data.
+     */
+    public void checkNewDefinition() {
+        definitionExprs.forEach(Match::checkQueryIsConstant);
     }
 
     /**
