@@ -361,6 +361,26 @@ public class NumericArithmetic {
                 literal.getValue());
     }
 
+    private static DoubleLiteral roundDouble(DoubleLiteral first, int scale, RoundingMode mode) {
+        double value = first.getValue();
+        // A decimal unit at scale 324 is below half the smallest DOUBLE spacing.
+        if (scale >= 324 || !Double.isFinite(value) || value == 0) {
+            return first;
+        }
+        // BE uses exact binary-input rounding for negative scales and scales
+        // beyond the integer power table. Decimal text would make 1e35 an exact
+        // multiple of 10^20 and produce a different FLOOR result from a column.
+        BigDecimal decimal = scale < 0 || scale > 19 ? new BigDecimal(value) : BigDecimal.valueOf(value);
+        // Below -308, every finite DOUBLE rounds to zero or overflows. Capping
+        // here avoids constructing thousands of irrelevant decimal digits.
+        double result = decimal.setScale(Math.max(scale, -309), mode).doubleValue();
+        if (!Double.isFinite(result)) {
+            // ExpressionEvaluator leaves an overflowing call for BE to report.
+            throw new ArithmeticException("Arithmetic overflow in floating rounding result");
+        }
+        return new DoubleLiteral(Math.copySign(result, value));
+    }
+
     /**
      * round
      */
@@ -383,9 +403,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "round")
     public static Expression round(DoubleLiteral first) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.round(0).getDouble());
+        return roundDouble(first, 0, RoundingMode.HALF_UP);
     }
 
     /**
@@ -393,9 +411,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "round")
     public static Expression round(DoubleLiteral first, IntegerLiteral second) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.round(second.getValue()).getDouble());
+        return roundDouble(first, second.getValue(), RoundingMode.HALF_UP);
     }
 
     /**
@@ -420,9 +436,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "ceil")
     public static Expression ceil(DoubleLiteral first) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.roundCeiling(0).getDouble());
+        return roundDouble(first, 0, RoundingMode.CEILING);
     }
 
     /**
@@ -430,9 +444,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "ceil")
     public static Expression ceil(DoubleLiteral first, IntegerLiteral second) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.roundCeiling(second.getValue()).getDouble());
+        return roundDouble(first, second.getValue(), RoundingMode.CEILING);
     }
 
     /**
@@ -457,9 +469,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "floor")
     public static Expression floor(DoubleLiteral first) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.roundFloor(0).getDouble());
+        return roundDouble(first, 0, RoundingMode.FLOOR);
     }
 
     /**
@@ -467,9 +477,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "floor")
     public static Expression floor(DoubleLiteral first, IntegerLiteral second) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.roundFloor(second.getValue()).getDouble());
+        return roundDouble(first, second.getValue(), RoundingMode.FLOOR);
     }
 
     /**

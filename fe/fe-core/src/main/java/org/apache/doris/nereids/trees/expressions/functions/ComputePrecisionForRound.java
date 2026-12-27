@@ -19,16 +19,39 @@ package org.apache.doris.nereids.trees.expressions.functions;
 
 import org.apache.doris.catalog.FunctionSignature;
 import org.apache.doris.nereids.CascadesContext;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.rules.FoldConstantRuleOnFE;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.types.DecimalV3Type;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.coercion.Int32OrLessType;
 
 /** ComputePrecisionForRound */
 public interface ComputePrecisionForRound extends ComputePrecision {
+    @Override
+    default void checkLegalityBeforeTypeCoercion() {
+        if (arity() == 2) {
+            Expression scale = FoldConstantRuleOnFE.evaluateWithoutContext(getArgument(1));
+            // Check wide integer literals before coercion can narrow them.
+            checkScaleRange(scale);
+            // The signature coerces scale to INT. A fractional constant such as
+            // 32768.5 must fail before ROUND(1, scale) or ROUND(NULL, scale) folds.
+            scale = FoldConstantRuleOnFE.evaluateWithoutContext(new Cast(scale, IntegerType.INSTANCE));
+            checkScaleRange(scale);
+        }
+    }
+
+    private void checkScaleRange(Expression scale) {
+        if (scale instanceof IntegerLikeLiteral
+                && !((IntegerLikeLiteral) scale).isValueInRange(Short.MIN_VALUE, Short.MAX_VALUE)) {
+            throw new AnalysisException("Scale argument for function " + getName()
+                    + " is out of bound: " + scale.toSql());
+        }
+    }
+
     @Override
     default FunctionSignature computePrecision(FunctionSignature signature) {
         if (arity() == 1 && signature.getArgType(0) instanceof DecimalV3Type) {
