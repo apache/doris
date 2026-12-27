@@ -74,21 +74,22 @@ suite("test_iceberg_write_void_int_routing",
         }
     }
 
-    // A wide partition key must never route on a prefix. Only the ninth field differs.
+    // A wide partition key must never route on a prefix. Only field 17 differs, beyond the 16 inline fields.
     sql """drop table if exists routing_wide_key"""
     sql """
         create table routing_wide_key (
-            id int, a int, b int, c int, d int, e int, f int, g int, h int, p int
-        ) partition by list (a, b, c, d, e, f, g, h, p) ()
+            id int, a int, b int, c int, d int, e int, f int, g int, h int,
+            i int, j int, k int, l int, m int, n int, o int, r int, p int, tail int
+        ) partition by list (a, b, c, d, e, f, g, h, i, j, k, l, m, n, o, r, p, tail) ()
         properties ("write.format.default" = "parquet")
     """
     sql """
         insert into routing_wide_key values
-        (1, 1, 2, 3, 4, 5, 6, 7, 8, 7),
-        (2, 1, 2, 3, 4, 5, 6, 7, 8, null),
-        (3, 1, 2, 3, 4, 5, 6, 7, 8, 0),
-        (4, 1, 2, 3, 4, 5, 6, 7, 8, 7),
-        (5, 1, 2, 3, 4, 5, 6, 7, 8, null)
+        (1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 7, 18),
+        (2, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, null, 18),
+        (3, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 0, 18),
+        (4, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 7, 18),
+        (5, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, null, 18)
     """
     qt_wide_rows """
         select p, array_sort(collect_list(id)) from routing_wide_key group by p order by p

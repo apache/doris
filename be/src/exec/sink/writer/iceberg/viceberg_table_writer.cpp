@@ -633,10 +633,10 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
             }
             auto [it, inserted] = writer_positions.try_emplace(writer, i);
             if (inserted) {
-                route.insert(it->second);
+                routes.insert(route, it->second);
             } else {
-                // A different encoding may resolve to the same writer. Linking
-                // the same group twice could form a cycle in the route index.
+                // Different encodings can resolve to the same writer. Keep its
+                // original representative without consuming another index slot.
                 it->second.positions.push_back(i);
             }
         }

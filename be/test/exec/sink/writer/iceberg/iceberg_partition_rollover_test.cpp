@@ -218,7 +218,10 @@ TEST_F(IcebergBlockRolloverTest, RowListOomAfterRolloverCleansBothFiles) {
                 memory.disable_wait_gc();
             }
         });
-        ASSIGN_STATUS_IF_CATCH_EXCEPTION(status = writer->write_prepared_block(block), status);
+        // Let the allocator throw without translating an exception that escapes the writer.
+        ++enable_thread_catch_bad_alloc;
+        Defer restore_catch([] { --enable_thread_catch_bad_alloc; });
+        ASSERT_NO_THROW(status = writer->write_prepared_block(block));
     }
     ASSERT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code()) << status;
     ASSERT_EQ(1, writer->active_writers()->size());

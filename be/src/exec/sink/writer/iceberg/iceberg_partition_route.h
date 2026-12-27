@@ -43,14 +43,10 @@ struct PartitionRows {
     PartitionRows& operator=(const PartitionRows&) = delete;
 
     IColumn::Permutation positions;
-    // Exact key for one INT (NULL is outside the 32-bit range). Other keys
-    // store a hash and require comparing the representative row on a match.
-    uint64_t tag = 0;
-    PartitionRows* children[2] {};
 };
 
-// Index the first row of each pending writer. Only a canonical writer lookup
-// can create a group. The index borrows the transformed block and allocates no nodes.
+// Only the index is bounded. Once full, existing entries remain usable and
+// uncached keys still go through the canonical writer lookup.
 class PartitionRouteIndex {
 public:
     explicit PartitionRouteIndex(const Block& block) : _block(block) {
@@ -75,32 +71,35 @@ public:
 
     struct Lookup {
         PartitionRows* match;
-        PartitionRows** vacant;
+        uint8_t* vacant;
         uint64_t tag;
-
-        void insert(PartitionRows& group) const {
-            if (vacant) {
-                group.tag = tag;
-                *vacant = &group;
-            }
-        }
     };
+
+    void insert(const Lookup& result, PartitionRows& group) {
+        if (result.vacant && _used < _entries.size()) {
+            _entries[_used] = {result.tag, &group};
+            _children[_used] = {};
+            ++_used;
+            *result.vacant = static_cast<uint8_t>(_used);
+        }
+    }
 
     Lookup find(size_t row) {
         const uint64_t tag = _ints ? _int_key(row) : _hash(row);
         const uint64_t hash = _ints ? int_hash64(tag) : tag;
-        auto** link = &_roots[hash % _roots.size()];
+        auto* link = &_roots[hash % _roots.size()];
         // The low bits select a root. Each descent consumes one more bit.
         // Even identical full hashes cannot turn a bucket into an unbounded scan.
         for (unsigned bit = ROOT_BITS; *link; ++bit) {
-            auto* group = *link;
-            if (group->tag == tag && (_ints || _equal(group->positions[0], row))) {
-                return {group, nullptr, tag};
+            const auto index = *link - 1;
+            const auto& entry = _entries[index];
+            if (entry.tag == tag && (_ints || _equal(entry.group->positions[0], row))) {
+                return {entry.group, nullptr, tag};
             }
             if (bit == 64) {
                 return {nullptr, nullptr, tag};
             }
-            link = &group->children[(hash >> bit) & 1];
+            link = &_children[index][(hash >> bit) & 1];
         }
         return {nullptr, link, tag};
     }
@@ -178,7 +177,18 @@ private:
     }
 
     static constexpr unsigned ROOT_BITS = 8;
-    std::array<PartitionRows*, 1 << ROOT_BITS> _roots {};
+    struct Entry {
+        uint64_t tag;
+        PartitionRows* group;
+    };
+    // Match the default writer limit without tying correctness to the runtime setting.
+    static constexpr size_t CAPACITY = 128;
+    static_assert(CAPACITY <= UINT8_MAX);
+    // Zero denotes an empty link. Store one-based indices only after filling the entry.
+    std::array<uint8_t, 1 << ROOT_BITS> _roots {};
+    std::array<Entry, CAPACITY> _entries;
+    std::array<std::array<uint8_t, 2>, CAPACITY> _children;
+    size_t _used = 0;
     std::array<Field, 16> _fields;
     const Block& _block;
     const ColumnInt32* _ints = nullptr;
