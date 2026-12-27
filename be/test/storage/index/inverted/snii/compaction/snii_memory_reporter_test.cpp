@@ -132,6 +132,70 @@ TEST(SniiMemoryReporterTest, ReservationMoveTransfersChargeAndUnlimitedCapStillC
     EXPECT_EQ(mirrored_bytes, 0);
 }
 
+TEST(SniiMemoryReporterTest, RequiredReservationTakesTheRoomOfOptionalMemory) {
+    int64_t mirrored_bytes = 0;
+    MemoryReporter reporter([&](int64_t delta) { mirrored_bytes += delta; }, 100);
+    auto first = reporter.make_optional_reservation();
+    auto second = reporter.make_optional_reservation();
+    reporter.add_optional_holder(&first, [&] { first.reset(); });
+    reporter.add_optional_holder(&second, [&] { second.reset(); });
+    ASSERT_TRUE(first.set_bytes(20).ok());
+    ASSERT_TRUE(second.set_bytes(30).ok());
+
+    auto required = reporter.make_reservation();
+    ASSERT_TRUE(required.set_bytes(50).ok());
+    EXPECT_EQ(first.bytes(), 20);
+    EXPECT_EQ(second.bytes(), 30);
+
+    // One holder makes enough room, so the other keeps its memory.
+    ASSERT_TRUE(required.set_bytes(70).ok());
+    EXPECT_EQ(first.bytes(), 0);
+    EXPECT_EQ(second.bytes(), 30);
+    EXPECT_EQ(reporter.current_bytes(), 100);
+    EXPECT_EQ(mirrored_bytes, 100);
+
+    // Not enough room even without the optional memory, so it stays.
+    EXPECT_TRUE(required.set_bytes(101).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(second.bytes(), 30);
+    EXPECT_EQ(required.bytes(), 70);
+
+    reporter.remove_optional_holder(&second);
+    EXPECT_TRUE(required.set_bytes(80).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(second.bytes(), 30);
+}
+
+TEST(SniiMemoryReporterTest, OptionalReservationReleasesNothing) {
+    MemoryReporter reporter(nullptr, 100);
+    auto held = reporter.make_optional_reservation();
+    reporter.add_optional_holder(&held, [&] { held.reset(); });
+    ASSERT_TRUE(held.set_bytes(60).ok());
+
+    auto other = reporter.make_optional_reservation();
+    EXPECT_TRUE(other.set_bytes(41).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(held.bytes(), 60);
+    EXPECT_EQ(other.bytes(), 0);
+    EXPECT_EQ(reporter.current_bytes(), 60);
+}
+
+TEST(SniiMemoryReporterTest, PostingLimitDoesNotCountOptionalMemory) {
+    MemoryReporter reporter(nullptr, 100, MemoryReporter::CapPolicy::kHardLimit,
+                            /*postings_cap_bytes=*/50);
+    auto optional = reporter.make_optional_reservation();
+    reporter.add_optional_holder(&optional, [&] { optional.reset(); });
+    ASSERT_TRUE(optional.set_bytes(80).ok());
+    EXPECT_EQ(reporter.postings_available_bytes(), 50);
+
+    // The posting limit refuses this one, and optional memory does not count against that limit.
+    auto postings = reporter.make_postings_reservation();
+    EXPECT_TRUE(postings.set_bytes(51).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(optional.bytes(), 80);
+
+    ASSERT_TRUE(postings.set_bytes(50).ok());
+    EXPECT_EQ(optional.bytes(), 0);
+    EXPECT_EQ(reporter.postings_current_bytes(), 50);
+    EXPECT_EQ(reporter.current_bytes(), 50);
+}
+
 TEST(SniiMemoryReporterTest, ConcurrentReservationsCannotOversubscribeCap) {
     std::atomic<int64_t> mirrored_bytes {0};
     MemoryReporter reporter(

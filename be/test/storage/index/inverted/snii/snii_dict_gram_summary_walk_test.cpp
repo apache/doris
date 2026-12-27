@@ -590,6 +590,109 @@ TEST(SniiDictGramSummaryWalk, MandatoryFinalizeReclaimsOptionalSummaryUnderTight
     }
 }
 
+namespace {
+
+// `count` short terms of one gram each, followed by one long posting list, whose buffers grow after
+// the summary has taken its memory.
+std::vector<writer::TermPostings> short_terms_then_a_long_one(uint32_t count) {
+    std::vector<writer::TermPostings> terms;
+    for (uint32_t i = 0; i < count; ++i) {
+        const std::string key {static_cast<char>('a' + i / 26), static_cast<char>('a' + i % 26),
+                               'k'};
+        std::vector<PostingDoc> docs;
+        for (uint32_t docid = i; docid < 40 * count; docid += count) {
+            docs.push_back({.docid = docid, .positions = {docid % 7, 9 + docid * 13 % 200}});
+        }
+        terms.push_back(make_term(key, std::move(docs)));
+    }
+    std::vector<PostingDoc> docs;
+    for (uint32_t i = 0; i < 3000; ++i) {
+        docs.push_back({.docid = i * 20 + i % 13, .positions = {i % 5, 9 + i % 200, 300}});
+    }
+    terms.push_back(make_term("zzzz", std::move(docs)));
+    return terms;
+}
+
+// Streams `terms` into an index while a hard limit leaves `left` bytes for it.
+Status build_with_memory_left(const std::vector<writer::TermPostings>& terms,
+                              uint32_t dict_block_bytes, uint64_t left, bool with_summary,
+                              MemoryFile* file) {
+    constexpr uint64_t kCap = uint64_t {1} << 40;
+    writer::MemoryReporter reporter(nullptr, kCap, writer::MemoryReporter::CapPolicy::kHardLimit);
+    writer::MemoryReporter::Reservation taken = reporter.make_reservation();
+    RETURN_IF_ERROR(taken.set_bytes(kCap - left));
+
+    writer::SniiIndexInput input;
+    input.index_id = kIndexId;
+    input.index_suffix = kIndexSuffix;
+    input.config = format::IndexConfig::kDocsPositions;
+    input.doc_count = 100000;
+    input.target_dict_block_bytes = dict_block_bytes;
+    input.dict_gram_summary = with_summary;
+    input.mem_reporter = &reporter;
+    writer::SniiCompoundWriter compound(file);
+    writer::SniiStreamedIndexSession* session = nullptr;
+    RETURN_IF_ERROR(compound.begin_streamed_index(std::move(input), &session));
+    for (const writer::TermPostings& term : terms) {
+        writer::SpanTermPostingSource source(term.docids, term.freqs, term.positions_flat);
+        RETURN_IF_ERROR(session->push_term(writer::StreamedTermPostings {
+                .term = term.term, .retain_positions = term.retain_positions, .source = &source}));
+    }
+    RETURN_IF_ERROR(session->finish());
+    return compound.finish();
+}
+
+} // namespace
+
+// The summary is optional, so every hard limit that is enough for an index without it must also be
+// enough for the same index with it.
+TEST(SniiDictGramSummaryWalk, SummaryFailsNoBuildThatFitsWithoutIt) {
+    for (const auto& [term_count, dict_block_bytes] :
+         {std::pair<uint32_t, uint32_t> {3, 64}, std::pair<uint32_t, uint32_t> {40, 256}}) {
+        SCOPED_TRACE(term_count);
+        const std::vector<writer::TermPostings> terms = short_terms_then_a_long_one(term_count);
+        uint32_t kept = 0;
+        uint32_t dropped = 0;
+        for (uint64_t left = 2048; left <= 512 * 1024; left += 2048) {
+            SCOPED_TRACE(left);
+            MemoryFile plain;
+            MemoryFile summarized;
+            const Status without = build_with_memory_left(terms, dict_block_bytes, left,
+                                                          /*with_summary=*/false, &plain);
+            const Status with = build_with_memory_left(terms, dict_block_bytes, left,
+                                                       /*with_summary=*/true, &summarized);
+            EXPECT_EQ(with.ok(), without.ok()) << with;
+            if (!with.ok()) {
+                EXPECT_TRUE(with.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << with;
+                continue;
+            }
+            SniiSegmentReader segment_reader;
+            LogicalIndexReader index_reader;
+            assert_ok(SniiSegmentReader::open(&summarized, &segment_reader));
+            assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
+            const bool has_summary = index_reader.section_refs().dict_gram_summary.length > 0;
+            ++(has_summary ? kept : dropped);
+        }
+        EXPECT_GT(kept, 0U);
+        EXPECT_GT(dropped, 0U);
+    }
+}
+
+// An import hands its reporter over only after the index is added, so the writer that the compound
+// keeps must not use the reporter afterwards.
+TEST(SniiDictGramSummaryWalk, ImportReporterMayGoBeforeTheWriter) {
+    auto reporter = std::make_unique<writer::MemoryReporter>(
+            nullptr, uint64_t {1} << 30, writer::MemoryReporter::CapPolicy::kSpillThreshold);
+    writer::SniiIndexInput input = index_input(corpus(), /*with_summary=*/true);
+    input.mem_reporter = reporter.get();
+    MemoryFile file;
+    writer::SniiCompoundWriter compound(&file);
+    assert_ok(compound.add_logical_index(input));
+    EXPECT_EQ(reporter->current_bytes(), 0);
+    reporter.reset();
+    assert_ok(compound.finish());
+}
+
 // When all dictionary blocks fit in resident_dict_blocks_ (<= 256 KiB), scanning them in memory
 // performs zero file I/O and must not issue a read_at for dict_gram_summary.
 TEST(SniiDictGramSummaryWalk, ResidentDictionarySkipsSummaryFileRead) {

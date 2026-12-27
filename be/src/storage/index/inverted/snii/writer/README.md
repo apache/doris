@@ -28,6 +28,11 @@ soft ingestion spill threshold. Native compaction can also impose a smaller hard
 overall cap. A reservation checks both applicable limits before allocating; an
 insufficient budget returns `MEM_LIMIT_EXCEEDED` rather than increasing the limit.
 
+A build can also hold optional memory, today only the DICT gram summary. Under a hard
+overall cap the other reservations are admitted as if that memory were free: when they
+need its room, the reporter has the holders release it first. An index therefore builds
+under every cap that is enough for the same index without its optional parts.
+
 The budget must accommodate the configured compression context as well as posting
 buffers. The default accommodates ordinary level-3 encoding. High ZSTD levels can
 require substantially more memory: with the bundled ZSTD, a level-19 streaming

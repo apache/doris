@@ -87,12 +87,13 @@ public:
 
     private:
         friend class MemoryReporter;
-        explicit Reservation(MemoryReporter* owner, bool postings = false)
-                : owner_(owner), postings_(postings) {}
+        enum class Kind : uint8_t { kRequired, kPostings, kOptional };
+        explicit Reservation(MemoryReporter* owner, Kind kind = Kind::kRequired)
+                : owner_(owner), kind_(kind) {}
 
         MemoryReporter* owner_ = nullptr;
         uint64_t bytes_ = 0;
-        bool postings_ = false;
+        Kind kind_ = Kind::kRequired;
     };
 
     // cap_bytes is the shared gate-2 threshold (0 = unlimited). Hard-limit
@@ -140,15 +141,34 @@ public:
     // One hard workspace limit shared by spill, merge and the final posting
     // encoder. These bytes are also included in current_bytes(), exactly once.
     // Persistent vocabulary and the input posting arena use ordinary reservations.
-    Reservation make_postings_reservation() { return Reservation(this, true); }
+    Reservation make_postings_reservation() {
+        return Reservation(this, Reservation::Kind::kPostings);
+    }
+
+    // Memory the build can do without. Under a hard limit the other reservations are admitted as
+    // if these bytes were free: when they need the room, the reporter calls the holders' release
+    // functions until they fit.
+    Reservation make_optional_reservation() {
+        return Reservation(this, Reservation::Kind::kOptional);
+    }
+    // `release` must free all the optional memory of `holder`. It runs on the thread that reserves,
+    // so the writers sharing a hard-limit reporter must run on one thread.
+    void add_optional_holder(const void* holder, std::function<void()> release) {
+        optional_holders_.emplace_back(holder, std::move(release));
+    }
+    void remove_optional_holder(const void* holder) {
+        std::erase_if(optional_holders_,
+                      [holder](const auto& entry) { return entry.first == holder; });
+    }
+
     uint64_t postings_cap_bytes() const { return postings_cap_bytes_; }
     CapPolicy cap_policy() const { return cap_policy_; }
     uint64_t postings_available_bytes() const {
         const uint64_t used = postings_current_bytes();
         uint64_t available = used < postings_cap_bytes_ ? postings_cap_bytes_ - used : 0;
         if (cap_policy_ == CapPolicy::kHardLimit && cap_bytes_ != 0) {
-            const auto total = static_cast<uint64_t>(current_bytes());
-            available = std::min(available, total < cap_bytes_ ? cap_bytes_ - total : 0);
+            const uint64_t required = required_bytes();
+            available = std::min(available, required < cap_bytes_ ? cap_bytes_ - required : 0);
         }
         return available;
     }
@@ -198,10 +218,21 @@ public:
     uint64_t cap_bytes() const { return cap_bytes_; }
 
 private:
-    Status try_acquire(uint64_t bytes, bool postings = false);
-    void release(uint64_t bytes, bool postings = false);
+    Status try_acquire(uint64_t bytes, Reservation::Kind kind);
+    void release(uint64_t bytes, Reservation::Kind kind);
+    bool fits_cap(uint64_t used, uint64_t bytes) const {
+        return used <= cap_bytes_ && bytes <= cap_bytes_ - used;
+    }
+    // current_bytes() without the optional memory.
+    uint64_t required_bytes() const {
+        return static_cast<uint64_t>(current_bytes()) -
+               optional_current_.load(std::memory_order_relaxed);
+    }
+    bool release_optional_for(uint64_t bytes);
 
     std::atomic<int64_t> current_ {0};
+    std::atomic<uint64_t> optional_current_ {0};
+    std::vector<std::pair<const void*, std::function<void()>>> optional_holders_;
     ConsumeReleaseFn consume_release_;
     uint64_t cap_bytes_ = 0;
     CapPolicy cap_policy_ = CapPolicy::kHardLimit;
@@ -215,7 +246,7 @@ private:
 inline MemoryReporter::Reservation::Reservation(Reservation&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)),
           bytes_(std::exchange(other.bytes_, 0)),
-          postings_(other.postings_) {}
+          kind_(other.kind_) {}
 
 inline MemoryReporter::Reservation& MemoryReporter::Reservation::operator=(
         Reservation&& other) noexcept {
@@ -223,7 +254,7 @@ inline MemoryReporter::Reservation& MemoryReporter::Reservation::operator=(
         reset();
         owner_ = std::exchange(other.owner_, nullptr);
         bytes_ = std::exchange(other.bytes_, 0);
-        postings_ = other.postings_;
+        kind_ = other.kind_;
     }
     return *this;
 }
@@ -235,9 +266,9 @@ inline MemoryReporter::Reservation::~Reservation() {
 inline Status MemoryReporter::Reservation::set_bytes(uint64_t target_bytes) {
     DORIS_CHECK(owner_ != nullptr);
     if (target_bytes > bytes_) {
-        RETURN_IF_ERROR(owner_->try_acquire(target_bytes - bytes_, postings_));
+        RETURN_IF_ERROR(owner_->try_acquire(target_bytes - bytes_, kind_));
     } else if (target_bytes < bytes_) {
-        owner_->release(bytes_ - target_bytes, postings_);
+        owner_->release(bytes_ - target_bytes, kind_);
     }
     bytes_ = target_bytes;
     return Status::OK();
@@ -248,7 +279,7 @@ inline Status MemoryReporter::Reservation::prepare_replacement(uint64_t target_b
     DORIS_CHECK(owner_ != nullptr);
     DORIS_CHECK(replacement != nullptr);
     DORIS_CHECK(replacement->owner_ == nullptr);
-    Reservation pending(owner_, postings_);
+    Reservation pending(owner_, kind_);
     RETURN_IF_ERROR(pending.set_bytes(target_bytes));
     *replacement = std::move(pending);
     return Status::OK();
@@ -256,15 +287,31 @@ inline Status MemoryReporter::Reservation::prepare_replacement(uint64_t target_b
 
 inline void MemoryReporter::Reservation::reset() {
     if (owner_ != nullptr && bytes_ != 0) {
-        owner_->release(bytes_, postings_);
+        owner_->release(bytes_, kind_);
         bytes_ = 0;
     }
 }
 
-inline Status MemoryReporter::try_acquire(uint64_t bytes, bool postings) {
+// Makes room for `bytes` of required memory by releasing optional memory. Releases nothing when
+// they would not fit even without it.
+inline bool MemoryReporter::release_optional_for(uint64_t bytes) {
+    if (!fits_cap(required_bytes(), bytes)) {
+        return false;
+    }
+    for (const auto& [holder, release_holder] : optional_holders_) {
+        if (fits_cap(static_cast<uint64_t>(current_bytes()), bytes)) {
+            break;
+        }
+        release_holder();
+    }
+    return fits_cap(static_cast<uint64_t>(current_bytes()), bytes);
+}
+
+inline Status MemoryReporter::try_acquire(uint64_t bytes, Reservation::Kind kind) {
     if (bytes == 0) {
         return Status::OK();
     }
+    const bool postings = kind == Reservation::Kind::kPostings;
     uint64_t workspace = 0;
     if (postings) {
         workspace = postings_current_.load(std::memory_order_relaxed);
@@ -286,7 +333,11 @@ inline Status MemoryReporter::try_acquire(uint64_t bytes, bool postings) {
         DCHECK_GE(current, 0);
         const uint64_t current_bytes = static_cast<uint64_t>(current);
         const bool exceeds_cap = cap_policy_ == CapPolicy::kHardLimit && cap_bytes_ != 0 &&
-                                 (current_bytes > cap_bytes_ || bytes > cap_bytes_ - current_bytes);
+                                 !fits_cap(current_bytes, bytes);
+        if (exceeds_cap && kind != Reservation::Kind::kOptional && release_optional_for(bytes)) {
+            current = current_.load(std::memory_order_relaxed);
+            continue;
+        }
         const bool exceeds_counter =
                 bytes > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) - current_bytes;
         if (exceeds_cap || exceeds_counter) {
@@ -300,6 +351,9 @@ inline Status MemoryReporter::try_acquire(uint64_t bytes, bool postings) {
         const int64_t desired = current + static_cast<int64_t>(bytes);
         if (current_.compare_exchange_weak(current, desired, std::memory_order_relaxed,
                                            std::memory_order_relaxed)) {
+            if (kind == Reservation::Kind::kOptional) {
+                optional_current_.fetch_add(bytes, std::memory_order_relaxed);
+            }
             if (consume_release_) {
                 consume_release_(static_cast<int64_t>(bytes));
             }
@@ -315,12 +369,17 @@ inline Status MemoryReporter::try_acquire(uint64_t bytes, bool postings) {
     }
 }
 
-inline void MemoryReporter::release(uint64_t bytes, bool postings) {
+inline void MemoryReporter::release(uint64_t bytes, Reservation::Kind kind) {
     DCHECK_LE(bytes, static_cast<uint64_t>(std::numeric_limits<int64_t>::max()));
+    if (kind == Reservation::Kind::kOptional) {
+        [[maybe_unused]] const uint64_t previous_optional =
+                optional_current_.fetch_sub(bytes, std::memory_order_relaxed);
+        DCHECK_GE(previous_optional, bytes);
+    }
     const int64_t delta = static_cast<int64_t>(bytes);
     const int64_t previous = current_.fetch_sub(delta, std::memory_order_relaxed);
     DCHECK_GE(previous, delta);
-    if (postings) {
+    if (kind == Reservation::Kind::kPostings) {
         [[maybe_unused]] const uint64_t previous_workspace =
                 postings_current_.fetch_sub(bytes, std::memory_order_relaxed);
         DCHECK_GE(previous_workspace, bytes);

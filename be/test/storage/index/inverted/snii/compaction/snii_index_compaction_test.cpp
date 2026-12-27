@@ -855,6 +855,91 @@ TEST(SniiIndexCompactionTest, NormsMergeReclaimsResidentDictBeforeLargePlainTerm
     EXPECT_EQ(norms.encoded_norm(0), 255U);
 }
 
+// The merge's own buffers come from the same hard limit as the optional gram summary, so every limit
+// that is enough for a merge without the summary must also be enough for the merge with it.
+TEST(SniiIndexCompactionTest, GramSummaryFailsNoMergeThatFitsWithoutIt) {
+    constexpr uint32_t kDocs = 3000;
+    std::vector<TermPostings> source_terms;
+    // Rows of both destinations hold every short term, so each destination writes a summary.
+    for (const char* key : {"cache", "mcached", "memory"}) {
+        std::vector<PostingDoc> docs;
+        for (uint32_t i = 0; i < 40; ++i) {
+            docs.push_back({.docid = i * 70 + i % 7, .positions = {i % 7, 9 + i * 13 % 200}});
+        }
+        source_terms.push_back(make_term(key, std::move(docs)));
+    }
+    std::vector<PostingDoc> docs;
+    for (uint32_t docid = 0; docid < kDocs; ++docid) {
+        docs.push_back({.docid = docid, .positions = {docid % 5, 9 + docid % 200, 300}});
+    }
+    source_terms.push_back(make_term("zzzz", std::move(docs)));
+    std::array<OpenedIndex, 2> sources;
+    for (OpenedIndex& source : sources) {
+        build_index(make_input(kDocs, /*null_docids=*/ {}, source_terms), &source,
+                    reader::LogicalIndexOpenMode::kCompaction);
+    }
+    RowIdConversionMap conversion(sources.size());
+    for (uint32_t source = 0; source < sources.size(); ++source) {
+        for (uint32_t docid = 0; docid < kDocs; ++docid) {
+            conversion[source].emplace_back(docid / (kDocs / 2), docid % (kDocs / 2) * 2 + source);
+        }
+    }
+    const std::vector<uint32_t> destination_rows = {kDocs, kDocs};
+    auto validated = make_validated_conversion(&conversion, {kDocs, kDocs}, destination_rows);
+    ASSERT_NE(validated, nullptr);
+
+    const auto merge = [&](uint64_t left, bool with_summary, bool* has_summary) -> Status {
+        constexpr uint64_t kCap = uint64_t {1} << 40;
+        auto reporter = std::make_shared<MemoryReporter>(nullptr, kCap);
+        MemoryReporter::Reservation taken = reporter->make_reservation();
+        RETURN_IF_ERROR(taken.set_bytes(kCap - left));
+        std::unique_ptr<SniiPlainT2MergePlan> plan;
+        RETURN_IF_ERROR(SniiPlainT2MergePlan::prepare(
+                {&sources[0].index, &sources[1].index}, *validated, {},
+                sources.size() * SniiPlainT2MergePlan::kMinReadAheadBudgetPerSource, reporter,
+                &plan));
+        std::array<MemoryFile, 2> files;
+        std::array<std::unique_ptr<SniiCompoundWriter>, 2> compounds;
+        std::array<SniiStreamedIndexSession*, 2> sessions = {nullptr, nullptr};
+        for (size_t i = 0; i < compounds.size(); ++i) {
+            compounds[i] = std::make_unique<SniiCompoundWriter>(&files[i]);
+            SniiIndexInput input = make_input(destination_rows[i], {}, {});
+            input.config = plan->destination_index_config();
+            input.target_dict_block_bytes = 64;
+            input.dict_gram_summary = with_summary;
+            input.mem_reporter = reporter.get();
+            RETURN_IF_ERROR(compounds[i]->begin_streamed_index(std::move(input), &sessions[i]));
+        }
+        RETURN_IF_ERROR(plan->execute(sessions));
+        *has_summary = true;
+        for (size_t i = 0; i < compounds.size(); ++i) {
+            RETURN_IF_ERROR(compounds[i]->finish());
+            reader::SniiSegmentReader segment;
+            reader::LogicalIndexReader index;
+            RETURN_IF_ERROR(reader::SniiSegmentReader::open(&files[i], &segment));
+            RETURN_IF_ERROR(segment.open_index(kIndexId, kIndexSuffix, &index));
+            *has_summary &= index.section_refs().dict_gram_summary.length > 0;
+        }
+        return Status::OK();
+    };
+    uint32_t kept = 0;
+    uint32_t dropped = 0;
+    for (uint64_t left = 4096; left <= 768 * 1024; left += 4096) {
+        SCOPED_TRACE(left);
+        bool has_summary = false;
+        const Status without = merge(left, /*with_summary=*/false, &has_summary);
+        const Status with = merge(left, /*with_summary=*/true, &has_summary);
+        EXPECT_EQ(with.ok(), without.ok()) << with;
+        if (with.ok()) {
+            ++(has_summary ? kept : dropped);
+        } else {
+            EXPECT_TRUE(with.is<doris::ErrorCode::MEM_LIMIT_EXCEEDED>()) << with;
+        }
+    }
+    EXPECT_GT(kept, 0U);
+    EXPECT_GT(dropped, 0U);
+}
+
 TEST(SniiIndexCompactionTest, DecodesWindowedSourceAndReencodesEachDestination) {
     std::vector<PostingDoc> source_docs;
     source_docs.reserve(600);
