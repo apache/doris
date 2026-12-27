@@ -2447,8 +2447,7 @@ TEST_P(VariantWriterCompatibilityTest, ordinary_materialized_sparse_round_trip) 
     const std::vector<std::string_view> expected {
             jsons[0],
             jsons[1],
-            // Non-root semantically empty arrays are intentionally omitted by both readers.
-            R"({"cold_c":{"x":1},"hot":3})",
+            jsons[2],
             jsons[3],
             jsons[4],
             jsons[5],
@@ -4504,9 +4503,9 @@ TEST_F(VariantColumnWriterReaderTest, test_segment_rowid_read_by_reader_version)
     _tablet_schema->mutable_column_by_uid(1).add_sub_column(empty_nested_typed_path);
     init_tablet_from_current_schema(21001);
 
-    const std::vector<std::string> empty_nested_jsons {R"({"a":[]})",   R"({"a":[null]})",
-                                                       R"({"a":[{}]})", R"({"a":[{"L2":[]}]})",
-                                                       R"({"a":[1]})",  R"({"a":null})"};
+    const std::vector<std::string> empty_nested_jsons {
+            R"({"a":[]})",  R"({"a":[null]})", R"({"a":[{}]})", R"({"a":[{"L2":[]}]})",
+            R"({"a":[1]})", R"({"a":null})",   R"({})"};
     auto empty_nested_rowset = create_variant_rowset({empty_nested_jsons}, 2, 100);
     auto empty_nested_beta = std::static_pointer_cast<BetaRowset>(empty_nested_rowset);
     std::vector<segment_v2::SegmentSharedPtr> empty_nested_segments;
@@ -4525,10 +4524,15 @@ TEST_F(VariantColumnWriterReaderTest, test_segment_rowid_read_by_reader_version)
                         .ok());
     const auto& empty_slots = empty_descriptor_table->get_tuple_descriptor(0)->slots();
     ASSERT_EQ(empty_slots.size(), 2);
-    const std::vector<uint32_t> empty_row_ids {0, 1, 2, 3, 4, 5};
-    const std::array<std::string_view, 6> expected_whole {
-            "{}", R"({"a":[null]})", R"({"a":[{}]})", R"({"a":[{"L2":[]}]})", R"({"a":[1]})", "{}"};
-    const std::array<bool, 6> expected_subpath_null {false, false, false, false, false, true};
+    const std::vector<uint32_t> empty_row_ids {0, 1, 2, 3, 4, 5, 6};
+    const std::array<std::string_view, 7> expected_whole {R"({"a":[]})",
+                                                          R"({"a":[null]})",
+                                                          R"({"a":[{}]})",
+                                                          R"({"a":[{"L2":[]}]})",
+                                                          R"({"a":[1]})",
+                                                          "{}",
+                                                          "{}"};
+    const std::array<bool, 7> expected_subpath_null {false, false, false, false, false, true, true};
     const std::array<std::string_view, 5> expected_subpath_values {"[]", "[null]", "[{}]",
                                                                    R"([{"L2":[]}])", "[1]"};
 

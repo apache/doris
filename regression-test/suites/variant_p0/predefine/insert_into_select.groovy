@@ -56,4 +56,32 @@ suite("regression_test_variant_predefine_insert_into_select", "variant_type"){
     qt_sql """insert into ${table_name}_var select k, ${variantV2Function}(v) from ${table_name}_str"""
     qt_sql """insert into ${table_name}_var select * from ${table_name}_var"""
     qt_sql """select v["a"], v["b"], v["c"], v['d'], v['e'], v['f'] from  insert_into_select_var order by k limit 215"""
+
+    // Keep empty arrays distinct from absent paths when copying a complete VARIANT.
+    def src = "${table_name}_array_src"
+    def dst = "${table_name}_array_dst"
+    sql "DROP TABLE IF EXISTS ${src}"
+    sql "DROP TABLE IF EXISTS ${dst}"
+    sql """
+        CREATE TABLE ${src} (k INT, v VARIANT<'a':ARRAY<INT>, 'x.b':ARRAY<INT>>)
+        DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+        PROPERTIES("replication_num" = "1")
+    """
+    sql "CREATE TABLE ${dst} LIKE ${src}"
+    sql """INSERT INTO ${src} VALUES (1, JSON_PARSE('{"a":[]}'))"""
+    sql """INSERT INTO ${src} VALUES
+           (2, JSON_PARSE('{}')),
+           (3, JSON_PARSE('{"a":null}')),
+           (4, JSON_PARSE('{"a":[null],"x":{"b":[]}}')),
+           (5, JSON_PARSE('{"a":[1]}'))"""
+    sql "INSERT INTO ${dst} SELECT * FROM ${src}"
+    [src, dst].each { table ->
+        def rows = sql """SELECT CAST(v AS STRING), CAST(v['a'] AS STRING),
+                                 CAST(v['x'] AS STRING) FROM ${table} ORDER BY k"""
+        assertEquals([['{"a":[]}', '[]', null],
+                      ['{}', null, null],
+                      ['{}', null, null],
+                      ['{"a":[null],"x":{"b":[]}}', '[null]', '{"b":[]}'],
+                      ['{"a":[1]}', '[1]', null]], rows)
+    }
 }
