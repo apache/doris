@@ -451,7 +451,7 @@ public class CreateMTMVCommandTest extends TestWithFeService {
                 + " PROPERTIES ('replication_num' = '1')\n"
                 + " AS SELECT k1, array_size(array_agg(sec_to_time(k1))) AS sz\n"
                 + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
-        createMvByNereids(mvAutoTime);
+        createMtmv(mvAutoTime);
         MTMV autoTimeMv = getMtmv("mtmv_arr_agg_time_auto");
         Assertions.assertEquals(RefreshMethod.AUTO, autoTimeMv.getRefreshInfo().getRefreshMethod());
         Assertions.assertFalse(autoTimeMv.isIvm());
@@ -461,7 +461,7 @@ public class CreateMTMVCommandTest extends TestWithFeService {
                 + " PROPERTIES ('replication_num' = '1')\n"
                 + " AS SELECT k1, collect_list(v_arr) AS arr\n"
                 + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
-        createMvByNereids(mvAutoCollectArr);
+        createMtmv(mvAutoCollectArr);
         MTMV autoCollectArrMv = getMtmv("mtmv_collect_arr_auto");
         Assertions.assertEquals(RefreshMethod.AUTO, autoCollectArrMv.getRefreshInfo().getRefreshMethod());
         Assertions.assertFalse(autoCollectArrMv.isIvm());
@@ -471,7 +471,7 @@ public class CreateMTMVCommandTest extends TestWithFeService {
                 + " PROPERTIES ('replication_num' = '1')\n"
                 + " AS SELECT k1, array_agg(v_map) AS arr\n"
                 + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
-        createMvByNereids(mvAutoArrayAggMap);
+        createMtmv(mvAutoArrayAggMap);
         MTMV autoArrayAggMapMv = getMtmv("mtmv_arr_agg_map_auto");
         Assertions.assertEquals(RefreshMethod.AUTO, autoArrayAggMapMv.getRefreshInfo().getRefreshMethod());
         Assertions.assertFalse(autoArrayAggMapMv.isIvm());
@@ -487,28 +487,50 @@ public class CreateMTMVCommandTest extends TestWithFeService {
         boolean originalEnableDateConversion = Config.enable_date_conversion;
         boolean originalEnableFeatureChangelog = Config.enable_feature_changelog;
         try {
-            Config.enable_feature_changelog = true;
             Config.enable_date_conversion = true;
+            Config.enable_feature_changelog = true;
             String mvSql = "CREATE MATERIALIZED VIEW mtmv_collect_date_toggle\n"
                     + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
                     + " PROPERTIES ('replication_num' = '1')\n"
                     + " AS SELECT k1, collect_list(cast(v as date)) AS arr\n"
                     + " FROM mtmv_collect_date_toggle_base GROUP BY k1;";
-            createMvByNereids(mvSql);
+            createMtmv(mvSql);
             MTMV mv = getMtmv("mtmv_collect_date_toggle");
             Assertions.assertTrue(mv.isIvm());
+
+            // Wrapped aggregate whose array state is stored in a hidden carrier column.
+            String hiddenCarrierMvSql = "CREATE MATERIALIZED VIEW mtmv_collect_date_hidden_carrier\n"
+                    + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                    + " PROPERTIES ('replication_num' = '1')\n"
+                    + " AS SELECT k1, array_size(collect_list(cast(v as date))) AS sz\n"
+                    + " FROM mtmv_collect_date_toggle_base GROUP BY k1;";
+            createMtmv(hiddenCarrierMvSql);
+            MTMV hiddenCarrierMv = getMtmv("mtmv_collect_date_hidden_carrier");
+            Assertions.assertTrue(hiddenCarrierMv.isIvm());
 
             Config.enable_date_conversion = false;
 
             // Existing IVM can still run COMPLETE refresh when conversion is later disabled:
-            // legacy DATE is accepted on rebuild and coerced to the stored ARRAY<DATEV2> column.
+            // legacy DATE is accepted on rebuild and coerced to the stored ARRAY<DATEV2> column
+            // for both visible and hidden carrier columns.
             String completeExplain = getSQLPlanOrErrorMsg(
-                    "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_collect_date_toggle COMPLETE");
+                    "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_collect_date_toggle COMPLETE", true);
             Assertions.assertFalse(completeExplain.contains("not incrementally maintainable"),
                     "COMPLETE refresh should not be rejected after toggling enable_date_conversion: "
                             + completeExplain);
             Assertions.assertTrue(completeExplain.contains("PLAN FRAGMENT"),
                     "expected COMPLETE refresh plan, got: " + completeExplain);
+            Assertions.assertTrue(completeExplain.toLowerCase().contains("datev2"),
+                    "expected coercion to stored DATEV2 type in COMPLETE plan: " + completeExplain);
+
+            String hiddenCarrierExplain = getSQLPlanOrErrorMsg(
+                    "EXPLAIN REFRESH MATERIALIZED VIEW mtmv_collect_date_hidden_carrier COMPLETE", true);
+            Assertions.assertFalse(hiddenCarrierExplain.contains("not incrementally maintainable"),
+                    "hidden-carrier COMPLETE refresh should not be rejected: " + hiddenCarrierExplain);
+            Assertions.assertTrue(hiddenCarrierExplain.contains("PLAN FRAGMENT"),
+                    "expected hidden-carrier COMPLETE refresh plan, got: " + hiddenCarrierExplain);
+            Assertions.assertTrue(hiddenCarrierExplain.toLowerCase().contains("datev2"),
+                    "expected hidden carrier to be coerced to stored DATEV2 type: " + hiddenCarrierExplain);
 
             // Incremental refresh and new strict CREATE still reject legacy DATE.
             String incrExplain = getSQLPlanOrErrorMsg(

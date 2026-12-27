@@ -1325,6 +1325,16 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             // projects through, or a carrier another target needed for this same state.
             return projected.toSlot();
         }
+        // When rewriteIvmHiddenOutput wraps a hidden carrier in a Cast (e.g., legacy ARRAY<DATE> ->
+        // stored ARRAY<DATEV2> on COMPLETE rebuild), findProjectedKey misses the Cast alias; match
+        // the already-materialized hidden column by name before falling through.
+        if (IvmUtil.isIvmHiddenColumn(stateSlot.getName())) {
+            for (NamedExpression output : outputs) {
+                if (stateSlot.getName().equalsIgnoreCase(output.getName())) {
+                    return output.toSlot();
+                }
+            }
+        }
         return materializeStateCarrier(outputs, stateSlot, aggMeta);
     }
 
@@ -1419,8 +1429,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         if (output instanceof Alias) {
             Alias alias = (Alias) output;
             rewriteResult.recordIdentityKeyOrigin(alias.getExprId(), ivmHiddenSlot.getExprId());
-            return new Alias(alias.getExprId(), ImmutableList.of(ivmHiddenSlot), alias.getName(),
-                    alias.getQualifier(), alias.isNameFromChild());
+            Expression coerced = TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
+            return new Alias(alias.getExprId(), ImmutableList.of(coerced), alias.getName(),
+                alias.getQualifier(), alias.isNameFromChild());
         }
         throw new IvmException(IvmFailureReason.PLAN_PATTERN_UNSUPPORTED,
                 "IVM normalization error: unsupported hidden output expression: "
