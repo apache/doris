@@ -45,6 +45,8 @@
 #include "storage/tablet/tablet.h"
 #include "storage/tablet/tablet_manager.h"
 #include "storage/tablet/tablet_meta.h"
+#include "storage/tablet/tablet_meta_manager.h"
+#include "storage/task/engine_clone_task.h"
 #include "testutil/creators.h"
 #include "testutil/test_config.h"
 #include "util/uid_util.h"
@@ -681,6 +683,97 @@ void run_linked_sc_key_bounds_case(StorageEngine* engine, const std::string& src
 }
 
 } // namespace
+
+TEST_F(SnapshotManagerTest, IncrementalClonePreservesStaleChangelogBitmap) {
+    test::set_config(config::enable_file_cache, false);
+    constexpr int64_t tablet_id = 30091;
+    constexpr int32_t schema_hash = 65432;
+    auto pb = testutil::create_tablet_meta_pb(tablet_id, schema_hash, 1, 1000, 100);
+    *pb.mutable_tablet_uid() = TabletUid::gen_uid().to_proto();
+    pb.set_tablet_state(PB_RUNNING);
+    pb.set_tablet_role(TabletRolePB::TABLET_ROLE_CHANGELOG);
+    pb.set_enable_unique_key_merge_on_write(false);
+    auto* schema = pb.mutable_schema();
+    schema->set_keys_type(DUP_KEYS);
+    schema->set_num_short_key_columns(1);
+    schema->set_num_rows_per_row_block(1024);
+    schema->set_compress_kind(COMPRESS_LZ4);
+    testutil::add_column_pb(schema, 0, "k", "INT", true, false);
+    testutil::add_column_pb(schema, 1, "v", "INT", false, true);
+
+    // Source has compacted through 4. Only the stale [4,4] still contains the
+    // superseded row in segment 0 and its replacement in segment 1.
+    auto* active = pb.add_rs_metas();
+    const auto active_id = _engine->next_rowset_id();
+    populate_rowset_meta_pb(active, active_id.to_string(), tablet_id, schema_hash, 0,
+                            NONOVERLAPPING, false, {}, *schema);
+    active->set_start_version(0);
+    auto target_pb = pb;
+    target_pb.mutable_rs_metas(0)->set_end_version(3);
+    target_pb.mutable_rs_metas(0)->set_rowset_id_v2(_engine->next_rowset_id().to_string());
+    *target_pb.mutable_tablet_uid() = TabletUid::gen_uid().to_proto();
+    target_pb.set_shard_id(1);
+    const auto old_id = _engine->next_rowset_id();
+    auto* stale = pb.add_stale_rs_metas();
+    populate_rowset_meta_pb(stale, old_id.to_string(), tablet_id, schema_hash, 2, OVERLAPPING,
+                            false, {make_key_bound("a", "z"), make_key_bound("a", "z")}, *schema);
+    stale->set_is_changelog(true);
+    auto* other = pb.add_stale_rs_metas();
+    other->CopyFrom(*stale);
+    const auto other_id = _engine->next_rowset_id();
+    other->set_rowset_id_v2(other_id.to_string());
+    other->set_start_version(3);
+    other->set_end_version(3);
+    auto source_meta = std::make_shared<TabletMeta>();
+    source_meta->init_from_pb(pb);
+    source_meta->delete_bitmap().add({old_id, 0, 4}, 0);
+    source_meta->delete_bitmap().add({other_id, 0, 3}, 0);
+    auto source = std::make_shared<Tablet>(*_engine, source_meta, _data_dir);
+    ASSERT_TRUE(source->init().ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(source->tablet_path()).ok());
+    ASSERT_NO_FATAL_FAILURE(
+            create_placeholder_segment_files(source->tablet_path(), old_id.to_string(), 2));
+
+    TSnapshotRequest request;
+    request.__set_tablet_id(tablet_id);
+    request.__set_schema_hash(schema_hash);
+    request.__set_missing_version({4});
+    auto* mgr = _engine->snapshot_mgr();
+    std::string path;
+    bool incremental = false;
+    ASSERT_TRUE(mgr->_create_snapshot_files(source, source, request, &path, &incremental).ok());
+    ASSERT_TRUE(incremental);
+    const auto dir = SnapshotManager::get_schema_hash_full_path(source, path);
+    TabletMetaPB snapshot;
+    ASSERT_TRUE(
+            TabletMeta::load_from_file(mgr->_get_header_full_path(source, dir), &snapshot).ok());
+    ASSERT_EQ(1, snapshot.delete_bitmap().rowset_ids_size());
+    EXPECT_EQ(old_id.to_string(), snapshot.delete_bitmap().rowset_ids(0));
+    auto guards = mgr->convert_rowset_ids(dir, tablet_id, 2, 1000, 100, schema_hash);
+    ASSERT_TRUE(guards.has_value()) << guards.error();
+
+    auto target_meta = std::make_shared<TabletMeta>();
+    target_meta->init_from_pb(target_pb);
+    auto target = std::make_shared<Tablet>(*_engine, target_meta, _data_dir);
+    ASSERT_TRUE(target->init().ok());
+    ASSERT_TRUE(io::global_local_filesystem()->create_directory(target->tablet_path()).ok());
+    TCloneReq clone;
+    clone.__set_tablet_id(tablet_id);
+    EngineCloneTask task(*_engine, clone, nullptr, tablet_id, nullptr);
+    ASSERT_TRUE(task._finish_clone(target.get(), dir, 4, incremental).ok());
+    auto installed = target_meta->acquire_rs_meta_by_version({4, 4});
+    ASSERT_NE(nullptr, installed);
+    const auto id = installed->rowset_id();
+    ASSERT_NE(old_id, id);
+    ASSERT_EQ(2, installed->num_segments());
+    EXPECT_TRUE(target_meta->delete_bitmap().contains({id, 0, 4}, 0));
+    EXPECT_FALSE(target_meta->delete_bitmap().contains({id, 1, 4}, 0));
+    EXPECT_FALSE(target_meta->delete_bitmap().contains({old_id, 0, 4}, 0));
+
+    auto saved = std::make_shared<TabletMeta>();
+    ASSERT_TRUE(TabletMetaManager::get_meta(_data_dir, tablet_id, schema_hash, saved).ok());
+    EXPECT_TRUE(saved->delete_bitmap().contains({id, 0, 4}, 0));
+}
 
 TEST_F(SnapshotManagerTest, ConvertRowsetIdsPreservesOverlapAndAggregatedKeyBounds) {
     test::set_config(config::segments_key_bounds_truncation_threshold, -1);

@@ -385,7 +385,7 @@ void Tablet::save_meta() {
 // Caller should hold _meta_lock.
 Status Tablet::revise_tablet_meta(const std::vector<RowsetSharedPtr>& to_add,
                                   const std::vector<RowsetSharedPtr>& to_delete,
-                                  bool is_incremental_clone) {
+                                  bool is_incremental_clone, const DeleteBitmap& cloned_bitmap) {
     LOG(INFO) << "begin to revise tablet. tablet_id=" << tablet_id();
     // 1. for incremental clone, we have to add the rowsets first to make it easy to compute
     //    all the delete bitmaps, and it's easy to delete them if we end up with a failure
@@ -514,6 +514,16 @@ Status Tablet::revise_tablet_meta(const std::vector<RowsetSharedPtr>& to_add,
                                 "expect count("
                              << ret->rowsets.size() << ") we capture from tablet meta";
             }
+        }
+    }
+
+    // Changelog conflicts were resolved on the source base tablet. Copy the masks
+    // only for installed rowsets, after rollback points and before saving the header.
+    // A concurrent publish may have filled a requested version during download.
+    if (is_changelog_tablet()) {
+        for (const auto& rs : to_add) {
+            cloned_bitmap.subset({rs->rowset_id(), 0, 0}, {rs->rowset_id(), UINT32_MAX, INT64_MAX},
+                                 &_tablet_meta->delete_bitmap());
         }
     }
 

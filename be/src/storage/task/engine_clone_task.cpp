@@ -917,7 +917,8 @@ Status EngineCloneTask::_finish_incremental_clone(Tablet* tablet,
     /// clone_data to tablet
     /// For incremental clone, nothing will be deleted.
     /// So versions_to_delete is empty.
-    return tablet->revise_tablet_meta(rowsets_to_clone, {}, true);
+    return tablet->revise_tablet_meta(rowsets_to_clone, {}, true,
+                                      cloned_tablet_meta->delete_bitmap());
 }
 
 /// This method will do:
@@ -987,7 +988,8 @@ Status EngineCloneTask::_finish_full_clone(Tablet* tablet,
     if (tablet->enable_unique_key_merge_on_write()) {
         tablet->tablet_meta()->delete_bitmap().merge(cloned_tablet_meta->delete_bitmap());
     }
-    return tablet->revise_tablet_meta(to_add, to_delete, false);
+    return tablet->revise_tablet_meta(to_add, to_delete, false,
+                                      cloned_tablet_meta->delete_bitmap());
     // TODO(plat1ko): write cooldown meta to remote if this replica is cooldown replica
 }
 } // namespace doris
