@@ -65,16 +65,26 @@ suite("test_ivm_row_store_alter") {
     sql """DELETE FROM t_ivm_row_store_base WHERE id = 2"""
     sql """INSERT INTO t_ivm_row_store_base VALUES (3, 'c', 30)"""
 
-    sql """REFRESH MATERIALIZED VIEW mv_ivm_row_store_hash INCREMENTAL"""
-    waitingMTMVTaskFinished(jobName)
-
-    qt_after_row_store_task """
+    refreshIvm("mv_ivm_row_store_hash", "REFRESH MATERIALIZED VIEW mv_ivm_row_store_hash INCREMENTAL")
+    def incrTask = latestIvmTask("mv_ivm_row_store_hash")
+    def incrTaskQuery = """
         SELECT Status, IvmRefreshMethod
         FROM tasks('type' = 'mv')
-        WHERE JobName = '${jobName}'
-        ORDER BY CreateTime DESC, TaskId DESC
-        LIMIT 1
+        WHERE JobName = '${jobName}' AND TaskId = '${incrTask.TaskId}'
     """
+    // The task turns SUCCESS before it publishes IvmRefreshMethod (shown as NULL until then),
+    // so wait for the method first.
+    awaitUntil(60) {
+        def rows = sql_return_maparray(incrTaskQuery)
+        def method = rows.isEmpty() ? null : rows[0].IvmRefreshMethod
+        method != null && !(method.toString() in ["", "\\N"])
+    }
+    qt_after_row_store_task incrTaskQuery
 
     order_qt_after_row_store_incr """SELECT id, grp, val FROM mv_ivm_row_store_hash ORDER BY id"""
+
+    // Reads that depend on the online-enabled row store: a key-equality query is a short-circuit
+    // point query candidate, and TopN lazy materialization fetches rows from the row store.
+    order_qt_after_row_store_point """SELECT id, grp, val FROM mv_ivm_row_store_hash WHERE id = 1"""
+    qt_after_row_store_topn """SELECT id, grp, val FROM mv_ivm_row_store_hash ORDER BY id LIMIT 1"""
 }

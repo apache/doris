@@ -6,3 +6,9 @@ SUCCESS	INCREMENTAL
 1	a	99
 3	c	30
 
+-- !after_row_store_point --
+1	a	99
+
+-- !after_row_store_topn --
+1	a	99
+

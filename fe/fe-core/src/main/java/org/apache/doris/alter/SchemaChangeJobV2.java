@@ -204,6 +204,18 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
         this.rowStoreColumns = rowStoreColumns;
     }
 
+    /**
+     * The store_row_column flag of the shadow tablets. It must match the table after
+     * {@link #onFinished}, because the shadow tablets become the base tablets and keep the flag
+     * they were created with; a non-empty row_store_columns list also turns store_row_column on.
+     */
+    protected boolean shadowStoreRowColumn(OlapTable tbl) {
+        if (!hasRowStoreChange) {
+            return tbl.storeRowColumn();
+        }
+        return storeRowColumn || !CollectionUtils.isEmpty(rowStoreColumns);
+    }
+
     public void setAlterIndexInfo(boolean indexChange, List<Index> indexes) {
         this.indexChange = indexChange;
         this.indexes = indexes;
@@ -326,7 +338,7 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                                     tbl.getTimeSeriesCompactionTimeThresholdSeconds(),
                                     tbl.getTimeSeriesCompactionEmptyRowsetsThreshold(),
                                     tbl.getTimeSeriesCompactionLevelThreshold(),
-                                    tbl.storeRowColumn(),
+                                    shadowStoreRowColumn(tbl),
                                     binlogConfig,
                                     tbl.getRowStoreColumnsUniqueIds(rowStoreColumns),
                                     objectPool,

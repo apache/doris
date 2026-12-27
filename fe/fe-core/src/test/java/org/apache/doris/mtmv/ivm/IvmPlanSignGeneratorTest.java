@@ -63,7 +63,6 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.IntegerType;
-import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
@@ -527,28 +526,39 @@ class IvmPlanSignGeneratorTest extends IvmDeltaTestBase {
     void testRowStoreHiddenColumnDoesNotChangeLayoutSignature() {
         LogicalOlapScan scan = buildMowScan(101L, "t_row_store");
         LogicalProject<?> project = buildRowIdProject(scan, ImmutableList.of(scan.getOutput().get(0)));
+        NamedExpression deleteSign = new Alias(new IntegerLiteral(0), Column.DELETE_SIGN);
+        NamedExpression rowStore = new Alias(new StringLiteral(""), Column.ROW_STORE_COL);
 
-        List<Slot> withoutRowStoreSlots = ImmutableList.copyOf(project.getOutput());
-        IvmPlanSignature sigWithoutRowStore = signatureForSinkChild(
-                project, withoutRowStoreSlots, ImmutableSet.of(Column.IVM_ROW_ID_COL));
+        IvmPlanSignature sigWithoutRowStore = signatureForSinkOutputs(project, ImmutableList.of(deleteSign));
+        // ALTER TABLE ... SET ('store_row_column' = 'true') appends the row-store column after
+        // the existing hidden columns.
+        IvmPlanSignature sigTrailingRowStore = signatureForSinkOutputs(project,
+                ImmutableList.of(deleteSign, rowStore));
+        // CREATE with store_row_column places the row-store column before later hidden columns, so
+        // the generator must keep matching the columns that follow it.
+        IvmPlanSignature sigMiddleRowStore = signatureForSinkOutputs(project,
+                ImmutableList.of(rowStore, deleteSign));
 
-        SlotReference rowStoreSlot = new SlotReference(
-                StatementScopeIdGenerator.newExprId(),
-                Column.ROW_STORE_COL, StringType.INSTANCE, false, ImmutableList.of());
-        ImmutableList<NamedExpression> projectWithRowStoreExprs = ImmutableList.<NamedExpression>builder()
-                .addAll(project.getOutput())
-                .add(new Alias(new StringLiteral(""), Column.ROW_STORE_COL))
-                .build();
-        LogicalProject<?> projectWithRowStore = new LogicalProject<>(projectWithRowStoreExprs, project);
-        List<Slot> withRowStoreSlots = ImmutableList.<Slot>builder()
-                .addAll(withoutRowStoreSlots)
-                .add(rowStoreSlot)
-                .build();
-        IvmPlanSignature sigWithRowStore = signatureForSinkChild(
-                projectWithRowStore, withRowStoreSlots, ImmutableSet.of(Column.IVM_ROW_ID_COL));
+        Assertions.assertEquals(sigWithoutRowStore.getSha256(), sigTrailingRowStore.getSha256());
+        Assertions.assertEquals(sigWithoutRowStore.getSha256(), sigMiddleRowStore.getSha256());
+        Assertions.assertTrue(sigMiddleRowStore.getCanonicalString().contains(Column.DELETE_SIGN));
+        Assertions.assertFalse(sigTrailingRowStore.getCanonicalString().contains(Column.ROW_STORE_COL));
+        Assertions.assertFalse(sigMiddleRowStore.getCanonicalString().contains(Column.ROW_STORE_COL));
+    }
 
-        Assertions.assertEquals(sigWithoutRowStore.getSha256(), sigWithRowStore.getSha256());
-        Assertions.assertFalse(sigWithRowStore.getCanonicalString().contains(Column.ROW_STORE_COL));
+    /** Signs a sink whose child and target columns are {@code project}'s outputs plus {@code extras}. */
+    private IvmPlanSignature signatureForSinkOutputs(LogicalProject<?> project, List<NamedExpression> extras) {
+        ImmutableList.Builder<NamedExpression> exprs = ImmutableList.<NamedExpression>builder()
+                .addAll(project.getOutput());
+        ImmutableList.Builder<Slot> targetSlots = ImmutableList.<Slot>builder()
+                .addAll(project.getOutput());
+        for (NamedExpression extra : extras) {
+            exprs.add(extra);
+            targetSlots.add(new SlotReference(StatementScopeIdGenerator.newExprId(), extra.getName(),
+                    extra.getDataType(), false, ImmutableList.of()));
+        }
+        return signatureForSinkChild(new LogicalProject<>(exprs.build(), project), targetSlots.build(),
+                ImmutableSet.of(Column.IVM_ROW_ID_COL));
     }
 
     private Plan normalizePlan(Plan queryPlan) {

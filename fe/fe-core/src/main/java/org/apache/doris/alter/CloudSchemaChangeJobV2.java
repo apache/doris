@@ -258,7 +258,7 @@ public class CloudSchemaChangeJobV2 extends SchemaChangeJobV2 {
                                             tbl.getStoragePolicy(), tbl.isInMemory(), true,
                                             tbl.getName(), tbl.getTTLSeconds(),
                                             tbl.getRowTtlConfig(), tbl.getRowTtlTimeZoneOffsetSeconds(),
-                                            tbl.getEnableUniqueKeyMergeOnWrite(), tbl.storeRowColumn(),
+                                            tbl.getEnableUniqueKeyMergeOnWrite(), shadowStoreRowColumn(tbl),
                                             shadowSchemaVersion, null, tbl.getCompactionPolicy(),
                                             tbl.getTimeSeriesCompactionGoalSizeMbytes(),
                                             tbl.getTimeSeriesCompactionFileCountThreshold(),

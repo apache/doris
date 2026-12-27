@@ -93,6 +93,12 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
         if (olapTable.hasVariantColumns() || olapTable.hasRowTtl()) {
             return false;
         }
+        // The point query executor only fills visible key columns from the predicates, so a table
+        // with hidden key columns (unique-key IVM MVs carry __DORIS_IVM_ROW_ID_COL__) cannot build
+        // a complete BE key.
+        if (olapTable.getBaseSchema(true).stream().anyMatch(column -> column.isKey() && !column.isVisible())) {
+            return false;
+        }
         return olapTable.getEnableLightSchemaChange() && olapTable.getEnableUniqueKeyMergeOnWrite()
                         && olapTable.storeRowColumn();
     }
