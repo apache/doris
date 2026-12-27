@@ -1689,12 +1689,20 @@ public class MTMVTask extends AbstractTask {
             Database mvDb = (Database) mtmv.getDatabase();
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
             for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
-                if (MTMVPartitionUtil.isTableExcluded(excluded,
-                        new TableNameInfo(baseTableInfo.getCtlName(),
-                                baseTableInfo.getDbName(), baseTableInfo.getTableName()))) {
+                // Skip excluded tables by recorded qualifiers before lookup to avoid unnecessary
+                // catalog resolution; legacy ID-only BaseTableInfo entries have empty/null names
+                // and fall through to MTMVUtil.getTable and the post-resolution check below.
+                if (!Strings.isNullOrEmpty(baseTableInfo.getCtlName())
+                        && !Strings.isNullOrEmpty(baseTableInfo.getDbName())
+                        && !Strings.isNullOrEmpty(baseTableInfo.getTableName())
+                        && MTMVPartitionUtil.isTableExcluded(excluded,
+                                new TableNameInfo(baseTableInfo.getCtlName(),
+                                        baseTableInfo.getDbName(), baseTableInfo.getTableName()))) {
                     continue;
                 }
                 TableIf table = MTMVUtil.getTable(baseTableInfo);
+                // Re-check against the resolved table's current qualifiers for legacy ID-only
+                // BaseTableInfo entries, concurrent renames, and lower_case_table_names=2 casing.
                 if (MTMVPartitionUtil.isTableExcluded(excluded,
                         new TableNameInfo(table.getFullQualifiers()))) {
                     continue;
