@@ -51,7 +51,6 @@ public:
     }
 
     bool lookup(int cid, ColumnPtr& result) const;
-    void release_variable_column();
     void store(int cid, const ColumnPtr& result);
 
     // Publish only when projection will see the same complete batch.
@@ -61,6 +60,5 @@ private:
     const Block* _block;
     size_t _rows;
     DorisMap<int, ColumnPtr> _columns;
-    int _variable_cid = -1;
 };
 } // namespace doris

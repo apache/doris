@@ -131,14 +131,8 @@ Status VirtualSlotRef::execute_column_impl(VExprContext* context, const Block* b
             // produces a vector, and callers such as TRIM can require a constant.
             auto* columns = context && !selector ? context->scan_batch_virtual_columns() : nullptr;
             const bool reuse = columns && columns->matches(block, count);
-            if (reuse) {
-                if (columns->lookup(_column_id, result_column)) {
-                    return Status::OK();
-                }
-                // A different definition can allocate a wide buffer even within
-                // this predicate. Drop our reference before that allocation.
-                // Any consumer still using the previous result has its own owner.
-                columns->release_variable_column();
+            if (reuse && columns->lookup(_column_id, result_column)) {
+                return Status::OK();
             }
             // Virtual column is not materialized, so we need to materialize it.
             // Note: After executing 'execute', we cannot use the column from line 120 in subsequent code,

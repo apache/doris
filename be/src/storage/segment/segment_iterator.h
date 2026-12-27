@@ -270,7 +270,8 @@ private:
 
     bool _check_apply_by_inverted_index(std::shared_ptr<ColumnPredicate> pred);
 
-    void _output_index_result_column(const VExprContextSPtrs& expr_ctxs, uint16_t* sel_rowid_idx,
+    // Returns true if at least one expression received an index result column.
+    bool _output_index_result_column(const VExprContextSPtrs& expr_ctxs, uint16_t* sel_rowid_idx,
                                      uint16_t select_size);
 
     // False for MoR and AGG keys: the merge above this iterator needs the real values.
@@ -493,11 +494,10 @@ private:
     ScoreRuntimeSPtr _score_runtime;
 
     std::shared_ptr<segment_v2::AnnTopNRuntime> _ann_topn_runtime;
-    bool _ann_range_search_executed = false;
-    bool _skip_virtual_column_reuse = false;
 
     // cid to virtual column expr
     std::map<ColumnId, VExprContextSPtr> _virtual_column_exprs;
+    bool _has_nested_virtual_columns = false;
 
     IndexQueryContextPtr _index_query_context;
 

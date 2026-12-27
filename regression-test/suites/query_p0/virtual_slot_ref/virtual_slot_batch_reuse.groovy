@@ -136,20 +136,9 @@ suite("virtual_slot_batch_reuse") {
         ORDER BY id
     """
 
-    // Only one 16 MiB result buffer fits within the query limit.
-    // Row 1 survives. The filter removes the long strings from row 2.
-    sql "drop table if exists virtual_slot_wide_reuse"
-    sql """
-        CREATE TABLE virtual_slot_wide_reuse (
-            id INT NOT NULL, n INT NOT NULL, m INT NOT NULL, threshold INT NOT NULL,
-            s STRING NULL
-        ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
-        PROPERTIES ("replication_num" = "1")
-    """
-    sql """
-        INSERT INTO virtual_slot_wide_reuse VALUES
-        (1,1,12000000,1,repeat('a',8388609)), (2,12000000,1,2,NULL)
-    """
+    // Row 1 survives. Recovering field b after filtering must preserve field a,
+    // which is also the virtual slot used by the projection.
+    sql "set enable_prune_nested_column=true"
     sql "drop table if exists virtual_slot_lazy_struct"
     sql """
         CREATE TABLE virtual_slot_lazy_struct (
@@ -157,72 +146,9 @@ suite("virtual_slot_batch_reuse") {
         ) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1")
     """
-    sql """
-        INSERT INTO virtual_slot_lazy_struct VALUES
-            (1, named_struct('a',repeat('a',8388609),'b',42),1)
-    """
-    // One row is enough. Each REPEAT needs a 16 MiB buffer for 8 MiB plus one byte.
-    // Both filters below reject this row, so the output never needs both buffers.
-    sql "drop table if exists virtual_slot_two_strings"
-    sql """
-        CREATE TABLE virtual_slot_two_strings (n INT NOT NULL, bound INT NOT NULL)
-        DUPLICATE KEY(n) DISTRIBUTED BY HASH(n) BUCKETS 1
-        PROPERTIES ("replication_num" = "1")
-    """
-    sql "INSERT INTO virtual_slot_two_strings VALUES (8388609, 1)"
-    sql "set enable_reserve_memory=false"
-    sql "set exec_mem_limit='26M'"
-    // LENGTH consumes the first string before the second REPEAT runs. No filter
-    // mask exists yet. Holding both strings until the predicate ends exceeds 26 MiB.
-    def sumLengths = """
-        SELECT repeat('a',n), repeat('b',n) FROM virtual_slot_two_strings
-        WHERE length(repeat('a',n)) + length(repeat('b',n)) = bound ORDER BY n
-    """
-    explain {
-        sql sumLengths
-        verbose true
-        contains "virtualColumn=repeat('a',"
-        contains "virtualColumn=repeat('b',"
-    }
-    qt_two_strings_one_predicate sumLengths
-    // The first predicate accepts the entire batch. Checking the mask between
-    // predicates alone cannot release its string before the next allocation.
-    qt_first_predicate_passes """
-        SELECT repeat('a',n), repeat('b',n) FROM virtual_slot_two_strings
-        WHERE length(repeat('a',n)) > bound AND length(repeat('b',n)) = bound ORDER BY n
-    """
-    qt_two_predicates """
-        SELECT repeat('a',n), repeat('b',n) FROM virtual_slot_wide_reuse
-        WHERE length(repeat('a',n)) = threshold AND length(repeat('b',n)) = threshold
-        ORDER BY id
-    """
-    // In-place filtering can retain the first buffer even when only 'x' survives.
-    // The projection then needs a second buffer for the long string in row 1.
-    qt_projection """
-        SELECT repeat('x',n), length(repeat('y',m)), crc32(repeat('y',m))
-        FROM virtual_slot_wide_reuse WHERE length(repeat('x',n)) = 1 ORDER BY id
-    """
-
-    // ASCII shares the NULL map of s. The filter keeps 97 > 1 and drops
-    // 1 <= 2. The string is one byte over 8 MiB, so its buffer needs 16 MiB.
-    // A cached reference to the map would force a second 16 MiB allocation.
-    // Check both a single slot and a second slot that depends on the first.
-    sql "set short_circuit_evaluation=false"
-    // Keep both rows in one batch. With separate batches, neither needs compaction.
-    sql "set preferred_block_size_bytes=33554432"
-    qt_shared_null_map """
-        SELECT ASCII(s) FROM virtual_slot_wide_reuse
-        WHERE IFNULL(ASCII(s), m) > threshold ORDER BY id
-    """
-    qt_nested_null_map """
-        SELECT ASCII(s), IFNULL(ASCII(s), m) FROM virtual_slot_wide_reuse
-        WHERE IFNULL(ASCII(s), m) > threshold ORDER BY id
-    """
-
-    // The row survives. Loading b must not clone the 16 MiB buffer of a.
-    sql "set enable_prune_nested_column=true"
+    sql "INSERT INTO virtual_slot_lazy_struct VALUES (1, named_struct('a','a','b',42),1)"
     def lazyFields = """
-        SELECT crc32(element_at(s,'a')), element_at(s,'b') FROM virtual_slot_lazy_struct
+        SELECT element_at(s,'a'), element_at(s,'b') FROM virtual_slot_lazy_struct
         WHERE ascii(element_at(s,'a')) > threshold ORDER BY id
     """
     explain {

@@ -74,29 +74,8 @@ suite("virtual_slot_result_reuse") {
         WHERE id = 4 OR abs(amount + 1) > 4 OR abs(amount + 1) < 3
         ORDER BY id
     """
-    // Keep all non-NULL delays at zero. Neither SLEEP nor its wrapper may share a slot.
-    def delay = """
-        SELECT id, sleep(CAST(abs(amount) DIV 10 AS INT))
-        FROM virtual_slot_result_reuse
-        WHERE NOT sleep(CAST(abs(amount) DIV 10 AS INT))
-        ORDER BY id
-    """
-    explain {
-        sql delay
-        notContains "virtualColumn=sleep("
-        verbose true
-    }
-    qt_sleep delay
-    explain {
-        sql """
-            SELECT IF(sleep(CAST(abs(amount) DIV 10 AS INT)), 1, id)
-            FROM virtual_slot_result_reuse
-            WHERE IF(sleep(CAST(abs(amount) DIV 10 AS INT)), 1, id) > 0
-        """
-        notContains "virtualColumn=if(sleep("
-        notContains "virtualColumn=sleep("
-        verbose true
-    }
+    // Force IF to evaluate its two branches on different row selectors.
+    sql "set short_circuit_evaluation=true"
     qt_short_circuit """
         SELECT id, trim(lower(name)) FROM virtual_slot_result_reuse
         WHERE id = 2 OR (id < 5 AND trim(lower(name)) REGEXP 'alpha|gamma')
@@ -112,8 +91,8 @@ suite("virtual_slot_result_reuse") {
         WHERE trim(lower(name)) REGEXP 'missing'
         ORDER BY 1
     """
+    sql "set short_circuit_evaluation=false"
     sql "set experimental_enable_virtual_slot_for_cse=false"
     qt_without_virtual_slot both
     qt_arithmetic_without_virtual_slot arithmetic
-    qt_sleep_without_virtual_slot delay
 }

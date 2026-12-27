@@ -496,13 +496,8 @@ static bool contains_virtual_slot_ref(const VExprSPtr& expr) {
 
 void SegmentIterator::_init_virtual_column_exprs() {
     _virtual_column_exprs = _opts.virtual_column_exprs;
-    // Nested definitions depend on projection order. Older FEs can also share
-    // blocking calls or functions with per-reference state. Skipping a seeded
-    // RAND call leaves that reference's generator behind on the next batch.
-    _skip_virtual_column_reuse = std::ranges::any_of(_virtual_column_exprs, [](const auto& entry) {
-        const auto& root = entry.second->root();
-        return contains_virtual_slot_ref(root) || entry.second->is_blockable() ||
-               !root->is_deterministic();
+    _has_nested_virtual_columns = std::ranges::any_of(_virtual_column_exprs, [](const auto& entry) {
+        return contains_virtual_slot_ref(entry.second->root());
     });
 }
 
@@ -1733,7 +1728,6 @@ Status SegmentIterator::_apply_index_expr() {
                 _row_bitmap, ann_index_stats, enable_ann_index_result_cache,
                 &ann_range_search_executed));
         if (ann_range_search_executed) {
-            _ann_range_search_executed = true;
             _opts.stats->ann_index_range_search_cnt++;
         }
         _opts.stats->rows_ann_index_range_filtered += (origin_rows - _row_bitmap.cardinality());
@@ -3540,7 +3534,8 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
                                              Block* block) {
     SCOPED_RAW_TIMER(&_opts.stats->expr_filter_ns);
     DCHECK(!_common_expr_ctxs_push_down.empty());
-    _output_index_result_column(_common_expr_ctxs_push_down, sel_rowid_idx, selected_size);
+    const bool has_index_results =
+            _output_index_result_column(_common_expr_ctxs_push_down, sel_rowid_idx, selected_size);
 
     uint16_t original_size = selected_size;
     _opts.stats->expr_cond_input_rows += original_size;
@@ -3550,24 +3545,16 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
     auto* __restrict filter_data = filter.data();
-    // An ANN range search can supply an index distance without a TopN request.
-    // A residual predicate computes the distance from the raw vector. Publishing that
-    // value or a column derived from it would hide the result of VirtualColumnIterator.
-    // Lazy recovery mutates nested fields. A retained field alias would force
-    // a copy of the field even if every row survives.
+    // Index results belong to individual expressions. For example, ARRAY_CONTAINS
+    // can use an inverted index in one conjunct and scalar evaluation in another.
+    // An ANN range search also registers a bitmap. Its prepared distance must
+    // take precedence over a distance computed from the raw vector.
     std::optional<ScanBatchVirtualColumns> virtual_columns;
-    if (!_virtual_column_exprs.empty() && !_skip_virtual_column_reuse &&
-        _lazy_pruned_ordinals.empty() && !_score_runtime && !_ann_topn_runtime &&
-        !_ann_range_search_executed) {
+    if (!_virtual_column_exprs.empty() && !has_index_results && !_score_runtime &&
+        !_ann_topn_runtime) {
         virtual_columns.emplace(block, selected_size);
     }
-    for (size_t i = 0; i < _common_expr_ctxs_push_down.size(); ++i) {
-        const auto& expr_ctx = _common_expr_ctxs_push_down[i];
-        // Once a predicate drops a row, release its results before the next
-        // predicate allocates another potentially wide column.
-        if (virtual_columns && i != 0 && simd::contain_zero(filter_data, selected_size)) {
-            virtual_columns.reset();
-        }
+    for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
         std::optional<ScanBatchVirtualColumns::Scope> scope;
         if (virtual_columns) {
             scope.emplace(*expr_ctx, *virtual_columns);
@@ -3590,8 +3577,9 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
     selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
     // A smaller batch can change constant folding, results and argument validation.
-    // Release aliases before filtering the inputs so each input is compacted once.
-    if (selected_size != original_size ||
+    // Nested slots must be materialized in order. For example, TRIM(s, v) can see
+    // a constant v during filtering but an expanded column during projection.
+    if (_has_nested_virtual_columns || selected_size != original_size ||
         (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
         virtual_columns.reset();
     }
@@ -3646,18 +3634,20 @@ uint16_t SegmentIterator::_evaluate_common_expr_filter(uint16_t* sel_rowid_idx,
     }
 }
 
-void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_ctxs,
+bool SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_ctxs,
                                                   uint16_t* sel_rowid_idx, uint16_t select_size) {
     SCOPED_RAW_TIMER(&_opts.stats->output_index_result_column_timer);
     if (select_size == 0) {
-        return;
+        return false;
     }
+    bool has_index_results = false;
     for (const auto& expr_ctx : expr_ctxs) {
         auto index_ctx = expr_ctx->get_index_context();
         if (index_ctx == nullptr) {
             continue;
         }
         for (auto& inverted_index_result_bitmap_for_expr : index_ctx->get_index_result_bitmap()) {
+            has_index_results = true;
             const auto* expr = inverted_index_result_bitmap_for_expr.first;
             const auto& result_bitmap = inverted_index_result_bitmap_for_expr.second;
             const auto& index_result_bitmap = result_bitmap.get_data_bitmap();
@@ -3703,6 +3693,7 @@ void SegmentIterator::_output_index_result_column(const VExprContextSPtrs& expr_
             }
         }
     }
+    return has_index_results;
 }
 
 // Dictionary codes are initially assigned in dictionary insertion order, so their numeric order

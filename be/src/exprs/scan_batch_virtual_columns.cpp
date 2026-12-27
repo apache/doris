@@ -22,7 +22,6 @@
 #include "common/logging.h"
 #include "core/block/block.h"
 #include "core/column/column_nothing.h"
-#include "core/column/column_nullable.h"
 #include "exprs/vexpr_context.h"
 
 namespace doris {
@@ -46,29 +45,8 @@ bool ScanBatchVirtualColumns::lookup(int cid, ColumnPtr& result) const {
     return true;
 }
 
-void ScanBatchVirtualColumns::release_variable_column() {
-    if (_variable_cid >= 0) {
-        _columns.erase(_variable_cid);
-        _variable_cid = -1;
-    }
-}
-
 void ScanBatchVirtualColumns::store(int cid, const ColumnPtr& result) {
     DCHECK_EQ(result->size(), _rows);
-    // A second owner would force functions such as ROUND to clone the entire
-    // nested column when normalizing NULL payloads in a mixed batch.
-    const auto* nullable = check_and_get_column<ColumnNullable>(result.get());
-    if (nullable && nullable->get_nested_column().support_replace_column_null_data() &&
-        nullable->is_exclusive()) {
-        const auto [has_null, only_null] = nullable->get_null_map_state();
-        if (has_null && !only_null) {
-            return;
-        }
-    }
-    if (result->is_variable_length()) {
-        DCHECK_EQ(_variable_cid, -1);
-        _variable_cid = cid;
-    }
     _columns.emplace(cid, result);
 }
 
