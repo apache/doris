@@ -585,8 +585,8 @@ TEST(SniiBoundedPostingCodec, SmallWindowsKeepTheExistingBytes) {
     }
 }
 
-std::vector<uint8_t> encoded_window(PostingPrxEncoder* encoder, uint32_t documents,
-                                    uint32_t frequency, int level) {
+Status encode_window(PostingPrxEncoder* encoder, uint32_t documents, uint32_t frequency, int level,
+                     std::vector<uint8_t>* encoded) {
     const std::vector<uint32_t> frequencies(documents, frequency);
     std::vector<uint32_t> positions;
     for (uint32_t doc = 0; doc < documents; ++doc) {
@@ -594,14 +594,28 @@ std::vector<uint8_t> encoded_window(PostingPrxEncoder* encoder, uint32_t documen
             positions.push_back(doc * 7 % 50 + i * (doc % 5 + 1));
         }
     }
-    format::PrxWindowBuildOutcome outcome;
-    const Status built = encoder->build(
+    format::PrxWindowBuildOutcome outcome = format::PrxWindowBuildOutcome::kNeedsSplit;
+    RETURN_IF_ERROR(encoder->build(
             {.flat = positions, .buffer = nullptr, .offset = 0, .count = positions.size()},
-            frequencies, level, format::kReaderPrxWindowLimits, &outcome);
-    EXPECT_TRUE(built.ok()) << built.to_string();
-    EXPECT_EQ(outcome, format::PrxWindowBuildOutcome::kBuilt);
+            frequencies, level, format::kReaderPrxWindowLimits, &outcome));
+    if (outcome != format::PrxWindowBuildOutcome::kBuilt || !encoder->resident()) {
+        return Status::InternalError("the window is not built in memory");
+    }
     const Slice bytes = encoder->resident_bytes();
-    return {bytes.data(), bytes.data() + bytes.size()};
+    encoded->assign(bytes.data(), bytes.data() + bytes.size());
+    return Status::OK();
+}
+
+void expect_window_of_fresh_encoder(PostingPrxEncoder* keeping, uint32_t documents,
+                                    uint32_t frequency, int level) {
+    PostingPrxEncoder fresh(nullptr);
+    std::vector<uint8_t> expected;
+    std::vector<uint8_t> actual;
+    Status status = encode_window(&fresh, documents, frequency, level, &expected);
+    ASSERT_TRUE(status.ok()) << status;
+    status = encode_window(keeping, documents, frequency, level, &actual);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(actual, expected);
 }
 
 TEST(SniiBoundedPostingCodec, KeptSmallBuffersLeaveWindowsAndBudgetUnchanged) {
@@ -615,9 +629,7 @@ TEST(SniiBoundedPostingCodec, KeptSmallBuffersLeaveWindowsAndBudgetUnchanged) {
         for (const auto& [documents, frequency] : windows) {
             SCOPED_TRACE(::testing::Message()
                          << "level " << level << " window " << documents << "x" << frequency);
-            PostingPrxEncoder fresh(nullptr);
-            EXPECT_EQ(encoded_window(&keeping, documents, frequency, level),
-                      encoded_window(&fresh, documents, frequency, level));
+            expect_window_of_fresh_encoder(&keeping, documents, frequency, level);
             if (level <= 0 && documents * (frequency + 1) <= 101) {
                 EXPECT_EQ(reporter.postings_current_bytes(), 0);
             }
@@ -637,7 +649,9 @@ void verify_large_position_frame(MemoryReporter* reporter, const std::vector<uin
     const uint64_t source_bytes = reporter->postings_current_bytes();
     // A small window comes first, so the spooled one must not be taken for it.
     PostingPrxEncoder encoder(reporter, /*keep_small_buffers=*/true);
-    encoded_window(&encoder, 1, 2, level);
+    std::vector<uint8_t> small;
+    const Status small_built = encode_window(&encoder, 1, 2, level, &small);
+    ASSERT_TRUE(small_built.ok()) << small_built;
     format::PrxWindowBuildOutcome outcome;
     const Status built =
             encoder.build({.flat = {}, .buffer = &source, .offset = 0, .count = positions.size()},
@@ -771,53 +785,19 @@ TEST(SniiBoundedPostingCodec, StreamedInlineDictionaryKeepsBytesAndAnchorOffsets
     EXPECT_EQ(actual, resident.finish_owned());
 }
 
-TEST(SniiBoundedPostingCodec, StreamedDictionaryIsAppendedInChunksAndReportsItsChecksum) {
-    using namespace format;
-    constexpr uint32_t kEntries = 1000;
-    DictBlockBuilder resident(IndexTier::kT2, true, 0, 0);
-    DictBlockBuilder streamed(IndexTier::kT2, true, 0, 0);
-    std::vector<std::vector<uint8_t>> payloads(kEntries);
-    for (uint32_t i = 0; i < kEntries; ++i) {
-        DictEntry entry;
-        entry.term = std::to_string(10'000 + i);
-        if (i % 500 == 1) {
-            entry.term.append(3 * kDictBlockChunkBytes, 'k');
-        }
-        entry.kind = DictEntryKind::kInline;
-        entry.enc = DictEntryEnc::kSlim;
-        entry.df = 1;
-        entry.frq_bytes = {1, 2, 3};
-        entry.dd_meta.uncomp_len = 3;
-        entry.prx_bytes.assign(i % 250 == 0 ? 3 * kDictBlockChunkBytes : 7,
-                               static_cast<uint8_t>(i));
-        resident.add_entry(entry);
-        payloads[i] = std::move(entry.prx_bytes);
-        entry.prx_bytes.clear();
-        streamed.add_entry(std::move(entry), payloads[i].size());
+TEST(SniiBoundedPostingCodec, ChecksumIsTheSameInMemoryAndOnDisk) {
+    std::vector<uint8_t> bytes(5000);
+    std::iota(bytes.begin(), bytes.end(), uint8_t {3});
+    for (size_t buffer_bytes : {size_t {64}, bytes.size()}) {
+        PostingByteBuffer buffer(nullptr, buffer_bytes);
+        uint32_t crc = 1;
+        ASSERT_TRUE(buffer.checksum(&crc).ok());
+        EXPECT_EQ(crc, 0);
+        ASSERT_TRUE(buffer.append(bytes).ok());
+        EXPECT_EQ(buffer.spilled(), buffer_bytes < bytes.size());
+        ASSERT_TRUE(buffer.checksum(&crc).ok());
+        EXPECT_EQ(crc, crc32c(Slice(bytes)));
     }
-    std::vector<uint8_t> actual;
-    size_t appends = 0;
-    uint32_t next = 0;
-    uint32_t block_crc = 0;
-    const Status encoded = streamed.finish_streamed_sequential(
-            [&](Slice*, uint64_t* length) {
-                *length = payloads[next++].size();
-                return Status::OK();
-            },
-            [&](uint32_t entry, const std::function<Status(Slice)>& append) {
-                return append(Slice(payloads[entry]));
-            },
-            [&](Slice bytes) {
-                ++appends;
-                actual.insert(actual.end(), bytes.data(), bytes.data() + bytes.size());
-                return Status::OK();
-            },
-            &block_crc);
-    ASSERT_TRUE(encoded.ok()) << encoded.to_string();
-    EXPECT_EQ(actual, resident.finish_owned());
-    EXPECT_EQ(block_crc, crc32c(Slice(actual)));
-    // Four large payloads and two long keys each end the chunk before them.
-    EXPECT_LE(appends, actual.size() / kDictBlockChunkBytes + 2 * 6 + 2);
 }
 
 void verify_sorted_posting_batch(const TermPostingBuffer& postings, uint32_t* next_doc) {

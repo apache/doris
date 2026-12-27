@@ -138,52 +138,54 @@ bool fits_prx_window_shape(uint64_t doc_count, uint64_t position_count,
 
 } // namespace
 
-// What encoding a term needs besides its entry. One index encodes all of its terms through the same
-// workspace, so a term with few postings allocates and reserves nothing.
-struct TermEncodeWorkspace {
-    explicit TermEncodeWorkspace(MemoryReporter* memory_reporter)
-            : fixed_bytes(memory_reporter == nullptr ? MemoryReporter::Reservation()
-                                                     : memory_reporter->make_reservation()),
-              slim_prx(memory_reporter, /*keep_small_buffers=*/true),
-              postings(memory_reporter) {}
+// The DD region and the PRX window of a slim term. The terms of a dictionary block share them, so
+// that a term with few postings allocates nothing.
+struct LogicalIndexWriter::SlimTermBuffers {
+    // The document count and at most two PFOR runs of 32-bit deltas.
+    static constexpr size_t kMaxFrqBytes = format::kSlimDfThreshold * sizeof(uint32_t) + 16;
+    // Covers this object, the buffers of small windows and the entry's own fields.
+    static constexpr uint64_t kReservedBytes = 8192;
 
-    // Covers this object and the slim buffers, whose size has a fixed bound.
-    MemoryReporter::Reservation fixed_bytes;
-    // The DD region and the PRX window of a slim term.
-    ByteSink slim_frq;
-    PostingPrxEncoder slim_prx;
-    TermPostingBuffer postings;
+    explicit SlimTermBuffers(MemoryReporter* memory_reporter)
+            : prx(memory_reporter, /*keep_small_buffers=*/true) {
+        static_assert(sizeof(SlimTermBuffers) + kMaxFrqBytes + kSmallPrxWindowBytes <
+                      kReservedBytes);
+        frq.reserve(kMaxFrqBytes);
+    }
+
+    ByteSink frq;
+    PostingPrxEncoder prx;
 };
 
-// The DD region of a slim term and the entry's own fields take less than 8 KiB.
-constexpr uint64_t kTermEncodeWorkspaceBytes =
-        sizeof(TermEncodeWorkspace) + 8192 + kSmallPrxWindowBytes;
-
-// The only encoder for TermPostingSource input. It borrows the writer's reusable
-// workspace, streams PRX windows directly to the final sink, and stages grouped DD
+// The only encoder for TermPostingSource input. It borrows the block's reusable
+// buffers, streams PRX windows directly to the final sink, and stages grouped DD
 // regions without retaining the complete term.
 class StreamingTermEncoder {
 public:
     StreamingTermEncoder(LogicalIndexWriter* writer, StreamedTermPostings* postings,
-                         bool term_has_prx, TermEncodeWorkspace* workspace, uint64_t frq_base,
+                         bool term_has_prx, TermPostingBuffer* buffer, uint64_t frq_base,
                          uint64_t prx_base)
             : writer_(writer),
               postings_(postings),
               stop_gram_df_threshold_(writer->stop_gram_df_threshold_),
               term_has_prx_(term_has_prx),
-              workspace_(workspace),
-              buffer_(&workspace->postings),
+              buffer_(buffer),
               frq_base_(frq_base),
               prx_base_(prx_base),
               offset_reservation_(writer->memory_reporter_ == nullptr
                                           ? MemoryReporter::Reservation()
-                                          : writer->memory_reporter_->make_postings_reservation()) {
+                                          : writer->memory_reporter_->make_postings_reservation()),
+              slim_reservation_(writer->memory_reporter_ == nullptr
+                                        ? MemoryReporter::Reservation()
+                                        : writer->memory_reporter_->make_postings_reservation()) {
         DCHECK(buffer_->empty());
     }
 
     ~StreamingTermEncoder() {
         buffer_->clear_reuse_and_release_excess(format::kAdaptiveWindowDfThreshold);
-        workspace_->slim_prx.clear();
+        if (slim_ != nullptr) {
+            slim_->prx.clear();
+        }
     }
 
     // Appends the DD and PRX bytes an inline entry carries. Any other entry has none.
@@ -194,16 +196,25 @@ public:
         if (!inline_) {
             return Status::OK();
         }
-        *frq_length = workspace_->slim_frq.size();
-        RETURN_IF_ERROR(output->append(workspace_->slim_frq.buffer()));
+        *frq_length = slim_->frq.size();
+        RETURN_IF_ERROR(output->append(slim_->frq.buffer()));
         if (term_has_prx_) {
-            *prx_length = workspace_->slim_prx.size();
-            RETURN_IF_ERROR(workspace_->slim_prx.copy_to(output));
+            *prx_length = slim_->prx.size();
+            RETURN_IF_ERROR(slim_->prx.copy_to(output));
         }
         return Status::OK();
     }
 
     Status encode(DictEntry* entry, FreqStats* stats) {
+        if (writer_->memory_reporter_ != nullptr) {
+            RETURN_IF_ERROR(slim_reservation_.set_bytes(
+                    LogicalIndexWriter::SlimTermBuffers::kReservedBytes));
+        }
+        if (writer_->slim_term_buffers_ == nullptr) {
+            writer_->slim_term_buffers_ = std::make_unique<LogicalIndexWriter::SlimTermBuffers>(
+                    writer_->memory_reporter_);
+        }
+        slim_ = writer_->slim_term_buffers_.get();
         if (postings_->source == nullptr) {
             return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(
                     "logical_index: streamed term has a null posting source");
@@ -412,7 +423,7 @@ private:
             return finish_windowed(entry);
         }
 
-        PostingPrxEncoder& slim_prx = workspace_->slim_prx;
+        PostingPrxEncoder& slim_prx = slim_->prx;
         if (term_has_prx_) {
             PostingPositionView positions {
                     .flat = buffer_->positions_spooled() ? std::span<const uint32_t> {}
@@ -431,7 +442,7 @@ private:
             }
         }
 
-        ByteSink& slim_frq = workspace_->slim_frq;
+        ByteSink& slim_frq = slim_->frq;
         slim_frq.clear();
         FrqRegionMeta dd_meta;
         RETURN_IF_ERROR(format::build_dd_region(buffer_->docids(), /*win_base=*/0, kRawFrqRegion,
@@ -502,15 +513,16 @@ private:
     StreamedTermPostings* postings_;
     uint32_t stop_gram_df_threshold_ = 0;
     bool term_has_prx_ = false;
-    TermEncodeWorkspace* workspace_;
     TermPostingBuffer* buffer_;
+    LogicalIndexWriter::SlimTermBuffers* slim_ = nullptr;
     uint64_t frq_base_ = 0;
     uint64_t prx_base_ = 0;
     MemoryReporter::Reservation offset_reservation_;
+    MemoryReporter::Reservation slim_reservation_;
     // Built for the first window. Most terms have none.
     std::optional<WindowEmitter> emitter_;
     std::vector<uint32_t> position_offsets_;
-    // Whether the entry keeps the workspace's DD region and PRX window inline.
+    // Whether the entry keeps the slim DD region and PRX window inline.
     bool inline_ = false;
     FreqStats stats_;
     std::optional<uint32_t> last_docid_;
@@ -707,7 +719,7 @@ struct LogicalIndexWriter::BlockState {
                                              : memory_reporter->make_reservation()),
               inline_bytes(memory_reporter),
               inline_lengths(memory_reporter),
-              workspace(memory_reporter) {}
+              transfer_buffer(memory_reporter) {}
 
     std::unique_ptr<DictBlockBuilder> block;
     MemoryReporter::Reservation metadata;
@@ -723,7 +735,7 @@ struct LogicalIndexWriter::BlockState {
     std::string block_first_term;
     uint64_t frq_base = 0;
     uint64_t prx_base = 0;
-    TermEncodeWorkspace workspace;
+    TermPostingBuffer transfer_buffer;
 };
 
 namespace {
@@ -756,17 +768,16 @@ Status append_inline_prx(PostingByteCursor* payloads, uint64_t length,
 
 } // namespace
 
-Status LogicalIndexWriter::build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain,
-                                                     uint32_t* checksum) {
-    // Keys, entry metadata, dictionary anchors and the output chunk are dictionary
-    // workspace, separate from the posting budget. Inline posting bytes and their replay
+Status LogicalIndexWriter::append_dictionary_entries(BlockState* state, PostingByteBuffer* plain) {
+    // Keys, entry metadata and dictionary anchors are dictionary workspace,
+    // separate from the posting budget. Inline posting bytes and their replay
     // cursors remain charged to the posting budget throughout serialization.
     auto scratch = memory_reporter_ == nullptr ? MemoryReporter::Reservation()
                                                : memory_reporter_->make_reservation();
     RETURN_IF_ERROR(reserve_required_bytes(
             &scratch,
             4 * (state->block->estimated_bytes() - state->inline_bytes.size()) +
-                    state->block->n_entries() * sizeof(uint32_t) + format::kDictBlockChunkBytes,
+                    state->block->n_entries() * sizeof(uint32_t),
             state));
     PostingByteCursor lengths(&state->inline_lengths);
     PostingByteCursor payloads(&state->inline_bytes);
@@ -790,13 +801,24 @@ Status LogicalIndexWriter::build_streamed_dictionary(BlockState* state, PostingB
             },
             [&](Slice bytes) {
                 return plain->append({bytes.data(), bytes.size()});
-            },
-            checksum));
+            }));
     if (lengths.remaining() != 0 || payloads.remaining() != 0) {
         return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>(
                 "dictionary inline posting streams have trailing bytes");
     }
     return Status::OK();
+}
+
+Status LogicalIndexWriter::build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain,
+                                                     uint32_t* checksum) {
+    RETURN_IF_ERROR(append_dictionary_entries(state, plain));
+    // One pass over the whole block costs less than a checksum of each small field.
+    uint32_t crc = 0;
+    RETURN_IF_ERROR(plain->checksum(&crc));
+    ByteSink footer;
+    footer.put_fixed32(crc);
+    *checksum = crc32c_extend(crc, footer.view());
+    return plain->append(footer.buffer());
 }
 
 Status LogicalIndexWriter::flush_streamed_block(BlockState* state) {
@@ -1094,9 +1116,7 @@ Status LogicalIndexWriter::process_term(StreamedTermPostings& tp, BlockState* st
 
     if (!st->block) {
         if (memory_reporter_ != nullptr) {
-            RETURN_IF_ERROR(
-                    st->metadata.set_bytes(sizeof(BlockState) - sizeof(TermEncodeWorkspace)));
-            RETURN_IF_ERROR(st->workspace.fixed_bytes.set_bytes(kTermEncodeWorkspaceBytes));
+            RETURN_IF_ERROR(st->metadata.set_bytes(sizeof(BlockState)));
         }
         const uint64_t base = posting_size();
         st->frq_base = base;
@@ -1113,18 +1133,18 @@ Status LogicalIndexWriter::process_term(StreamedTermPostings& tp, BlockState* st
     }
     DictEntry entry;
     FreqStats stats;
-    StreamingTermEncoder encoder(this, &tp, term_has_prx, &st->workspace, st->frq_base,
+    uint64_t inline_frq_length = 0;
+    uint64_t inline_prx_length = 0;
+    StreamingTermEncoder encoder(this, &tp, term_has_prx, &st->transfer_buffer, st->frq_base,
                                  st->prx_base);
     RETURN_IF_ERROR(encoder.encode(&entry, &stats));
+    RETURN_IF_ERROR(encoder.append_inline_fields(&st->inline_bytes, &inline_frq_length,
+                                                 &inline_prx_length));
 
     term_hashes_.push_back(term_hash);
     ++term_count_;
     stats_.sum_total_term_freq += stats.total_freq;
     note_high_df_term(term_hash, entry.df);
-    uint64_t inline_frq_length = 0;
-    uint64_t inline_prx_length = 0;
-    RETURN_IF_ERROR(encoder.append_inline_fields(&st->inline_bytes, &inline_frq_length,
-                                                 &inline_prx_length));
     RETURN_IF_ERROR(st->inline_lengths.append_varint(inline_frq_length));
     RETURN_IF_ERROR(st->inline_lengths.append_varint(inline_prx_length));
     st->block->add_entry(std::move(entry), inline_prx_length, inline_frq_length);
@@ -1148,6 +1168,8 @@ Status LogicalIndexWriter::build_blocks() {
             RETURN_IF_ERROR(process_term(streamed, &st));
         }
     }
+    // No term is left to encode. Compressing the last block needs a workspace of its own.
+    slim_term_buffers_.reset();
     if (st.block) {
         RETURN_IF_ERROR(flush_streamed_block(&st));
     }
@@ -1437,6 +1459,8 @@ Status LogicalIndexWriter::push_term(StreamedTermPostings&& tp) {
     last_pushed_term_ = tp.term;
     has_pushed_term_ = true;
     Status status = process_term(tp, stream_state_.get());
+    // Sessions that share one memory limit take turns, so an idle one keeps no term buffers.
+    slim_term_buffers_.reset();
     if (!status.ok()) {
         stream_phase_ = StreamPhase::kFailed;
         stream_state_.reset();

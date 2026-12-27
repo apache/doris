@@ -25,6 +25,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -92,12 +93,126 @@ size_t count_reservation_changes(uint32_t term_count) {
     return changes;
 }
 
-// Terms with few postings share one workspace, so the reservations follow the blocks and the
-// growth of the index, not the number of terms.
-TEST(SniiMemoryReporterWiring, SmallTermsReserveNothingOfTheirOwn) {
+// A term with few postings reserves its workspace and releases it. All other changes follow the
+// blocks and the growth of the index.
+TEST(SniiMemoryReporterWiring, SmallTermsReserveOnce) {
     const size_t few = count_reservation_changes(1000);
     const size_t many = count_reservation_changes(5000);
-    EXPECT_LT(many - few, 400) << "few=" << few << " many=" << many;
+    EXPECT_LT(many - few, 2 * 4000 + 400) << "few=" << few << " many=" << many;
+}
+
+// What a build holds, and what it held when it made its largest reservation. For a small index that
+// reservation is the workspace that compresses the dictionary block.
+struct ReservationTrace {
+    int64_t held = 0;
+    int64_t largest = 0;
+    int64_t held_before_largest = 0;
+
+    void record(int64_t delta) {
+        if (delta > largest) {
+            largest = delta;
+            held_before_largest = held;
+        }
+        held += delta;
+    }
+};
+
+SniiIndexInput docs_only_input(uint64_t index_id, MemoryReporter* reporter) {
+    SniiIndexInput input;
+    input.index_id = index_id;
+    input.config = format::IndexConfig::kDocsOnly;
+    input.doc_count = 1;
+    input.mem_reporter = reporter;
+    return input;
+}
+
+constexpr int64_t kTermBufferBytes = 8192;
+
+// One document, read while the writer encodes its term.
+class BudgetReadingSource final : public TermPostingSource {
+public:
+    explicit BudgetReadingSource(const MemoryReporter* reporter) : reporter_(reporter) {}
+
+    Status fill(uint32_t max_docs, TermPostingBuffer* destination, bool* exhausted) override {
+        postings_bytes = reporter_->postings_current_bytes();
+        *exhausted = true;
+        return destination->append(std::array<uint32_t, 1> {0}, {}, {});
+    }
+
+    uint64_t postings_bytes = 0;
+
+private:
+    const MemoryReporter* reporter_;
+};
+
+// How many positions a term keeps in memory depends on the posting budget that is left, so the term
+// buffers have to count against it.
+TEST(SniiMemoryReporterWiring, ThePostingBudgetCoversTheTermBuffers) {
+    MemoryReporter reporter;
+    NullWriter output;
+    SniiCompoundWriter writer(&output);
+    SniiStreamedIndexSession* session = nullptr;
+    ASSERT_TRUE(writer.begin_streamed_index(docs_only_input(1, &reporter), &session).ok());
+    BudgetReadingSource source(&reporter);
+    ASSERT_TRUE(
+            session->push_term({.term = "a", .retain_positions = false, .source = &source}).ok());
+    EXPECT_GE(source.postings_bytes, kTermBufferBytes);
+    EXPECT_LT(reporter.postings_current_bytes(), kTermBufferBytes);
+    ASSERT_TRUE(session->finish().ok());
+    ASSERT_TRUE(writer.finish().ok());
+}
+
+// Builds an index of one term. A target of 1 makes the term fill its block; 0 is the default target.
+void trace_single_term_build(uint32_t target_dict_block_bytes, ReservationTrace* trace) {
+    MemoryReporter reporter([trace](int64_t delta) { trace->record(delta); });
+    SniiIndexInput input = docs_only_input(1, &reporter);
+    input.target_dict_block_bytes = target_dict_block_bytes;
+    TermPostings term;
+    term.term = "a";
+    term.docids = {0};
+    term.retain_positions = false;
+    input.terms.push_back(std::move(term));
+    NullWriter output;
+    SniiCompoundWriter writer(&output);
+    const Status added = writer.add_logical_index(input);
+    ASSERT_TRUE(added.ok()) << added;
+    EXPECT_GT(trace->largest, kTermBufferBytes);
+    ASSERT_TRUE(writer.finish().ok());
+}
+
+// The buffers that encode terms are gone when the last block is compressed.
+TEST(SniiMemoryReporterWiring, TheLastBlockIsCompressedWithoutTheTermBuffers) {
+    ReservationTrace trace;
+    trace_single_term_build(0, &trace);
+    EXPECT_LT(trace.held_before_largest, kTermBufferBytes);
+}
+
+// A block that does not fit under the limit drops the gram summary. The term that fills the block
+// holds its reservation until then, so that the summary does not stay and take the memory of a
+// later term.
+TEST(SniiMemoryReporterWiring, ATermKeepsItsReservationWhileTheBlockItFillsIsCompressed) {
+    ReservationTrace trace;
+    trace_single_term_build(1, &trace);
+    EXPECT_GE(trace.held_before_largest, kTermBufferBytes);
+}
+
+// A merge interleaves the sessions of its destinations under one limit.
+TEST(SniiMemoryReporterWiring, AnIdleSessionHoldsNoTermBuffers) {
+    MemoryReporter reporter;
+    NullWriter output;
+    SniiCompoundWriter writer(&output);
+    SniiStreamedIndexSession* session = nullptr;
+    ASSERT_TRUE(writer.begin_streamed_index(docs_only_input(1, &reporter), &session).ok());
+    for (const char* key : {"a", "b"}) {
+        const std::vector<uint32_t> docids {0};
+        SpanTermPostingSource source(docids, {}, {});
+        ASSERT_TRUE(session->push_term({.term = key, .retain_positions = false, .source = &source})
+                            .ok());
+        EXPECT_GT(reporter.current_bytes(), 0);
+        EXPECT_LT(reporter.current_bytes(), kTermBufferBytes);
+    }
+    ASSERT_TRUE(session->finish().ok());
+    ASSERT_TRUE(writer.finish().ok());
 }
 
 // ---- dict side (SpillableByteBuffer) ---------------------------------------

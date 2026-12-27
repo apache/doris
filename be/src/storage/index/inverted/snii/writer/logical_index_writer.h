@@ -327,6 +327,7 @@ private:
     // Per-term driver shared by every producer. It validates the term, opens a
     // block if needed, encodes it, and cuts the block at the target size.
     struct BlockState;
+    struct SlimTermBuffers;
     Status process_term(StreamedTermPostings& tp, BlockState* st);
     Status reserve_term_hash_for_append();
     // Region-relative byte count of the posting bytes written so far (the offset basis
@@ -357,6 +358,8 @@ private:
                                   BlockState* state = nullptr);
     // Serializes the summary at finalize, or leaves it out (see the definition).
     Status build_dict_gram_summary_section();
+    Status append_dictionary_entries(BlockState* state, PostingByteBuffer* plain);
+    // Appends the block to `plain`. *checksum is the crc32c of all of its bytes.
     Status build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain,
                                      uint32_t* checksum);
 
@@ -457,8 +460,9 @@ private:
     // mutate nothing and therefore do NOT poison.
     enum class StreamPhase : uint8_t { kIdle, kActive, kFinished, kFailed };
     StreamPhase stream_phase_ = StreamPhase::kIdle;
-    std::unique_ptr<BlockState> stream_state_; // live only while kActive
-    std::string last_pushed_term_;             // strict term-order entry guard
+    std::unique_ptr<BlockState> stream_state_;           // live only while kActive
+    std::unique_ptr<SlimTermBuffers> slim_term_buffers_; // live only while terms are encoded
+    std::string last_pushed_term_;                       // strict term-order entry guard
     bool has_pushed_term_ = false;
 
     friend class StreamingTermEncoder;

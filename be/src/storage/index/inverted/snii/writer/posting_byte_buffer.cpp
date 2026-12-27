@@ -267,6 +267,11 @@ Status PostingByteBuffer::stream_into(io::FileWriter* destination) {
 }
 
 Status PostingByteBuffer::checksum(uint32_t* crc) {
+    if (fd_ < 0) {
+        const auto bytes = resident_bytes();
+        *crc = crc32c(Slice(bytes.data(), bytes.size()));
+        return Status::OK();
+    }
     *crc = 0;
     PostingByteCursor cursor(this);
     RETURN_IF_ERROR(cursor.reset());
