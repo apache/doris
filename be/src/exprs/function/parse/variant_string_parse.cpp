@@ -27,11 +27,13 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <string>
 #include <string_view>
 #include <utility>
 
 #include "common/config.h"
 #include "common/exception.h"
+#include "core/allocator.h"
 #include "core/custom_allocator.h"
 #include "core/value/variant/variant_batch_builder.h"
 #include "core/value/variant/variant_parquet_encoding.h"
@@ -191,6 +193,10 @@ public:
             auto& manager = thread_context()->thread_mem_tracker_mgr;
             manager->flush_untracked_mem();
             THROW_IF_ERROR(manager->limiter_mem_tracker()->check_limit(scratch));
+            std::string err_msg;
+            if (Allocator<false>().sys_memory_exceed(scratch, &err_msg)) {
+                throw Exception(ErrorCode::PROCESS_MEMORY_EXCEEDED, "{}", err_msg);
+            }
             CONSUME_THREAD_MEM_TRACKER(scratch);
             Defer release_scratch([&] { RELEASE_THREAD_MEM_TRACKER(scratch); });
             simdjson::ondemand::parser reader;
