@@ -1,10 +1,9 @@
 # Experimental Kafka share consumption
 
-Routine Load accepts `"kafka_consumer_type" = "share"` in its `FROM KAFKA`
-properties. The default is `standard`, retaining partition assignment and existing
-recovery behavior. Upgrade all FEs and BEs before enabling share mode.
-The former `kafka_consumer_mode` property remains an alias so existing jobs survive
-FE restart; use `kafka_consumer_type` for new jobs. Do not specify both properties.
+By default, Routine Load gives each Kafka partition to one reader. With
+`"kafka_consumer_type" = "share"`, many readers share a partition through a Kafka
+share group. Use it for hot partitions or when you need more readers than partitions.
+Jobs without this property are not affected.
 
 ```sql
 CREATE ROUTINE LOAD events_share ON events
@@ -17,56 +16,76 @@ FROM KAFKA (
 );
 ```
 
-Use a broker with share groups enabled and compatible with librdkafka 2.16.
-Reader concurrency can exceed the number of partitions but remains subject to
-Doris task and backend limits. Each reader loads one polled batch per transaction.
-Doris keeps a generated group ID across restart when none is supplied. Use a
-separate group for each logical destination: members of one group divide records.
-Initial position and replay are managed by the broker's share-group configuration.
+## Before you start
 
-Delivery is **at least once**: records are accepted only after Doris commits.
-Failed tasks attempt to release their acquired batch for retry. A successful
-transaction accepts only the records fed into its load pipeline and releases the unprocessed
-remainder. An expired acquisition does not prevent acknowledgements for other
-records; any acknowledgement failure discards that consumer instead of pooling it.
-If release fails or the BE dies, retry depends on broker-side acquisition expiry.
-A crash after commit but before acknowledgement, an expired acquisition, or an
-acknowledgement failure can duplicate rows. There is no destination replay
-suppression in this phase. Retention and delivery-attempt limits can prevent
-retry; load filtering retains the configured Routine Load behavior. Configure
-these policies explicitly for correctness experiments.
+- Upgrade all FEs and BEs first. An older BE pauses a share job instead of loading it.
+- Stop share jobs before a downgrade. An older FE ignores the setting and runs them as
+  standard jobs from the latest offset.
+- Use a broker with share groups enabled (Kafka 4.2 or later). librdkafka 2.16 still
+  marks its share consumer as a preview.
+- `desired_concurrent_number` is required. Kafka admits 200 readers per group by default
+  (`group.share.max.size`).
+- Use one share group per job. Jobs in the same group divide the records.
+- Configure the share group in Kafka before creating the job:
 
-The experimental implementation supports non-cloud, single-table jobs. Partition
-selection, explicit offsets/default offsets, custom acknowledgement mode, AWS IAM,
-FILE-backed properties, and source-property changes through ALTER are rejected.
-It does not support resetting progress through Doris. Stop/pause does not reset
-broker acknowledgement state. Legacy offset-based lag is unavailable in share mode.
+| Group setting | Suggested value | Why |
+| --- | --- | --- |
+| `share.auto.offset.reset` | `earliest` | The default, `latest`, skips existing records |
+| `share.isolation.level` | `read_committed` | The default also reads aborted transactions |
+| `share.delivery.count.limit` | `10` | Kafka drops a record at this limit; the default is 5 |
+| `share.record.lock.duration.ms` | `60000` | Should cover one load and commit; the default is 30 s |
 
-BE bvars expose `routine_load_share_consumers`,
-`routine_load_share_polling_consumers`, `routine_load_share_received_records`,
-`routine_load_share_committed_records`, and `routine_load_share_ack_failures`.
-Committed records count source-record attempts, not unique events or output rows.
-Polling consumers count consumers in the receive/append phase, not assigned partitions.
+## Delivery
 
-For crash testing, `RoutineLoadTaskExecutor.before_share_ack` blocks after Doris
-commit and before Kafka acknowledgement. Terminating that BE exercises redelivery.
-This implementation makes no exactly-once or performance claim.
+Delivery is **at least once**.
 
-## Kafka trunk regression
+```text
+poll -> load -> commit in Doris -> ACCEPT in Kafka
+          |
+          +-> failed -> records stay locked for up to 30 s -> another reader retries
+```
 
-Use a disposable non-cloud Doris cluster with debug points enabled, a Kafka trunk
-broker with share groups enabled, and a built checkout of that same Kafka revision.
-Set `enableKafkaTest = "true"`, `kafkaTrunkHome`, `externalEnvIp`, and `kafka_port`
-in the regression configuration's `otherConfigs`, then run:
+- A crash between the Doris commit and ACCEPT, or a load that outlasts the lock, can
+  load a row twice. Doris may not see an error in the second case.
+- A failed load does not release its records at once, and its task waits 30 s before the
+  next try. Kafka counts every delivery, and idle readers could otherwise use up the
+  limit within seconds.
+- Failed readers stay in the group while they wait, so the group can briefly have twice
+  as many members as `desired_concurrent_number`.
+- When a record in a failed batch reaches 3 deliveries
+  (`routine_load_share_max_failed_deliveries` in `be.conf`), the job pauses. Fix the
+  cause, then run `RESUME ROUTINE LOAD`. Keep this value below
+  `share.delivery.count.limit`.
+- Kafka still drops a record if deliveries run out another way: resuming the job again and
+  again while loads keep failing, or several BE crashes in a row. Topic retention also
+  applies. A higher `share.delivery.count.limit` leaves more room.
+- Each reader loads one polled batch per transaction. Raise `property.max.poll.records`
+  for larger transactions.
+- A task waits for its first record for `max_batch_interval`, but at most 30 s. On an idle
+  topic it commits an empty transaction and starts again.
+- Empty messages are skipped. Rows that fail to parse follow the usual
+  `max_error_number` and `max_filter_ratio` rules.
+
+## Limits
+
+- Non-cloud, single-table jobs only.
+- Not supported: partition lists, start offsets, `property.isolation.level`, AWS IAM,
+  OAuth or JAAS settings, `FILE:` values, and changing source properties with `ALTER`.
+- Pause, resume and stop do not change the position of the share group. Use Kafka's
+  `kafka-share-groups.sh` to reset it.
+- `SHOW ROUTINE LOAD` shows no lag for share jobs. The `routine_load_lag` metric counts
+  them as 0.
+
+BE exposes `routine_load_share_consumers`, `routine_load_share_polling_consumers`,
+`routine_load_share_received_records`, `routine_load_share_committed_records` and
+`routine_load_share_ack_failures`. Record counts include redeliveries.
+
+## Regression test
+
+`test_kafka_share_at_least_once` needs a non-cloud Doris cluster with debug points
+enabled and a broker with share groups. Set `enableKafkaTest`, `externalEnvIp`,
+`kafka_port` and `kafkaTrunkHome` (an unpacked Kafka of the broker's version), then run:
 
 ```bash
 ./run-regression-test.sh --run -d load_p0/routine_load -s test_kafka_share_at_least_once
 ```
-
-The suite uses Kafka trunk's `kafka-configs.sh` to configure a fresh share group
-with `earliest` and `read_committed`, then tests transaction failure/retry and
-pause/resume with more readers than partitions. Its Duplicate Key table preserves
-duplicates while the checks require every input ID and its payload to arrive.
-The suite skips explicitly unless Kafka tests and `kafkaTrunkHome` are configured.
-It uses ordinary share acknowledgements and requires no transactional
-acknowledgement extension.
