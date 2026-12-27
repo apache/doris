@@ -59,6 +59,10 @@ private:
                          std::unique_ptr<::doris::snii::bkd::BkdSearcher>* uncached,
                          const ::doris::snii::bkd::BkdSearcher** searcher);
 
+    // The segment iterator only logs a failed status before it evaluates the predicate row by row,
+    // so the status names the file to rebuild.
+    Status _name_index_file(Status status) const;
+
     // Encodes `query_value` with the key coder of the INDEX's OWN field type
     // (INV-1) -- the one read out of the header, never the query's own type.
     static Status _encode_query_value(const ::doris::snii::bkd::BkdSearcher& searcher,
