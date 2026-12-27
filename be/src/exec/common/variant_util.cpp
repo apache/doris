@@ -60,7 +60,6 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/variant_v2/column_variant_v2.h"
-#include "core/column/variant_v2/column_variant_v2_typed_column.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
@@ -255,16 +254,34 @@ DataTypePtr get_base_type_of_array(const DataTypePtr& type) {
 }
 
 Status cast_column(const ColumnWithTypeAndName& arg, const DataTypePtr& type, ColumnPtr* result) {
-    // Shredding omits JSON null members. Missing leaves have valid default payloads and
-    // are SQL NULLs only, so the typed column has no Variant nulls to stringify.
+    // Missing paths are SQL NULLs. With empty defaults a null-free typed child lets
+    // a reverse STRING cast reuse the payload without exposing hidden bytes.
     if (type->get_primitive_type() == TYPE_VARIANT && type->is_nullable() &&
-        arg.type->is_nullable() && !is_column_const(*arg.column) &&
-        is_supported_variant_typed_identity(arg.type->get_primitive_type())) {
+        arg.type->is_nullable() && arg.type->get_primitive_type() == TYPE_STRING &&
+        !is_column_const(*arg.column)) {
         const auto& leaf = assert_cast<const ColumnNullable&>(*arg.column);
-        auto nested = leaf.has_null() ? make_nullable(leaf.get_nested_column_ptr()) : arg.column;
-        auto typed = ColumnVariantV2::create_typed(std::move(nested), remove_nullable(arg.type));
-        *result = ColumnNullable::create(std::move(typed), leaf.get_null_map_column_ptr());
-        return Status::OK();
+        const auto* strings = check_and_get_column<ColumnString>(leaf.get_nested_column());
+        // Deferred reads may reserve a full batch for just a few selected rows.
+        const auto compact = [](const auto& buffer, size_t count) {
+            return buffer.allocated_bytes() <=
+                   std::max<size_t>(4096, buffer.allocated_bytes_for_elements(count));
+        };
+        bool reuse =
+                strings && leaf.has_null() && compact(strings->get_offsets(), leaf.size()) &&
+                compact(strings->get_chars(), std::max(leaf.size(), strings->get_chars().size()));
+        for (size_t i = 0; reuse && i < leaf.size(); ++i) {
+            reuse = !leaf.is_null_at(i) || strings->get_data_at(i).size == 0;
+        }
+        if (reuse) {
+            auto typed = ColumnVariantV2::create_typed(make_nullable(leaf.get_nested_column_ptr()),
+                                                       remove_nullable(arg.type));
+            // ASCII is valid at every row boundary. Other bytes require per-row validation.
+            if (!strings->is_ascii()) {
+                RETURN_IF_CATCH_EXCEPTION(typed->validate_typed_rows());
+            }
+            *result = ColumnNullable::create(std::move(typed), leaf.get_null_map_column_ptr());
+            return Status::OK();
+        }
     }
 
     ColumnsWithTypeAndName arguments {arg, {nullptr, type, type->get_name()}};
