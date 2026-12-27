@@ -263,18 +263,18 @@ TEST_F(ColumnReaderCacheTest, RebuildAfterOrdinalLoadFailure) {
                          .call([] { return Status::IOError("injected ordinal read failure"); })
                          .ok());
     OrdinalIndexReader* ordinal = nullptr;
-    EXPECT_FALSE(failed->get_ordinal_index_reader(ordinal, &_stats).ok());
+    EXPECT_FALSE(failed->get_ordinal_index_reader(ordinal, false, &_stats).ok());
     EXPECT_FALSE(failed->healthy_status().ok());
 
     std::shared_ptr<ColumnReader> replacement;
     ASSERT_TRUE(_cache->get_column_reader(1, &replacement, &_stats).ok());
     ASSERT_NE(failed, replacement);
     EXPECT_TRUE(replacement->healthy_status().ok());
-    EXPECT_TRUE(replacement->get_ordinal_index_reader(ordinal, &_stats).ok());
+    EXPECT_TRUE(replacement->get_ordinal_index_reader(ordinal, false, &_stats).ok());
     EXPECT_NE(ordinal, nullptr);
 
     // Late use of an old shared_ptr must not poison or remove its replacement.
-    EXPECT_FALSE(failed->get_ordinal_index_reader(ordinal, &_stats).ok());
+    EXPECT_FALSE(failed->get_ordinal_index_reader(ordinal, false, &_stats).ok());
     std::shared_ptr<ColumnReader> cached;
     ASSERT_TRUE(_cache->get_column_reader(1, &cached, &_stats).ok());
     EXPECT_EQ(cached, replacement);
@@ -381,7 +381,7 @@ TEST_F(ColumnReaderCacheTest, ChildFailureInvalidatesCachedParentAndPath) {
                          .call([] { return Status::IOError("injected child index failure"); })
                          .ok());
     OrdinalIndexReader* ordinal = nullptr;
-    EXPECT_FALSE(child->get_ordinal_index_reader(ordinal, &_stats).ok());
+    EXPECT_FALSE(child->get_ordinal_index_reader(ordinal, false, &_stats).ok());
     EXPECT_FALSE(parent->healthy_status().ok());
     EXPECT_FALSE(ancestor->healthy_status().ok());
     EXPECT_TRUE(parent->_healthy_status.status().ok());
