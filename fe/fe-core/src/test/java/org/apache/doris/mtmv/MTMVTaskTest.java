@@ -2729,6 +2729,9 @@ public class MTMVTaskTest {
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("ext_ctl", "ext_db", "dim_ext")));
 
+        View excludedExtTable = Mockito.mock(View.class);
+        Mockito.when(excludedExtTable.getFullQualifiers()).thenReturn(
+                ImmutableList.of("ext_ctl", "ext_db", "dim_ext"));
         OlapTable olapTable = Mockito.mock(OlapTable.class);
         Mockito.when(olapTable.getFullQualifiers()).thenReturn(ImmutableList.of("internal", "test_db", "fact_olap"));
         Mockito.when(mvDb.getTableNullable(Mockito.anyString())).thenReturn(null);
@@ -2741,13 +2744,52 @@ public class MTMVTaskTest {
                 .thenCallRealMethod();
         mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableNamelike(Mockito.any(), Mockito.any()))
                 .thenCallRealMethod();
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(excludedExtInfo)).thenReturn(excludedExtTable);
         mtmvUtilStatic.when(() -> MTMVUtil.getTable(olapInfo)).thenReturn(olapTable);
 
         try (MockedStatic<CreateMTMVCommand> createCmdStatic = Mockito.mockStatic(CreateMTMVCommand.class)) {
             Deencapsulation.invoke(task, "reconcileIvmStreams", ctx);
 
-            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(excludedExtInfo), Mockito.never());
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(excludedExtInfo));
             createCmdStatic.verify(() -> CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, olapTable));
+        }
+    }
+
+    @Test
+    public void testReconcileIvmStreamsUsesLiveQualifiersWhenCaseChanges() throws Exception {
+        Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
+        Mockito.when(mtmv.getId()).thenReturn(100L);
+        Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
+
+        // Under lower_case_table_names=2, recorded qualifier 'src' matches excluded_trigger_tables
+        // ('src'), while the live resolved table was renamed in case to 'SRC' (not excluded).
+        // Reconciliation must resolve the live table first and provision its stream.
+        MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
+        BaseTableInfo recordedLower = new BaseTableInfo(new TableNameInfo("internal", "test_db", "src"));
+        Mockito.when(testRelation.getBaseTables()).thenReturn(Collections.singleton(recordedLower));
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
+                new TableNameInfo("internal", "test_db", "src")));
+
+        OlapTable liveUpper = Mockito.mock(OlapTable.class);
+        Mockito.when(liveUpper.getFullQualifiers()).thenReturn(ImmutableList.of("internal", "test_db", "SRC"));
+        Mockito.when(mvDb.getTableNullable(Mockito.anyString())).thenReturn(null);
+
+        MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
+        MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
+        ConnectContext ctx = new ConnectContext();
+
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableNamelike(Mockito.any(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(recordedLower)).thenReturn(liveUpper);
+
+        try (MockedStatic<CreateMTMVCommand> createCmdStatic = Mockito.mockStatic(CreateMTMVCommand.class)) {
+            Deencapsulation.invoke(task, "reconcileIvmStreams", ctx);
+
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(recordedLower));
+            createCmdStatic.verify(() -> CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, liveUpper));
         }
     }
 

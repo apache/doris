@@ -1689,20 +1689,23 @@ public class MTMVTask extends AbstractTask {
             Database mvDb = (Database) mtmv.getDatabase();
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
             for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
-                // Skip excluded tables by recorded qualifiers before lookup to avoid unnecessary
-                // catalog resolution; legacy ID-only BaseTableInfo entries have empty/null names
-                // and fall through to MTMVUtil.getTable and the post-resolution check below.
-                if (!Strings.isNullOrEmpty(baseTableInfo.getCtlName())
-                        && !Strings.isNullOrEmpty(baseTableInfo.getDbName())
-                        && !Strings.isNullOrEmpty(baseTableInfo.getTableName())
-                        && MTMVPartitionUtil.isTableExcluded(excluded,
-                                new TableNameInfo(baseTableInfo.getCtlName(),
-                                        baseTableInfo.getDbName(), baseTableInfo.getTableName()))) {
-                    continue;
+                // Resolve the live table first so the exclusion check uses its current qualifiers
+                // (required for legacy ID-only entries and lower_case_table_names=2 casing changes).
+                // Only fall back to recorded qualifiers if lookup fails for an excluded table.
+                TableIf table;
+                try {
+                    table = MTMVUtil.getTable(baseTableInfo);
+                } catch (AnalysisException e) {
+                    if (!Strings.isNullOrEmpty(baseTableInfo.getCtlName())
+                            && !Strings.isNullOrEmpty(baseTableInfo.getDbName())
+                            && !Strings.isNullOrEmpty(baseTableInfo.getTableName())
+                            && MTMVPartitionUtil.isTableExcluded(excluded,
+                                    new TableNameInfo(baseTableInfo.getCtlName(),
+                                            baseTableInfo.getDbName(), baseTableInfo.getTableName()))) {
+                        continue;
+                    }
+                    throw e;
                 }
-                TableIf table = MTMVUtil.getTable(baseTableInfo);
-                // Re-check against the resolved table's current qualifiers for legacy ID-only
-                // BaseTableInfo entries, concurrent renames, and lower_case_table_names=2 casing.
                 if (MTMVPartitionUtil.isTableExcluded(excluded,
                         new TableNameInfo(table.getFullQualifiers()))) {
                     continue;
