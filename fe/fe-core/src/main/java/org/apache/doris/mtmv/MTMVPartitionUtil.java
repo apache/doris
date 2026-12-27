@@ -856,13 +856,13 @@ public class MTMVPartitionUtil {
     }
 
     private static boolean isSameLivePartitionDesc(MTMV mtmv, String partitionName, PartitionKeyDesc desc) {
-        Partition partition = mtmv.getPartition(partitionName);
+        Partition partition = mtmv.getPartition(partitionName, false);
         if (partition == null) {
             // Occupied by a temp partition rather than a live normal partition.
             return false;
         }
-        PartitionItem existingItem = mtmv.getPartitionInfo().getItem(partition.getId());
-        return desc.equals(existingItem.toPartitionKeyDesc());
+        PartitionItem existingItem = mtmv.getPartitionInfo().getIdToItem(false).get(partition.getId());
+        return existingItem != null && desc.equals(existingItem.toPartitionKeyDesc());
     }
 
     private static boolean hasLivePartitionDesc(MTMV mtmv, PartitionKeyDesc desc) {

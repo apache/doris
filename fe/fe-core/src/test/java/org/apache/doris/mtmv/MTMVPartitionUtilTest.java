@@ -476,8 +476,10 @@ public class MTMVPartitionUtilTest {
         Mockito.when(existingPart.getId()).thenReturn(100L);
         Mockito.when(existingItem.toPartitionKeyDesc()).thenReturn(dashedDate);
         Mockito.when(mockMv.checkPartitionNameExist("p_20261101")).thenReturn(true);
-        Mockito.when(mockMv.getPartition("p_20261101")).thenReturn(existingPart);
-        Mockito.when(partInfo.getItem(100L)).thenReturn(existingItem);
+        Mockito.when(mockMv.getPartition("p_20261101", false)).thenReturn(existingPart);
+        Map<Long, PartitionItem> idToItem = Maps.newHashMap();
+        idToItem.put(100L, existingItem);
+        Mockito.when(partInfo.getIdToItem(false)).thenReturn(idToItem);
         Assertions.assertNull(MTMVPartitionUtil.resolvePartitionNameForAdd(mockMv, dashedDate));
 
         // 3. Occupied by a DIFFERENT descriptor: allocates fallback hashed name
@@ -492,8 +494,8 @@ public class MTMVPartitionUtilTest {
         Mockito.when(fallbackPart.getId()).thenReturn(200L);
         Mockito.when(fallbackItem.toPartitionKeyDesc()).thenReturn(compactDate);
         Mockito.when(mockMv.checkPartitionNameExist(expectedFallback)).thenReturn(true);
-        Mockito.when(mockMv.getPartition(expectedFallback)).thenReturn(fallbackPart);
-        Mockito.when(partInfo.getItem(200L)).thenReturn(fallbackItem);
+        Mockito.when(mockMv.getPartition(expectedFallback, false)).thenReturn(fallbackPart);
+        idToItem.put(200L, fallbackItem);
         Assertions.assertNull(MTMVPartitionUtil.resolvePartitionNameForAdd(mockMv, compactDate));
     }
 
@@ -527,13 +529,14 @@ public class MTMVPartitionUtilTest {
         Mockito.when(otherItem.toPartitionKeyDesc()).thenReturn(dashedDate);
         Mockito.when(mockMv.checkPartitionNameExist("p_20261101")).thenReturn(false, true);
         Mockito.when(mockMv.checkPartitionNameExist(expectedFallback)).thenReturn(false);
-        Mockito.when(mockMv.getPartition("p_20261101")).thenReturn(otherPart);
-        Mockito.when(partInfo.getItem(101L)).thenReturn(otherItem);
+        Mockito.when(mockMv.getPartition("p_20261101", false)).thenReturn(otherPart);
+        Mockito.when(partInfo.getIdToItem(false)).thenReturn(Collections.singletonMap(101L, otherItem));
 
         Env mockEnv = Mockito.mock(Env.class);
         List<String> attemptedNames = Lists.newArrayList();
         Mockito.doAnswer(inv -> {
             AddPartitionOp op = inv.getArgument(2);
+            Assertions.assertFalse(op.getSingeRangePartitionDesc().isSetIfNotExists());
             String name = op.getSingeRangePartitionDesc().getPartitionName();
             attemptedNames.add(name);
             if ("p_20261101".equals(name)) {

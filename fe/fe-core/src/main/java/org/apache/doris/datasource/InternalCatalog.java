@@ -1549,7 +1549,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                             }
                             return ResultOr.err(
                                     new DdlException("Partition " + partitionName + " already exists in table "
-                                            + tableName));
+                                            + tableName, ErrorCode.ERR_SAME_NAME_PARTITION));
                         }
                     }
                     // If failed, continue this loop. Try acquire again before we decide to do by ourself in case
