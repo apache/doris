@@ -205,15 +205,31 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
     }
 
     /**
-     * The store_row_column flag of the shadow tablets. It must match the table after
-     * {@link #onFinished}, because the shadow tablets become the base tablets and keep the flag
-     * they were created with; a non-empty row_store_columns list also turns store_row_column on.
+     * The store_row_column flag of a shadow index's tablets. Only indexes whose shadow schema
+     * carries {@link Column#ROW_STORE_COL} can enable row store; for those indexes, the flag must
+     * match the table after {@link #onFinished} (a non-empty row_store_columns list also turns
+     * store_row_column on).
      */
-    protected boolean shadowStoreRowColumn(OlapTable tbl) {
+    protected boolean shadowStoreRowColumn(OlapTable tbl, List<Column> shadowSchema) {
+        if (shadowSchema.stream().noneMatch(Column::isRowStoreColumn)) {
+            return false;
+        }
         if (!hasRowStoreChange) {
             return tbl.storeRowColumn();
         }
         return storeRowColumn || !CollectionUtils.isEmpty(rowStoreColumns);
+    }
+
+    /**
+     * The row_store_column_unique_ids of a shadow index's tablets; empty when the shadow index
+     * does not enable row store.
+     */
+    protected List<Integer> shadowRowStoreColumnUniqueIds(OlapTable tbl, List<Column> shadowSchema) {
+        if (!shadowStoreRowColumn(tbl, shadowSchema)) {
+            return tbl.getRowStoreColumnsUniqueIds(null);
+        }
+        return tbl.getRowStoreColumnsUniqueIds(hasRowStoreChange
+                ? rowStoreColumns : tbl.getTableProperty().getCopiedRowStoreColumns());
     }
 
     public void setAlterIndexInfo(boolean indexChange, List<Index> indexes) {
@@ -338,9 +354,9 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                                     tbl.getTimeSeriesCompactionTimeThresholdSeconds(),
                                     tbl.getTimeSeriesCompactionEmptyRowsetsThreshold(),
                                     tbl.getTimeSeriesCompactionLevelThreshold(),
-                                    shadowStoreRowColumn(tbl),
+                                    shadowStoreRowColumn(tbl, shadowSchema),
                                     binlogConfig,
-                                    tbl.getRowStoreColumnsUniqueIds(rowStoreColumns),
+                                    shadowRowStoreColumnUniqueIds(tbl, shadowSchema),
                                     objectPool,
                                     tbl.rowStorePageSize(),
                                     tbl.variantEnableFlattenNested(), tbl.getVariantEscapeDotsInKeys(),
