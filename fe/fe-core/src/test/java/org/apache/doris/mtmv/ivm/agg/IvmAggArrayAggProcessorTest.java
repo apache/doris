@@ -37,6 +37,8 @@ import org.apache.doris.nereids.types.BitmapType;
 import org.apache.doris.nereids.types.DateTimeType;
 import org.apache.doris.nereids.types.DateType;
 import org.apache.doris.nereids.types.DateV2Type;
+import org.apache.doris.nereids.types.DecimalV2Type;
+import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.HllType;
 import org.apache.doris.nereids.types.IPv4Type;
 import org.apache.doris.nereids.types.IntegerType;
@@ -123,6 +125,7 @@ class IvmAggArrayAggProcessorTest extends IvmAggProcessorTestBase {
                 value,
                 new SlotReference("s", StringType.INSTANCE, true),
                 new SlotReference("d", DateV2Type.INSTANCE, true),
+                new SlotReference("dec3", DecimalV3Type.SYSTEM_DEFAULT, true),
                 new SlotReference("ip", IPv4Type.INSTANCE, true),
                 new SlotReference("u", UuidType.INSTANCE, true))) {
             Assertions.assertTrue(processor.supportsOriginalFunction(new ArrayAgg(supportedSlot)));
@@ -141,7 +144,10 @@ class IvmAggArrayAggProcessorTest extends IvmAggProcessorTestBase {
                 new SlotReference("vb", VarBinaryType.INSTANCE, true),
                 new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true),
                 new SlotReference("d1", DateType.INSTANCE, true),
+                new SlotReference("d1_nc", DateType.NOT_CONVERSION, true),
                 new SlotReference("dt1", DateTimeType.INSTANCE, true),
+                new SlotReference("dt1_nc", DateTimeType.NOT_CONVERSION, true),
+                new SlotReference("dec2", DecimalV2Type.SYSTEM_DEFAULT, true),
                 new SlotReference("nl", NullType.INSTANCE, true))) {
             IvmException ex = Assertions.assertThrows(IvmException.class,
                     () -> processor.supportsOriginalFunction(new ArrayAgg(unsupportedSlot)));

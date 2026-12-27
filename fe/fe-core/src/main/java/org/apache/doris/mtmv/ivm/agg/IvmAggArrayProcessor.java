@@ -58,8 +58,8 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
 
     /**
      * Validates that the element type of an array-valued aggregate ({@code ARRAY_AGG} /
-     * {@code COLLECT_LIST}) is supported by {@link ArrayExceptAll}, which the apply stage uses for
-     * multiset merging.
+     * {@code COLLECT_LIST}) can be persisted in the MV and merged by {@link ArrayExceptAll} during
+     * incremental apply.
      *
      * <p>Throw with the precise reason instead of returning {@code false}: returning {@code false}
      * would surface only the registry's generic "unsupported aggregate for IVM" error, which
@@ -69,10 +69,20 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
      */
     protected void validateSupportedElementType(AggregateFunction function) {
         DataType elemType = function.child(0).getDataType();
+        // Reject element types that cannot be persisted or merged in the IVM apply stage:
+        // 1. Types unsupported by array_except_all (e.g., complex types, JSON, VARIANT, BITMAP, HLL).
+        // 2. NullType: ArrayFunctionUtils accepts NullType pre-coercion, but IVM cannot persist
+        //    untyped ARRAY<NULL> (MTMVPlanUtil rewrites NullType on visible columns).
+        // 3. TimeV2Type: OLAP storage does not support persisting ARRAY<TIME>.
+        // 4. Legacy v1/v2 types (DATEV1, DATETIMEV1, DECIMALV2): MTMVPlanUtil converts persisted MV
+        //    columns to v2/v3 via DataType.conversion() while appendApplyExpressions merges delta
+        //    arrays without casts, and explicit NOT_CONVERSION legacy types are not supported.
         if (!ArrayExceptAll.supportsElementType(elemType)
                 || elemType.isNullType()
                 || elemType.isTimeType()
-                || !elemType.equals(elemType.conversion())) {
+                || elemType.isDateType()
+                || elemType.isDateTimeType()
+                || elemType.isDecimalV2Type()) {
             throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
                     "IVM: " + function.getName().toUpperCase(Locale.ROOT)
                             + " over element type " + elemType.toSql()

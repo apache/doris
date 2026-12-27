@@ -384,10 +384,10 @@ public class CreateMTMVCommandTest extends TestWithFeService {
 
     @Test
     public void testCreateIvmMvRejectsArrayAggOverUnsupportedElementTypes() throws Exception {
-        // ARRAY_AGG and COLLECT_LIST incremental maintenance merges polarity arrays via
-        // array_except_all, which only supports scalar element types. Unsupported element types
-        // (such as JSONB, ARRAY, STRUCT, MAP) must fail CREATE MATERIALIZED VIEW ... REFRESH
-        // INCREMENTAL with a precise reason instead of passing create time and failing in BE.
+        // ARRAY_AGG and COLLECT_LIST incremental maintenance persists polarity arrays and merges
+        // them via array_except_all. Unsupported element types (such as JSONB, ARRAY, STRUCT, MAP,
+        // TIME, and legacy v1/v2 types) must fail CREATE MATERIALIZED VIEW ... REFRESH INCREMENTAL
+        // with a precise reason instead of passing create time and failing in storage/BE.
         createTable("create table test.mtmv_arr_agg_unsupported_base (\n"
                 + " k1 int, v_json jsonb, v_arr array<int>,\n"
                 + " v_struct struct<f1:int, f2:string>, v_map map<int, string>)\n"
@@ -421,6 +421,32 @@ public class CreateMTMVCommandTest extends TestWithFeService {
                 + " AS SELECT k1, array_agg(v_map) AS arr FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
         assertCreateMtmvFails(mvArrayAggMap, "ARRAY_AGG over element type MAP<INT,TEXT>"
                 + " is not incrementally maintainable");
+
+        String mvArrayAggTime = "CREATE MATERIALIZED VIEW mtmv_arr_agg_time\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, array_size(array_agg(sec_to_time(k1))) AS sz\n"
+                + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        assertCreateMtmvFails(mvArrayAggTime, "ARRAY_AGG over element type TIMEV2(0)"
+                + " is not incrementally maintainable");
+
+        String mvArrayAggDateV1 = "CREATE MATERIALIZED VIEW mtmv_arr_agg_datev1\n"
+                + " BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, array_agg(cast('2024-01-01' as datev1)) AS arr\n"
+                + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        assertCreateMtmvFails(mvArrayAggDateV1, "ARRAY_AGG over element type DATE"
+                + " is not incrementally maintainable");
+
+        String mvAutoTime = "CREATE MATERIALIZED VIEW mtmv_arr_agg_time_auto\n"
+                + " BUILD DEFERRED REFRESH AUTO ON MANUAL\n"
+                + " PROPERTIES ('replication_num' = '1')\n"
+                + " AS SELECT k1, array_size(array_agg(sec_to_time(k1))) AS sz\n"
+                + " FROM mtmv_arr_agg_unsupported_base GROUP BY k1;";
+        createMvByNereids(mvAutoTime);
+        MTMV autoTimeMv = getMtmv("mtmv_arr_agg_time_auto");
+        Assertions.assertEquals(RefreshMethod.AUTO, autoTimeMv.getRefreshInfo().getRefreshMethod());
+        Assertions.assertFalse(autoTimeMv.isIvm());
     }
 
     @Test

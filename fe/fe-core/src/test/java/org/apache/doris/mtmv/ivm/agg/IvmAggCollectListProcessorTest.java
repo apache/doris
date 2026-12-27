@@ -31,6 +31,9 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.BitmapType;
+import org.apache.doris.nereids.types.DateTimeType;
+import org.apache.doris.nereids.types.DateType;
+import org.apache.doris.nereids.types.DecimalV2Type;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.JsonType;
 import org.apache.doris.nereids.types.MapType;
@@ -38,6 +41,7 @@ import org.apache.doris.nereids.types.NullType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.TimeV2Type;
 import org.apache.doris.nereids.types.VariantType;
 
 import com.google.common.collect.ImmutableList;
@@ -91,6 +95,10 @@ class IvmAggCollectListProcessorTest extends IvmAggProcessorTestBase {
                 new SlotReference("jb", JsonType.INSTANCE, true),
                 new SlotReference("jv", VariantType.INSTANCE, true),
                 new SlotReference("bm", BitmapType.INSTANCE, true),
+                new SlotReference("t", TimeV2Type.SYSTEM_DEFAULT, true),
+                new SlotReference("d1", DateType.INSTANCE, true),
+                new SlotReference("dt1", DateTimeType.INSTANCE, true),
+                new SlotReference("dec2", DecimalV2Type.SYSTEM_DEFAULT, true),
                 new SlotReference("nl", NullType.INSTANCE, true))) {
             IvmException ex = Assertions.assertThrows(IvmException.class,
                     () -> processor.supportsOriginalFunction(new CollectList(unsupportedSlot)));
