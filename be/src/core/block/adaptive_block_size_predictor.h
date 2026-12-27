@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstddef>
+#include <limits>
 
 namespace doris {
 
@@ -35,7 +36,8 @@ class AdaptiveBlockSizePredictor {
 public:
     static constexpr size_t kDefaultProbeRows = 4096;
     static constexpr size_t kDefaultBlockSizeRows = 65535;
-    static constexpr size_t kDefaultBlockSizeBytes = 8388608UL;
+    // The first rows that survive a filter may still be wide, so skip_batch() stops here.
+    static constexpr size_t kMaxFirstStepRows = 256;
 
     // |preferred_block_size_bytes|: target total bytes of each output block chunk.
     // |metadata_hint_bytes_per_row|: pre-computed conservative estimate from metadata (e.g.
@@ -50,6 +52,16 @@ public:
     // Update EWMA estimates from a completed batch.  Must be called only when block.rows() > 0
     // and the batch returned Status::OK().
     void update(const Block& block);
+
+    // Read the first batch in smaller steps, because the metadata does not tell the whole row width.
+    // The first step has at most |first_step_rows| rows. The next steps use the width measured so
+    // far. Once the steps cover the first batch, later batches are sized as without this call.
+    void split_first_batch(size_t first_step_rows);
+
+    // Call this instead of update() after a batch whose rows were all filtered out. Only matters while
+    // a split first batch is read: it doubles the first step, so that a long filtered range is not
+    // read in tiny batches, and counts the rows of the later steps as read.
+    void skip_batch();
 
     // Predict how many rows the next batch should read.
     // Never exceeds |block_size_rows|; never returns less than 1.
@@ -73,6 +85,14 @@ private:
 
     // EWMA estimate of total bytes per row across all output columns.
     double _bytes_per_row = 0.0;
+
+    // See split_first_batch(). The rows of the whole first batch, the limit of its first step, and
+    // what its steps requested and measured so far.
+    size_t _split_batch_rows = 0;
+    size_t _first_step_rows = std::numeric_limits<size_t>::max();
+    size_t _requested_rows = 0;
+    size_t _measured_rows = 0;
+    size_t _measured_bytes = 0;
 
     // Whether at least one update() has been called (i.e. we have real measured history).
     bool _has_history = false;

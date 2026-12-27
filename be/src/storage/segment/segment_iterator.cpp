@@ -569,17 +569,19 @@ Status SegmentIterator::init_iterators() {
         const double hint = rows > 0 ? total_raw_bytes / static_cast<double>(rows) : 0.0;
         // Extracted VARIANT paths have no size of their own, and the size of a VARIANT root may
         // leave them out. The hint is then too low to size the first batch.
-        bool sizes_recorded = total_raw_bytes > 0;
+        bool width_unknown = total_raw_bytes == 0;
         for (ColumnId cid = 0; cid < _schema->num_block_columns(); ++cid) {
             const auto* column = _schema->column(cid);
-            sizes_recorded =
-                    sizes_recorded && column->unique_id() >= 0 && !column->is_variant_type();
+            width_unknown |= column->unique_id() < 0 || column->is_variant_type();
         }
+        _probes_row_width = width_unknown && _opts.adaptive_probe_rows <
+                                                     AdaptiveBlockSizePredictor::kDefaultProbeRows;
         _block_size_predictor = std::make_unique<AdaptiveBlockSizePredictor>(
                 _opts.preferred_block_size_bytes, hint,
-                sizes_recorded ? AdaptiveBlockSizePredictor::kDefaultProbeRows
-                               : _opts.adaptive_probe_rows,
-                _initial_block_row_max);
+                AdaptiveBlockSizePredictor::kDefaultProbeRows, _initial_block_row_max);
+        if (_probes_row_width) {
+            _block_size_predictor->split_first_batch(_opts.adaptive_probe_rows);
+        }
     }
     return Status::OK();
 }
@@ -3214,8 +3216,12 @@ Status SegmentIterator::next_batch(Block* block) {
             // Adaptive batch size: update EWMA estimate from the completed batch.
             // block->bytes() is accurate here: predicates have been applied and non-predicate
             // columns have been filled for surviving rows by _next_batch_internal.
-            if (_block_size_predictor && block->rows() > 0) {
-                _block_size_predictor->update(*block);
+            if (_block_size_predictor) {
+                if (block->rows() > 0) {
+                    _block_size_predictor->update(*block);
+                } else {
+                    _block_size_predictor->skip_batch();
+                }
             }
 
             return Status::OK();

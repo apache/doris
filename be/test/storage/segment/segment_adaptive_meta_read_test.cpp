@@ -30,13 +30,17 @@
 #include <mutex>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #include "common/check.h"
 #include "common/config.h"
 #include "core/block/adaptive_block_size_predictor.h"
+#include "core/block/block.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_number.h"
 #include "core/field.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/file_writer.h"
@@ -387,25 +391,46 @@ TEST_F(SegmentAdaptiveMetaReadTest, MissingHintsDefaultsAndDeleteSuffix) {
 
 // The probe replaces the first prediction only when the segment cannot tell the row width.
 TEST_F(SegmentAdaptiveMetaReadTest, ProbeRowsCapFirstPredictionWithoutFullSize) {
-    auto variant = int_meta(3, 8ULL * kRows);
+    auto variant = int_meta(3, 1536ULL * kRows);
     variant.set_type(static_cast<int>(FieldType::OLAP_FIELD_TYPE_VARIANT));
     // Column 0 has no size, column 1 is narrow, column 2 has 1 KB per row.
     ASSERT_NO_FATAL_FAILURE(synthetic_segment(
             {int_meta(0), int_meta(1, 8ULL * kRows), int_meta(2, 1024ULL * kRows), variant}));
-    const std::vector<std::pair<ReadSchemaSPtr, size_t>> cases {
-            {projection({0}), 32}, {projection({1}), 4096},  {projection({2}), 64},
-            {projection({3}), 32}, {projection({1, 3}), 32},
+    // Column 4 is a path extracted from a VARIANT, which has no size of its own.
+    TabletColumn path(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                      FieldType::OLAP_FIELD_TYPE_STRING, true);
+    path.set_name("v.a");
+    path.set_unique_id(-1);
+    path.set_parent_unique_id(100);
+    path.set_path_info(PathInData("v.a"));
+    _tablet->append_column(path);
+
+    // The columns, the first prediction, and the prediction after a narrow first block. A small first
+    // block does not replace a larger recorded size.
+    const std::vector<std::tuple<ReadSchemaSPtr, size_t, size_t>> cases {
+            {projection({0}), 32, 4096},     {projection({1}), 4096, kRows},
+            {projection({2}), 64, kRows},    {projection({3}), 32, 42},
+            {projection({1, 3}), 32, 42},    {projection({1, 4}), 32, 4096},
+            {projection({2, 3}), 25, kRows}, {projection({2, 4}), 32, 64},
     };
+    Block narrow;
+    narrow.insert({ColumnInt32::create(32, 0), std::make_shared<DataTypeInt32>(), "narrow"});
     for (size_t i = 0; i < cases.size(); ++i) {
         SCOPED_TRACE(i);
+        const auto& [schema, first_rows, next_rows] = cases[i];
         OlapReaderStatistics stats;
         StorageReadOptions opts(stats);
         opts.block_row_max = kRows;
         opts.preferred_block_size_bytes = 65536;
         opts.adaptive_probe_rows = 32;
-        auto iter = init_scan(cases[i].first, opts);
+        auto iter = init_scan(schema, opts);
         ASSERT_NE(iter->_block_size_predictor, nullptr);
-        EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), cases[i].second);
+        EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), first_rows);
+        iter->_block_size_predictor->update(narrow);
+        EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), next_rows);
+        // A second narrow block replaces the recorded size.
+        iter->_block_size_predictor->update(narrow);
+        EXPECT_EQ(iter->_block_size_predictor->predict_next_rows(), kRows);
     }
 }
 

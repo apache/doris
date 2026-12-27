@@ -81,7 +81,7 @@ struct RowsetReaderContext {
     bool use_sequence_column_for_merge_order = true;
     int batch_size = 1024;
     // Effective adaptive batch size byte budget. 0 means disabled internally.
-    size_t preferred_block_size_bytes = AdaptiveBlockSizePredictor::kDefaultBlockSizeBytes;
+    size_t preferred_block_size_bytes = 8388608UL;
     // See StorageReadOptions::adaptive_probe_rows.
     size_t adaptive_probe_rows = AdaptiveBlockSizePredictor::kDefaultProbeRows;
 

@@ -245,13 +245,13 @@ public:
     void release_resources();
 
 private:
-    // Rows of a way to sample at least. The first block can be as small as 32 rows, which is too
-    // few to size the batches of the tablet's next compaction.
+    // Rows to sample at least when the first block is small because the row width is unknown. A small
+    // block is not enough to size the batches of the tablet's next compaction.
     static constexpr size_t MIN_SAMPLE_ROWS = 992;
 
     // Load next block into _block
     Status _load_next_block();
-    // Add _block to the sample until the sample has enough rows of this way.
+    // Add _block to the sample unless the sample already has enough rows of this way.
     void _sample_block();
     void _mark_active();
     void _mark_inactive();

@@ -27,11 +27,11 @@
 
 namespace doris {
 
-// Records the largest block that a merge way loads during vertical compaction. Column groups are
-// compacted one after another, and only the numbers of the last group are kept.
+// Records the blocks that merge ways load during vertical compaction. Column groups are compacted
+// one after another, and only the numbers of the last group are kept.
 class MergeWayBlockRecorder {
 public:
-    MergeWayBlockRecorder() {
+    MergeWayBlockRecorder() : _was_enabled(SyncPoint::get_instance()->get_enable()) {
         auto* sync_point = SyncPoint::get_instance();
         sync_point->set_call_back(
                 "VerticalMergeIteratorContext::_load_next_block",
@@ -39,13 +39,19 @@ public:
                 &_guard);
         sync_point->enable_processing();
     }
-    ~MergeWayBlockRecorder() { SyncPoint::get_instance()->disable_processing(); }
+    ~MergeWayBlockRecorder() {
+        if (!_was_enabled) {
+            SyncPoint::get_instance()->disable_processing();
+        }
+    }
 
     MergeWayBlockRecorder(const MergeWayBlockRecorder&) = delete;
     MergeWayBlockRecorder& operator=(const MergeWayBlockRecorder&) = delete;
 
     // The first column of the recorded group.
     const std::string& group() const { return _group; }
+    // All loaded blocks, also those whose rows were all deleted.
+    size_t loads() const { return _loads; }
     size_t max_rows() const { return _max_rows; }
     size_t max_bytes() const { return _max_bytes; }
 
@@ -53,15 +59,19 @@ private:
     void _record(const Block& block) {
         if (block.get_by_position(0).name != _group) {
             _group = block.get_by_position(0).name;
+            _loads = 0;
             _max_rows = 0;
             _max_bytes = 0;
         }
+        ++_loads;
         _max_rows = std::max(_max_rows, block.rows());
         _max_bytes = std::max(_max_bytes, block.bytes());
     }
 
+    const bool _was_enabled;
     SyncPoint::CallbackGuard _guard;
     std::string _group;
+    size_t _loads = 0;
     size_t _max_rows = 0;
     size_t _max_bytes = 0;
 };

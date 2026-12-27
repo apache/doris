@@ -128,8 +128,9 @@ public:
     bool skip_index_iterators = false;
     uint32_t block_row_max = 4096 - 32; // see https://github.com/apache/doris/pull/11816
     // Effective adaptive batch size byte budget.
-    size_t preferred_block_size_bytes = AdaptiveBlockSizePredictor::kDefaultBlockSizeBytes;
-    // Row cap of the first batch when the segment does not record the size of every column read.
+    size_t preferred_block_size_bytes = 8388608UL;
+    // Row cap of the first batch when the segment cannot tell the row width, because it reads VARIANT
+    // data or records no column size at all.
     size_t adaptive_probe_rows = AdaptiveBlockSizePredictor::kDefaultProbeRows;
 
     // Whether the tablet schema this read targets materializes variant subcolumns as extracted
@@ -252,6 +253,9 @@ public:
     }
 
     virtual bool is_merge_iterator() const { return false; }
+
+    // Whether the first batch is small because the row width is unknown. Valid after the first batch.
+    virtual bool probes_row_width() const { return false; }
 
     // return schema for this Iterator
     virtual const ReadSchema& schema() const = 0;

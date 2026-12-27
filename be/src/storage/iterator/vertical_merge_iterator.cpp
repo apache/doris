@@ -513,11 +513,12 @@ Status VerticalMergeIteratorContext::advance_by(size_t n) {
 }
 
 void VerticalMergeIteratorContext::_sample_block() {
-    if (_sample_info == nullptr || _sampled_rows >= MIN_SAMPLE_ROWS) {
+    const bool probed = _iter->probes_row_width();
+    if (_sample_info == nullptr || _sampled_rows >= (probed ? MIN_SAMPLE_ROWS : 1)) {
         return;
     }
-    // A later block can reuse the larger memory of an earlier one, so count only what it uses.
-    _sample_info->bytes += _sampled_rows == 0 ? bytes() : _block->bytes();
+    // A small block does not need all the memory it reserved.
+    _sample_info->bytes += probed ? _block->bytes() : bytes();
     _sample_info->rows += rows();
     _sampled_rows += rows();
 }
@@ -559,11 +560,11 @@ Status VerticalMergeIteratorContext::_load_next_block() {
                 return st;
             }
         }
+        TEST_SYNC_POINT_CALLBACK("VerticalMergeIteratorContext::_load_next_block", _block.get());
     } while (_block->rows() == 0);
     _index_in_block = -1;
     _valid = true;
     _sample_block();
-    TEST_SYNC_POINT_CALLBACK("VerticalMergeIteratorContext::_load_next_block", _block.get());
     return Status::OK();
 }
 

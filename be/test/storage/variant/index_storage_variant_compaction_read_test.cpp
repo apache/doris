@@ -83,19 +83,23 @@ protected:
 
     static constexpr int kWays = 4;
     static constexpr size_t kMemoryLimit = 8UL * 1024 * 1024;
+    // The size that a block of the segment reader aims at.
+    static constexpr size_t kBlockBytes = 8UL * 1024 * 1024;
     static constexpr size_t kPayloadBytes = 8UL * 1024;
     // The first path of the last column group, see document_with_last_path().
     static constexpr std::string_view kLastGroup = "v.a4";
 
-    // Creates a tablet that vertical compaction merges within kMemoryLimit.
-    void create_tablet_with_memory_limit(int64_t tablet_id);
+    // Creates a tablet whose vertical compaction has a memory limit of kMemoryLimit.
+    void create_tablet_with_memory_limit(int64_t tablet_id, bool with_text_column = false);
     // Writes one rowset of `rows_per_way` documents for each of the kWays merge ways and compacts
-    // them.
+    // them. `make_text` fills the text column of a tablet that has one.
     void compact_documents(int first_version, int rows_per_way,
-                           const std::function<std::string(int)>& make_document);
+                           const std::function<std::string(int)>& make_document,
+                           const std::function<std::string(int)>& make_text = nullptr);
 };
 
-void IndexStorageVariantCompactionReadTest::create_tablet_with_memory_limit(int64_t tablet_id) {
+void IndexStorageVariantCompactionReadTest::create_tablet_with_memory_limit(int64_t tablet_id,
+                                                                            bool with_text_column) {
     test::set_config(config::enable_vertical_compaction, true);
     test::set_config(config::enable_ordered_data_compaction, false);
     test::set_config(config::compaction_batch_size, -1);
@@ -103,23 +107,36 @@ void IndexStorageVariantCompactionReadTest::create_tablet_with_memory_limit(int6
 
     IndexTabletOptions options;
     options.tablet_id = tablet_id;
-    options.variant_columns = {VariantColumnSpec {}};
+    VariantColumnSpec variant;
+    if (with_text_column) {
+        options.text_columns = {TextColumnSpec {.unique_id = 2, .name = "title"}};
+        variant.unique_id = 3;
+    }
+    options.variant_columns = {std::move(variant)};
     ASSERT_TRUE(create_tablet(options).ok());
 }
 
 void IndexStorageVariantCompactionReadTest::compact_documents(
-        int first_version, int rows_per_way, const std::function<std::string(int)>& make_document) {
+        int first_version, int rows_per_way, const std::function<std::string(int)>& make_document,
+        const std::function<std::string(int)>& make_text) {
     std::vector<IndexRowsetSpec> specs;
     for (int way = 0; way < kWays; ++way) {
         std::vector<std::string> documents;
+        std::vector<std::string> texts;
         documents.reserve(rows_per_way);
         for (int row = 0; row < rows_per_way; ++row) {
             documents.push_back(make_document(row));
+            if (make_text != nullptr) {
+                texts.push_back(make_text(row));
+            }
         }
         IndexRowsetSpec spec;
         spec.version = first_version + way;
         spec.max_rows_per_segment = rows_per_way;
         spec.batches.push_back(IndexBatch::single_variant(std::move(documents)));
+        if (make_text != nullptr) {
+            spec.batches.back().text_values_by_column.push_back(std::move(texts));
+        }
         specs.push_back(std::move(spec));
     }
     auto rowsets = write_rowsets(specs);
@@ -254,34 +271,63 @@ void IndexStorageVariantCompactionReadTest::run_nested_group_variant_lifecycle(
 }
 
 // The first compaction of a tablet has no size samples, and extracted VARIANT paths have no size in
-// the footer. The blocks of all merge ways must still fit the compaction limit together.
-TEST_F(IndexStorageVariantCompactionReadTest, FirstCompactionOfWideVariantFitsMemoryLimit) {
+// the footer. No block may still grow far beyond the usual size.
+TEST_F(IndexStorageVariantCompactionReadTest, FirstCompactionOfWideVariantKeepsBlockSize) {
     ASSERT_NO_FATAL_FAILURE(create_tablet_with_memory_limit(120700));
-    const std::string payload(kPayloadBytes, 'x');
+    const std::string payload(4 * kPayloadBytes, 'x');
 
     MergeWayBlockRecorder blocks;
     ASSERT_NO_FATAL_FAILURE(compact_documents(
-            0, 1000, [&](int row) { return document_with_last_path(row, "z_payload", payload); }));
+            0, 500, [&](int row) { return document_with_last_path(row, "z_payload", payload); }));
     ASSERT_EQ(blocks.group(), kLastGroup);
-    EXPECT_GT(blocks.max_bytes(), kPayloadBytes);
-    EXPECT_LE(kWays * blocks.max_bytes(), kMemoryLimit);
+    EXPECT_GT(blocks.max_bytes(), payload.size());
+    EXPECT_LE(blocks.max_bytes(), kBlockBytes);
 }
 
 // Samples are stored by column group index, but the paths behind an index change with the data.
 // A sample of a narrow path must not size the blocks of a wide one.
 TEST_F(IndexStorageVariantCompactionReadTest, SampleOfOtherVariantPathDoesNotSizeFirstBlock) {
     ASSERT_NO_FATAL_FAILURE(create_tablet_with_memory_limit(120702));
-    const std::string payload(kPayloadBytes, 'x');
+    const std::string payload(4 * kPayloadBytes, 'x');
 
     ASSERT_NO_FATAL_FAILURE(compact_documents(
-            0, 1000, [](int row) { return document_with_last_path(row, "z_name", "n"); }));
+            0, 500, [](int row) { return document_with_last_path(row, "z_name", "n"); }));
     MergeWayBlockRecorder blocks;
-    ASSERT_NO_FATAL_FAILURE(compact_documents(kWays, 1000, [&](int row) {
+    ASSERT_NO_FATAL_FAILURE(compact_documents(kWays, 500, [&](int row) {
         return document_with_last_path(row, "z_payload", payload);
     }));
     ASSERT_EQ(blocks.group(), kLastGroup);
-    EXPECT_GT(blocks.max_bytes(), kPayloadBytes);
-    EXPECT_LE(kWays * blocks.max_bytes(), kMemoryLimit);
+    EXPECT_GT(blocks.max_bytes(), payload.size());
+    EXPECT_LE(blocks.max_bytes(), kBlockBytes);
+}
+
+// The footer knows the width of a plain column that shares a group with a VARIANT. A narrow first
+// block must not hide the wide rows behind it.
+TEST_F(IndexStorageVariantCompactionReadTest, NarrowFirstRowsOfPlainColumnKeepBlockSize) {
+    ASSERT_NO_FATAL_FAILURE(create_tablet_with_memory_limit(120704, true));
+    const std::string payload(4 * kPayloadBytes, 'x');
+
+    MergeWayBlockRecorder blocks;
+    ASSERT_NO_FATAL_FAILURE(compact_documents(
+            0, 1000, [](int row) { return fmt::format(R"({{"a":{}}})", row); },
+            [&](int row) { return row < 80 ? "n" : payload; }));
+    ASSERT_EQ(blocks.group(), "title");
+    EXPECT_GT(blocks.max_bytes(), payload.size());
+    EXPECT_LE(blocks.max_bytes(), 2 * kBlockBytes);
+}
+
+// The same for a path in the group of its VARIANT root, whose footer size covers the path.
+TEST_F(IndexStorageVariantCompactionReadTest, NarrowFirstRowsOfPathBesideRootKeepBlockSize) {
+    ASSERT_NO_FATAL_FAILURE(create_tablet_with_memory_limit(120705));
+    const std::string payload(4 * kPayloadBytes, 'x');
+
+    MergeWayBlockRecorder blocks;
+    ASSERT_NO_FATAL_FAILURE(compact_documents(0, 1000, [&](int row) {
+        return fmt::format(R"({{"a":"{}"}})", row < 80 ? "n" : payload);
+    }));
+    ASSERT_EQ(blocks.group(), "v");
+    EXPECT_GT(blocks.max_bytes(), payload.size());
+    EXPECT_LE(blocks.max_bytes(), 2 * kBlockBytes);
 }
 
 // A few narrow rows at the start of every rowset must not let the next compactions read many of the

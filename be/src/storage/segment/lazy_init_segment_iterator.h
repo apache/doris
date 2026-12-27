@@ -54,6 +54,10 @@ public:
     // segment id is known before init() loads the segment, unlike the inner iterator.
     uint64_t data_id() const override { return static_cast<uint64_t>(_segment.id); }
 
+    bool probes_row_width() const override {
+        return _inner_iterator != nullptr && _inner_iterator->probes_row_width();
+    }
+
     void update_profile(RuntimeProfile* profile) override {
         if (_inner_iterator != nullptr) {
             _inner_iterator->update_profile(profile);
