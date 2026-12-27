@@ -210,10 +210,12 @@ Status PushHandler::_do_streaming_ingestion(TabletSharedPtr tablet, const TPushR
         for (const auto& column_desc : request.columns_desc) {
             tablet_schema->append_column(TabletColumn(column_desc));
         }
-        // The columns above come from the FE's current schema, so the schema version must
-        // match them too. Otherwise the pushed rowset keeps the tablet's stale version and a
-        // later compaction may pick an older rowset schema that misses its columns (e.g. a
-        // key column added by a linked schema change), which aborts merge_dropped_columns.
+        // Compaction uses the schema of the rowset with the newest version. The tablet's own schema
+        // is stale after a light schema change until the next load, so take the indexes and the
+        // version from the FE, like the columns. An older FE may not send the indexes.
+        if (request.__isset.index_list) {
+            tablet_schema->update_indexes_from_thrift(request.index_list);
+        }
         if (request.__isset.schema_version) {
             tablet_schema->set_schema_version(request.schema_version);
         }

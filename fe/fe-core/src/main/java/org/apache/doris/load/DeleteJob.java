@@ -327,6 +327,7 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                 // using to update schema of the rowset, so full columns should be included
                 for (Column column : columns) {
                     TColumn tCol = ColumnToThrift.toThrift(column);
+                    ColumnToThrift.setIndexFlag(tCol, targetTbl);
                     columnsDesc.add(tCol);
                     String colName = column.tryGetBaseColumnName();
                     colNameToColDesc.put(colName, tCol);
@@ -346,7 +347,9 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                     }
                 }
 
-                List<Index> indexList = indexMeta.getIndexes();
+                // RENAME COLUMN updates only the table's list, so indexMeta may have the old column name.
+                List<Index> indexList = indexId == targetTbl.getBaseIndexId()
+                        ? targetTbl.getIndexes() : indexMeta.getIndexes();
                 List<TOlapTableIndex> tIndexList = new ArrayList<TOlapTableIndex>();
                 for (Index idx : indexList) {
                     TOlapTableIndex tIndex = IndexToThriftConvertor.toThrift(idx, columns);
