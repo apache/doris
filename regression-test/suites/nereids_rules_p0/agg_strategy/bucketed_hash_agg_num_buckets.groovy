@@ -169,6 +169,30 @@ suite("bucketed_hash_agg_num_buckets") {
             }
         }
     }
+    // Mix new and existing keys during replay. A hit after an insert
+    // must update its own state, even across input blocks.
+    sql "set parallel_pipeline_task_num=4"
+    sql "set bucketed_agg_num_buckets=64"
+    sql "set enable_adaptive_bucketed_agg=true"
+    sql "set batch_size=257"
+    sql "set bucketed_agg_freeze_threshold=1"
+    String mixedReplay = """
+        SELECT id & 4088 AS g, COUNT(*), SUM(id), AVG(id)
+        FROM bucketed_agg_num_buckets_test GROUP BY g
+    """
+    sql "set enable_bucketed_hash_agg=false"
+    def mixedExpected = order_sql(mixedReplay)
+    sql "set enable_bucketed_hash_agg=true"
+    explain {
+        sql mixedReplay
+        contains "VBUCKETED AGGREGATE"
+        contains "adaptive aggregation: enabled"
+    }
+    assertEquals(512, mixedExpected.size())
+    assertEquals(mixedExpected, order_sql(mixedReplay))
+    sql "set batch_size=65535"
+    sql "set bucketed_agg_freeze_threshold=0"
+
     // Adjacent equal INT keys exercise counted runs. Compare every group against regular
     // aggregation, including mixed blocks where only some rows update local states.
     sql "set parallel_pipeline_task_num=4"
