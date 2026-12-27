@@ -40,13 +40,16 @@ suite("test_ivm_list_partition_unicode_name") {
         )
     """
 
-    // Initial rows already contain colliding Unicode and punctuation partition keys
+    // Initial rows already contain colliding Unicode and punctuation partition keys,
+    // plus '2026-11-01' (primary name p_20261101) so the later '20261101' exercises
+    // refresh-time occupied-name fallback.
     sql """
         INSERT INTO t_ivm_auto_list_unicode VALUES
             (1, '北京', 10),
             (2, '上海', 20),
             (3, 'a-b', 30),
-            (4, 'a/b', 40)
+            (4, 'a/b', 40),
+            (10, '2026-11-01', 100)
     """
 
     sql """
@@ -64,14 +67,15 @@ suite("test_ivm_list_partition_unicode_name") {
 
     order_qt_initial """SELECT tag, sv FROM mv_ivm_auto_list_unicode ORDER BY tag"""
 
-    // Dynamically add new colliding Unicode, punctuation, and empty-string partitions
+    // Dynamically add new colliding Unicode, punctuation, empty-string, and occupied-name partitions
     sql """
         INSERT INTO t_ivm_auto_list_unicode VALUES
             (5, '深圳', 50),
             (6, 'a_b', 60),
             (7, 'ab', 70),
             (8, '', 80),
-            (9, '北京', 5)
+            (9, '北京', 5),
+            (11, '20261101', 110)
     """
 
     sql """REFRESH MATERIALIZED VIEW mv_ivm_auto_list_unicode INCREMENTAL"""
