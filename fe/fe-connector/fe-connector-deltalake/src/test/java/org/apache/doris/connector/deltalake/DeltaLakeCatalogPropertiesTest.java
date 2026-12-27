@@ -30,6 +30,19 @@ import java.util.Map;
 
 class DeltaLakeCatalogPropertiesTest {
     @Test
+    void maintenanceRequiresExplicitOptIn() {
+        String key = DeltaLakeCatalogProperties.MANAGED_MAINTENANCE;
+        Map<String, String> raw = new HashMap<>(Map.of("warehouse", "/warehouse"));
+        Assertions.assertFalse(DeltaLakeCatalogProperties.of(raw).managedMaintenanceEnabled());
+        raw.put(key, "true");
+        Assertions.assertTrue(DeltaLakeCatalogProperties.of(raw).managedMaintenanceEnabled());
+        raw.put(key, "false");
+        Assertions.assertFalse(DeltaLakeCatalogProperties.of(raw).managedMaintenanceEnabled());
+        raw.put(key, "yes");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> DeltaLakeCatalogProperties.of(raw));
+    }
+
+    @Test
     void defaultsToFilesystemAndRequiresWarehouse() {
         Assertions.assertThrows(IllegalArgumentException.class,
                 () -> DeltaLakeCatalogProperties.of(Collections.emptyMap()));

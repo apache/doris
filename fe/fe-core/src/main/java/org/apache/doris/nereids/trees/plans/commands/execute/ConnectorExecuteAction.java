@@ -148,6 +148,14 @@ public class ConnectorExecuteAction implements ExecuteAction {
             throw new DdlException("WHERE condition is not supported for this EXECUTE action");
         }
 
+        // Optional.map would silently turn PARTITION (*) (a null name list) into an unscoped call.
+        if (partitionNamesInfo.isPresent()) {
+            PartitionNamesInfo spec = partitionNamesInfo.get();
+            if (spec.isStar() || spec.isTemp() || spec.getCount() > 0
+                    || spec.getPartitionNames() == null || spec.getPartitionNames().isEmpty()) {
+                throw new DdlException("Action '" + actionType + "' does not support partition specification");
+            }
+        }
         List<String> partitionNames = partitionNamesInfo
                 .map(PartitionNamesInfo::getPartitionNames).orElse(Collections.emptyList());
 

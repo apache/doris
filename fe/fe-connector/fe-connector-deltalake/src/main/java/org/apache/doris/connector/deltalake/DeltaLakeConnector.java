@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 
@@ -69,6 +70,11 @@ final class DeltaLakeConnector implements Connector {
         snapshotCache = new DeltaLakeSnapshotCache(metaCache, properties);
         statisticsCache = new DeltaLakeStatisticsCache(metaCache, properties);
         freshness = new DeltaLakePartitionFreshness(metaCache, properties);
+    }
+
+    @Override
+    public ConnectorProcedureOps getProcedureOps() {
+        return new DeltaLakeProcedureOps(runtime(), properties);
     }
 
     @Override

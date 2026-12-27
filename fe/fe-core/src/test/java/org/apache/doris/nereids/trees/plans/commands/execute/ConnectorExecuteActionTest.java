@@ -111,6 +111,21 @@ public class ConnectorExecuteActionTest {
     // -------- ExecuteActionFactory routing --------
 
     @Test
+    public void rejectsUnrepresentablePartitionSpecificationsBeforeDispatch() {
+        Fixture f = new Fixture();
+        for (PartitionNamesInfo spec : List.of(new PartitionNamesInfo(false, null), new PartitionNamesInfo(true),
+                new PartitionNamesInfo(true, List.of("p")), new PartitionNamesInfo(2L),
+                new PartitionNamesInfo(false, List.of()))) {
+            ConnectorExecuteAction action = new ConnectorExecuteAction("restore", f.props,
+                    Optional.of(spec), Optional.empty(), f.table);
+            DdlException error = Assertions.assertThrows(DdlException.class, () -> action.execute(f.table));
+            Assertions.assertTrue(error.getMessage().contains("Action 'restore' does not support partition"));
+        }
+        Mockito.verify(f.procedureOps, Mockito.never()).execute(Mockito.any(), Mockito.any(),
+                Mockito.anyString(), Mockito.anyMap(), Mockito.any(), Mockito.anyList());
+    }
+
+    @Test
     public void createActionRoutesPluginDrivenTableToConnectorAdapter() throws Exception {
         Fixture f = new Fixture();
         ExecuteAction action = ExecuteActionFactory.createAction("rollback_to_snapshot",
