@@ -162,4 +162,11 @@ suite("test_ivm_agg_array_not_null") {
     order_qt_after_dml_loj """SELECT k, ARRAY_SORT(a) FROM ivm_arr_loj_mv"""
     order_qt_after_dml_union """SELECT k, ARRAY_SORT(a) FROM ivm_arr_union_mv"""
     order_qt_after_dml_gs """SELECT k, id, gid, ARRAY_SORT(a) FROM ivm_arr_gs_mv"""
+
+    // Delete the last remaining right-side match for k=1 to exercise the outer-join NULL repair
+    // event through the nullable-packed ARRAY_AGG delta path.
+    sql """DELETE FROM ivm_arr_nn_src2 WHERE id = 13"""
+    sql """REFRESH MATERIALIZED VIEW ivm_arr_loj_mv INCREMENTAL"""
+    waitingMTMVTaskFinishedByMvName("ivm_arr_loj_mv")
+    order_qt_after_loj_null_repair """SELECT k, ARRAY_SORT(a) FROM ivm_arr_loj_mv"""
 }
