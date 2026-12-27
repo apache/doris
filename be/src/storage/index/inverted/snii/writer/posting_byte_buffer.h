@@ -52,7 +52,8 @@ public:
     Status read_at(uint64_t offset, std::span<uint8_t> destination);
     Status copy_to(PostingByteBuffer* destination);
     Status stream_into(io::FileWriter* destination);
-    Status checksum(uint32_t* crc);
+    // The crc32c of the bytes as they were appended, not as the file returns them.
+    uint32_t checksum() const;
     // Freeze a retained inline payload without keeping one cache per entry.
     // Subsequent reads use their own bounded cursor; append remains supported.
     Status spill_and_release_buffer();
@@ -81,6 +82,7 @@ private:
     size_t capacity_ = 0;
     size_t buffered_ = 0;
     uint64_t size_ = 0;
+    uint32_t flushed_crc_ = 0; // crc32c of the bytes already in the file
     int fd_ = -1;
     std::string path_;
 };

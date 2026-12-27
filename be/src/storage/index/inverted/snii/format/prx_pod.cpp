@@ -27,6 +27,7 @@
 #include <span>
 #include <vector>
 
+#include "common/check.h"
 #include "storage/index/inverted/snii/common/slice.h"
 #include "storage/index/inverted/snii/encoding/byte_source.h"
 #include "storage/index/inverted/snii/encoding/crc32c.h"
@@ -1403,6 +1404,7 @@ Status try_build_prx_window_flat(std::span<const uint32_t> positions_flat,
     if (sink == nullptr || outcome == nullptr) {
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>("prx: null arg");
     }
+    DORIS_CHECK(scratch == nullptr || sink != &scratch->pfor_payload);
     RETURN_IF_ERROR(validate_prx_window_limits(limits));
     RETURN_IF_ERROR(check_flat_partition(positions_flat, freqs));
     if (freqs.size() > limits.max_docs || positions_flat.size() > limits.max_positions) {

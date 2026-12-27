@@ -199,7 +199,8 @@ struct PrxEncodeScratch {
 // standalone document is representable, so retrying at document boundaries is
 // guaranteed to resolve the limit. An unsplittable document, malformed input
 // and codec failures remain errors. The sink is unchanged unless the outcome is
-// kBuilt. Without a scratch the build allocates its own buffers.
+// kBuilt. Without a scratch the build allocates its own buffers. `sink` must not be a buffer of
+// `scratch`, which the build overwrites whatever the outcome.
 Status try_build_prx_window_flat(std::span<const uint32_t> positions_flat,
                                  std::span<const uint32_t> freqs,
                                  int zstd_level_or_negative_for_auto, const PrxWindowLimits& limits,

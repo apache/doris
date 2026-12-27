@@ -136,6 +136,7 @@ Status PostingByteBuffer::flush() {
         if (reporter_ != nullptr) {
             reporter_->record_postings_io(0, static_cast<uint64_t>(written));
         }
+        flushed_crc_ = crc32c_extend(flushed_crc_, Slice(buffer_.get(), written));
         // The file already holds these bytes, so a retry after a short write
         // continues with the unwritten tail instead of repeating the prefix.
         buffered_ -= static_cast<size_t>(written);
@@ -266,21 +267,8 @@ Status PostingByteBuffer::stream_into(io::FileWriter* destination) {
     return Status::OK();
 }
 
-Status PostingByteBuffer::checksum(uint32_t* crc) {
-    if (fd_ < 0) {
-        const auto bytes = resident_bytes();
-        *crc = crc32c(Slice(bytes.data(), bytes.size()));
-        return Status::OK();
-    }
-    *crc = 0;
-    PostingByteCursor cursor(this);
-    RETURN_IF_ERROR(cursor.reset());
-    while (cursor.remaining() != 0) {
-        std::span<const uint8_t> bytes;
-        RETURN_IF_ERROR(cursor.next_span(&bytes));
-        *crc = crc32c_extend(*crc, Slice(bytes.data(), bytes.size()));
-    }
-    return Status::OK();
+uint32_t PostingByteBuffer::checksum() const {
+    return crc32c_extend(flushed_crc_, Slice(buffer_.get(), buffered_));
 }
 
 Status PostingByteCursor::next_span(std::span<const uint8_t>* bytes, uint64_t maximum_bytes) {
@@ -327,6 +315,7 @@ Status PostingByteBuffer::clear_reuse() {
     close_and_remove();
     buffered_ = 0;
     size_ = 0;
+    flushed_crc_ = 0;
     return Status::OK();
 }
 
@@ -336,6 +325,7 @@ void PostingByteBuffer::release() {
     capacity_ = 0;
     buffered_ = 0;
     size_ = 0;
+    flushed_crc_ = 0;
     reservation_.reset();
 }
 

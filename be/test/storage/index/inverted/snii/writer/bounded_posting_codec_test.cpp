@@ -562,6 +562,7 @@ TEST(SniiBoundedPostingCodec, ByteBufferRetriesAfterShortWriteWithoutDuplicating
     EXPECT_EQ(bytes.size(), pattern.size());
     ASSERT_TRUE(bytes.read_at(0, replay).ok());
     EXPECT_EQ(replay, pattern);
+    EXPECT_EQ(bytes.checksum(), crc32c(Slice(pattern.data(), pattern.size())));
 }
 
 TEST(SniiBoundedPostingCodec, SmallWindowsKeepTheExistingBytes) {
@@ -632,11 +633,33 @@ TEST(SniiBoundedPostingCodec, KeptSmallBuffersLeaveWindowsAndBudgetUnchanged) {
             expect_window_of_fresh_encoder(&keeping, documents, frequency, level);
             if (level <= 0 && documents * (frequency + 1) <= 101) {
                 EXPECT_EQ(reporter.postings_current_bytes(), 0);
+            } else {
+                EXPECT_GT(reporter.postings_current_bytes(), 0);
             }
             keeping.clear();
             EXPECT_EQ(keeping.size(), 0);
             EXPECT_EQ(reporter.postings_current_bytes(), 0);
         }
+    }
+}
+
+TEST(SniiBoundedPostingCodec, SmallWindowsAllocateNoNewBuffers) {
+    PostingPrxEncoder keeping(nullptr, /*keep_small_buffers=*/true);
+    // ASAN does not hand out a freed address again soon, so a new buffer has another address.
+    const auto buffers = [&keeping] {
+        return std::array<const void*, 3> {keeping.small_scratch_.deltas.data(),
+                                           keeping.small_scratch_.pfor_payload.view().data(),
+                                           keeping.resident_.view().data()};
+    };
+    std::vector<uint8_t> encoded;
+    ASSERT_TRUE(encode_window(&keeping, 20, 3, -3, &encoded).ok());
+    const auto warmed = buffers();
+    ASSERT_EQ(std::ranges::count(warmed, nullptr), 0);
+    for (const auto& [documents, frequency] :
+         std::vector<std::pair<uint32_t, uint32_t>> {{3, 2}, {1, 1}, {20, 3}}) {
+        keeping.clear();
+        ASSERT_TRUE(encode_window(&keeping, documents, frequency, -3, &encoded).ok());
+        EXPECT_EQ(buffers(), warmed) << documents << "x" << frequency;
     }
 }
 
@@ -790,14 +813,40 @@ TEST(SniiBoundedPostingCodec, ChecksumIsTheSameInMemoryAndOnDisk) {
     std::iota(bytes.begin(), bytes.end(), uint8_t {3});
     for (size_t buffer_bytes : {size_t {64}, bytes.size()}) {
         PostingByteBuffer buffer(nullptr, buffer_bytes);
-        uint32_t crc = 1;
-        ASSERT_TRUE(buffer.checksum(&crc).ok());
-        EXPECT_EQ(crc, 0);
+        EXPECT_EQ(buffer.checksum(), 0);
         ASSERT_TRUE(buffer.append(bytes).ok());
         EXPECT_EQ(buffer.spilled(), buffer_bytes < bytes.size());
-        ASSERT_TRUE(buffer.checksum(&crc).ok());
-        EXPECT_EQ(crc, crc32c(Slice(bytes)));
+        EXPECT_EQ(buffer.checksum(), crc32c(Slice(bytes)));
     }
+}
+
+TEST(SniiBoundedPostingCodec, ChecksumStartsOverWithEachStream) {
+    std::vector<uint8_t> bytes(200);
+    std::iota(bytes.begin(), bytes.end(), uint8_t {3});
+    PostingByteBuffer buffer(nullptr, /*buffer_bytes=*/64);
+    for (int stream = 0; stream < 2; ++stream) {
+        ASSERT_TRUE(buffer.append(bytes).ok());
+        EXPECT_EQ(buffer.checksum(), crc32c(Slice(bytes)));
+        ASSERT_TRUE(buffer.clear_reuse().ok());
+    }
+    ASSERT_TRUE(buffer.append(bytes).ok());
+    buffer.release();
+    EXPECT_EQ(buffer.checksum(), 0);
+}
+
+// A disk that silently changes a spilled byte must leave a checksum that no longer matches.
+TEST(SniiBoundedPostingCodec, ChecksumDoesNotTrustTheTemporaryFile) {
+    std::vector<uint8_t> bytes(200);
+    std::iota(bytes.begin(), bytes.end(), uint8_t {3});
+    PostingByteBuffer buffer(nullptr, /*buffer_bytes=*/64);
+    ASSERT_TRUE(buffer.append(bytes).ok());
+    ASSERT_TRUE(buffer.spilled());
+    const uint8_t damaged = bytes[10] ^ 1;
+    ASSERT_EQ(::pwrite(buffer.fd_, &damaged, 1, 10), 1);
+    uint8_t stored = 0;
+    ASSERT_TRUE(buffer.read_at(10, {&stored, 1}).ok());
+    ASSERT_EQ(stored, damaged);
+    EXPECT_EQ(buffer.checksum(), crc32c(Slice(bytes)));
 }
 
 void verify_sorted_posting_batch(const TermPostingBuffer& postings, uint32_t* next_doc) {

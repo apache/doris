@@ -210,11 +210,6 @@ public:
             RETURN_IF_ERROR(slim_reservation_.set_bytes(
                     LogicalIndexWriter::SlimTermBuffers::kReservedBytes));
         }
-        if (writer_->slim_term_buffers_ == nullptr) {
-            writer_->slim_term_buffers_ = std::make_unique<LogicalIndexWriter::SlimTermBuffers>(
-                    writer_->memory_reporter_);
-        }
-        slim_ = writer_->slim_term_buffers_.get();
         if (postings_->source == nullptr) {
             return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(
                     "logical_index: streamed term has a null posting source");
@@ -423,6 +418,11 @@ private:
             return finish_windowed(entry);
         }
 
+        if (writer_->slim_term_buffers_ == nullptr) {
+            writer_->slim_term_buffers_ = std::make_unique<LogicalIndexWriter::SlimTermBuffers>(
+                    writer_->memory_reporter_);
+        }
+        slim_ = writer_->slim_term_buffers_.get();
         PostingPrxEncoder& slim_prx = slim_->prx;
         if (term_has_prx_) {
             PostingPositionView positions {
@@ -514,7 +514,7 @@ private:
     uint32_t stop_gram_df_threshold_ = 0;
     bool term_has_prx_ = false;
     TermPostingBuffer* buffer_;
-    LogicalIndexWriter::SlimTermBuffers* slim_ = nullptr;
+    LogicalIndexWriter::SlimTermBuffers* slim_ = nullptr; // set for a slim term only
     uint64_t frq_base_ = 0;
     uint64_t prx_base_ = 0;
     MemoryReporter::Reservation offset_reservation_;
@@ -813,8 +813,7 @@ Status LogicalIndexWriter::build_streamed_dictionary(BlockState* state, PostingB
                                                      uint32_t* checksum) {
     RETURN_IF_ERROR(append_dictionary_entries(state, plain));
     // One pass over the whole block costs less than a checksum of each small field.
-    uint32_t crc = 0;
-    RETURN_IF_ERROR(plain->checksum(&crc));
+    const uint32_t crc = plain->checksum();
     ByteSink footer;
     footer.put_fixed32(crc);
     *checksum = crc32c_extend(crc, footer.view());

@@ -492,8 +492,7 @@ Status PostingPrxEncoder::build_replayable(const PostingPositionView& positions,
         selected = &compressed;
     }
     RETURN_IF_ERROR(selected->copy_to(&replayable_));
-    uint32_t crc = 0;
-    RETURN_IF_ERROR(replayable_.checksum(&crc));
+    const uint32_t crc = replayable_.checksum();
     RETURN_IF_ERROR(replayable_.append_u32(std::span(&crc, 1)));
     *outcome = format::PrxWindowBuildOutcome::kBuilt;
     return Status::OK();

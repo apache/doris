@@ -27,6 +27,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <numeric>
 #include <string>
 #include <vector>
 
@@ -213,6 +214,29 @@ TEST(SniiMemoryReporterWiring, AnIdleSessionHoldsNoTermBuffers) {
     }
     ASSERT_TRUE(session->finish().ok());
     ASSERT_TRUE(writer.finish().ok());
+}
+
+// A merge frees the slim buffers after each term, so a term that goes into windows must not
+// allocate them.
+TEST(SniiMemoryReporterWiring, OnlySlimTermsAllocateTheSlimBuffers) {
+    SniiIndexInput input = docs_only_input(1, nullptr);
+    input.doc_count = format::kAdaptiveWindowDfThreshold;
+    LogicalIndexWriter writer(input, TrackedNullDocids({}));
+    NullWriter output;
+    ASSERT_TRUE(writer.begin_streamed(&output).ok());
+    const auto encode = [&writer](const char* key, uint32_t documents) {
+        std::vector<uint32_t> docids(documents);
+        std::iota(docids.begin(), docids.end(), 0);
+        SpanTermPostingSource source(docids, {}, {});
+        StreamedTermPostings term {.term = key, .retain_positions = false, .source = &source};
+        return writer.process_term(term, writer.stream_state_.get());
+    };
+    ASSERT_TRUE(encode("a", format::kAdaptiveWindowDfThreshold).ok());
+    EXPECT_EQ(writer.slim_term_buffers_, nullptr);
+    ASSERT_TRUE(encode("b", format::kSlimDfThreshold).ok());
+    EXPECT_EQ(writer.slim_term_buffers_, nullptr);
+    ASSERT_TRUE(encode("c", format::kSlimDfThreshold - 1).ok());
+    EXPECT_NE(writer.slim_term_buffers_, nullptr);
 }
 
 // ---- dict side (SpillableByteBuffer) ---------------------------------------
