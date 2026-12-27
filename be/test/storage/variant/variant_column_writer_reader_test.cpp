@@ -5729,7 +5729,8 @@ TEST_F(VariantColumnWriterReaderTest, test_read_doc_compact_from_doc_value_bucke
 
     // 6. Read and validate each doc value bucket column: should choose ReadKind::DOC_COMPACT.
     for (int bucket = 0; bucket < kDocBuckets; ++bucket) {
-        TabletColumn doc_bucket_col = variant_util::create_doc_value_column(parent_column, bucket);
+        TabletColumn doc_bucket_col =
+                variant_util::create_doc_value_compaction_column(parent_column, bucket);
         ColumnIteratorUPtr it;
         st = variant_column_reader->new_iterator(&it, &doc_bucket_col, &storage_read_opts,
                                                  &column_reader_cache);
@@ -5958,9 +5959,10 @@ TEST_P(VariantSpecializedWriterCompatibilityTest, doc_compact_writer_round_trip)
     storage_read_opts.io_ctx.reader_type = ReaderType::READER_BASE_COMPACTION;
     set_variant_read_facts(storage_read_opts, _tablet_schema);
 
-    TabletColumn doc_bucket_map = variant_util::create_doc_value_column(parent_column, kBucket);
+    TabletColumn doc_bucket_col =
+            variant_util::create_doc_value_compaction_column(parent_column, kBucket);
     ColumnIteratorUPtr it;
-    st = variant_column_reader->new_iterator(&it, &doc_bucket_map, &storage_read_opts,
+    st = variant_column_reader->new_iterator(&it, &doc_bucket_col, &storage_read_opts,
                                              &column_reader_cache);
     EXPECT_TRUE(st.ok()) << st.msg();
     EXPECT_TRUE(dynamic_cast<segment_v2::VariantDocValueCompactIterator*>(it.get()) != nullptr);
