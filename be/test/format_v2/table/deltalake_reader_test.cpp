@@ -1593,6 +1593,39 @@ TEST_F(DeltaReaderTest, ResolvesConflictingNestedFieldIdsByTableMode) {
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST_F(DeltaReaderTest, MaterializesDistributedOptimizeRowTrackingWithDeletionVectors) {
+    auto row_id_col = table_column(-1, std::string(deltalake::DeltaReader::REWRITE_ROW_ID_COL));
+    row_id_col.is_synthesized = true;
+    auto row_ver_col =
+            table_column(-1, std::string(deltalake::DeltaReader::REWRITE_ROW_VERSION_COL));
+    row_ver_col.is_synthesized = true;
+    columns = {table_column(0, "id"), row_id_col, row_ver_col};
+
+    std::map<std::string, std::string> props;
+    props[std::string(deltalake::DeltaReader::REWRITE_VERSION_COL_KEY)] = "_row-commit-version-col";
+    props[std::string(deltalake::DeltaReader::REWRITE_DEFAULT_VERSION_PREFIX) + DATA_FILE] = "42";
+    scan_params.__set_properties(props);
+
+    auto format_desc = table_params(inline_dv(0));
+    format_desc.deltalake_params.__set_original_file_path(DATA_FILE);
+    format_desc.deltalake_params.__set_base_row_id(1000);
+    format_desc.deltalake_params.__set_materialized_row_id_column_name("_row-id-col");
+
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    ASSERT_TRUE(reader.prepare_split(split(format_desc)).ok());
+
+    std::vector<std::vector<std::string>> rows;
+    read_strings(&reader, &rows);
+    // DV_FILES[0] deletes physical position 0, so 49 surviving rows start at physical position 1.
+    ASSERT_EQ(rows.size(), 49);
+    EXPECT_EQ(rows.front()[1], "1001");
+    EXPECT_EQ(rows.front()[2], "42");
+    EXPECT_EQ(rows.back()[1], "1049");
+    EXPECT_EQ(rows.back()[2], "42");
+    ASSERT_TRUE(reader.close().ok());
+}
+
 TEST(DeltaDeletionVectorTest, ReadsPortableSparkVectorsAndRejectsCorruption) {
     for (size_t i = 0; i < 3; ++i) {
         const auto file = read_fixture(DV_FILES[i]);

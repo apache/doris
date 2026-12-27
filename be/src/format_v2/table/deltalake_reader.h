@@ -18,6 +18,8 @@
 #pragma once
 
 #include <optional>
+#include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -27,6 +29,14 @@ namespace doris::format::deltalake {
 
 class DeltaReader final : public TableReader {
 public:
+    static constexpr std::string_view REWRITE_ROW_ID_COL = "__DORIS_DELTA_ROW_ID__";
+    static constexpr std::string_view REWRITE_ROW_VERSION_COL =
+            "__DORIS_DELTA_ROW_COMMIT_VERSION__";
+    static constexpr std::string_view REWRITE_VERSION_COL_KEY =
+            "deltalake.rewrite.row_commit_version_column_name";
+    static constexpr std::string_view REWRITE_DEFAULT_VERSION_PREFIX =
+            "deltalake.rewrite.default_version.";
+
     struct RowTracking {
         std::string id_name;
         std::string version_name;
@@ -63,11 +73,19 @@ private:
         std::vector<std::pair<PrimitiveType, size_t>> steps;
     };
     Status _prepare_calendar_checks(FileScanRequest* request);
+    Status _configure_distributed_rewrite_tracking(FileScanRequest* file_request,
+                                                   bool* distributed_rewrite_tracking);
+    Status _bind_materialized_lineage(FileScanRequest* file_request, bool tracked,
+                                      bool distributed_rewrite_tracking);
     Status _check_calendar() const;
     std::vector<CalendarCheck> _calendar_checks;
 
     int64_t _split_schema_id = -1;
     std::optional<size_t> _row_id_output;
+    std::optional<size_t> _rewrite_row_id_output;
+    std::optional<size_t> _rewrite_row_version_output;
+    std::string _rewrite_version_col_name;
+    int64_t _rewrite_default_commit_version = -1;
     std::optional<RowTracking> _rewrite_tracking;
     bool _is_rewrite = false;
     bool _append_rewrite_positions = false;

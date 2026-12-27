@@ -21,11 +21,14 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStorageContext;
+import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorSinkPlan;
 import org.apache.doris.connector.spi.write.ConnectorWritePartitionField;
@@ -65,6 +68,13 @@ import java.util.Set;
 
 /** Binds Delta write analysis, the native sink and the Kernel transaction to one snapshot. */
 final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
+    private static final ConnectorColumn OPTIMIZE_ROW_ID_COLUMN = new ConnectorColumn(
+            DeltaLakeScanPlanProvider.OPTIMIZE_ROW_ID_COL, ConnectorType.of("BIGINT"),
+            "Delta Lake preserved row ID", true, null, false).invisible().reservedPassthrough();
+    private static final ConnectorColumn OPTIMIZE_ROW_VERSION_COLUMN = new ConnectorColumn(
+            DeltaLakeScanPlanProvider.OPTIMIZE_ROW_VERSION_COL, ConnectorType.of("BIGINT"),
+            "Delta Lake preserved row commit version", true, null, false).invisible().reservedPassthrough();
+
     private final DeltaLakeRuntime runtime;
     private final CatalogMetaCache cache;
 
@@ -75,7 +85,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
 
     @Override
     public Set<WriteOperation> supportedOperations() {
-        return EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
+        return EnumSet.of(WriteOperation.INSERT, WriteOperation.OVERWRITE, WriteOperation.REWRITE,
                 WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE);
     }
 
@@ -110,6 +120,13 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     public List<ConnectorColumn> getSyntheticWriteColumns(ConnectorSession session, ConnectorTableHandle handle) {
         if (handle instanceof DeltaLakeCreation) {
             return List.of();
+        }
+        if (session != null
+                && session.getCurrentTransaction().orElse(null) instanceof DeltaLakeConnectorTransaction tx
+                && tx.isOptimize()) {
+            return tx.optimizeRowTracking()
+                    ? List.of(OPTIMIZE_ROW_ID_COLUMN, OPTIMIZE_ROW_VERSION_COLUMN)
+                    : List.of();
         }
         DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle;
         DeltaLakeDeleteScan scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);
@@ -150,6 +167,15 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
             CatalogMetaCache cache) {
         if (table.kind() != DeltaLakeTableKind.DATA) {
             throw new DorisConnectorException("Cannot INSERT into a Delta Lake system table");
+        }
+        if (session != null
+                && session.getCurrentTransaction().orElse(null) instanceof DeltaLakeConnectorTransaction tx
+                && tx.isOptimize()) {
+            Snapshot pinned = tx.pinnedSnapshot();
+            if (!table.getTableId().equals(DeltaKernelCompat.tableId(pinned))) {
+                throw new DorisConnectorException("Delta Lake OPTIMIZE target was replaced; retry the statement");
+            }
+            return pinned;
         }
         try {
             // The shared snapshot may have been chosen by a read, which never validates write registration.
@@ -216,6 +242,11 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
                 DeltaKernelCompat.writeFingerprint(snapshot), ((DeltaLakeTableHandle) handle).reference());
     }
 
+    static String identity(Snapshot snapshot, DeltaLakeTableReference reference) {
+        return identity(DeltaKernelCompat.tableId(snapshot), snapshot.getVersion(),
+                DeltaKernelCompat.writeFingerprint(snapshot), reference);
+    }
+
     private static String identity(String id, long version, String fingerprint, DeltaLakeTableReference reference) {
         Path path = new Path(reference.path);
         if ("s3a".equalsIgnoreCase(path.toUri().getScheme())) {
@@ -238,12 +269,42 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         return fingerprint;
     }
 
+    static String verifyOptimizeBinding(DeltaLakeTableHandle table, Snapshot base, String boundIdentity) {
+        String fingerprint = DeltaKernelCompat.writeFingerprint(base);
+        String id = DeltaKernelCompat.tableId(base);
+        String expected = identity(id, base.getVersion(), fingerprint, table.reference());
+        if (expected.equals(boundIdentity)) {
+            return fingerprint;
+        }
+        // RewriteTableCommand binds from FE's ExternalSchemaCache (without pinConnectorWriteSchema).
+        // Accept a cached generation from an earlier version when table ID, write fingerprint, and
+        // catalog target are identical (i.e. only data-only commits occurred since schema caching).
+        String prefix = id + ":";
+        String suffix = expected.substring((id + ":" + base.getVersion()).length());
+        if (boundIdentity != null && boundIdentity.startsWith(prefix) && boundIdentity.endsWith(suffix)
+                && boundIdentity.length() > prefix.length() + suffix.length()) {
+            String verText = boundIdentity.substring(prefix.length(), boundIdentity.length() - suffix.length());
+            try {
+                long cachedVersion = Long.parseLong(verText);
+                if (cachedVersion >= 0L && cachedVersion <= base.getVersion()) {
+                    return fingerprint;
+                }
+            } catch (NumberFormatException ignored) {
+                // Fall through to fail-closed error below.
+            }
+        }
+        throw new DorisConnectorException("Delta Lake write metadata changed after binding; retry the statement");
+    }
+
     @Override
     public ConnectorSinkPlan planWrite(ConnectorSession session, ConnectorWriteHandle handle) {
         rejectBranch(handle.getBranchName());
         WriteOperation operation = handle.getWriteOperation();
         if (isRowChange(operation)) {
             return planRowChange(session, handle);
+        }
+        if (operation == WriteOperation.REWRITE) {
+            return planOptimizeWrite(session, handle);
         }
         if (operation != WriteOperation.INSERT && operation != WriteOperation.OVERWRITE) {
             throw new DorisConnectorException("Unsupported Delta Lake write operation: " + handle.getWriteOperation());
@@ -284,6 +345,49 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         transaction.beginWrite(base, binding, location, scope, table, storage,
                 DeltaLakeStatementScope.readFence(session, table, runtime),
                 () -> cache.invalidateTable(table.getDatabase(), table.getTable()));
+        return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
+    }
+
+    private ConnectorSinkPlan planOptimizeWrite(ConnectorSession session, ConnectorWriteHandle handle) {
+        DeltaLakeConnectorTransaction transaction = (DeltaLakeConnectorTransaction) session.getCurrentTransaction()
+                .orElseThrow(() -> new DorisConnectorException("Delta Lake OPTIMIZE requires a shared transaction"));
+        if (!transaction.isOptimize() || handle.isOverwrite()
+                || !handle.getStaticPartitionSpec().isEmpty()
+                || !handle.getStaticPartitionNullKeys().isEmpty()) {
+            throw new DorisConnectorException("Invalid Delta Lake OPTIMIZE write binding");
+        }
+        DeltaLakeTableHandle table = (DeltaLakeTableHandle) handle.getTableHandle();
+        Snapshot base = transaction.pinnedSnapshot();
+        verifyOptimizeBinding(table, base, handle.getBoundWriteMetadataIdentity());
+        DeltaKernelCompat.validateAppend(base, runtime.properties.getCatalogType());
+
+        long boundTrackingCols = handle.getBoundTargetColumns().stream()
+                .filter(ConnectorColumn::isReservedPassthrough).count();
+        long expectedTrackingCols = transaction.optimizeRowTracking() ? 2L : 0L;
+        if (boundTrackingCols != expectedTrackingCols) {
+            throw new DorisConnectorException("Delta Lake OPTIMIZE row tracking arity mismatch");
+        }
+
+        TDeltaLakeTableSink sink = new TDeltaLakeTableSink()
+                .setDbName(table.getDatabase())
+                .setTbName(table.getTable());
+        DeltaLakeWriteSchema binding = configureFiles(base, sink);
+        sink.setTargetFileSizeBytes(transaction.optimizeTargetFileSizeBytes());
+        if (transaction.optimizeRowTracking()) {
+            DeltaKernelCompat.configureRowTracking(base, sink);
+        }
+        var storage = runtime.execute(() -> runtime.writeStorage(table.reference()));
+        configureStorage(sink, base.getPath(), runtime.storageContext.getStorageContext(),
+                storage.backendProperties());
+        String groupId = null;
+        if (session.getStatementScope() != ConnectorStatementScope.NONE) {
+            Object rawGroupId = session.getStatementScope().computeIfAbsent(
+                    ConnectorRewriteGroup.REWRITE_GROUP_ID_SCOPE_KEY, () -> "");
+            if (rawGroupId instanceof String s && !s.isEmpty()) {
+                groupId = s;
+            }
+        }
+        transaction.registerOptimizeGroupExecution(groupId, session.getQueryId(), binding, storage);
         return new ConnectorSinkPlan(new TDataSink(TDataSinkType.DELTALAKE_TABLE_SINK).setDeltalakeTableSink(sink));
     }
 
@@ -408,7 +512,7 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
         };
     }
 
-    private static long targetFileSize(Snapshot snapshot) {
+    static long targetFileSize(Snapshot snapshot) {
         String value = snapshot.getTableProperties().get("delta.targetFileSize");
         if (value == null) {
             return 128L << 20;

@@ -30,6 +30,7 @@ import io.delta.kernel.engine.Engine;
 
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Set;
 
 /** Immutable statement coordinates; the in-memory snapshot avoids replay throughout planning. */
 final class DeltaLakeTableHandle implements ConnectorTableHandle {
@@ -46,6 +47,8 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     private final transient Snapshot snapshot;
     private final DeltaLakeCdfRange cdf;
     private final boolean timeTravel;
+    private final Set<String> rewriteFileScope;
+    private final boolean rewriteRowTracking;
 
     DeltaLakeTableHandle(String database, String table, Snapshot snapshot) {
         this(database, table, DeltaLakeTableReference.filesystem(snapshot.getPath()), snapshot);
@@ -53,12 +56,19 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
 
     DeltaLakeTableHandle(String database, String table, DeltaLakeTableReference reference, Snapshot snapshot) {
         this(database, table, reference, DeltaKernelCompat.tableId(snapshot), DeltaKernelCompat.tableId(snapshot),
-                snapshot.getVersion(), snapshot, DeltaLakeTableKind.DATA, null, false);
+                snapshot.getVersion(), snapshot, DeltaLakeTableKind.DATA, null, false, null, false);
     }
 
     private DeltaLakeTableHandle(String database, String table, DeltaLakeTableReference reference, String tableId,
             String snapshotTableId, long version, Snapshot snapshot, DeltaLakeTableKind kind, DeltaLakeCdfRange cdf,
             boolean timeTravel) {
+        this(database, table, reference, tableId, snapshotTableId, version, snapshot, kind, cdf, timeTravel,
+                null, false);
+    }
+
+    private DeltaLakeTableHandle(String database, String table, DeltaLakeTableReference reference, String tableId,
+            String snapshotTableId, long version, Snapshot snapshot, DeltaLakeTableKind kind, DeltaLakeCdfRange cdf,
+            boolean timeTravel, Set<String> rewriteFileScope, boolean rewriteRowTracking) {
         this.snapshotTableId = snapshotTableId;
         this.cdf = cdf;
         this.timeTravel = timeTravel;
@@ -69,6 +79,9 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
         this.version = version;
         this.snapshot = snapshot;
         this.kind = kind;
+        this.rewriteFileScope = rewriteFileScope == null || rewriteFileScope.isEmpty()
+                ? null : Set.copyOf(rewriteFileScope);
+        this.rewriteRowTracking = rewriteRowTracking;
     }
 
     // Queued statistics work retains coordinates, not a potentially large cached snapshot.
@@ -113,7 +126,26 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
             return this;
         }
         return new DeltaLakeTableHandle(database, table, reference, tableId, getSnapshotTableId(), version,
-                snapshot, kind, cdf, explicit);
+                snapshot, kind, cdf, explicit, rewriteFileScope, rewriteRowTracking);
+    }
+
+    DeltaLakeTableHandle withRewriteScope(Snapshot pinned, Set<String> rawDataFilePaths, boolean trackRows) {
+        verifyId(tableId, DeltaKernelCompat.tableId(pinned));
+        DeltaKernelCompat.prepareForConcurrentReads(pinned);
+        return new DeltaLakeTableHandle(database, table, reference, tableId, DeltaKernelCompat.tableId(pinned),
+                pinned.getVersion(), pinned, kind, cdf, timeTravel, rawDataFilePaths, trackRows);
+    }
+
+    boolean hasRewriteScope() {
+        return rewriteFileScope != null && !rewriteFileScope.isEmpty();
+    }
+
+    Set<String> rewriteFileScope() {
+        return rewriteFileScope == null ? Set.of() : rewriteFileScope;
+    }
+
+    boolean rewriteRowTracking() {
+        return rewriteRowTracking;
     }
 
     DeltaLakeTableKind kind() {
@@ -205,7 +237,7 @@ final class DeltaLakeTableHandle implements ConnectorTableHandle {
     private DeltaLakeTableHandle wrap(Snapshot pinned) {
         DeltaKernelCompat.prepareForConcurrentReads(pinned);
         return new DeltaLakeTableHandle(database, table, reference, tableId, DeltaKernelCompat.tableId(pinned),
-                pinned.getVersion(), pinned, kind, null, timeTravel);
+                pinned.getVersion(), pinned, kind, null, timeTravel, rewriteFileScope, rewriteRowTracking);
     }
 
     DeltaLakeTableHandle withSnapshot(Snapshot pinned) {

@@ -46,6 +46,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -202,11 +203,15 @@ public class ConnectorRewriteDriver {
             throw new UserException(e.getMessage(), e);
         }
         if (groups == null || groups.isEmpty()) {
-            // Nothing to rewrite: skip the transaction entirely and let the connector render its all-zero
-            // row (legacy parity). There is no transaction on this path, which is why buildRewriteResult
-            // must render locally.
-            return procedureOps.buildRewriteResult(procedureName,
-                    new ConnectorRewriteStatistics(0, 0, 0L, 0));
+            // Nothing to rewrite (or dry-run preview): skip the transaction entirely and let the connector
+            // render its result locally.
+            ConnectorRewriteStatistics zeroStats = new ConnectorRewriteStatistics(0, 0, 0L, 0);
+            Optional<ConnectorProcedureResult> sessionResult = procedureOps.buildSessionRewriteResult(
+                    session, tableHandle, procedureName, zeroStats, null);
+            if (sessionResult != null && sessionResult.isPresent()) {
+                return sessionResult.get();
+            }
+            return procedureOps.buildRewriteResult(procedureName, zeroStats);
         }
 
         // STEP 1: open ONE shared connector transaction for all groups.
@@ -287,8 +292,14 @@ public class ConnectorRewriteDriver {
         int removedDeleteFilesCount = groups.stream().mapToInt(ConnectorRewriteGroup::getDeleteFileCount).sum();
 
         // The connector names and types its own result columns; the engine only reports what it ran.
-        return procedureOps.buildRewriteResult(procedureName, new ConnectorRewriteStatistics(
-                rewrittenDataFilesCount, addedDataFilesCount, rewrittenBytesCount, removedDeleteFilesCount));
+        ConnectorRewriteStatistics statistics = new ConnectorRewriteStatistics(
+                rewrittenDataFilesCount, addedDataFilesCount, rewrittenBytesCount, removedDeleteFilesCount);
+        Optional<ConnectorProcedureResult> sessionResult = procedureOps.buildSessionRewriteResult(
+                session, tableHandle, procedureName, statistics, rewriteTx);
+        if (sessionResult != null && sessionResult.isPresent()) {
+            return sessionResult.get();
+        }
+        return procedureOps.buildRewriteResult(procedureName, statistics);
     }
 
     /**

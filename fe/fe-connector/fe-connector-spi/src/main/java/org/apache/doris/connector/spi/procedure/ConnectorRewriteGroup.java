@@ -35,10 +35,14 @@ import java.util.Set;
  */
 public class ConnectorRewriteGroup {
 
+    public static final String REWRITE_GROUP_ID_SCOPE_KEY = "doris.rewrite.group_id";
+
     private final Set<String> dataFilePaths;
     private final int dataFileCount;
     private final long totalSizeBytes;
     private final int deleteFileCount;
+    private final String groupId;
+    private final boolean includeSyntheticPassthrough;
 
     /**
      * @param dataFilePaths  the RAW file paths of this group's data files (what the connector scan matches a
@@ -50,11 +54,21 @@ public class ConnectorRewriteGroup {
      */
     public ConnectorRewriteGroup(Set<String> dataFilePaths, int dataFileCount, long totalSizeBytes,
             int deleteFileCount) {
+        this(dataFilePaths, dataFileCount, totalSizeBytes, deleteFileCount, null, false);
+    }
+
+    /**
+     * Builds a rewrite group with optional per-group identity and request-scoped synthetic passthrough lineage.
+     */
+    public ConnectorRewriteGroup(Set<String> dataFilePaths, int dataFileCount, long totalSizeBytes,
+            int deleteFileCount, String groupId, boolean includeSyntheticPassthrough) {
         this.dataFilePaths = Collections.unmodifiableSet(
                 Objects.requireNonNull(dataFilePaths, "dataFilePaths is null"));
         this.dataFileCount = dataFileCount;
         this.totalSizeBytes = totalSizeBytes;
         this.deleteFileCount = deleteFileCount;
+        this.groupId = groupId;
+        this.includeSyntheticPassthrough = includeSyntheticPassthrough;
     }
 
     /** The raw data-file paths in this group, used to scope the per-group rewrite scan. */
@@ -75,6 +89,16 @@ public class ConnectorRewriteGroup {
     /** The number of delete files attached to this group. */
     public int getDeleteFileCount() {
         return deleteFileCount;
+    }
+
+    /** Optional connector-assigned identifier for this group, or {@code null}. */
+    public String getGroupId() {
+        return groupId;
+    }
+
+    /** Whether this rewrite group projects request-scoped synthetic reserved-passthrough lineage columns. */
+    public boolean isIncludeSyntheticPassthrough() {
+        return includeSyntheticPassthrough;
     }
 
     @Override

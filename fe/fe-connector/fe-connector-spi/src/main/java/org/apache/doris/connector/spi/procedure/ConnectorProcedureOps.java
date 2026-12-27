@@ -19,10 +19,12 @@ package org.apache.doris.connector.spi.procedure;
 
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.RewriteCapableTransaction;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 
 /**
  * Executes a connector's table procedures for {@code ALTER TABLE t EXECUTE <proc>(args)}.
@@ -128,6 +130,20 @@ public interface ConnectorProcedureOps {
         throw new UnsupportedOperationException(
                 "buildRewriteResult is only implemented for DISTRIBUTED procedures; '" + procedureName
                         + "' is not one");
+    }
+
+    /**
+     * Optional session- and transaction-aware rendering hook for {@link ProcedureExecutionMode#DISTRIBUTED}
+     * procedures that report richer metrics or dry-run previews (for example Delta {@code OPTIMIZE}).
+     * Returning {@link Optional#empty()} falls back to {@link #buildRewriteResult(String, ConnectorRewriteStatistics)}.
+     */
+    default Optional<ConnectorProcedureResult> buildSessionRewriteResult(
+            ConnectorSession session,
+            ConnectorTableHandle table,
+            String procedureName,
+            ConnectorRewriteStatistics statistics,
+            RewriteCapableTransaction transaction) {
+        return Optional.empty();
     }
 
     /**

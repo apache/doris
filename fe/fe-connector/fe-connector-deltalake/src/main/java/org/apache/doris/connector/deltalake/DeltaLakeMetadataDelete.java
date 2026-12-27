@@ -126,6 +126,69 @@ final class DeltaLakeMetadataDelete {
         return test.apply(new File(partitions, null, -1, -1)).yes;
     }
 
+    static void verifyPartitionOnlyPredicate(Snapshot snapshot, ConnectorExpression predicate) {
+        Set<String> partitionNames = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        partitionNames.addAll(snapshot.getPartitionColumnNames());
+        verifyPartitionOnlyNode(partitionNames, predicate);
+    }
+
+    private static void verifyPartitionOnlyNode(Set<String> partitionNames, ConnectorExpression expr) {
+        if (expr instanceof ConnectorColumnRef ref) {
+            if (!partitionNames.contains(ref.getColumnName())) {
+                throw new DorisConnectorException(
+                        "Delta OPTIMIZE WHERE predicate can only reference partition columns: "
+                                + ref.getColumnName());
+            }
+            return;
+        }
+        if (expr instanceof ConnectorLiteral) {
+            return;
+        }
+        if (expr instanceof ConnectorAnd || expr instanceof ConnectorOr) {
+            for (ConnectorExpression child : expr.getChildren()) {
+                verifyPartitionOnlyNode(partitionNames, child);
+            }
+            return;
+        }
+        if (expr instanceof ConnectorNot not) {
+            verifyPartitionOnlyNode(partitionNames, not.getOperand());
+            return;
+        }
+        if (expr instanceof ConnectorIsNull check) {
+            verifyPartitionOnlyNode(partitionNames, check.getOperand());
+            return;
+        }
+        if (expr instanceof ConnectorComparison cmp) {
+            verifyPartitionOnlyNode(partitionNames, cmp.getLeft());
+            verifyPartitionOnlyNode(partitionNames, cmp.getRight());
+            return;
+        }
+        if (expr instanceof ConnectorIn in && !in.getInList().isEmpty()) {
+            verifyPartitionOnlyNode(partitionNames, in.getValue());
+            for (ConnectorExpression item : in.getInList()) {
+                verifyPartitionOnlyNode(partitionNames, item);
+            }
+            return;
+        }
+        if (expr instanceof ConnectorBetween between) {
+            verifyPartitionOnlyNode(partitionNames, between.getValue());
+            verifyPartitionOnlyNode(partitionNames, between.getLower());
+            verifyPartitionOnlyNode(partitionNames, between.getUpper());
+            return;
+        }
+        throw new DorisConnectorException(
+                "Delta OPTIMIZE WHERE predicate contains an unsupported partition expression: " + expr);
+    }
+
+    boolean matchesPartitionStrictly(Map<String, String> partitions) {
+        Truth result = test.apply(new File(partitions, null, 1, 1));
+        if (result.yes && (result.no || result.nil)) {
+            throw new DorisConnectorException(
+                    "Delta OPTIMIZE WHERE predicate cannot be evaluated deterministically on partition columns");
+        }
+        return result.yes;
+    }
+
     // For predicate tests without a backing Parquet file.
     OptionalLong deletedRows(Map<String, String> partitions, String statsJson, long deleted) {
         return deletedRows(partitions, statsJson, deleted, () -> {

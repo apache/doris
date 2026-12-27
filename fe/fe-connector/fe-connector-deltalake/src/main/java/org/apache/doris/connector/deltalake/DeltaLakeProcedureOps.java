@@ -22,15 +22,20 @@ import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.RewriteCapableTransaction;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteStatistics;
+import org.apache.doris.connector.spi.procedure.ProcedureExecutionMode;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
 
@@ -55,6 +60,74 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
     }
 
     @Override
+    public ProcedureExecutionMode getExecutionMode(String procedureName) {
+        if (procedureName != null && "optimize".equalsIgnoreCase(procedureName)) {
+            return ProcedureExecutionMode.DISTRIBUTED;
+        }
+        return ProcedureExecutionMode.SINGLE_CALL;
+    }
+
+    @Override
+    public List<ConnectorRewriteGroup> planRewrite(ConnectorSession session, ConnectorTableHandle handle,
+            String procedureName, Map<String, String> arguments, ConnectorPredicate whereCondition,
+            List<String> partitionNames) {
+        if (procedureName == null || !"optimize".equalsIgnoreCase(procedureName)) {
+            throw new DorisConnectorException("Delta DISTRIBUTED planning is only supported for optimize, got: "
+                    + procedureName);
+        }
+        if (!(handle instanceof DeltaLakeTableHandle table) || table.kind() != DeltaLakeTableKind.DATA) {
+            throw new DorisConnectorException("Delta Lake maintenance requires a data table, not a system table");
+        }
+        if (partitionNames != null && !partitionNames.isEmpty()) {
+            throw new DorisConnectorException("Delta " + procedureName + " does not support PARTITION");
+        }
+        DeltaOptimizePlanner.OptimizeRequest request = DeltaOptimizePlanner.parseRequest(
+                arguments == null ? Map.of() : arguments);
+        return runtime.execute(() -> DeltaOptimizePlanner.plan(
+                session, runtime, properties, table, request, whereCondition));
+    }
+
+    @Override
+    public Optional<ConnectorProcedureResult> buildSessionRewriteResult(ConnectorSession session,
+            ConnectorTableHandle table, String procedureName, ConnectorRewriteStatistics statistics,
+            RewriteCapableTransaction transaction) {
+        if (procedureName == null || !"optimize".equalsIgnoreCase(procedureName)) {
+            throw new DorisConnectorException("Delta DISTRIBUTED result rendering is only supported for optimize, got: "
+                    + procedureName);
+        }
+        if (transaction instanceof DeltaLakeConnectorTransaction deltaTx) {
+            Optional<DeltaOptimizePlanner.OptimizeMetrics> committed = deltaTx.optimizeMetrics();
+            if (committed.isPresent()) {
+                return Optional.of(committed.get().toResult());
+            }
+        }
+        Optional<ConnectorProcedureResult> stashed = DeltaOptimizePlanner.consumeStashedResult(session);
+        if (stashed.isPresent()) {
+            return stashed;
+        }
+        String fallbackPath = table instanceof DeltaLakeTableHandle delta ? delta.getPath() : "";
+        return Optional.of(DeltaOptimizePlanner.OptimizeMetrics.zero(fallbackPath).toResult());
+    }
+
+    @Override
+    public ConnectorProcedureResult buildRewriteResult(String procedureName, ConnectorRewriteStatistics statistics) {
+        if (procedureName == null || !"optimize".equalsIgnoreCase(procedureName)) {
+            throw new DorisConnectorException("Delta DISTRIBUTED result rendering is only supported for optimize, got: "
+                    + procedureName);
+        }
+        return new DeltaOptimizePlanner.OptimizeMetrics(
+                "",
+                statistics.getAddedDataFileCount(),
+                statistics.getDataFileCount(),
+                0L,
+                statistics.getTotalSizeBytes(),
+                0L,
+                0L,
+                statistics.getDeleteFileCount(),
+                0L).toResult();
+    }
+
+    @Override
     public ConnectorProcedureResult execute(ConnectorSession session, ConnectorTableHandle handle, String name,
             Map<String, String> arguments, ConnectorPredicate where, List<String> partitions) {
         String procedure = name.toLowerCase(Locale.ROOT);
@@ -76,16 +149,7 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
             VacuumRequest request = vacuumRequest(arguments);
             return runtime.execute(() -> DeltaVacuumAction.execute(runtime, properties, table, request));
         }
-        if (!arguments.isEmpty()) {
-            throw new DorisConnectorException("Unsupported Delta " + name + " arguments: " + arguments.keySet());
-        }
-        return runtime.execute(() -> {
-            boolean managed = table.reference().managed;
-            boolean protocolManaged = DeltaKernelCompat.tableFeatures(table.snapshot(runtime))
-                    .contains("catalogManaged");
-            checkMaintenance(procedure, properties, managed, protocolManaged);
-            throw new DorisConnectorException("Delta " + procedure + " is not implemented yet");
-        });
+        throw new DorisConnectorException("Delta " + procedure + " must be dispatched via DISTRIBUTED rewrite driver");
     }
 
     enum VacuumMode {

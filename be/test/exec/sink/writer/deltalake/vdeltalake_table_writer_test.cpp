@@ -836,4 +836,59 @@ TEST_F(VDeltaLakeTableWriterTest, OuterCancellationAfterEosDeletesAllFiles) {
     EXPECT_FALSE(fs::exists(physical(files[0])));
 }
 
+TEST_F(VDeltaLakeTableWriterTest,
+       OptimizeRewriteMaterializesHiddenRowTrackingColumnsAndExcludesStats) {
+    auto target = sink(true, false);
+    target.deltalake_table_sink.__set_materialized_row_id_column_name("_row-id-col-uuid");
+    target.deltalake_table_sink.__set_materialized_row_commit_version_column_name(
+            "_row-commit-version-col-uuid");
+
+    DataTypes tracked_types = types;
+    tracked_types.push_back(make_nullable(std::make_shared<DataTypeInt64>()));
+    tracked_types.push_back(make_nullable(std::make_shared<DataTypeInt64>()));
+    auto tracked_exprs = MockSlotRef::create_mock_contexts(tracked_types);
+
+    VDeltaLakeTableWriter writer(target, tracked_exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+
+    auto block = input({"p1", "p1"});
+    auto row_ids = ColumnInt64::create();
+    row_ids->insert_value(107);
+    row_ids->insert_value(205);
+    auto row_vers = ColumnInt64::create();
+    row_vers->insert_value(3);
+    row_vers->insert_value(9);
+    block.insert({make_nullable(std::move(row_ids)), tracked_types[2], "__DORIS_DELTA_ROW_ID__"});
+    block.insert({make_nullable(std::move(row_vers)), tracked_types[3],
+                  "__DORIS_DELTA_ROW_COMMIT_VERSION__"});
+
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+
+    const auto files = commits();
+    ASSERT_EQ(1, files.size());
+    EXPECT_EQ(2, files[0].row_count);
+    EXPECT_EQ(0, files[0].column_stats.null_counts.count("_row-id-col-uuid"));
+    EXPECT_EQ(0, files[0].column_stats.null_counts.count("_row-commit-version-col-uuid"));
+
+    auto source = arrow::io::ReadableFile::Open(physical(files[0]).string());
+    ASSERT_TRUE(source.ok()) << source.status();
+    auto reader = ::parquet::arrow::OpenFile(*source, arrow::default_memory_pool());
+    ASSERT_TRUE(reader.ok()) << reader.status();
+    auto table_res = (*reader)->ReadTable();
+    ASSERT_TRUE(table_res.ok()) << table_res.status();
+    ASSERT_EQ(3, (*table_res)->num_columns());
+    EXPECT_EQ("k", (*table_res)->schema()->field(0)->name());
+    EXPECT_EQ("_row-id-col-uuid", (*table_res)->schema()->field(1)->name());
+    EXPECT_EQ("_row-commit-version-col-uuid", (*table_res)->schema()->field(2)->name());
+    const auto& ids_chunk =
+            static_cast<const arrow::Int64Array&>(*(*table_res)->column(1)->chunk(0));
+    const auto& vers_chunk =
+            static_cast<const arrow::Int64Array&>(*(*table_res)->column(2)->chunk(0));
+    EXPECT_EQ(107, ids_chunk.Value(0));
+    EXPECT_EQ(205, ids_chunk.Value(1));
+    EXPECT_EQ(3, vers_chunk.Value(0));
+    EXPECT_EQ(9, vers_chunk.Value(1));
+}
+
 } // namespace doris

@@ -51,6 +51,7 @@ import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -80,6 +81,11 @@ final class DeltaLakeSchemaBuilder {
     }
 
     static ConnectorTableSchema build(String table, Snapshot snapshot, DeltaLakeCatalogProperties properties) {
+        return build(table, snapshot, properties, null);
+    }
+
+    static ConnectorTableSchema build(String table, Snapshot snapshot, DeltaLakeCatalogProperties properties,
+            String writeMetadataIdentity) {
         DeltaLakePartitionValues.fields(snapshot);
         List<ConnectorColumn> columns = columns(snapshot, properties.isMapTimestampTz(), properties.isMapVarbinary());
         Map<String, String> tableProperties = new TreeMap<>();
@@ -100,7 +106,8 @@ final class DeltaLakeSchemaBuilder {
                         .collect(Collectors.joining(","))));
         DeltaLakePartitionValues.partitionKeysCsv(snapshot.getPartitionColumnNames())
                 .ifPresent(keys -> tableProperties.put(ConnectorTableSchema.PARTITION_COLUMNS_KEY, keys));
-        return new ConnectorTableSchema(table, columns, "deltalake", tableProperties);
+        return new ConnectorTableSchema(table, columns, "deltalake", tableProperties,
+                Collections.emptySet(), writeMetadataIdentity);
     }
 
     static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary) {

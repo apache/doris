@@ -132,6 +132,8 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
             StatementContext stmtCtx = taskConnectContext.getStatementContext();
             stmtCtx.setRewriteSourceFilePaths(new ArrayList<>(group.getDataFilePaths()));
             stmtCtx.setRewriteSharedTransaction(sharedTransaction);
+            stmtCtx.setRewriteGroupId(group.getGroupId());
+            stmtCtx.setRewriteIncludeSyntheticPassthrough(group.isIncludeSyntheticPassthrough());
 
             // Step 2: Build the INSERT-SELECT plan (rewrite-tagged connector sink) for this group.
             RewriteTableCommand taskLogicalPlan = buildRewriteLogicalPlan();

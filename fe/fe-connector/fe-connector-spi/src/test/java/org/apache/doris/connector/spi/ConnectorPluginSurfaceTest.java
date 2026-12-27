@@ -89,8 +89,8 @@ public class ConnectorPluginSurfaceTest {
             version.load(in);
         }
         // Majors through 55 on master describe different interfaces. This branch adds
-        // maintenance procedure empty-result support.
-        Assertions.assertEquals("56.0", version.getProperty("api.version"));
+        // maintenance procedure and rewrite group support.
+        Assertions.assertEquals("57.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
