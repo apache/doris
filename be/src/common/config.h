@@ -1154,6 +1154,9 @@ DECLARE_mString(kafka_debug);
 // Change this size to 0 to fix it temporarily.
 DECLARE_mInt32(routine_load_consumer_pool_size);
 
+// A Kafka share job pauses when a record in a failed batch reaches this many deliveries.
+DECLARE_mInt32(routine_load_share_max_failed_deliveries);
+
 // the timeout of condition variable wait in blocking_get and blocking_put
 DECLARE_mInt32(blocking_queue_cv_wait_timeout_ms);
 
