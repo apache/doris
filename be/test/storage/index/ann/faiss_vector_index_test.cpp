@@ -59,6 +59,70 @@ using namespace doris::segment_v2;
 
 namespace doris {
 
+TEST_F(VectorSearchTest, HnswRowScorerMatchesDecodedVector) {
+    using Quantizer = FaissBuildParameter::Quantizer;
+    using Metric = FaissBuildParameter::MetricType;
+    for (auto quantizer : {Quantizer::FLAT, Quantizer::SQ8, Quantizer::SQ4, Quantizer::PQ}) {
+        for (auto metric : {Metric::L2, Metric::IP}) {
+            SCOPED_TRACE(static_cast<int>(quantizer));
+            SCOPED_TRACE(static_cast<int>(metric));
+            FaissBuildParameter build;
+            build.dim = 4;
+            build.max_degree = 4;
+            build.ef_construction = 8;
+            build.quantizer = quantizer;
+            build.metric_type = metric;
+            build.pq_m = 2;
+            build.pq_nbits = 2;
+            FaissVectorIndex index;
+            index.build(build);
+            std::vector<float> vectors;
+            constexpr int rows = 400;
+            for (int i = 0; i < rows; ++i) {
+                vectors.insert(vectors.end(), {static_cast<float>(i % 7), static_cast<float>(i % 5),
+                                               static_cast<float>(i % 13), 1.0f});
+            }
+            ASSERT_TRUE(index.train(rows, vectors.data()).ok());
+            // SQ4 exercises sparse segment labels (empty arrays at even row IDs).
+            const bool sparse = quantizer == Quantizer::SQ4;
+            // add_with_ids wraps this index in an IDMap. Reconstruct using dense IDs.
+            const auto* hnsw = index._index.get();
+            if (sparse) {
+                std::vector<Int64> labels(rows);
+                for (int i = 0; i < rows; ++i) {
+                    labels[i] = 2 * i + 1;
+                }
+                ASSERT_TRUE(index.add_with_ids(rows, vectors.data(), labels.data()).ok());
+            } else {
+                ASSERT_TRUE(index.add(rows, vectors.data()).ok());
+            }
+            const float query[] = {1, 2, 3, 4};
+            auto scorer = index.create_hnsw_row_scorer(query);
+            if (quantizer == Quantizer::FLAT) {
+                EXPECT_EQ(scorer, nullptr);
+                continue;
+            }
+            ASSERT_NE(scorer, nullptr);
+            if (sparse) {
+                EXPECT_FALSE(scorer->score(0).has_value());
+                EXPECT_FALSE(scorer->score(102).has_value());
+            }
+            for (uint32_t id : {399U, 0U, 51U}) {
+                float decoded[4];
+                hnsw->reconstruct(id, decoded);
+                float expected = 0;
+                for (int j = 0; j < 4; ++j) {
+                    float delta = decoded[j] - query[j];
+                    expected += metric == Metric::L2 ? delta * delta : decoded[j] * query[j];
+                }
+                auto score = scorer->score(sparse ? 2 * id + 1 : id);
+                ASSERT_TRUE(score.has_value());
+                EXPECT_NEAR(metric == Metric::L2 ? std::sqrt(expected) : expected, *score, 1e-4);
+            }
+        }
+    }
+}
+
 // Verify native IVF labels and HNSW IDMap through serialization and query-time filtering.
 TEST_F(VectorSearchTest, SparseLabelsSurviveReloadAndDeleteBitmapFiltering) {
     test::set_config(config::enable_ann_index_empty_array, false);

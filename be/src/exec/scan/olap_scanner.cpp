@@ -1172,6 +1172,7 @@ void OlapScanner::_collect_profile_before_close() {
     COUNTER_UPDATE(local_state->_ann_fallback_brute_force_cnt, stats.ann_fall_back_brute_force_cnt);
     COUNTER_UPDATE(local_state->_ann_topn_fallback_by_small_candidate_cnt,
                    stats.ann_topn_fallback_by_small_candidate_cnt);
+    COUNTER_UPDATE(local_state->_ann_loaded_index_scan_rows, stats.ann_loaded_index_scan_rows);
     COUNTER_UPDATE(local_state->_ann_topn_fallback_small_candidate_rows,
                    stats.ann_topn_fallback_small_candidate_rows);
     COUNTER_UPDATE(local_state->_ann_range_fallback_by_small_candidate_cnt,

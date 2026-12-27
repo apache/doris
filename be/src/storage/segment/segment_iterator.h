@@ -68,6 +68,7 @@ namespace segment_v2 {
 class ColumnIterator;
 class RowRanges;
 class IndexIterator;
+class AnnRowScorer;
 
 class SegmentIterator : public RowwiseIterator {
 public:
@@ -191,7 +192,6 @@ private:
     Status _emit_count_shortcut_batch(Block* block);
 
     bool _column_has_fulltext_index(int32_t cid);
-    bool _column_has_ann_index(int32_t cid);
     bool _downgrade_without_index(Status res, bool need_remaining = false);
     inline bool _inverted_index_not_support_pred_type(const PredicateType& type);
 
@@ -492,6 +492,7 @@ private:
     ScoreRuntimeSPtr _score_runtime;
 
     std::shared_ptr<segment_v2::AnnTopNRuntime> _ann_topn_runtime;
+    std::unique_ptr<AnnRowScorer> _ann_row_scorer;
 
     // cid to virtual column expr
     std::map<ColumnId, VExprContextSPtr> _virtual_column_exprs;

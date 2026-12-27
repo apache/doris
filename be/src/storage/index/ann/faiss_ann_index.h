@@ -184,6 +184,8 @@ public:
 
     ~FaissVectorIndex();
 
+    std::unique_ptr<AnnRowScorer> create_hnsw_row_scorer(const float* query) const;
+
     /**
      * @brief Trains the index with the provided data.
      *

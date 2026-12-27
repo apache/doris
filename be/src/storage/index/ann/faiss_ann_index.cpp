@@ -51,6 +51,7 @@
 #include "faiss/IndexIVFPQ.h"
 #include "faiss/IndexScalarQuantizer.h"
 #include "faiss/MetricType.h"
+#include "faiss/impl/DistanceComputer.h"
 #include "faiss/impl/FaissException.h"
 #include "faiss/impl/IDSelector.h"
 #include "faiss/impl/io.h"
@@ -553,6 +554,50 @@ doris::Status FaissVectorIndex::add_with_ids(Int64 n, const float* vec, const In
         return Status::RuntimeError("exception occurred during adding ANN rowids: {}", e.what());
     }
     return Status::OK();
+}
+
+namespace {
+class HnswRowScorer final : public AnnRowScorer {
+public:
+    HnswRowScorer(const faiss::Index& index, const faiss::IndexIDMap* mapped, const float* query,
+                  bool l2)
+            : _mapped(mapped), _distance(index.get_distance_computer()), _l2(l2) {
+        _distance->set_query(query);
+    }
+
+    std::optional<float> score(uint32_t row_id) override {
+        faiss::idx_t id = row_id;
+        if (_mapped) {
+            // The segment writer appends non-empty vectors in ascending row order.
+            const auto& ids = _mapped->id_map;
+            auto it = std::ranges::lower_bound(ids, id);
+            if (it == ids.end() || *it != id) {
+                return std::nullopt;
+            }
+            id = it - ids.begin();
+        }
+        float value = (*_distance)(id);
+        return _l2 ? std::sqrt(value) : value;
+    }
+
+private:
+    const faiss::IndexIDMap* _mapped;
+    std::unique_ptr<faiss::DistanceComputer> _distance;
+    bool _l2;
+};
+} // namespace
+
+std::unique_ptr<AnnRowScorer> FaissVectorIndex::create_hnsw_row_scorer(const float* query) const {
+    DCHECK(_index_type == AnnIndexType::HNSW);
+    const auto* mapped = dynamic_cast<const faiss::IndexIDMap*>(_index.get());
+    const auto* index = mapped ? mapped->index : _index.get();
+    // Check the loaded object. Build parameters are not populated on deserialization.
+    // Doris builds HNSWSQ for SQ4/SQ8. Flat keeps the original array scan.
+    if (!dynamic_cast<const faiss::IndexHNSWSQ*>(index) &&
+        !dynamic_cast<const faiss::IndexHNSWPQ*>(index)) {
+        return nullptr;
+    }
+    return std::make_unique<HnswRowScorer>(*index, mapped, query, _metric == AnnIndexMetric::L2);
 }
 
 Int64 FaissVectorIndex::get_num_rows_in_index() const {

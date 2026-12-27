@@ -35,6 +35,7 @@
 
 #pragma once
 
+#include <optional>
 #include <roaring/roaring.hh>
 
 #include "common/status.h"
@@ -51,6 +52,14 @@ struct IndexSearchParameters;
 struct IndexSearchResult;
 
 enum class AnnIndexMetric { L2, IP, UNKNOWN };
+
+// Query-local distance state borrowing the loaded index and query vector.
+// Rows omitted from the index (empty arrays) have a NULL distance.
+class AnnRowScorer {
+public:
+    virtual ~AnnRowScorer() = default;
+    virtual std::optional<float> score(uint32_t row_id) = 0;
+};
 
 std::string metric_to_string(AnnIndexMetric metric);
 
