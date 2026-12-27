@@ -69,12 +69,14 @@ abstract class IvmAggArrayProcessor extends IvmAggFunctionProcessor {
      */
     protected void validateSupportedElementType(AggregateFunction function) {
         DataType elemType = function.child(0).getDataType();
-        if (!ArrayExceptAll.supportsElementType(elemType) || elemType.isNullType()) {
+        if (!ArrayExceptAll.supportsElementType(elemType)
+                || elemType.isNullType()
+                || elemType.isTimeType()
+                || !elemType.equals(elemType.conversion())) {
             throw new IvmException(IvmFailureReason.AGG_UNSUPPORTED,
                     "IVM: " + function.getName().toUpperCase(Locale.ROOT)
                             + " over element type " + elemType.toSql()
-                            + " is not incrementally maintainable (array_except_all does not support"
-                            + " this element type), create the MV with a COMPLETE refresh instead: "
+                            + " is not incrementally maintainable, create the MV with a COMPLETE refresh instead: "
                             + function.toSql());
         }
     }
