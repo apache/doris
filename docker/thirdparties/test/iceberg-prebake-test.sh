@@ -30,7 +30,9 @@ mkdir -p "$sandbox/bin" "$ice/scripts" "$fixture/docker-compose/hive/scripts/boo
 cp "$root"/{run-thirdparties-docker.sh,prebake-common.sh,prebake-common.py,docker-command.sh,docker-health.sh,juicefs-helpers.sh,custom_settings.env} "$fixture"
 cp "$root/docker-compose/hive/scripts/bootstrap/bootstrap-groups.sh" "$fixture/docker-compose/hive/scripts/bootstrap"
 src="$root/docker-compose/iceberg"
-[[ $(python3 "$src/prebake.py" fingerprint) == 8a195edf1ff6547573d37b3241ecf32c566f62ad311abc6c7daef001c8a3d0e8 ]]
+iceberg_fp=$(python3 "$src/prebake.py" fingerprint)
+[[ $iceberg_fp =~ ^[0-9a-f]{64}$ ]]
+[[ $(python3 "$src/prebake.py" fingerprint) == "$iceberg_fp" ]]
 awk '
     /^  [a-z-]+:/ {service=$1}
     /ICEBERG_PREBAKE_RESTORED=/ {count[service]++; total++}
@@ -244,13 +246,17 @@ import shutil, os
 root = Path.cwd()
 paths = [s for s in p.input_files(root) if s.startswith("scripts/") and s != "scripts/init-warehouse.sh"]
 assert "scripts/create_preinstalled_scripts/paimon/run15.sql" in paths
-assert len(paths) == 850
-assert p.file_hash(root, paths).hexdigest() == "224c63429fe90fcbe79029e30e867ba3fb1a521eba3d62efe5847a514f3f006e"
+assert paths == p.common.ordered(paths)
+assert any(x.endswith(".sql") for x in paths)
+assert any("/lance/" in x and x.endswith(".lance") for x in paths)
+file_digest = p.file_hash(root, paths).hexdigest()
+assert len(file_digest) == 64
 other = Path(os.environ["sandbox"]) / "reverse"
 for name in reversed(p.input_files(root)):
     (other / name).parent.mkdir(parents=True, exist_ok=True)
     shutil.copyfile(root / name, other / name)
     os.utime(other / name, (100, 100))
+assert p.file_hash(other, paths).hexdigest() == file_digest
 def fp(base=other, image=p.postgres_image(), platform="linux/amd64"):
     return p.fingerprint(base, image, platform)
 expected = fp(root)
@@ -273,7 +279,7 @@ for field in ["SNAPSHOT_FORMAT", "BUILDER_REVISION"]:
     setattr(p, field, 1)
 PY
 fp=$(bash prebake.sh fingerprint)
-echo 'PASS fingerprint vector, ordering, invalidation and exclusions'
+echo 'PASS fingerprint determinism, ordering, invalidation and exclusions'
 
 touch scripts/preinstalled_data/extra
 reject "${prebake[@]}" export

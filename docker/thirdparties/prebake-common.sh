@@ -128,7 +128,7 @@ copy_snapshot() {
 mount_snapshot() {
     local rc
     snapshot_mount=(--mount "type=image,source=$image,target=/snapshot,readonly")
-    if docker run --rm --network none "${snapshot_mount[@]}" alpine:3.20 \
+    if docker_run_ephemeral --network none "${snapshot_mount[@]}" alpine:3.20 \
         cat /snapshot/manifest.json >"$work/manifest.json"; then
         echo "Snapshot transport: image"
     else
