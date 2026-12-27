@@ -159,7 +159,7 @@ TEST(VCSVTransformerTest, EmptyBlockWritesNoBytes) {
     ASSERT_TRUE(transformer.close().ok());
 }
 
-TEST(VCSVTransformerTest, QuotesNullableNullAndConstantWithCustomSeparators) {
+TEST(VCSVTransformerTest, DistinguishesNullFromQuotedNullMarker) {
     RuntimeState state;
     CSVTestFileWriter file_writer;
     auto nullable_string_type =
@@ -170,7 +170,7 @@ TEST(VCSVTransformerTest, QuotesNullableNullAndConstantWithCustomSeparators) {
                                 true);
 
     auto nested = ColumnString::create();
-    nested->insert_data("value", 5);
+    nested->insert_data("\\N", 2);
     nested->insert_default();
     auto null_map = ColumnUInt8::create();
     null_map->insert_value(0);
@@ -185,7 +185,7 @@ TEST(VCSVTransformerTest, QuotesNullableNullAndConstantWithCustomSeparators) {
 
     ASSERT_TRUE(transformer.open().ok());
     ASSERT_TRUE(transformer.write(block).ok());
-    ASSERT_EQ("\"value\"||\"fixed\"\r\n\"\\N\"||\"fixed\"\r\n", file_writer.data());
+    ASSERT_EQ("\"\\N\"||\"fixed\"\r\n\\N||\"fixed\"\r\n", file_writer.data());
     ASSERT_TRUE(transformer.close().ok());
 }
 

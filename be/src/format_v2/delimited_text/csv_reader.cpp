@@ -208,8 +208,14 @@ void CsvReader::_split_line(const Slice& line) {
         }
         if (_enclose != 0 && value_len > 1 && line.data[value_start] == _enclose &&
             line.data[value_start + value_len - 1] == _enclose) {
-            ++value_start;
-            value_len -= 2;
+            // Preserve the explicit enclosure until the null check distinguishes this literal.
+            const Slice enclosed(line.data + value_start + 1, value_len - 2);
+            const bool quoted_null_literal = _trim_double_quotes && _enclose == '"' &&
+                                             _options.null_len > 0 && _is_null_format(enclosed);
+            if (!quoted_null_literal) {
+                ++value_start;
+                value_len -= 2;
+            }
         }
         _split_values.emplace_back(line.data + value_start, value_len);
     };
@@ -243,6 +249,16 @@ void CsvReader::_split_line(const Slice& line) {
     }
     DORIS_CHECK_LE(value_start, line.size);
     append_value(value_start, line.size - value_start);
+}
+
+std::string CsvReader::_decode_header_name(Slice value) const {
+    std::string name = value.to_string();
+    if (_enclose != 0 && _options.escape_char != 0) {
+        size_t len = name.size();
+        escape_string_for_csv(name.data(), &len, _options.escape_char, _enclose);
+        name.resize(len);
+    }
+    return name;
 }
 
 void CsvReader::_prepare_columns(std::vector<MutableColumnPtr>& columns, size_t batch_size) {

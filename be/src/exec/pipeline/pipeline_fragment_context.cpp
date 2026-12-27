@@ -1394,7 +1394,8 @@ Status PipelineFragmentContext::_create_data_sink(ObjectPool* pool, const TDataS
         }
         break;
     }
-    case TDataSinkType::RESULT_FILE_SINK: {
+    case TDataSinkType::RESULT_FILE_SINK:
+    case TDataSinkType::QUOTED_CSV_RESULT_FILE_SINK: {
         if (!thrift_sink.__isset.result_file_sink) {
             return Status::InternalError("Missing result file sink.");
         }

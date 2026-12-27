@@ -47,6 +47,8 @@ enum TDataSinkType {
     ICEBERG_DELETE_SINK = 19,
     ICEBERG_MERGE_SINK = 20,
     PAIMON_TABLE_SINK = 21,
+    // Older backends must reject the quoted sink even if they reach fragment dispatch.
+    QUOTED_CSV_RESULT_FILE_SINK = 22,
 }
 
 enum TResultSinkType {

@@ -257,9 +257,24 @@ public class CsvFileFormatProperties extends FileFormatProperties {
 
     public static void validateCsvQuoteSeparators(
             boolean csvQuote, String columnSeparator, String lineDelimiter) {
-        if (csvQuote && (columnSeparator.indexOf('"') >= 0 || lineDelimiter.indexOf('"') >= 0)) {
+        if (!csvQuote) {
+            return;
+        }
+        if (columnSeparator.indexOf('"') >= 0 || lineDelimiter.indexOf('"') >= 0) {
             throw new AnalysisException(
                     "column_separator and line_delimiter must not contain double quote when csv_quote is true");
         }
+        if (splitsCsvNullMarker(columnSeparator, columnSeparator)
+                || splitsCsvNullMarker(lineDelimiter, columnSeparator)
+                || splitsCsvNullMarker(lineDelimiter, lineDelimiter)) {
+            throw new AnalysisException("column_separator and line_delimiter must not split the CSV NULL marker "
+                    + "when csv_quote is true");
+        }
+    }
+
+    private static boolean splitsCsvNullMarker(String delimiter, String followingSeparator) {
+        String marker = "\\N";
+        int position = (marker + followingSeparator).indexOf(delimiter);
+        return position >= 0 && position < marker.length();
     }
 }

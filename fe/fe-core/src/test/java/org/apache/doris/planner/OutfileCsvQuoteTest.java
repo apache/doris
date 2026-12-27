@@ -28,6 +28,7 @@ import org.apache.doris.datasource.property.fileformat.CsvFileFormatProperties;
 import org.apache.doris.load.ExportJob;
 import org.apache.doris.nereids.trees.plans.commands.ExportCommand;
 import org.apache.doris.persist.gson.GsonUtils;
+import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TResultFileSinkOptions;
 
 import com.google.gson.JsonObject;
@@ -61,6 +62,9 @@ public class OutfileCsvQuoteTest {
 
         TResultFileSinkOptions sinkOptions = clause.toSinkOptions();
         Assertions.assertTrue(sinkOptions.isCsvQuote());
+        ResultFileSink sink = new ResultFileSink(new PlanNodeId(0), clause,
+                new ArrayList<>(Collections.singletonList("a")));
+        Assertions.assertEquals(TDataSinkType.QUOTED_CSV_RESULT_FILE_SINK, sink.toThrift().getType());
         Assertions.assertEquals("\"a||b\"||\"say \"\"hi\"\"\"||\"\"\r\n",
                 ResultFileSink.genNames(
                         new ArrayList<>(java.util.Arrays.asList("a||b", "say \"hi\"", "")),
@@ -143,6 +147,30 @@ public class OutfileCsvQuoteTest {
 
     @SuppressWarnings("unchecked")
     @Test
+    public void testUnquotedExportPreservesLegacyDelimiterDecoding() throws Exception {
+        ExportJob job = new ExportJob(4);
+        job.setFormat("csv");
+        job.setColumnSeparator(",");
+        job.setLineDelimiter(Separator.convertSeparator("\\x5c6e"));
+        job.setMaxFileSize("");
+        job.setWithBom("false");
+        job.setBrokerDesc(new BrokerDesc("local", StorageBackend.StorageType.LOCAL, null));
+        Method method = ExportJob.class.getDeclaredMethod("convertOutfileProperties");
+        method.setAccessible(true);
+
+        for (String quote : new String[] {null, "false"}) {
+            job.setCsvQuote(quote);
+            Map<String, String> properties = (Map<String, String>) method.invoke(job);
+            properties.put("hadoop.username", "doris");
+            OutFileClause clause = new OutFileClause(EXPORT_PATH, "csv", properties);
+            clause.analyze(Collections.emptyList(), Collections.emptyList());
+            Assertions.assertFalse(clause.isCsvQuote());
+            Assertions.assertEquals("\n", clause.getLineDelimiter());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    @Test
     public void testExportStoragePropertiesCannotOverrideCsvOptions() throws Exception {
         BrokerDesc broker = Mockito.mock(BrokerDesc.class);
         Mockito.when(broker.getStorageType()).thenReturn(StorageBackend.StorageType.HDFS);
@@ -164,8 +192,10 @@ public class OutfileCsvQuoteTest {
         OutFileClause clause = new OutFileClause(EXPORT_PATH, "csv", csv);
         clause.analyze(Collections.emptyList(), Collections.emptyList());
         Assertions.assertFalse(clause.toSinkOptions().isCsvQuote());
+        Assertions.assertEquals(TDataSinkType.RESULT_FILE_SINK,
+                new ResultFileSink(new PlanNodeId(0), clause, new ArrayList<>()).toThrift().getType());
         Assertions.assertEquals(",", clause.getColumnSeparator());
-        Assertions.assertEquals("\\n", clause.getLineDelimiter());
+        Assertions.assertEquals("\n", clause.getLineDelimiter());
 
         job.setFormat("parquet");
         Map<String, String> parquet = (Map<String, String>) method.invoke(job);
@@ -218,6 +248,17 @@ public class OutfileCsvQuoteTest {
                 Assertions.assertTrue(exception.getCause().getMessage()
                         .contains("must not contain double quote when csv_quote is true"));
             }
+        }
+    }
+
+    @Test
+    public void testExportRejectsDelimitersThatSplitTheNullMarker() {
+        for (String property : new String[] {
+                CsvFileFormatProperties.PROP_COLUMN_SEPARATOR, CsvFileFormatProperties.PROP_LINE_DELIMITER}) {
+            Map<String, String> properties = Map.of(CsvFileFormatProperties.PROP_CSV_QUOTE, "true", property, "NN");
+            InvocationTargetException exception = Assertions.assertThrows(InvocationTargetException.class,
+                    () -> invokeExportFilePropertyCheck(properties));
+            Assertions.assertTrue(exception.getCause().getMessage().contains("must not split the CSV NULL marker"));
         }
     }
 

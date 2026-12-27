@@ -215,8 +215,14 @@ Status VCSVTransformer::_write_quoted_block(const Block& block) {
             if (col != 0) {
                 RETURN_IF_ERROR(writer.append(_column_separator));
             }
-            auto status = _serdes[col]->serialize_one_cell_to_json(
-                    *block.get_by_position(col).column, row, cell_writer, _options);
+            const auto& column = *block.get_by_position(col).column;
+            if (column.is_null_at(row)) {
+                // The unquoted marker represents SQL NULL. A quoted marker is a string value.
+                RETURN_IF_ERROR(writer.append(DataTypeSerDe::NULL_IN_CSV_FOR_ORDINARY_TYPE));
+                continue;
+            }
+            auto status =
+                    _serdes[col]->serialize_one_cell_to_json(column, row, cell_writer, _options);
             cell_writer.commit();
             RETURN_IF_ERROR(status);
             const auto cell = cell_col->get_data_at(0);

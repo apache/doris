@@ -50,7 +50,7 @@ suite("test_outfile_csv_quote", "p0") {
     String exportPrefix = "${rootPrefix}export/"
     String exportLabel = "test_outfile_csv_quote_label_${uuid}"
     String expected = "\"id\",\"text_value\",\"nullable_value\"\n" +
-            "\"1\",\"comma,\"\"quote\"\"\nnext\",\"\\N\"\n"
+            "\"1\",\"comma,\"\"quote\"\"\nnext\",\\N\n"
 
     File downloadDir = Files.createTempDirectory("doris-csv-quote-").toFile()
     Throwable primaryFailure = null

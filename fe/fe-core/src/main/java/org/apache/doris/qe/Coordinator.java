@@ -156,6 +156,16 @@ public class Coordinator implements CoordInterface {
                 && coordinatorContext.connectContext.getSessionVariable().isEnableLocalShufflePlanner());
     }
 
+    void checkCsvQuoteWriterSupport() throws AnalysisException {
+        for (PipelineDistributedPlan plan : coordinatorContext.distributedPlans) {
+            if (plan.getFragmentJob().getFragment().getSink() instanceof ResultFileSink) {
+                for (AssignedJob instance : plan.getInstanceJobs()) {
+                    ((BackendWorker) instance.getAssignedWorker()).getBackend().requireCsvQuoteSupport();
+                }
+            }
+        }
+    }
+
     @Override
     public void exec() throws Exception {
         Status status = getQueryStatus();

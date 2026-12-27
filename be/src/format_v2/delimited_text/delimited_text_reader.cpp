@@ -331,7 +331,8 @@ Status DelimitedTextReader::infer_schema(RuntimeState* state,
     _split_line(line);
     schema->clear();
     for (size_t i = 0; i < _split_values.size(); ++i) {
-        const auto name = has_names ? _split_values[i].to_string() : fmt::format("c{}", i + 1);
+        const auto name =
+                has_names ? _decode_header_name(_split_values[i]) : fmt::format("c{}", i + 1);
         schema->push_back(synthetic_file_child(
                 name, make_nullable(std::make_shared<DataTypeString>()), cast_set<int32_t>(i)));
     }

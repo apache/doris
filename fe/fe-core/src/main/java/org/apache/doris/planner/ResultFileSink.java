@@ -130,7 +130,8 @@ public class ResultFileSink extends DataSink {
 
     @Override
     protected TDataSink toThrift() {
-        TDataSink result = new TDataSink(TDataSinkType.RESULT_FILE_SINK);
+        TDataSink result = new TDataSink(outFileClause.isCsvQuote()
+                ? TDataSinkType.QUOTED_CSV_RESULT_FILE_SINK : TDataSinkType.RESULT_FILE_SINK);
         TResultFileSink tResultFileSink = new TResultFileSink();
         tResultFileSink.setFileOptions(fileSinkOptions);
         tResultFileSink.setStorageBackendType(storageType.toThrift());

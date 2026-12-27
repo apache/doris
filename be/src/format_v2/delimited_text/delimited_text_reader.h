@@ -116,6 +116,7 @@ protected:
     // Split one logical line into `_split_values`. The common materialization path then resolves
     // requested field ordinals against `_split_values`.
     virtual void _split_line(const Slice& line) = 0;
+    virtual std::string _decode_header_name(Slice value) const { return value.to_string(); }
     // Prepare mutable output columns once per batch, after Block has resolved copy-on-write.
     virtual void _prepare_columns(std::vector<MutableColumnPtr>& columns, size_t batch_size);
     // Deserialize a single normalized field into the requested output column using the

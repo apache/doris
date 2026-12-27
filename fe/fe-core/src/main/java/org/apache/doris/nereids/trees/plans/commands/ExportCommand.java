@@ -51,6 +51,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.system.Backend;
 
 import com.google.common.base.Splitter;
 import com.google.common.collect.ImmutableList;
@@ -149,6 +150,14 @@ public class ExportCommand extends Command implements NeedAuditEncryption, Forwa
         checkAllParameters(ctx, tableNameInfo, fileProperties);
 
         ExportJob exportJob = generateExportJob(ctx, fileProperties, tableNameInfo);
+        if (Boolean.parseBoolean(exportJob.getCsvQuote()) && Boolean.parseBoolean(exportJob.getDeleteExistingFiles())) {
+            // EXPORT can delete the old destination before it schedules its writer instances.
+            for (Backend backend : ctx.getEnv().getClusterInfo().getBackendsByCurrentCluster().values()) {
+                if (backend.isQueryAvailable()) {
+                    backend.requireCsvQuoteSupport();
+                }
+            }
+        }
         // register job
         ctx.getEnv().getExportMgr().addExportJobAndRegisterTask(exportJob);
     }

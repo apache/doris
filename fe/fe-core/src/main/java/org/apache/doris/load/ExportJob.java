@@ -483,9 +483,12 @@ public class ExportJob implements Writable {
 
         // file properties
         if (format.equals("csv") || format.equals("csv_with_names") || format.equals("csv_with_names_and_types")) {
-            // These stored values are already decoded. Escape literal backslashes for OUTFILE's parser.
-            outfileProperties.put(OutFileClause.PROP_COLUMN_SEPARATOR, columnSeparator.replace("\\", "\\\\"));
-            outfileProperties.put(OutFileClause.PROP_LINE_DELIMITER, lineDelimiter.replace("\\", "\\\\"));
+            boolean quote = Boolean.parseBoolean(csvQuote);
+            // Quoted exports must write the same separators that were validated before registration.
+            outfileProperties.put(OutFileClause.PROP_COLUMN_SEPARATOR,
+                    quote ? columnSeparator.replace("\\", "\\\\") : columnSeparator);
+            outfileProperties.put(OutFileClause.PROP_LINE_DELIMITER,
+                    quote ? lineDelimiter.replace("\\", "\\\\") : lineDelimiter);
             outfileProperties.put(CsvFileFormatProperties.PROP_CSV_QUOTE,
                     csvQuote == null ? "false" : csvQuote);
         }

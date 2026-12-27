@@ -1916,6 +1916,10 @@ public class StmtExecutor {
             // even if ALTER RESOURCE runs after planning.
             ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
             if (fileSink != null) {
+                if (fileSink.getOutFileClause().isCsvQuote()) {
+                    Preconditions.checkState(coordBase instanceof Coordinator, "OUTFILE requires a coordinator");
+                    ((Coordinator) coordBase).checkCsvQuoteWriterSupport();
+                }
                 prepareOutfile(fileSink);
             }
             coordBase.exec();

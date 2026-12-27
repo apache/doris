@@ -1457,6 +1457,26 @@ TEST_F(CsvV2ReaderTest, MatchingEscapeAndEncloseStillSplitQuotedFields) {
     EXPECT_EQ(nullable_int_at(*block.get_by_position(2).column, 0), 10);
 }
 
+TEST_F(CsvV2ReaderTest, SchemaInferenceUnescapesQuotedColumnNames) {
+    const auto path = (_test_dir / "quoted_header.csv").string();
+    std::ofstream output(path, std::ios::binary);
+    output << "\"id\",\"price\"\"usd\",\"notes,with comma\"\n";
+    output.close();
+
+    _params.file_attributes.text_params.__set_enclose('"');
+    _params.file_attributes.text_params.__set_escape('"');
+    auto system_properties = std::make_shared<io::FileSystemProperties>();
+    system_properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(path);
+    CsvReader reader(system_properties, desc, nullptr, &_profile, &_params, _slots);
+    std::vector<ColumnDefinition> schema;
+    ASSERT_TRUE(reader.infer_schema(&_state, &schema).ok());
+    ASSERT_EQ(3, schema.size());
+    EXPECT_EQ("id", schema[0].name);
+    EXPECT_EQ("price\"usd", schema[1].name);
+    EXPECT_EQ("notes,with comma", schema[2].name);
+}
+
 // OpenCSV custom quote characters only remove that configured enclosure. Literal double quotes in
 // a field must remain when the configured enclosure is a single quote.
 TEST_F(CsvV2ReaderTest, CustomEnclosePreservesLiteralDoubleQuotes) {
@@ -1830,6 +1850,8 @@ TEST_F(CsvV2ReaderTest, QuotedNullFormatIsAStringLiteral) {
 
     _params.file_attributes.__set_trim_double_quotes(true);
     _params.file_attributes.text_params.__set_null_format("\\N");
+    _params.file_attributes.text_params.__set_enclose('"');
+    _params.file_attributes.text_params.__set_escape('"');
     auto reader = create_reader(null_path, &_params, _slots, &_state, &_profile);
     std::vector<ColumnDefinition> schema;
     ASSERT_TRUE(reader->get_schema(&schema).ok());

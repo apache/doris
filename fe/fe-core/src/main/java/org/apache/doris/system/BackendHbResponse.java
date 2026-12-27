@@ -61,6 +61,8 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
     private int nativeFileEncryptionVersion;
     @SerializedName("supportsNativeAvroReader")
     private boolean supportsNativeAvroReader;
+    @SerializedName("supportsCsvQuote")
+    private boolean supportsCsvQuote;
 
     public BackendHbResponse() {
         super(HeartbeatResponse.Type.BACKEND);
@@ -172,6 +174,14 @@ public class BackendHbResponse extends HeartbeatResponse implements Writable {
 
     public boolean isLanceApproxModeSupported() {
         return supportsLanceApproxMode;
+    }
+
+    public boolean isCsvQuoteSupported() {
+        return supportsCsvQuote;
+    }
+
+    public void setCsvQuoteSupported(boolean supported) {
+        supportsCsvQuote = supported;
     }
 
     public void setLanceApproxModeSupported(boolean supported) {

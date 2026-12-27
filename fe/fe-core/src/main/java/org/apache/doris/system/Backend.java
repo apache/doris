@@ -22,6 +22,7 @@ import org.apache.doris.catalog.DiskInfo.DiskState;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.io.Text;
@@ -160,6 +161,7 @@ public class Backend implements Writable {
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
     private transient volatile long nativeAvroHeartbeatTimeMs;
+    private transient volatile long csvQuoteHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -292,6 +294,14 @@ public class Backend implements Writable {
         }
         long age = Math.abs(System.currentTimeMillis() - heartbeatTimeMs);
         return age <= 3_000L * Config.heartbeat_interval_second;
+    }
+
+    public void requireCsvQuoteSupport() throws AnalysisException {
+        long observed = csvQuoteHeartbeatTimeMs;
+        if (!isAlive() || observed < PROCESS_START_TIME_MS
+                || Math.abs(System.currentTimeMillis() - observed) > 3_000L * Config.heartbeat_interval_second) {
+            throw new AnalysisException("csv_quote requires support from backend " + id);
+        }
     }
 
     /** Connector-facing capabilities reported by this backend. */
@@ -943,6 +953,10 @@ public class Backend implements Writable {
         nativeAvroHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isNativeAvroReaderSupported() ? hbResponse.getHbTime() : 0;
         isChanged |= previousAvroCapabilityTime != 0 || nativeAvroHeartbeatTimeMs != 0;
+        long previousCsvQuoteCapabilityTime = csvQuoteHeartbeatTimeMs;
+        csvQuoteHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isCsvQuoteSupported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousCsvQuoteCapabilityTime != 0 || csvQuoteHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {
