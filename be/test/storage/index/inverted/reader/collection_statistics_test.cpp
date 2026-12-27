@@ -998,6 +998,64 @@ TEST_F(CollectionStatisticsTest, RenamedVariantReadsOldCluceneFieldUnderQueryKey
     expect_no_collected_term(L"2.v.host", L"alpha");
 }
 
+TEST_F(CollectionStatisticsTest, SearchEmptyMemberRequiresExactParent) {
+    index_storage_test::IndexTabletOptions options;
+    options.index_storage_format = InvertedIndexStorageFormatPB::V3;
+    auto& root = options.variant_columns.emplace_back();
+    options.inverted_indexes.push_back(index_storage_test::IndexSpec::column_index(
+            2, "idx", root.unique_id, {{"parser", "english"}, {"norms", "true"}}));
+    TSearchClause clause;
+    clause.__set_clause_type("TERM");
+    clause.__set_field_name("v.");
+    clause.__set_value("hit");
+    TSearchFieldBinding binding;
+    binding.__set_field_name(clause.field_name);
+    binding.__set_slot_index(0);
+    binding.__set_is_variant_subcolumn(true);
+    binding.__set_parent_field_name(root.name);
+    binding.__set_subcolumn_path("");
+    auto contexts = create_search_contexts(clause, {binding});
+    auto check = [&](VariantSerializeTypePB version) {
+        root.serialize_type = version;
+        auto schema = index_storage_test::build_tablet_schema(options);
+        const bool v2 = version == VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+        if (v2) {
+            // The name map keeps the first column. Only the path map identifies v[''].
+            TabletColumn scalar;
+            scalar.set_name("v.");
+            scalar.set_unique_id(3);
+            scalar.set_type(FieldType::OLAP_FIELD_TYPE_INT);
+            schema->append_column(scalar);
+        }
+        CollectInfoMap infos;
+        auto collect = [&] {
+            return stats_->extract_collect_info(runtime_state_.get(), contexts, schema, &infos);
+        };
+        EXPECT_EQ(collect().code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+
+        // Match the transient read column built by OlapScanner for v[''].
+        PathInData path(root.name, std::vector<std::string> {""});
+        auto leaf = variant_util::get_column_by_type(
+                make_nullable(schema->column_by_uid(root.unique_id).get_vec_type()),
+                path.get_path(),
+                variant_util::ExtraInfo {.parent_unique_id = root.unique_id, .path_info = path});
+        schema->append_column(leaf, TabletSchema::ColumnType::VARIANT);
+        auto status = collect();
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(infos.size(), 1u);
+        EXPECT_EQ(infos.begin()->first, L"2.v.");
+        EXPECT_EQ(infos.begin()->second.variant_relative_path, v2 ? "." : "");
+
+        infos.clear();
+        schema = index_storage_test::build_tablet_schema(options);
+        leaf.set_parent_unique_id(root.unique_id + 1);
+        schema->append_column(leaf, TabletSchema::ColumnType::VARIANT);
+        EXPECT_EQ(collect().code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED);
+    };
+    check(VariantSerializeTypePB::VARIANT_SERIALIZE_V1);
+    check(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+}
+
 TEST_F(CollectionStatisticsTest, BackfilledVariantSchemaRecoversZeroHitSegmentFromFooter) {
     ASSERT_TRUE(install_tmp_file_dirs().ok());
     EngineOptions engine_options;
