@@ -27,17 +27,23 @@ suite("variant_parse_functions", "p0,nonConcurrent") {
     def wide = "99999999999999999999999999999"
     def mixed = """{"n":${wide},"i":-9223372036854775808,"u":18446744073709551615,"f":1.25,"e":1e-5,"s":"${wide}"}"""
     ["parse_to_variant", "try_parse_to_variant"].each { fn ->
-        def row = sql """SELECT /*+SET_VAR(enable_fold_constant_by_be=false)*/
-                ${fn}('{"n":${wide}}'), variant_type(v['n']), CAST(v['n'] AS DECIMAL(38,0)),
-                variant_type(v['i']), CAST(v['i'] AS BIGINT),
-                variant_type(v['u']), CAST(v['u'] AS DECIMAL(38,0)),
-                variant_type(v['f']), CAST(v['f'] AS DOUBLE),
-                variant_type(v['e']), CAST(v['e'] AS DOUBLE),
-                variant_type(v['s']), CAST(v['s'] AS STRING)
+        def rows = sql """SELECT /*+SET_VAR(enable_fold_constant_by_be=false)*/
+                ${fn}('{"n":${wide}}'),
+                variant_type(v['n']), variant_type(v['i']), variant_type(v['u']),
+                variant_type(v['f']), variant_type(v['e']), variant_type(v['s']),
+                CAST(v['n'] AS DECIMAL(38,0)), CAST(v['i'] AS BIGINT), CAST(v['u'] AS DECIMAL(38,0)),
+                CAST(v['f'] AS DOUBLE), CAST(v['e'] AS DOUBLE), CAST(v['s'] AS STRING)
             FROM (SELECT ${fn}('${mixed}') AS v) t"""
-        assertEquals(['{"n":' + wide + '}', 'decimal', wide, 'bigint', '-9223372036854775808',
-                      'decimal', '18446744073709551615', 'double', '1.25', 'double', '1.0E-5',
-                      'string', wide], row[0]*.toString())
+        assertEquals(1, rows.size())
+        def row = rows[0]
+        assertEquals('{"n":' + wide + '}', row[0].toString())
+        assertEquals(['decimal', 'bigint', 'decimal', 'double', 'double', 'string'], row[1..6])
+        assertEquals(wide, row[7].toString())
+        assertEquals(Long.MIN_VALUE, row[8] as long)
+        assertEquals('18446744073709551615', row[9].toString())
+        assertEquals(1.25d, row[10] as double)
+        assertEquals(1e-5d, row[11] as double)
+        assertEquals(wide, row[12])
     }
 
     def nullableInput = """SELECT 1 AS id, CAST(NULL AS STRING) AS payload
