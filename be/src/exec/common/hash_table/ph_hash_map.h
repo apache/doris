@@ -225,6 +225,18 @@ public:
 
     void clear_and_shrink() { _hash_map.clear(); }
 
+    // Older third-party bundles only have clear(), which deallocates large maps.
+    // In that case leave the map to its normal owner for destruction.
+    bool try_clear_keep_capacity() {
+        if constexpr (requires { _hash_map.clear_keep_capacity(); }) {
+            _hash_map.clear_keep_capacity();
+            return true;
+        }
+        return false;
+    }
+
+    size_t capacity() const { return _hash_map.capacity(); }
+
     void reserve(size_t num_elem) { _hash_map.reserve(num_elem); }
 
 private:

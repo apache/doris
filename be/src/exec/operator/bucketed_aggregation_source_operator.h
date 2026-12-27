@@ -19,11 +19,13 @@
 
 #include <stdint.h>
 
+#include <any>
 #include <atomic>
 #include <memory>
 #include <utility>
 
 #include "common/status.h"
+#include "core/arena.h"
 #include "exec/operator/operator.h"
 
 namespace doris {
@@ -116,6 +118,13 @@ private:
     RuntimeProfile::Counter* _replay_timer = nullptr;
     RuntimeProfile::Counter* _replayed_rows = nullptr;
     PODArray<AggregateDataPtr> _replay_places;
+    // One idle table (a typed shared_ptr) and arena per source. A bucket owns
+    // them while its output is suspended, including across get_block calls.
+    std::any _replay_table;
+    std::unique_ptr<Arena> _replay_arena;
+    RuntimeProfile::Counter* _reused_tables = nullptr;
+    RuntimeProfile::Counter* _reused_arenas = nullptr;
+    RuntimeProfile::Counter* _recycle_timer = nullptr;
     RuntimeProfile::Counter* _memory_usage_merge_arena = nullptr;
     RuntimeProfile::Counter* _memory_usage_merged_hash_tables = nullptr;
     /// Bytes the merge target's bucket hash tables grew by in this instance's merges.
