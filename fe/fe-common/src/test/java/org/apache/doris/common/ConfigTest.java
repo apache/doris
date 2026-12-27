@@ -90,7 +90,8 @@ public class ConfigTest {
                 "http_token",
                 "mysql_ssl_default_ca_certificate_password",
                 "mysql_ssl_default_server_certificate_password",
-                "initial_root_password");
+                "initial_root_password",
+                "sql_converter_trust_store_password");
 
         for (String name : secretConfigs) {
             Field field = Config.class.getField(name);
