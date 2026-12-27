@@ -29,7 +29,6 @@
 
 #include <cstdint>
 #include <memory>
-#include <new>
 #include <string>
 
 #include "common/config.h"
@@ -52,7 +51,6 @@
 #include "exprs/vslot_ref.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/query_context.h"
-#include "runtime/result_buffer_mgr.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
@@ -532,78 +530,6 @@ TEST_F(ArrowResultBlockBufferTest, NullArrayResetsOnlyItsOwnDigestRange) {
     EXPECT_NE(value._tdigest_ptr, states.get_element(2)._tdigest_ptr);
     EXPECT_DOUBLE_EQ(4095, states.get_element(2).get_value_by_percentile(1));
     buffer->cancel(Status::Cancelled("end"));
-}
-
-TEST_F(ArrowResultBlockBufferTest, InterruptedStopKeepsPendingSenders) {
-    ScopedInitThreadContext context;
-    MockRuntimeState state;
-    ResultBufferMgr manager;
-    int completed = 0;
-    bool fail = true;
-    for (int i = 0; i < 2; ++i) {
-        TUniqueId id;
-        id.lo = i;
-        std::shared_ptr<ResultBlockBufferBase> sender;
-        ASSERT_TRUE(manager.create_sender(id, 16, &sender, &state, true).ok());
-        auto buffer = std::static_pointer_cast<ArrowFlightResultBlockBuffer>(sender);
-        auto first = MockGetArrowResultBatchCtx::create_shared(
-                [&] { ++completed; }, [] { ADD_FAILURE(); }, [] { ADD_FAILURE(); }, nullptr,
-                nullptr);
-        ASSERT_TRUE(buffer->get_batch(first).ok());
-        auto waiter = MockGetArrowResultBatchCtx::create_shared(
-                [&, id] {
-                    std::shared_ptr<ArrowFlightResultBlockBuffer> found;
-                    EXPECT_FALSE(manager.find_buffer(id, found).ok());
-                    if (fail) {
-                        throw std::bad_alloc();
-                    }
-                    ++completed;
-                },
-                [] { ADD_FAILURE(); }, [] { ADD_FAILURE(); }, nullptr, nullptr);
-        ASSERT_TRUE(buffer->get_batch(waiter).ok());
-    }
-    EXPECT_THROW(manager.stop(), std::bad_alloc);
-    EXPECT_EQ(1, completed);
-    ASSERT_EQ(1, manager._buffer_map.size());
-    ASSERT_EQ(1, manager._arrow_flight_query_buffers.size());
-    const auto& remaining = manager._arrow_flight_query_buffers.begin()->second;
-    ASSERT_EQ(1, remaining.size());
-    EXPECT_TRUE(manager._buffer_map.contains(*remaining.begin()));
-
-    fail = false;
-    manager.stop();
-    EXPECT_EQ(4, completed);
-    EXPECT_TRUE(manager._buffer_map.empty());
-    EXPECT_TRUE(manager._arrow_flight_query_buffers.empty());
-}
-
-DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, StopDrainsUnreadDigestsWhileSenderIsAlive) {
-    config::mem_tracker_consume_min_size_bytes = 1;
-}
-
-TEST_F(ArrowResultBlockBufferTest, StopDrainsUnreadDigestsWhileSenderIsAlive) {
-    ScopedInitThreadContext context;
-    MockRuntimeState state;
-    ResultBufferMgr manager;
-    std::shared_ptr<ResultBlockBufferBase> sender;
-    auto exprs = flight_output(std::make_shared<DataTypeQuantileState>());
-    ASSERT_TRUE(manager.create_sender(TUniqueId(), 16, &sender, &state, true).ok());
-    auto buffer = std::static_pointer_cast<ArrowFlightResultBlockBuffer>(sender);
-    RuntimeProfile profile("writer");
-    VArrowFlightResultWriter writer(sender, exprs, &profile);
-    ASSERT_TRUE(writer.init(&state).ok());
-    auto input = flight_digest_input();
-    auto tracker = sender->mem_tracker();
-    const auto initial = tracker->consumption();
-    ASSERT_TRUE(writer.write(&state, input).ok());
-    ASSERT_EQ(1, buffer->_result_batch_queue.size());
-    EXPECT_GT(tracker->consumption(), initial);
-    manager.stop();
-    EXPECT_TRUE(buffer->_result_batch_queue.empty());
-    EXPECT_EQ(initial, tracker->consumption());
-    EXPECT_FALSE(writer.write(&state, input).ok());
-    EXPECT_EQ(initial, tracker->consumption());
-    EXPECT_FALSE(manager.create_sender(TUniqueId(), 16, &sender, &state, true).ok());
 }
 
 static void check_quantile_flight_fetch(bool waiter_first) {

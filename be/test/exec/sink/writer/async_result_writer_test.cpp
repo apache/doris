@@ -19,16 +19,25 @@
 
 #include <gtest/gtest.h>
 
+#include "common/config.h"
+#include "common/exception.h"
 #include "core/block/block.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
+#include "core/value/quantile_state.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/sink/writer/vfile_result_writer.h"
+#include "exec/sink/writer/vtablet_writer.h"
+#include "exec/sink/writer/vtablet_writer_v2.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -141,6 +150,76 @@ protected:
     ExecEnv* _exec_env = nullptr;
     std::unique_ptr<FragmentMgr> _fragment_mgr;
 };
+
+template <typename Writer>
+static void check_recycled_digest(MemTrackerLimiter::Type type) {
+    auto tracker = MemTrackerLimiter::create_shared(type, "recycled digest");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    AsyncWriterHarness harness;
+    TDataSink sink;
+    sink.__isset.olap_table_sink = true;
+    Writer writer(sink, EMPTY_OUTPUT_EXPRS, harness.dependency, harness.finish_dependency);
+    harness.prepare(&writer);
+
+    auto fill = [](Block& block) -> Status {
+        RETURN_IF_CATCH_EXCEPTION({
+            QuantileState state;
+            for (int i = 0; i < 4096; ++i) {
+                state.add_value(i);
+            }
+            auto column = ColumnQuantileState::create();
+            column->insert_value(std::move(state));
+            block.insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+        });
+        return Status::OK();
+    };
+
+    Block first;
+    ASSERT_TRUE(fill(first).ok());
+    ASSERT_TRUE(writer.sink(&first, false).ok());
+    auto consumed = writer._get_block_from_queue();
+    const auto& values =
+            assert_cast<const ColumnQuantileState&>(*consumed.block->get_by_position(0).column);
+    std::weak_ptr<void> digest = values.get_data()[0]._tdigest_ptr;
+    ASSERT_FALSE(digest.expired());
+    writer._return_free_block(std::move(consumed.block));
+    EXPECT_TRUE(digest.expired());
+
+    // Budget for one batch plus the pooled column. Build the second batch before sink()
+    // can take a recycled block, just as the producer does.
+    ASSERT_GT(tracker->peak_consumption(), 4096);
+    tracker->set_limit(tracker->peak_consumption() + 4096);
+    Block second;
+    auto st = fill(second);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_TRUE(writer.sink(&second, true).ok());
+    EXPECT_EQ(0, second.rows());
+    EXPECT_EQ(1, writer._get_block_from_queue().block->rows());
+}
+
+DORIS_TEST_CONFIG(AsyncResultWriterTest, VTabletWriterRecyclesDigestWithinOneBatchLimit) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(AsyncResultWriterTest, VTabletWriterRecyclesDigestWithinOneBatchLimit) {
+    check_recycled_digest<VTabletWriter>(MemTrackerLimiter::Type::LOAD);
+}
+
+DORIS_TEST_CONFIG(AsyncResultWriterTest, VTabletWriterV2RecyclesDigestWithinOneBatchLimit) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(AsyncResultWriterTest, VTabletWriterV2RecyclesDigestWithinOneBatchLimit) {
+    check_recycled_digest<VTabletWriterV2>(MemTrackerLimiter::Type::LOAD);
+}
+
+DORIS_TEST_CONFIG(AsyncResultWriterTest, VFileResultWriterRecyclesDigestWithinOneBatchLimit) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(AsyncResultWriterTest, VFileResultWriterRecyclesDigestWithinOneBatchLimit) {
+    check_recycled_digest<VFileResultWriter>(MemTrackerLimiter::Type::QUERY);
+}
 
 TEST_F(AsyncResultWriterTest, TransfersQueuedReservationIntoActualWrite) {
     AsyncWriterHarness harness;

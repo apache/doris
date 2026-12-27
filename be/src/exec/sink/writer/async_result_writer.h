@@ -78,7 +78,6 @@ protected:
     RuntimeProfile* _operator_profile = nullptr; // not owned, set when open
 
     std::unique_ptr<Block> _get_free_block(Block*, size_t rows);
-    virtual void _return_free_block(std::unique_ptr<Block> block);
 
 private:
     struct QueuedBlock {
@@ -94,6 +93,7 @@ private:
     [[nodiscard]] bool _is_finished() const { return !_writer_status.ok() || _eos; }
     void _set_ready_to_finish();
 
+    void _return_free_block(std::unique_ptr<Block>);
     QueuedBlock _get_block_from_queue();
 
     std::mutex _m;

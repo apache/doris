@@ -34,15 +34,23 @@
 #include "cloud/config.h"
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/column/column_array.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_const.h"
 #include "core/column/column_file.h"
+#include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_file.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "io/fs/local_file_system.h"
@@ -314,6 +322,45 @@ TEST_F(QueryCacheTest, BypassesEntireEntryOnlyForNativeDigests) {
     ASSERT_TRUE(cache->insert("mixed", 1, result, {0}, 1).ok());
     QueryCacheHandle miss;
     EXPECT_FALSE(cache->lookup("mixed", 1, &miss));
+}
+
+TEST_F(QueryCacheTest, ChecksDigestsInsideWrappers) {
+    std::unique_ptr<QueryCache> cache {QueryCache::create_global_cache(1024 * 1024)};
+    auto type = std::make_shared<DataTypeQuantileState>();
+    for (int count : {8, 4096}) {
+        QuantileState state;
+        for (int i = 0; i < count; ++i) {
+            state.add_value(i);
+        }
+        auto values = [&] {
+            auto column = ColumnQuantileState::create();
+            column->insert_value(state);
+            return column;
+        };
+        auto check = [&](const std::string& name, ColumnPtr column, DataTypePtr wrapped) {
+            const auto key = name + std::to_string(count);
+            SCOPED_TRACE(key);
+            CacheResult result;
+            result.push_back(Block::create_unique());
+            result.back()->insert({std::move(column), std::move(wrapped), "q"});
+            EXPECT_TRUE(cache->insert(key, 1, result, {0}, 1).ok());
+            QueryCacheHandle hit;
+            EXPECT_EQ(count == 8, cache->lookup(key, 1, &hit));
+        };
+        check("const", ColumnConst::create(values(), 2), type);
+        check("array", ColumnArray::create(values(), ColumnArray::ColumnOffsets::create(1, 1)),
+              std::make_shared<DataTypeArray>(type));
+        check("map",
+              ColumnMap::create(ColumnInt32::create(1, 7), values(),
+                                ColumnArray::ColumnOffsets::create(1, 1)),
+              std::make_shared<DataTypeMap>(std::make_shared<DataTypeInt32>(), type));
+        MutableColumns fields;
+        fields.emplace_back(ColumnInt32::create(1, 7));
+        fields.emplace_back(values());
+        check("struct", ColumnStruct::create(std::move(fields)),
+              std::make_shared<DataTypeStruct>(
+                      DataTypes {std::make_shared<DataTypeInt32>(), type}));
+    }
 }
 
 TEST_F(QueryCacheTest, insert_and_lookup) {

@@ -26,6 +26,7 @@
 
 #include <chrono>
 #include <future>
+#include <string>
 #include <thread>
 
 #include "core/column/column_complex.h"
@@ -478,6 +479,31 @@ protected:
         ExecEnv::GetInstance()->_internal_client_cache = _previous_cache;
         ArrowFlightCancelTest::TearDown();
     }
+    void enqueue_digest_and_text(const std::string& payload) {
+        ASSERT_TRUE(_mgr.cancel(_id, Status::Cancelled("replace test schema")));
+        auto schema = arrow::schema(
+                {arrow::field("q", arrow::binary()), arrow::field("text", arrow::utf8())});
+        std::shared_ptr<ResultBlockBufferBase> sender;
+        ASSERT_TRUE(_mgr.create_sender(_id, 16, &sender, &_state, true, schema).ok());
+        _buffer = std::static_pointer_cast<ArrowFlightResultBlockBuffer>(sender);
+        _buffer->set_dependency(_state.fragment_instance_id(), _dep);
+        {
+            SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_buffer->mem_tracker());
+            QuantileState value;
+            for (int i = 0; i < 4096; ++i) {
+                value.add_value(i);
+            }
+            auto states = ColumnQuantileState::create();
+            states->insert_value(std::move(value));
+            auto block = Block::create_shared();
+            block->insert({std::move(states), std::make_shared<DataTypeQuantileState>(), "q"});
+            auto text = ColumnString::create();
+            text->insert_data(payload.data(), payload.size());
+            block->insert({std::move(text), std::make_shared<DataTypeString>(), "text"});
+            ASSERT_TRUE(_buffer->add_batch(&_state, block).ok());
+        }
+    }
+
     BrpcClientCache<PBackendService_Stub> _cache;
     BrpcClientCache<PBackendService_Stub>* _previous_cache = nullptr;
     std::unique_ptr<LoadStreamMgr> _previous_load_mgr;
@@ -748,29 +774,8 @@ DORIS_TEST_CONFIG(ArrowFlightRemoteCancelTest, ConversionFailureReleasesReceived
 }
 
 TEST_F(ArrowFlightRemoteCancelTest, ConversionFailureReleasesReceivedDigest) {
-    ASSERT_TRUE(_mgr.cancel(_id, Status::Cancelled("replace test schema")));
-    auto schema = arrow::schema(
-            {arrow::field("q", arrow::binary()), arrow::field("text", arrow::utf8())});
-    std::shared_ptr<ResultBlockBufferBase> sender;
-    ASSERT_TRUE(_mgr.create_sender(_id, 16, &sender, &_state, true, schema).ok());
-    _buffer = std::static_pointer_cast<ArrowFlightResultBlockBuffer>(sender);
-    _buffer->set_dependency(_state.fragment_instance_id(), _dep);
-    {
-        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_buffer->mem_tracker());
-        QuantileState value;
-        for (int i = 0; i < 4096; ++i) {
-            value.add_value(i);
-        }
-        auto states = ColumnQuantileState::create();
-        states->insert_value(std::move(value));
-        auto block = Block::create_shared();
-        block->insert({std::move(states), std::make_shared<DataTypeQuantileState>(), "q"});
-        // Valid Doris STRING bytes, rejected only when Flight validates the Arrow UTF-8 column.
-        auto text = ColumnString::create();
-        text->insert_data("\xff", 1);
-        block->insert({std::move(text), std::make_shared<DataTypeString>(), "text"});
-        ASSERT_TRUE(_buffer->add_batch(&_state, block).ok());
-    }
+    // Valid Doris STRING bytes, rejected only when Flight validates the Arrow UTF-8 column.
+    ASSERT_NO_FATAL_FAILURE(enqueue_digest_and_text("\xff"));
 
     auto result = ArrowFlightBatchRemoteReader::Create(_statement);
     ASSERT_TRUE(result.ok()) << result.status();
@@ -782,6 +787,30 @@ TEST_F(ArrowFlightRemoteCancelTest, ConversionFailureReleasesReceivedDigest) {
     ASSERT_FALSE(st.ok());
     EXPECT_NE(std::string::npos, st.ToString().find("Invalid Arrow Flight result in column 2"))
             << st;
+    EXPECT_EQ(nullptr, batch);
+    EXPECT_EQ(nullptr, reader._block);
+    EXPECT_GT(tracker->peak_consumption(), before);
+    EXPECT_EQ(before, tracker->consumption());
+}
+
+DORIS_TEST_CONFIG(ArrowFlightRemoteCancelTest, PartialDecodeReleasesReceivedDigest) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(ArrowFlightRemoteCancelTest, PartialDecodeReleasesReceivedDigest) {
+    // The first column fits. The second needs a larger STRING buffer during Block::deserialize.
+    ASSERT_NO_FATAL_FAILURE(enqueue_digest_and_text(std::string(1024 * 1024, 'x')));
+    auto result = ArrowFlightBatchRemoteReader::Create(_statement);
+    ASSERT_TRUE(result.ok()) << result.status();
+    auto& reader = **result;
+    auto tracker = reader._mem_tracker;
+    const auto before = tracker->consumption();
+    tracker->set_enable_check_limit(true);
+    tracker->set_limit(before + 256 * 1024);
+    std::shared_ptr<arrow::RecordBatch> batch;
+    auto st = reader.ReadNext(&batch);
+    ASSERT_FALSE(st.ok());
+    EXPECT_NE(std::string::npos, st.ToString().find("MEM_LIMIT_EXCEEDED")) << st;
     EXPECT_EQ(nullptr, batch);
     EXPECT_EQ(nullptr, reader._block);
     EXPECT_GT(tracker->peak_consumption(), before);

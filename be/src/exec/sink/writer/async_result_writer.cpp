@@ -20,6 +20,7 @@
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/block/materialize_block.h"
+#include "core/value/quantile_state.h"
 #include "exec/pipeline/dependency.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/exec_env.h"
@@ -280,6 +281,11 @@ void AsyncResultWriter::_return_free_block(std::unique_ptr<Block> b) {
         return;
     }
 
+    // The producer builds the next batch before taking a free block. Do not keep
+    // the previous batch's digest arrays charged while it does so.
+    if (QuantileState::has_digest(*b)) {
+        b->clear_column_data();
+    }
     const auto allocated_bytes = b->allocated_bytes();
     if (_free_blocks.enqueue(std::move(b))) {
         _memory_used_counter->update(allocated_bytes);
