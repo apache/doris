@@ -102,6 +102,21 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
         def whole = sql "SELECT /*+SET_VAR(disable_nereids_rules='VARIANT_SUB_PATH_PRUNING')*/ ${projection}"
         assertEquals(whole, sql("SELECT ${projection}"))
 
+        // The input rowsets can also answer the queries if full compaction fails.
+        def checkFullOutput = { tbl ->
+            def tablet = sql_return_maparray("SHOW TABLETS FROM ${tbl}")[0]
+            def backendIPs = [:]
+            def backendHttpPorts = [:]
+            getBackendIpHttpPort(backendIPs, backendHttpPorts)
+            def (code, out, err) = be_show_tablet_status(
+                    backendIPs["${tablet.BackendId}"], backendHttpPorts["${tablet.BackendId}"], tablet.TabletId)
+            assert code == 0 : err
+            // Cloud keeps the empty initial [0-1] rowset outside full compaction.
+            def outputs = parseJson(out).rowsets.collect { it.split(/\s+/) }
+                    .findAll { !(it[0] == "[0-1]" && it[1] == "0") }
+            assert outputs.size() == 1 && outputs[0][1].toInteger() > 0 : out
+        }
+
         // Reintroduce the same keys with different types after their old string leaves disappear.
         sql "SET enable_add_index_for_new_data = true"
         [["old", false], ["absent", false], ["old", true], ["absent", true]].each { history, indexed ->
@@ -138,11 +153,7 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
             }
             trigger_and_wait_compaction(tblMixed, "full", 300)
             if (indexed) {
-                // SEARCH also succeeds on the unmerged inputs if full compaction fails.
-                def tablet = sql_return_maparray("SHOW TABLETS FROM ${tblMixed}")[0]
-                def (code, out, err) = opsGet(tablet.CompactionStatus)
-                assert code == 0 : err
-                assert parseJson(out).rowsets.size() == 1 : out
+                checkFullOutput(tblMixed)
                 assertEquals([[2], [3]], sql(hits))
             } else {
                 quickTest("mixed_rows_${history}", "SELECT id, CAST(v AS STRING) FROM ${tblMixed} ORDER BY id")
@@ -166,6 +177,7 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
         setBeConfigTemporary([compaction_batch_size:1024]) {
             trigger_and_wait_compaction(late, "full", 300)
         }
+        checkFullOutput(late)
         quickTest("late_array", "SELECT id, v['a'] FROM ${late} WHERE id >= 5119 ORDER BY id")
 
         // 'gone' is extracted in the first segment and sparse in the second.
