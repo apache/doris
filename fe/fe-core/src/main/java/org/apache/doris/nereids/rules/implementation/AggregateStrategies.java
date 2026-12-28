@@ -104,7 +104,7 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                             .flatMap(f -> f.getInputSlots().stream())
                             .collect(Collectors.toSet());
                     return aggSlots.isEmpty() || conjuncts.stream().allMatch(expr ->
-                                checkSlotInOrExpression(expr, aggSlots) && checkIsNullExpr(expr, aggSlots));
+                                canPushDownCountPredicate(expr, aggSlots));
                 })
                 .thenApply(ctx -> {
                     LogicalAggregate<LogicalFilter<LogicalOlapScan>> agg = ctx.root;
@@ -138,7 +138,7 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                             .flatMap(argument -> argument.getInputSlots().stream())
                             .collect(Collectors.toSet());
                     return aggSlots.isEmpty() || conjuncts.stream().allMatch(expr ->
-                                checkSlotInOrExpression(expr, aggSlots) && checkIsNullExpr(expr, aggSlots));
+                                canPushDownCountPredicate(expr, aggSlots));
                 })
                 .thenApply(ctx -> {
                     LogicalAggregate<LogicalProject<LogicalFilter<LogicalOlapScan>>> agg = ctx.root;
@@ -149,21 +149,7 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                 })
             ),
             RuleType.STORAGE_LAYER_AGGREGATE_MINMAX_ON_UNIQUE_WITHOUT_PROJECT.build(
-                logicalAggregate(
-                        logicalFilter(
-                                logicalOlapScan().when(this::isUniqueKeyTable))
-                                .when(filter -> {
-                                    if (filter.getConjuncts().size() != 1) {
-                                        return false;
-                                    }
-                                    Expression childExpr = filter.getConjuncts().iterator().next().children().get(0);
-                                    if (childExpr instanceof SlotReference) {
-                                        Optional<Column> column = ((SlotReference) childExpr).getOriginalColumn();
-                                        return column.map(Column::isDeleteSignColumn).orElse(false);
-                                    }
-                                    return false;
-                                })
-                        )
+                logicalAggregate(logicalFilter(logicalOlapScan().when(this::isUniqueKeyTable)))
                         .when(agg -> enablePushDownMinMaxOnUnique())
                         .when(agg -> agg.getGroupByExpressions().isEmpty())
                         .when(agg -> {
@@ -180,19 +166,7 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                         })
             ),
             RuleType.STORAGE_LAYER_AGGREGATE_MINMAX_ON_UNIQUE.build(
-                    logicalAggregate(logicalProject(logicalFilter(logicalOlapScan().when(this::isUniqueKeyTable))
-                            .when(filter -> {
-                                if (filter.getConjuncts().size() != 1) {
-                                    return false;
-                                }
-                                Expression childExpr = filter.getConjuncts().iterator().next()
-                                        .children().get(0);
-                                if (childExpr instanceof SlotReference) {
-                                    Optional<Column> column = ((SlotReference) childExpr).getOriginalColumn();
-                                    return column.map(Column::isDeleteSignColumn).orElse(false);
-                                }
-                                return false;
-                            })))
+                    logicalAggregate(logicalProject(logicalFilter(logicalOlapScan().when(this::isUniqueKeyTable))))
                         .when(agg -> enablePushDownMinMaxOnUnique())
                         .when(agg -> agg.getGroupByExpressions().isEmpty())
                         .when(agg -> {
@@ -345,6 +319,14 @@ public class AggregateStrategies implements ImplementationRuleFactory {
         return true;
     }
 
+    private boolean canPushDownCountPredicate(Expression predicate, Set<Slot> aggregateSlots) {
+        // A direct IS NOT NULL can be evaluated by the scan's null bitmap. Keep the
+        // existing recursive checks for OR/IS NULL: their count-null semantics differ.
+        return TypeUtils.isNotNull(predicate).isPresent()
+                || (checkSlotInOrExpression(predicate, aggregateSlots)
+                        && checkIsNullExpr(predicate, aggregateSlots));
+    }
+
     private boolean checkIsNullExpr(Expression expr, Set<Slot> aggSlots) {
         if (expr instanceof IsNull) {
             Set<Slot> slots = expr.getInputSlots();
@@ -478,6 +460,16 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             CascadesContext cascadesContext) {
         final LogicalAggregate<? extends Plan> canNotPush = aggregate;
         Set<AggregateFunction> aggregateFunctions = aggregate.getAggregateFunctions();
+        List<Expression> arguments = normalizeArguments(aggregateFunctions, project);
+        Set<Expression> storageConjuncts = filter.getConjuncts().stream()
+                .filter(predicate -> !isRedundantNotNullForMinMax(predicate, arguments))
+                .collect(Collectors.toSet());
+        if (!isDeleteSignFilter(storageConjuncts)) {
+            return canNotPush;
+        }
+        // Only the metadata candidate omits the redundant null checks. It must still
+        // apply the unique-key delete-sign condition, just like the original rule.
+        filter = filter.withConjuncts(storageConjuncts);
         if (checkWhetherPushDownMinMax(aggregateFunctions, project, olapScan.getOutput())) {
             PhysicalOlapScan physicalOlapScan = (PhysicalOlapScan) new LogicalOlapScanToPhysicalOlapScan()
                     .build()
@@ -500,6 +492,23 @@ public class AggregateStrategies implements ImplementationRuleFactory {
         } else {
             return canNotPush;
         }
+    }
+
+    private boolean isDeleteSignFilter(Set<Expression> conjuncts) {
+        if (conjuncts.size() != 1) {
+            return false;
+        }
+        Expression child = conjuncts.iterator().next().child(0);
+        if (child instanceof SlotReference) {
+            return ((SlotReference) child).getOriginalColumn().map(Column::isDeleteSignColumn).orElse(false);
+        }
+        return false;
+    }
+
+    private boolean isRedundantNotNullForMinMax(Expression predicate, List<Expression> arguments) {
+        Optional<Slot> filteredSlot = TypeUtils.isNotNull(predicate);
+        return filteredSlot.isPresent() && arguments.stream().allMatch(argument ->
+                filteredSlot.get().equals(argument instanceof Cast ? argument.child(0) : argument));
     }
 
     private boolean checkWhetherPushDownMinMax(Set<AggregateFunction> aggregateFunctions,
@@ -561,9 +570,10 @@ public class AggregateStrategies implements ImplementationRuleFactory {
             return aggregate;
         }
 
-        // A global MIN/MAX ignores null rows of its own argument. Dropping this filter is
-        // valid only when every aggregate reads the same input slot after resolving aliases.
-        if (!normalizeArguments(functions, project).stream().allMatch(filteredSlot.get()::equals)) {
+        // A global MIN/MAX ignores null rows of its own argument. Resolve aliases and
+        // casts here, then let storageLayerAggregate validate the cast's eligibility.
+        if (!isRedundantNotNullForMinMax(filter.getConjuncts().iterator().next(),
+                normalizeArguments(functions, project))) {
             return aggregate;
         }
         return storageLayerAggregate(aggregate, project, filter.child(), cascadesContext);

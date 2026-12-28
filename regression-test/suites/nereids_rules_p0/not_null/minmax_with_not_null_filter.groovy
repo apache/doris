@@ -49,6 +49,31 @@ suite("test_minmax_with_not_null_filter") {
             }
         }
 
+        def wideningCast = "select min(cast(val as bigint)), max(cast(val as bigint)) " +
+                "from test_minmax_with_not_null_filter"
+        def projectedCast = """
+            select min(x), max(x) from
+            (select cast(val as bigint) as x from test_minmax_with_not_null_filter
+             where val is not null) t
+        """
+        [wideningCast, wideningCast + " where val is not null", projectedCast].each { query ->
+            explain {
+                sql query
+                contains "pushAggOp=MINMAX"
+                notContains "IS NOT NULL"
+            }
+        }
+        order_qt_widening_cast wideningCast
+        order_qt_projected_cast projectedCast
+
+        def narrowingCast = "select min(cast(val as tinyint)), max(cast(val as tinyint)) " +
+                "from test_minmax_with_not_null_filter where val is not null"
+        explain {
+            sql narrowingCast
+            contains "pushAggOp=NONE"
+        }
+        order_qt_narrowing_cast narrowingCast
+
         def differentColumn = "select min(val), max(id) from test_minmax_with_not_null_filter where val is not null"
         def mixedCount = "select min(val), count(*) from test_minmax_with_not_null_filter where val is not null"
         def extraPredicate = explicit + " and id > 1"
@@ -76,6 +101,13 @@ suite("test_minmax_with_not_null_filter") {
             contains "IS NOT NULL"
         }
         order_qt_scan_fallback inferred
+
+        sql "set enable_push_down_no_group_agg=true"
+        sql "truncate table test_minmax_with_not_null_filter"
+        sql "insert into test_minmax_with_not_null_filter values (1, null), (2, null)"
+        order_qt_all_null_cast(wideningCast + " where val is not null")
+        sql "truncate table test_minmax_with_not_null_filter"
+        order_qt_empty_cast(wideningCast + " where val is not null")
     } finally {
         sql "set enable_push_down_no_group_agg=${originalPushDown}"
         sql "set keep_is_not_null_num_nulls_threshold=${originalThreshold}"
