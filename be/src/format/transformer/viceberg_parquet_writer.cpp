@@ -202,6 +202,7 @@ Status VIcebergParquetWriter::collect_file_statistics_after_close(TIcebergColumn
     std::map<int, std::shared_ptr<::parquet::Statistics>> merged_column_stats;
     // Variant fields get value and null counts, but no column size and no bounds.
     std::unordered_set<int> variant_field_ids;
+    std::unordered_set<int> incomplete_bounds_field_ids;
 
     const int num_row_groups = file_metadata->num_row_groups();
     const int num_columns = file_metadata->num_columns();
@@ -225,11 +226,19 @@ Status VIcebergParquetWriter::collect_file_statistics_after_close(TIcebergColumn
 
             if (column_chunk->is_stats_set()) {
                 auto column_stat = column_chunk->statistics();
+                // Merge retains other groups' extrema when this group has no bounds. Those
+                // extrema cover the whole file only if the missing group is known to be all NULL.
+                if (!column_stat->HasMinMax() &&
+                    !(column_stat->HasNullCount() && column_stat->num_values() == 0)) {
+                    incomplete_bounds_field_ids.insert(field_id);
+                }
                 if (!merged_column_stats.contains(field_id)) {
                     merged_column_stats[field_id] = column_stat;
                 } else {
                     parquet_utils::merge_stats(merged_column_stats[field_id], column_stat);
                 }
+            } else {
+                incomplete_bounds_field_ids.insert(field_id);
             }
         }
     }
@@ -244,7 +253,8 @@ Status VIcebergParquetWriter::collect_file_statistics_after_close(TIcebergColumn
             null_value_counts[field_id] = null_count;
             value_counts[field_id] += null_count;
         }
-        if (!variant_field_ids.contains(field_id) && column_stat->HasMinMax()) {
+        if (!variant_field_ids.contains(field_id) &&
+            !incomplete_bounds_field_ids.contains(field_id) && column_stat->HasMinMax()) {
             has_any_min_max = true;
             lower_bounds[field_id] = encode_iceberg_bound(*column_stat, column_stat->EncodeMin());
             upper_bounds[field_id] = encode_iceberg_bound(*column_stat, column_stat->EncodeMax());
