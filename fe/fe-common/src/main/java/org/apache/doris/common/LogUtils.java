@@ -107,12 +107,12 @@ public class LogUtils {
     }
 
     private static int findNextCloudUniqueIdKey(String text, int from) {
-        int snake = text.indexOf("cloud_unique_id", from);
-        int camel = text.indexOf("cloudUniqueId", from);
-        if (snake < 0) {
-            return camel;
+        for (int pos = text.indexOf("cloud", from); pos >= 0; pos = text.indexOf("cloud", pos + 1)) {
+            if (text.startsWith("cloud_unique_id", pos) || text.startsWith("cloudUniqueId", pos)) {
+                return pos;
+            }
         }
-        return (camel < 0 || snake < camel) ? snake : camel;
+        return -1;
     }
 
     private static int skipWhitespace(String text, int index) {

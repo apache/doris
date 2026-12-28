@@ -743,8 +743,10 @@ public class CloudSystemInfoService extends SystemInfoService {
         Cloud.AlterClusterResponse response;
         try {
             response = MetaServiceProxy.getInstance().alterCluster(request);
-            LOG.info("update file cache jobIds, request: {}, response: {}",
-                    LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("update file cache jobIds, request: {}, response: {}",
+                        LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
             if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
                 LOG.warn("update file cache jobIds, response: {}", response);
                 return false;
@@ -792,8 +794,10 @@ public class CloudSystemInfoService extends SystemInfoService {
         Cloud.AlterClusterResponse response;
         try {
             response = MetaServiceProxy.getInstance().alterCluster(request);
-            LOG.info("switch compute group, request: {}, response: {}",
-                    LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("switch compute group, request: {}, response: {}",
+                        LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
             if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
                 LOG.warn("failed to switch compute group, response: {}", response);
                 /*
@@ -839,7 +843,10 @@ public class CloudSystemInfoService extends SystemInfoService {
         Cloud.AlterClusterResponse response;
         try {
             response = MetaServiceProxy.getInstance().alterCluster(request);
-            LOG.info("alter cluster, request: {}, response: {}", LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("alter cluster, request: {}, response: {}",
+                        LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
             if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
                 LOG.warn("alter backends not ok, response: {}", response);
                 throw new DdlException("failed to alter backends errorCode: " + response.getStatus().getCode()
@@ -906,7 +913,9 @@ public class CloudSystemInfoService extends SystemInfoService {
         Cloud.AlterClusterResponse response;
         try {
             response = MetaServiceProxy.getInstance().alterCluster(request);
-            LOG.info("add backends, request: {}, response: {}", LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("add backends, request: {}, response: {}", LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
             if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
                 LOG.warn("add backends not ok, response: {}", response);
                 throw new DdlException("failed to add backends errorCode: " + response.getStatus().getCode()
@@ -1346,17 +1355,21 @@ public class CloudSystemInfoService extends SystemInfoService {
         Cloud.GetClusterResponse response = getCloudCluster(clusterName, "", userName);
         if (!response.hasStatus() || !response.getStatus().hasCode()
                 || response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-            LOG.warn("get cluster info from meta failed, clusterName={}, incomplete response: {}",
-                    clusterName, LogUtils.maskCloudUniqueIdInLog(response));
+            if (LOG.isWarnEnabled()) {
+                LOG.warn("get cluster info from meta failed, clusterName={}, incomplete response: {}",
+                        clusterName, LogUtils.maskCloudUniqueIdInLog(response));
+            }
             throw new UserException("no cluster clusterName: " + clusterName + " or userName: " + userName + " found");
         }
 
         // Note: get_cluster interface cluster(option -> repeated), so it has at least one cluster.
         if (response.getClusterCount() == 0) {
-            LOG.warn("meta service error , return cluster zero, plz check it, "
-                    + "cloud_unique_id={}, clusterId={}, response={}",
-                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
-                    LogUtils.maskCloudUniqueIdInLog(response));
+            if (LOG.isWarnEnabled()) {
+                LOG.warn("meta service error , return cluster zero, plz check it, "
+                        + "cloud_unique_id={}, clusterId={}, response={}",
+                        LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
+                        LogUtils.maskCloudUniqueIdInLog(response));
+            }
             throw new UserException("get cluster return zero cluster info");
         }
 
@@ -1541,7 +1554,10 @@ public class CloudSystemInfoService extends SystemInfoService {
         Cloud.AlterClusterResponse response;
         try {
             response = MetaServiceProxy.getInstance().alterCluster(request);
-            LOG.info("alter cluster, request: {}, response: {}", LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("alter cluster, request: {}, response: {}",
+                        LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
             if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
                 LOG.warn("alter frontend not ok, response: {}", response);
                 throw new DdlException("failed to alter frontend errorCode: " + response.getStatus().getCode()
@@ -1613,7 +1629,10 @@ public class CloudSystemInfoService extends SystemInfoService {
         Cloud.AlterClusterResponse response;
         try {
             response = MetaServiceProxy.getInstance().alterCluster(request);
-            LOG.info("alter cluster, request: {}, response: {}", LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("alter cluster, request: {}, response: {}",
+                        LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
             if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK
                     && response.getStatus().getCode() != Cloud.MetaServiceCode.ALREADY_EXISTED) {
                 LOG.warn("create cluster not ok, response: {}", response);
@@ -1816,7 +1835,10 @@ public class CloudSystemInfoService extends SystemInfoService {
         try {
             Cloud.AlterClusterRequest request = builder.build();
             Cloud.AlterClusterResponse response = MetaServiceProxy.getInstance().alterCluster(request);
-            LOG.info("alter cluster, request: {}, response: {}", LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("alter cluster, request: {}, response: {}",
+                        LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
             if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
                 LOG.warn("notify to resume cluster not ok, cluster {}, response: {}", clusterName, response);
             }
@@ -1950,11 +1972,20 @@ public class CloudSystemInfoService extends SystemInfoService {
             Cloud.GetInstanceRequest request = builder.build();
             response = MetaServiceProxy.getInstance().getInstance(request);
             response = hideAkSkForStorageVault(response.toBuilder());
-            String maskedResponse = LogUtils.maskCloudUniqueIdInLog(response);
-            LOG.info("get instance info, request: {}, response: {}",
-                    LogUtils.maskCloudUniqueIdInLog(request), maskedResponse);
-            if (response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-                LOG.warn("Failed to get instance info, response: {}", maskedResponse);
+            boolean failed = response.getStatus().getCode() != Cloud.MetaServiceCode.OK;
+            boolean logInfo = LOG.isInfoEnabled();
+            boolean logWarn = failed && LOG.isWarnEnabled();
+            if (logInfo || logWarn) {
+                String maskedResponse = LogUtils.maskCloudUniqueIdInLog(response);
+                if (logInfo) {
+                    LOG.info("get instance info, request: {}, response: {}",
+                            LogUtils.maskCloudUniqueIdInLog(request), maskedResponse);
+                }
+                if (logWarn) {
+                    LOG.warn("Failed to get instance info, response: {}", maskedResponse);
+                }
+            }
+            if (failed) {
                 throw new IOException("Failed to get instance info");
             }
             return response.getInstance().getInstanceId();
@@ -2063,8 +2094,10 @@ public class CloudSystemInfoService extends SystemInfoService {
             LOG.warn("alter rename compute group rpc exception");
             throw new UserException("failed to alter rename compute group", e);
         } finally {
-            LOG.info("alter rename compute group, request: {}, response: {}",
-                    LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("alter rename compute group, request: {}, response: {}",
+                        LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
         }
     }
 
@@ -2109,8 +2142,10 @@ public class CloudSystemInfoService extends SystemInfoService {
             LOG.warn("alter compute group properties rpc exception");
             throw new UserException("failed to alter compute group properties", e);
         } finally {
-            LOG.info("alter compute group properties, request: {}, response: {}",
-                    LogUtils.maskCloudUniqueIdInLog(request), response);
+            if (LOG.isInfoEnabled()) {
+                LOG.info("alter compute group properties, request: {}, response: {}",
+                        LogUtils.maskCloudUniqueIdInLog(request), response);
+            }
         }
     }
 }

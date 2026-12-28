@@ -420,7 +420,9 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final PrecommitTxnRequest precommitTxnRequest = builder.build();
         PrecommitTxnResponse precommitTxnResponse = null;
         try {
-            LOG.info("precommitTxnRequest: {}", LogUtils.maskCloudUniqueIdInLog(precommitTxnRequest));
+            if (LOG.isInfoEnabled()) {
+                LOG.info("precommitTxnRequest: {}", LogUtils.maskCloudUniqueIdInLog(precommitTxnRequest));
+            }
             precommitTxnResponse = MetaServiceProxy
                     .getInstance().precommitTxn(precommitTxnRequest);
             LOG.info("precommitTxnResponse: {}", precommitTxnResponse);
@@ -2742,7 +2744,9 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final GetTxnIdRequest getTxnIdRequest = builder.build();
         GetTxnIdResponse getTxnIdResponse = null;
         try {
-            LOG.info("getTxnRequest:{}", LogUtils.maskCloudUniqueIdInLog(getTxnIdRequest));
+            if (LOG.isInfoEnabled()) {
+                LOG.info("getTxnRequest:{}", LogUtils.maskCloudUniqueIdInLog(getTxnIdRequest));
+            }
             getTxnIdResponse = MetaServiceProxy
                     .getInstance().getTxnId(getTxnIdRequest);
             LOG.info("getTxnIdReponse: {}", getTxnIdResponse);
@@ -2783,7 +2787,9 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final GetCurrentMaxTxnRequest getCurrentMaxTxnRequest = builder.build();
         GetCurrentMaxTxnResponse getCurrentMaxTxnResponse = null;
         try {
-            LOG.info("GetCurrentMaxTxnRequest:{}", LogUtils.maskCloudUniqueIdInLog(getCurrentMaxTxnRequest));
+            if (LOG.isInfoEnabled()) {
+                LOG.info("GetCurrentMaxTxnRequest:{}", LogUtils.maskCloudUniqueIdInLog(getCurrentMaxTxnRequest));
+            }
             getCurrentMaxTxnResponse = MetaServiceProxy
                     .getInstance().getCurrentMaxTxnId(getCurrentMaxTxnRequest);
             LOG.info("GetCurrentMaxTxnResponse: {}", getCurrentMaxTxnResponse);
@@ -2977,7 +2983,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         try {
             while (retryTime < Config.metaServiceRpcRetryTimes()) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retryTime:{}, beginSubTxnRequest:{}", retryTime, LogUtils.maskCloudUniqueIdInLog(request));
+                    LOG.debug("retryTime:{}, beginSubTxnRequest:{}",
+                            retryTime, LogUtils.maskCloudUniqueIdInLog(request));
                 }
                 response = MetaServiceProxy.getInstance().beginSubTxn(request);
                 if (LOG.isDebugEnabled()) {
@@ -3018,7 +3025,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         try {
             while (retryTime < Config.metaServiceRpcRetryTimes()) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retryTime:{}, abortSubTxnRequest:{}", retryTime, LogUtils.maskCloudUniqueIdInLog(request));
+                    LOG.debug("retryTime:{}, abortSubTxnRequest:{}",
+                            retryTime, LogUtils.maskCloudUniqueIdInLog(request));
                 }
                 response = MetaServiceProxy.getInstance().abortSubTxn(request);
                 if (LOG.isDebugEnabled()) {

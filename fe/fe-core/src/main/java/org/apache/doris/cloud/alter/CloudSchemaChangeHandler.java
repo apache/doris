@@ -623,7 +623,9 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
             }
             requestBuilder.setCloudUniqueId(Config.cloud_unique_id);
             Cloud.UpdateTabletRequest updateTabletReq = requestBuilder.build();
-            LOG.info("UpdateTabletRequest: {} ", LogUtils.maskCloudUniqueIdInLog(updateTabletReq));
+            if (LOG.isInfoEnabled()) {
+                LOG.info("UpdateTabletRequest: {} ", LogUtils.maskCloudUniqueIdInLog(updateTabletReq));
+            }
 
             Cloud.UpdateTabletResponse response;
             try {

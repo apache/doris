@@ -230,19 +230,25 @@ public class CloudEnv extends Env {
                 .getCloudCluster(Config.cloud_sql_server_cluster_name, Config.cloud_sql_server_cluster_id, "");
         if (!response.hasStatus() || !response.getStatus().hasCode()
                 || response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-            LOG.warn("failed to get cloud cluster due to incomplete response, "
-                    + "cloud_unique_id={}, clusterId={}, response={}",
-                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
-                    LogUtils.maskCloudUniqueIdInLog(response));
+            if (LOG.isWarnEnabled()) {
+                LOG.warn("failed to get cloud cluster due to incomplete response, "
+                        + "cloud_unique_id={}, clusterId={}, response={}",
+                        LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
+                        LogUtils.maskCloudUniqueIdInLog(response));
+            }
             return null;
         }
-        LOG.info("get cluster response from meta service {}", LogUtils.maskCloudUniqueIdInLog(response));
+        if (LOG.isInfoEnabled()) {
+            LOG.info("get cluster response from meta service {}", LogUtils.maskCloudUniqueIdInLog(response));
+        }
         // Note: get_cluster interface cluster(option -> repeated), so it has at least one cluster.
         if (response.getClusterCount() == 0) {
-            LOG.warn("meta service error , return cluster zero, plz check it, "
-                    + "cloud_unique_id={}, clusterId={}, response={}",
-                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
-                    LogUtils.maskCloudUniqueIdInLog(response));
+            if (LOG.isWarnEnabled()) {
+                LOG.warn("meta service error , return cluster zero, plz check it, "
+                        + "cloud_unique_id={}, clusterId={}, response={}",
+                        LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
+                        LogUtils.maskCloudUniqueIdInLog(response));
+            }
             return null;
         }
         this.enableStorageVault = response.getEnableStorageVault();

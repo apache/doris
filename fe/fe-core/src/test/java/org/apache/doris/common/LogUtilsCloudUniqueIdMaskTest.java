@@ -33,6 +33,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
@@ -148,6 +149,15 @@ public class LogUtilsCloudUniqueIdMaskTest {
     }
 
     @Test
+    public void testRepeatedCloudUniqueIds() {
+        String nodes = "nodes { cloud_unique_id: \"uid\" }\n".repeat(4096);
+        String masked = "nodes { cloud_unique_id: \"******\" }\n".repeat(4096);
+        Assertions.assertEquals(masked, LogUtils.maskCloudUniqueIdInLog(nodes));
+        Assertions.assertEquals(masked + "cloudUniqueIds: \"******\"\ncloud_unique_ids: \"\"",
+                LogUtils.maskCloudUniqueIdInLog(nodes + "cloudUniqueIds: \"other\"\ncloud_unique_ids: \"\""));
+    }
+
+    @Test
     public void testBackendToStringMasksCloudUniqueId() {
         Backend be = new Backend(1001L, "10.0.0.1", 9050);
         Map<String, String> tags = new HashMap<>();
@@ -237,6 +247,39 @@ public class LogUtilsCloudUniqueIdMaskTest {
             }
         } finally {
             Config.cloud_unique_id = originalCloudUniqueId;
+        }
+    }
+
+    @Test
+    public void testGetInstanceMasksOnlyEnabledLogs() throws Exception {
+        MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
+        Cloud.GetInstanceResponse.Builder response = Cloud.GetInstanceResponse.newBuilder();
+        response.getInstanceBuilder().setInstanceId("inst-123").addClusters(buildCluster());
+        response.getStatusBuilder().setCode(Cloud.MetaServiceCode.OK);
+        Cloud.GetInstanceResponse success = response.build();
+        response.getStatusBuilder().setCode(Cloud.MetaServiceCode.INVALID_ARGUMENT);
+        Mockito.when(proxy.getInstance(Mockito.any())).thenReturn(success, response.build());
+
+        CloudSystemInfoService service = new CloudSystemInfoService();
+        try (MockedStatic<MetaServiceProxy> rpc = Mockito.mockStatic(MetaServiceProxy.class);
+                MockedStatic<LogUtils> logs = Mockito.mockStatic(LogUtils.class, Mockito.CALLS_REAL_METHODS)) {
+            rpc.when(MetaServiceProxy::getInstance).thenReturn(proxy);
+            try (TestLogAppender appender = TestLogAppender.attach(CloudSystemInfoService.class, Level.WARN)) {
+                Assertions.assertEquals("inst-123", service.getInstanceId(SECRET_UID));
+                logs.verify(() -> LogUtils.maskCloudUniqueIdInLog(Mockito.any()), Mockito.never());
+
+                Assertions.assertThrows(IOException.class, () -> service.getInstanceId(SECRET_UID));
+                logs.verify(() -> LogUtils.maskCloudUniqueIdInLog(Mockito.any()));
+                Assertions.assertTrue(appender.contains(Level.WARN, "Failed to get instance info"));
+                Assertions.assertTrue(appender.contains(Level.WARN, "cloud_unique_id: \"******\""));
+                Assertions.assertFalse(appender.contains(Level.WARN, SECRET_UID));
+                Assertions.assertFalse(appender.contains(Level.WARN, PREV_SECRET_UID));
+            }
+            logs.clearInvocations();
+            try (TestLogAppender ignored = TestLogAppender.attach(CloudSystemInfoService.class, Level.OFF)) {
+                Assertions.assertThrows(IOException.class, () -> service.getInstanceId(SECRET_UID));
+                logs.verify(() -> LogUtils.maskCloudUniqueIdInLog(Mockito.any()), Mockito.never());
+            }
         }
     }
 }

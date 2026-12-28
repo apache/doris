@@ -282,22 +282,22 @@ protected:
         return req;
     }
 
-    void alter_node(const AlterClusterRequest& req, MetaServiceCode expected_code) {
+    void alter_node(const AlterClusterRequest& req, MetaServiceCode expected_code,
+                    bool expect_node_mismatch = false) {
         ScopedLegacyInstanceRpc legacy_instance_rpc;
         brpc::Controller cntl;
         AlterClusterResponse resp;
         meta_service->alter_cluster(&cntl, &req, &resp, brpc::DoNothing());
         ASSERT_FALSE(cntl.Failed());
         ASSERT_EQ(resp.status().code(), expected_code) << resp.status().msg();
+        const auto& msg = resp.status().msg();
+        if (expect_node_mismatch) {
+            EXPECT_NE(msg.find("failed to find node to update:"), std::string::npos) << msg;
+            EXPECT_NE(msg.find("******"), std::string::npos) << msg;
+        }
         for (const auto& node : req.cluster().nodes()) {
             if (!node.cloud_unique_id().empty()) {
-                EXPECT_EQ(resp.status().msg().find(node.cloud_unique_id()), std::string::npos)
-                        << resp.status().msg();
-                if (resp.status().msg().find("failed to find node to update:") !=
-                    std::string::npos) {
-                    EXPECT_NE(resp.status().msg().find("******"), std::string::npos)
-                            << resp.status().msg();
-                }
+                EXPECT_EQ(msg.find(node.cloud_unique_id()), std::string::npos) << msg;
             }
         }
     }
@@ -411,14 +411,23 @@ TEST_P(NodeStatusTest, RejectsMissingNodesWithoutPublishingPartialUpdates) {
         req.set_op(op);
         req.mutable_cluster()->add_nodes()->CopyFrom(instance.clusters(0).nodes(1));
         req.mutable_cluster()->mutable_nodes(1)->set_heartbeat_port(12345);
-        alter_node(req, MetaServiceCode::INVALID_ARGUMENT);
+        alter_node(req, MetaServiceCode::INVALID_ARGUMENT, /*expect_node_mismatch=*/true);
+        EXPECT_EQ(refreshes, 0);
+        check_nodes();
+
+        // Without a cluster ID, the resolver must match the known node by address and port.
+        req = request_for_node(0);
+        req.set_op(op);
+        req.mutable_cluster()->clear_cluster_id();
+        req.mutable_cluster()->mutable_nodes(0)->set_heartbeat_port(12345);
+        alter_node(req, MetaServiceCode::INVALID_ARGUMENT, /*expect_node_mismatch=*/true);
         EXPECT_EQ(refreshes, 0);
         check_nodes();
 
         req = request_for_node(0);
         req.set_op(op);
         req.mutable_cluster()->mutable_nodes(0)->set_cloud_unique_id("missing_uid");
-        alter_node(req, MetaServiceCode::INVALID_ARGUMENT);
+        alter_node(req, MetaServiceCode::INVALID_ARGUMENT, /*expect_node_mismatch=*/true);
         EXPECT_EQ(refreshes, 0);
         check_nodes();
 
