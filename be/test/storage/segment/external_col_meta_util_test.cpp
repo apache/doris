@@ -19,10 +19,12 @@
 
 #include <crc32c/crc32c.h>
 
+#include <any>
 #include <atomic>
 #include <chrono>
 #include <future>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -474,6 +476,103 @@ TEST(ExternalColMetaUtilTest, VariantExtMetaWriterAndReaderInteropAndCompatibili
     st = reader_new.has_prefix("", &has);
     ASSERT_TRUE(st.ok()) << st.to_json();
     EXPECT_TRUE(has);
+}
+
+TEST(ExternalColMetaUtilTest, VariantNestedGroupDiscoveryHonorsRootFlag) {
+    constexpr int32_t root_uid = 1;
+    ColumnReaderOptions column_opts;
+    column_opts.tablet_schema = std::make_shared<TabletSchema>();
+    TabletColumn tablet_column;
+    tablet_column.set_name("v1");
+    tablet_column.set_unique_id(root_uid);
+    tablet_column.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    column_opts.tablet_schema->append_column(std::move(tablet_column));
+
+    int discovery_calls = 0;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard enable_callback;
+    SyncPoint::CallbackGuard discovery_callback;
+    // The default Apache provider disables discovery. Enable the dispatch path for this test.
+    sync_point->set_call_back(
+            "VariantColumnReader::init:nested_group_discovery_enabled",
+            [](std::vector<std::any>&& args) { *try_any_cast<bool*>(args[0]) = true; },
+            &enable_callback);
+    sync_point->set_call_back(
+            "VariantColumnReader::init:discover_nested_groups",
+            [&](std::vector<std::any>&&) { ++discovery_calls; }, &discovery_callback);
+    sync_point->enable_processing();
+    Defer disable_sync_points {[&] { sync_point->disable_processing(); }};
+
+    const struct {
+        const char* name;
+        bool external;
+        bool has_statistics;
+        std::optional<bool> has_nested_group;
+        int expected_discovery_calls;
+    } cases[] = {{"v3_false", true, true, false, 0},
+                 {"v3_true", true, true, true, 1},
+                 {"v3_no_flag", true, true, std::nullopt, 1},
+                 {"v3_no_statistics", true, false, std::nullopt, 1},
+                 {"v2_false", false, true, false, 1}};
+
+    const test::ScopedTempDirectory dir("variant_nested_group_discovery");
+    auto fs = io::global_local_filesystem();
+    for (const auto& test_case : cases) {
+        SCOPED_TRACE(test_case.name);
+        auto footer = std::make_shared<SegmentFooterPB>();
+        footer->set_version(test_case.external ? SEGMENT_FOOTER_VERSION_V3_EXT_COL_META
+                                               : SEGMENT_FOOTER_VERSION_V2_BASELINE);
+        auto* root = footer->add_columns();
+        root->set_column_id(0);
+        root->set_unique_id(root_uid);
+        root->set_type(int(FieldType::OLAP_FIELD_TYPE_VARIANT));
+        root->set_encoding(PLAIN_ENCODING);
+        PathInData("v1").to_protobuf(root->mutable_column_path_info(), root_uid);
+        if (test_case.has_statistics) {
+            auto* stats = root->mutable_variant_statistics();
+            if (test_case.has_nested_group.has_value()) {
+                stats->set_has_nested_group(*test_case.has_nested_group);
+            }
+        }
+        auto* child = footer->add_columns();
+        child->set_column_id(1);
+        child->set_unique_id(2);
+        child->set_type(int(FieldType::OLAP_FIELD_TYPE_INT));
+        child->set_encoding(PLAIN_ENCODING);
+        PathInData("v1.key0").to_protobuf(child->mutable_column_path_info(), root_uid);
+
+        const auto path = (dir.path() / test_case.name).string();
+        io::FileWriterPtr writer;
+        ASSERT_TRUE(fs->create_file(path, &writer).ok());
+        if (test_case.external) {
+            auto status = ExternalColMetaUtil::write_external_column_meta(
+                    writer.get(), footer.get(), CompressionTypePB::LZ4,
+                    [&](const std::vector<Slice>& slices) {
+                        return writer->appendv(slices.data(), slices.size());
+                    });
+            ASSERT_TRUE(status.ok()) << status;
+        }
+        ASSERT_TRUE(append_footer_trailer(writer.get(), footer.get()).ok());
+        ASSERT_TRUE(writer->close().ok());
+
+        io::FileReaderSPtr file_reader;
+        ASSERT_TRUE(fs->open_file(path, &file_reader).ok());
+        ColumnMetaAccessor accessor;
+        ASSERT_TRUE(accessor.init(*footer, file_reader).ok());
+        VariantColumnReader reader;
+        OlapReaderStatistics stats;
+        discovery_calls = 0;
+        auto status = reader.init(column_opts, &accessor, footer, root_uid, footer->num_rows(),
+                                  file_reader, &stats);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(discovery_calls, test_case.expected_discovery_calls);
+
+        std::shared_ptr<ColumnReader> path_reader;
+        status = reader.create_path_reader(PathInData("key0"), column_opts, &accessor, *footer,
+                                           file_reader, footer->num_rows(), &path_reader, &stats);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_NE(path_reader, nullptr);
+    }
 }
 
 class VariantExternalMetaReaderTest : public testing::Test {
