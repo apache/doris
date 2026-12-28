@@ -27,6 +27,8 @@ class TableRpcThrottler;
 class MSBackpressureHandler;
 } // namespace cloud
 
+class CloudStorageEngine;
+
 class MSRpcRateLimitServices {
 public:
     MSRpcRateLimitServices();
@@ -44,6 +46,7 @@ public:
         return _ms_backpressure_handler.get();
     }
 
+    void bind_and_sync_storage_vault(CloudStorageEngine& engine);
     void start_background_threads();
     void reset_host_level_rate_limiters();
     void update_backpressure_throttle_params(int top_k, double ratio, double floor_qps);

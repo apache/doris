@@ -17,8 +17,10 @@
 
 #include "cloud/cloud_ms_rpc_rate_limit_services.h"
 
+#include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_ms_backpressure_handler.h"
 #include "cloud/cloud_ms_rpc_rate_limiters.h"
+#include "cloud/cloud_storage_engine.h"
 
 namespace doris {
 
@@ -30,6 +32,14 @@ MSRpcRateLimitServices::MSRpcRateLimitServices()
                   _table_rpc_qps_registry.get(), _table_rpc_throttler.get())) {}
 
 MSRpcRateLimitServices::~MSRpcRateLimitServices() = default;
+
+void MSRpcRateLimitServices::bind_and_sync_storage_vault(CloudStorageEngine& engine) {
+    auto& mgr = engine.meta_mgr();
+    mgr.set_host_level_ms_rpc_rate_limiters(host_level_ms_rpc_rate_limiters());
+    // A busy initial fetch must not spend the first table-level upgrade cooldown.
+    engine.sync_storage_vault();
+    mgr.set_ms_backpressure_handler(ms_backpressure_handler());
+}
 
 void MSRpcRateLimitServices::start_background_threads() {
     WARN_IF_ERROR(_table_rpc_qps_registry->start_cleanup_thread(),

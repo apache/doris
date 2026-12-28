@@ -33,7 +33,6 @@
 #include <vector>
 
 #include "cloud/cloud_cluster_info.h"
-#include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_ms_rpc_rate_limit_services.h"
 #include "cloud/cloud_ms_rpc_rate_limiters.h"
 #include "cloud/cloud_storage_engine.h"
@@ -457,11 +456,7 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
         auto cloud_engine = std::make_unique<CloudStorageEngine>(options);
         // Wire both RPC services before open() or any background worker can use the meta manager.
         _ms_rpc_rate_limit_services = std::make_unique<MSRpcRateLimitServices>();
-        auto& meta_mgr = cloud_engine->meta_mgr();
-        meta_mgr.set_host_level_ms_rpc_rate_limiters(
-                _ms_rpc_rate_limit_services->host_level_ms_rpc_rate_limiters());
-        meta_mgr.set_ms_backpressure_handler(
-                _ms_rpc_rate_limit_services->ms_backpressure_handler());
+        _ms_rpc_rate_limit_services->bind_and_sync_storage_vault(*cloud_engine);
         _storage_engine = std::move(cloud_engine);
     } else {
         std::cout << "start BE in local mode" << std::endl;

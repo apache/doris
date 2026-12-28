@@ -27,6 +27,7 @@
 
 #include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_ms_rpc_rate_limit_services.h"
+#include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
 #include "cpp/sync_point.h"
 #include "testutil/test_config.h"
@@ -482,32 +483,29 @@ TEST_F(TableRpcThrottlerTest, IndependentRpcTypes) {
 
 class MSBackpressureHandlerTest : public testing::Test {
 protected:
-    static void simulate_vault_busy(CloudMetaMgr& mgr, MSRpcRateLimitServices& services,
-                                    bool bootstrap) {
+    static void bind_with_busy_vault(CloudStorageEngine& engine, MSRpcRateLimitServices& services) {
         auto* sp = SyncPoint::get_instance();
         sp->enable_processing();
         Defer cleanup {[&] { sp->disable_processing(); }};
         SyncPoint::CallbackGuard guard;
-        bool called = false;
+        int calls = 0;
         sp->set_call_back(
-                "CloudMetaMgr::get_storage_vault_info.before_rpc",
+                "CloudStorageEngine::sync_storage_vault.fetch",
                 [&](auto&& args) {
-                    EXPECT_EQ(try_any_cast<HostLevelMSRpcRateLimiters*>(args[0]),
+                    ++calls;
+                    auto* mgr = try_any_cast<CloudMetaMgr*>(args[0]);
+                    EXPECT_EQ(mgr->host_level_ms_rpc_rate_limiters_,
                               services.host_level_ms_rpc_rate_limiters());
-                    auto* observer = try_any_cast<MSBackpressureHandler*>(args[1]);
-                    EXPECT_EQ(observer, bootstrap ? nullptr : services.ms_backpressure_handler());
-                    called = true;
-                    // Model MS_TOO_BUSY followed by a successful retry.
-                    if (observer) {
+                    // Model MS_TOO_BUSY followed by success, using the actual binding at fetch time.
+                    if (auto* observer = mgr->ms_backpressure_handler_) {
                         observer->on_ms_busy();
                     }
                     *try_any_cast_ret<Status>(args) = {Status::OK(), true};
                 },
                 &guard);
-        StorageVaultInfos infos;
-        bool vault_mode = false;
-        ASSERT_TRUE(mgr.get_storage_vault_info(&infos, &vault_mode, bootstrap).ok());
-        ASSERT_TRUE(called);
+        services.bind_and_sync_storage_vault(engine);
+        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(engine.meta_mgr().ms_backpressure_handler_, services.ms_backpressure_handler());
     }
 };
 
@@ -729,10 +727,8 @@ DORIS_TEST_CONFIG(MSBackpressureHandlerTest, DowngradeAfterInterval) {
 TEST_F(MSBackpressureHandlerTest, DowngradeAfterInterval) {
     MSRpcRateLimitServices services;
     auto* handler = services.ms_backpressure_handler();
-    CloudMetaMgr mgr;
-    mgr.set_host_level_ms_rpc_rate_limiters(services.host_level_ms_rpc_rate_limiters());
-    mgr.set_ms_backpressure_handler(handler);
-    simulate_vault_busy(mgr, services, /*bootstrap=*/true);
+    CloudStorageEngine engine(EngineOptions {});
+    bind_with_busy_vault(engine, services);
     EXPECT_EQ(handler->ticks_since_last_upgrade(), -1);
 
     constexpr auto rpc = LoadRelatedRpc::PREPARE_ROWSET;
@@ -747,7 +743,7 @@ TEST_F(MSBackpressureHandlerTest, DowngradeAfterInterval) {
     ASSERT_GT(registry->get_qps(rpc, 12345), 0);
     ASSERT_TRUE(handler->on_ms_busy());
     ASSERT_TRUE(services.table_rpc_throttler()->has_limit(rpc, 12345));
-    simulate_vault_busy(mgr, services, /*bootstrap=*/false);
+    EXPECT_FALSE(handler->on_ms_busy());
     EXPECT_EQ(handler->upgrade_level(), 1);
 
     services.start_background_threads();
