@@ -31,6 +31,7 @@ import java.util.Map;
 import java.util.Optional;
 
 public class TrinoSchemaCacheValue extends SchemaCacheValue {
+    private final Map<String, String> hivePartitionOptions;
     private ConnectorMetadata connectorMetadata;
     private Optional<ConnectorTableHandle> connectorTableHandle;
     private ConnectorTransactionHandle connectorTransactionHandle;
@@ -39,13 +40,19 @@ public class TrinoSchemaCacheValue extends SchemaCacheValue {
 
     public TrinoSchemaCacheValue(List<Column> schema, ConnectorMetadata connectorMetadata,
             Optional<ConnectorTableHandle> connectorTableHandle, ConnectorTransactionHandle connectorTransactionHandle,
-            Map<String, ColumnHandle> columnHandleMap, Map<String, ColumnMetadata> columnMetadataMap) {
+            Map<String, ColumnHandle> columnHandleMap, Map<String, ColumnMetadata> columnMetadataMap,
+            Map<String, String> hivePartitionOptions) {
         super(schema);
+        this.hivePartitionOptions = hivePartitionOptions;
         this.connectorMetadata = connectorMetadata;
         this.connectorTableHandle = connectorTableHandle;
         this.connectorTransactionHandle = connectorTransactionHandle;
         this.columnHandleMap = columnHandleMap;
         this.columnMetadataMap = columnMetadataMap;
+    }
+
+    public Map<String, String> getHivePartitionOptions() {
+        return hivePartitionOptions;
     }
 
     public ConnectorMetadata getConnectorMetadata() {

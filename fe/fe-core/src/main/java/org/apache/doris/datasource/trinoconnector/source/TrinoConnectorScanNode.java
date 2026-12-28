@@ -147,7 +147,7 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
             // the SPI getTableMetadata also parses unrelated SerDe properties and can fail on them.
             ConnectorTableHandle table = source.getTrinoConnectorTableHandle();
             List<?> keys = (List<?>) table.getClass().getMethod("getPartitionColumns").invoke(table);
-            Map<String, String> options = source.getCatalog().getHivePartitionOptions();
+            Map<String, String> options = source.getSchema().getHivePartitionOptions();
             Map<?, ?> projection = partitionProjection(table, options);
             boolean glue = projection.isEmpty() && "glue".equalsIgnoreCase(options.get("hive.metastore"));
             boolean canonical = Boolean.parseBoolean(
