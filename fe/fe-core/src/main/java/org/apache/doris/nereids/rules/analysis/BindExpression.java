@@ -77,6 +77,8 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.table.ExternalSearch;
 import org.apache.doris.nereids.trees.expressions.functions.table.PluginMetadataTable;
 import org.apache.doris.nereids.trees.expressions.functions.table.TableValuedFunction;
+import org.apache.doris.nereids.trees.expressions.functions.window.RowNumber;
+import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -116,6 +118,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUsingJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.trees.plans.visitor.InferPlanOutputAlias;
 import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.DataType;
@@ -329,14 +332,26 @@ public class BindExpression implements AnalysisRuleFactory {
             // Delete-only MERGE forwards target values but writes only position-delete row ids.
             validateMergeSpatialTypes(sink.getCols(), sink.child(), outputExprs);
         }
-        if (castExprs.equals(outputExprs)) {
-            if (sink.getOutputExprs().equals(outputExprs)) {
-                return sink;
-            }
-            return sink.withOutputExprs(outputExprs);
+        if (!castExprs.equals(outputExprs)) {
+            LogicalProject<?> project = new LogicalProject<>(castExprs, sink.child());
+            sink = (LogicalExternalRowLevelMergeSink<Plan>) sink.withChildAndUpdateOutput(project);
+        } else if (!sink.getOutputExprs().equals(outputExprs)) {
+            sink = sink.withOutputExprs(outputExprs);
         }
-        LogicalProject<?> project = new LogicalProject<>(castExprs, sink.child());
-        return (LogicalExternalRowLevelMergeSink<Plan>) sink.withChildAndUpdateOutput(project);
+        if (sink.isWritesDataFiles() && !sink.isRequireMergeCardinalityCheck()) {
+            // UPDATE may match multiple input rows, but must write only one replacement per physical target row.
+            // Select a complete row after binding and coercion so correlated values, including NULLs, stay together.
+            Plan source = sink.child();
+            List<NamedExpression> outputs = ImmutableList.copyOf(source.getOutput());
+            Alias rank = new Alias(new WindowExpression(new RowNumber(),
+                    ImmutableList.of(outputs.get(1)), ImmutableList.of()), "__DORIS_UPDATE_ROW_NUMBER__");
+            Plan window = new LogicalWindow<>(ImmutableList.of(rank), source);
+            Plan filter = new LogicalFilter<>(
+                    ImmutableSet.of(new EqualTo(rank.toSlot(), new BigIntLiteral(1))), window);
+            return (LogicalExternalRowLevelMergeSink<Plan>) sink.withChildAndUpdateOutput(
+                    new LogicalProject<>(outputs, filter));
+        }
+        return sink;
     }
 
     static void validateMergeSpatialTypes(List<Column> sinkColumns, Plan sourcePlan,
