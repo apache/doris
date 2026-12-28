@@ -40,9 +40,9 @@ suite("test_array_match_without_index") {
     """
     sql "sync"
 
-    // MATCH_ANY and MATCH_ALL see the words of all elements.
+    // These see the words of all elements. Rows 2 and 3 have the word of MATCH_REGEXP in a later element.
     order_qt_terms """
-        SELECT id, tags MATCH_ANY 'tail say', tags MATCH_ALL 'hello world', tags MATCH_REGEXP '^hel'
+        SELECT id, tags MATCH_ANY 'tail say', tags MATCH_ALL 'hello world', tags MATCH_REGEXP '^wor'
         FROM test_array_match_without_index"""
     // A phrase has to be inside one element. Rows 2 and 3 have the words in different elements.
     order_qt_phrase """
