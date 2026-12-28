@@ -465,7 +465,6 @@ Status ParquetReader::init_reader(
     }
     _current_row_group_index = RowGroupReader::RowGroupIndex {-1, 0, 0};
 
-    _table_column_names = &all_column_names;
     auto schema_desc = _file_metadata->schema();
 
     std::map<std::string, std::string> required_file_columns; // file column -> table column
@@ -499,6 +498,16 @@ Status ParquetReader::init_reader(
             _read_file_columns.emplace_back(name);
             _read_table_columns.emplace_back(alias->second);
             _read_table_columns_set.insert(alias->second);
+        }
+    }
+    // A historical schema can name a column absent from the footer. Keep it separate
+    // from schema-evolution defaults until the scanner supplies partition and fill columns.
+    if (_read_table_columns.size() + _missing_cols.size() < all_column_names.size()) {
+        for (const auto& name : all_column_names) {
+            if (_table_info_node_ptr->children_column_exists(name) &&
+                !_read_table_columns_set.contains(name)) {
+                _unresolved_columns.emplace_back(name);
+            }
         }
     }
     // build column predicates for column lazy read
@@ -538,6 +547,13 @@ Status ParquetReader::set_fill_columns(
                 partition_columns,
         const std::unordered_map<std::string, VExprContextSPtr>& missing_columns,
         const std::unordered_map<std::string, bool>& partition_value_is_null) {
+    for (const auto& name : _unresolved_columns) {
+        if (!partition_columns.contains(name) && !missing_columns.contains(name)) {
+            return Status::Corruption(
+                    "Parquet column '{}' mapped to '{}' has no data source in file '{}'", name,
+                    _table_info_node_ptr->children_file_column_name(name), _scan_range.path);
+        }
+    }
     _lazy_read_ctx.fill_partition_columns = partition_columns;
     _lazy_read_ctx.partition_value_is_null = partition_value_is_null;
     _lazy_read_ctx.fill_missing_columns = missing_columns;
