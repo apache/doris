@@ -70,12 +70,13 @@ public class PaimonRustWriteSupportTest {
     @Test
     public void testRowAndAvroRoutes() {
         List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
-                DataTypes.FIELD(1, "v", DataTypes.ARRAY(DataTypes.DECIMAL(18, 2))));
+                DataTypes.FIELD(1, "v", DataTypes.DECIMAL(18, 2)));
         for (String format : List.of("avro", "row")) {
-            Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of(), List.of(),
-                    Map.of("file.format", format, "bucket", "-1"))));
+            FileStoreTable append = writeTable(fields, List.of(), List.of(),
+                    Map.of("file.format", format, "bucket", "-1", "metadata.stats-mode", "none"));
+            Assertions.assertEquals(Optional.empty(), reason(append));
             FileStoreTable pk = writeTable(fields, List.of(), List.of("id"),
-                    Map.of("file.format", format, "bucket", "1", "write-only", "true"));
+                    Map.of("file.format", format, "bucket", "1", "write-only", "true", "metadata.stats-mode", "none"));
             Assertions.assertEquals(Optional.empty(), reason(pk));
             pk.options().put("write-only", "false");
             Assertions.assertEquals(Optional.of("automatic_compaction"), reason(pk));
@@ -84,7 +85,79 @@ public class PaimonRustWriteSupportTest {
             Assertions.assertEquals(Optional.empty(), reason(pk));
             pk.options().put("changelog-file.format", "orc");
             pk.options().put("changelog-file.compression", "none");
-            Assertions.assertEquals(Optional.of("column_type:ARRAY"), reason(pk));
+            Assertions.assertEquals(Optional.of("column_type:DECIMAL"), reason(pk));
+        }
+    }
+
+    @Test
+    public void preserveFormatOptionsAndManifestStatistics() {
+        for (String format : List.of("avro", "row", "orc")) {
+            FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "v", DataTypes.INT()));
+            Map<String, String> options = table.options();
+            options.put("file.format", format);
+            options.put("orc.compress", "NONE");
+            Assertions.assertEquals(Optional.of("manifest_stats"), reason(table));
+            for (String mode : List.of("counts", "full", "truncate(4)")) {
+                options.put("metadata.stats-mode", mode);
+                Assertions.assertEquals(Optional.of("manifest_stats"), reason(table));
+            }
+            options.put("metadata.stats-mode", "none");
+            Assertions.assertEquals(Optional.empty(), reason(table));
+            options.put("fields.v.stats-mode", "full");
+            Assertions.assertEquals(Optional.of("manifest_stats"), reason(table));
+        }
+        FileStoreTable pk = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                List.of(), List.of("id"), Map.of("bucket", "1", "write-only", "true",
+                        "changelog-producer", "input", "changelog-file.format", "avro"));
+        Assertions.assertEquals(Optional.of("manifest_stats"), reason(pk));
+        pk.options().put("changelog-file.stats-mode", "none");
+        Assertions.assertEquals(Optional.empty(), reason(pk));
+        pk.options().put("AVRO.codec", "bzip2");
+        Assertions.assertEquals(Optional.of("table_option:AVRO.codec"), reason(pk));
+        pk.options().remove("AVRO.codec");
+        pk.options().put("changelog-file.format", "orc");
+        pk.options().put("changelog-file.compression", "none");
+        pk.options().put("ORC.compress", "ZLIB");
+        Assertions.assertEquals(Optional.of("table_option:ORC.compress"), reason(pk));
+    }
+
+    @Test
+    public void respectBlockSizeAndPostponedEncoding() {
+        List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()));
+        for (String format : List.of("row", "avro")) {
+            FileStoreTable pending = writeTable(fields, List.of(), List.of("id"),
+                    Map.of("bucket", "-2", "file.format", format, "metadata.stats-mode", "none"));
+            Assertions.assertEquals(format.equals("avro"), reason(pending).isEmpty());
+            for (String size : List.of("4 kb", "16 b", "2 gb")) {
+                pending.options().put("file.block-size", size);
+                Assertions.assertEquals(Optional.of("file_format"), reason(pending));
+            }
+        }
+        FileStoreTable append = writeTable(fields, List.of(), List.of(),
+                Map.of("file.format", "row", "bucket", "-1", "metadata.stats-mode", "none"));
+        append.options().put("file.block-size", "4 kb");
+        Assertions.assertEquals(Optional.of("file_format"), reason(append));
+        append.options().put("file.block-size", "64 kb");
+        Assertions.assertEquals(Optional.empty(), reason(append));
+        FileStoreTable log = writeTable(fields, List.of(), List.of("id"), Map.of("bucket", "1", "write-only", "true",
+                "changelog-producer", "input", "changelog-file.format", "row", "file.block-size", "4 kb"));
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"), reason(log));
+    }
+
+    @Test
+    public void avroContainerAllocationRequiresJavaForDataAndInputLogs() {
+        for (DataType type : List.of(DataTypes.ARRAY(DataTypes.INT()), DataTypes.MAP(DataTypes.STRING(), DataTypes.INT()),
+                DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT())))) {
+            List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                    DataTypes.FIELD(1, "v", type));
+            FileStoreTable table = writeTable(fields, List.of(), List.of("id"),
+                    Map.of("bucket", "1", "file.format", "row", "metadata.stats-mode", "none", "write-only", "true"));
+            Assertions.assertEquals(Optional.empty(), reason(table));
+            table.options().put("changelog-producer", "input");
+            table.options().put("changelog-file.format", "avro");
+            Assertions.assertEquals(Optional.of("column_type:" + type.getTypeRoot()), reason(table));
+            table.options().put("file.format", "avro");
+            Assertions.assertEquals(Optional.of("column_type:" + type.getTypeRoot()), reason(table));
         }
     }
 
@@ -94,11 +167,17 @@ public class PaimonRustWriteSupportTest {
                 List.of(), List.of("id"), Map.of("bucket", "1", "write-only", "true"));
         Map<String, String> options = table.options();
         options.put("file.format", "avro");
-        for (String codec : List.of("zstd", "zstandard", "snappy", "deflate", "null")) {
+        options.put("metadata.stats-mode", "none");
+        for (String level : List.of("-5", "23")) {
+            options.put("file.compression.zstd-level", level);
+            Assertions.assertEquals(Optional.of("file_format"), reason(table));
+        }
+        options.put("file.compression.zstd-level", "5");
+        for (String codec : List.of("zstd", "snappy", "deflate", "null")) {
             options.put("file.compression", codec);
             Assertions.assertEquals(Optional.empty(), reason(table), codec);
         }
-        for (String codec : List.of("bzip2", "xz", "none", "uncompressed")) {
+        for (String codec : List.of("zstandard", "bzip2", "xz", "none", "uncompressed")) {
             options.put("file.compression", codec);
             Assertions.assertEquals(Optional.of("file_format"), reason(table), codec);
         }
@@ -143,7 +222,7 @@ public class PaimonRustWriteSupportTest {
     public void testInactiveCompactionSettings() {
         FileStoreTable table = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
                 List.of(), List.of("id"), Map.of("bucket", "1", "commit.force-compact", "false"));
-        Assertions.assertEquals(Optional.empty(), reason(table));
+        Assertions.assertEquals(Optional.of("automatic_compaction"), reason(table));
         Map<String, String> options = table.options();
         options.put("write-only", "true");
         options.put("compaction.min.file-num", "2");
@@ -205,6 +284,7 @@ public class PaimonRustWriteSupportTest {
         }
         options.put("file.suffix.include.compression", "false");
         Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("metadata.stats-mode", "none");
         options.put("file.format", "orc");
         options.put("file.compression", "uncompressed");
         Assertions.assertEquals(Optional.empty(), reason(table));
@@ -236,7 +316,7 @@ public class PaimonRustWriteSupportTest {
         List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
                 DataTypes.FIELD(1, "pt", DataTypes.STRING().notNull()));
         Map<String, String> options = Map.of("bucket", "-1", "write-only", "true",
-                "file.format", "orc", "file.compression", "none");
+                "metadata.stats-mode", "none", "file.format", "orc", "file.compression", "none");
         Assertions.assertEquals(Optional.of("cross_partition_index"),
                 reason(writeTable(fields, List.of("pt"), List.of("id"), options)));
         Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of("pt"), List.of("id", "pt"),
@@ -560,6 +640,7 @@ public class PaimonRustWriteSupportTest {
         for (DataField field : Arrays.asList(DataTypes.FIELD(0, "v", DataTypes.INT()),
                 DataTypes.FIELD(0, "v", DataTypes.DATE()), DataTypes.FIELD(0, "v", DataTypes.ARRAY(DataTypes.INT())))) {
             AppendOnlyFileStoreTable table = table("file:/warehouse/events", field);
+            table.options().put("metadata.stats-mode", "none");
             table.options().put("file.format", "orc");
             for (String compression : Arrays.asList("zstd", "none", "snappy")) {
                 table.options().put("file.compression", compression);
@@ -574,6 +655,7 @@ public class PaimonRustWriteSupportTest {
         List<String> columns = Collections.singletonList("id");
         FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "id", DataTypes.INT()));
         Map<String, String> options = table.options();
+        options.put("metadata.stats-mode", "none");
         options.put("file.format", "orc");
         options.put("file.compression", "none");
         options.put("file.compression.per.level", "0:zstd");
@@ -617,6 +699,7 @@ public class PaimonRustWriteSupportTest {
                 Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
             }
             options.remove("rowkind.field");
+            options.put("metadata.stats-mode", "none");
             options.put("file.format", "orc");
             options.put("file.compression", "none");
             Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));

@@ -460,7 +460,8 @@ public class PaimonBackendBoundTableTest {
         for (String format : List.of("orc", "parquet")) {
             for (String log : List.of("orc", "avro")) {
                 Map<String, String> options = Map.of("bucket", "1", "write-only", "true", "file.format", format,
-                        "orc.compress", "NONE", "changelog-producer", "input", "changelog-file.format", log);
+                        "metadata.stats-mode", "none", "orc.compress", "NONE",
+                        "changelog-producer", "input", "changelog-file.format", log);
                 FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
                         new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
                                 List.of(new DataField(0, "id", DataTypes.INT().notNull())),

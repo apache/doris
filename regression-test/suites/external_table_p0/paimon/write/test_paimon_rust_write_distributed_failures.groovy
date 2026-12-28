@@ -20,6 +20,7 @@ import com.amazonaws.auth.BasicAWSCredentials
 import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
 import com.amazonaws.services.s3.AmazonS3ClientBuilder
 import com.amazonaws.services.s3.model.ListObjectsV2Request
+import org.apache.doris.regression.action.ProfileAction
 import org.apache.doris.regression.util.DebugPoint
 import org.apache.doris.regression.util.NodeType
 import org.apache.doris.regression.util.Http
@@ -94,6 +95,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
         }
         return events
     }
+    def originalProfile = sql "SELECT @@enable_profile"
     def originalRust = sql "SELECT @@enable_paimon_rust_writer"
     def originalScanner = sql "SELECT @@force_jni_scanner"
     def originalParallelism = sql "SELECT @@parallel_pipeline_task_num"
@@ -102,6 +104,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
     def healthy = backends[0]
     def failing = backends[1]
     try {
+        sql "SET enable_profile=true"
         sql "SWITCH internal"
         sql "CREATE DATABASE IF NOT EXISTS regression_test"
         sql "USE regression_test"
@@ -137,7 +140,8 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
                 DROP TABLE IF EXISTS paimon.test_paimon_rust_distributed_db.retry_${data};
                 CREATE TABLE paimon.test_paimon_rust_distributed_db.retry_${data} (id BIGINT, payload STRING)
                 USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
-                    'file.format'='${data}', 'changelog-producer'='input', 'changelog-file.format'='${log}');
+                    'file.format'='${data}', 'metadata.stats-mode'='none',
+                    'changelog-producer'='input', 'changelog-file.format'='${log}');
             """
         }
         sql "DROP CATALOG IF EXISTS test_paimon_rust_distributed_catalog"
@@ -277,16 +281,19 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
             try {
                 GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.after", [timeout:120])
                 sql batch
+                String queryId = sql("SELECT last_query_id()")[0][0].toString()
+                new ProfileAction(context).getProfile(queryId, ["PaimonWriteBackend: Rust FFI", "RustWriteTime",
+                        "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
             } finally {
                 GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.after")
             }
             def published = snapshotIds()
             assertEquals(initial.size() + 1, published.size())
             assertEquals([[129L,129L]], sql("SELECT count(*),count(distinct id) FROM ${name}"))
-            assertEquals([[128L,128L,0L,127L]], sql("""SELECT count(*),count(distinct id),min(id),max(id)
+            assertEquals([[128L,128L,0L,127L,128L]], sql("""SELECT count(*),count(distinct id),min(id),max(id),
+                           sum(if(rowkind='+I' AND payload=repeat('x',1024),1,0))
                     FROM ${name}\$audit_log @incr('startSnapshotId'=${initial.last()[0]},
-                        'endSnapshotId'=${published.last()[0]}, 'incrementalBetweenScanMode'='changelog')
-                    WHERE rowkind='+I' AND payload=repeat('x',1024)"""))
+                        'endSnapshotId'=${published.last()[0]}, 'incrementalBetweenScanMode'='changelog')"""))
 
             files = keys(name, "bucket-0")
             try {
@@ -312,6 +319,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
         bePoint(healthy, blockPoint, false)
         bePoint(failing, blockPoint, false)
         bePoint(failing, failPoint, false)
+        sql "SET enable_profile=${originalProfile[0][0]}"
         sql "SET enable_paimon_rust_writer=${originalRust[0][0]}"
         sql "SET force_jni_scanner=${originalScanner[0][0]}"
         sql "SET parallel_pipeline_task_num=${originalParallelism[0][0]}"

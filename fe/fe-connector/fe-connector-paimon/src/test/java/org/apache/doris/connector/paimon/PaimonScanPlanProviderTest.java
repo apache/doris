@@ -71,6 +71,7 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -78,6 +79,8 @@ import org.apache.paimon.io.DataIncrement;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.predicate.Predicate;
+import org.apache.paimon.predicate.PredicateBuilder;
+import org.apache.paimon.reader.FileRecordIterator;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
@@ -115,6 +118,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -2076,15 +2080,21 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
-    @Test
-    public void primaryKeyRowProjectionUsesKeyValueSchema(@TempDir Path warehouse) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void primaryKeyRowProjectionUsesKeyValueSchema(boolean indexed, @TempDir Path warehouse)
+            throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
             catalog.createDatabase("db", false);
             Identifier id = Identifier.create("db", "row_projection");
-            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT()).column("v", DataTypes.INT())
+            Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT()).column("v", DataTypes.INT())
                     .primaryKey("id").option("bucket", "1").option("file.format", "row")
-                    .option("deletion-vectors.enabled", "false").build(), false);
+                    .option("deletion-vectors.enabled", Boolean.toString(indexed));
+            if (indexed) {
+                schema.option("pk-btree.index.columns", "id").option("data-file.thin-mode", "false");
+            }
+            catalog.createTable(id, schema.build(), false);
             Table table = catalog.getTable(id);
             for (int batch = 0; batch < 2; batch++) {
                 BatchWriteBuilder builder = table.copy(Map.of("write-only", "true")).newBatchWriteBuilder();
@@ -2093,7 +2103,7 @@ public class PaimonScanPlanProviderTest {
                     write.write(batch == 0 ? GenericRow.of(2, null) : GenericRow.of(3, 404));
                     commit.commit(write.prepareCommit());
                 }
-                if (batch == 0) {
+                if (!indexed && batch == 0) {
                     assertRowProjection(table, Arrays.asList(101, null));
                 }
             }
@@ -2105,6 +2115,72 @@ public class PaimonScanPlanProviderTest {
                 commit.commit(write.prepareCommit());
             }
             assertRowProjection(table, Arrays.asList(303, null, 404));
+            if (!indexed) {
+                return;
+            }
+            PredicateBuilder predicates = new PredicateBuilder(table.rowType());
+            Assertions.assertInstanceOf(IndexedSplit.class, table.newReadBuilder()
+                    .withFilter(predicates.equal(0, 1)).newScan().plan().splits().get(0));
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "row_projection", List.of(), List.of());
+            ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(1));
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")),
+                    ConnectorScanRequest.builder(handle, List.of(new PaimonColumnHandle("id", 0),
+                            new PaimonColumnHandle("v", 1)))
+                            .filter(Optional.of(filter)).build());
+            List<Integer> matches = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = table.newReadBuilder()
+                    .newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> {
+                    if (row.getInt(0) == 1) {
+                        matches.add(row.getInt(1));
+                    }
+                });
+            }
+            Assertions.assertEquals(List.of(303), matches);
+        }
+    }
+
+    @Test
+    public void primaryKeyRowMetadataForMissingField(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "row_metadata");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT()).column("v", DataTypes.INT())
+                    .primaryKey("id").option("bucket", "1").option("file.format", "row").build(), false);
+            BatchWriteBuilder builder = catalog.getTable(id).newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(1, 101));
+                commit.commit(write.prepareCommit());
+            }
+            catalog.alterTable(id, List.of(SchemaChange.addColumn("ts", DataTypes.TIMESTAMP(9))), false);
+            Table table = catalog.getTable(id);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "row_metadata", List.of(), List.of());
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of()),
+                    ConnectorScanRequest.builder(handle, List.of(new PaimonColumnHandle("ts", 2),
+                            new PaimonColumnHandle(PAIMON_FILE_PATH_COL, -1),
+                            new PaimonColumnHandle(PAIMON_ROW_POSITION_COL, -1))).build());
+            List<Split> splits = deserializeJniSplits(ranges);
+            Assertions.assertTrue(((DataSplit) splits.get(0)).rawConvertible());
+            try (RecordReader<InternalRow> reader = table.newReadBuilder()
+                    .withReadType(table.rowType().project(new int[] {2})).newRead().createReader(splits)) {
+                RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
+                Assertions.assertTrue(batch.next().isNullAt(0));
+                FileRecordIterator<?> physical = Assertions.assertInstanceOf(FileRecordIterator.class, batch);
+                Assertions.assertEquals(0L, physical.returnedPosition());
+                Assertions.assertEquals(((DataSplit) splits.get(0)).dataFiles().get(0).fileName(),
+                        physical.filePath().getName());
+                Assertions.assertNull(batch.next());
+                batch.releaseBatch();
+            }
         }
     }
 

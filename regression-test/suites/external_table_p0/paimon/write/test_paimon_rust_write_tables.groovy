@@ -52,7 +52,7 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         TBLPROPERTIES ('bucket'='2', 'bucket-key'='id', 'file.format'='parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pk_orc;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_pk_orc (id INT, v INT)
-        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='orc',
+        USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='orc', 'metadata.stats-mode'='none',
             'file.compression'='none', 'orc.compress'='NONE', 'write-only'='true');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pending;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_pending (id INT, v INT)
@@ -95,7 +95,7 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             'file.format'='parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_orc_compact;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_orc_compact (id INT, v INT)
-        USING paimon TBLPROPERTIES ('bucket'='1', 'bucket-key'='id', 'file.format'='orc', 'file.compression'='none');
+        USING paimon TBLPROPERTIES ('bucket'='1', 'bucket-key'='id', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_partial;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_partial (id INT, name STRING, score INT)
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='2',
@@ -114,18 +114,18 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pk_${fmt};
             CREATE TABLE paimon.test_paimon_rust_tables_db.t_pk_${fmt} (id INT, v INT)
             USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
-                'file.format'='${fmt}', 'commit.force-compact'='false', 'num-sorted-run.compaction-trigger'='5',
+                'file.format'='${fmt}', 'metadata.stats-mode'='none', 'commit.force-compact'='false', 'num-sorted-run.compaction-trigger'='5',
                 'file.compression.per.level'='1:zstd');
             DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_append_${fmt};
             CREATE TABLE paimon.test_paimon_rust_tables_db.t_append_${fmt}
                 (id INT, label STRING, amount DECIMAL(18,2), items ARRAY<INT>)
-            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}');
+            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', 'metadata.stats-mode'='none');
         """
     }
     spark_paimon_multi """
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_orc_none;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_orc_none (id INT, v INT)
-        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'orc.compress'='NONE');
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'orc.compress'='NONE');
     """
     def dataOptions = [parquet: "'file.compression'='snappy'", orc: "'orc.compress'='NONE'",
                        avro: "'avro.codec'='deflate'", row: "'file.compression'='zstd'"]
@@ -138,32 +138,40 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
     dataOptions.each { data, options ->
         spark_paimon_multi(logCodecs.collect { log, codec ->
             createPk("log_${data}_${log}", "v INT", """'bucket'='1', 'write-only'='true',
-                'file.format'='${data}', ${options}, 'sequence.field'='v',
+                'file.format'='${data}', 'metadata.stats-mode'='none', ${options}, 'sequence.field'='v',
                 'changelog-producer'='input', 'changelog-file.format'='${log}',
                 'changelog-file.compression'='${codec}'""")
         }.join("\n"))
     }
     ["avro", "row"].each { fmt ->
-        def fixed = "'bucket'='1', 'write-only'='true', 'file.format'='${fmt}'"
+        def fixed = "'bucket'='1', 'write-only'='true', 'file.format'='${fmt}', 'metadata.stats-mode'='none'"
         spark_paimon_multi([
             createPk("delta_${fmt}", "v INT, op STRING", "${fixed}, 'rowkind.field'='op'"),
             createPk("partial_${fmt}", "label STRING, score INT", "${fixed}, 'merge-engine'='partial-update'"),
             createPk("sum_${fmt}", "v INT", """${fixed}, 'merge-engine'='aggregation',
                 'fields.v.aggregate-function'='sum', 'deletion-vectors.enabled'='true',
                 'deletion-vectors.merge-on-read'='true'"""),
-            createPk("dyn_${fmt}", "v INT, label STRING", """'file.format'='${fmt}', 'write-only'='true',
+            createPk("dyn_${fmt}", "v INT, label STRING", """'file.format'='${fmt}', 'metadata.stats-mode'='none', 'write-only'='true',
                 'bucket'='-1', 'sequence.field'='v'""")
         ].join("\n"))
     }
     // Keep valid Java tables on both sides of the format, compaction and codec checks.
+    spark_paimon_multi(createPk("pending_row", "v INT", """'bucket'='-2', 'file.format'='row',
+        'metadata.stats-mode'='none', 'postpone.default-bucket-num'='2'"""))
     def fallbackCases = [
         avro_codec: ["'file.format'='avro', 'avro.codec'='bzip2'", "file_format"],
-        orc_codec: ["'file.format'='orc', 'orc.compress'='ZLIB'", "file_format"],
+        orc_codec: ["'file.format'='orc', 'metadata.stats-mode'='none', 'orc.compress'='ZLIB'", "file_format"],
         log_codec: ["""'file.format'='row', 'changelog-producer'='input',
             'changelog-file.format'='orc', 'changelog-file.compression'='zstd'""", "table_option:changelog-producer"],
         level_format: ["'file.format.per.level'='0:avro'", "table_option:file.format.per.level"],
         level_codec: ["'file.compression.per.level'='0:snappy'", "table_option:file.compression.per.level"],
         compact: ["'file.format'='row', 'commit.force-compact'='true'", "table_option:commit.force-compact"],
+        auto_regular: ["'commit.force-compact'='false'", "automatic_compaction"],
+        row_blocks: ["'file.format'='row', 'file.block-size'='4 kb'", "file_format"],
+        avro_stats: ["'file.format'='avro', 'metadata.stats-mode'='full'", "manifest_stats"],
+        row_stats: ["'file.format'='row'", "manifest_stats"],
+        avro_level: ["'file.format'='avro', 'file.compression'='zstd', 'file.compression.zstd-level'='-5'",
+                     "file_format"],
         auto_avro: ["'file.format'='avro'", "automatic_compaction"],
         auto_row: ["'file.format'='row'", "automatic_compaction"]
     ]
@@ -215,7 +223,8 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             sql """INSERT OVERWRITE TABLE ${append}
                 SELECT 1, 'abc', CAST(123.45 AS DECIMAL(18,2)), array(7, CAST(NULL AS INT))
                 UNION ALL SELECT 2, NULL, NULL, NULL"""
-            checkWriter("Rust FFI", "supported_overwrite")
+            checkWriter(fmt == "avro" ? "Java JNI" : "Rust FFI",
+                    fmt == "avro" ? "column_type:ARRAY" : "supported_overwrite")
             assertEquals([[fmt]], sql("SELECT DISTINCT file_format FROM ${append}\$files"))
             assertEquals([[1, "abc", 123.45, 7, null], [2, null, null, null, null]],
                     sql("SELECT id,label,amount,items[1],items[2] FROM ${append} ORDER BY id"))
@@ -260,6 +269,11 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                 checkWriter()
                 def end = snapshotIds(name).last()
                 assertEquals([[data]], sql("SELECT DISTINCT file_format FROM ${name}\$files"))
+                // The SDK chooses the reader from the suffix, even if the log format option was ignored.
+                def path = spark_paimon("SELECT file_path FROM paimon.test_paimon_rust_tables_db.`${name}\$files` LIMIT 1")[0][0]
+                def bucket = path.substring(0, path.lastIndexOf('/'))
+                def physicalLogs = spark_paimon("SELECT path FROM binaryFile.`${bucket}/changelog-*`")
+                assertTrue(!physicalLogs.isEmpty() && physicalLogs.every { it[0].endsWith(".${log}") })
                 assertEquals([[1,44],[2,22],[3,55]], sql("SELECT id,v FROM ${name} ORDER BY id"))
                 assertEquals([[1,11],[2,22]], sql("SELECT id,v FROM ${name} FOR VERSION AS OF ${start} ORDER BY id"))
                 assertEquals([["+I",2,12],["+I",1,33],["+I",1,44],["+I",3,55]],
@@ -327,6 +341,14 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             assertEquals([[1,2,"next"],[2,1,"reused"]], sql("SELECT * FROM ${dyn} ORDER BY id"))
             assertEquals(expected, sql("SELECT * FROM ${dyn} FOR VERSION AS OF ${before.last()} ORDER BY id"))
         }
+
+        sql "INSERT INTO pending_row SELECT 1,101 UNION ALL SELECT 2,202"
+        checkWriter("Java JNI", "file_format")
+        // The postponed format is consumed only when compaction assigns the final buckets.
+        spark_paimon """CALL paimon.sys.compact(
+                table => 'test_paimon_rust_tables_db.pending_row', compact_strategy => 'full')"""
+        sql "REFRESH TABLE pending_row"
+        assertEquals([[1,101],[2,202]], sql("SELECT id,v FROM pending_row ORDER BY id"))
 
         fallbackCases.each { name, spec ->
             sql "INSERT INTO fallback_${name} SELECT 1,101 UNION ALL SELECT 2,202"

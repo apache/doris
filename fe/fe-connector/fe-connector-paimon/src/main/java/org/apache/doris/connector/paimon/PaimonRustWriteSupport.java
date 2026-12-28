@@ -19,6 +19,7 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
@@ -39,7 +40,7 @@ import java.util.Set;
 
 /** Selects the table features supported by the Rust writer and its Java commit protocol. */
 public final class PaimonRustWriteSupport {
-    private static final Set<String> AVRO_CODECS = Set.of("null", "snappy", "deflate", "zstandard");
+    private static final Set<String> AVRO_CODECS = Set.of("null", "snappy", "deflate");
 
     private final FileStoreTable table;
     private final Map<String, String> options;
@@ -117,6 +118,13 @@ public final class PaimonRustWriteSupport {
         if (core.fileSuffixIncludeCompression()) {
             return Optional.of("table_option:file.suffix.include.compression");
         }
+        // Java folds only the format prefix. Rust looks up the exact stored key, so a
+        // mixed-case prefix could silently change the codec or the Avro record schema.
+        for (String key : options.keySet()) {
+            if (nonCanonicalPrefix(key, format) || (input && nonCanonicalPrefix(key, logFormat))) {
+                return Optional.of("table_option:" + key);
+            }
+        }
         String compression = options.get("file.compression");
         if (!supportsFormat(format, compression)) {
             return Optional.of("file_format");
@@ -135,11 +143,25 @@ public final class PaimonRustWriteSupport {
         return !levels.isEmpty() && (!core.writeOnly() || levels.containsKey(0));
     }
 
+    private static boolean nonCanonicalPrefix(String key, String format) {
+        String prefix = format + ".";
+        return !key.startsWith(prefix) && key.regionMatches(true, 0, prefix, 0, prefix.length());
+    }
+
     private boolean supportsFormat(String name, String compression) {
+        // Row ignores file.block-size. Postponed writers get no format options at all.
+        if ("row".equals(name) || (postpone && "avro".equals(name))) {
+            MemorySize size = core.toConfiguration().get(CoreOptions.FILE_BLOCK_SIZE);
+            if (size != null && size.getBytes() != 64 * 1024) {
+                return false;
+            }
+        }
         switch (name) {
             case "parquet":
-            case "row":
                 return true;
+            case "row":
+                // Pending files omit the key prefix that Java compaction decodes by position.
+                return !postpone;
             case "orc":
                 // PaimonWriteBinding supplies the missing generic codec for an explicit ORC override.
                 String orc = options.get("orc.compress");
@@ -152,7 +174,13 @@ public final class PaimonRustWriteSupport {
                     // The postponed writer creates its format writer without table options.
                     return !postpone && AVRO_CODECS.contains(codec);
                 }
-                return compression == null || "zstd".equalsIgnoreCase(compression) || AVRO_CODECS.contains(compression);
+                // Java's zstandard alias uses the registered codec default, not the
+                // generic level. Rust also clamps levels outside [0, 22].
+                if (compression == null || "zstd".equalsIgnoreCase(compression)) {
+                    int level = core.toConfiguration().get(CoreOptions.FILE_COMPRESSION_ZSTD_LEVEL);
+                    return level >= 0 && level <= 22;
+                }
+                return AVRO_CODECS.contains(compression);
             default:
                 return false;
         }
@@ -240,14 +268,35 @@ public final class PaimonRustWriteSupport {
         if (!postpone && (!append || core.bucket() > 0) && !core.writeOnly() && requiresJavaCompaction()) {
             return Optional.of("automatic_compaction");
         }
+        // Only the Parquet encoder returns value statistics. Even the Java default
+        // truncate(16) provides file pruning, and a field can override a disabled mode.
+        if (needsJavaStats()) {
+            return Optional.of("manifest_stats");
+        }
         return Optional.empty();
+    }
+
+    private boolean needsJavaStats() {
+        boolean data = !"parquet".equals(format);
+        boolean log = input && !"parquet".equals(logFormat);
+        if (!data && !log) {
+            return false;
+        }
+        String mode = append ? core.statsMode() : core.statsModePerLevel().getOrDefault(0, core.statsMode());
+        String logMode = core.changelogFileStatsMode();
+        return (data && !"none".equalsIgnoreCase(mode))
+                || (log && !"none".equalsIgnoreCase(logMode == null ? mode : logMode))
+                || options.entrySet().stream().anyMatch(entry -> entry.getKey().startsWith("fields.")
+                        && entry.getKey().endsWith(".stats-mode") && !"none".equalsIgnoreCase(entry.getValue()));
     }
 
     // Java commits Rust files without running the SDK compactor. Preserve the original
     // simple Parquet routes, but never bypass automatic compaction on newer routes.
     private boolean requiresJavaCompaction() {
         String scheme = table.location().toUri().getScheme();
-        return !"parquet".equals(format) || !"main".equals(CoreOptions.branch(options))
+        // Disabling forced compaction does not disable regular sorted-run compaction.
+        return options.containsKey("commit.force-compact") || !"parquet".equals(format)
+                || !"main".equals(CoreOptions.branch(options))
                 || "s3a".equals(scheme) || "oss".equals(scheme) || input
                 || options.containsKey("rowkind.field") || options.containsKey("file-index.bloom-filter.columns")
                 || Boolean.parseBoolean(options.get("deletion-vectors.enabled"))
@@ -337,6 +386,12 @@ public final class PaimonRustWriteSupport {
     }
 
     private static boolean supportsType(DataType type, String format, boolean nested) {
+        // Avro materializes owned values and a second encoding buffer. Compact
+        // Arrow input bytes cannot bound this peak for variable-size containers.
+        if ("avro".equals(format) && (type instanceof ArrayType || type instanceof MapType
+                || type instanceof RowType)) {
+            return false;
+        }
         boolean orc = "orc".equals(format);
         switch (type.getTypeRoot()) {
             case BOOLEAN:

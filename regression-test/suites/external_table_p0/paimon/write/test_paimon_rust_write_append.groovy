@@ -55,15 +55,15 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             'file-index.bloom-filter.columns'='id');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc (id INT, v STRING)
-        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_part_float;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_part_float (id INT, p FLOAT)
         USING paimon PARTITIONED BY (p) TBLPROPERTIES
-            ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+            ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_part_double;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_part_double (id INT, p DOUBLE)
         USING paimon PARTITIONED BY (p) TBLPROPERTIES
-            ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+            ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_override;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_override (id INT, v STRING)
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc',
@@ -93,7 +93,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_nested;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_nested (id INT, v ARRAY<INT>)
-        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'file.compression'='none');
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_tracking;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_tracking (
             id BIGINT, payload STRING
@@ -108,13 +108,13 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             CREATE TABLE paimon.test_paimon_rust_write_db.part_${fmt}
                 (id INT NOT NULL, payload STRING NOT NULL, region STRING, shard INT)
             USING paimon PARTITIONED BY (region, shard)
-            TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', ${codec},
+            TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', 'metadata.stats-mode'='none', ${codec},
                 'dynamic-partition-overwrite'='true', 'commit.force-compact'='false');
             DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.roll_${fmt};
             CREATE TABLE paimon.test_paimon_rust_write_db.roll_${fmt}
                 (id BIGINT, payload STRING, part INT)
             USING paimon PARTITIONED BY (part)
-            TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', ${codec},
+            TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', 'metadata.stats-mode'='none', ${codec},
                 'target-file-size'='16 kb', 'target-file-row-num'='256');
         """
     }
@@ -124,7 +124,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             CREATE TABLE paimon.test_paimon_rust_write_db.evolve_${fmt}
                 (id INT, n INT, price DECIMAL(18,2), day_col DATE, at_time TIMESTAMP_NTZ,
                     tags MAP<STRING,INT>, items ARRAY<STRUCT<code:INT,label:STRING>>)
-            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}');
+            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}', 'metadata.stats-mode'='none');
         """
     }
     sql "DROP CATALOG IF EXISTS test_paimon_rust_write_catalog"
@@ -239,7 +239,8 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                         map('a',1,'b',CAST(NULL AS INT)),
                         array(named_struct('code',7,'label','old'),NULL)
                     UNION ALL SELECT 2,NULL,NULL,NULL,NULL,NULL,NULL"""
-            checkWriter("Rust FFI", "supported_append", [])
+            checkWriter(fmt == "avro" ? "Java JNI" : "Rust FFI",
+                    fmt == "avro" ? "column_type:MAP" : "supported_append", [])
             spark_paimon_multi """
                 ALTER TABLE paimon.test_paimon_rust_write_db.${name} ALTER COLUMN n TYPE BIGINT;
                 ALTER TABLE paimon.test_paimon_rust_write_db.${name} ADD COLUMN extra STRING;
@@ -247,7 +248,8 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             sql "REFRESH TABLE ${name}"
             sql """INSERT INTO ${name} (extra,n,id,tags,items)
                     SELECT 'new',4294967297,3,map('a',3),array(named_struct('code',9,'label','new'))"""
-            checkWriter("Rust FFI", "supported_append", [])
+            checkWriter(fmt == "avro" ? "Java JNI" : "Rust FFI",
+                    fmt == "avro" ? "column_type:MAP" : "supported_append", [])
             def evolvedProjection = """id,n,price,CAST(day_col AS STRING),CAST(at_time AS STRING),
                     CAST(map_size(tags) AS INT),
                     tags['a'],tags['b'],CAST(size(items) AS INT),
@@ -277,7 +279,9 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                     sql "SET batch_size=512"
                     start.await(60, java.util.concurrent.TimeUnit.SECONDS)
                     sql """INSERT INTO ${name}
-                            SELECT number+${writer * 16384},concat('payload-',cast(number as string)),number%4
+                            SELECT number+${writer * 16384},
+                                   concat('payload-',cast(number+${writer * 16384} as string)),
+                                   (number+${writer * 16384})%5
                             FROM numbers('number'='16384')"""
                     checkWriter("Rust FFI", "supported_append", ["RustWriteTime"])
                 }
@@ -294,8 +298,8 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             assertEquals(32768L, rolled.sum { it[1] as long })
             assertEquals([[32768L,32768L,0L,32767L]], sql("SELECT count(*),count(distinct id),min(id),max(id) FROM ${name}"))
             assertEquals([[0L]], sql("""SELECT count(*) FROM ${name}
-                    WHERE payload IS NULL OR payload != concat('payload-',cast(id%16384 as string))
-                       OR part IS NULL OR part != id%4"""))
+                    WHERE payload IS NULL OR payload != concat('payload-',cast(id as string))
+                       OR part IS NULL OR part != id%5"""))
         }
 
         setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 1]) {

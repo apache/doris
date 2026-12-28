@@ -94,6 +94,7 @@ import org.apache.paimon.table.source.BucketVectorSearchSplit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.InnerTableScan;
+import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
@@ -1106,6 +1107,19 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         List<Split> paimonSplits = fileCreationTime.isPresent()
                 ? planFileCreationTimeSplits(table, pinnedOptions, predicates, fileCreationTime.get())
                 : planSplits(scan);
+        if (!table.primaryKeys().isEmpty() && paimonSplits.stream().anyMatch(
+                PaimonScanPlanProvider::indexedRowSplit)) {
+            // Indexed PK reads project raw Row positions too. Replan with the original predicates
+            // and snapshot, since discarding just the index ranges can reintroduce filtered rows.
+            ReadBuilder plain = table.copy(Map.of(CoreOptions.GLOBAL_INDEX_ENABLED.key(), "false")).newReadBuilder();
+            if (!predicates.isEmpty()) {
+                plain.withFilter(predicates);
+            }
+            if (projected.length > 0) {
+                plain.withProjection(projected);
+            }
+            paimonSplits = planSplits(plain.newScan());
+        }
         stashScanProfile(session, table, paimonHandle, metricRegistry);
 
         String defaultFileFormat = table.options().getOrDefault(
@@ -1170,7 +1184,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     continue;
                 }
             }
-            ranges.add(buildJniScanRange(split, defaultFileFormat,
+            ranges.add(buildJniScanRange(jniWrappedSplit(table, split), defaultFileFormat,
                     Collections.emptyMap(), false, weightDenominator));
         }
 
@@ -1344,6 +1358,19 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     continue;
                 }
                 DataSplit jniSplit = jniDataSplit(table, dataSplit);
+                if (requiresMetadataColumns && jniSplit != dataSplit && needsNanosecondReader
+                        && legacyOrcSchemaTable.get() instanceof FileStoreTable sourceTable) {
+                    // All-null projections of newly added fields need no physical Row offsets.
+                    // Retain the raw iterator so file paths and row positions remain available.
+                    FileStoreTable branch = legacyOrcSplitTable(sourceTable, dataSplit);
+                    RowType projection = branch == table ? scanReadType : branchReadType(rowType, branch, readFieldIds);
+                    if (dataSplit.dataFiles().stream().allMatch(file -> file.schemaId() != branch.schema().id()
+                            && withSchemaHistoryAuthentication(() -> historicalType(historyHandle, branch,
+                                    file.schemaId())).getFields().stream().noneMatch(
+                                            field -> projection.containsField(field.id())))) {
+                        jniSplit = dataSplit;
+                    }
+                }
                 // Schema evolution fallbacks can expose metadata through the SDK's physical iterator.
                 // Raw convertibility alone does not select the SDK raw reader: historical primary-key
                 // files without delete counts require merging and lose physical file/row positions.
@@ -1374,6 +1401,34 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // Companion-file planning bypasses convertToRawFiles, but the anchor has the same casts.
         return anchor.schemaId() == table.schema().id() || !schemaCasts.computeIfAbsent(anchor.schemaId(),
                 id -> needsSdkCast(historicalType(handle, table, id), readType));
+    }
+
+    private static boolean indexedRowSplit(Split split) {
+        if (split instanceof QueryAuthSplit auth) {
+            return indexedRowSplit(auth.split());
+        }
+        if (!(split instanceof DataSplit) && split instanceof FallbackReadFileStoreTable.FallbackSplit fallback) {
+            return indexedRowSplit(fallback.wrapped());
+        }
+        return split instanceof IndexedSplit indexed && indexed.dataSplit().dataFiles().stream()
+                .anyMatch(file -> "row".equalsIgnoreCase(file.fileFormat()));
+    }
+
+    private static Split jniWrappedSplit(Table table, Split split) {
+        if (split instanceof DataSplit data) {
+            return jniDataSplit(table, data);
+        }
+        // Authorization and fallback routing must survive the switch to the key-value reader.
+        if (split instanceof QueryAuthSplit auth) {
+            Split inner = jniWrappedSplit(table, auth.split());
+            return inner == auth.split() ? split : new QueryAuthSplit(inner, auth.authResult());
+        }
+        if (split instanceof FallbackReadFileStoreTable.FallbackSplit fallback) {
+            Split inner = jniWrappedSplit(table, fallback.wrapped());
+            return inner == fallback.wrapped() ? split
+                    : FallbackReadFileStoreTable.toFallbackSplit(inner, fallback.isFallback());
+        }
+        return split;
     }
 
     static DataSplit jniDataSplit(Table table, DataSplit split) {
