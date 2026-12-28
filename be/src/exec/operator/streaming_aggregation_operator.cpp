@@ -19,6 +19,7 @@
 
 #include <gen_cpp/Metrics_types.h>
 
+#include <algorithm>
 #include <array>
 #include <memory>
 #include <utility>
@@ -30,6 +31,7 @@
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/primitive_type.h"
 #include "cpp/sync_point.h"
 #include "exec/operator/operator.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
@@ -110,6 +112,25 @@ Status StreamingAggLocalState::open(RuntimeState* state) {
     DCHECK(!_probe_expr_ctxs.empty());
 
     RETURN_IF_ERROR(_init_hash_method(_probe_expr_ctxs));
+
+    // The key and all partial columns must have the same row count. One unsupported
+    // aggregate (e.g. ARRAY_AGG alongside SUM) keeps the whole block on the per-row path.
+    if (p._is_first_phase && _probe_expr_ctxs.size() == 1 && !_aggregate_evaluators.empty() &&
+        std::ranges::all_of(_aggregate_evaluators, [](const auto* evaluator) {
+            return !evaluator->is_merge() && evaluator->supports_streaming_agg_run_serialization();
+        })) {
+        // Short runs save expensive string copies, but fixed-width states already have
+        // cheap batch writers. Keep the existing threshold for decimal SUM.
+        const bool has_string_state =
+                std::ranges::any_of(_aggregate_evaluators, [](const auto* evaluator) {
+                    return is_string_type(evaluator->get_serialized_type()->get_primitive_type());
+                });
+        const bool single_decimal =
+                _aggregate_evaluators.size() == 1 &&
+                is_decimal(_aggregate_evaluators.front()->get_return_type()->get_primitive_type());
+
+        _min_rows_per_run = (has_string_state || single_decimal) ? 2 : 16;
+    }
 
     // Determine whether to use simple count aggregation.
     // StreamingAgg only operates in update + serialize mode: input is raw data, output is serialized intermediate state.
@@ -330,7 +351,8 @@ namespace {
 
 // Use an exact adjacent-key test. The input need not be globally sorted, and the final
 // aggregate still merges all partial states for a key, including non-adjacent runs.
-IColumn::Selector find_bigint_runs(const IColumn& column, uint32_t rows) {
+IColumn::Selector find_bigint_runs(const IColumn& column, uint32_t rows,
+                                   uint32_t min_rows_per_run) {
     const IColumn* data = &column;
     if (column.is_nullable()) {
         const auto& nullable = assert_cast<const ColumnNullable&>(column);
@@ -349,15 +371,16 @@ IColumn::Selector find_bigint_runs(const IColumn& column, uint32_t rows) {
     for (uint32_t row = 1; row < sample_size; ++row) {
         sample_runs += values[row] != values[row - 1];
     }
-    if (sample_runs > sample_size / 2) {
+    if (sample_runs > sample_size / min_rows_per_run) {
         return {};
     }
 
     // The sample can miss a high-cardinality tail. Prove the whole batch qualifies before
     // allocating a selector on the memory-bypass path.
+    const size_t max_runs = rows / min_rows_per_run;
     size_t num_runs = sample_runs;
     for (uint32_t row = sample_size; row < rows; ++row) {
-        if (values[row] != values[row - 1] && ++num_runs > rows / 2) {
+        if (values[row] != values[row - 1] && ++num_runs > max_runs) {
             return {};
         }
     }
@@ -405,20 +428,24 @@ Status StreamingAggLocalState::_pre_agg_with_serialized_key(doris::Block* in_blo
     if (_should_not_do_pre_agg(rows)) {
         // Compact runs can emit fewer rows than they received. None reached the hash table.
         _bypassed_input_rows += rows;
-        if (key_size == 1 && p._is_first_phase && limit < 0 && _aggregate_evaluators.size() == 1 &&
-            _aggregate_evaluators[0]->supports_streaming_agg_run_serialization()) {
-            auto* evaluator = _aggregate_evaluators[0];
-            const auto starts = find_bigint_runs(*key_columns[0], rows);
+        if (_min_rows_per_run != 0 && limit < 0) {
+            const auto starts = find_bigint_runs(*key_columns[0], rows, _min_rows_per_run);
             if (!starts.empty()) {
+                SCOPED_TIMER(_insert_values_to_column_timer);
                 auto key_column = key_columns[0]->clone_empty();
                 key_column->insert_indices_from(*key_columns[0], starts.begin(), starts.end());
-                auto values = evaluator->create_serialize_column();
-                values->reserve(starts.size());
-                RETURN_IF_ERROR(evaluator->streaming_agg_serialize_runs(in_block, starts, *values));
-                *out_block =
-                        Block({{std::move(key_column), _probe_expr_ctxs[0]->root()->data_type(),
-                                _probe_expr_ctxs[0]->root()->expr_name()},
-                               {std::move(values), evaluator->get_serialized_type(), ""}});
+                ColumnsWithTypeAndName columns;
+                columns.reserve(1 + _aggregate_evaluators.size());
+                const auto& key = _probe_expr_ctxs[0]->root();
+                columns.emplace_back(std::move(key_column), key->data_type(), key->expr_name());
+                for (auto* evaluator : _aggregate_evaluators) {
+                    auto values = evaluator->create_serialize_column();
+                    values->reserve(starts.size());
+                    RETURN_IF_ERROR(
+                            evaluator->streaming_agg_serialize_runs(in_block, starts, *values));
+                    columns.emplace_back(std::move(values), evaluator->get_serialized_type(), "");
+                }
+                out_block->swap(Block(columns));
                 return Status::OK();
             }
         }

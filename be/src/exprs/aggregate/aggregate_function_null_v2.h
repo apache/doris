@@ -212,6 +212,10 @@ public:
         nested_function->reset(nested_place(place));
     }
 
+    bool supports_streaming_agg_run_serialization() const override {
+        return this->nested_function->supports_streaming_agg_run_serialization();
+    }
+
     bool is_trivial() const override { return false; }
 
     bool has_legacy_nullable_state_format() const override { return true; }
@@ -631,10 +635,6 @@ public:
                       AggregateFunctionNullUnaryInlineV2<NestFuction, result_is_nullable>>(
                       nested_function_, arguments, is_window_function_, be_exec_version) {}
 
-    bool supports_streaming_agg_run_serialization() const override {
-        return this->nested_function->supports_streaming_agg_run_serialization();
-    }
-
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena& arena) const override {
         const auto* column =
@@ -948,6 +948,27 @@ public:
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn** columns,
                                 Arena& arena) const override {
         add_batch_selected_impl(batch_size, columns, arena, [&](size_t) { return place; });
+    }
+
+    void add_batch_range(size_t begin, size_t end, AggregateDataPtr place, const IColumn** columns,
+                         Arena& arena, bool has_null) override {
+        if (has_null) {
+            // A NULL in either argument disqualifies the row, including the largest BY key.
+            for (size_t row = begin; row <= end; ++row) {
+                add(place, columns, row, arena);
+            }
+        } else if (begin <= end) {
+            std::array<const IColumn*, MAX_ARGS> nested_columns;
+            for (size_t i = 0; i < number_of_arguments; ++i) {
+                nested_columns[i] = is_nullable[i]
+                                            ? &assert_cast<const ColumnNullable&>(*columns[i])
+                                                       .get_nested_column()
+                                            : columns[i];
+            }
+            this->set_flag(place);
+            this->nested_function->add_batch_range(begin, end, this->nested_place(place),
+                                                   nested_columns.data(), arena, false);
+        }
     }
 
     template <typename Serialize>

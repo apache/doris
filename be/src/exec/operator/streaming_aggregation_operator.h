@@ -94,6 +94,7 @@ private:
 
     bool _should_expand_hash_table = true;
     int64_t _bypassed_input_rows = 0;
+    uint32_t _min_rows_per_run = 0; // Zero disables run serialization for this operator.
     Arena _agg_arena_pool;
     AggregatedDataVariantsUPtr _agg_data = nullptr;
     std::vector<AggFnEvaluator*> _aggregate_evaluators;

@@ -147,6 +147,11 @@ public:
 
     String get_name() const override { return Data::name(); }
 
+    bool supports_streaming_agg_run_serialization() const override {
+        return Data::UsesFixedLengthStateSerialization ||
+               is_string_type(_data_type->get_primitive_type());
+    }
+
     DataTypePtr get_return_type() const override { return _data_type; }
 
     bool is_trivial() const override {
@@ -175,6 +180,32 @@ public:
             this->data(place).change_if_better(*columns[0], 0, arena);
         } else {
             Base::add_batch_single_place(batch_size, place, columns, arena);
+        }
+    }
+
+    void add_batch_range(size_t begin, size_t end, AggregateDataPtr place, const IColumn** columns,
+                         Arena& arena, bool has_null) override {
+        if (begin > end) {
+            return;
+        }
+        if constexpr (Data::IS_ANY) {
+            this->add(place, columns, begin, arena);
+        } else if constexpr (std::is_base_of_v<SingleValueDataString, Data>) {
+            // Compare views first. For an increasing sequence of URLs, MAX copies only the last.
+            const auto& strings = assert_cast<const ColumnString&>(*columns[0]);
+            constexpr bool is_min =
+                    std::is_same_v<Data, AggregateFunctionMinData<SingleValueDataString>>;
+            size_t best = begin;
+            for (size_t row = begin + 1; row <= end; ++row) {
+                const auto candidate = strings.get_data_at(row);
+                const auto current = strings.get_data_at(best);
+                if (is_min ? candidate < current : candidate > current) {
+                    best = row;
+                }
+            }
+            this->add(place, columns, best, arena);
+        } else {
+            Base::add_batch_range(begin, end, place, columns, arena, has_null);
         }
     }
 

@@ -60,6 +60,8 @@ public:
     bool is_simple_count() const override { return true; }
     String get_name() const override { return "count"; }
 
+    bool supports_streaming_agg_run_serialization() const override { return true; }
+
     DataTypePtr get_return_type() const override { return std::make_shared<DataTypeInt64>(); }
 
     bool is_trivial() const override { return true; }
@@ -75,6 +77,13 @@ public:
     void add_batch_single_place(size_t batch_size, AggregateDataPtr place, const IColumn**,
                                 Arena&) const override {
         data(place).count += batch_size;
+    }
+
+    void add_batch_range(size_t begin, size_t end, AggregateDataPtr place, const IColumn**, Arena&,
+                         bool) override {
+        if (begin <= end) {
+            data(place).count += end - begin + 1;
+        }
     }
 
     void reset(AggregateDataPtr place) const override {
@@ -211,6 +220,8 @@ public:
 
     String get_name() const override { return "count"; }
 
+    bool supports_streaming_agg_run_serialization() const override { return true; }
+
     DataTypePtr get_return_type() const override { return std::make_shared<DataTypeInt64>(); }
 
     bool is_trivial() const override { return true; }
@@ -238,6 +249,21 @@ public:
         }
         data(place).count +=
                 simd::count_zero_num(reinterpret_cast<const int8_t*>(null_map.data()), batch_size);
+    }
+
+    void add_batch_range(size_t begin, size_t end, AggregateDataPtr place, const IColumn** columns,
+                         Arena&, bool has_null) override {
+        if (begin > end) {
+            return;
+        }
+        const size_t size = end - begin + 1;
+        if (!has_null) {
+            data(place).count += size;
+            return;
+        }
+        const auto& null_map = assert_cast<const ColumnNullable&>(*columns[0]).get_null_map_data();
+        data(place).count += simd::count_zero_num(
+                reinterpret_cast<const int8_t*>(null_map.data() + begin), size);
     }
 
     void reset(AggregateDataPtr place) const override { data(place).count = 0; }

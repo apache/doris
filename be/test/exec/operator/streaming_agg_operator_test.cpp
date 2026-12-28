@@ -18,15 +18,18 @@
 
 #include <gtest/gtest.h>
 
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "common/exception.h"
 #include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
@@ -41,6 +44,7 @@
 #include "exec/operator/operator_helper.h"
 #include "exec/operator/streaming_agg_memory_limit.h"
 #include "exec/operator/streaming_aggregation_operator.h"
+#include "exprs/aggregate/aggregate_function.h"
 #include "runtime/workload_management/io_context.h"
 #include "runtime/workload_management/memory_context.h"
 #include "testutil/column_helper.h"
@@ -120,12 +124,17 @@ struct StreamingAggOperatorTest : public testing::Test {
     ObjectPool pool;
 
     Status open_sum(DataTypePtr input, DataTypePtr result, const DataTypes& keys) {
+        return open_aggregates({input}, keys,
+                               {create_agg_fn(pool, "sum", {input}, result, input->is_nullable())});
+    }
+
+    Status open_aggregates(DataTypes inputs, const DataTypes& keys,
+                           std::vector<AggFnEvaluator*> functions) {
         op = std::make_shared<MockStreamingAggOperatorX>(true);
-        DataTypes inputs {input};
+        const size_t key_start = inputs.size();
         inputs.insert(inputs.end(), keys.begin(), keys.end());
         child_op->set_mock_row_desc(std::make_unique<MockRowDescriptor>(inputs, &pool));
-        op->_aggregate_evaluators.push_back(
-                create_agg_fn(pool, "sum", {input}, result, input->is_nullable()));
+        op->_aggregate_evaluators = std::move(functions);
         op->_pool = &pool;
         op->_needs_finalize = false;
 
@@ -135,7 +144,7 @@ struct StreamingAggOperatorTest : public testing::Test {
         RETURN_IF_ERROR(op->prepare(state.get()));
         for (size_t key = 0; key < keys.size(); ++key) {
             op->_probe_expr_ctxs.push_back(
-                    MockSlotRef::create_mock_context(static_cast<int>(key + 1), keys[key]));
+                    MockSlotRef::create_mock_context(static_cast<int>(key_start + key), keys[key]));
         }
         auto local = std::make_unique<MockStreamingAggLocalState>(state.get(), op.get());
         LocalStateInfo info {.parent_profile = &profile,
@@ -148,6 +157,22 @@ struct StreamingAggOperatorTest : public testing::Test {
         local_state = local.get();
         state->emplace_local_state(op->operator_id(), std::move(local));
         return local_state->open(state.get());
+    }
+
+    // Read the actual partial states after the producer has reset and destroyed its accumulator.
+    Field merge_runs(const Block& out, size_t column, std::initializer_list<size_t> rows) {
+        const auto& fn = local_state->_aggregate_evaluators[column - 1]->_function;
+        Arena arena;
+        AggregateFunctionGuard merged(fn.get());
+        for (const size_t row : rows) {
+            AggregateFunctionGuard part(fn.get());
+            fn->deserialize_from_column_row(part.data(), *out.get_by_position(column).column, row,
+                                            arena);
+            fn->merge(merged.data(), part.data(), arena);
+        }
+        auto result = fn->get_return_type()->create_column();
+        fn->insert_result_into(merged.data(), *result);
+        return (*result)[0];
     }
 };
 
@@ -202,6 +227,148 @@ TEST_F(StreamingAggOperatorTest, AdjacentDecimalSumRunsCountAllBypassedInput) {
         }
         EXPECT_TRUE(local_state->close(state.get()).ok());
     }
+}
+
+TEST_F(StreamingAggOperatorTest, SharedRunsMergeAcrossAnAllNullGroup) {
+    const auto integer = std::make_shared<DataTypeInt64>();
+    const auto input = make_nullable(integer);
+    const auto fp = std::make_shared<DataTypeFloat64>();
+    ASSERT_TRUE(open_aggregates({input}, {integer},
+                                {create_agg_fn(pool, "sum", {input}, integer, true),
+                                 create_agg_fn(pool, "count", {}, integer, false),
+                                 create_agg_fn(pool, "count", {input}, integer, false),
+                                 create_agg_fn(pool, "avg", {input}, fp, true),
+                                 create_agg_fn(pool, "min", {input}, integer, true),
+                                 create_agg_fn(pool, "max", {input}, integer, true),
+                                 create_agg_fn(pool, "any_value", {input}, integer, true)})
+                        .ok());
+    local_state->should_not_do_pre_agg = true;
+    auto values = ColumnInt64::create();
+    auto nulls = ColumnUInt8::create();
+    auto keys = ColumnInt64::create();
+    for (int64_t i = 0; i < 256; ++i) {
+        // Key 0 has valid values [1,2,3,4] and [34,35] in separate runs.
+        // The intervening run has no valid values.
+        const auto run = i / 16;
+        keys->get_data().push_back(run == 2 ? 0 : run);
+        values->get_data().push_back(i + 1);
+        nulls->get_data().push_back(run == 1 || (run == 2 ? i != 33 && i != 34 : i % 16 >= 4));
+    }
+    Block in {{{ColumnNullable::create(std::move(values), std::move(nulls)), input, "value"},
+               {std::move(keys), integer, "key"}}};
+    ASSERT_TRUE(op->push(state.get(), &in, false).ok());
+    const auto& out = *local_state->_pre_aggregated_block;
+    ASSERT_EQ(out.rows(), 16);
+    ASSERT_EQ(out.columns(), 8);
+    for (const auto& column : out) {
+        ASSERT_EQ(column.column->size(), 16);
+    }
+    EXPECT_EQ(local_state->_bypassed_input_rows, 256);
+    EXPECT_EQ(local_state->_get_hash_table_size(), 0);
+    EXPECT_EQ(out.get_by_position(0).column->get_int(2), 0);
+    EXPECT_EQ(merge_runs(out, 1, {0, 2}).get<TYPE_BIGINT>(), 79);
+    EXPECT_EQ(merge_runs(out, 2, {0, 2}).get<TYPE_BIGINT>(), 32);
+    EXPECT_EQ(merge_runs(out, 3, {0, 2}).get<TYPE_BIGINT>(), 6);
+    EXPECT_DOUBLE_EQ(merge_runs(out, 4, {0, 2}).get<TYPE_DOUBLE>(), 79.0 / 6);
+    EXPECT_EQ(merge_runs(out, 5, {0, 2}).get<TYPE_BIGINT>(), 1);
+    EXPECT_EQ(merge_runs(out, 6, {0, 2}).get<TYPE_BIGINT>(), 35);
+    EXPECT_EQ(merge_runs(out, 7, {2}).get<TYPE_BIGINT>(), 34);
+    EXPECT_EQ(merge_runs(out, 2, {1}).get<TYPE_BIGINT>(), 16);
+    EXPECT_EQ(merge_runs(out, 3, {1}).get<TYPE_BIGINT>(), 0);
+    for (size_t column : {1, 4, 5, 6, 7}) {
+        EXPECT_TRUE(merge_runs(out, column, {1}).is_null());
+    }
+    EXPECT_TRUE(local_state->close(state.get()).ok());
+}
+
+TEST_F(StreamingAggOperatorTest, StringRunsKeepIndependentWinners) {
+    const auto integer = std::make_shared<DataTypeInt64>();
+    const auto value = make_nullable(std::make_shared<DataTypeString>());
+    const auto rank = make_nullable(integer);
+    const auto str = std::make_shared<DataTypeString>();
+    ASSERT_TRUE(open_aggregates({value, rank}, {integer},
+                                {create_agg_fn(pool, "min", {value}, str, true),
+                                 create_agg_fn(pool, "max", {value}, str, true),
+                                 create_agg_fn(pool, "any_value", {value}, str, true),
+                                 create_agg_fn(pool, "min_by", {value, rank}, str, true),
+                                 create_agg_fn(pool, "max_by", {value, rank}, str, true)})
+                        .ok());
+    local_state->should_not_do_pre_agg = true;
+    for (bool with_nulls : {false, true}) {
+        auto strings = ColumnString::create();
+        auto ranks = ColumnInt64::create();
+        auto nulls = ColumnUInt8::create();
+        auto rank_nulls = ColumnUInt8::create();
+        auto keys = ColumnInt64::create();
+        const std::string urls[] = {std::string(256, 'm'), std::string("a\0x", 3), "z", "b"};
+        const int64_t scores[] = {10, 30, 30, 5};
+        for (size_t i = 0; i < 256; ++i) {
+            keys->get_data().push_back(i / 4);
+            const auto& url = urls[i % 4];
+            strings->insert_data(url.data(), url.size());
+            ranks->get_data().push_back(scores[i % 4]);
+            nulls->get_data().push_back(with_nulls && (i / 4 == 1 || i == 9));
+            rank_nulls->get_data().push_back(with_nulls && i == 11);
+        }
+        Block in {{{ColumnNullable::create(std::move(strings), std::move(nulls)), value, "url"},
+                   {ColumnNullable::create(std::move(ranks), std::move(rank_nulls)), rank, "rank"},
+                   {std::move(keys), integer, "key"}}};
+        ASSERT_TRUE(op->push(state.get(), &in, false).ok());
+        Block out;
+        bool eos = false;
+        ASSERT_TRUE(op->pull(state.get(), &out, &eos).ok());
+        ASSERT_EQ(out.rows(), 64);
+        ASSERT_EQ(out.columns(), 6);
+        EXPECT_EQ(merge_runs(out, 1, {0}).get<TYPE_STRING>(), urls[1]);
+        EXPECT_EQ(merge_runs(out, 2, {0}).get<TYPE_STRING>(), urls[2]);
+        EXPECT_EQ(merge_runs(out, 3, {0}).get<TYPE_STRING>(), urls[0]);
+        // Tied maximums keep the first valid value, and NULL in either BY argument skips the row.
+        EXPECT_EQ(merge_runs(out, 4, {2}).get<TYPE_STRING>(), with_nulls ? urls[0] : urls[3]);
+        EXPECT_EQ(merge_runs(out, 5, {2}).get<TYPE_STRING>(), with_nulls ? urls[2] : urls[1]);
+        if (with_nulls) {
+            for (size_t column = 1; column <= 5; ++column) {
+                EXPECT_TRUE(merge_runs(out, column, {1}).is_null());
+            }
+        }
+    }
+    EXPECT_TRUE(local_state->close(state.get()).ok());
+}
+
+TEST_F(StreamingAggOperatorTest, FixedWidthRunsRequireSufficientReduction) {
+    const auto integer = std::make_shared<DataTypeInt64>();
+    ASSERT_TRUE(open_aggregates({}, {integer}, {create_agg_fn(pool, "count", {}, integer, false)})
+                        .ok());
+    local_state->should_not_do_pre_agg = true;
+    for (int length : {8, 16}) {
+        auto keys = ColumnInt64::create();
+        for (int i = 0; i < 256; ++i) {
+            keys->get_data().push_back(i / length);
+        }
+        Block in {{{std::move(keys), integer, "key"}}};
+        Block out;
+        ASSERT_TRUE(local_state->do_pre_agg(state.get(), &in, &out).ok());
+        ASSERT_EQ(out.rows(), length == 8 ? 256 : 16);
+        EXPECT_EQ(merge_runs(out, 1, {0}).get<TYPE_BIGINT>(), length == 8 ? 1 : 16);
+    }
+    EXPECT_TRUE(local_state->close(state.get()).ok());
+}
+
+TEST_F(StreamingAggOperatorTest, UnsupportedAggregateKeepsAllColumnsOnPerRowPath) {
+    const auto fp = std::make_shared<DataTypeFloat64>();
+    const auto integer = std::make_shared<DataTypeInt64>();
+    ASSERT_TRUE(open_aggregates({fp}, {integer},
+                                {create_agg_fn(pool, "count", {}, integer, false),
+                                 create_agg_fn(pool, "sum", {fp}, fp, false)})
+                        .ok());
+    local_state->should_not_do_pre_agg = true;
+    Block in {{{ColumnFloat64::create(256, 1.5), fp, "value"},
+               {ColumnInt64::create(256, 7), integer, "key"}}};
+    ASSERT_TRUE(op->push(state.get(), &in, false).ok());
+    const auto& out = *local_state->_pre_aggregated_block;
+    ASSERT_EQ(out.rows(), 256);
+    EXPECT_EQ(merge_runs(out, 1, {0, 255}).get<TYPE_BIGINT>(), 2);
+    EXPECT_EQ(merge_runs(out, 2, {0, 255}).get<TYPE_DOUBLE>(), 3.0);
+    EXPECT_TRUE(local_state->close(state.get()).ok());
 }
 
 TEST_F(StreamingAggOperatorTest, DecimalSumRejectsHighCardinalityTailBeforeAllocatingRuns) {

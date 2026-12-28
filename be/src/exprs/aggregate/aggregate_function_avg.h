@@ -168,6 +168,11 @@ public:
 
     String get_name() const override { return "avg"; }
 
+    bool supports_streaming_agg_run_serialization() const override {
+        // AVG(BIGINT) returns DOUBLE but accumulates an integer sum until finalization.
+        return is_decimal(Data::ResultPType) || is_int(Data::ResultPType);
+    }
+
     DataTypePtr get_return_type() const override {
         if constexpr (is_decimal(T)) {
             return std::make_shared<ResultDataType>(
