@@ -1430,7 +1430,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return;
         }
         // A thin file omits the key prefix. Both SDKs can interpret a value as a key.
-        // Check the writing branch's historical option even after the table is altered.
+        // Per-write overrides in either direction keep the schema ID unchanged.
+        // The physical record is authoritative, even if the table defaults to thin.
         Map<FileStoreTable, Map<Long, TableSchema>> schemas = new java.util.IdentityHashMap<>();
         Set<Path> checked = new HashSet<>();
         Supplier<PaimonRowLayout> layout = com.google.common.base.Suppliers.memoize(PaimonRowLayout::new);
@@ -1457,10 +1458,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     TableSchema schema = schemas.computeIfAbsent(branch, ignored -> new HashMap<>())
                             .computeIfAbsent(file.schemaId(), id -> id == branch.schema().id()
                                     ? branch.schema() : branch.schemaManager().schema(id));
-                    if (new CoreOptions(schema.options()).dataFileThinMode()) {
-                        throw new DorisConnectorException("Cannot safely read primary-key Paimon Row files written "
-                                + "with data-file.thin-mode=true. Rewrite these files with a supported layout.");
-                    }
                     Path path = file.externalPath().map(Path::new).orElseGet(() -> {
                         if (underlying instanceof DataSplit data) {
                             return new Path(data.bucketPath(), file.fileName());
@@ -1470,7 +1467,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                                 file.fileName());
                     });
                     if (checked.add(path)) {
-                        layout.get().validate(branch.fileIO(), path, schema);
+                        layout.get().validate(branch.fileIO(), path, schema, branch.coreOptions());
                     }
                     return null;
                 });

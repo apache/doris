@@ -101,6 +101,11 @@ public final class PaimonRustWriteSupport {
             return Optional.of(options.containsKey("cross-partition-upsert.index-ttl")
                     ? "cross_partition_index_ttl" : "cross_partition_index");
         }
+        // HASH_DYNAMIC restores every existing key hash of a touched partition
+        // outside the Rust resource context, even for a single-row INSERT.
+        if (table.bucketMode() == BucketMode.HASH_DYNAMIC) {
+            return Optional.of("dynamic_bucket_index");
+        }
         // The C writer emits level-0 files without compaction. First-row batch
         // scans skip those files, so a successful INSERT would remain invisible.
         if (core.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW) {
@@ -161,9 +166,9 @@ public final class PaimonRustWriteSupport {
         }
         switch (name) {
             case "parquet":
-                // A mixed writer must preserve the Parquet side too. Hadoop LZ4 and
-                // LZ4_RAW differ, and parquet-rs silently substitutes invalid levels.
-                return !input || format.equals(logFormat) || isUncompressed(compression)
+                // Hadoop LZ4 and LZ4_RAW differ even without a separate log.
+                // parquet-rs silently substitutes invalid compression levels.
+                return isUncompressed(compression)
                         || "snappy".equalsIgnoreCase(compression)
                         || ((compression == null || "zstd".equalsIgnoreCase(compression)) && boundedZstd());
             case "row":
@@ -212,10 +217,11 @@ public final class PaimonRustWriteSupport {
         boolean mergeOnRead = !append && Boolean.parseBoolean(options.get("deletion-vectors.merge-on-read"));
         for (Map.Entry<String, String> option : options.entrySet()) {
             String key = option.getKey();
-            // The SDK validates the changelog format even for an append table with no changelog.
+            // Shared maps validate every format at table open, even inactive levels and logs.
             if (key.startsWith("fields.") && key.endsWith(".map.storage-layout")
                     && "shared-shredding".equalsIgnoreCase(option.getValue())
                     && (!"parquet".equals(format) || !"parquet".equals(logFormat) || postpone
+                            || !core.fileFormatPerLevel().isEmpty() || !core.fileCompressionPerLevel().isEmpty()
                             || !supportsMapCompression(compression)
                             || !supportsMapCompression(options.get("changelog-file.compression")))) {
                 return Optional.of("shared_map_format");
@@ -224,12 +230,8 @@ public final class PaimonRustWriteSupport {
                     && ("avro".equals(format) || (input && "avro".equals(logFormat)))) {
                 return Optional.of("table_option:" + key);
             }
-            // Java uses '#' for column-specific Parquet codecs. Rust applies a table codec.
-            if (key.equals("parquet.compression") || key.startsWith("parquet.compression.")
-                    || key.startsWith("parquet.compression#")
-                    // Other Java Parquet options (including Bloom filters) are ignored on mixed writes.
-                    || (input && !format.equals(logFormat) && key.startsWith("parquet.")
-                            && ("parquet".equals(format) || "parquet".equals(logFormat)))) {
+            // Rust ignores Java Parquet options such as column codecs, dictionaries and Bloom filters.
+            if (key.startsWith("parquet.") && ("parquet".equals(format) || (input && "parquet".equals(logFormat)))) {
                 return Optional.of("table_option:" + key);
             }
             if ((mergeOnRead && key.equals("deletion-vectors.enabled") && Boolean.parseBoolean(option.getValue()))

@@ -40,6 +40,11 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             id BIGINT, seq BIGINT, payload STRING
         ) USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='-1',
             'sequence.field'='seq', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_buffered;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_buffered (
+            id BIGINT, seq BIGINT, payload STRING
+        ) USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+            'sequence.field'='seq', 'file.format'='parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_cross;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_cross (
             id BIGINT, region STRING, seq BIGINT, payload STRING
@@ -154,6 +159,9 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             createPk("sum_${fmt}", "v INT", """${fixed}, 'merge-engine'='aggregation',
                 'fields.v.aggregate-function'='sum', 'deletion-vectors.enabled'='true',
                 'deletion-vectors.merge-on-read'='true'"""),
+            createPk("fixed_seq_${fmt}", "v INT, label STRING", "${fixed}, 'sequence.field'='v'"),
+            createPk("many_buckets_${fmt}", "v INT", """'file.format'='${fmt}', 'metadata.stats-mode'='none',
+                'write-only'='true', 'bucket'='128'"""),
             createPk("dyn_${fmt}", "v INT, label STRING", """'file.format'='${fmt}', 'metadata.stats-mode'='none', 'write-only'='true',
                 'bucket'='-1', 'sequence.field'='v'""")
         ].join("\n"))
@@ -169,6 +177,10 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         level_format: ["'file.format.per.level'='0:avro'", "table_option:file.format.per.level"],
         level_codec: ["'file.compression.per.level'='0:snappy'", "table_option:file.compression.per.level"],
         compact: ["'file.format'='row', 'commit.force-compact'='true'", "table_option:commit.force-compact"],
+        pure_bloom: ["""'file.format'='parquet', 'commit.force-compact'='false',
+            'parquet.bloom.filter.enabled'='true'""", "table_option:parquet.bloom.filter.enabled"],
+        pure_dictionary: ["""'file.format'='parquet', 'commit.force-compact'='false',
+            'parquet.enable.dictionary'='false'""", "table_option:parquet.enable.dictionary"],
         mixed_bloom: ["""'file.format'='parquet', 'parquet.bloom.filter.enabled'='true',
             'changelog-producer'='input', 'changelog-file.format'='avro',
             'changelog-file.stats-mode'='none'""", "table_option:parquet.bloom.filter.enabled"],
@@ -329,34 +341,50 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             checkWriter()
             assertEquals([[1,14],[2,0]], sql("SELECT id,v FROM ${sumTable} ORDER BY id"))
 
-            // Reuse the dynamic bucket index across writers, an aborted commit and a full overwrite.
+            // Opening a single bucket must not reserve buffers for all 128 buckets.
+            sql "INSERT INTO many_buckets_${fmt} VALUES (1,10)"
+            checkWriter()
+            assertEquals([[1,10]], sql("SELECT * FROM many_buckets_${fmt}"))
+
+            // A one-key update can restore the entire unbudgeted hash index.
             def dyn = "dyn_${fmt}"
+            sql "INSERT INTO ${dyn} SELECT 1,20,'base' UNION ALL SELECT 2,10,NULL"
+            checkWriter("Java JNI", "dynamic_bucket_index")
+            sql "INSERT INTO ${dyn} SELECT 1,15,'stale' UNION ALL SELECT 2,30,'updated'"
+            checkWriter("Java JNI", "dynamic_bucket_index")
+            assertEquals([[1,20,"base"],[2,30,"updated"]], sql("SELECT * FROM ${dyn} ORDER BY id"))
+            sql "INSERT OVERWRITE TABLE ${dyn} SELECT 1,1,'replacement'"
+            checkWriter("Java JNI", "dynamic_bucket_index")
+            assertEquals([[1,1,"replacement"]], sql("SELECT * FROM ${dyn}"))
+
+            // Keep physical Rust abort and retry coverage on fixed buckets.
+            def fixedSeq = "fixed_seq_${fmt}"
             sql "SET enable_paimon_rust_writer=false"
-            sql "INSERT INTO ${dyn} SELECT 1,20,'java' UNION ALL SELECT 2,10,NULL"
+            sql "INSERT INTO ${fixedSeq} SELECT 1,20,'java' UNION ALL SELECT 2,10,NULL"
             checkWriter("Java JNI", "rust_writer_disabled")
             sql "SET enable_paimon_rust_writer=true"
-            sql "INSERT INTO ${dyn} SELECT 1,15,'stale' UNION ALL SELECT 2,30,'rust'"
+            sql "INSERT INTO ${fixedSeq} SELECT 1,15,'stale' UNION ALL SELECT 2,30,'rust'"
             checkWriter()
-            def before = snapshotIds(dyn)
+            def before = snapshotIds(fixedSeq)
             def expected = [[1,20,"java"],[2,30,"rust"]]
-            assertEquals(expected, sql("SELECT * FROM ${dyn} ORDER BY id"))
+            assertEquals(expected, sql("SELECT * FROM ${fixedSeq} ORDER BY id"))
             test {
-                sql "INSERT INTO ${dyn} VALUES (1,50,'uncommitted'),(NULL,60,'invalid')"
+                sql "INSERT INTO ${fixedSeq} VALUES (1,50,'uncommitted'),(NULL,60,'invalid')"
                 exception "Paimon Rust write failed, SDK error code=4"
             }
-            assertEquals(before, snapshotIds(dyn))
-            assertEquals(expected, sql("SELECT * FROM ${dyn} ORDER BY id"))
+            assertEquals(before, snapshotIds(fixedSeq))
+            assertEquals(expected, sql("SELECT * FROM ${fixedSeq} ORDER BY id"))
             sql "SET enable_paimon_rust_writer=false"
-            sql "INSERT INTO ${dyn} SELECT 2,40,'java-next'"
+            sql "INSERT INTO ${fixedSeq} SELECT 2,40,'java-next'"
             checkWriter("Java JNI", "rust_writer_disabled")
             sql "SET enable_paimon_rust_writer=true"
-            assertEquals([[1,20,"java"],[2,40,"java-next"]], sql("SELECT * FROM ${dyn} ORDER BY id"))
-            sql "INSERT OVERWRITE TABLE ${dyn} SELECT 1,1,'replacement'"
+            assertEquals([[1,20,"java"],[2,40,"java-next"]], sql("SELECT * FROM ${fixedSeq} ORDER BY id"))
+            sql "INSERT OVERWRITE TABLE ${fixedSeq} SELECT 1,1,'replacement'"
             checkWriter("Rust FFI", "supported_overwrite")
-            sql "INSERT INTO ${dyn} SELECT 1,2,'next' UNION ALL SELECT 2,1,'reused'"
+            sql "INSERT INTO ${fixedSeq} SELECT 1,2,'next' UNION ALL SELECT 2,1,'reused'"
             checkWriter()
-            assertEquals([[1,2,"next"],[2,1,"reused"]], sql("SELECT * FROM ${dyn} ORDER BY id"))
-            assertEquals(expected, sql("SELECT * FROM ${dyn} FOR VERSION AS OF ${before.last()} ORDER BY id"))
+            assertEquals([[1,2,"next"],[2,1,"reused"]], sql("SELECT * FROM ${fixedSeq} ORDER BY id"))
+            assertEquals(expected, sql("SELECT * FROM ${fixedSeq} FOR VERSION AS OF ${before.last()} ORDER BY id"))
         }
 
         sql "INSERT INTO pending_row SELECT 1,101 UNION ALL SELECT 2,202"
@@ -539,36 +567,41 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                 sql("""SELECT CAST(id AS STRING), CAST(event_time AS STRING), payload
                     FROM t_typed_key ORDER BY id"""))
 
-        // A new Rust writer must restore the Java snapshot and retain dynamic HASH indexes.
+        // Preserve sequence ordering when the hash index requires Java.
         sql """INSERT INTO t_dynamic SELECT 1, 20, 'rust-new'
             UNION ALL SELECT 2, 10, CAST(NULL AS STRING)"""
-        checkWriter()
+        checkWriter("Java JNI", "dynamic_bucket_index")
         sql "INSERT INTO t_dynamic SELECT 1, 15, 'stale' UNION ALL SELECT 3, 10, 'third'"
-        checkWriter()
+        checkWriter("Java JNI", "dynamic_bucket_index")
         order_qt_dynamic "SELECT * FROM t_dynamic ORDER BY id"
         compareWithSpark("t_dynamic")
+        sql "INSERT INTO t_buffered SELECT 1,20,'winner'"
+        checkWriter()
+        def bufferedSnapshots = snapshotIds("t_buffered")
         setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 1]) {
             test {
-                sql "INSERT INTO t_dynamic VALUES (1, 30, 'must-not-commit')"
+                sql "INSERT INTO t_buffered VALUES (1, 30, 'must-not-commit')"
                 exception "exceeds writer budget 1"
             }
         }
+        assertEquals(bufferedSnapshots, snapshotIds("t_buffered"))
+        assertEquals([[1L,20L,"winner"]], sql("SELECT * FROM t_buffered"))
         order_qt_dynamic_after_failure "SELECT * FROM t_dynamic ORDER BY id"
 
         // Cumulative primary-key input exceeds 64 MiB. The bounded sort buffer
         // must flush repeatedly instead of retaining the whole INSERT.
         setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 67108864]) {
-            sql """INSERT INTO t_dynamic
+            sql """INSERT INTO t_buffered
                 SELECT number + 1000, 1, REPEAT('x', 4096) FROM numbers('number'='20000')"""
             checkWriter()
         }
         qt_dynamic_large_input """SELECT COUNT(*), MIN(id), MAX(id), SUM(LENGTH(payload))
-            FROM t_dynamic WHERE id >= 1000"""
+            FROM t_buffered WHERE id >= 1000"""
         assertSparkDorisResultEquals(
                 spark_paimon("""SELECT COUNT(*), MIN(id), MAX(id), SUM(LENGTH(payload))
-                    FROM paimon.test_paimon_rust_tables_db.t_dynamic WHERE id >= 1000"""),
+                    FROM paimon.test_paimon_rust_tables_db.t_buffered WHERE id >= 1000"""),
                 sql("""SELECT COUNT(*), MIN(id), MAX(id), SUM(LENGTH(payload))
-                    FROM t_dynamic WHERE id >= 1000"""))
+                    FROM t_buffered WHERE id >= 1000"""))
 
         // Bootstrapping a global index must use the memory-bounded Java assigner.
         sql "INSERT INTO t_cross SELECT 1, 'east', 10, 'initial'"
@@ -617,7 +650,7 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         order_qt_empty_partition_overwrite "SELECT * FROM t_fixed WHERE id < 100 ORDER BY id"
         compareWithSpark("t_fixed")
         sql "INSERT OVERWRITE TABLE t_dynamic SELECT 8, 1, 'replacement'"
-        checkWriter("Rust FFI", "supported_overwrite")
+        checkWriter("Java JNI", "dynamic_bucket_index")
         order_qt_full_overwrite "SELECT * FROM t_dynamic ORDER BY id"
         compareWithSpark("t_dynamic")
     } finally {

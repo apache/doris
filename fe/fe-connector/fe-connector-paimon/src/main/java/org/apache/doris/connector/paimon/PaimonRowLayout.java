@@ -20,6 +20,8 @@ package org.apache.doris.connector.paimon;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
 import com.github.luben.zstd.ZstdDecompressCtx;
+import com.github.luben.zstd.ZstdException;
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.KeyValue;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.Timestamp;
@@ -36,6 +38,7 @@ import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
 
+import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.BufferUnderflowException;
@@ -51,10 +54,13 @@ final class PaimonRowLayout {
     private final ByteBuffer compressed = ByteBuffer.allocateDirect(chunk.length);
     private ByteBuffer block = ByteBuffer.allocateDirect(128 * 1024).order(ByteOrder.LITTLE_ENDIAN);
 
-    void validate(FileIO io, Path path, TableSchema schema) {
+    void validate(FileIO io, Path path, TableSchema schema, CoreOptions options) {
         try (InputStream in = io.newInputStream(path); ZstdDecompressCtx decoder = new ZstdDecompressCtx()) {
             readFirstBlock(in, decoder);
             // Row v1 ends a block with one little-endian offset per row and a row count.
+            if (block.remaining() < 8) {
+                throw new EOFException("Truncated Row block");
+            }
             int rows = block.getInt(block.limit() - 4);
             if (rows <= 0 || rows > (block.limit() - 4) / 4) {
                 throw new IOException("Invalid Row block count");
@@ -71,7 +77,19 @@ final class PaimonRowLayout {
                 throw new DorisConnectorException("Cannot safely read a thin or ambiguous primary-key Paimon Row "
                         + "file. Check data-file.thin-mode and rewrite the affected files.");
             }
-        } catch (IOException | IndexOutOfBoundsException e) {
+        } catch (IOException | ZstdException e) {
+            // Leave genuinely missing or unreadable files to the SDK's scan policy.
+            // Neither an ambiguous layout nor a probe limit is evidence of corruption.
+            try {
+                if (options.scanIgnoreLostFile() || options.scanIgnoreCorruptFile()) {
+                    boolean corrupt = e instanceof EOFException || e instanceof ZstdException;
+                    if (io.exists(path) ? corrupt && options.scanIgnoreCorruptFile() : options.scanIgnoreLostFile()) {
+                        return;
+                    }
+                }
+            } catch (IOException checkFailure) {
+                e.addSuppressed(checkFailure);
+            }
             throw new DorisConnectorException("Cannot verify primary-key Paimon Row layout", e);
         }
     }
@@ -86,7 +104,7 @@ final class PaimonRowLayout {
             if (!compressed.hasRemaining()) {
                 int n = in.read(chunk);
                 if (n <= 0) {
-                    throw new IOException("Incomplete Row block");
+                    throw new EOFException("Incomplete Row block");
                 }
                 compressedBytes += n;
                 if (compressedBytes > MAX_BLOCK + 2 * chunk.length) {

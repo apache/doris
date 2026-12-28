@@ -28,8 +28,8 @@
 #include <algorithm>
 #include <boost/algorithm/string/predicate.hpp>
 #include <charconv>
+#include <map>
 #include <mutex>
-#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -97,20 +97,12 @@ public:
                 return Status::InvalidArgument("Invalid Paimon bucket count");
             }
         }
-        // Reserve a quarter of the credit for 64 KiB blocks, capacity growth and
-        // offsets, across all possible buckets of each partition and both outputs.
-        constexpr int64_t encoder_bytes = 256 * 1024;
-        _remaining = budget / 4 / encoder_bytes / std::max(1, buckets) / (input ? 2 : 1);
-        if (budget < 8 * 1024 * 1024) {
-            // Even a tiny row requires a streaming compressor workspace.
-            _remaining = 0;
-        }
-        // Avro drains each batch completely. Only Row retains a partial block between calls.
-        if (_remaining > 0 && !boost::iequals(option("file.format"), "row") &&
-            !(input && boost::iequals(option("changelog-file.format"), "row"))) {
-            _remaining = -1;
-            return Status::OK();
-        }
+        // At most one new bucket is touched by a row. Reserving all configured
+        // buckets here would reject even a one-row insert into a large bucket table.
+        _buckets = std::max(1, buckets);
+        _outputs = input ? 2 : 1;
+        // Leave half the credit for the SDK, transient copies and compression workspace.
+        _remaining = budget < 8 * 1024 * 1024 ? 0 : budget / 2;
         if (doc.HasMember("partitionKeys") && doc["partitionKeys"].IsArray()) {
             for (const auto& key : doc["partitionKeys"].GetArray()) {
                 const auto& names = sink.column_names;
@@ -129,36 +121,59 @@ public:
 
     int64_t limit() const { return _limit; }
 
-    Status admit_partition(Block& block, size_t row) {
-        if (_remaining < 0 || (_columns.empty() && _remaining > 0)) {
+    Status admit_partition(Block& block, size_t row, size_t row_bytes) {
+        if (_remaining < 0) {
             return Status::OK();
         }
         std::string key;
         for (auto index : _columns) {
             const auto& column = block.get_by_position(index).column;
             auto offset = key.size();
-            key.resize(offset + column->serialize_size_at(row));
+            auto bytes = column->serialize_size_at(row);
+            if (bytes > 64 * 1024 - offset) {
+                return exhausted();
+            }
+            key.resize(offset + bytes);
             column->serialize_impl(key.data() + offset, row);
         }
-        if (_partitions.contains(key)) {
-            return Status::OK();
+        auto& state = _columns.empty() ? _unpartitioned : _partitions[std::move(key)];
+        // OpenDAL and the local writer can each stage an 8 MiB chunk per open
+        // file after the encoder has released its input. Estimate encoded bytes
+        // from both key and value copies, framing and padding, capped per file.
+        constexpr int64_t chunk = 8 * 1024 * 1024;
+        constexpr int64_t scratch = 256 * 1024;
+        bool new_bucket = state.buckets < _buckets;
+        int64_t capacity = (state.buckets + new_bucket) * chunk;
+        int64_t staged = std::min<int64_t>(capacity - state.staged, row_bytes * 4);
+        int64_t charge = _outputs * (staged + (new_bucket ? scratch : 0));
+        if (charge > _remaining) {
+            return exhausted();
         }
-        if (_remaining == 0 || key.size() > 64 * 1024) {
-            return Status::Error<ErrorCode::QUERY_MEMORY_EXCEEDED>(
-                    "Paimon Rust encoder allocation exceeds writer budget {}. "
-                    "Raise paimon_rust_writer_memory_limit_bytes or use the Java writer",
-                    _limit);
-        }
-        _partitions.emplace(std::move(key));
-        --_remaining;
+        _remaining -= charge;
+        state.buckets += new_bucket;
+        state.staged += staged;
         return Status::OK();
     }
 
 private:
+    Status exhausted() const {
+        return Status::Error<ErrorCode::QUERY_MEMORY_EXCEEDED>(
+                "Paimon Rust encoder allocation exceeds writer budget {}. "
+                "Raise paimon_rust_writer_memory_limit_bytes or use the Java writer",
+                _limit * 8);
+    }
+
+    struct PartitionCredit {
+        int64_t staged = 0;
+        int buckets = 0;
+    };
     int64_t _limit = 0;
     int64_t _remaining = -1;
+    int _buckets = 1;
+    int _outputs = 1;
     std::vector<size_t> _columns;
-    std::set<std::string> _partitions;
+    PartitionCredit _unpartitioned;
+    std::map<std::string, PartitionCredit> _partitions;
 };
 
 std::mutex rust_writer_admission_mutex;
@@ -406,7 +421,7 @@ public:
                 if (end > begin && row_bytes > batch_limit - bytes) {
                     break;
                 }
-                RETURN_IF_ERROR(_encoder_credit.admit_partition(block, end));
+                RETURN_IF_ERROR(_encoder_credit.admit_partition(block, end, row_bytes));
                 bytes += row_bytes;
                 ++end;
                 if (bytes >= batch_limit) {

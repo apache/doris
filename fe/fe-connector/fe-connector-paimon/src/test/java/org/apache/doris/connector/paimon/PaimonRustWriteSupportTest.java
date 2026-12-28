@@ -384,8 +384,30 @@ public class PaimonRustWriteSupportTest {
         table.options().put("fields.tags.map.storage-layout", "shared-shredding");
         table.options().put("changelog-file.format", "parquet");
         Assertions.assertEquals(Optional.empty(), reason(table));
+        table.options().put("write-only", "true");
+        for (String option : List.of("file.format.per.level", "file.format.per.level.1")) {
+            table.options().put(option, option.endsWith(".1") ? "orc" : "1:orc");
+            Assertions.assertEquals(Optional.of("shared_map_format"), reason(table));
+            table.options().remove(option);
+        }
         table.options().put("changelog-file.format", "orc");
         Assertions.assertEquals(Optional.of("shared_map_format"), reason(table));
+    }
+
+    @Test
+    public void parquetOnlyWritesPreserveExplicitOptions() {
+        FileStoreTable table = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                List.of(), List.of("id"), Map.of("bucket", "1", "write-only", "true",
+                        "commit.force-compact", "false", "file.format", "parquet"));
+        for (String option : List.of("parquet.bloom.filter.enabled", "parquet.enable.dictionary")) {
+            table.options().put(option, String.valueOf(option.contains("bloom")));
+            Assertions.assertEquals(Optional.of("table_option:" + option), reason(table));
+            table.options().remove(option);
+        }
+        table.options().put("file.compression", "lz4");
+        Assertions.assertEquals(Optional.of("file_format"), reason(table));
+        table.options().put("file.compression", "snappy");
+        Assertions.assertEquals(Optional.empty(), reason(table));
     }
 
     @Test
@@ -400,8 +422,14 @@ public class PaimonRustWriteSupportTest {
                 "orc.create.index", "false");
         Assertions.assertEquals(Optional.of("cross_partition_index"),
                 reason(writeTable(fields, List.of("pt"), List.of("id"), options)));
-        Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of("pt"), List.of("id", "pt"),
-                options)));
+        for (String format : List.of("orc", "parquet", "avro", "row")) {
+            Map<String, String> dynamic = new HashMap<>(options);
+            dynamic.put("file.format", format);
+            Assertions.assertEquals(Optional.of("dynamic_bucket_index"),
+                    reason(writeTable(fields, List.of("pt"), List.of("id", "pt"), dynamic)));
+            Assertions.assertEquals(Optional.of("dynamic_bucket_index"),
+                    reason(writeTable(fields, List.of(), List.of("id"), dynamic)));
+        }
     }
 
     @Test

@@ -2082,6 +2082,46 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"full", "lost", "empty", "corrupt"})
+    public void rowLayoutUsesPhysicalEvidenceAndHonorsScanPolicy(String scenario, @TempDir Path warehouse)
+            throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "row_projection");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT()).column("v", DataTypes.INT())
+                    .primaryKey("id").option("bucket", "1").option("file.format", "row")
+                    .option("data-file.thin-mode", "true").option("write-only", "true")
+                    .option("deletion-vectors.enabled", "false").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            BatchWriteBuilder builder = table.copy(Map.of("data-file.thin-mode", "false")).newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(1, 101));
+                commit.commit(write.prepareCommit());
+            }
+            if (scenario.equals("full")) {
+                assertRowProjection(table, List.of(101));
+                return;
+            }
+            DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            Path file = Path.of(new org.apache.paimon.fs.Path(split.bucketPath(),
+                    split.dataFiles().get(0).fileName()).toUri());
+            boolean lost = scenario.equals("lost");
+            if (lost) {
+                java.nio.file.Files.delete(file);
+            } else {
+                java.nio.file.Files.write(file, scenario.equals("empty") ? new byte[0] : new byte[64]);
+            }
+            Assertions.assertThrows(DorisConnectorException.class, () -> assertRowProjection(table, List.of()));
+            String missing = "scan.ignore-lost-files";
+            String corrupt = "scan.ignore-corrupt-files";
+            FileStoreTable strict = table.copy(Map.of(lost ? corrupt : missing, "true"));
+            Assertions.assertThrows(DorisConnectorException.class, () -> assertRowProjection(strict, List.of()));
+            assertRowProjection(table.copy(Map.of(lost ? missing : corrupt, "true")), List.of());
+        }
+    }
+
     @Test
     public void primaryKeyRowWithNullFirstValueIsNotThin(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
@@ -2226,7 +2266,8 @@ public class PaimonScanPlanProviderTest {
                 if (alter && !override) {
                     catalog.alterTable(id, List.of(SchemaChange.setOption("data-file.thin-mode", "false")), false);
                 }
-                ops.table = catalog.getTable(id);
+                // Skipping broken files must never allow a readable thin record to supply a wrong key.
+                ops.table = catalog.getTable(id).copy(Map.of("scan.ignore-corrupt-files", "true"));
                 for (String force : List.of("true", "false")) {
                     ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", force,
                             "enable_paimon_rust_reader", "true", "enable_file_scanner_v2", "true"));
