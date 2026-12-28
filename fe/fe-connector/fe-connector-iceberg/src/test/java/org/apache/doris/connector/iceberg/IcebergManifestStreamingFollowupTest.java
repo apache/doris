@@ -134,6 +134,19 @@ class IcebergManifestStreamingFollowupTest {
             }
             Assertions.assertEquals(512, paths.size(), "Streaming must preserve every distinct manifest row");
             Assertions.assertEquals(opens.get(), closes.get());
+            bytesRead.set(0);
+            long firstBatchBytes;
+            try (ConnectorSplitSource early = provider.streamSplits(null, request)) {
+                Assertions.assertTrue(early.hasNext());
+                Set<String> prefix = new HashSet<>();
+                collectPaths(early.next(), prefix);
+                Assertions.assertTrue(!prefix.isEmpty() && prefix.size() < paths.size());
+                Assertions.assertTrue(opens.get() > closes.get(), "The unread stream must still be open");
+                firstBatchBytes = bytesRead.get();
+            }
+            Assertions.assertEquals(opens.get(), closes.get(), "Early close must release the unread stream");
+            Assertions.assertTrue(firstBatchBytes > 0 && firstBatchBytes < listLength.get());
+            Assertions.assertEquals(firstBatchBytes, bytesRead.get(), "Closing must not drain the manifest list");
             long before = opens.get();
             IcebergScanFileIO cancellable = new IcebergScanFileIO(observed, () -> {
                 if (opens.get() > before) {

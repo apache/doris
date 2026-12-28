@@ -490,6 +490,8 @@ class IcebergParquetColumnKeysTest {
                 .withEncryptionKeyMetadata(key.copyWithLength(java.nio.file.Files.size(path))).build();
         RecordingConnectorContext context = new RecordingConnectorContext();
         context.connectorConfig = Map.of(IcebergParquetColumnKeys.PROVIDER_CONFIG, CallbackProvider.class.getName());
+        CallbackProvider.atUnwrap.set(false);
+        CallbackKms.requests.set(0);
         CallbackKms.initialized.set(null);
         CallbackKms.created.set(0);
         CallbackKms.closed.set(0);
@@ -508,13 +510,22 @@ class IcebergParquetColumnKeysTest {
             try (IcebergParquetColumnKeys.Reader reader = new IcebergParquetColumnKeys.Reader(io, context, Map.of(
                     "encryption.kms-impl", CallbackKms.class.getName(), "fixture.kms.context", "catalog"))) {
                 Assertions.assertFalse(reader.read(file, () -> { }).isEmpty());
+                int requests = CallbackKms.requests.get();
+                var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+                Assertions.assertTrue(requests > 0);
+                Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                        () -> reader.read(secondFile, () -> {
+                            if (CallbackProvider.atUnwrap.get()) {
+                                cancelled.set(true);
+                            }
+                            if (cancelled.get()) {
+                                throw new java.util.concurrent.CancellationException();
+                            }
+                        }), "The reused client must check this read's cancellation immediately before unwrap");
+                Assertions.assertEquals(requests, CallbackKms.requests.get());
                 Assertions.assertFalse(reader.read(secondFile, () -> { }).isEmpty());
                 Assertions.assertEquals(1, CallbackKms.created.get(), "Distinct files reuse the scan-owned client");
                 Assertions.assertEquals(0, CallbackKms.closed.get(), "The client lives until scan close");
-                Assertions.assertThrows(java.util.concurrent.CancellationException.class,
-                        () -> reader.read(secondFile, () -> {
-                            throw new java.util.concurrent.CancellationException();
-                        }), "A reused client must honor the current read's cancellation callback");
             }
             Assertions.assertEquals(ioOverride ? "io" : "catalog",
                     CallbackKms.initialized.get().get("fixture.kms.context"));
@@ -524,17 +535,25 @@ class IcebergParquetColumnKeysTest {
     }
 
     public static class CallbackProvider implements IcebergParquetColumnKeyProvider {
+        static final java.util.concurrent.atomic.AtomicBoolean atUnwrap = new java.util.concurrent.atomic.AtomicBoolean();
+
         public CallbackProvider() {
         }
 
         @Override
         public byte[] keyFor(Request request, KeyUnwrapper kms) {
             byte[] wrapped = request.physicalPath().equals(List.of("nested", "value")) ? FIRST_KEY : SECOND_KEY;
-            return kms.unwrap(wrapped, "fixture-wrapping-key");
+            atUnwrap.set(true);
+            try {
+                return kms.unwrap(wrapped, "fixture-wrapping-key");
+            } finally {
+                atUnwrap.set(false);
+            }
         }
     }
 
     public static class CallbackKms implements KeyManagementClient {
+        static final AtomicInteger requests = new AtomicInteger();
         static final AtomicReference<Map<String, String>> initialized = new AtomicReference<>();
         static final AtomicInteger created = new AtomicInteger();
         static final AtomicInteger closed = new AtomicInteger();
@@ -556,6 +575,7 @@ class IcebergParquetColumnKeysTest {
 
         @Override
         public ByteBuffer unwrapKey(ByteBuffer value, String keyId) {
+            requests.incrementAndGet();
             Assertions.assertEquals("fixture-wrapping-key", keyId);
             return value.duplicate();
         }

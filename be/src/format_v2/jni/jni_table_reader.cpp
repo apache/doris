@@ -51,6 +51,11 @@ Status JniTableReader::prepare_split(const SplitReadOptions& options) {
         // EOF belongs to the previous split. Keep it set after closing that split so repeated reads
         // are idempotent, and clear it only when a new split is explicitly prepared.
         _eof = false;
+        if (_range_charge) {
+            static_cast<void>(std::exchange(_current_range, {}));
+            _range_charge.reset();
+        }
+        RETURN_IF_ERROR(SplitPayloadCharge::duplicate(options.payload_charge, &_range_charge));
         _current_range = options.current_range;
         RETURN_IF_ERROR(validate_scan_range(options.current_range));
     }
@@ -440,6 +445,11 @@ void JniTableReader::_reset_split_state(JNIEnv* env) {
     }
     _scanner_opened = false;
     _scanner_params.clear();
+    _params_charge.reset();
+    if (_range_charge) {
+        static_cast<void>(std::exchange(_current_range, {}));
+        _range_charge.reset();
+    }
     _jni_columns.clear();
     _jni_block_template.clear();
     _jni_scanner_open_watcher = 0;
@@ -449,7 +459,8 @@ void JniTableReader::_reset_split_state(JNIEnv* env) {
 }
 
 Status JniTableReader::_open_jni_scanner() {
-    // subclasses build map<string,string> _scanner_params to JAVA side
+    // The JNI parameter map can retain a second copy of a remote serialized split until close.
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(_range_charge, &_params_charge));
     RETURN_IF_ERROR(build_scanner_params(&_scanner_params));
     // subclasses build _jni_columns info to JAVA side, including column name and column type
     RETURN_IF_ERROR(build_jni_columns(&_jni_columns));

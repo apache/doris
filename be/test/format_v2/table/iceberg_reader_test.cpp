@@ -671,7 +671,8 @@ void write_iceberg_null_equality_delete_parquet_file(const std::string& file_pat
 void write_single_int_parquet_file(
         const std::string& file_path, const std::string& field_name,
         const std::vector<int32_t>& values, std::optional<int32_t> field_id,
-        std::shared_ptr<::parquet::FileEncryptionProperties> encryption = nullptr) {
+        std::shared_ptr<::parquet::FileEncryptionProperties> encryption = nullptr,
+        int64_t* group_boundary = nullptr) {
     auto field = arrow::field(field_name, arrow::int32(), false);
     if (field_id.has_value()) {
         field = field->WithMetadata(
@@ -690,6 +691,17 @@ void write_single_int_parquet_file(
     builder.version(::parquet::ParquetVersion::PARQUET_2_6);
     builder.data_page_version(::parquet::ParquetDataPageVersion::V2);
     builder.compression(::parquet::Compression::UNCOMPRESSED);
+    if (group_boundary != nullptr) {
+        auto writer = ::parquet::arrow::FileWriter::Open(
+                              *table->schema(), arrow::default_memory_pool(), out, builder.build())
+                              .ValueOrDie();
+        const int64_t half = table->num_rows() / 2;
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*table->Slice(0, half), half));
+        *group_boundary = out->Tell().ValueOrDie();
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*table->Slice(half), half));
+        PARQUET_THROW_NOT_OK(writer->Close());
+        return;
+    }
     PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), out,
                                                       static_cast<int64_t>(values.size()),
                                                       builder.build()));
@@ -4886,7 +4898,8 @@ TEST(IcebergV2ReaderTest, MissingNestedEqualityKeyOpensStructTraversal) {
 
     doris::format::iceberg::IcebergTableReader reader;
     reader._scan_params = &scan_params;
-    reader._iceberg_params.emplace().__set_original_file_path("nested-key.parquet");
+    reader._current_file_range_desc.__set_table_format_params(
+            make_iceberg_table_format_desc("nested-key.parquet", {}));
     const auto key_type = make_nullable(std::make_shared<DataTypeInt64>());
     // Compare an INT default with a BIGINT tombstone below two nullable structs.
     const iceberg::IcebergTableReader::EqualityDeleteKey key {
@@ -10644,12 +10657,58 @@ TEST(IcebergEncryptionTest, PhysicalCountWithOnlyEncryptedPositionDelete) {
     }
 }
 
+TEST(IcebergEncryptionTest, RemotePartitionCopyRespectsQueryLimitAndReleasesOnAbort) {
+    auto params = make_local_parquet_scan_params();
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("remote_partition_copy");
+    io::FileReaderStats io_stats;
+    io::FileCacheStatistics cache_stats;
+    auto io_ctx = make_io_context(&io_stats, &cache_stats);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(1, "id", std::make_shared<DataTypeInt32>())};
+    iceberg::IcebergTableReader reader;
+    init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
+    SplitReadOptions split;
+    split.current_range.__set_path("data.parquet");
+    split.current_range.__set_table_format_params(
+            make_iceberg_table_format_desc("data.parquet", {}, 3));
+    split.current_range.table_format_params.iceberg_params.__set_partition_data_json(
+            std::string(96 * 1024, 'a'));
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "remote-partition", 128 * 1024);
+    ASSERT_TRUE(
+            SplitPayloadCharge::acquire(split.current_range, tracker, &split.payload_charge).ok());
+    const auto bytes = tracker->consumption();
+    ASSERT_GE(bytes, 96 * 1024);
+    EXPECT_TRUE(reader.prepare_split(split).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
+    EXPECT_LT(reader._current_file_range_desc.table_format_params.iceberg_params.partition_data_json
+                      .capacity(),
+              96 * 1024);
+    tracker->set_limit(2 * bytes);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    EXPECT_EQ(tracker->consumption(), 2 * bytes);
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
+    EXPECT_LT(reader._current_file_range_desc.table_format_params.iceberg_params.partition_data_json
+                      .capacity(),
+              96 * 1024);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    ASSERT_TRUE(reader.close().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
+    EXPECT_LT(reader._current_file_range_desc.table_format_params.iceberg_params.partition_data_json
+                      .capacity(),
+              96 * 1024);
+}
+
 TEST(IcebergEncryptionTest, InitialSlicesReuseAuthenticatedFooterWithinOneScan) {
     test::ScopedTempDirectory directory("iceberg-encrypted-footer-slices");
     const auto path = (directory.path() / "data.parquet").string();
     const auto key = synthetic_delete_key('d');
-    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(path, "id", {1, 2, 3, 4, 5, 6, 7, 8}, 1,
-                                                          delete_writer_encryption(key)));
+    int64_t boundary = 0;
+    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(
+            path, "id", {1, 2, 3, 4, 5, 6, 7, 8}, 1, delete_writer_encryption(key), &boundary));
     auto split = build_split_options(path);
     split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
     split.current_range.table_format_params.iceberg_params.__set_encryption_info(key);
@@ -10668,15 +10727,19 @@ TEST(IcebergEncryptionTest, InitialSlicesReuseAuthenticatedFooterWithinOneScan) 
     const int64_t size = split.current_range.file_size;
     std::vector<int32_t> rows;
     for (int index = 0; index < 2; ++index) {
-        split.current_range.__set_start_offset(index == 0 ? 0 : size / 2);
-        split.current_range.__set_size(index == 0 ? size / 2 : size - size / 2);
+        split.current_range.__set_start_offset(index == 0 ? 0 : boundary);
+        split.current_range.__set_size(index == 0 ? boundary : size - boundary);
         ASSERT_EQ(split.file_context, nullptr);
         ASSERT_TRUE(scan_delete_encryption_split(&reader, split, columns, &rows).ok());
+        ASSERT_EQ(rows.size(), 4 * (index + 1));
     }
     EXPECT_EQ(rows, (std::vector<int32_t> {1, 2, 3, 4, 5, 6, 7, 8}));
     const auto* reads = profile.get_counter("FileFooterReadCalls");
     ASSERT_NE(reads, nullptr);
     EXPECT_EQ(reads->value(), 1) << "Initial FE slices must share successful footer authentication";
+    const auto* hits = profile.get_counter("FileFooterHitCache");
+    ASSERT_NE(hits, nullptr);
+    EXPECT_EQ(hits->value(), 1);
     ASSERT_TRUE(reader.close().ok());
 }
 
@@ -11883,7 +11946,8 @@ TEST(IcebergV2ReaderTest, CanonicalPhysicalLocationKeepsRawManifestFallbackIdent
     ASSERT_TRUE(reader.prepare_split(split).ok());
     EXPECT_EQ(reader._current_task->data_file->path, "viewfs:///warehouse/data.avro");
     EXPECT_EQ(reader._data_file_path(), "viewfs:/warehouse/data.avro");
-    reader._iceberg_params->__set_original_file_path("manifest-original.avro");
+    reader._current_file_range_desc.table_format_params.iceberg_params.__set_original_file_path(
+            "manifest-original.avro");
     EXPECT_EQ(reader._data_file_path(), "manifest-original.avro");
     EXPECT_TRUE(reader.close().ok());
 }

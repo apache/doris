@@ -96,6 +96,7 @@ import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.doris.RemoteOlapTable;
+import org.apache.doris.datasource.split.SplitBatchResult;
 import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.encryption.EncryptionKey;
 import org.apache.doris.info.TableRefInfo;
@@ -1154,7 +1155,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TFetchSplitBatchResult fetchSplitBatch(TFetchSplitBatchRequest request) throws TException {
-        TFetchSplitBatchResult result = new TFetchSplitBatchResult();
+        TFetchSplitBatchResult result = new SplitBatchResult();
         // Source ids restart from zero with the FE. An old query must not drain a new query's
         // same-numbered source after reconnecting; absent/zero UUIDs preserve legacy callers.
         if (request.isSetFeProcessUuid() && request.getFeProcessUuid() != 0

@@ -450,7 +450,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
             if (executor != null) {
                 executor.getSummaryProfile().setGetSplitsFinishTime();
             }
-            FileSplit fileSplit = (FileSplit) splitAssignment.getSampleSplit();
+            FileSplit fileSplit = (FileSplit) splitAssignment.takeSampleSplit();
             if (fileSplit == null && !isFileStreamType()) {
                 return;
             }

@@ -1177,8 +1177,15 @@ static std::string iceberg_delete_files_debug_string(
     return out.str();
 }
 
-static std::string iceberg_params_debug_string(const std::optional<TIcebergFileDesc>& params) {
-    if (!params.has_value()) {
+// Borrow the parameters from the owning range. Partition JSON alone can exceed a batch.
+static const TIcebergFileDesc* iceberg_params_for(const TFileRangeDesc& range) {
+    return range.__isset.table_format_params && range.table_format_params.__isset.iceberg_params
+                   ? &range.table_format_params.iceberg_params
+                   : nullptr;
+}
+
+static std::string iceberg_params_debug_string(const TIcebergFileDesc* params) {
+    if (params == nullptr) {
         return "null";
     }
     const auto& iceberg_params = *params;
@@ -1241,11 +1248,11 @@ Status IcebergTableReader::PositionDeleteRowsCollector::collect(const Block& blo
 }
 
 Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options) {
+    const auto* params = iceberg_params_for(options.current_range);
     {
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
         _row_lineage_columns = {};
-        _iceberg_params.reset();
         _delete_predicates_initialized = false;
         // Per-file diagnostic: the reader instance is reused across splits, so a previous ID-less
         // file must not leave this set for the next (possibly ID-bearing) split.
@@ -1253,25 +1260,20 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
         _position_delete_rows_storage.clear();
         _equality_delete_filters.clear();
         _split_cache = options.cache;
-        if (options.current_range.__isset.table_format_params &&
-            options.current_range.table_format_params.__isset.iceberg_params) {
-            const auto& iceberg_params = options.current_range.table_format_params.iceberg_params;
-            _iceberg_params = iceberg_params;
-            if (iceberg_params.__isset.first_row_id) {
-                _row_lineage_columns.first_row_id = iceberg_params.first_row_id;
-            }
-            if (iceberg_params.__isset.last_updated_sequence_number) {
-                _row_lineage_columns.last_updated_sequence_number =
-                        iceberg_params.last_updated_sequence_number;
-            }
+        if (params && params->__isset.first_row_id) {
+            _row_lineage_columns.first_row_id = params->first_row_id;
+        }
+        if (params && params->__isset.last_updated_sequence_number) {
+            _row_lineage_columns.last_updated_sequence_number =
+                    params->last_updated_sequence_number;
         }
     }
-    const auto encryption = _iceberg_params.has_value() && _iceberg_params->__isset.encryption_info
-                                    ? std::optional(_iceberg_params->encryption_info)
+    const auto encryption = params != nullptr && params->__isset.encryption_info
+                                    ? std::optional(params->encryption_info)
                                     : std::nullopt;
     bool encrypted = encryption.has_value();
-    if (_iceberg_params.has_value() && _iceberg_params->__isset.delete_files) {
-        for (const auto& delete_file : _iceberg_params->delete_files) {
+    if (params != nullptr && params->__isset.delete_files) {
+        for (const auto& delete_file : params->delete_files) {
             if (!delete_file.__isset.encryption_info) {
                 continue;
             }
@@ -1288,9 +1290,7 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
         // Metadata COUNT must not bypass a delete file's independent key or authentication.
         return Status::NotSupported("File encryption [AGGREGATE_UNAVAILABLE]");
     }
-    auto resource_options = options;
-    resource_options.file_encryption = encryption;
-    RETURN_IF_ERROR(NativeTableReader::prepare_split(resource_options));
+    RETURN_IF_ERROR(prepare_split_with_encryption(options, encryption));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     // Iceberg data files are immutable once referenced by a snapshot; updates create new data files
@@ -1308,11 +1308,12 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
 }
 
 std::string IcebergTableReader::debug_string() const {
+    const auto* params = iceberg_params_for(_current_file_range_desc);
     size_t position_delete_file_count = 0;
     size_t equality_delete_file_count = 0;
     size_t deletion_vector_file_count = 0;
-    if (_iceberg_params.has_value() && _iceberg_params->__isset.delete_files) {
-        for (const auto& delete_file : _iceberg_params->delete_files) {
+    if (params != nullptr && params->__isset.delete_files) {
+        for (const auto& delete_file : params->delete_files) {
             if (!delete_file.__isset.content) {
                 continue;
             }
@@ -1358,7 +1359,7 @@ std::string IcebergTableReader::debug_string() const {
 
     std::ostringstream out;
     out << "IcebergTableReader{base=" << format::NativeTableReader::debug_string()
-        << ", iceberg_params=" << iceberg_params_debug_string(_iceberg_params)
+        << ", iceberg_params=" << iceberg_params_debug_string(params)
         << ", row_lineage_first_row_id=" << _row_lineage_columns.first_row_id
         << ", row_lineage_last_updated_sequence_number="
         << _row_lineage_columns.last_updated_sequence_number
@@ -1595,8 +1596,9 @@ std::unique_ptr<io::FileDescription> IcebergTableReader::_delete_file_descriptio
 }
 
 std::string IcebergTableReader::_data_file_path() const {
-    if (_iceberg_params.has_value() && _iceberg_params->__isset.original_file_path) {
-        return _iceberg_params->original_file_path;
+    const auto* params = iceberg_params_for(_current_file_range_desc);
+    if (params != nullptr && params->__isset.original_file_path) {
+        return params->original_file_path;
     }
     DORIS_CHECK(_current_task != nullptr);
     DORIS_CHECK(_current_task->data_file != nullptr);
@@ -2555,13 +2557,12 @@ Status IcebergTableReader::_materialize_iceberg_rowid(Block* table_block, size_t
 
     const auto rows = row_position_column.size();
     const auto file_path = _data_file_path();
+    const auto* params = iceberg_params_for(_current_file_range_desc);
     const int32_t partition_spec_id =
-            _iceberg_params.has_value() && _iceberg_params->__isset.partition_spec_id
-                    ? _iceberg_params->partition_spec_id
-                    : 0;
-    const std::string partition_data_json =
-            _iceberg_params.has_value() && _iceberg_params->__isset.partition_data_json
-                    ? _iceberg_params->partition_data_json
+            params != nullptr && params->__isset.partition_spec_id ? params->partition_spec_id : 0;
+    const std::string_view partition_data_json =
+            params != nullptr && params->__isset.partition_data_json
+                    ? std::string_view(params->partition_data_json)
                     : "";
 
     auto& file_path_column = struct_column->get_column(0);

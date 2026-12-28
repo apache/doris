@@ -88,6 +88,7 @@
 #include "format_v2/table/load_reader.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "storage/id_manager.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -2811,12 +2812,64 @@ TEST(FileScannerV2Test, PredicateSnapshotSurvivesSplitsAndChangesOnLateRuntimeFi
     EXPECT_EQ(first->digest(), digest);
 }
 
+TEST(FileScannerV2Test, RemotePayloadChargeIncludesNestedStringsAndSurvivesRefinement) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "split-payload",
+                                                    128 * 1024);
+    FileScanSplit source;
+    TIcebergFileDesc iceberg;
+    iceberg.__set_partition_data_json(std::string(96 * 1024, 'a'));
+    TTableFormatFileDesc table;
+    table.__set_iceberg_params(iceberg);
+    source.range.__set_table_format_params(table);
+    ASSERT_TRUE(SplitPayloadCharge::acquire(source.range, tracker, &source.payload_charge).ok());
+    EXPECT_GE(tracker->consumption(), 96 * 1024);
+    FileScanSplit child;
+    child.payload_charge = source.payload_charge;
+    source.payload_charge.reset();
+    std::shared_ptr<SplitPayloadCharge> copy;
+    EXPECT_FALSE(SplitPayloadCharge::duplicate(child.payload_charge, &copy).ok());
+    child.payload_charge.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(FileScannerV2Test, RemoteSourceStopAndEndOfScanReleasePayloads) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "remote-ranges",
+                                                    256 * 1024);
+    MockRuntimeState state;
+    RuntimeProfile profile("remote_payload");
+    auto source = std::make_shared<RemoteSplitSourceConnector>(&state, nullptr, 1, 2, 1);
+    for (int i = 0; i < 2; ++i) {
+        auto& split = source->_pending.emplace_back();
+        split.range.__set_file_type(TFileType::FILE_S3);
+        split.range.__set_path(std::string(96 * 1024, 'p'));
+        ASSERT_TRUE(SplitPayloadCharge::acquire(split.range, tracker, &split.payload_charge).ok());
+    }
+    const auto bytes = tracker->consumption();
+    ASSERT_GE(bytes, 192 * 1024);
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    scanner._params = &params;
+    scanner._split_source = source;
+    bool has_next = false;
+    ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
+    ASSERT_TRUE(has_next);
+    ASSERT_TRUE(source->finish_source_split(scanner._current_split, {}).ok());
+    source->stop();
+    EXPECT_EQ(tracker->consumption(), bytes / 2);
+    ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
+    EXPECT_FALSE(has_next);
+    EXPECT_EQ(tracker->consumption(), 0);
+    EXPECT_LT(scanner._current_range.path.capacity(), 96 * 1024);
+    EXPECT_EQ(scanner._current_range.file_type, TFileType::FILE_S3);
+}
+
 TEST(FileScannerV2Test, RemoteSplitSourceStopsLocallyWithoutQueryCancellation) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1);
     std::atomic_bool scanner_stop {true};
     bool has_next = true;
-    TFileRangeDesc range;
+    FileScanSplit range;
 
     ASSERT_FALSE(state.is_cancelled());
     ASSERT_TRUE(source.get_next(&has_next, &range, &scanner_stop).ok());
@@ -3425,12 +3478,12 @@ public:
     explicit RemoteStyleSplitSourceConnector(std::vector<TFileRangeDesc> ranges)
             : _ranges(std::move(ranges)) {}
 
-    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+    Status get_next(bool* has_next, FileScanSplit* split, const std::atomic_bool*) override {
         std::scoped_lock lock(_lock);
         ++_get_next_calls;
         *has_next = _next < _ranges.size();
         if (*has_next) {
-            *range = _ranges[_next++];
+            split->range = _ranges[_next++];
         }
         return Status::OK();
     }
@@ -3454,12 +3507,12 @@ public:
     explicit BlockingRemoteStyleSplitSourceConnector(TFileRangeDesc range)
             : _range(std::move(range)) {}
 
-    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+    Status get_next(bool* has_next, FileScanSplit* split, const std::atomic_bool*) override {
         std::unique_lock lock(_lock);
         if (!_source_returned) {
             _source_returned = true;
             *has_next = true;
-            *range = _range;
+            split->range = _range;
             return Status::OK();
         }
         _fetch_started = true;

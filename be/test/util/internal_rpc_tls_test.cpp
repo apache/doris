@@ -412,7 +412,10 @@ Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool
     RuntimeState state(query_id, 0, options, TQueryGlobals(), env, query.get());
     RemoteSplitSourceConnector source(&state, nullptr, source_id, 1, 1);
     std::atomic_bool scanner_stop {false};
-    return source.get_next(has_next, range, &scanner_stop);
+    FileScanSplit split;
+    RETURN_IF_ERROR(source.get_next(has_next, &split, &scanner_stop));
+    *range = std::move(split.range);
+    return Status::OK();
 }
 
 void expect_late_response_isolation(const TNetworkAddress& address, DelayedSplitService* handler) {

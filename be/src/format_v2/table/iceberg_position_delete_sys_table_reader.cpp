@@ -145,11 +145,12 @@ public:
         }
     }
     Status prepare_split(const format::SplitReadOptions& options) override {
-        auto resource_options = options;
-        resource_options.file_encryption = _resource_encryption;
-        RETURN_IF_ERROR(NativeTableReader::prepare_split(resource_options));
-        // Iceberg delete files are immutable too. Sibling ranges may have no storage mtime.
-        mark_current_data_file_immutable();
+        RETURN_IF_ERROR(prepare_split_with_encryption(options, _resource_encryption));
+        // Only authenticated siblings reuse a scan-local footer without mtime. Plaintext S3
+        // keys can collide across endpoints with the same bucket, path and file size.
+        if (_resource_encryption.has_value()) {
+            mark_current_data_file_immutable();
+        }
         return Status::OK();
     }
 
@@ -198,6 +199,7 @@ Status IcebergPositionDeleteSysTableV2Reader::prepare_split(
     // contain its cache miss/open work without re-entering the same RuntimeProfile timer.
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(options.payload_charge, &_range_charge));
     _current_range = options.current_range;
     _split_cache = options.cache;
     _has_split = true;
@@ -272,6 +274,8 @@ Status IcebergPositionDeleteSysTableV2Reader::close() {
     }
     _iceberg_file_desc = nullptr;
     _delete_file_desc = nullptr;
+    static_cast<void>(std::exchange(_current_range, {}));
+    _range_charge.reset();
     _read_columns.clear();
     _partition_value.reset();
     _next_dv_position.reset();
@@ -406,6 +410,7 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
     split_options.partition_prune_conjuncts = {};
     // Slices must share their scan's authenticated footer, never a process-wide entry.
     split_options.cache = _split_cache;
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(_range_charge, &split_options.payload_charge));
     split_options.current_range = _current_range;
     auto& physical_range = split_options.current_range;
     const auto fallback_type = _scan_params != nullptr && _scan_params->__isset.file_type

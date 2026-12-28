@@ -500,8 +500,9 @@ public class SplitAssignmentTest {
                 Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
 
         splitAssignment.addToQueue(Collections.singletonList(mockSplit));
+        Assertions.assertSame(mockSplit, splitAssignment.takeSampleSplit());
         splitAssignment.addToQueue(Collections.singletonList(secondSplit));
-        Assertions.assertSame(mockSplit, splitAssignment.getSampleSplit());
+        Assertions.assertNull(splitAssignment.takeSampleSplit());
     }
 
     @Test

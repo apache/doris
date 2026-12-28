@@ -163,6 +163,9 @@ public:
     std::string debug_string() const override;
 
 protected:
+    Status prepare_split_with_encryption(const SplitReadOptions& options,
+                                         const std::optional<TFileEncryptionInfo>& encryption);
+    void release_remote_range();
     // The prepared resource remains owned by the scan task. Table-format readers mark it when their
     // snapshot protocol guarantees that a file path is never overwritten with different bytes.
     // This guarantee lets readers safely build cache keys without mtime; it must not be used for
@@ -444,6 +447,7 @@ protected:
     // each TFileRangeDesc, matching the old FileScanner reader contract.
     TFileCompressType::type _current_range_compress_type = TFileCompressType::UNKNOWN;
     std::optional<TUniqueId> _current_range_load_id;
+    std::shared_ptr<SplitPayloadCharge> _range_charge;
     TFileRangeDesc _current_file_range_desc;
     std::shared_ptr<io::FileSystemProperties> _system_properties;
     // Predicates built from scan conjuncts before file-level localization.

@@ -376,17 +376,34 @@ Status FileScannerV2::_open_wrapped(RuntimeState* state) {
     return Status::OK();
 }
 
+void FileScannerV2::_release_current_range() {
+    // Final counters need the storage type after EOS. Retaining the payload until the
+    // next fetch would charge two consecutive oversized singletons at the same time.
+    const auto type = _current_range.file_type;
+    const bool has_type = _current_range.__isset.file_type;
+    // Empty assignment can retain std::string capacity after the charge is released.
+    static_cast<void>(std::exchange(_current_split, {}));
+    _child_payload_charge.reset();
+    if (has_type) {
+        _current_range.__set_file_type(type);
+    }
+}
+
 Status FileScannerV2::_get_next_scan_range(bool* has_next) {
     SCOPED_TIMER(_get_next_range_timer);
     DORIS_CHECK(has_next != nullptr);
+    _release_current_range();
     RETURN_IF_ERROR(_split_source->get_next_split(has_next, &_current_split, &_should_stop));
     if (*has_next) {
-        _current_range = _current_split.materialize_range();
+        // Child offsets differ from the immutable source used for row-id lookups.
+        if (_current_split.source_range) {
+            RETURN_IF_ERROR(SplitPayloadCharge::duplicate(_current_split.payload_charge,
+                                                          &_child_payload_charge));
+            _current_range = _current_split.materialize_range();
+        } else if (_current_split.clear_table_level_row_count) {
+            _current_range.table_format_params.__isset.table_level_row_count = false;
+        }
         RETURN_IF_ERROR(validate_file_scan_support(*_params, &_current_range));
-    } else {
-        _current_split = {};
-        // Final counter publication happens after EOS. Keep the last materialized range so its
-        // range-only file type still controls storage and load accounting during that publication.
     }
     return Status::OK();
 }
@@ -781,6 +798,8 @@ Status FileScannerV2::_prepare_table_reader_split(const TFileRangeDesc& range,
     const auto source_start =
             source_identity.__isset.start_offset ? source_identity.start_offset : 0;
     const auto source_size = source_identity.__isset.size ? source_identity.size : -1;
+    std::shared_ptr<SplitPayloadCharge> options_charge;
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(_current_split.payload_charge, &options_charge));
     RETURN_IF_ERROR(_table_reader->prepare_split({
             .partition_values = std::move(partition_values),
             .conjuncts = std::move(conjuncts),
@@ -790,6 +809,7 @@ Status FileScannerV2::_prepare_table_reader_split(const TFileRangeDesc& range,
             .all_runtime_filters_applied = _applied_rf_num == _total_rf_num,
             .condition_cache_digest = _current_condition_cache_digest(),
             .cache = _kv_cache,
+            .payload_charge = std::move(options_charge),
             .current_range = range,
             .current_split_format = current_split_format,
             .file_context = _current_split.file_context,
@@ -1247,6 +1267,7 @@ Status FileScannerV2::close(RuntimeState* state) {
         _table_reader.reset();
     }
     RETURN_IF_ERROR(_complete_current_split());
+    _release_current_range();
     return Scanner::close(state);
 }
 

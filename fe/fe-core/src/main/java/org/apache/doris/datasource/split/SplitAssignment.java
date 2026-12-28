@@ -65,7 +65,8 @@ public class SplitAssignment {
     // Backend policy state is mutable; it must not delay publishing an already converted first split.
     private final Object backendAssignmentLock = new Object();
     private final Object readinessLock = new Object();
-    private volatile Split sampleSplit = null;
+    private Split sampleSplit;
+    private boolean samplePublished;
     private final ConnectorScanContext scanContext = new ConnectorScanContext();
     private final CompletableFuture<Void> termination = new CompletableFuture<>();
     private int liveProducers;
@@ -299,7 +300,7 @@ public class SplitAssignment {
                     enumerationStartNanos = System.nanoTime();
                 }
                 long timeoutNanos = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
-                while (sampleSplit == null && needMoreSplit()) {
+                while (!samplePublished && needMoreSplit()) {
                     long remaining = timeoutNanos - (System.nanoTime() - enumerationStartNanos);
                     if (remaining <= 0) {
                         throw firstSplitTimeout(timeoutMillis);
@@ -309,7 +310,7 @@ public class SplitAssignment {
                 if (exception != null) {
                     throw exception;
                 }
-                if (sampleSplit != null && sampleReadyNanos - enumerationStartNanos > timeoutNanos) {
+                if (samplePublished && sampleReadyNanos - enumerationStartNanos > timeoutNanos) {
                     throw firstSplitTimeout(timeoutMillis);
                 }
             }
@@ -422,8 +423,9 @@ public class SplitAssignment {
         }
         // Publish readiness after conversion and byte validation initialize the scan-level parameters.
         synchronized (readinessLock) {
-            if (sampleSplit == null && needMoreSplit()) {
+            if (!samplePublished && needMoreSplit()) {
                 sampleSplit = splits.iterator().next();
+                samplePublished = true;
                 sampleReadyNanos = System.nanoTime();
                 readinessLock.notifyAll();
             }
@@ -501,7 +503,17 @@ public class SplitAssignment {
         }
     }
 
-    public Split getSampleSplit() throws UserException {
+    // The planner consumes the sample once. Keep readiness latched so later batches cannot
+    // pin a second large connector payload until the query finishes.
+    public Split takeSampleSplit() throws UserException {
+        synchronized (readinessLock) {
+            Split sample = getSampleSplit();
+            sampleSplit = null;
+            return sample;
+        }
+    }
+
+    Split getSampleSplit() throws UserException {
         synchronized (readinessLock) {
             if (exception != null) {
                 throw exception;

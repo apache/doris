@@ -133,7 +133,8 @@ std::shared_ptr<arrow::Array> int32_array(int32_t value) {
 void write_mixed_id_position_delete_parquet(
         const std::string& path, std::optional<int32_t> row_id = 2147483544,
         bool include_child_id = true,
-        const std::shared_ptr<::parquet::FileEncryptionProperties>& encryption = nullptr) {
+        const std::shared_ptr<::parquet::FileEncryptionProperties>& encryption = nullptr,
+        int64_t* group_boundary = nullptr) {
     auto id = [](int32_t value) {
         return arrow::key_value_metadata({"PARQUET:field_id"}, {std::to_string(value)});
     };
@@ -171,6 +172,15 @@ void write_mixed_id_position_delete_parquet(
     properties.compression(::parquet::Compression::UNCOMPRESSED);
     if (encryption != nullptr) {
         properties.encryption(encryption);
+        ASSERT_NE(group_boundary, nullptr);
+        auto writer = ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(),
+                                                         *output, properties.build())
+                              .ValueOrDie();
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*table, 1));
+        *group_boundary = (*output)->Tell().ValueOrDie();
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*table, 1));
+        PARQUET_THROW_NOT_OK(writer->Close());
+        return;
     }
     PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *output,
                                                       1, properties.build()));
@@ -303,8 +313,9 @@ void run_mixed_id_position_delete_test(
     doris::test::ScopedTempDirectory temp("iceberg_position_delete_mixed_id_" + extension);
     const auto& test_dir = temp.path();
     const auto path = (test_dir / ("delete." + extension)).string();
+    int64_t boundary = 0;
     if (file_format == format::FileFormat::PARQUET) {
-        write_mixed_id_position_delete_parquet(path, 2147483544, true, encryption);
+        write_mixed_id_position_delete_parquet(path, 2147483544, true, encryption, &boundary);
     } else {
         write_mixed_id_position_delete_orc(path);
     }
@@ -363,17 +374,19 @@ void run_mixed_id_position_delete_test(
         ASSERT_TRUE(reader.close().ok());
         return;
     }
-    // Each FE slice creates its own nested reader. Only one owns the single row group,
-    // but both need the footer to decide which slice owns it.
+    // Split between actual row groups so the warm nested reader has to decode pages.
     const int slices = encryption != nullptr ? 2 : 1;
     const int64_t size = split_options.current_range.file_size;
     size_t rows = 0;
     for (int slice = 0; slice < slices; ++slice) {
-        int64_t start = slice * size / slices;
+        int64_t start = slice == 0 ? 0 : boundary;
         split_options.current_range.__set_start_offset(start);
-        split_options.current_range.__set_size((slice + 1) * size / slices - start);
+        split_options.current_range.__set_size((slice + 1 == slices ? size : boundary) - start);
         auto status = reader.prepare_split(split_options);
         ASSERT_TRUE(status.ok()) << status;
+        auto* nested = static_cast<format::NativeTableReader*>(reader._position_reader.get());
+        ASSERT_NE(nested, nullptr);
+        EXPECT_EQ(nested->TEST_current_data_file_is_immutable(), encryption != nullptr);
         bool eos = false;
         while (!eos) {
             Block block = make_output_block(slots);
@@ -384,8 +397,8 @@ void run_mixed_id_position_delete_test(
                 rows += block.rows();
             }
         }
+        ASSERT_EQ(rows, slice + 1);
     }
-    EXPECT_EQ(rows, 1);
     if (encryption != nullptr) {
         auto* child = profile.get_child("IcebergPositionDeleteFileReader");
         ASSERT_NE(child, nullptr);

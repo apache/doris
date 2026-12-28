@@ -39,6 +39,7 @@ struct IOContext;
 } // namespace doris::io
 
 namespace doris {
+class MemTrackerLimiter;
 class RuntimeProfile;
 class ShardedKVCache;
 class TFileEncryptionInfo;
@@ -62,6 +63,10 @@ public:
     NativeParquetMetadata(tparquet::FileMetaData metadata, size_t parsed_size,
                           std::shared_ptr<const ParquetFileCrypto> crypto = nullptr);
     ~NativeParquetMetadata();
+    NativeParquetMetadata(const NativeParquetMetadata&) = delete;
+    NativeParquetMetadata& operator=(const NativeParquetMetadata&) = delete;
+
+    Status charge_encrypted_footer(const TFileEncryptionInfo& info);
 
     Status init_schema(bool enable_mapping_timestamp_tz, bool preserve_binary_uuid = false,
                        bool spatial_annotations_as_bytes = false);
@@ -80,6 +85,8 @@ private:
     std::vector<int64_t> _row_group_first_rows;
     size_t _parsed_size = 0;
     std::shared_ptr<const ParquetFileCrypto> _crypto;
+    std::shared_ptr<MemTrackerLimiter> _query_tracker;
+    int64_t _query_bytes = 0;
 };
 
 // Physical children of one parent split share immutable footer metadata and synchronized adaptive

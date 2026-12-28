@@ -42,26 +42,7 @@ final class FileScanRangeSize {
             range.write(new TBinaryProtocol(new TIOStreamTransport(counter)) {
                 @Override
                 public void writeString(String value) throws TException {
-                    // Count UTF-8 bytes without allocating a second copy of large metadata strings.
-                    long length = 0;
-                    for (int index = 0; index < value.length(); index++) {
-                        char character = value.charAt(index);
-                        if (character < 0x80) {
-                            length++;
-                        } else if (character < 0x800) {
-                            length += 2;
-                        } else if (Character.isHighSurrogate(character) && index + 1 < value.length()
-                                && Character.isLowSurrogate(value.charAt(index + 1))) {
-                            length += 4;
-                            index++;
-                        } else if (Character.isSurrogate(character)) {
-                            // JDK UTF-8 replaces a lone surrogate with one '?' byte, not three bytes.
-                            length++;
-                        } else {
-                            length += 3;
-                        }
-                    }
-                    counter.bytes += 4 + length;
+                    counter.bytes += 4 + utf8Length(value);
                 }
 
                 @Override
@@ -73,6 +54,29 @@ final class FileScanRangeSize {
             throw new IllegalArgumentException("File scan [INVALID_RANGE]: cannot size scan range", failure);
         }
         return Math.max(1, counter.bytes);
+    }
+
+    static long utf8Length(String value) {
+        // Count UTF-8 bytes without allocating a second copy of large metadata strings.
+        long length = 0;
+        for (int index = 0; index < value.length(); index++) {
+            char character = value.charAt(index);
+            if (character < 0x80) {
+                length++;
+            } else if (character < 0x800) {
+                length += 2;
+            } else if (Character.isHighSurrogate(character) && index + 1 < value.length()
+                    && Character.isLowSurrogate(value.charAt(index + 1))) {
+                length += 4;
+                index++;
+            } else if (Character.isSurrogate(character)) {
+                // JDK UTF-8 replaces a lone surrogate with one '?' byte, not three bytes.
+                length++;
+            } else {
+                length += 3;
+            }
+        }
+        return length;
     }
 
     private static final class Counter extends OutputStream {

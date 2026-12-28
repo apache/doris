@@ -104,6 +104,7 @@ struct SplitReadOptions {
     std::optional<uint64_t> condition_cache_digest;
     ShardedKVCache* cache = nullptr;
     std::optional<TFileEncryptionInfo> file_encryption = std::nullopt;
+    std::shared_ptr<SplitPayloadCharge> payload_charge = nullptr;
     TFileRangeDesc current_range;
     FileFormat current_split_format = FileFormat::PARQUET;
     std::shared_ptr<const FileContext> file_context = nullptr;

@@ -94,6 +94,7 @@ protected:
     bool _reserve_split_profile_publication();
     const std::vector<JniColumn>& jni_columns() const { return _jni_columns; }
     RuntimeProfile::Counter* connector_total_timer() const { return _connector_total_time; }
+    std::shared_ptr<SplitPayloadCharge> _range_charge;
     TFileRangeDesc _current_range;
 
 private:
@@ -111,6 +112,7 @@ private:
     void _collect_jni_scanner_profile(JNIEnv* env);
     void _publish_split_profile(JNIEnv* env);
 
+    std::shared_ptr<SplitPayloadCharge> _params_charge;
     std::map<std::string, std::string> _scanner_params;
     std::vector<JniColumn> _jni_columns;
     Block _jni_block_template;

@@ -74,6 +74,7 @@ private:
     const std::string& _delete_file_output_path() const;
 
     ShardedKVCache* _split_cache = nullptr;
+    std::shared_ptr<SplitPayloadCharge> _range_charge;
     TFileRangeDesc _current_range;
     const TIcebergFileDesc* _iceberg_file_desc = nullptr;
     const TIcebergDeleteFileDesc* _delete_file_desc = nullptr;

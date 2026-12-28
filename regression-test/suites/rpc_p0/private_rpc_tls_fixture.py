@@ -276,9 +276,16 @@ class Fixture:
                     while True:
                         try:
                             result = subprocess.run(command, env=engine_environment(), timeout=10,
-                                                    stdout=output, stderr=subprocess.STDOUT)
+                                                    stdout=output, stderr=subprocess.PIPE, text=True)
+                            output.write(result.stderr or "")
                             if result.returncode == 0:
                                 break
+                            # A failed TCP connect cannot have committed ADD. Save the remaining startup
+                            # budget for another ADD instead of spending it probing an unreachable FE.
+                            if any(line.startswith(("ERROR 2002 ", "ERROR 2003 "))
+                                   for line in (result.stderr or "").splitlines()) and time.monotonic() < deadline:
+                                time.sleep(0.5)
+                                continue
                         except subprocess.TimeoutExpired:
                             # A starting FE can accept TCP before it can execute ALTER SYSTEM.
                             # Retry a timed-out probe within the same bounded startup deadline.
@@ -290,7 +297,7 @@ class Fixture:
                         probe = command[:-1] + ["--batch", "--raw", "--execute=SHOW BACKENDS"]
                         try:
                             registered = subprocess.run(probe, env=engine_environment(), timeout=10,
-                                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                                                        stdout=subprocess.PIPE, stderr=output, text=True)
                             output.write(registered.stdout or "")
                             rows = (registered.stdout or "").splitlines()
                             if registered.returncode == 0 and rows:

@@ -55,8 +55,24 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "requires local FE and BE packages"):
             package_root(self.root)
 
+    def test_backend_registration_retries_refused_connection_without_show(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        replies = [subprocess.CompletedProcess([], 1, stderr="ERROR 2003 (HY000): Connection refused"),
+                   subprocess.CompletedProcess([], 0)]
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=replies) as mysql:
+            with patch("private_rpc_tls_fixture.time.sleep"):
+                fixture.register_backends()
+        self.assertEqual(2, mysql.call_count)
+        for call in mysql.call_args_list:
+            self.assertIn("ADD BACKEND", call.args[0][-1])
+
     def test_backend_registration_retries_a_mysql_timeout_until_ready(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
         fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
                                       "backends": [{"heartbeat_service_port": 9050}]}}
         fixture.logs.mkdir(parents=True, exist_ok=True)
@@ -77,6 +93,7 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
 
     def test_backend_registration_recovers_when_add_commits_before_timeout(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
         fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
                                       "backends": [{"heartbeat_service_port": 9050}]}}
         fixture.logs.mkdir(parents=True, exist_ok=True)
@@ -86,6 +103,8 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
         def mysql(command, **kwargs):
             statement = command[-1]
             if "SHOW BACKENDS" in statement:
+                self.assertNotEqual(kwargs["stderr"], subprocess.STDOUT)
+                kwargs["stderr"].write("mysql: Deprecated program name\n")
                 probes.append(statement)
                 return subprocess.CompletedProcess(command, 0,
                         stdout="BackendId\tHost\tHeartbeatPort\n1\t127.0.0.1\t9050\n")
@@ -103,6 +122,7 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
 
     def test_backend_registration_does_not_accept_another_heartbeat_endpoint(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
         fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
                                       "backends": [{"heartbeat_service_port": 9050}]}}
         fixture.logs.mkdir(parents=True, exist_ok=True)
@@ -126,6 +146,7 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
 
     def test_backend_registration_timeout_still_obeys_the_startup_deadline(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
         fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
                                       "backends": [{"heartbeat_service_port": 9050}]}}
         fixture.logs.mkdir(parents=True, exist_ok=True)
@@ -262,6 +283,7 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
 
     def test_cleanup_stops_owned_process_after_partial_startup(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(lambda: fixture.root.exists() and fixture.close())
         node = fixture.root / "local/fe"
         (node / "bin").mkdir(parents=True)
         environment = engine_environment()

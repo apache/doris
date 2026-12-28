@@ -31,6 +31,28 @@
 namespace doris {
 
 struct ConditionCacheSplitContext;
+class Status;
+class MemTrackerLimiter;
+
+class SplitPayloadCharge {
+public:
+    static Status acquire(const TFileRangeDesc& range,
+                          const std::shared_ptr<MemTrackerLimiter>& tracker,
+                          std::shared_ptr<SplitPayloadCharge>* charge);
+    // A descriptor copy owns its nested strings independently of the original.
+    static Status duplicate(const std::shared_ptr<SplitPayloadCharge>& source,
+                            std::shared_ptr<SplitPayloadCharge>* charge);
+    ~SplitPayloadCharge();
+    SplitPayloadCharge(const SplitPayloadCharge&) = delete;
+    SplitPayloadCharge& operator=(const SplitPayloadCharge&) = delete;
+
+private:
+    static Status reserve(int64_t bytes, const std::shared_ptr<MemTrackerLimiter>& tracker,
+                          std::shared_ptr<SplitPayloadCharge>* charge);
+    SplitPayloadCharge() = default;
+    std::shared_ptr<MemTrackerLimiter> _tracker;
+    int64_t _bytes = 0;
+};
 
 // Opaque immutable metadata shared by physical children generated from one parent split. Concrete
 // file formats own the derived type so scanner and split-source layers do not depend on internals.
@@ -100,6 +122,8 @@ struct FileScanSplit {
     bool is_source_split = false;
     uint64_t source_split_id = 0;
     std::shared_ptr<SourceSplitProgress> source_progress;
+    // Physical children share the remote descriptor even after their producer has moved on.
+    std::shared_ptr<SplitPayloadCharge> payload_charge;
 
     // GLOBAL_ROWID second-phase reads batch by the FE source mapping, while start_offset/size above
     // identify only this first-phase physical child.

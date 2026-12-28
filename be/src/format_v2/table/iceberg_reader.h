@@ -292,7 +292,6 @@ private:
 
     RowLineageColumns _row_lineage_columns;
     size_t _row_position_block_position = 0;
-    std::optional<TIcebergFileDesc> _iceberg_params;
     bool _delete_predicates_initialized = false;
     // Set when this split's Parquet file carried no field ids and the table exposed no usable name
     // mapping, so the reader stamped Iceberg's positional fallback ids on the file's top-level

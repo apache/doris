@@ -17,8 +17,11 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DorisReadTableMetadata;
 import org.apache.iceberg.GenericManifestFile;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.RuntimeIOException;
 import org.apache.iceberg.io.FileIO;
@@ -123,9 +126,26 @@ class IcebergV4FileIOFollowupTest {
     }
 
     @Test
+    void currentRelativeListUsesThePrivateSnapshotWithoutLoadingHistory() throws Exception {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(4)) {
+            Table table = fixture.queryTableWithRelativeManifestList(true);
+            TableMetadata metadata = DorisReadTableMetadata.copy(((BaseTable) table).operations().current());
+            IcebergV4FileIO io = new IcebergV4FileIO(table.io(), table.location(), metadata);
+            String path = metadata.currentSnapshot().manifestListLocation();
+            Assertions.assertTrue(path.startsWith("/"));
+            java.lang.reflect.Field loaded = TableMetadata.class.getDeclaredField("snapshotsLoaded");
+            loaded.setAccessible(true);
+            Assertions.assertFalse(loaded.getBoolean(metadata));
+            io.newInputFile(path);
+            Assertions.assertFalse(loaded.getBoolean(metadata));
+        }
+    }
+
+    @Test
     void unrelatedProvenanceUpdateDoesNotWaitForRemoteHeader() throws Exception {
         CountDownLatch reading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
+        AtomicInteger attempts = new AtomicInteger();
         InputFile blocked = new InputFile() {
             @Override
             public long getLength() {
@@ -134,6 +154,7 @@ class IcebergV4FileIOFollowupTest {
 
             @Override
             public SeekableInputStream newStream() {
+                attempts.incrementAndGet();
                 reading.countDown();
                 try {
                     if (!release.await(20, TimeUnit.SECONDS)) {
@@ -168,7 +189,9 @@ class IcebergV4FileIOFollowupTest {
                     .allManifests(table.io()).get(0).copy();
             manifest.put(0, "Aa.avro");
             Assertions.assertNotNull(manifest.keyMetadata());
-            Future<?> header = workers.submit(() -> io.prepareManifest(manifest));
+            IcebergV4FileIO first = io.withDelegate(fileIO(blocked));
+            IcebergV4FileIO second = io.withDelegate(fileIO(blocked));
+            Future<?> header = workers.submit(() -> first.prepareManifest(manifest));
             try {
                 Assertions.assertTrue(reading.await(10, TimeUnit.SECONDS));
                 Future<Object> publication = workers.submit(() ->
@@ -176,6 +199,21 @@ class IcebergV4FileIOFollowupTest {
                 Assertions.assertEquals("memory://table/BB.avro",
                         Assertions.assertDoesNotThrow(() -> publication.get(5, TimeUnit.SECONDS),
                                 "Remote header IO must not hold the provenance map's hash-bin lock"));
+                CountDownLatch started = new CountDownLatch(1);
+                Future<?> waiter = workers.submit(() -> {
+                    started.countDown();
+                    second.prepareManifest(manifest);
+                });
+                Assertions.assertTrue(started.await(5, TimeUnit.SECONDS));
+                Assertions.assertThrows(java.util.concurrent.TimeoutException.class,
+                        () -> waiter.get(250, TimeUnit.MILLISECONDS));
+                Assertions.assertEquals(1, attempts.get());
+                release.countDown();
+                Assertions.assertInstanceOf(NotFoundException.class,
+                        Assertions.assertThrows(java.util.concurrent.ExecutionException.class,
+                                () -> waiter.get(5, TimeUnit.SECONDS)).getCause());
+                Assertions.assertThrows(NotFoundException.class, () -> io.prepareManifest(manifest));
+                Assertions.assertEquals(2, attempts.get(), "A failed in-flight read must be retryable");
             } finally {
                 release.countDown();
                 Assertions.assertThrows(java.util.concurrent.ExecutionException.class,

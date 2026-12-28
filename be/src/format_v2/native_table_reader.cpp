@@ -1729,7 +1729,20 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     return Status::OK();
 }
 
+void NativeTableReader::release_remote_range() {
+    if (_range_charge) {
+        // Destroy nested string buffers before releasing their query charge.
+        static_cast<void>(std::exchange(_current_file_range_desc, {}));
+        _range_charge.reset();
+    }
+}
+
 Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
+    return prepare_split_with_encryption(options, options.file_encryption);
+}
+
+Status NativeTableReader::prepare_split_with_encryption(
+        const SplitReadOptions& options, const std::optional<TFileEncryptionInfo>& encryption) {
     {
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
@@ -1737,13 +1750,15 @@ Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
             RETURN_IF_ERROR(close_current_reader());
         }
         _current_task.reset();
-        _current_file_encryption = options.file_encryption;
+        _current_file_encryption = encryption;
         _encrypted_file_cache = options.cache;
         _condition_cache_source_range = options.condition_cache_source_range;
         _condition_cache_split_context = options.condition_cache_split_context;
         _condition_cache_split_participating = _condition_cache_split_context != nullptr;
         _condition_cache_split_invalid = false;
         _condition_cache_initialized = false;
+        release_remote_range();
+        RETURN_IF_ERROR(SplitPayloadCharge::duplicate(options.payload_charge, &_range_charge));
         _current_file_range_desc = options.current_range;
         _current_range_compress_type = options.current_range.__isset.compress_type
                                                ? options.current_range.compress_type
@@ -1885,6 +1900,11 @@ Result<ScanSplitPlan> NativeTableReader::build_physical_splits(const FileScanSpl
         physical_splits = coalesce_physical_splits(std::move(physical_splits),
                                                    source_range.target_split_size);
     }
+    if (physical_splits.empty()) {
+        // A fully pruned source needs no descriptor copy or memory reservation for children.
+        RETURN_IF_ERROR_RESULT(close_current_reader());
+        return std::vector<FileScanSplit> {};
+    }
     if (physical_splits.size() == 1) {
         // Reuse the fully planned reader when refinement is unnecessary. Besides avoiding another
         // footer parse, this preserves the request snapshot whose metadata pruning selected the
@@ -1894,6 +1914,9 @@ Result<ScanSplitPlan> NativeTableReader::build_physical_splits(const FileScanSpl
     // FileReader descriptors deliberately carry no scanner/table policy. Attach the FE source
     // identity and shared child coordination here so format readers cannot accidentally own range
     // progress, table metadata semantics, or Condition Cache publication.
+    std::shared_ptr<SplitPayloadCharge> shared_charge;
+    RETURN_IF_ERROR_RESULT(
+            SplitPayloadCharge::duplicate(source_split.payload_charge, &shared_charge));
     const auto shared_source_range = std::make_shared<TFileRangeDesc>(source_split.range);
     std::shared_ptr<ConditionCacheSplitContext> condition_cache_split_context;
     if (physical_splits.size() > 1) {
@@ -1911,6 +1934,7 @@ Result<ScanSplitPlan> NativeTableReader::build_physical_splits(const FileScanSpl
     for (auto& physical_split : physical_splits) {
         FileScanSplit child;
         child.source_range = shared_source_range;
+        child.payload_charge = shared_charge;
         child.start_offset = physical_split.start_offset;
         child.size = physical_split.size;
         // A source-level count is not valid for one generated physical child. Child readers can
@@ -2224,6 +2248,7 @@ Status NativeTableReader::abort_split() {
         _current_task.reset();
         _current_file_encryption.reset();
     }
+    release_remote_range();
     _delete_rows = nullptr;
     _remaining_table_level_count = -1;
     _remaining_file_level_count = -1;
@@ -2339,6 +2364,7 @@ Status NativeTableReader::close() {
     }
     _current_task.reset();
     _current_file_encryption.reset();
+    release_remote_range();
     _remaining_table_level_count = -1;
     _remaining_file_level_count = -1;
     _current_split_uses_aggregate_pushdown = false;
@@ -2719,6 +2745,7 @@ Status NativeTableReader::close_current_reader() {
     _metadata_aggregate_result.reset();
     _current_task.reset();
     _current_file_encryption.reset();
+    release_remote_range();
     _current_reader_reached_eof = false;
     return Status::OK();
 }

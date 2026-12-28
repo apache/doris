@@ -32,6 +32,7 @@
 #include "common/check.h"
 #include "common/config.h"
 #include "format/format_common.h"
+#include "format_v2/parquet/authenticated_footer_cache.h"
 #include "format_v2/parquet/parquet_crypto.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/parquet_statistics.h"
@@ -46,6 +47,9 @@
 #include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/memory/thread_mem_tracker_mgr.h"
+#include "runtime/thread_context.h"
 #include "util/coding.h"
 #include "util/slice.h"
 #include "util/thrift_util.h"
@@ -65,7 +69,35 @@ NativeParquetMetadata::NativeParquetMetadata(tparquet::FileMetaData metadata, si
 }
 
 NativeParquetMetadata::~NativeParquetMetadata() {
+    // A reader can outlive LRU eviction. Release the charge with the last metadata owner.
+    if (_query_tracker) {
+        _query_tracker->release(_query_bytes);
+    } else {
+        ExecEnv::GetInstance()->parquet_meta_tracker()->release(get_mem_size());
+    }
+}
+
+Status NativeParquetMetadata::charge_encrypted_footer(const TFileEncryptionInfo& info) {
+    // Standalone footer inspection can run on a worker without an attached task.
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
+    // Without a query limiter retain the normal process metadata accounting.
+    if (!tracker || tracker->type() != MemTrackerLimiter::Type::QUERY) {
+        return Status::OK();
+    }
+    // Thrift vectors and key buffers use ordinary allocators. Crypto map nodes already
+    // use DorisAllocator, so do not transfer the whole LRU weight to the query.
+    _query_bytes = estimated_cache_bytes() + info.key.size() + info.aad_prefix.size();
+    for (const auto& entry : info.column_keys) {
+        _query_bytes += entry.second.size();
+    }
+    if (!tracker->try_consume(_query_bytes)) {
+        return Status::MemoryLimitExceeded("Cannot retain {} bytes of encrypted Parquet metadata",
+                                           _query_bytes);
+    }
+    _query_tracker = std::move(tracker);
     ExecEnv::GetInstance()->parquet_meta_tracker()->release(get_mem_size());
+    return Status::OK();
 }
 
 size_t NativeParquetMetadata::estimated_cache_bytes() const {
@@ -359,6 +391,10 @@ Status parse_native_parquet_footer(io::FileReaderSPtr file,
                                                           serialized_size, std::move(crypto));
     RETURN_IF_ERROR(parsed->init_schema(enable_mapping_timestamp_tz, preserve_binary_uuid,
                                         spatial_annotations_as_bytes));
+    // Charge cold opens once, including footers too large to enter the scan cache.
+    if (encryption_info != nullptr) {
+        RETURN_IF_ERROR(parsed->charge_encrypted_footer(*encryption_info));
+    }
     *footer_size = V2_PARQUET_FOOTER_SIZE + serialized_size;
     *metadata = std::move(parsed);
     return Status::OK();
@@ -382,71 +418,6 @@ bool ParquetFileContext::can_refine_physical_splits() const {
 }
 
 namespace {
-
-// One fixed scan-cache slot bounds both metadata and index overhead. A scan with many files
-// must not leave one unbounded outer-cache entry per authenticated footer.
-class AuthenticatedFooterCache {
-public:
-    static constexpr size_t MAX_BYTES = 64ULL << 20;
-    static constexpr size_t MAX_ENTRIES = 8;
-    struct Entry {
-        std::string identity;
-        std::shared_ptr<const NativeParquetMetadata> metadata;
-        size_t bytes;
-    };
-
-    std::shared_ptr<const NativeParquetMetadata> get(const std::string& identity) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        auto found = _entries.find(identity);
-        // For example, a different column DEK must take the cold authentication path.
-        if (found == _entries.end()) {
-            return nullptr;
-        }
-        _lru.splice(_lru.begin(), _lru, found->second);
-        return found->second->metadata;
-    }
-
-    std::shared_ptr<const NativeParquetMetadata> put(
-            const std::string& identity, std::shared_ptr<const NativeParquetMetadata> metadata,
-            size_t bytes) {
-        // An oversized footer remains owned by its active reader, never by this retained cache.
-        if (bytes > MAX_BYTES) {
-            return metadata;
-        }
-        // The last owner may free a large schema and its key owners. Destroy victims only
-        // after unlocking so unrelated opens do not wait for that teardown.
-        std::list<Entry> evicted;
-        std::lock_guard<std::mutex> lock(_mutex);
-        auto found = _entries.find(identity);
-        // Concurrent cold readers authenticate outside the mutex; keep one successful result.
-        if (found != _entries.end()) {
-            _lru.splice(_lru.begin(), _lru, found->second);
-            return found->second->metadata;
-        }
-        // Both bounds include empty/small files, whose index overhead alone can accumulate.
-        while (_entries.size() >= MAX_ENTRIES || bytes > MAX_BYTES - _bytes) {
-            _bytes -= _lru.back().bytes;
-            _entries.erase(_lru.back().identity);
-            evicted.splice(evicted.end(), _lru, std::prev(_lru.end()));
-        }
-        _lru.push_front({identity, metadata, bytes});
-        try {
-            _entries.emplace(identity, _lru.begin());
-        } catch (...) {
-            // Index allocation can fail after the list insertion; no orphan may evade the caps.
-            _lru.pop_front();
-            throw;
-        }
-        _bytes += bytes;
-        return metadata;
-    }
-
-private:
-    std::mutex _mutex;
-    std::list<Entry> _lru;
-    std::unordered_map<std::string, std::list<Entry>::iterator> _entries;
-    size_t _bytes = 0;
-};
 
 Status encryption_cache_fingerprint(const TFileEncryptionInfo& info, std::string* fingerprint) {
     std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(),
