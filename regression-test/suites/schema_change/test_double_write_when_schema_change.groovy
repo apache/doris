@@ -72,28 +72,45 @@ suite("double_write_schema_change", "p1") {
         }
     }
 
-    def getJobState = { indexName ->
-         def jobStateResult = sql """  SHOW ALTER TABLE COLUMN WHERE IndexName='${indexName}' ORDER BY createtime DESC LIMIT 1 """
-         return jobStateResult[0][9]
+    def getAlterJob = {
+        def jobs = sql_return_maparray """SHOW ALTER TABLE COLUMN WHERE TableName = '${tableName}'
+                                         ORDER BY CreateTime DESC LIMIT 1"""
+        return jobs[0]
     }
 
     def insert_sql = """ insert into ${tableName} values(100000000, 1, 1, 1, 1, 1, "1", 1, 1, 1, 1, 1, 1, 1, 1, 1, "1") """
 
     sql """ ALTER TABLE ${tableName} modify COLUMN lo_custkey double"""
-    int max_try_time = 3000
-    while (max_try_time--){
-        String result = getJobState(tableName)
-        if (result == "FINISHED") {
-            sleep(3000)
-            break
-        } else {
-            if (result == "RUNNING") {
+    def job = getAlterJob()
+    def jobId = job.JobId
+    int writesDuringAlter = 0
+    int remainingPolls = 3000
+    while (job.State != "FINISHED") {
+        assertTrue(job.State != "CANCELLED", "Schema change cancelled: ${job.Msg}".toString())
+        if (job.State == "RUNNING") {
+            try {
                 sql insert_sql
-            }
-            sleep(100)
-            if (max_try_time < 1){
-                assertEquals(1,2)
+                writesDuringAlter++
+            } catch (java.sql.SQLException e) {
+                // An in-flight insert can reach the old tablet after the index switch.
+                if (writesDuringAlter == 0 || !e.message?.contains("The tablet's state is shutdown, tablet_id:")) {
+                    throw e
+                }
+                job = getAlterJob()
+                if (job.JobId != jobId || job.State != "FINISHED") {
+                    throw e
+                }
+                logger.info("Tablet shut down as schema change ${jobId} finished: ${e.message}")
+                break
             }
         }
+        remainingPolls--
+        assertTrue(remainingPolls > 0, "Timed out waiting for schema change: ${job}".toString())
+        sleep(100)
+        job = getAlterJob()
+        assertEquals(jobId, job.JobId)
     }
+
+    assertTrue(writesDuringAlter > 0, "No insert succeeded while schema change was running")
+    sql insert_sql
 }
