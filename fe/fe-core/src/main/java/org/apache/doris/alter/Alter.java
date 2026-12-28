@@ -77,10 +77,15 @@ import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.PropertyAnalyzer.RewriteProperty;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.iceberg.IcebergExternalCatalog;
 import org.apache.doris.datasource.iceberg.IcebergExternalTable;
 import org.apache.doris.info.TableNameInfo;
+import org.apache.doris.job.common.TaskStatus;
+import org.apache.doris.job.extensions.mtmv.MTMVTask;
 import org.apache.doris.mtmv.BaseTableInfo;
+import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBinding;
@@ -360,12 +365,14 @@ public class Alter {
             Env.getCurrentEnv().getMtmvService()
                     .alterTable(oldBaseTableInfo, newBaseTableInfo, currentAlterOps.hasReplaceTableOp());
         }
-
-        olapTable.writeLock();
-        try {
-            Env.getCurrentEnv().onTableChanged(olapTable);
-        } finally {
-            olapTable.writeUnlock();
+        boolean renamedTable = currentAlterOps.hasRenameOp()
+                && alterClauses.stream().anyMatch(clause -> clause instanceof TableRenameClause);
+        if (renamedTable) {
+            // Env.renameTable already fenced SQL revisions and sorted-partition entries under lock
+            // and swept obsolete SQL entries after unlock. SimpleAggCache keys by tableId and
+            // survives rename; only clean up destination-name MTMV rewrite plans here.
+            Env.getCurrentEnv().invalidateMtmvRewriteCaches(
+                    InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), olapTable.getName());
         }
         return needProcessOutsideTableLock;
     }
@@ -910,6 +917,8 @@ public class Alter {
 
     private void modifyViewDef(Database db, View view, String inlineViewDef, Map<String, String> variables,
                                List<Column> newFullSchema, String comment) throws DdlException {
+        FullTableName viewFullName;
+        boolean definitionChanged = !Strings.isNullOrEmpty(inlineViewDef);
         db.writeLockOrDdlException();
         try {
             view.writeLockOrDdlException();
@@ -918,23 +927,39 @@ public class Alter {
                     view.setComment(comment);
                 }
                 // when do alter view modify comment, inlineViewDef and newFullSchema will be empty.
-                if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                if (definitionChanged) {
                     view.setInlineViewDefWithSessionVariables(inlineViewDef, variables);
                     view.setNewFullSchema(newFullSchema);
                 }
                 String viewName = view.getName();
+                viewFullName = new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), viewName);
                 db.unregisterTable(viewName);
+                if (definitionChanged) {
+                    Env.getCurrentEnv().getSqlCacheManager()
+                            .invalidateMetadataVersionsAboutTable(view.getId(), viewFullName);
+                }
                 db.registerTable(view);
                 AlterViewInfo alterViewInfo = new AlterViewInfo(db.getId(), view.getId(),
                         inlineViewDef, newFullSchema, variables, comment);
-                Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
+                if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                    Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
+                }
                 Env.getCurrentEnv().getEditLog().logModifyViewDef(alterViewInfo);
+                if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                    Env.getCurrentEnv().onTableChanged(view, Env.QUERY_AND_MTMV_CACHES);
+                }
                 LOG.info("modify view[{}] definition to {}", viewName, inlineViewDef);
             } finally {
                 view.writeUnlock();
             }
         } finally {
             db.writeUnlock();
+        }
+        if (definitionChanged) {
+            // alterView() above already invalidated dependent MTMV rewrite plans under the view and
+            // database locks, so only defer the SQL cache sweep here to avoid discarding fresh plans
+            // produced by an MV refresh after unlock.
+            Env.getCurrentEnv().sweepSqlCacheAboutTable(view.getId(), viewFullName);
         }
     }
 
@@ -966,7 +991,9 @@ public class Alter {
 
             db.unregisterTable(viewName);
             db.registerTable(view);
-            Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
+            if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
+            }
             LOG.info("replay modify view[{}] definition to {}", viewName, inlineViewDef);
         } finally {
             view.writeUnlock();
@@ -1349,11 +1376,20 @@ public class Alter {
                     break;
                 case ALTER_STATUS:
                     mtmv.alterStatus(alterMTMV.getStatus());
-                    break;
+                    if (!isReplay) {
+                        Env.getCurrentEnv().getEditLog().logAlterMTMV(alterMTMV);
+                    }
+                    // Status-only transitions (e.g. NORMAL -> SCHEMA_CHANGE after a base table DDL)
+                    // invalidate MTMV rewrite plans without modifying the MTMV's stored table rows,
+                    // so direct SQL queries against the MTMV keep their cached results.
+                    Env.getCurrentEnv().invalidateMtmvRewriteCaches(
+                            InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), mtmv.getName());
+                    return;
                 case ALTER_PROPERTY:
                     mtmv.alterMvProperties(alterMTMV.getMvProperties());
                     break;
                 case ADD_TASK:
+                    MTMVState previousState = mtmv.getStatus().getState();
                     alterSuccess = mtmv.addTaskResult(alterMTMV.getTask(), alterMTMV.getRelation(),
                             alterMTMV.getPartitionSnapshots(),
                             isReplay);
@@ -1362,7 +1398,20 @@ public class Alter {
                     if (isReplay) {
                         mtmv.compatible(Env.getCurrentEnv().getCatalogMgr());
                     }
-                    break;
+                    if (!isReplay && alterSuccess) {
+                        Env.getCurrentEnv().getEditLog().logAlterMTMV(alterMTMV);
+                    }
+                    if (alterSuccess) {
+                        MTMVTask task = alterMTMV.getTask();
+                        boolean stateChanged = previousState != mtmv.getStatus().getState();
+                        boolean refreshed = task != null
+                                && task.getStatus() == TaskStatus.SUCCESS
+                                && task.getRefreshMode() != MTMVTask.MTMVTaskRefreshMode.NOT_REFRESH;
+                        if (stateChanged || refreshed) {
+                            Env.getCurrentEnv().onMtmvTaskResultAdded(mtmv);
+                        }
+                    }
+                    return;
                 default:
                     throw new RuntimeException("Unknown type value: " + alterMTMV.getOpType());
             }
@@ -1372,6 +1421,9 @@ public class Alter {
             // 4. log it and replay it in the follower
             if (!isReplay && alterSuccess) {
                 Env.getCurrentEnv().getEditLog().logAlterMTMV(alterMTMV);
+            }
+            if (alterSuccess) {
+                Env.getCurrentEnv().onTableChanged(mtmv, Env.QUERY_AND_MTMV_CACHES);
             }
         } catch (UserException e) {
             // if MTMV has been dropped, ignore this exception

@@ -259,9 +259,7 @@ suite("mv_with_sql_cache") {
                             sql """drop materialized view ${mv_name1} on ${tb_name1};"""
                             sleep(10 * 1000)
 
-                            assertHasCache "select * from ${tb_name1}"
-                            assertHasCache mv_sql1
-                            assertHasCache mv_sql2
+                            assertCacheInvalidatedAndRebuilt(["select * from ${tb_name1}", mv_sql1, mv_sql2])
                         }
                     })
 

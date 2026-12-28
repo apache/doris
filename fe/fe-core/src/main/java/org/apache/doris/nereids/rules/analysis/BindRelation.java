@@ -418,6 +418,9 @@ public class BindRelation extends OneAnalysisRuleFactory {
         }
 
         SysTableResolver.SysTablePlan sysTablePlan = sysTablePlanOpt.get();
+        // System tables lack SQL cache dependencies, even when a rewrite eliminates the scan.
+        cascadesContext.getStatementContext().getSqlCacheContext()
+                .ifPresent(cache -> cache.setHasUnsupportedTables(true));
 
         // Native path: create system external table and return LogicalFileScan
         if (sysTablePlan.isNative()) {
@@ -631,7 +634,7 @@ public class BindRelation extends OneAnalysisRuleFactory {
                 if (sqlCacheContextOpt.isPresent()) {
                     SqlCacheContext sqlCacheContext = sqlCacheContextOpt.get();
                     try {
-                        if (table.isTemporary()) {
+                        if (table.isTemporary() || unboundRelation.getTableSample().isPresent()) {
                             sqlCacheContext.setHasUnsupportedTables(true);
                         } else if (table instanceof OlapTable) {
                             sqlCacheContext.addUsedTable(table);

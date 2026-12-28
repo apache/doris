@@ -276,6 +276,9 @@ public class CollectRelation implements AnalysisRuleFactory {
             for (MTMV mtmv : mtmvSet) {
                 cascadesContext.getStatementContext().getCandidateMTMVs().add(mtmv);
                 cascadesContext.getStatementContext().getMtmvRelatedTables().put(mtmv.getFullQualifiers(), mtmv);
+                // Record candidate MTMV baseline revisions before table read locks are acquired;
+                // only MTMVs actually scanned by the final plan are promoted into cache dependencies.
+                cascadesContext.getStatementContext().watchTableMetadata(mtmv);
                 List<List<String>> baseTableQualifiers;
                 mtmv.readMvLock();
                 try {
