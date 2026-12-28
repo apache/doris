@@ -24,6 +24,7 @@ import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.TimeStampTzType;
 import org.apache.doris.nereids.types.VariantType;
+import org.apache.doris.qe.ConnectContext;
 
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.DataTypes;
@@ -34,6 +35,26 @@ import org.mockito.Mockito;
 import java.util.Collections;
 
 public class PaimonWriteTargetTest {
+
+    @Test
+    public void testCharPaddingPinnedForOneWrite() throws Exception {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = new ConnectContext();
+        context.setThreadLocalInfo();
+        try {
+            PaimonWriteTarget first = createTarget(DataTypes.FIELD(0, "c", DataTypes.CHAR(2)));
+            context.getSessionVariable().enablePaimonWriteCharPadding = false;
+            PaimonWriteTarget second = createTarget(DataTypes.FIELD(0, "c", DataTypes.CHAR(2)));
+            Assert.assertTrue(first.isCharPaddingEnabled());
+            Assert.assertFalse(second.isCharPaddingEnabled());
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
 
     @Test
     public void testLtzWriteBoundaryPreservesInstantsRegardlessOfReadMapping() throws Exception {

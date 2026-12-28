@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.paimon;
 
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -28,11 +29,17 @@ import org.apache.doris.nereids.trees.expressions.literal.TimestampTzLiteral;
 import org.apache.doris.qe.ConnectContext;
 
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.TypeUtils;
 import org.junit.Assert;
+import org.junit.Rule;
 import org.junit.Test;
+import org.junit.rules.TemporaryFolder;
 import org.mockito.Mockito;
 
 import java.time.LocalDateTime;
@@ -44,6 +51,55 @@ import java.util.Map;
 import java.util.TimeZone;
 
 public class PaimonWriteBindingTest {
+    @Rule
+    public final TemporaryFolder temporaryFolder = new TemporaryFolder();
+
+    @Test
+    public void testCharPartitionMatchesPaddedRows() throws Exception {
+        Map<String, Type> types = Collections.singletonMap("part", ScalarType.createCharType(3));
+        String supplementary = new String(Character.toChars(0x20000));
+        for (String format : new String[] {"parquet", "orc"}) {
+            FileStoreTable table = mockPartitionTable(Collections.singletonMap("file.format", format),
+                    DataTypes.FIELD(0, "part", DataTypes.CHAR(3)));
+            Map<String, Expression> spec = Collections.singletonMap("PART", new StringLiteral("a"));
+            Assert.assertEquals("a  ", PaimonWriteBinding.resolveStaticPartition(
+                    table, types, spec, true, true).get("part"));
+            Assert.assertEquals("a", PaimonWriteBinding.resolveStaticPartition(
+                    table, types, spec, true, false).get("part"));
+            Assert.assertEquals(supplementary + "  ", PaimonWriteBinding.resolveStaticPartition(
+                    table, types, Collections.singletonMap("part", new StringLiteral(supplementary)),
+                    true, true).get("part"));
+        }
+    }
+
+    @Test
+    public void testRowKindAndNullPartitionAreNotPadded() throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put(CoreOptions.ROWKIND_FIELD.key(), "part");
+        options.put("partition.default-name", "N");
+        FileStoreTable table = mockPartitionTable(options, DataTypes.FIELD(0, "part", DataTypes.CHAR(3)));
+        Map<String, Type> types = Collections.singletonMap("part", ScalarType.createCharType(3));
+        Assert.assertEquals("+I", PaimonWriteBinding.resolveStaticPartition(table, types,
+                Collections.singletonMap("part", new StringLiteral("+I")), true, true).get("part"));
+        Assert.assertEquals("N", PaimonWriteBinding.resolveStaticPartition(table, types,
+                Collections.singletonMap("part", new NullLiteral()), true, true).get("part"));
+    }
+
+    @Test
+    public void testCharPaddingOnlyOnWriterCopy() throws Exception {
+        TableSchema schema = new TableSchema(0L,
+                Collections.singletonList(DataTypes.FIELD(0, "c", DataTypes.CHAR(2))), 0,
+                Collections.emptyList(), Collections.emptyList(),
+                Collections.singletonMap("file.format", "orc"), null);
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new Path(temporaryFolder.newFolder().toURI()), schema);
+        for (boolean enabled : new boolean[] {true, false}) {
+            FileStoreTable writer = PaimonWriteBinding.withCharPadding(table, enabled);
+            Assert.assertEquals(Boolean.toString(enabled), writer.options().get("doris.write.char-padding"));
+            Assert.assertEquals("orc", writer.options().get("file.format"));
+            Assert.assertFalse(table.options().containsKey("doris.write.char-padding"));
+        }
+    }
 
     @Test
     public void testFullOverwriteUsesStaticSemanticsByDefault() {
@@ -94,7 +150,7 @@ public class PaimonWriteBindingTest {
                 Collections.singletonMap("part", BooleanLiteral.TRUE);
 
         Map<String, String> resolved = PaimonWriteBinding.resolveStaticPartition(
-                table, writeTypes, partition, true);
+                table, writeTypes, partition, true, true);
 
         Assert.assertEquals("1", resolved.get("part"));
     }
@@ -111,7 +167,7 @@ public class PaimonWriteBindingTest {
                 table,
                 Collections.singletonMap("part", Type.STRING),
                 Collections.singletonMap("part", new NullLiteral()),
-                true);
+                true, true);
 
         Assert.assertEquals(defaultName, resolved.get("part"));
     }
@@ -131,7 +187,7 @@ public class PaimonWriteBindingTest {
                         Collections.singletonMap("part", Type.STRING),
                         Collections.singletonMap(
                                 "part", new StringLiteral(defaultName)),
-                        true));
+                        true, true));
 
         Assert.assertTrue(exception.getMessage().contains("cannot be represented"));
     }
@@ -153,10 +209,10 @@ public class PaimonWriteBindingTest {
             Map<String, String> resolved = PaimonWriteBinding.resolveStaticPartition(
                     table,
                     Collections.singletonMap(
-                            "part", org.apache.doris.catalog.ScalarType.createDatetimeV2Type(6)),
+                            "part", ScalarType.createDatetimeV2Type(6)),
                     Collections.singletonMap(
                             "part", new DateTimeV2Literal(input)),
-                    true);
+                    true, true);
 
             String expected = LocalDateTime.parse(
                             input.replace(' ', 'T'), DateTimeFormatter.ISO_LOCAL_DATE_TIME)
@@ -215,13 +271,13 @@ public class PaimonWriteBindingTest {
             AnalysisException error = Assert.assertThrows(AnalysisException.class,
                     () -> PaimonWriteBinding.resolveStaticPartition(table,
                             Collections.singletonMap("part", literal.getDataType().toCatalogDataType()),
-                            Collections.singletonMap("part", literal), true));
+                            Collections.singletonMap("part", literal), true, true));
             Assert.assertTrue(error.getMessage().contains("ambiguous"));
             Assert.assertTrue(error.getMessage().contains("America/Los_Angeles"));
             // Appends keep their typed partition values and do not use the overwrite filter.
             Assert.assertNotNull(PaimonWriteBinding.resolveStaticPartition(table,
                     Collections.singletonMap("part", literal.getDataType().toCatalogDataType()),
-                    Collections.singletonMap("part", literal), false));
+                    Collections.singletonMap("part", literal), false, true));
         } finally {
             TimeZone.setDefault(previousZone);
         }
@@ -233,7 +289,7 @@ public class PaimonWriteBindingTest {
         TimestampTzLiteral literal = new TimestampTzLiteral(value);
         Map<String, String> resolved = PaimonWriteBinding.resolveStaticPartition(
                 table, Collections.singletonMap("part", literal.getDataType().toCatalogDataType()),
-                Collections.singletonMap("part", literal), true);
+                Collections.singletonMap("part", literal), true, true);
         org.apache.paimon.data.Timestamp decoded = (org.apache.paimon.data.Timestamp)
                 TypeUtils.castFromString(resolved.get("part"), table.rowType().getTypeAt(0));
         Assert.assertEquals(literal.toJavaDateType().atZone(ZoneId.of("UTC")).toInstant(), decoded.toInstant());

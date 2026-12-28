@@ -20,6 +20,7 @@ package org.apache.doris.nereids.trees.plans.physical;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.common.Config;
 import org.apache.doris.datasource.paimon.PaimonExternalDatabase;
+import org.apache.doris.datasource.paimon.PaimonWriteBinding;
 import org.apache.doris.datasource.paimon.PaimonWriteTarget;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.DistributionSpecExternalTableSinkHashPartitioned;
@@ -51,6 +52,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 
 /**
  * Physical Paimon table sink.
@@ -204,11 +206,12 @@ public class PhysicalPaimonTableSink<CHILD_TYPE extends Plan>
                 < DistributionSpecExternalTableSinkHashPartitioned.MIN_BE_EXEC_VERSION) {
             return null;
         }
-        return buildFixedBucketDistributionSpec(paimonTable, cols, child().getOutput());
+        return buildFixedBucketDistributionSpec(
+                paimonTable, writeTarget.isCharPaddingEnabled(), cols, child().getOutput());
     }
 
     static DistributionSpecPaimonTableSinkHashPartitioned buildFixedBucketDistributionSpec(
-            FileStoreTable paimonTable, List<Column> sinkColumns, List<Slot> sinkOutput) {
+            FileStoreTable paimonTable, boolean charPadding, List<Column> sinkColumns, List<Slot> sinkOutput) {
         if (paimonTable.bucketMode() != BucketMode.HASH_FIXED) {
             return null;
         }
@@ -237,10 +240,11 @@ public class PhysicalPaimonTableSink<CHILD_TYPE extends Plan>
 
         List<ExprId> routeExprIds = new ArrayList<>();
         Map<String, Integer> routeIndexes = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        Predicate<String> paddedFields = PaimonWriteBinding.charPaddedFields(coreOptions, charPadding);
         List<Integer> partitionFieldIndexes = appendRouteFields(
-                schema.partitionKeys(), outputByName, fieldsByName, routeExprIds, routeIndexes);
+                schema.partitionKeys(), outputByName, fieldsByName, routeExprIds, routeIndexes, paddedFields);
         List<Integer> bucketFieldIndexes = appendRouteFields(
-                schema.bucketKeys(), outputByName, fieldsByName, routeExprIds, routeIndexes);
+                schema.bucketKeys(), outputByName, fieldsByName, routeExprIds, routeIndexes, paddedFields);
         if (partitionFieldIndexes == null || bucketFieldIndexes == null
                 || bucketFieldIndexes.isEmpty()) {
             return null;
@@ -251,7 +255,7 @@ public class PhysicalPaimonTableSink<CHILD_TYPE extends Plan>
 
     private static List<Integer> appendRouteFields(List<String> fieldNames,
             Map<String, Slot> outputByName, Map<String, DataField> fieldsByName,
-            List<ExprId> routeExprIds, Map<String, Integer> routeIndexes) {
+            List<ExprId> routeExprIds, Map<String, Integer> routeIndexes, Predicate<String> paddedFields) {
         ImmutableList.Builder<Integer> indexes = ImmutableList.builder();
         for (String fieldName : fieldNames) {
             Slot slot = outputByName.get(fieldName);
@@ -260,6 +264,8 @@ public class PhysicalPaimonTableSink<CHILD_TYPE extends Plan>
                     // TableWriteImpl applies schema defaults before extracting the final route,
                     // while the native Exchange sees the original value, including explicit NULL.
                     || field.defaultValue() != null
+                    // Exchange hashes the original bytes. Only the writer knows the padded key's bucket.
+                    || (field.type().getTypeRoot() == DataTypeRoot.CHAR && paddedFields.test(field.name()))
                     || !supportsNativeRouting(field.type().getTypeRoot(), slot.getDataType())) {
                 return null;
             }

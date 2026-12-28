@@ -28,9 +28,11 @@ import org.apache.doris.nereids.trees.plans.commands.insert.PaimonInsertCommandC
 import org.apache.doris.nereids.types.DataType;
 
 import com.google.common.base.Preconditions;
+import com.google.common.base.Strings;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.options.CatalogOptions;
 import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypeRoot;
 
@@ -43,6 +45,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeMap;
+import java.util.function.Predicate;
 
 /**
  * Transaction-scoped binding between one Doris insert and one pinned Paimon write target.
@@ -52,6 +55,9 @@ import java.util.TreeMap;
  * reloading remote metadata.
  */
 public class PaimonWriteBinding {
+    // Transported only on the copy sent to PaimonWriteSchema in paimon-connector.
+    static final String DORIS_WRITE_CHAR_PADDING = "doris.write.char-padding";
+
     private final PaimonExternalTable dorisTable;
     private final FileStoreTable table;
     private final String serializedTable;
@@ -61,10 +67,10 @@ public class PaimonWriteBinding {
 
     private PaimonWriteBinding(PaimonExternalTable dorisTable, FileStoreTable table,
             Map<String, String> hadoopConfig, boolean overwrite,
-            Map<String, String> staticPartition) {
+            Map<String, String> staticPartition, boolean charPadding) {
         this.dorisTable = dorisTable;
         this.table = table;
-        this.serializedTable = PaimonUtil.encodeObjectToString(table);
+        this.serializedTable = PaimonUtil.encodeObjectToString(withCharPadding(table, charPadding));
         this.hadoopConfig = Collections.unmodifiableMap(new HashMap<>(hadoopConfig));
         this.overwrite = overwrite;
         this.staticPartition = Collections.unmodifiableMap(new LinkedHashMap<>(staticPartition));
@@ -75,19 +81,32 @@ public class PaimonWriteBinding {
         PaimonExternalTable dorisTable = writeTarget.getDorisTable();
         PaimonExternalCatalog catalog = (PaimonExternalCatalog) dorisTable.getCatalog();
         FileStoreTable table = writeTarget.getTable();
+        boolean charPadding = writeTarget.isCharPaddingEnabled();
         Map<String, Expression> typedStaticPartition = context.getStaticPartition();
         Map<String, String> staticPartition = resolveStaticPartition(
                 table,
                 writeTarget.getColumnTypes(),
                 typedStaticPartition,
-                context.isOverwrite());
+                context.isOverwrite(), charPadding);
         table = configureTableForWrite(table, context.isOverwrite(), staticPartition);
         return new PaimonWriteBinding(
                 dorisTable,
                 table,
                 buildHadoopConfig(catalog),
                 context.isOverwrite(),
-                staticPartition);
+                staticPartition, charPadding);
+    }
+
+    static FileStoreTable withCharPadding(FileStoreTable table, boolean charPadding) {
+        Map<String, String> options = new HashMap<>(table.schema().options());
+        options.put(DORIS_WRITE_CHAR_PADDING, String.valueOf(charPadding));
+        return table.copy(table.schema().copy(options));
+    }
+
+    // Paimon decodes rowkind.field as an exact token such as "+I". The JNI writer leaves it unchanged.
+    public static Predicate<String> charPaddedFields(CoreOptions options, boolean charPadding) {
+        String rowKindField = options.rowkindField().orElse(null);
+        return field -> charPadding && !field.equals(rowKindField);
     }
 
     static FileStoreTable configureTableForWrite(FileStoreTable table, boolean overwrite,
@@ -138,13 +157,15 @@ public class PaimonWriteBinding {
     static Map<String, String> resolveStaticPartition(FileStoreTable table,
             Map<String, org.apache.doris.catalog.Type> writeColumnTypes,
             Map<String, Expression> typedStaticPartition,
-            boolean overwrite) throws AnalysisException {
+            boolean overwrite, boolean charPadding) throws AnalysisException {
         Map<String, String> canonicalNames = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         for (String partitionKey : table.partitionKeys()) {
             canonicalNames.put(partitionKey, partitionKey);
         }
 
-        String defaultPartitionName = CoreOptions.fromMap(table.options()).partitionDefaultName();
+        CoreOptions options = CoreOptions.fromMap(table.options());
+        String defaultPartitionName = options.partitionDefaultName();
+        Predicate<String> paddedFields = charPaddedFields(options, charPadding);
         Map<String, String> resolved = new LinkedHashMap<>();
         for (Map.Entry<String, Expression> entry : typedStaticPartition.entrySet()) {
             String canonicalName = canonicalNames.get(entry.getKey());
@@ -166,6 +187,15 @@ public class PaimonWriteBinding {
             String partitionValue = isNull
                     ? defaultPartitionName
                     : canonicalPartitionValue(castValue, partitionField, overwrite);
+            // Match the writer before comparing to the NULL marker, including empty-source overwrites.
+            if (!isNull && partitionField.type().getTypeRoot() == DataTypeRoot.CHAR
+                    && paddedFields.test(canonicalName)) {
+                int length = ((CharType) partitionField.type()).getLength();
+                int missing = length - partitionValue.codePointCount(0, partitionValue.length());
+                if (missing > 0) {
+                    partitionValue += Strings.repeat(" ", missing);
+                }
+            }
             if (overwrite && !isNull
                     && defaultPartitionName.equals(partitionValue)) {
                 // Paimon 1.3's public static-overwrite API uses this string as the

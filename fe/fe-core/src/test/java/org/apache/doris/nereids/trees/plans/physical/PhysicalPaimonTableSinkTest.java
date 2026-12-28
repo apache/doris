@@ -31,6 +31,7 @@ import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.types.ArrayType;
+import org.apache.paimon.types.CharType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.VarCharType;
@@ -44,6 +45,38 @@ import java.util.List;
 import java.util.Map;
 
 class PhysicalPaimonTableSinkTest {
+
+    @Test
+    void testPaddedBucketKeyUsesSingleWriter() {
+        List<Column> cols = Collections.singletonList(new Column("id", PrimitiveType.STRING));
+        List<Slot> output = Collections.singletonList(new SlotReference("id", StringType.INSTANCE));
+        List<DataField> fields = Collections.singletonList(new DataField(0, "id", new CharType(3)));
+        for (String format : new String[] {"parquet", "orc"}) {
+            FileStoreTable table = fixedBucketTable(fields, Collections.emptyList(),
+                    Collections.singletonMap("file.format", format));
+            Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
+                    table, true, cols, output));
+            Assertions.assertTrue(PhysicalPaimonTableSink.requiresSingleWriter(table));
+            Assertions.assertNotNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
+                    table, false, cols, output));
+        }
+    }
+
+    @Test
+    void testPaddedPartitionDisablesRoutingExceptForRowKind() {
+        List<DataField> fields = ImmutableList.of(
+                new DataField(0, "id", new IntType()), new DataField(1, "part", new CharType(3)));
+        List<Column> cols = ImmutableList.of(
+                new Column("id", PrimitiveType.INT), new Column("part", PrimitiveType.STRING));
+        List<Slot> output = ImmutableList.of(
+                new SlotReference("id", IntegerType.INSTANCE), new SlotReference("part", StringType.INSTANCE));
+        List<String> parts = Collections.singletonList("part");
+        Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
+                fixedBucketTable(fields, parts, Collections.emptyMap()), true, cols, output));
+        Assertions.assertNotNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
+                fixedBucketTable(fields, parts, Collections.singletonMap("rowkind.field", "part")),
+                true, cols, output));
+    }
 
     @Test
     void testFixedAppendCompactionRequiresSingleWriter() {
@@ -95,7 +128,7 @@ class PhysicalPaimonTableSinkTest {
 
         DistributionSpecPaimonTableSinkHashPartitioned spec
                 = PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
-                        table,
+                        table, true,
                         ImmutableList.of(
                                 new Column("id", PrimitiveType.INT),
                                 new Column("part", PrimitiveType.STRING)),
@@ -119,7 +152,7 @@ class PhysicalPaimonTableSinkTest {
                         new DataField(0, "id", new ArrayType(new IntType()))),
                 Collections.emptyList(), Collections.emptyMap());
         Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
-                unsupportedType,
+                unsupportedType, true,
                 Collections.singletonList(new Column("id", PrimitiveType.INT)),
                 Collections.singletonList(new SlotReference("id", IntegerType.INSTANCE))));
         Assertions.assertTrue(PhysicalPaimonTableSink.requiresSingleWriter(unsupportedType));
@@ -129,7 +162,7 @@ class PhysicalPaimonTableSinkTest {
                 Collections.emptyList(),
                 Collections.singletonMap(CoreOptions.BUCKET_FUNCTION_TYPE.key(), "mod"));
         Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
-                customBucket,
+                customBucket, true,
                 Collections.singletonList(new Column("id", PrimitiveType.INT)),
                 Collections.singletonList(new SlotReference("id", IntegerType.INSTANCE))));
         Assertions.assertTrue(PhysicalPaimonTableSink.requiresSingleWriter(customBucket));
@@ -140,7 +173,7 @@ class PhysicalPaimonTableSinkTest {
                         new DataField(1, "part", new ArrayType(new IntType()))),
                 Collections.singletonList("part"), Collections.emptyMap());
         Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
-                unsupportedPartitionType,
+                unsupportedPartitionType, true,
                 ImmutableList.of(
                         new Column("id", PrimitiveType.INT),
                         new Column("part", org.apache.doris.nereids.types.ArrayType
@@ -156,13 +189,13 @@ class PhysicalPaimonTableSinkTest {
                 Collections.singletonList(new DataField(0, "id", new IntType())),
                 Collections.emptyList(), Collections.emptyMap());
         Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
-                typeMismatch,
+                typeMismatch, true,
                 Collections.singletonList(new Column("id", PrimitiveType.STRING)),
                 Collections.singletonList(new SlotReference("id", StringType.INSTANCE))));
         Assertions.assertTrue(PhysicalPaimonTableSink.requiresSingleWriter(typeMismatch));
 
         Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
-                typeMismatch,
+                typeMismatch, true,
                 Collections.singletonList(new Column("different_name", PrimitiveType.INT)),
                 Collections.singletonList(new SlotReference(
                         "different_name", IntegerType.INSTANCE))));
@@ -175,7 +208,7 @@ class PhysicalPaimonTableSinkTest {
                         new DataField(0, "id", new IntType(), null, "1")),
                 Collections.emptyList(), Collections.emptyMap());
         Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
-                defaultedBucketKey,
+                defaultedBucketKey, true,
                 Collections.singletonList(new Column("id", PrimitiveType.INT)),
                 Collections.singletonList(new SlotReference("id", IntegerType.INSTANCE))));
         Assertions.assertTrue(PhysicalPaimonTableSink.requiresSingleWriter(defaultedBucketKey));
@@ -187,7 +220,7 @@ class PhysicalPaimonTableSinkTest {
                                 null, "default-partition")),
                 Collections.singletonList("part"), Collections.emptyMap());
         Assertions.assertNull(PhysicalPaimonTableSink.buildFixedBucketDistributionSpec(
-                defaultedPartitionKey,
+                defaultedPartitionKey, true,
                 ImmutableList.of(
                         new Column("id", PrimitiveType.INT),
                         new Column("part", PrimitiveType.STRING)),

@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VariantType;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import org.apache.paimon.table.FileStoreTable;
@@ -50,11 +51,15 @@ public final class PaimonWriteTarget {
     private final Map<String, Column> columnsByName;
     private final Map<String, Type> columnTypes;
     private final Set<String> partitionColumnNames;
+    private final boolean charPadding;
 
     private PaimonWriteTarget(PaimonExternalTable dorisTable, FileStoreTable table)
             throws AnalysisException {
         this.dorisTable = dorisTable;
         this.table = table;
+        // Pin the same setting for exchange routing, static overwrite and the JNI writer.
+        ConnectContext context = ConnectContext.get();
+        this.charPadding = context == null || context.getSessionVariable().enablePaimonWriteCharPadding;
         PaimonExternalCatalog catalog = (PaimonExternalCatalog) dorisTable.getCatalog();
 
         ImmutableList.Builder<Column> schemaBuilder = ImmutableList.builder();
@@ -117,6 +122,10 @@ public final class PaimonWriteTarget {
 
     public FileStoreTable getTable() {
         return table;
+    }
+
+    public boolean isCharPaddingEnabled() {
+        return charPadding;
     }
 
     public List<Column> getSchema() {
