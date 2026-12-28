@@ -35,6 +35,8 @@ import org.apache.doris.datasource.ExternalScanTaskCacheKey;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.ExternalUtil;
 import org.apache.doris.datasource.iceberg.IcebergWriteSchemaContext;
+import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
+import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.mvcc.EmptyMvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.MvccTable;
@@ -53,9 +55,11 @@ import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
+import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.table.Query;
 import org.apache.doris.nereids.trees.plans.ObjectId;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -259,6 +263,10 @@ public class StatementContext implements Closeable {
     private final Set<MaterializedIndexMeta> candidateMVs = Sets.newHashSet();
     // insert into target tables
     private final Map<List<String>, TableIf> insertTargetTables = Maps.newHashMap();
+    private final Set<Properties> queryTableFunctions = new LinkedHashSet<>();
+    // Keep the JDBC client and its connection pool out of Gson journal serialization.
+    private transient Map<JdbcExternalCatalog, Pair<JdbcClient, Map<String, List<Column>>>> querySchemas;
+    private boolean preloadingQuerySchemas;
     // save view's def and sql mode to avoid them change before lock
     private final Map<List<String>, Pair<String, Map<String, String>>> viewInfos = Maps.newHashMap();
     // save insert into schema to avoid schema changed between two read locks
@@ -507,6 +515,48 @@ public class StatementContext implements Closeable {
             }
             return Pair.of(viewDef, sessionVariables);
         });
+    }
+
+    public void registerQueryTableFunction(Properties properties) {
+        queryTableFunctions.add(properties);
+    }
+
+    /** Resolve query() after collecting all relations, including insert targets and tables in later join inputs. */
+    public void preloadQueryTableFunctionsBeforeLock() {
+        if (queryTableFunctions.isEmpty() || !needLockTables || !hasAnyPlanReadLockTable()) {
+            return;
+        }
+        // JDBC prepares the remote SQL to discover its columns. Warm the schema through the normal
+        // privilege-checked path so a slow prepare cannot block partition writers during binding.
+        querySchemas = new IdentityHashMap<>();
+        preloadingQuerySchemas = true;
+        try {
+            for (Properties properties : queryTableFunctions) {
+                new Query(properties).getTable();
+            }
+        } finally {
+            preloadingQuerySchemas = false;
+        }
+    }
+
+    /** Share only the current plan's schema, never columns from another catalog or execution. */
+    public List<Column> getQueryTableColumns(JdbcExternalCatalog catalog, String query) {
+        if (querySchemas == null) {
+            return catalog.getColumnsFromQuery(query);
+        }
+        if (preloadingQuerySchemas) {
+            return querySchemas.computeIfAbsent(catalog, key -> {
+                key.makeSureInitialized();
+                return Pair.of(key.getJdbcClient(), new HashMap<>());
+            }).second.computeIfAbsent(query, catalog::getColumnsFromQuery);
+        }
+        // DROP/CREATE can replace the catalog and ALTER can replace just its client. Never
+        // prepare a cache miss under the planner's table locks or reuse the old client's columns.
+        Pair<JdbcClient, Map<String, List<Column>>> cached = querySchemas.get(catalog);
+        if (cached == null || cached.first != catalog.getJdbcClient() || !cached.second.containsKey(query)) {
+            throw new AnalysisException("JDBC query catalog changed during planning, please retry");
+        }
+        return cached.second.get(query);
     }
 
     public Map<List<String>, TableIf> getInsertTargetTables() {
@@ -1093,6 +1143,8 @@ public class StatementContext implements Closeable {
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
+        queryTableFunctions.clear();
+        querySchemas = null;
         plannerResources.releaseAll();
     }
 
