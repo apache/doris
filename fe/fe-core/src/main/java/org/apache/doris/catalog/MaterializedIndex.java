@@ -86,8 +86,7 @@ public class MaterializedIndex extends MetaObject implements GsonPostProcessable
     @SerializedName(value = "rollupFinishedVersion")
     private long rollupFinishedVersion;
 
-    private volatile boolean rowCountReported = false;
-    private transient long rowCountResetEpoch = 0;
+    private boolean rowCountReported = false;
 
     // Track only the versions counted since the last complete periodic report.
     private transient Set<Long> countedChangelogVersions;
@@ -263,19 +262,7 @@ public class MaterializedIndex extends MetaObject implements GsonPostProcessable
         return changelogRowCountReportVersion;
     }
 
-    synchronized long getRowCountResetEpoch() {
-        return rowCountResetEpoch;
-    }
-
-    synchronized void setReportedRowCount(long rows, boolean reported) {
-        rowCount = rows;
-        rowCountReported = reported;
-    }
-
-    synchronized void setReportedRowCount(long rows, boolean reported, long expectedResetEpoch) {
-        if (rowCountResetEpoch != expectedResetEpoch) {
-            return;
-        }
+    void setReportedRowCount(long rows, boolean reported) {
         rowCount = rows;
         rowCountReported = reported;
     }
@@ -397,26 +384,6 @@ public class MaterializedIndex extends MetaObject implements GsonPostProcessable
 
     public void setRowCountReported(boolean reported) {
         this.rowCountReported = reported;
-    }
-
-    public synchronized void resetRowCountReportedForFirstLoad() {
-        boolean allReplicasFresh = !isChangelog;
-        if (!isChangelog) {
-            List<Tablet> snapshot = getTablets();
-            allReplicasFresh = !snapshot.isEmpty();
-            for (Tablet tablet : snapshot) {
-                boolean tabletFresh = false;
-                for (Replica replica : tablet.getReplicas()) {
-                    tabletFresh |= replica.invalidatePreFirstLoadZeroReport();
-                }
-                allReplicasFresh &= tabletFresh;
-            }
-        }
-        if (allReplicasFresh && rowCountReported && rowCount > 0) {
-            return;
-        }
-        rowCountResetEpoch++;
-        setRowCountReported(false);
     }
 
     public boolean getRowCountReported() {

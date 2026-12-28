@@ -205,7 +205,7 @@ public class CloudTabletStatMgr extends MasterDaemon {
                                 tabletBuilder.setPartitionId(partition.getId());
                                 tabletBuilder.setTabletId(tablet.getId());
                                 builder.addTabletIdx(tabletBuilder);
-                                if (index.isChangelog() || needsFirstLoadRowCountVersion(tablet)) {
+                                if (index.isChangelog()) {
                                     builder.addTabletIdsWithRowCountVersion(tablet.getId());
                                 }
 
@@ -256,7 +256,7 @@ public class CloudTabletStatMgr extends MasterDaemon {
             }
             activeTabletNum++;
             builder.addTabletIdx(tabletIndexPB);
-            if (tabletMetas.get(i).isChangelog() || needsFirstLoadRowCountVersion(tabletIndexPB.getTabletId())) {
+            if (tabletMetas.get(i).isChangelog()) {
                 builder.addTabletIdsWithRowCountVersion(tabletIndexPB.getTabletId());
             }
             if (builder.getTabletIdxCount() >= Config.get_tablet_stat_batch_size) {
@@ -291,7 +291,6 @@ public class CloudTabletStatMgr extends MasterDaemon {
 
     @VisibleForTesting
     Future<Void> submitGetTabletStatsTask(GetTabletStatsRequest req, boolean activeUpdate) {
-        long requestEpoch = Replica.currentFirstLoadInvalidationEpoch();
         return GET_TABLET_STATS_THREAD_POOL.submit(() -> {
             GetTabletStatsResponse resp;
             try {
@@ -304,31 +303,9 @@ public class CloudTabletStatMgr extends MasterDaemon {
                 LOG.warn("get tablet stats return failed.");
                 return null;
             }
-            updateTabletStat(resp, activeUpdate, requestEpoch);
+            updateTabletStat(resp, activeUpdate);
             return null;
         });
-    }
-
-    private boolean needsFirstLoadRowCountVersion(Tablet tablet) {
-        for (Replica replica : tablet.getReplicas()) {
-            if (replica.needsFirstLoadRowCountVersion()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    private boolean needsFirstLoadRowCountVersion(long tabletId) {
-        List<Replica> replicas = Env.getCurrentInvertedIndex().getReplicas(tabletId);
-        if (replicas == null || replicas.isEmpty()) {
-            return false;
-        }
-        for (Replica replica : replicas) {
-            if (replica.needsFirstLoadRowCountVersion()) {
-                return true;
-            }
-        }
-        return false;
     }
 
     private void updateStatInfo(List<Long> dbIds) {
@@ -399,7 +376,6 @@ public class CloudTabletStatMgr extends MasterDaemon {
                         long partitionDataSize = 0L;
                         for (MaterializedIndex index
                                 : partition.getMaterializedIndices(IndexExtState.VISIBLE, true)) {
-                            long resetEpoch = index.getRowCountResetEpoch();
                             long indexRowCount = 0L;
                             long indexReportVersion = Long.MAX_VALUE;
                             long maxReportVersion = -1;
@@ -486,7 +462,7 @@ public class CloudTabletStatMgr extends MasterDaemon {
                             // A failed/absent MS fetch must not overwrite a positive immediate
                             // changelog estimate with the replica's initial zero.
                             if (!index.isChangelog()) {
-                                index.setReportedRowCount(indexRowCount, indexReported, resetEpoch);
+                                index.setReportedRowCount(indexRowCount, indexReported);
                             } else if (anyTabletReported || indexReported) {
                                 index.setChangelogReportedRowCount(indexRowCount, indexReported,
                                         tablets.isEmpty() ? -1 : indexReportVersion, maxReportVersion);
@@ -570,10 +546,6 @@ public class CloudTabletStatMgr extends MasterDaemon {
     }
 
     private void updateTabletStat(GetTabletStatsResponse response, boolean activeUpdate) {
-        updateTabletStat(response, activeUpdate, Replica.currentFirstLoadInvalidationEpoch());
-    }
-
-    private void updateTabletStat(GetTabletStatsResponse response, boolean activeUpdate, long requestEpoch) {
         TabletInvertedIndex invertedIndex = Env.getCurrentInvertedIndex();
         for (TabletStatsPB stat : response.getTabletStatsList()) {
             List<Replica> replicas = invertedIndex.getReplicasByTabletId(stat.getIdx().getTabletId());
@@ -588,11 +560,9 @@ public class CloudTabletStatMgr extends MasterDaemon {
             replica.setDataSize(stat.getDataSize());
             // Older/partial responses may omit num_rows. Missing means no row-count
             // information, so it cannot establish a known zero or erase a previous count.
-            boolean rowCountAccepted = true;
             if (stat.hasNumRows()) {
-                rowCountAccepted = replica.updateRowCountReport(stat.getNumRows(),
-                        stat.hasRowCountPartitionVersion() ? stat.getRowCountPartitionVersion() : -1,
-                        requestEpoch);
+                replica.updateRowCountReport(stat.getNumRows(),
+                        stat.hasRowCountPartitionVersion() ? stat.getRowCountPartitionVersion() : -1);
             }
             replica.setLocalInvertedIndexSize(stat.getIndexSize());
             replica.setLocalSegmentSize(stat.getSegmentSize());
@@ -600,9 +570,7 @@ public class CloudTabletStatMgr extends MasterDaemon {
             CloudReplica cloudReplica = (CloudReplica) replica;
             cloudReplica.setLastGetTabletStatsTime(System.currentTimeMillis());
             int statsIntervalIndex = cloudReplica.getStatsIntervalIndex();
-            if (!rowCountAccepted) {
-                statsIntervalIndex = 0;
-            } else if (activeUpdate || statsChanged) {
+            if (activeUpdate || statsChanged) {
                 statsIntervalIndex = 0;
                 if (!activeUpdate && statsChanged && LOG.isDebugEnabled()) {
                     LOG.debug("tablet stats changed, reset interval index to 0, dbId: {}, tableId: {}, "
