@@ -25,17 +25,28 @@ import java.util.List;
 public final class RemoteObjects {
 
     private final List<RemoteObject> objectList;
+    private final List<String> commonPrefixes;
     private final boolean truncated;
     private final String continuationToken;
 
     public RemoteObjects(List<RemoteObject> objectList, boolean truncated, String continuationToken) {
+        this(objectList, List.of(), truncated, continuationToken);
+    }
+
+    public RemoteObjects(List<RemoteObject> objectList, List<String> commonPrefixes,
+            boolean truncated, String continuationToken) {
         this.objectList = objectList == null ? List.of() : List.copyOf(objectList);
+        this.commonPrefixes = commonPrefixes == null ? List.of() : List.copyOf(commonPrefixes);
         this.truncated = truncated;
         this.continuationToken = continuationToken;
     }
 
     public List<RemoteObject> getObjectList() {
         return objectList;
+    }
+
+    public List<String> getCommonPrefixes() {
+        return commonPrefixes;
     }
 
     public boolean isTruncated() {

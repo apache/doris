@@ -17,6 +17,7 @@
 
 package org.apache.doris.filesystem.cos;
 
+import org.apache.doris.filesystem.spi.ObjectListOptions;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
@@ -272,6 +273,43 @@ class CosObjStorageTest {
         Assertions.assertEquals(2, captor.getValue().getKeys().size());
         Assertions.assertEquals("a.txt", captor.getValue().getKeys().get(0).getKey());
         Assertions.assertEquals("b.txt", captor.getValue().getKeys().get(1).getKey());
+    }
+
+    @Test
+    void listObjectsWithOptions_returnsCommonPrefixesAndFallsBackToLastPrefixMarker() throws Exception {
+        COSClient mockCos = Mockito.mock(COSClient.class);
+        ObjectListing listing = new ObjectListing();
+        listing.setCommonPrefixes(List.of("repo/__ss_a/", "repo/__ss_b/"));
+        listing.setTruncated(true);
+        listing.setNextMarker(null);
+        Mockito.when(mockCos.listObjects(Mockito.any(ListObjectsRequest.class))).thenReturn(listing);
+
+        CosObjStorage storage = new TestableCosObjStorage(buildBasicProps(), mockCos);
+        RemoteObjects result = storage.listObjectsWithOptions(
+                "cos://my-bucket-1234/repo/__ss_",
+                ObjectListOptions.builder().delimiter("/").build());
+
+        ArgumentCaptor<ListObjectsRequest> captor = ArgumentCaptor.forClass(ListObjectsRequest.class);
+        Mockito.verify(mockCos).listObjects(captor.capture());
+        Assertions.assertEquals("repo/__ss_", captor.getValue().getPrefix());
+        Assertions.assertEquals("/", captor.getValue().getDelimiter());
+        Assertions.assertEquals(List.of("repo/__ss_a/", "repo/__ss_b/"), result.getCommonPrefixes());
+        Assertions.assertTrue(result.isTruncated());
+        Assertions.assertEquals("repo/__ss_b/", result.getContinuationToken());
+    }
+
+    @Test
+    void listObjectsWithOptions_throwsWhenTruncatedWithoutMarkerOrEntries() {
+        COSClient mockCos = Mockito.mock(COSClient.class);
+        ObjectListing listing = new ObjectListing();
+        listing.setTruncated(true);
+        listing.setNextMarker(null);
+        Mockito.when(mockCos.listObjects(Mockito.any(ListObjectsRequest.class))).thenReturn(listing);
+
+        CosObjStorage storage = new TestableCosObjStorage(buildBasicProps(), mockCos);
+        Assertions.assertThrows(IOException.class, () -> storage.listObjectsWithOptions(
+                "cos://my-bucket-1234/repo/__ss_",
+                ObjectListOptions.builder().delimiter("/").build()));
     }
 
     // ------------------------------------------------------------------

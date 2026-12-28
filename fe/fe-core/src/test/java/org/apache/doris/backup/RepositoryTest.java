@@ -30,6 +30,11 @@ import org.apache.doris.filesystem.DorisOutputFile;
 import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.spi.ObjStorage;
+import org.apache.doris.filesystem.spi.ObjectListOptions;
+import org.apache.doris.filesystem.spi.RemoteObject;
+import org.apache.doris.filesystem.spi.RemoteObjects;
+import org.apache.doris.filesystem.spi.S3CompatibleFileSystem;
 import org.apache.doris.foundation.fs.FsStorageType;
 import org.apache.doris.fs.FileSystemDescriptor;
 import org.apache.doris.fs.FileSystemFactory;
@@ -43,6 +48,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -59,6 +65,7 @@ import java.nio.file.Files;
 import java.sql.Timestamp;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 
 public class RepositoryTest {
@@ -583,6 +590,147 @@ public class RepositoryTest {
 
         Assertions.assertNotNull(capturedHost.get(), "getBroker() must have been called during listSnapshots()");
         Assertions.assertEquals("127.0.0.1", capturedHost.get(), "acquireSpiFs() must pass FrontendOptions.getLocalHostAddress() to getBroker()");
+    }
+
+    @Test
+    public void testListSnapshotsS3UsesDelimiterCommonPrefixesAndPaginates() throws Exception {
+        @SuppressWarnings("unchecked")
+        ObjStorage<Object> mockObjStorage = Mockito.mock(ObjStorage.class);
+        String expectedPrefix = "s3://my-bucket/dir/__palo_repository_repo/__ss_";
+
+        Mockito.when(mockObjStorage.listObjectsWithOptions(
+                        Mockito.eq(expectedPrefix),
+                        Mockito.argThat(opts -> opts != null && "/".equals(opts.delimiter())
+                                && opts.continuationToken() == null)))
+                .thenReturn(new RemoteObjects(
+                        List.of(),
+                        List.of(
+                                "dir/__palo_repository_repo/__ss_snap1/",
+                                "dir/__palo_repository_repo/__ss_snap10/",
+                                "dir/__palo_repository_repo/__ss_snap1_bak/",
+                                "dir/__palo_repository_repo/__ss_/"),
+                        true,
+                        "page-2"));
+        Mockito.when(mockObjStorage.listObjectsWithOptions(
+                        Mockito.eq(expectedPrefix),
+                        Mockito.argThat(opts -> opts != null && "/".equals(opts.delimiter())
+                                && "page-2".equals(opts.continuationToken()))))
+                .thenReturn(new RemoteObjects(
+                        List.of(
+                                new RemoteObject("dir/__palo_repository_repo/__ss_bare",
+                                        "dir/__palo_repository_repo/__ss_bare", null, 10L, 0L),
+                                new RemoteObject("dir/__palo_repository_repo/__ss_snap1",
+                                        "dir/__palo_repository_repo/__ss_snap1", null, 5L, 0L),
+                                new RemoteObject("dir/__palo_repository_repo/__ss_",
+                                        "dir/__palo_repository_repo/__ss_", null, 0L, 0L)),
+                        List.of("dir/__palo_repository_repo/__ss_partial/"),
+                        false,
+                        null));
+
+        S3CompatibleFileSystem s3Fs = new S3CompatibleFileSystem(mockObjStorage, false, Set.of("s3")) { };
+        Repository s3Repo = createS3TestRepository("s3://my-bucket/dir", s3Fs);
+
+        List<String> snapshotNames = Lists.newArrayList();
+        Status st = s3Repo.listSnapshots(snapshotNames);
+
+        Assertions.assertTrue(st.ok(), st.getErrMsg());
+        Assertions.assertEquals(
+                List.of("snap1", "snap10", "snap1_bak", "partial", "bare"),
+                snapshotNames);
+        Mockito.verify(mockObjStorage, Mockito.times(2))
+                .listObjectsWithOptions(Mockito.eq(expectedPrefix), Mockito.any(ObjectListOptions.class));
+        Mockito.verify(mockObjStorage, Mockito.never())
+                .listObjects(Mockito.anyString(), Mockito.any());
+    }
+
+    @Test
+    public void testListSnapshotsS3EmptyRepoAndBucketRoot() throws Exception {
+        @SuppressWarnings("unchecked")
+        ObjStorage<Object> mockObjStorage = Mockito.mock(ObjStorage.class);
+        String expectedPrefix = "s3://my-bucket/__palo_repository_repo/__ss_";
+        Mockito.when(mockObjStorage.listObjectsWithOptions(
+                        Mockito.eq(expectedPrefix), Mockito.any(ObjectListOptions.class)))
+                .thenReturn(new RemoteObjects(List.of(), List.of(), false, null));
+
+        S3CompatibleFileSystem s3Fs = new S3CompatibleFileSystem(mockObjStorage, false, Set.of("s3")) { };
+        Repository s3Repo = createS3TestRepository("s3://my-bucket", s3Fs);
+
+        List<String> snapshotNames = Lists.newArrayList();
+        Status st = s3Repo.listSnapshots(snapshotNames);
+
+        Assertions.assertTrue(st.ok(), st.getErrMsg());
+        Assertions.assertTrue(snapshotNames.isEmpty());
+        ArgumentCaptor<ObjectListOptions> optsCaptor = ArgumentCaptor.forClass(ObjectListOptions.class);
+        Mockito.verify(mockObjStorage, Mockito.times(1))
+                .listObjectsWithOptions(Mockito.eq(expectedPrefix), optsCaptor.capture());
+        Assertions.assertEquals("/", optsCaptor.getValue().delimiter());
+    }
+
+    @Test
+    public void testListSnapshotsS3PathStyleMinio() throws Exception {
+        @SuppressWarnings("unchecked")
+        ObjStorage<Object> mockObjStorage = Mockito.mock(ObjStorage.class);
+        // StorageAdapter.validateAndNormalizeUri normalizes path-style HTTP URLs to s3://bucket/prefix
+        String expectedPrefix = "s3://my-bucket/prefix/__palo_repository_repo/__ss_";
+        Mockito.when(mockObjStorage.listObjectsWithOptions(
+                        Mockito.eq(expectedPrefix), Mockito.any(ObjectListOptions.class)))
+                .thenReturn(new RemoteObjects(
+                        List.of(),
+                        List.of("prefix/__palo_repository_repo/__ss_minio_snap/"),
+                        false,
+                        null));
+
+        S3CompatibleFileSystem minioFs = new S3CompatibleFileSystem(
+                mockObjStorage, true, Set.of("s3", "http", "https")) { };
+        Repository s3Repo = createS3TestRepository("http://minio:9000/my-bucket/prefix", minioFs, true);
+
+        List<String> snapshotNames = Lists.newArrayList();
+        Status st = s3Repo.listSnapshots(snapshotNames);
+
+        Assertions.assertTrue(st.ok(), st.getErrMsg());
+        Assertions.assertEquals(List.of("minio_snap"), snapshotNames);
+    }
+
+    @Test
+    public void testListSnapshotsS3PropagatesErrors() throws Exception {
+        @SuppressWarnings("unchecked")
+        ObjStorage<Object> mockObjStorage = Mockito.mock(ObjStorage.class);
+        Mockito.when(mockObjStorage.listObjectsWithOptions(Mockito.anyString(), Mockito.any(ObjectListOptions.class)))
+                .thenThrow(new IOException("Read timed out"));
+
+        S3CompatibleFileSystem s3Fs = new S3CompatibleFileSystem(mockObjStorage, false, Set.of("s3")) { };
+        Repository s3Repo = createS3TestRepository("s3://my-bucket/dir", s3Fs);
+
+        List<String> snapshotNames = Lists.newArrayList();
+        Status st = s3Repo.listSnapshots(snapshotNames);
+
+        Assertions.assertFalse(st.ok(), "I/O errors must never be treated as an empty repository");
+        Assertions.assertTrue(st.getErrMsg().contains("Read timed out"), st.getErrMsg());
+        Assertions.assertTrue(snapshotNames.isEmpty());
+    }
+
+    private Repository createS3TestRepository(String s3Location, S3CompatibleFileSystem s3Fs) {
+        return createS3TestRepository(s3Location, s3Fs, false);
+    }
+
+    private Repository createS3TestRepository(String s3Location, S3CompatibleFileSystem s3Fs, boolean usePathStyle) {
+        Map<String, String> s3Props = Maps.newHashMap();
+        s3Props.put("s3.endpoint", usePathStyle ? "http://minio:9000" : "http://s3.us-east-1.amazonaws.com");
+        s3Props.put("s3.region", "us-east-1");
+        s3Props.put("s3.access_key", "ak");
+        s3Props.put("s3.secret_key", "sk");
+        if (usePathStyle) {
+            s3Props.put("use_path_style", "true");
+        }
+        mockedFileSystemFactory.when(() -> FileSystemFactory.getFileSystem(Mockito.any(StorageAdapter.class)))
+                .thenReturn(s3Fs);
+        boolean prev = FeConstants.runningUnitTest;
+        FeConstants.runningUnitTest = false;
+        try {
+            return new Repository(10000, "repo", false, s3Location, StorageAdapter.of(s3Props));
+        } finally {
+            FeConstants.runningUnitTest = prev;
+        }
     }
 
 }

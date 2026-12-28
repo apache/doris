@@ -37,6 +37,7 @@ import org.apache.doris.filesystem.FileEntry;
 import org.apache.doris.filesystem.FileIterator;
 import org.apache.doris.filesystem.GlobListing;
 import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.spi.S3CompatibleFileSystem;
 import org.apache.doris.foundation.fs.FsStorageType;
 import org.apache.doris.fs.FileSystemDescriptor;
 import org.apache.doris.fs.FileSystemFactory;
@@ -557,31 +558,55 @@ public class Repository implements Writable, GsonPostProcessable {
         }
         try {
             Set<String> ssNameSet = new LinkedHashSet<>();
-            try (FileIterator it = fs.list(Location.of(repoRootPath))) {
-                while (it.hasNext()) {
-                    FileEntry entry = it.next();
+            org.apache.doris.filesystem.FileSystem resolvedFs = fs.forLocation(Location.of(repoRootPath));
+            if (resolvedFs instanceof S3CompatibleFileSystem) {
+                // On S3-compatible object stores, narrow the prefix to "<repoRoot>/__ss_" with
+                // delimiter "/" so each snapshot subtree collapses into a single CommonPrefix
+                // instead of scanning every object across all snapshots. Also consume direct
+                // Contents entries so bare "__ss_<name>" objects are still detected.
+                String snapshotPrefix = repoRootPath + PREFIX_SNAPSHOT_DIR;
+                List<FileEntry> entries = ((S3CompatibleFileSystem) resolvedFs)
+                        .listByPrefixWithDelimiter(Location.of(snapshotPrefix), PATH_DELIMITER);
+                for (FileEntry entry : entries) {
                     String uri = entry.location().uri();
-                    if (entry.isDirectory()) {
-                        // HDFS / Broker: real directory entry whose name is "__ss_<snapshotName>"
-                        String entryName = uri.substring(uri.lastIndexOf('/') + 1);
-                        if (entryName.startsWith(PREFIX_SNAPSHOT_DIR)) {
-                            ssNameSet.add(disjoinPrefix(PREFIX_SNAPSHOT_DIR, entryName));
-                        }
-                    } else {
-                        // S3 / OSS: flat object URI, e.g. ".../repo/__ss_snap1/__meta.xxx"
-                        // Extract the snapshot name from the FIRST "/__ss_" after the repo root.
-                        // Using lastIndexOf would incorrectly match nested "__ss_content" segments.
-                        int ssIdx = uri.indexOf(PATH_DELIMITER + PREFIX_SNAPSHOT_DIR,
-                                repoRootPath.length() - 1);
-                        if (ssIdx < 0) {
-                            continue;
-                        }
-                        String afterSs = uri.substring(ssIdx + 1 + PREFIX_SNAPSHOT_DIR.length());
-                        String snapshotName = afterSs.contains(PATH_DELIMITER)
-                                ? afterSs.substring(0, afterSs.indexOf(PATH_DELIMITER))
-                                : afterSs;
-                        if (!snapshotName.isEmpty()) {
-                            ssNameSet.add(snapshotName);
+                    if (!uri.startsWith(snapshotPrefix)) {
+                        continue;
+                    }
+                    String afterSs = uri.substring(snapshotPrefix.length());
+                    String snapshotName = afterSs.contains(PATH_DELIMITER)
+                            ? afterSs.substring(0, afterSs.indexOf(PATH_DELIMITER))
+                            : afterSs;
+                    if (!snapshotName.isEmpty()) {
+                        ssNameSet.add(snapshotName);
+                    }
+                }
+            } else {
+                try (FileIterator it = fs.list(Location.of(repoRootPath))) {
+                    while (it.hasNext()) {
+                        FileEntry entry = it.next();
+                        String uri = entry.location().uri();
+                        if (entry.isDirectory()) {
+                            // HDFS / Broker: real directory entry whose name is "__ss_<snapshotName>"
+                            String entryName = uri.substring(uri.lastIndexOf('/') + 1);
+                            if (entryName.startsWith(PREFIX_SNAPSHOT_DIR)) {
+                                ssNameSet.add(disjoinPrefix(PREFIX_SNAPSHOT_DIR, entryName));
+                            }
+                        } else {
+                            // Flat object stores without delimiter fast path (e.g. Azure)
+                            // Extract the snapshot name from the FIRST "/__ss_" after the repo root.
+                            // Using lastIndexOf would incorrectly match nested "__ss_content" segments.
+                            int ssIdx = uri.indexOf(PATH_DELIMITER + PREFIX_SNAPSHOT_DIR,
+                                    repoRootPath.length() - 1);
+                            if (ssIdx < 0) {
+                                continue;
+                            }
+                            String afterSs = uri.substring(ssIdx + 1 + PREFIX_SNAPSHOT_DIR.length());
+                            String snapshotName = afterSs.contains(PATH_DELIMITER)
+                                    ? afterSs.substring(0, afterSs.indexOf(PATH_DELIMITER))
+                                    : afterSs;
+                            if (!snapshotName.isEmpty()) {
+                                ssNameSet.add(snapshotName);
+                            }
                         }
                     }
                 }

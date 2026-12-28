@@ -499,6 +499,60 @@ public abstract class S3CompatibleFileSystem extends ObjFileSystem {
         return result;
     }
 
+    /**
+     * Lists direct child entries matching the literal {@code prefix} up to {@code delimiter},
+     * paginating across all pages and returning both {@code CommonPrefixes} (as directory entries
+     * with trailing delimiter stripped) and direct objects from {@code Contents}.
+     *
+     * <p>Unlike {@link #list(Location)} and {@link #listFiles(Location)}, {@code prefix} is NOT
+     * normalized to end with {@code "/"}, allowing callers to narrow server-side prefix scans to
+     * a key-name prefix (e.g. {@code s3://bucket/repo/__ss_}) while collapsing nested subtrees
+     * into single {@code CommonPrefixes}.
+     */
+    public List<FileEntry> listByPrefixWithDelimiter(Location prefix, String delimiter) throws IOException {
+        if (delimiter == null || delimiter.isEmpty()) {
+            throw new IllegalArgumentException("delimiter must not be null or empty");
+        }
+        String uri = prefix.uri();
+        String base = uriBase(uri, parseUri(uri));
+        List<FileEntry> result = new ArrayList<>();
+        String continuation = null;
+        do {
+            RemoteObjects page = objStorage.listObjectsWithOptions(uri, ObjectListOptions.builder()
+                    .continuationToken(continuation)
+                    .delimiter(delimiter)
+                    .build());
+            for (String commonPrefix : page.getCommonPrefixes()) {
+                String cleanKey = commonPrefix.endsWith(delimiter)
+                        ? commonPrefix.substring(0, commonPrefix.length() - delimiter.length())
+                        : commonPrefix;
+                result.add(new FileEntry(Location.of(base + cleanKey), 0L, true, 0L, List.of()));
+            }
+            for (RemoteObject obj : page.getObjectList()) {
+                String key = obj.getKey();
+                boolean isDir = key.endsWith(delimiter);
+                String cleanKey = isDir ? key.substring(0, key.length() - delimiter.length()) : key;
+                result.add(new FileEntry(
+                        Location.of(base + cleanKey),
+                        isDir ? 0L : obj.getSize(),
+                        isDir,
+                        obj.getModificationTime(),
+                        List.of()));
+            }
+            if (page.isTruncated()) {
+                String nextToken = page.getContinuationToken();
+                if (nextToken == null || nextToken.isEmpty()) {
+                    throw new IOException("Truncated delimiter listing at " + uri
+                            + " returned no continuation token");
+                }
+                continuation = nextToken;
+            } else {
+                continuation = null;
+            }
+        } while (continuation != null);
+        return result;
+    }
+
     // TODO(audit#6): listDirectories may also be improved to surface object storage CommonPrefixes;
     // skipped here to keep the scope of this change small. See plan-doc/s3.md.
 

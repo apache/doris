@@ -70,6 +70,7 @@ import java.util.Collections;
 import java.util.Date;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.stream.Collectors;
@@ -238,7 +239,12 @@ public class OssObjStorage implements ObjStorage<OSS> {
             List<RemoteObject> objects = listing.getObjectSummaries().stream()
                     .map(obj -> toRemoteObject(uri.key(), obj))
                     .collect(Collectors.toList());
-            return new RemoteObjects(objects, listing.isTruncated(), resolveNextMarker(listing));
+            List<String> commonPrefixes = listing.getCommonPrefixes() == null
+                    ? List.of()
+                    : listing.getCommonPrefixes().stream()
+                            .filter(Objects::nonNull)
+                            .collect(Collectors.toList());
+            return new RemoteObjects(objects, commonPrefixes, listing.isTruncated(), resolveNextMarker(listing));
         } catch (OSSException e) {
             // OSSException (server-side errors such as NoSuchBucket) is a sibling of
             // ClientException, not a subclass, so it must be caught explicitly or it would

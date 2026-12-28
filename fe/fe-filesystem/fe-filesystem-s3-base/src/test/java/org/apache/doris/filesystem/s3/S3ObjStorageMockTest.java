@@ -18,6 +18,7 @@
 package org.apache.doris.filesystem.s3;
 
 import org.apache.doris.filesystem.UploadPartResult;
+import org.apache.doris.filesystem.spi.ObjectListOptions;
 import org.apache.doris.filesystem.spi.RemoteObject;
 import org.apache.doris.filesystem.spi.RemoteObjects;
 import org.apache.doris.filesystem.spi.RequestBody;
@@ -33,6 +34,7 @@ import software.amazon.awssdk.auth.credentials.AwsCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider;
 import software.amazon.awssdk.services.s3.S3Client;
 import software.amazon.awssdk.services.s3.model.AbortMultipartUploadRequest;
+import software.amazon.awssdk.services.s3.model.CommonPrefix;
 import software.amazon.awssdk.services.s3.model.CompleteMultipartUploadRequest;
 import software.amazon.awssdk.services.s3.model.CopyObjectRequest;
 import software.amazon.awssdk.services.s3.model.CopyObjectResponse;
@@ -596,5 +598,36 @@ class S3ObjStorageMockTest {
 
         RemoteObjects r = storage.listObjects("s3://my-bucket/", null);
         Assertions.assertEquals("top/file.parquet", r.getObjectList().get(0).getRelativePath());
+    }
+
+    @Test
+    void listObjectsWithOptions_returnsCommonPrefixesAndContents() throws IOException {
+        S3Object bare = S3Object.builder().key("repo/__ss_bare").size(4L).build();
+        ListObjectsV2Response response = ListObjectsV2Response.builder()
+                .contents(bare)
+                .commonPrefixes(
+                        CommonPrefix.builder().prefix("repo/__ss_snap1/").build(),
+                        CommonPrefix.builder().prefix("repo/__ss_snap2/").build())
+                .isTruncated(true)
+                .nextContinuationToken("next-tok")
+                .build();
+        Mockito.when(mockS3.listObjectsV2(ArgumentMatchers.any(ListObjectsV2Request.class)))
+                .thenReturn(response);
+
+        RemoteObjects result = storage.listObjectsWithOptions(
+                "s3://my-bucket/repo/__ss_",
+                ObjectListOptions.builder().delimiter("/").build());
+
+        ArgumentCaptor<ListObjectsV2Request> captor = ArgumentCaptor.forClass(ListObjectsV2Request.class);
+        Mockito.verify(mockS3).listObjectsV2(captor.capture());
+        Assertions.assertEquals("my-bucket", captor.getValue().bucket());
+        Assertions.assertEquals("repo/__ss_", captor.getValue().prefix());
+        Assertions.assertEquals("/", captor.getValue().delimiter());
+
+        Assertions.assertEquals(List.of("repo/__ss_snap1/", "repo/__ss_snap2/"), result.getCommonPrefixes());
+        Assertions.assertEquals(1, result.getObjectList().size());
+        Assertions.assertEquals("repo/__ss_bare", result.getObjectList().get(0).getKey());
+        Assertions.assertTrue(result.isTruncated());
+        Assertions.assertEquals("next-tok", result.getContinuationToken());
     }
 }
