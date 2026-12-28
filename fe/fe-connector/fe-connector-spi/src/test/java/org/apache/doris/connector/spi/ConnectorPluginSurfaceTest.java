@@ -88,9 +88,9 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Majors through 54 on master describe different interfaces. This branch adds
-        // required row-level write distribution to the M4 surface.
-        Assertions.assertEquals("55.0", version.getProperty("api.version"));
+        // The Delta branch adds required row-level distribution to its own SPI surface.
+        // Keep its major distinct from incompatible plugin contracts on master.
+        Assertions.assertEquals("56.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
