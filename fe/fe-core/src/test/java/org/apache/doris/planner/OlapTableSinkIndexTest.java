@@ -26,6 +26,7 @@ import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TOlapTableIndex;
 import org.apache.doris.thrift.TOlapTableIndexSchema;
+import org.apache.doris.thrift.TOlapTableSchemaParam;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.thrift.TUniqueKeyUpdateMode;
 import org.apache.doris.utframe.TestWithFeService;
@@ -52,6 +53,18 @@ public class OlapTableSinkIndexTest extends TestWithFeService {
         copyIndexesOfMetas(table);
         alterTableSync("ALTER TABLE test.t_rename RENAME COLUMN v1 v2");
 
+        assertLoadUsesColumn(table, "v2");
+    }
+
+    @Test
+    public void testRenameColumnAfterPlanningLoad() throws Exception {
+        OlapTable table = createIndexedTable("t_planned");
+        copyIndexesOfMetas(table);
+        TOlapTableSchemaParam planned = planLoad(table);
+        alterTableSync("ALTER TABLE test.t_planned RENAME COLUMN v1 v2");
+
+        // The columns in the plan have the old name too.
+        assertIndexesUseColumn(planned, table, "v1", table.getColumn("v2").getUniqueId());
         assertLoadUsesColumn(table, "v2");
     }
 
@@ -99,14 +112,20 @@ public class OlapTableSinkIndexTest extends TestWithFeService {
         return GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(object), clazz);
     }
 
-    private void assertLoadUsesColumn(OlapTable table, String column) throws Exception {
+    private TOlapTableSchemaParam planLoad(OlapTable table) throws Exception {
         OlapTableSink sink = new OlapTableSink(table, new TupleDescriptor(new TupleId(0)), null);
         sink.init(new TUniqueId(0, 0), 1, getDatabase().getId(), 10, 1, false, false, 10,
                 TUniqueKeyUpdateMode.UPSERT, null, null);
-        Map<Long, List<TOlapTableIndex>> indexes = sink.toThrift().getOlapTableSink().getSchema().getIndexes()
-                .stream()
+        return sink.toThrift().getOlapTableSink().getSchema();
+    }
+
+    private void assertLoadUsesColumn(OlapTable table, String column) throws Exception {
+        assertIndexesUseColumn(planLoad(table), table, column, table.getColumn(column).getUniqueId());
+    }
+
+    private void assertIndexesUseColumn(TOlapTableSchemaParam schema, OlapTable table, String column, int uniqueId) {
+        Map<Long, List<TOlapTableIndex>> indexes = schema.getIndexes().stream()
                 .collect(Collectors.toMap(TOlapTableIndexSchema::getId, TOlapTableIndexSchema::getIndexesDesc));
-        int uniqueId = table.getColumn(column).getUniqueId();
         for (long indexId : new long[] {table.getBaseIndexId(), table.getIndexIdByName("r1")}) {
             Assertions.assertEquals(1, indexes.get(indexId).size());
             TOlapTableIndex index = indexes.get(indexId).get(0);
