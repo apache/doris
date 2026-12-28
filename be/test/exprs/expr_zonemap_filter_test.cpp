@@ -331,7 +331,8 @@ class MetadataAccessorExpr final : public VExpr {
 public:
     MetadataAccessorExpr(std::string function_name, DataTypePtr result_type, VExprSPtr parent,
                          VExprSPtr selector)
-            : VExpr(std::move(result_type), false), _expr_name(std::move(function_name)) {
+            : VExpr(std::move(result_type), TExprNodeType::FUNCTION_CALL),
+              _expr_name(std::move(function_name)) {
         _fn.name.function_name = _expr_name;
         add_child(std::move(parent));
         add_child(std::move(selector));
@@ -351,7 +352,7 @@ private:
 class MetadataBloomPredicateExpr final : public VExpr {
 public:
     explicit MetadataBloomPredicateExpr(VExprSPtr probe)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BLOOM_PRED) {
         add_child(std::move(probe));
     }
 
@@ -393,7 +394,7 @@ private:
 class BinaryLeafExpr final : public VExpr {
 public:
     BinaryLeafExpr(VExprSPtr left, VExprSPtr right)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED) {
         add_child(std::move(left));
         add_child(std::move(right));
     }

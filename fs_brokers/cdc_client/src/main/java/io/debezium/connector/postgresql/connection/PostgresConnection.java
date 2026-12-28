@@ -25,6 +25,8 @@ import io.debezium.relational.ColumnEditor;
 import io.debezium.relational.Table;
 import io.debezium.relational.TableId;
 import io.debezium.relational.Tables;
+import io.debezium.relational.Tables.ColumnNameFilter;
+import io.debezium.relational.Tables.TableFilter;
 import io.debezium.schema.DatabaseSchema;
 import io.debezium.util.Clock;
 import io.debezium.util.Metronome;
@@ -55,6 +57,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.regex.Pattern;
+import java.util.stream.Collectors;
 
 /**
  * Copied from Flink Cdc 3.6.0
@@ -892,6 +895,36 @@ public class PostgresConnection extends JdbcConnection {
                     && !EXPRESSION_DEFAULT_PATTERN.matcher(columnName).matches();
         }
         return false;
+    }
+
+    @Override
+    protected String resolveCatalogName(String catalogName) {
+        // Keep schema.table identities consistent with snapshot splits and WAL records.
+        return null;
+    }
+
+    @Override
+    public void readSchema(
+            Tables tables,
+            String databaseCatalog,
+            String schemaNamePattern,
+            TableFilter tableFilter,
+            ColumnNameFilter columnFilter,
+            boolean removeTablesNotFoundInJdbc)
+            throws SQLException {
+        // A proxy's routing database name can differ from the connected database.
+        super.readSchema(
+                tables, null, schemaNamePattern, tableFilter, columnFilter, removeTablesNotFoundInJdbc);
+    }
+
+    @Override
+    public Set<TableId> readTableNames(
+            String catalogName, String schemaNamePattern, String tableNamePattern, String[] tableTypes)
+            throws SQLException {
+        return super.readTableNames(null, schemaNamePattern, tableNamePattern, tableTypes)
+                .stream()
+                .map(tableId -> new TableId(null, tableId.schema(), tableId.table()))
+                .collect(Collectors.toSet());
     }
 
     /**

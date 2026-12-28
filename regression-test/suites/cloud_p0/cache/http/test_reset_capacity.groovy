@@ -59,7 +59,7 @@ suite("test_reset_capacity") {
     def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func
@@ -72,7 +72,7 @@ suite("test_reset_capacity") {
     def resetFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri resetUrl + capacity
+            opsUri resetUrl + capacity
             op "get"
             body ""
             check check_func

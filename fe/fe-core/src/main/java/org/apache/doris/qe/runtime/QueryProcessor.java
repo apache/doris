@@ -34,7 +34,6 @@ import org.apache.doris.qe.ResultReceiver;
 import org.apache.doris.qe.ResultReceiverConsumer;
 import org.apache.doris.qe.RowBatch;
 import org.apache.doris.rpc.RpcException;
-import org.apache.doris.thrift.TReportExecStatusParams;
 
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
@@ -109,11 +108,6 @@ public class QueryProcessor extends AbstractJobProcessor {
         ResultReceiverConsumer consumer = new ResultReceiverConsumer(receivers,
                 coordinatorContext.timeoutDeadline.get());
         return new QueryProcessor(coordinatorContext, consumer);
-    }
-
-    @Override
-    protected void doProcessReportExecStatus(TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {
-
     }
 
     public boolean isEos() {

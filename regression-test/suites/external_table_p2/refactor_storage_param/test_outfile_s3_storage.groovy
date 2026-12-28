@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.StorageConfig
+
 suite("test_outfile_s3_storage", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableRefactorParamsTest")
     if (enabled == null || enabled.equalsIgnoreCase("false")) {
@@ -22,10 +24,12 @@ suite("test_outfile_s3_storage", "p2,external") {
     }
     def export_table_name = "test_outfile_s3_storage"
 
-    def s3_tvf = {bucket, s3_endpoint, region, ak, sk, path ->
-        // http schema
+    def s3_tvf = {bucket, s3_endpoint, region, ak, sk, path, boolean pathStyle = false ->
+        String base = StorageConfig.fixtureUrl("S3", bucket, s3_endpoint, "http", pathStyle)
         order_qt_s3_tvf_1_http """ SELECT * FROM S3 (
-            "uri" = "http://${bucket}.${s3_endpoint}${path}0.parquet",
+            "uri" = "${base}${path}0.parquet",
+            "s3.endpoint" = "${s3_endpoint}",
+            "use_path_style" = "${pathStyle}",
             "s3.access_key"= "${ak}",
             "s3.secret_key" = "${sk}",
             "format" = "parquet",
@@ -60,14 +64,6 @@ suite("test_outfile_s3_storage", "p2,external") {
         """
     qt_select_export """ SELECT * FROM ${export_table_name} t ORDER BY user_id; """
 
-    def getConfigOrDefault = { String key, String defaultValue ->
-        def value = context.config.otherConfigs.get(key)
-        if (value == null || value.isEmpty()) {
-            return defaultValue
-        }
-        return value
-    }
-
     String ak = ""
     String sk = ""
     String s3_endpoint = ""
@@ -78,11 +74,13 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST AWS      *****************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("AWSAK")
-        sk = context.config.otherConfigs.get("AWSSK")
-        s3_endpoint = getConfigOrDefault("AWSEndpoint","s3.ap-northeast-1.amazonaws.com")
-        region = getConfigOrDefault ("AWSRegion","ap-northeast-1")
-        bucket = getConfigOrDefault ("AWSS3Bucket","selectdb-qa-datalake-test")
+        ak = requireConf("awsAccessKey")
+        sk = requireConf("awsSecretKey")
+        s3_endpoint = requireConf("awsEndpoint")
+        region = requireConf("awsRegion")
+        bucket = requireConf("awsBucket")
+        // The virtual-host parser treats only the first DNS label as the bucket.
+        boolean pathStyle = bucket.contains(".")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -98,7 +96,7 @@ suite("test_outfile_s3_storage", "p2,external") {
             );
         """
         def outfile_url = res[0][3];
-        s3_tvf(bucket, s3_endpoint, region, ak, sk, outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1));
+        s3_tvf(bucket, s3_endpoint, region, ak, sk, outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1), pathStyle)
 
         // 2. test AWS_ENDPOINT
         outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -114,7 +112,7 @@ suite("test_outfile_s3_storage", "p2,external") {
             );
         """
         outfile_url = res[0][3];
-        s3_tvf(bucket, s3_endpoint, region, ak, sk, outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1));
+        s3_tvf(bucket, s3_endpoint, region, ak, sk, outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1), pathStyle)
 
     } finally {
     }
@@ -123,11 +121,11 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST COS & COSN    *************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("txYunAk")
-        sk = context.config.otherConfigs.get("txYunSk")
-        s3_endpoint = getConfigOrDefault("txYunEndpoint","cos.ap-beijing.myqcloud.com")
-        region = getConfigOrDefault ("txYunRegion","ap-beijing");
-        bucket = getConfigOrDefault ("txYunBucket","doris-build-1308700295")
+        ak = requireConf("cosAccessKey")
+        sk = requireConf("cosSecretKey")
+        s3_endpoint = requireConf("cosEndpoint")
+        region = requireConf("cosRegion");
+        bucket = requireConf("cosBucket")
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -168,11 +166,11 @@ suite("test_outfile_s3_storage", "p2,external") {
      *****************************      TEST OSS    ********************************************************
      *******************************************************************************************************/
     try {
-        ak = context.config.otherConfigs.get("aliYunAk")
-        sk = context.config.otherConfigs.get("aliYunSk")
-        s3_endpoint = getConfigOrDefault("aliYunEndpoint", getS3Endpoint())
-        region = getConfigOrDefault("aliYunRegion", getS3Region())
-        bucket = getConfigOrDefault("aliYunBucket", getS3BucketName());
+        ak = requireConf("ossAccessKey")
+        sk = requireConf("ossSecretKey")
+        s3_endpoint = requireConf("ossEndpoint")
+        region = requireConf("ossRegion")
+        bucket = requireConf("ossBucket");
 
         // 1. test s3 schema
         def outFilePath = "${bucket}/test_outfile_s3_storage/exp_"
@@ -208,18 +206,4 @@ suite("test_outfile_s3_storage", "p2,external") {
     } finally {
 
     }
-
-
-    /*******************************************************************************************************
-     *****************************      TEST OBS    ********************************************************
-     *******************************************************************************************************/
-    try {
-        ak = context.config.otherConfigs.get("hwYunAk")
-        sk = context.config.otherConfigs.get("hwYunSk")
-        s3_endpoint = "obs.cn-north-4.myhuaweicloud.com"
-        region = "cn-north-4"
-        bucket = "doris-build";
-    } finally {
-    }
-
 }

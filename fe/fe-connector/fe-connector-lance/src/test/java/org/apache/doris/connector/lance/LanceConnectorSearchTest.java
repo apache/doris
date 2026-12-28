@@ -313,7 +313,8 @@ class LanceConnectorSearchTest {
     private void readInThisStatement(Schema schema, LanceIndexMetadata indexes) {
         LanceTableMetadata metadata = new LanceTableMetadata(new LanceTableAccess(URI,
                 Collections.singletonMap("aws_region", "us-east-1"), false), 3, schema,
-                Arrays.asList(new LanceFragmentInfo(1, 8, 8), new LanceFragmentInfo(2, 7, 7)));
+                Arrays.asList(new LanceFragmentInfo(1, 8, 8), new LanceFragmentInfo(2, 7, 7)),
+                Collections.emptyList());
         LanceStatementScope.sharedMetadata(session, TABLE, () -> metadata);
         if (indexes != null) {
             LanceStatementScope.sharedIndexMetadata(session, TABLE.withVersion(3), metadata, () -> indexes);

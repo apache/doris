@@ -81,9 +81,8 @@ Status MetaScanner::_open_impl(RuntimeState* state) {
     return Status::OK();
 }
 
-Status MetaScanner::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
+Status MetaScanner::init(RuntimeState* state) {
     VLOG_CRITICAL << "MetaScanner::init";
-    RETURN_IF_ERROR(Scanner::init(_state, conjuncts));
     _tuple_desc = state->desc_tbl().get_tuple_descriptor(_tuple_id);
     return Status::OK();
 }

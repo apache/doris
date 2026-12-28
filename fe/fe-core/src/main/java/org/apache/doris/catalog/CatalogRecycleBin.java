@@ -331,6 +331,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
 
             // 2. erase each expired database one at a time
             for (Long dbId : expiredIds) {
+                List<Function> dbFunctions = Collections.emptyList();
                 writeLock();
                 try {
                     RecycleDatabaseInfo dbInfo = idToDatabase.remove(dbId);
@@ -338,6 +339,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                         continue;
                     }
                     Database db = dbInfo.getDb();
+                    dbFunctions = db.getFunctions();
                     idToRecycleTime.remove(dbId);
 
                     dbNameToIds.computeIfPresent(db.getFullName(), (k, v) -> {
@@ -351,6 +353,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 } finally {
                     writeUnlock();
                 }
+                FunctionUtil.submitCleanUdfCacheTasks(dbFunctions);
             }
 
             // 3. erase exceed number
@@ -384,6 +387,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             readUnlock();
         }
         for (Long dbId : dbIdToErase) {
+            List<Function> dbFunctions = Collections.emptyList();
             writeLock();
             try {
                 RecycleDatabaseInfo dbInfo = idToDatabase.get(dbId);
@@ -393,6 +397,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 if (!eraseAllTables(dbInfo)) {
                     continue;
                 }
+                dbFunctions = dbInfo.getDb().getFunctions();
                 idToDatabase.remove(dbId);
                 idToRecycleTime.remove(dbId);
 
@@ -406,6 +411,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             } finally {
                 writeUnlock();
             }
+            FunctionUtil.submitCleanUdfCacheTasks(dbFunctions);
         }
     }
 
@@ -1115,7 +1121,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
             idToPartition.remove(partitionId);
             idToRecycleTime.remove(partitionId);
 
-            if (!Env.getCurrentEnv().invalidCacheForCloud()) {
+            if (Config.isNotCloudMode()) {
                 long version = table.getNextVersion();
                 table.updateVisibleVersionAndTime(version, System.currentTimeMillis());
             }
@@ -1138,15 +1144,16 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         } finally {
             writeUnlock();
         }
+        Env.getCurrentEnv().onTableRecovered(table);
     }
 
     // The caller should keep table write lock
     public void replayRecoverPartition(OlapTable table, long partitionId,
                                                     String newPartitionName) throws DdlException {
+        boolean recovered = false;
         writeLock();
         try {
             Iterator<Map.Entry<Long, RecyclePartitionInfo>> iterator = idToPartition.entrySet().iterator();
-            Env currentEnv = Env.getCurrentEnv();
             while (iterator.hasNext()) {
                 Map.Entry<Long, RecyclePartitionInfo> entry = iterator.next();
                 RecyclePartitionInfo recyclePartitionInfo = entry.getValue();
@@ -1184,7 +1191,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 iterator.remove();
                 idToRecycleTime.remove(partitionId);
 
-                if (!currentEnv.invalidCacheForCloud()) {
+                if (Config.isNotCloudMode()) {
                     long version = table.getNextVersion();
                     table.updateVisibleVersionAndTime(version, System.currentTimeMillis());
                 }
@@ -1200,11 +1207,15 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                             return partitionMap.isEmpty() ? null : partitionMap;
                         });
 
+                recovered = true;
                 LOG.info("replay recover partition[{}]", partitionId);
                 break;
             }
         } finally {
             writeUnlock();
+        }
+        if (recovered) {
+            Env.getCurrentEnv().onTableRecovered(table);
         }
     }
 
@@ -1212,10 +1223,12 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
     public void eraseDatabaseInstantly(long dbId) throws DdlException {
         // 1. erase db
         RecycleDatabaseInfo dbInfo;
+        List<Function> dbFunctions = Collections.emptyList();
         writeLock();
         try {
             dbInfo = idToDatabase.get(dbId);
             if (dbInfo != null) {
+                dbFunctions = dbInfo.getDb().getFunctions();
                 Env.getCurrentEnv().eraseDatabase(dbId, true);
                 idToDatabase.remove(dbId);
                 idToRecycleTime.remove(dbId);
@@ -1231,6 +1244,7 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
         } finally {
             writeUnlock();
         }
+        FunctionUtil.submitCleanUdfCacheTasks(dbFunctions);
 
         // 2. collect tables with same dbId
         List<Long> tableIdToErase = new ArrayList<>();

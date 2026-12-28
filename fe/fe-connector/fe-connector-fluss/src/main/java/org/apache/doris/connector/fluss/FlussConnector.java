@@ -65,7 +65,7 @@ public class FlussConnector implements Connector {
     private final String catalogName;
     private final ConnectorContext context;
 
-    private volatile Connection connection;
+    private volatile FlussAdminSession connection;
     private volatile boolean closed;
 
     // The embedded paimon SIBLING connector this catalog delegates its lake tables to. Built lazily in the
@@ -318,7 +318,7 @@ public class FlussConnector implements Connector {
     @Override
     public void close() throws IOException {
         SiblingConnector sibling;
-        Connection toClose;
+        FlussAdminSession toClose;
         synchronized (this) {
             if (closed) {
                 return;
@@ -361,10 +361,10 @@ public class FlussConnector implements Connector {
                 properties.getBootstrapServers(), tableInfos, new FlussPartitionListCache(partitionCacheTtlSec));
     }
 
-    private synchronized Connection getOrCreateConnection() {
+    private synchronized FlussAdminSession getOrCreateConnection() {
         throwIfClosed();
         if (connection == null) {
-            connection = createConnection();
+            connection = new FlussAdminSession(this::createConnection);
         }
         return connection;
     }

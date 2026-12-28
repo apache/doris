@@ -90,7 +90,7 @@ private:
     std::shared_ptr<TDigestHolder> _tdigest_ptr;
     double _single_data = 0;
     std::vector<double> _explicit_data;
-    float _compression;
+    float _compression = QUANTILE_STATE_COMPRESSION_DEFAULT;
 };
 
 } // namespace doris

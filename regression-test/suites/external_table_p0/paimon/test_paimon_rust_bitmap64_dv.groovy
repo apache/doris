@@ -51,6 +51,19 @@ suite("test_paimon_rust_bitmap64_dv", "p0,external") {
                 "DELETE must leave a physical bitmap64 deletion vector")
         sql "SET enable_profile=true"
         sql "SET enable_file_scanner_v2=true"
+        checkPaimonReaders { check ->
+            check("SELECT id,payload FROM deleted_rows ORDER BY id", [[1,10],[3,null],[4,40]],
+                    ["parquet"], ["rust"])
+            check("SELECT payload FROM deleted_rows WHERE id=2", [])
+            check("SELECT id FROM deleted_rows WHERE payload=20 OR payload IS NULL", [[3]])
+            check("SELECT id FROM deleted_rows ORDER BY id LIMIT 1 OFFSET 1", [[3]])
+            for (boolean pushDown : [false, true]) {
+                sql "set enable_push_down_no_group_agg=${pushDown}"
+                check("SELECT count(*) FROM deleted_rows", [[3]])
+                check("SELECT count(payload) FROM deleted_rows", [[2]])
+                check("SELECT count(*) FROM deleted_rows WHERE id=2", [[0]])
+            }
+        }
         def profiles = new ProfileAction(context)
         for (int rust : [0, 1]) {
             sql "SET enable_paimon_rust_reader=${rust}"

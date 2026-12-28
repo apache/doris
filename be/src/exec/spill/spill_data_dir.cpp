@@ -60,7 +60,9 @@ SpillDataDir::SpillDataDir(std::string path, std::string spill_root, const std::
     INT_GAUGE_METRIC_REGISTER(spill_data_dir_metric_entity, spill_disk_has_spill_gc_data);
 }
 
-SpillDataDir::~SpillDataDir() = default;
+SpillDataDir::~SpillDataDir() {
+    DorisMetrics::instance()->metric_registry()->deregister_entity(spill_data_dir_metric_entity);
+}
 
 void SpillDataDir::record_spill_file_created() {
     spill_file_created_total->increment(1);

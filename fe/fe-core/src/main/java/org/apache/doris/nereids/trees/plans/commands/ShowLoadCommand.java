@@ -22,9 +22,7 @@ import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.ScalarType;
-import org.apache.doris.cloud.load.CloudLoadManager;
 import org.apache.doris.common.AnalysisException;
-import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.UserException;
@@ -33,7 +31,6 @@ import org.apache.doris.common.util.ListComparator;
 import org.apache.doris.common.util.OrderByPair;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.job.manager.JobManager;
-import org.apache.doris.load.EtlJobType;
 import org.apache.doris.load.LoadJob;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.properties.OrderKey;
@@ -54,11 +51,9 @@ import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
-import com.google.common.collect.Sets;
 
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.EnumSet;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
@@ -88,12 +83,6 @@ public class ShowLoadCommand extends ShowCommand {
     protected String labelValue;
     protected String stateValue;
     protected boolean isAccurateMatch;
-    protected String copyIdValue;
-    protected String tableNameValue;
-    protected String fileValue;
-    protected boolean isCopyIdAccurateMatch;
-    protected boolean isTableNameAccurateMatch;
-    protected boolean isFilesAccurateMatch;
     private final Expression wildWhere;
     private final long limit;
     private final long offset;
@@ -121,9 +110,6 @@ public class ShowLoadCommand extends ShowCommand {
         this.offset = offset;
         this.dbName = dbName;
         this.isStreamLoad = false;
-
-        this.copyIdValue = null;
-        this.isCopyIdAccurateMatch = false;
     }
 
     /**
@@ -138,9 +124,6 @@ public class ShowLoadCommand extends ShowCommand {
         this.offset = offset;
         this.dbName = dbName;
         this.isStreamLoad = isStreamLoad;
-
-        this.copyIdValue = null;
-        this.isCopyIdAccurateMatch = false;
     }
 
     @Override
@@ -202,9 +185,6 @@ public class ShowLoadCommand extends ShowCommand {
         ImmutableList<String> titles = isStreamLoad ? STREAM_LOAD_TITLE_NAMES : LOAD_TITLE_NAMES;
         orderByPairs = getOrderByPairs(orderKeys, titles);
 
-        Set<EtlJobType> jobTypes = Sets.newHashSet(EnumSet.allOf(EtlJobType.class));
-        jobTypes.remove(EtlJobType.COPY);
-
         // get the load info
         Util.prohibitExternalCatalog(ctx.getDefaultCatalog(), this.getClass().getSimpleName());
         Env env = ctx.getEnv();
@@ -214,14 +194,7 @@ public class ShowLoadCommand extends ShowCommand {
         Set<String> statesValue = getStates() == null ? null : getStates().stream()
                 .map(entity -> entity.name())
                 .collect(Collectors.toSet());
-        if (!Config.isCloudMode()) {
-            loadInfos.addAll(env.getLoadManager().getLoadJobInfosByDb(dbId, labelValue, isAccurateMatch, statesValue));
-        } else {
-            loadInfos.addAll(((CloudLoadManager) env.getLoadManager())
-                    .getLoadJobInfosByDb(dbId, labelValue,
-                        isAccurateMatch, statesValue, jobTypes, copyIdValue, isCopyIdAccurateMatch,
-                        tableNameValue, isTableNameAccurateMatch, fileValue, isFilesAccurateMatch));
-        }
+        loadInfos.addAll(env.getLoadManager().getLoadJobInfosByDb(dbId, labelValue, isAccurateMatch, statesValue));
         // add the nerieds load info
         JobManager loadMgr = env.getJobManager();
         loadInfos.addAll(loadMgr.getLoadJobInfosByDb(dbId, db.getFullName(), labelValue,

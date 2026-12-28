@@ -36,6 +36,7 @@
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
@@ -394,6 +395,50 @@ TEST(WalReaderV2Test, SchemaChangeDuplicateIdsKeepBaseColumnAndPhysicalPositions
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(
             std::filesystem::path(wal_path).parent_path().parent_path().parent_path());
+}
+
+TEST(WalReaderV2Test, PartialReadPreservesRequiredStructChild) {
+    const doris::test::ScopedTempDirectory temp_dir("wal_reader");
+    const auto path = temporary_wal_path(temp_dir.path());
+    const auto number = std::make_shared<DataTypeInt32>();
+    const auto type = std::make_shared<DataTypeStruct>(DataTypes {number, make_nullable(number)},
+                                                       Strings {"x", "y"});
+    auto column = type->create_column();
+    Struct value {Field::create_field<TYPE_INT>(42), Field::create_field<TYPE_INT>(7)};
+    column->insert(Field::create_field<TYPE_STRUCT>(value));
+    Block source;
+    source.insert({std::move(column), type, "record"});
+    auto block = serialize_block(source);
+    WalWriter writer(path);
+    ASSERT_TRUE(writer.init(io::global_local_filesystem()).ok());
+    ASSERT_TRUE(writer.append_header("17").ok());
+    ASSERT_TRUE(writer.append_blocks({&block}).ok());
+    ASSERT_TRUE(writer.finalize().ok());
+
+    std::shared_ptr<io::FileSystemProperties> properties;
+    std::unique_ptr<io::FileDescription> description;
+    WalReader reader(properties, description, nullptr, nullptr, {});
+    initialize_wal_reader(&reader, path, false);
+    auto request = std::make_shared<FileScanRequest>();
+    auto projection = LocalColumnIndex::partial_local(0);
+    projection.children.push_back(LocalColumnIndex::local(0));
+    ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_non_predicate_column(projection).ok());
+    ASSERT_TRUE(reader.open(request).ok());
+    const auto expected =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number}, Strings {"x"}));
+    Block output;
+    output.insert({expected, "record"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&output, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    const auto& slot = output.get_by_position(0);
+    EXPECT_TRUE(slot.type->equals(*expected)) << slot.type->get_name();
+    EXPECT_TRUE(output.check_type_and_column().ok());
+    const auto& record =
+            assert_cast<const ColumnStruct&>(slot.get_nullable_column().get_nested_column());
+    EXPECT_EQ(record.get_column(0).get_int(0), 42);
+    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST(WalReaderV2Test, WriterBackedReaderPreservesNestedSchemaAndMovesFirstPayload) {

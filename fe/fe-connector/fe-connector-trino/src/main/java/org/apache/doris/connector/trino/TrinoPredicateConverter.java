@@ -35,6 +35,8 @@ import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.CharType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
 import io.trino.spi.type.Type;
 import org.apache.logging.log4j.LogManager;
@@ -105,13 +107,8 @@ public class TrinoPredicateConverter {
     private TupleDomain<ColumnHandle> convertAnd(ConnectorAnd and) {
         TupleDomain<ColumnHandle> result = TupleDomain.all();
         for (ConnectorExpression child : and.getConjuncts()) {
-            try {
-                result = result.intersect(doConvert(child));
-            } catch (UnsupportedOperationException e) {
-                LOG.debug("AND child is not eligible for Trino predicate pushdown: {}", e.getMessage());
-            } catch (RuntimeException e) {
-                LOG.warn("Failed to convert AND child: {}", e.getMessage());
-            }
+            // Let convert() discard the entire constraint if any conjunct fails.
+            result = result.intersect(doConvert(child));
         }
         return result;
     }
@@ -120,11 +117,6 @@ public class TrinoPredicateConverter {
      * Folds EVERY disjunct: {@link ConnectorOr} carries a flattened N-ary list, so reading only the
      * first two arms would silently narrow {@code a=1 OR a=2 OR a=3} down to {@code a IN (1, 2)} and
      * lose rows the source never returns (BE re-evaluation can only remove rows, never add them back).
-     *
-     * <p>Unlike {@link #convertAnd}, a failing arm is deliberately NOT caught here: skipping an AND
-     * conjunct only widens the pushed predicate, while dropping an OR arm narrows it. Letting the
-     * failure propagate makes {@link #convert} degrade to {@code TupleDomain.all()} - no pushdown at
-     * all - which is the only safe outcome. OR is all-or-nothing, matching IcebergPredicateConverter.
      */
     private TupleDomain<ColumnHandle> convertOr(ConnectorOr or) {
         List<TupleDomain<ColumnHandle>> parts = Lists.newArrayList();
@@ -143,6 +135,12 @@ public class TrinoPredicateConverter {
         String colName = extractColumnName(cmp.getLeft());
         ColumnHandle handle = columnHandleMap.get(colName);
         Type type = columnMetadataMap.get(colName).getType();
+        // Trino pads CHAR with spaces for ordering, whereas Doris compares the materialized bytes.
+        if (type instanceof CharType && cmp.getOperator() != ConnectorComparison.Operator.EQ
+                && cmp.getOperator() != ConnectorComparison.Operator.EQ_FOR_NULL
+                && cmp.getOperator() != ConnectorComparison.Operator.NE) {
+            throw new UnsupportedOperationException("CHAR ordering differs from Doris");
+        }
         Object value = convertLiteralValue(type, cmp.getRight());
 
         Domain domain;
@@ -267,17 +265,16 @@ public class TrinoPredicateConverter {
                 return (long) Float.floatToIntBits(((Number) value).floatValue());
             case "DoubleType":
                 return ((Number) value).doubleValue();
-            case "ShortDecimalType": {
-                BigDecimal bd = toBigDecimal(value);
-                int scale = type.getTypeParameters().isEmpty()
-                        ? bd.scale()
-                        : ((io.trino.spi.type.DecimalType) type).getScale();
-                return bd.movePointRight(scale).longValueExact();
-            }
+            case "ShortDecimalType":
             case "LongDecimalType": {
-                BigDecimal bd = toBigDecimal(value);
-                int scale = ((io.trino.spi.type.DecimalType) type).getScale();
-                return Int128.valueOf(bd.movePointRight(scale).toBigIntegerExact());
+                DecimalType decimal = (DecimalType) type;
+                // Trino stores an unscaled integer in units of the column's scale, not the literal's.
+                BigDecimal scaled = toBigDecimal(value).movePointRight(decimal.getScale());
+                try {
+                    return decimal.isShort() ? scaled.longValueExact() : Int128.valueOf(scaled.toBigIntegerExact());
+                } catch (ArithmeticException e) {
+                    throw new UnsupportedOperationException("Inexact Trino decimal bound", e);
+                }
             }
             case "CharType":
             case "VarbinaryType":

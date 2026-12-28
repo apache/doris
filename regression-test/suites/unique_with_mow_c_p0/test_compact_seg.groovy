@@ -28,7 +28,7 @@ suite("test_compact_seg", "nonConcurrent") {
         String compactionUrl = tablet["CompactionStatus"]
         def retry = 15
         for (int i = 0; i < retry; i++) {
-            def (code, out, err) = curl("GET", compactionUrl)
+            def (code, out, err) = opsGet(compactionUrl)
             logger.info("Show tablets " + tablet.TabletId  + " status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())
@@ -170,7 +170,7 @@ suite("test_compact_seg", "nonConcurrent") {
         // get be info
         def tablets = sql_return_maparray """ show tablets from ${tableName}; """
         for (def tablet in tablets) {
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablet status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
         }

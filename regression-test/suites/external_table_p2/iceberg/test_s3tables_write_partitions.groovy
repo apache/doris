@@ -1,5 +1,3 @@
-import java.util.concurrent.ThreadLocalRandom
-
 // Licensed to the Apache Software Foundation (ASF) under one
 // or more contributor license agreements.  See the NOTICE file
 // distributed with this work for additional information
@@ -18,20 +16,22 @@ import java.util.concurrent.ThreadLocalRandom
 // under the License.
 
 suite("test_s3tables_write_partitions", "p2,external") {
-    // disable this test by default, glue + s3table is recommended
-    def run_test = false;
-    if (!run_test) {
-        return;
+    // Native S3 Tables requires a dedicated test namespace, independent of the Glue REST suites.
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableNativeS3TablesTest"))) {
+        logger.info("SKIP native S3 Tables writes (enableNativeS3TablesTest is off)")
+        return
     }
+    // The provisioned namespace is shared. Clean up only tables created by this run.
+    String suffix = UUID.randomUUID().toString().replace("-", "")
+    List<String> createdTables = []
     def format_compressions = ["parquet_snappy", "orc_zlib"]
 
-    def test_s3_columns_out_of_order = {  String format_compression, String catalog_name ->
+    def test_s3_columns_out_of_order = {  String format_compression ->
         def parts = format_compression.split("_")
         def format = parts[0]
         def compression = parts[1]
-        def source_tbl = "s3_columns_out_of_order_source_tbl_${format_compression}_master"+ ThreadLocalRandom.current().nextInt(1000)
-        def target_tbl = "s3_columns_out_of_order_target_tbl_${format_compression}_master" + ThreadLocalRandom.current().nextInt(1000)
-        sql """ drop table if exists ${source_tbl} """
+        def source_tbl = "source_${format_compression}_${suffix}"
+        def target_tbl = "target_${format_compression}_${suffix}"
         sql """
             CREATE TABLE ${source_tbl} (
                 `col3` bigint,
@@ -46,7 +46,7 @@ suite("test_s3tables_write_partitions", "p2,external") {
                     "write-format"=${format}
                 )
         """;
-        sql """ drop table if exists ${target_tbl}"""
+        createdTables.add(source_tbl)
         sql """
             CREATE TABLE ${target_tbl} (
                 `col1` bigint,
@@ -64,6 +64,7 @@ suite("test_s3tables_write_partitions", "p2,external") {
                     "write-format"=${format}
                 )
         """;
+        createdTables.add(target_tbl)
 
         sql """
             INSERT INTO ${source_tbl} (
@@ -80,38 +81,27 @@ suite("test_s3tables_write_partitions", "p2,external") {
 
         order_qt_columns_out_of_order02 """ SELECT * FROM ${target_tbl} """
 
-        sql """ drop table ${source_tbl} """
-        sql """ drop table ${target_tbl} """
-        sql """ drop database if exists `test_s3_columns_out_of_order` """;
     }
 
-    String enabled = context.config.otherConfigs.get("enableExternalIcebergTest")
-    if (enabled == null || !enabled.equalsIgnoreCase("true")) {
-        logger.info("disable iceberg test")
-        return
-    }
-
-    String catalog_name = "test_s3tables_write_partitions"
-    String props = context.config.otherConfigs.get("icebergS3TablesCatalog")
-    sql """drop catalog if exists ${catalog_name};"""
-    sql """
-        create catalog ${catalog_name} properties (
-            ${props}
-        );
-    """
-
-    sql """ switch ${catalog_name};"""
-    sql """ use my_namespace;""" 
+    // Use a provisioned catalog so the framework never logs credential-bearing CREATE statements.
+    String catalog_name = requireConf("icebergNativeS3TablesCatalogName")
+    String namespace = requireConf("icebergS3TablesNamespace")
+    assertTrue(catalog_name ==~ /[a-zA-Z_][a-zA-Z_0-9]*/)
+    assertTrue(namespace ==~ /[a-z0-9_]+/)
+    sql "switch ${catalog_name}"
+    assertTrue(sql("show catalog ${catalog_name}").any {
+        it[0].equalsIgnoreCase("iceberg.catalog.type") && it[1].equalsIgnoreCase("s3tables")
+    })
+    sql "use `${namespace}`"
     sql """ set enable_fallback_to_original_planner=false """
-    // def tables = sql """ show tables; """
-    // assertTrue(tables.size() > 0)
 
     try {
         for (String format_compression in format_compressions) {
             logger.info("Process format_compression " + format_compression)
-            test_s3_columns_out_of_order(format_compression, catalog_name)
+            test_s3_columns_out_of_order(format_compression)
         }
     } finally {
+        createdTables.reverseEach { table -> sql "drop table if exists ${table}" }
     }
 
 }

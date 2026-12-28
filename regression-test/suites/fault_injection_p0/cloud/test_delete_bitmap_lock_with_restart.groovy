@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import org.apache.doris.regression.suite.ClusterOptions
 import java.util.concurrent.TimeUnit
 
@@ -119,11 +120,11 @@ suite("test_delete_bitmap_lock_with_restart", "docker") {
                                 "&instance_id=default_instance_id&table_id=${tableId}&partition_id=-1", true)
                     }
                     def compactionStatus = {
-                        httpJson("http://${backend.host}:${backend.httpPort}/api/compaction/run_status?tablet_id=${tabletId}")
+                        httpJson(Http.opsRequest("http://${backend.host}:${backend.httpPort}/api/compaction/run_status?tablet_id=${tabletId}").url)
                     }
                     def triggerCompaction = {
-                        def response = httpJson("http://${backend.host}:${backend.httpPort}/api/compaction/run" +
-                                "?tablet_id=${tabletId}&compact_type=cumulative", false, "POST")
+                        def response = httpJson(Http.opsRequest("http://${backend.host}:${backend.httpPort}/api/compaction/run" +
+                                "?tablet_id=${tabletId}&compact_type=cumulative").url, false, "POST")
                         assertEquals("success", response.status.toString().toLowerCase(),
                                 "compaction submission failed: ${response}")
                     }
@@ -250,7 +251,7 @@ suite("test_delete_bitmap_lock_with_restart", "docker") {
                         sql 'SYNC'
                         sql "SELECT SUM(CAST(score AS INT)) FROM ${tableName}"
                         def tabletStatus = {
-                            httpJson("http://${backend.host}:${backend.httpPort}/api/compaction/show?tablet_id=${tabletId}")
+                            httpJson(Http.opsRequest("http://${backend.host}:${backend.httpPort}/api/compaction/show?tablet_id=${tabletId}").url)
                         }
                         def beforeRows = []
                         awaitUntil(30) {

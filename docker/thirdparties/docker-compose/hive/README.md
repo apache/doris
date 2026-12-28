@@ -60,7 +60,21 @@ Modules are refreshed incrementally: only modules whose content SHA changed are 
 | `test` | `scripts/data/test/` | Lightweight smoke-test datasets |
 | `preinstalled_hql` | `scripts/create_preinstalled_scripts/*.hql` | ~77 HQL files, executed in parallel via `xargs -P` |
 | `view` | `scripts/create_view_scripts/create_view.hql` | View definitions |
-| `paimon_hms` | `scripts/create_external_paimon_scripts/create_paimon_tables.hql` | Paimon tables registered in HMS (`hdfs_db`, `ali_db`, …); only selected when `enablePaimonHms=true` |
+
+Each Paimon HMS provider has its own P2 suite, `test_paimon_hms_catalog_<provider>`.
+The External regression job uses `PAIMON_HMS_PROVIDERS` for suite selection. The default is
+`hdfs,oss,obs,cos,s3,gcs`. Add `kerberos` for the authenticated suite, which creates its
+table through the separate Kerberos HMS and HDFS stack. Provision its keytab at
+`/keytabs` or set `kerberosPrimaryKeytabDir` in the regression configuration to its path
+on Doris nodes. Doris prepares ordinary provider tables at run-scoped locations under
+`ci/paimon-hms/`. For a targeted run with the External config, use
+`-g p2 -xg p1 -s test_paimon_hms_catalog_<provider>`.
+`test_paimon_hms_catalog_semantics` uses Hive3 and local Iceberg MinIO for snapshot,
+refresh and reader-selection checks.
+
+For the opt-in Hive and Iceberg HMS GCS cases, set `enableGCS=true` and pass `gcsBucket`, `gcsEndpoint`, `gcsAccessKey`, and `gcsSecretKey` to Hive3 as well as the regression job. Hive3 uses Hadoop S3A against the GCS XML API for that fixture bucket. The table locations stay on `gs://`. Set a DNS-compatible fixture bucket for HMAC access.
+
+For private fixture storage, CI can populate `HIVE_FIXTURE_ARTIFACT_DIR` with files at their object keys, including `regression/datalake/pipeline_data/` for data and baselines, and `regression/docker/hive3/` for auxiliary JARs. Hive uses prefetched files when present and otherwise downloads from the configured endpoint.
 
 ### Layer 3 — Version-Specific File Selection
 
@@ -75,7 +89,7 @@ This selection is an internal implementation detail; developers normally do not 
 
 ## State: Docker Named Volumes + OSS Baseline
 
-Hive state (HDFS data, Postgres metastore, and the module SHA tracker) lives in four Docker named volumes per version, not host bind mounts. The shared volume prefix is fixed to `doris-shared`.
+Hive state (HDFS data, Postgres metastore, and the module SHA tracker) lives in four Docker named volumes per version, not host bind mounts. The shared volume prefix defaults to `doris-shared`. For isolated test volumes set `HIVE_SHARED_ID` and use a distinct `CONTAINER_UID` for the containers.
 
 | Volume | Mounted into |
 |---|---|
@@ -98,11 +112,11 @@ The script primes volumes from a pre-built baseline tarball in two cases:
 
 Baseline restore flow:
 
-1. Look for a cached tarball at `${HIVE_BASELINE_TARBALL_CACHE:-docker/thirdparties/docker-compose/hive/scripts/baseline}/<hive_version>-baseline-<version>.tar.gz`.
-2. If not cached, download from `https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data/hive_baseline/<hive_version>-baseline-<version>.tar.gz`.
-3. Look for an extracted cache directory at `${HIVE_BASELINE_TARBALL_CACHE:-docker/thirdparties/docker-compose/hive/scripts/baseline}/<hive_version>-baseline-<version>/`; if missing, extract the tarball there once.
-4. Restore the four volumes from the extracted cache directory in a single `alpine tar` container.
-5. Bumping `HIVE_BASELINE_VERSION` changes both the cache filename and the auto-constructed OSS URL, so CI hosts fetch the newly published tarball instead of reusing an older cached artifact.
+1. Reuse the extracted tree when the four volume directories are complete and `.extract.ready` matches the cache format, baseline version and archive SHA-256 pinned in `fixture-baselines.manifest`.
+2. Otherwise verify the local archive or download it to a temporary file. Publish the extracted cache only after checking its digest and layout.
+3. Restore all four volumes with one Alpine container. If copying fails, discard partial volumes and abort if cleanup fails. Without a usable baseline, `refresh` initializes from scratch and `fast` fails. `--no-load-data` always skips initialization and module refresh.
+
+`prepare-hive-runtime.sh` prepares read-only JARs on the host. The launcher runs `prepare-hive-data.sh` once for the selected versions while other components start. When updating remote data or JARs, update the relative paths and SHA-256 digests in `fixture-archives.manifest` or `fixture-jars.manifest`. Set `HIVE_FIXTURE_URL_PREFIX` to a test mirror's bucket root to override `https://${s3BucketName}.${s3Endpoint}`.
 
 Relevant env vars:
 
@@ -124,7 +138,7 @@ bash docker/thirdparties/docker-compose/hive/scripts/snapshot-hive-baseline.sh \
 ```
 
 Then upload the resulting tarball to OSS at `oss://<s3BucketName>/regression/datalake/pipeline_data/hive_baseline/hive3-baseline-<version>.tar.gz` (same convention for `hive2`).
-To publish a new baseline, update `HIVE_BASELINE_VERSION` once in `docker/thirdparties/custom_settings.env`, produce the new tarballs, and upload them with the matching versioned filenames.
+After uploading both versioned archives, update `HIVE_BASELINE_VERSION` in `custom_settings.env` together with the paths and SHA-256 digests in `fixture-baselines.manifest`.
 
 ---
 
@@ -133,7 +147,8 @@ To publish a new baseline, update `HIVE_BASELINE_VERSION` once in `docker/thirdp
 ### Start / Stop
 
 ```bash
-# Start Hive3 (default: refresh mode)
+# Cold Hive3 startup downloads fixtures in refresh mode by default.
+export ossBucket="<fixture-bucket>" ossEndpoint="<oss-endpoint-host>"
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3
 
 # Start Hive2
@@ -145,6 +160,39 @@ To publish a new baseline, update `HIVE_BASELINE_VERSION` once in `docker/thirdp
 # Stop Hive3
 ./docker/thirdparties/run-thirdparties-docker.sh -c hive3 --stop
 ```
+
+### Opt-in Hive snapshots
+
+Set `THIRD_PARTY_PREBAKE_ENABLED=1` for full data loads. Both `--hive-mode rebuild` and `refresh` first try the exact fingerprint when `--hive-modules all` is selected. To explicitly build from scratch, set `THIRD_PARTY_PREBAKE_ENABLED=0` and use `--hive-mode rebuild`. The table below describes that default, disabled configuration. Stop, fast, no-load and module subsets never pull snapshots.
+
+| Setting | Purpose |
+|---|---|
+| `THIRD_PARTY_PREBAKE_REGISTRY` | Registry host with optional port, without URL scheme |
+| `THIRD_PARTY_PREBAKE_NAMESPACE` | Shared namespace containing `hive2`, `hive3` and `iceberg` repositories |
+| `HIVE2_PREBAKE_IMAGE_REPO`, `HIVE3_PREBAKE_IMAGE_REPO`, `ICEBERG_PREBAKE_IMAGE_REPO` | Per-component overrides take precedence over the namespace. Only Iceberg accepts `THIRD_PARTY_PREBAKE_IMAGE_REPO` as a last resort. |
+| `THIRD_PARTY_PREBAKE_USER`, `THIRD_PARTY_PREBAKE_PASSWORD` | Optional pair supplied by a trusted job. Explicit login uses a temporary Docker configuration. Use pull-only access on consumers. |
+| `THIRD_PARTY_PREBAKE_LOGIN_TIMEOUT`, `THIRD_PARTY_PREBAKE_PULL_TIMEOUT`, `THIRD_PARTY_PREBAKE_PUSH_TIMEOUT` | Positive timeout in seconds, defaulting to 60, 900 and 3600 respectively |
+
+The producer requires a clean set of committed fixture inputs, a unique `CONTAINER_UID`, rootless Linux amd64 Docker and a registry enforcing immutable tags. Export resets the selected four volumes. It runs a real rebuild, checks HS2, HDFS and module hashes, audits persisted metastore addresses and checks PostgreSQL shutdown. The data-only image contains `manifest.json` and `snapshot.tar.gz`. It has no service entrypoint.
+
+```bash
+fixture=docker/thirdparties/docker-compose/hive
+launcher=docker/thirdparties/run-thirdparties-docker.sh
+fp=$(bash "$fixture/prebake.sh" fingerprint hive3)
+bash "$fixture/prebake.sh" export hive3
+# Set CANDIDATE to the exact repository@sha256:... from the export output.
+export THIRD_PARTY_PREBAKE_ENABLED=1
+HIVE3_PREBAKE_CANDIDATE="${CANDIDATE:?}" bash "$launcher" -c hive3 --hive-mode rebuild --hive-modules all
+grep -F 'PREBAKE_SUMMARY component=hive3 result=hit ' docker/thirdparties/logs/start_hive3.log
+bash "$fixture/prebake.sh" verify hive3 --mode restore
+# Promote only after a fresh pull and a second restore have removed test writes.
+bash "$fixture/prebake.sh" promote hive3 "$CANDIDATE" "$fp"
+bash "$launcher" -c hive2,hive3 --hive-mode rebuild --hive-modules all
+```
+
+Use `hive2` and `HIVE2_PREBAKE_CANDIDATE` for Hive 2. Leave both candidate variables unset to consume promoted tags. A hit mounts the carrier read-only with `type=image`, or copies it with `docker cp` on older engines. Keep space for the archive copy on that path. The consumer checks the manifest, SHA-256, four volumes, PostgreSQL ownership, HDFS identity, module state and representative queries. It prepares only runtime JARs. Snapshot module hashes use selected source files and pinned digests so the same checks work without extracted data.
+
+On a snapshot miss or failed verification, each version rebuilds once from current inputs on fresh volumes. Both full-load modes skip the legacy OSS baseline because it cannot attest to the current static HDFS files. A failed cleanup or interrupted restore aborts startup. Look for `PREBAKE_SUMMARY` in `docker/thirdparties/logs/start_hive{2,3}.log`. A successful fallback is still a cache miss. Run `bash docker/thirdparties/test/hive-prebake-test.sh` for offline checks.
 
 ### Startup Modes (`--hive-mode`)
 
@@ -349,6 +397,7 @@ psql -h 127.0.0.1 -p 5732 -U postgres -d metastore \
 
 | Log file | Content |
 |---|---|
+| `docker/thirdparties/logs/start_hive_prepare.log` | Data extraction and downloads shared by both Hive versions |
 | `docker/thirdparties/logs/start_hive3.log` | Full Hive3 startup output |
 | `docker/thirdparties/logs/start_hive2.log` | Full Hive2 startup output |
 

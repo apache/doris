@@ -27,7 +27,7 @@ suite("add_drop_partition") {
         endPoint = endPoint.substring(i + 1)
         httpTest {
             endpoint endPoint
-            uri metaUri
+            opsUri metaUri
             op "get"
             check check_func
         }

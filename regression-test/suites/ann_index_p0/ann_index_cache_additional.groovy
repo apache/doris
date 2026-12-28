@@ -17,6 +17,7 @@
 
 suite("ann_index_cache_additional", "nonConcurrent") {
     sql "unset variable all;"
+    sql "set ann_index_max_distance_computations = 0;"
     sql "set enable_segment_limit_pushdown=true;"
     sql "set parallel_pipeline_task_num=1;"
     sql "set enable_sql_cache=false;"
@@ -38,7 +39,7 @@ suite("ann_index_cache_additional", "nonConcurrent") {
                     backendIdToBackendHttpPort.get(backendId) + "/api/clear_cache/AnnIndexResultCache"
             httpTest {
                 endpoint ""
-                uri url
+                opsUri url
                 op "get"
                 body ""
                 check { respCode, body ->

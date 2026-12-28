@@ -454,13 +454,13 @@ TEST_F(SegmentFooterCacheTest, GetSegmentFooterPropagatesIoContext) {
     TUniqueId query_id;
     query_id.hi = 100;
     query_id.lo = 200;
-    io::RemoteScanCacheWriteLimiter limiter(query_id, 1024);
+    auto limiter = std::make_shared<io::RemoteScanCacheWriteLimiter>(query_id, 1024);
     OlapReaderStatistics stats;
     io::IOContext io_ctx;
     io_ctx.reader_type = ReaderType::READER_QUERY;
     io_ctx.query_id = &query_id;
     io_ctx.file_cache_miss_policy = io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS;
-    io_ctx.remote_scan_cache_write_limiter = &limiter;
+    io_ctx.remote_scan_cache_write_limiter = limiter;
 
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
@@ -476,7 +476,7 @@ TEST_F(SegmentFooterCacheTest, GetSegmentFooterPropagatesIoContext) {
                 EXPECT_EQ(actual->file_cache_stats, &stats.file_cache_stats);
                 EXPECT_EQ(actual->file_cache_miss_policy,
                           io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS);
-                EXPECT_EQ(actual->remote_scan_cache_write_limiter, &limiter);
+                EXPECT_EQ(actual->remote_scan_cache_write_limiter, limiter);
                 EXPECT_TRUE(actual->is_index_data);
                 EXPECT_FALSE(actual->is_inverted_index);
             },
@@ -501,13 +501,13 @@ TEST_F(SegmentFooterCacheTest, OpenPropagatesIoContextToFooter) {
     TUniqueId query_id;
     query_id.hi = 300;
     query_id.lo = 400;
-    io::RemoteScanCacheWriteLimiter limiter(query_id, 1024);
+    auto limiter = std::make_shared<io::RemoteScanCacheWriteLimiter>(query_id, 1024);
     OlapReaderStatistics stats;
     io::IOContext io_ctx;
     io_ctx.reader_type = ReaderType::READER_QUERY;
     io_ctx.query_id = &query_id;
     io_ctx.file_cache_miss_policy = io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS;
-    io_ctx.remote_scan_cache_write_limiter = &limiter;
+    io_ctx.remote_scan_cache_write_limiter = limiter;
 
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
@@ -523,7 +523,7 @@ TEST_F(SegmentFooterCacheTest, OpenPropagatesIoContextToFooter) {
                 EXPECT_EQ(actual->file_cache_stats, &stats.file_cache_stats);
                 EXPECT_EQ(actual->file_cache_miss_policy,
                           io::FileCacheMissPolicy::REMOTE_ONLY_ON_MISS);
-                EXPECT_EQ(actual->remote_scan_cache_write_limiter, &limiter);
+                EXPECT_EQ(actual->remote_scan_cache_write_limiter, limiter);
                 EXPECT_TRUE(actual->is_index_data);
                 EXPECT_FALSE(actual->is_inverted_index);
             },

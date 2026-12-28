@@ -26,7 +26,7 @@ suite("ann_empty_array_queries", "nonConcurrent") {
             for (def cache : ['AnnIndexResultCache', 'SegmentCache', 'DataPageCache']) {
                 httpTest {
                     endpoint "${hosts[backendId]}:${ports[backendId]}"
-                    uri "/api/clear_cache/${cache}"
+                    opsUri "/api/clear_cache/${cache}"
                     op 'get'
                     check { code, body ->
                         assertEquals(200, code)
@@ -107,14 +107,13 @@ suite("ann_empty_array_queries", "nonConcurrent") {
                 queries.add("SELECT id, ${fn}(vec, IF(1 = 1, CAST([] AS ARRAY<FLOAT>), ${query})) FROM ann_empty_array_queries ORDER BY id")
                 try {
                     sql "SET hnsw_ef_search = 256"
-                    sql "SET ann_index_candidate_rows_percent_threshold = 0"
-                    sql "SET ann_index_candidate_rows_threshold = 1000000"
+                    sql "SET ann_index_max_distance_computations = 1000000"
                     sql "SET enable_sql_cache = false"
                     sql "SET enable_condition_cache = false"
                     sql "SET enable_ann_index_result_cache = false"
                     // Invalid query parameters must fail both scalar fallback and indexed execution.
                     for (def threshold : [1000000, 0]) {
-                        sql "SET ann_index_candidate_rows_threshold = ${threshold}"
+                        sql "SET ann_index_max_distance_computations = ${threshold}"
                         for (def invalid : [
                                 ['CAST([NULL, 1, 3] AS ARRAY<FLOAT>)', 'cannot', 'cannot'],
                                 ['CAST([1, NULL, 3] AS ARRAY<FLOAT>)', 'cannot', 'cannot'],
@@ -138,7 +137,7 @@ suite("ann_empty_array_queries", "nonConcurrent") {
                             }
                         }
                     }
-                    sql "SET ann_index_candidate_rows_threshold = 1000000"
+                    sql "SET ann_index_max_distance_computations = 1000000"
                     // Record every execution path in .out so a shared scalar/index regression
                     // cannot pass merely because both paths return the same wrong result.
                     def checkQueries = { phase, exact = false ->
@@ -149,7 +148,7 @@ suite("ann_empty_array_queries", "nonConcurrent") {
                     }
                     checkQueries('exact', true)
                     checkQueries('scalar_fallback')
-                    sql "SET ann_index_candidate_rows_threshold = 0"
+                    sql "SET ann_index_max_distance_computations = 0"
                     sql "SET enable_ann_index_result_cache = true"
                     // Repeat to cover cached range and sparse TopN results, including short
                     // results when LIMIT exceeds the number of indexed candidates.
@@ -221,8 +220,7 @@ suite("ann_empty_array_queries", "nonConcurrent") {
                     sql "SET enable_condition_cache = DEFAULT"
                     sql "SET enable_ann_index_result_cache = DEFAULT"
                     sql "SET hnsw_ef_search = DEFAULT"
-                    sql "SET ann_index_candidate_rows_percent_threshold = DEFAULT"
-                    sql "SET ann_index_candidate_rows_threshold = DEFAULT"
+                    sql "SET ann_index_max_distance_computations = DEFAULT"
                 }
             }
         }

@@ -64,6 +64,60 @@ namespace doris::format::parquet {
 
 namespace detail {
 
+// One writer per complete 2048-row granule. Leave bytes crossing a batch
+// boundary untouched. Each byte covers eight groups of 16 rows.
+void mark_sparse_batch(FineFilter& fine, int64_t group_start, int64_t group_rows, int64_t start,
+                       int64_t rows, const SelectionVector& selection, uint16_t selected_rows) {
+    constexpr int sparse_ratio = 16;
+    if (selected_rows * sparse_ratio >= rows) {
+        return;
+    }
+    constexpr int64_t coarse = ConditionCacheContext::GRANULE_SIZE;
+    constexpr int64_t width = FineFilter::BYTE_ROWS;
+    const auto first = std::max((group_start + coarse - 1) / coarse * (coarse / width),
+                                (start + width - 1) / width);
+    const auto end = std::min((group_start + group_rows) / coarse * (coarse / width),
+                              (start + rows) / width);
+    if (first >= end || first < fine.first_byte ||
+        std::cmp_greater(end - fine.first_byte, fine.bytes)) {
+        return;
+    }
+    memset(fine.keep.get() + (first - fine.first_byte), 0, end - first);
+    for (uint16_t i = 0; i < selected_rows; ++i) {
+        const auto row = start + static_cast<int64_t>(selection.get_index(i));
+        const auto byte = row / width;
+        if (byte >= first && byte < end) {
+            fine.keep[byte - fine.first_byte] |= 1U << (row / FineFilter::ROWS % 8);
+        }
+    }
+}
+
+// The bitmap is a prefilter. All present rows still pass through the
+// original predicates. A group outside the cached span always survives.
+uint16_t select_cached_groups(const FineFilter& fine, int64_t first_row, uint16_t count,
+                              SelectionVector* selection) {
+    constexpr int grain = FineFilter::ROWS;
+    // The first and last group may be partial. Missing coverage always keeps candidates.
+    uint16_t kept = 0;
+    for (uint16_t pos = 0; pos < count;) {
+        const auto row = first_row + pos;
+        const auto index = row / FineFilter::BYTE_ROWS - fine.first_byte;
+        const auto end = std::min<int64_t>(count, pos + grain - row % grain);
+        if (index < 0 || std::cmp_greater_equal(index, fine.bytes) ||
+            (fine.keep[index] & (1U << (row / grain % 8)))) {
+            if (kept == pos) {
+                kept = static_cast<uint16_t>(end);
+            } else {
+                for (int i = pos; i < end; ++i) {
+                    selection->set_index(kept++, static_cast<uint16_t>(i));
+                }
+            }
+        }
+        pos = static_cast<uint16_t>(end);
+    }
+    return kept;
+}
+
 std::vector<size_t> order_adaptive_predicates(
         const std::vector<size_t>& positions,
         const std::unordered_map<size_t, AdaptivePredicateStats>& stats) {
@@ -298,11 +352,30 @@ void collect_projected_leaf_column_ids(const ParquetColumnSchema& column_schema,
                                        const format::LocalColumnIndex& projection,
                                        std::unordered_set<int>* leaf_column_ids) {
     DORIS_CHECK(leaf_column_ids != nullptr);
-    if (projection.project_all_children || projection.children.empty()) {
+    if (projection.is_null_only()) {
+        // A single descendant supplies the STRUCT repetition and definition levels.
+        const auto* leaf = &column_schema;
+        while (!leaf->children.empty()) {
+            leaf = leaf->children.front().get();
+        }
+        DORIS_CHECK(leaf->leaf_column_id >= 0);
+        leaf_column_ids->insert(leaf->leaf_column_id);
+        return;
+    }
+    if (projection.is_full()) {
         collect_all_leaf_column_ids(column_schema, leaf_column_ids);
         return;
     }
+    // MAP offsets come from complete keys, including for a value-only request.
+    // Prefetch and row-group planning must use the same leaves as the native reader.
+    if (column_schema.kind == ParquetColumnSchemaKind::MAP) {
+        collect_all_leaf_column_ids(*column_schema.children[0], leaf_column_ids);
+    }
     for (const auto& child_projection : projection.children) {
+        if (column_schema.kind == ParquetColumnSchemaKind::MAP &&
+            child_projection.local_id() == 0) {
+            continue;
+        }
         const auto child_it =
                 std::ranges::find_if(column_schema.children, [&](const auto& child_schema) {
                     return child_schema->local_id == child_projection.local_id();
@@ -351,7 +424,7 @@ void collect_variant_projection_decisions(const tparquet::RowGroup& row_group,
                                           size_t* candidate_ordinal,
                                           RowGroupReadPlan* row_group_plan) {
     DORIS_CHECK(candidate_ordinal != nullptr && row_group_plan != nullptr);
-    if (!format::is_partial_projection(&projection)) {
+    if (!format::is_pruned_projection(&projection)) {
         return;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
@@ -402,14 +475,14 @@ void apply_variant_projection_decisions(const ParquetColumnSchema& schema,
                                         std::span<const size_t> full_ordinals,
                                         size_t* candidate_ordinal) {
     DORIS_CHECK(projection != nullptr && candidate_ordinal != nullptr);
-    if (!format::is_partial_projection(projection)) {
+    if (!format::is_pruned_projection(projection)) {
         return;
     }
     if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
         if (std::ranges::binary_search(prunable_ordinals, *candidate_ordinal)) {
             detail::prune_variant_residual_columns(schema, projection);
         } else if (std::ranges::binary_search(full_ordinals, *candidate_ordinal)) {
-            projection->project_all_children = true;
+            projection->mode = ProjectionMode::FULL;
             projection->children.clear();
         }
         ++*candidate_ordinal;
@@ -457,31 +530,6 @@ void prepare_row_group_physical_projection(
                                          &candidate_ordinal, row_group_plan);
 }
 
-// The row-group residual decision is written into the projection itself, so collecting the leaf
-// columns is a pure function of the projection shape.
-void collect_physical_leaf_column_ids(const ParquetColumnSchema& schema,
-                                      const format::LocalColumnIndex& projection,
-                                      std::unordered_set<int>* leaf_column_ids) {
-    DORIS_CHECK(leaf_column_ids != nullptr);
-    if (projection.project_all_children) {
-        collect_all_leaf_column_ids(schema, leaf_column_ids);
-        return;
-    }
-    if (schema.kind == ParquetColumnSchemaKind::VARIANT) {
-        collect_projected_leaf_column_ids(schema, projection, leaf_column_ids);
-        return;
-    }
-    if (projection.children.empty()) {
-        collect_all_leaf_column_ids(schema, leaf_column_ids);
-        return;
-    }
-    for (const auto& child_projection : projection.children) {
-        const auto* child_schema = projection_schema_child(schema, child_projection.local_id());
-        DORIS_CHECK(child_schema != nullptr);
-        collect_physical_leaf_column_ids(*child_schema, child_projection, leaf_column_ids);
-    }
-}
-
 std::unordered_set<int> collect_request_leaf_column_ids(
         const std::vector<std::unique_ptr<ParquetColumnSchema>>& file_schema,
         const format::FileScanRequest& request) {
@@ -492,7 +540,7 @@ std::unordered_set<int> collect_request_leaf_column_ids(
             file_schema[local_id] == nullptr) {
             return;
         }
-        collect_physical_leaf_column_ids(*file_schema[local_id], projection, &leaf_column_ids);
+        collect_projected_leaf_column_ids(*file_schema[local_id], projection, &leaf_column_ids);
     };
     for (const auto& projection : request.predicate_columns) {
         collect_projection(projection);
@@ -2480,12 +2528,8 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
                 remember_column_selection(position);
                 continue;
             }
-            bool already_compact = source_rows.size() == *selected_rows &&
-                                   old_column->size() == static_cast<size_t>(*selected_rows);
-            for (uint16_t row = 0; already_compact && row < *selected_rows; ++row) {
-                already_compact = source_rows[row] == selection->get_index(row);
-            }
-            if (already_compact) {
+            // Each predicate only removes rows, so equal lengths imply the same ordinals.
+            if (source_rows.size() == *selected_rows) {
                 continue;
             }
             auto& filter = _predicate_compaction_filter_scratch;
@@ -2982,6 +3026,17 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
         return status;
     };
 
+    if (_condition_cache_ctx && _condition_cache_ctx->is_hit && _condition_cache_ctx->fine) {
+        const auto start = _current_row_group_first_row + _current_row_group_rows_read;
+        *selected_rows = detail::select_cached_groups(*_condition_cache_ctx->fine, start,
+                                                      *selected_rows, selection);
+        update_counter_if_not_null(_scan_profile.condition_cache_fine_filtered_rows,
+                                   batch_rows - *selected_rows);
+        if (*selected_rows == 0) {
+            // No column was read. Advance each cursor once and keep the empty block compact.
+            return skip_unmaterialized_predicate_columns();
+        }
+    }
     RETURN_IF_ERROR(read_round_by_round());
     if (*selected_rows == 0) {
         RETURN_IF_ERROR(skip_unmaterialized_predicate_columns());
@@ -3114,6 +3169,11 @@ Status ParquetScanScheduler::read_current_row_group_batch(
                                         &conjunct_filtered_rows, &predicate_columns_filtered));
     _predicate_filtered_rows += conjunct_filtered_rows;
     mark_condition_cache_granules(selection, selected_rows, batch_first_file_row);
+    if (_condition_cache_ctx && !_condition_cache_ctx->is_hit && _condition_cache_ctx->fine) {
+        detail::mark_sparse_batch(*_condition_cache_ctx->fine, _current_row_group_first_row,
+                                  _current_row_group_rows, batch_first_file_row, batch_rows,
+                                  selection, selected_rows);
+    }
 
     const bool need_filter_output = selected_rows != batch_rows;
     const double batch_survival = static_cast<double>(selected_rows) / batch_rows;

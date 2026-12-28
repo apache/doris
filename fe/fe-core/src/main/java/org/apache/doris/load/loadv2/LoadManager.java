@@ -862,7 +862,7 @@ public class LoadManager implements Writable {
         LOG.info("load job num {} ", size);
         for (int i = 0; i < size; i++) {
             LoadJob loadJob = LoadJob.read(in);
-            if (loadJob.isExpired(currentTimeMs)) {
+            if (loadJob == null || loadJob.isExpired(currentTimeMs)) {
                 continue;
             }
             idToLoadJob.put(loadJob.getId(), loadJob);

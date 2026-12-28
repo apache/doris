@@ -516,10 +516,12 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
             FlussScanRange.Partition partition, List<Integer> buckets, String flussPartitionName) {
         TablePath tablePath = handle.toTablePath();
         KvSnapshots snapshots = latestKvSnapshots(tablePath, flussPartitionName);
-        Map<Integer, Long> stopping = latestOffsets(tablePath, flussPartitionName, buckets);
+        Map<Integer, Long> stopping = offsets(handle, flussPartitionName, buckets,
+                new OffsetSpec.LatestSpec());
         // Last, and that order is what makes it conservative: the earliest offset only moves forward, so
         // one read later can only make the guard stricter, never let a truncated tail through.
-        Map<Integer, Long> earliest = earliestOffsets(tablePath, flussPartitionName, buckets);
+        Map<Integer, Long> earliest = offsets(handle, flussPartitionName, buckets,
+                new OffsetSpec.EarliestSpec());
 
         Map<Integer, BucketState> byBucket = new LinkedHashMap<>();
         for (int bucket : buckets) {
@@ -1058,8 +1060,10 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
             String flussPartitionName) {
         TablePath tablePath = handle.toTablePath();
         if (!handle.hasPrimaryKey()) {
-            Map<Integer, Long> stopping = latestOffsets(tablePath, flussPartitionName, buckets);
-            Map<Integer, Long> earliest = earliestOffsets(tablePath, flussPartitionName, buckets);
+            Map<Integer, Long> stopping = offsets(handle, flussPartitionName, buckets,
+                    new OffsetSpec.LatestSpec());
+            Map<Integer, Long> earliest = offsets(handle, flussPartitionName, buckets,
+                    new OffsetSpec.EarliestSpec());
             if (union == null) {
                 appendLogRanges(ranges, handle, partition, buckets, stopping, earliest);
             } else {
@@ -1074,7 +1078,7 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
         // snapshot at or behind the stopping offset.
         KvSnapshots snapshots = latestKvSnapshots(tablePath, flussPartitionName);
         appendPkRanges(ranges, partition, buckets, snapshots,
-                latestOffsets(tablePath, flussPartitionName, buckets));
+                offsets(handle, flussPartitionName, buckets, new OffsetSpec.LatestSpec()));
     }
 
     private KvSnapshots latestKvSnapshots(TablePath tablePath, String flussPartitionName) {
@@ -1083,20 +1087,10 @@ public class FlussScanPlanProvider implements ConnectorScanPlanProvider {
                 : adminOps.getLatestKvSnapshots(tablePath, flussPartitionName);
     }
 
-    private Map<Integer, Long> latestOffsets(TablePath tablePath, String flussPartitionName,
-            List<Integer> buckets) {
-        return flussPartitionName == null
-                ? adminOps.listOffsets(tablePath, buckets, new OffsetSpec.LatestSpec())
-                : adminOps.listOffsets(tablePath, flussPartitionName, buckets, new OffsetSpec.LatestSpec());
-    }
-
-    /** The earliest offset each bucket's log still holds — what a tail has to still begin at or after. */
-    private Map<Integer, Long> earliestOffsets(TablePath tablePath, String flussPartitionName,
-            List<Integer> buckets) {
-        return flussPartitionName == null
-                ? adminOps.listOffsets(tablePath, buckets, new OffsetSpec.EarliestSpec())
-                : adminOps.listOffsets(tablePath, flussPartitionName, buckets,
-                        new OffsetSpec.EarliestSpec());
+    private Map<Integer, Long> offsets(FlussTableHandle handle, String flussPartitionName,
+            List<Integer> buckets, OffsetSpec spec) {
+        return adminOps.listOffsets(handle.toTablePath(), handle.getTableId(), flussPartitionName,
+                buckets, spec);
     }
 
     /**

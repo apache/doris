@@ -115,7 +115,7 @@ protected:
         desc.__set_null_first(false);
         desc.__set_target_node_id_to_target_expr({{20, target}});
         _predicate = std::make_unique<RuntimePredicate>(desc);
-        ASSERT_TRUE(_predicate->init_target(20, {{0, &_slot}}, 0).ok());
+        ASSERT_TRUE(_predicate->init_target(20, &_slot, 0).ok());
         if (!initial.is_null()) {
             ASSERT_TRUE(_predicate->update(initial).ok());
         }

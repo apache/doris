@@ -72,6 +72,8 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
     Map<String, HmsTableInfo> hmsRelations;
     /** Canned answer of {@link #hmsViewNames(String)}. */
     List<String> hmsViews = new ArrayList<>();
+    /** Canned answer of {@link #hmsLockEnabled()}: Iceberg's default, the metastore lock on. */
+    boolean hmsLockEnabled = true;
     RuntimeException loadViewFailure;
     /** The (dbName, viewName) the metadata layer passed to the most recent {@link #loadView}. */
     String lastLoadViewDb;
@@ -221,6 +223,11 @@ final class RecordingIcebergCatalogOps implements IcebergCatalogOps {
     public Optional<HmsTableInfo> hmsRelation(String dbName, String name) {
         log.add("hmsRelation:" + dbName + "." + name);
         return Optional.ofNullable(hmsRelations.get(name));
+    }
+
+    @Override
+    public boolean hmsLockEnabled() {
+        return hmsLockEnabled;
     }
 
     @Override

@@ -24,6 +24,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cctype>
 #include <memory>
 #include <mutex>
 #include <utility>
@@ -42,6 +43,7 @@
 #include "io/cache/remote_scan_cache_write_limiter.h"
 #include "io/fs/read_ahead_io_resources.h"
 #include "io/io_common.h"
+#include "runtime/blob_reader.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/memory/heap_profiler.h"
@@ -67,6 +69,14 @@ public:
     std::unique_ptr<ThreadPoolToken> token_;
 };
 
+void QueryContext::init_runtime_predicates(const std::vector<TTopnFilterDesc>& topn_filter_descs) {
+    // Initialize before publishing QueryContext: scans can cache their comparison function
+    // before the source SortSink is initialized. The FE-selected mode stays immutable.
+    for (const auto& desc : topn_filter_descs) {
+        _runtime_predicates.try_emplace(desc.source_node_id, desc);
+    }
+}
+
 const std::string toString(QuerySource queryType) {
     switch (queryType) {
     case QuerySource::INTERNAL_FRONTEND:
@@ -77,8 +87,6 @@ const std::string toString(QuerySource queryType) {
         return "EXTERNAL_QUERY";
     case QuerySource::ROUTINE_LOAD:
         return "ROUTINE_LOAD";
-    case QuerySource::EXTERNAL_CONNECTOR:
-        return "EXTERNAL_CONNECTOR";
     case QuerySource::EXTERNAL_FRONTEND:
         return "EXTERNAL_FRONTEND";
     default:
@@ -110,9 +118,9 @@ QueryContext::QueryContext(TUniqueId query_id, ExecEnv* exec_env,
     _init_resource_context();
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(query_mem_tracker());
     _query_watcher.start();
-    _execution_dependency = Dependency::create_unique(-1, -1, "ExecutionDependency", false);
+    _execution_dependency = Dependency::create_shared(-1, -1, "ExecutionDependency", false);
     _memory_sufficient_dependency =
-            Dependency::create_unique(-1, -1, "MemorySufficientDependency", true);
+            Dependency::create_shared(-1, -1, "MemorySufficientDependency", true);
 
     _runtime_filter_mgr = std::make_unique<RuntimeFilterMgr>(true);
 
@@ -130,22 +138,22 @@ QueryContext::QueryContext(TUniqueId query_id, ExecEnv* exec_env,
                 _query_id, query_options.file_cache_query_limit_percent);
     }
 
+    _io_context = std::make_unique<io::IOContext>();
     const bool initialize_remote_scan_cache_write_limiter =
             config::is_cloud_mode() && config::enable_file_cache &&
             query_options.__isset.file_cache_query_limit_bytes &&
             query_options.file_cache_query_limit_bytes >= 0 &&
             query_options.query_type == TQueryType::SELECT;
     if (initialize_remote_scan_cache_write_limiter) {
-        _remote_scan_cache_write_limiter = std::make_unique<io::RemoteScanCacheWriteLimiter>(
-                _query_id, query_options.file_cache_query_limit_bytes);
+        _io_context->remote_scan_cache_write_limiter =
+                std::make_shared<io::RemoteScanCacheWriteLimiter>(
+                        _query_id, query_options.file_cache_query_limit_bytes);
     }
 
-    _io_context = std::make_unique<io::IOContext>();
     _io_context->reader_type = ReaderType::READER_QUERY;
     _io_context->query_id = &_query_id;
     _io_context->read_file_cache = query_options.enable_file_cache;
     _io_context->is_disposable = query_options.disable_file_cache;
-    _io_context->remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter.get();
     _io_context->inverted_index_snii_read_no_write_file_cache =
             query_options.inverted_index_snii_read_no_write_file_cache;
     if (query_options.__isset.enable_query_read_ahead && query_options.enable_query_read_ahead &&
@@ -244,11 +252,21 @@ void QueryContext::record_spill_data_dir(SpillDataDir* data_dir) {
     _spill_data_dirs.emplace(data_dir);
 }
 
+Status QueryContext::init_blob_read_resources(
+        std::map<int32_t, TBlobReadResource> resources_by_source_id) {
+    for (const auto& [source_id, resource] : resources_by_source_id) {
+        RETURN_IF_ERROR(validate_blob_read_resource(source_id, resource));
+    }
+    _blob_read_resources = std::move(resources_by_source_id);
+    return Status::OK();
+}
+
 QueryContext::~QueryContext() {
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(query_mem_tracker());
     if (_io_context->query_read_ahead != nullptr) {
         _io_context->query_read_ahead->cancel();
     }
+    _blob_read_resources.clear();
     // query mem tracker consumption is equal to 0, it means that after QueryContext is created,
     // it is found that query already exists in _query_ctx_map, and query mem tracker is not used.
     // query mem tracker consumption is not equal to 0 after use, because there is memory consumed

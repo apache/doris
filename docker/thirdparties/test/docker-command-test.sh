@@ -47,6 +47,37 @@ if [[ "${1:-}" == "info" ]]; then
     exit 0
 fi
 printf 'docker %s\n' "$*" >>"${TEST_LOG}"
+if [[ "${1:-}" == "run" && -n "${DOCKER_TEST_CID:-}" ]]; then
+    cidfile=""
+    prev=""
+    for arg in "$@"; do
+        if [[ "$prev" == "--cidfile" ]]; then
+            cidfile="$arg"
+            break
+        fi
+        prev="$arg"
+    done
+    [[ -n "$cidfile" && ! -e "$cidfile" ]] || exit 98
+    printf '%s\n' "${DOCKER_TEST_CID}" >"$cidfile"
+    if [[ -n "${DOCKER_TEST_WAIT_PID:-}" ]]; then
+        trap '' TERM
+        printf '%s\n' "$$" >"${DOCKER_TEST_WAIT_PID}"
+        # Ignore TERM until docker rm removes this container, modeling a stuck payload.
+        for _ in $(seq 1 600); do
+            [[ -f "${DOCKER_TEST_REMOVED_DIR:-}/${DOCKER_TEST_CID}" ]] && exit 137
+            sleep 0.05
+        done
+        exit 99
+    fi
+    exit "${DOCKER_RUN_EXIT:-0}"
+fi
+if [[ "${1:-}" == "rm" && -n "${DOCKER_TEST_REMOVED_DIR:-}" ]]; then
+    mkdir -p "${DOCKER_TEST_REMOVED_DIR}"
+    : >"${DOCKER_TEST_REMOVED_DIR}/${!#}"
+fi
+if [[ "${1:-}" == "inspect" && -n "${DOCKER_INSPECT_OUT:-}" ]]; then
+    printf '%s\n' "${DOCKER_INSPECT_OUT}"
+fi
 EOF
 
 cat >"${TEST_DIR}/bin/sudo" <<'EOF'
@@ -134,5 +165,103 @@ status=0
 [[ "${status}" -eq 1 ]] || fail "failed daemon probe did not propagate its error"
 [[ ! -e "${TEST_DIR}/unexpected" ]] || fail "host command ran after daemon probe failed"
 [[ ! -s "${TEST_LOG}" ]] || fail "failed daemon probe invoked sudo or another Docker operation"
+
+# Standalone verification must discover the same daemon as the launcher
+# without requiring a registry, an export platform or a fresh snapshot.
+unset DOCKER_HOST DOCKER_CONTEXT CONTAINER_UID
+printf '#!/bin/sh\necho Linux\n' >"$TEST_DIR/bin/uname"
+chmod +x "$TEST_DIR/bin/uname"
+cp "$ROOT"/{docker-command.sh,prebake-common.sh,custom_settings.env} "$TEST_DIR/"
+for component in hive fluss; do
+    fixture="$TEST_DIR/docker-compose/$component"
+    mkdir -p "$fixture/scripts"
+    cp "$ROOT/docker-compose/$component/prebake.sh" "$fixture/"
+    cat >"$fixture/scripts/verify-fixture.sh" <<'EOF'
+printf '%s|%s|%s|%s\n' "${DOCKER_HOST-}" "${DOCKER_CONTEXT-}" "${CONTAINER_UID-unset}" "$*" >"$TEST_LOG"
+EOF
+    verify=(bash "$fixture/prebake.sh" verify)
+    if [[ $component == hive ]]; then verify+=(hive2); fi
+    verify+=(--mode restore)
+    : >"$TEST_LOG"
+    if "${verify[@]}" 2>/dev/null || [[ -s $TEST_LOG ]]; then fail "$component skipped Docker access check"; fi
+    # Fingerprints are available even when the Docker probe fails.
+    bash "$ROOT/docker-compose/$component/prebake.sh" fingerprint | grep -Eq '^[a-f0-9]{64}$' \
+        || fail "$component fingerprint required Docker"
+    unset DOCKER_INFO_EXIT
+    if DOCKER_SECURITY_MODE=seccomp "${verify[@]}" 2>/dev/null || [[ -s $TEST_LOG ]]; then
+        fail "$component accepted a rootful daemon"
+    fi
+    "${verify[@]}"
+    case "$component" in
+        hive)
+            grep -Fxq "unix://$XDG_RUNTIME_DIR/docker.sock||doris--|hive2 --mode restore" "$TEST_LOG"
+            CONTAINER_UID="" DOCKER_CONTEXT=review-rootless "${verify[@]}"
+            grep -Fxq '|review-rootless||hive2 --mode restore' "$TEST_LOG"
+            CONTAINER_UID=custom- DOCKER_HOST=unix:///explicit.sock bash "$fixture/prebake.sh" verify hive3 --mode export
+            grep -Fxq 'unix:///explicit.sock||custom-|hive3 --mode export' "$TEST_LOG" ;;
+        fluss)
+            grep -Fxq "unix://$XDG_RUNTIME_DIR/docker.sock||unset|--mode restore" "$TEST_LOG"
+            DOCKER_CONTEXT=review-rootless "${verify[@]}"
+            grep -Fxq '|review-rootless|unset|--mode restore' "$TEST_LOG" ;;
+    esac
+    export DOCKER_INFO_EXIT=17
+done
+
+# Ephemeral containers must always force-remove a recorded cidfile on exit,
+# failed start (e.g. stuck in status=created) and signal cancellation.
+: >"${TEST_LOG}"
+DOCKER_TEST_CID="1111222233334444" DOCKER_RUN_EXIT=0 docker_run_ephemeral --network none alpine:3.20 true
+grep -Fq 'docker rm -fv 1111222233334444' "${TEST_LOG}" || fail "normal ephemeral run did not ensure cleanup"
+if grep -q '^docker inspect ' "${TEST_LOG}"; then
+    fail "successful ephemeral run should not inspect container"
+fi
+
+: >"${TEST_LOG}"
+status=0
+DOCKER_TEST_CID="deadbeefcafe0001" DOCKER_RUN_EXIT=125 DOCKER_INSPECT_OUT="created|simulated mount failure" \
+    docker_run_ephemeral --network none alpine:3.20 true 2>"${TEST_DIR}/ephemeral.err" || status=$?
+[[ "${status}" -eq 125 ]] || fail "failed ephemeral run lost exit code: ${status}"
+grep -Fq 'Removing leftover ephemeral container deadbeefcafe (created|simulated mount failure)' "${TEST_DIR}/ephemeral.err" \
+    || fail "failed ephemeral run did not log diagnostic state"
+grep -Fq 'docker rm -fv deadbeefcafe0001' "${TEST_LOG}" || fail "failed ephemeral run leaked created container"
+
+: >"${TEST_LOG}"
+wait_pid_file="${TEST_DIR}/wait.pid"
+removed_dir="${TEST_DIR}/removed"
+python3 - "${ROOT}" "${wait_pid_file}" "${removed_dir}" <<'PY'
+import os
+import signal
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+root, wait_pid_file, removed_dir = sys.argv[1:4]
+env = dict(os.environ, DOCKER_TEST_CID="feedface12345678",
+           DOCKER_TEST_WAIT_PID=wait_pid_file, DOCKER_TEST_REMOVED_DIR=removed_dir)
+# Model real launcher cancellation: send SIGTERM to the worker's process group
+# while the docker stub ignores TERM. docker_run_ephemeral must interrupt wait
+# and issue docker rm -fv immediately without waiting for docker run to exit.
+proc = subprocess.Popen(
+    ["bash", "-c", 'trap "exit 143" TERM; . "$1/docker-command.sh"; docker_run_ephemeral --network none alpine:3.20 true',
+     "_", root],
+    env=env, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+)
+for _ in range(100):
+    if Path(wait_pid_file).is_file() and Path(wait_pid_file).stat().st_size > 0:
+        break
+    time.sleep(0.05)
+else:
+    proc.kill()
+    sys.exit("FAIL: ephemeral signal test did not start docker stub")
+os.killpg(proc.pid, signal.SIGTERM)
+try:
+    rc = proc.wait(timeout=5)
+except subprocess.TimeoutExpired:
+    os.killpg(proc.pid, signal.SIGKILL)
+    sys.exit("FAIL: interrupted ephemeral run hung instead of removing container")
+assert rc == 143, f"expected exit 143, got {rc}"
+PY
+grep -Fq 'docker rm -fv feedface12345678' "${TEST_LOG}" || fail "interrupted ephemeral run leaked container"
 
 echo "PASS"
