@@ -28,6 +28,7 @@ import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSysExternalTable;
 import org.apache.doris.nereids.memo.GroupExpression;
@@ -343,13 +344,20 @@ public class LogicalFileScan extends LogicalCatalogRelation implements SupportPr
     @Override
     public boolean supportPruneNestedColumn() {
         ExternalTable table = getTable();
+        if (vectorSearch.isPresent()) {
+            return false;
+        }
+        if (table instanceof PluginDrivenMvccExternalTable) {
+            return ((PluginDrivenMvccExternalTable) table).supportsNestedColumnPrune(
+                    MvccUtil.getSnapshotFromContext(table, tableSnapshot, scanParams));
+        }
         if (table instanceof PluginDrivenExternalTable) {
             // Post-flip plugin-driven tables (e.g. iceberg as PluginDrivenMvccExternalTable) declare
             // nested-column prune via ConnectorCapability; the legacy exact-class IcebergExternalTable arm
             // below is dead for them. Field ids are NOT required here: a connector addressed by name
             // (paimon, fluss) declares SUPPORTS_NESTED_COLUMN_PRUNE alone, and only the separate
             // SUPPORTS_FIELD_ID_ACCESS_PATH lets SlotTypeReplacer rewrite the paths to ids.
-            return !vectorSearch.isPresent() && ((PluginDrivenExternalTable) table).supportsNestedColumnPrune();
+            return ((PluginDrivenExternalTable) table).supportsNestedColumnPrune();
         }
         return false;
     }

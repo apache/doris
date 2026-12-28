@@ -33,6 +33,7 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.CatalogEnvironment;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
@@ -40,6 +41,7 @@ import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Assertions;
@@ -262,6 +264,42 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("unknown.parquet", id, null))));
     }
 
+    @Test
+    public void normalizationPreservesFallbackBranchOnTheWire() throws Exception {
+        for (boolean fallback : List.of(false, true)) {
+            DataSplit raw = split(keyedFile("legacy.parquet", 0, null));
+            DataSplit wrapped = (DataSplit) FallbackReadFileStoreTable.toFallbackSplit(raw, fallback);
+            DataSplit normalized = PaimonScanPlanProvider.normalizePrimaryKeySplit(wrapped);
+            DataSplit decoded = InstantiationUtil.deserializeObject(InstantiationUtil.serializeObject(normalized),
+                    getClass().getClassLoader());
+            Assertions.assertFalse(decoded.rawConvertible());
+            Assertions.assertEquals(fallback, ((FallbackReadFileStoreTable.FallbackSplit) decoded).isFallback());
+            Assertions.assertEquals(raw.dataFiles(), decoded.dataFiles());
+        }
+    }
+
+    @Test
+    public void mergeFanInAndInputBoundsDoNotApplyToDirectReads() throws Exception {
+        Path location = new Path(fileLocation("bounded-merge"));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).primaryKey("id").option("bucket", "1")
+                .option("deletion-vectors.enabled", "false").build());
+        PaimonRustReaderCapabilities reader =
+                new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+        DataFileMeta[] runs = new DataFileMeta[257];
+        Arrays.setAll(runs, i -> keyedFile("run-" + i + ".parquet", 0, 0L));
+        Assertions.assertTrue(reader.canRead(split(false, false, Arrays.copyOf(runs, 256))));
+        Assertions.assertFalse(reader.canRead(split(false, false, runs)));
+        Assertions.assertTrue(reader.canRead(split(runs)));
+        for (DataFileMeta file : List.of(keyedFile("large.parquet", 0, 0L, 65537, 1),
+                keyedFile("wide.parquet", 0, 0L, 1, 64L * 1024 * 1024 + 1))) {
+            Assertions.assertFalse(reader.canRead(split(false, false, file)));
+            Assertions.assertTrue(reader.canRead(split(file)));
+            Assertions.assertTrue(reader.canRead(split(true, file)));
+        }
+    }
+
     @ParameterizedTest
     @NullSource
     @ValueSource(longs = {1, 5})
@@ -301,6 +339,28 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertEquals(raw.dataFiles(), data.dataFiles());
         Assertions.assertEquals(raw.deletionFiles(), data.deletionFiles());
         Assertions.assertSame(planned, PaimonScanPlanProvider.normalizePrimaryKeySplit(planned));
+    }
+
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(longs = {1})
+    public void sparseMergeBudgetIncludesCleanFilesInAnyOrder(Long deletes) throws Exception {
+        Path location = new Path(fileLocation("sparse-merge"));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).primaryKey("id").option("bucket", "1").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataFileMeta change = keyedFile("change.parquet", 0, deletes);
+        DataFileMeta boundary = keyedFile("boundary.parquet", 0, 0L, 1023, 1023 * 1024);
+        Assertions.assertTrue(reader.canRead(split(false, false, change, boundary)));
+        for (DataFileMeta large : List.of(keyedFile("rows.parquet", 0, 0L, 1024, 1024),
+                keyedFile("wide.parquet", 0, 0L, 1, 1023 * 1024 + 1))) {
+            Assertions.assertFalse(reader.canRead(split(false, false, change, large)));
+            Assertions.assertFalse(reader.canRead(split(false, false, large, change)));
+            Assertions.assertTrue(reader.canRead(split(true, change, large)));
+            Assertions.assertTrue(reader.canRead(split(false, false, large, boundary)));
+        }
     }
 
     @ParameterizedTest
@@ -385,7 +445,11 @@ public class PaimonRustReaderSelectorTest {
     }
 
     private static DataFileMeta keyedFile(String name, long schemaId, Long deletes) {
-        return DataFileMeta.create(name, 1024, 1, BinaryRow.EMPTY_ROW, BinaryRow.EMPTY_ROW,
+        return keyedFile(name, schemaId, deletes, 1, 1024);
+    }
+
+    private static DataFileMeta keyedFile(String name, long schemaId, Long deletes, long rows, long bytes) {
+        return DataFileMeta.create(name, bytes, rows, BinaryRow.EMPTY_ROW, BinaryRow.EMPTY_ROW,
                 SimpleStats.EMPTY_STATS, SimpleStats.EMPTY_STATS, 1, 1, schemaId, 0, deletes, null,
                 FileSource.APPEND, Collections.emptyList(), null, Collections.emptyList());
     }

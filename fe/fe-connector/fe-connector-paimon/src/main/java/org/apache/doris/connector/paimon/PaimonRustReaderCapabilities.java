@@ -33,7 +33,6 @@ import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.MapType;
-import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 
@@ -47,6 +46,13 @@ import java.util.concurrent.ConcurrentHashMap;
 
 /** Compatibility checks for the pinned paimon-rust reader, beyond storage capabilities. */
 final class PaimonRustReaderCapabilities {
+    // Rust primes a decoded batch per run. Use its DV stream ceiling for all merges
+    // and retain a backstop for legacy writers that reported zero even for retracts.
+    private static final int MAX_MERGE_FILES = 256;
+    private static final int MAX_MERGE_ROWS = 64 * 1024;
+    private static final int MAX_MERGE_BYTES = 64 * 1024 * 1024;
+    private static final int MAX_RETRACT_MERGE_ROWS = 1024;
+    private static final int MAX_RETRACT_MERGE_BYTES = 1024 * 1024;
     private static final Set<String> SUPPORTED_AGGREGATE_NAMES = ImmutableSet.of(
             "sum", "product", "min", "max", "last_value", "first_value", "last_non_null_value",
             "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect",
@@ -55,11 +61,17 @@ final class PaimonRustReaderCapabilities {
     private final FileStoreTable table;
     private final TableSchema schema;
     private final boolean tableCompatible;
+    private final boolean deletionVectors;
+    private final boolean requiresReduction;
     private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
         this.table = table;
         this.schema = table.schema();
+        CoreOptions options = table.coreOptions();
+        deletionVectors = options.deletionVectorsEnabled();
+        requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
+                || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema);
@@ -69,7 +81,32 @@ final class PaimonRustReaderCapabilities {
         if (!tableCompatible) {
             return false;
         }
+        // Mirror TableRead::read_pk. Materialized DV snapshots and streaming
+        // splits do not open a merge cursor for each run.
+        boolean merge = !split.isStreaming() && !schema.primaryKeys().isEmpty() && (deletionVectors
+                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+                : requiresReduction || !split.rawConvertible());
+        if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
+            return false;
+        }
+        long rows = 0;
+        long bytes = 0;
+        boolean retracts = false;
         for (DataFileMeta file : split.dataFiles()) {
+            if (merge) {
+                if (file.rowCount() <= 0 || file.rowCount() > MAX_MERGE_ROWS - rows
+                        || file.fileSize() <= 0 || file.fileSize() > MAX_MERGE_BYTES - bytes) {
+                    return false;
+                }
+                rows += file.rowCount();
+                bytes += file.fileSize();
+                retracts |= file.deleteRowCount().orElse(-1L) != 0L;
+                // Until paimon-rust #1882 reaches our SDK, a pending output row can
+                // retain decoded batches from every file across a run of deleted keys.
+                if (retracts && (rows > MAX_RETRACT_MERGE_ROWS || bytes > MAX_RETRACT_MERGE_BYTES)) {
+                    return false;
+                }
+            }
             if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
                     file.schemaId(), this::hasCompatibleFileSchema)) {
                 return false;
@@ -105,21 +142,16 @@ final class PaimonRustReaderCapabilities {
             // supports. Keep precision 7-9 on JNI even when the file uses the current schema.
             return DataTypeChecks.getPrecision(type) <= 6;
         }
-        if (type instanceof RowType) {
-            return hasRustCompatibleTimestamps(((RowType) type).getFields());
-        }
-        if (type instanceof ArrayType) {
-            return hasRustCompatibleTimestamps(((ArrayType) type).getElementType());
-        }
-        if (type instanceof MapType) {
-            MapType map = (MapType) type;
-            return hasRustCompatibleTimestamps(map.getKeyType())
-                    && hasRustCompatibleTimestamps(map.getValueType());
-        }
-        if (type instanceof MultisetType) {
-            return hasRustCompatibleTimestamps(((MultisetType) type).getElementType());
-        }
-        return true;
+        return !type.is(DataTypeFamily.CONSTRUCTED) || DataTypeChecks.getNestedTypes(type).stream()
+                .allMatch(PaimonRustReaderCapabilities::hasRustCompatibleTimestamps);
+    }
+
+    private static boolean unsafeStringSource(DataType type) {
+        // Formatting containers recursively converts every leaf. Java replaces malformed
+        // UTF-8 and formats local timestamps in the JVM zone, which can differ from the BE.
+        return type.is(DataTypeFamily.BINARY_STRING) || type.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)
+                || (type.is(DataTypeFamily.CONSTRUCTED) && DataTypeChecks.getNestedTypes(type).stream()
+                        .anyMatch(PaimonRustReaderCapabilities::unsafeStringSource));
     }
 
     private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
@@ -162,10 +194,14 @@ final class PaimonRustReaderCapabilities {
         return switch (newType.getTypeRoot()) {
             case DECIMAL -> oldType.is(DataTypeRoot.BOOLEAN);
             case INTEGER -> oldType.is(DataTypeFamily.TIMESTAMP);
-            case TIME_WITHOUT_TIME_ZONE -> oldType.is(DataTypeFamily.CHARACTER_STRING);
-            case TIMESTAMP_WITHOUT_TIME_ZONE, TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
-                    oldType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE);
-            case CHAR, VARCHAR -> oldType.is(DataTypeFamily.BINARY_STRING);
+            // Cross-zone casts use different default time zones in the JVM and native SDK.
+            case DATE -> oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
+            case TIME_WITHOUT_TIME_ZONE -> oldType.is(DataTypeFamily.CHARACTER_STRING)
+                    || oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
+            case TIMESTAMP_WITHOUT_TIME_ZONE -> oldType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
+                    || oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
+            case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> !oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
+            case CHAR, VARCHAR -> unsafeStringSource(oldType);
             default -> false;
         };
     }

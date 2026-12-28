@@ -123,6 +123,8 @@ public class LogicalFileScanTest {
         Mockito.when(table.loadSnapshot(Optional.empty(), Optional.of(tagT1))).thenReturn(pinT1);
         Mockito.when(table.loadSnapshot(Optional.empty(), Optional.of(tagT2))).thenReturn(pinT2);
         Mockito.when(table.getFullSchema(Optional.of(pinT1))).thenReturn(tagT1Schema);
+        Mockito.when(table.supportsNestedColumnPrune(Optional.of(pinT1))).thenReturn(true);
+        Mockito.when(table.supportsNestedColumnPrune(Optional.of(pinT2))).thenReturn(false);
         // What a version-blind resolution yields once two versions are pinned: no pin resolved -> latest.
         Mockito.when(table.getFullSchema(Optional.empty())).thenReturn(latestSchema);
 
@@ -146,6 +148,12 @@ public class LogicalFileScanTest {
             // red with [c1, c2] — c2 being the phantom column that CI 996541's guard reported on.
             Assertions.assertEquals(Collections.singletonList("c1"), outputNames,
                     "a @tag(t1) reference must bind t1's schema even though the statement also pins t2");
+            LogicalFileScan second = new LogicalFileScan(new RelationId(4), table,
+                    Collections.singletonList("db"), Collections.emptyList(),
+                    Optional.empty(), Optional.empty(), Optional.of(tagT2), Optional.empty());
+            Assertions.assertTrue(scan.supportPruneNestedColumn());
+            Assertions.assertFalse(second.supportPruneNestedColumn());
+            Mockito.verify(table).supportsNestedColumnPrune(Optional.of(pinT2));
         } finally {
             ConnectContext.remove();
         }

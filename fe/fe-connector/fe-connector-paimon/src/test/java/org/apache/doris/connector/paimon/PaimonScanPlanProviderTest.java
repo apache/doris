@@ -115,6 +115,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -2075,6 +2076,51 @@ public class PaimonScanPlanProviderTest {
                     "LIMIT 1 must let Paimon stop split planning after enough rows are covered");
             Assertions.assertEquals(unlimited.size(), oversized.size(),
                     "a Doris limit wider than Paimon's int must not be narrowed during split planning");
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"parquet,false", "orc,false", "avro,false", "parquet,true", "orc,true", "avro,true"})
+    public void rejectMissingPhysicalChildrenOnlyWhenReferenced(String format, boolean anchored, @TempDir Path warehouse)
+            throws Exception {
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        LocalFileIO io = LocalFileIO.create();
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT())
+                .column("events", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()))))
+                .option("row-tracking.enabled", String.valueOf(anchored))
+                .option("data-evolution.enabled", String.valueOf(anchored))
+                .option("data-evolution.nested-field.enabled", String.valueOf(anchored))
+                .option("file.format", format).option("bucket", "-1").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1, new org.apache.paimon.data.GenericArray(
+                    new Object[] {GenericRow.of(11), GenericRow.of(22)})));
+            commit.commit(write.prepareCommit());
+        }
+        manager.commitChanges(List.of(SchemaChange.addColumn(
+                new String[] {"events", "element", "b"}, DataTypes.INT(), null, null)));
+        manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"events", "element", "a"})));
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = FileStoreTableFactory.create(io, location);
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle("db", "events_table", List.of(), List.of());
+        ConnectorScanRequest scalar = ConnectorScanRequest.builder(handle, List.of(new PaimonColumnHandle("id", 0)))
+                .build();
+        ConnectorScanRequest nested = ConnectorScanRequest.builder(handle,
+                List.of(new PaimonColumnHandle("events", 1))).build();
+        for (String force : List.of("true", "false")) {
+            ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", force,
+                    "enable_paimon_rust_reader", "true"));
+            Assertions.assertFalse(provider.planScan(session, scalar).isEmpty());
+            if (anchored) {
+                Assertions.assertFalse(provider.planScan(session, nested).isEmpty());
+                continue;
+            }
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(session, nested));
+            Assertions.assertTrue(error.getMessage().contains("no common child"));
         }
     }
 

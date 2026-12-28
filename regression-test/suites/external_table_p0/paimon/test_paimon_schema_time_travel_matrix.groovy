@@ -592,6 +592,10 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                             map_size(attributes), element_at(attributes,'a').renamed_child
                     from ${nestedTable} for version as of ${nestedCpReadd} order by id""",
                     [[1,1,1,null],[2,1,1,null],[3,1,1,null],[4,1,1,3200]])
+            // The two table references have independent schema and pruning decisions.
+            check("""select a.id, a.events[1].old_child, size(b.events), b.events[1].added_child
+                    from ${nestedTable}@tag(nested_cp0) a join ${nestedTable}@tag(nested_cp_rename) b
+                    on a.id=b.id order by a.id""", [[1,30,1,null]])
             check(incrementalQuery, incrementalJni)
             check("select id, old_name, victim, metric from ${topTable}@branch(top_cp0_branch)", topCp0Rows)
             check("select id, old_name, victim, metric from ${topTable}@tag(top_cp0)", topCp0Rows)

@@ -581,6 +581,10 @@ public class PluginDrivenExternalTable extends ExternalTable {
      * table is being initialized / in order to decide whether to load metadata at all.</p>
      */
     private boolean hasCapability(ConnectorCapability capability) {
+        return hasCapability(capability, this::tableCapabilities);
+    }
+
+    protected boolean hasCapability(ConnectorCapability capability, Supplier<Set<ConnectorCapability>> tableCaps) {
         if (!(catalog instanceof PluginDrivenExternalCatalog)) {
             return false;
         }
@@ -588,7 +592,7 @@ public class PluginDrivenExternalTable extends ExternalTable {
         if (connector == null) {
             return false;
         }
-        return connector.getCapabilities().contains(capability) || tableCapabilities().contains(capability);
+        return connector.getCapabilities().contains(capability) || tableCaps.get().contains(capability);
     }
 
     /** The connector-declared per-table capability set, from the cached schema; empty on any miss. */

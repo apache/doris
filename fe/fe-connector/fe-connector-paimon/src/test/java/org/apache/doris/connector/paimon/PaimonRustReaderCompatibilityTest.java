@@ -163,12 +163,14 @@ public class PaimonRustReaderCompatibilityTest {
         TimeZone previous = TimeZone.getDefault();
         try {
             TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
-            // The BE system zone must agree with the JVM when interpreting local timestamps.
+            // The JVM default can differ from the BE process zone at a date boundary.
+            assertPersistedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.DATE(),
+                    Timestamp.fromEpochMillis(20 * 60 * 60 * 1000L), false, row -> row.getInt(1), 1);
             assertPersistedEvolution(DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
-                    Timestamp.fromEpochMillis(0), true, row -> row.getTimestamp(1, 3).getMillisecond(),
+                    Timestamp.fromEpochMillis(0), false, row -> row.getTimestamp(1, 3).getMillisecond(),
                     -8L * 60 * 60 * 1000);
             assertPersistedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.TIMESTAMP(3),
-                    Timestamp.fromEpochMillis(0), true, row -> row.getTimestamp(1, 3).getMillisecond(),
+                    Timestamp.fromEpochMillis(0), false, row -> row.getTimestamp(1, 3).getMillisecond(),
                     8L * 60 * 60 * 1000);
         } finally {
             TimeZone.setDefault(previous);
@@ -217,6 +219,9 @@ public class PaimonRustReaderCompatibilityTest {
                 DataTypes.FIELD(3, "b", DataTypes.STRING()));
         assertPersistedEvolution(rowType, DataTypes.STRING(), GenericRow.of(11, BinaryString.fromString("x")),
                 true, row -> row.getString(1).toString(), "{11, x}");
+        // Java replaces invalid UTF-8 while Rust rejects the entire batch.
+        assertPersistedEvolution(DataTypes.ROW(DataTypes.FIELD(2, "bytes", DataTypes.BYTES())), DataTypes.STRING(),
+                GenericRow.of(new byte[] {(byte) 0xff}), false, row -> row.getString(1).toString(), "{�}");
     }
 
     @Test
@@ -448,6 +453,7 @@ public class PaimonRustReaderCompatibilityTest {
         table.schemaManager().commitChanges(Collections.singletonList(
                 SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
         table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(table, true, row -> row.getString(1).toString(), Collections.nCopies(513, "avr"));
         commit(table, GenericRow.ofKind(RowKind.DELETE, 0, null), GenericRow.of(1, null));
         commit(table, GenericRow.of(0, BinaryString.fromString("new")));
         commit(table, GenericRow.ofKind(RowKind.DELETE, 512, null));
@@ -457,7 +463,7 @@ public class PaimonRustReaderCompatibilityTest {
         List<String> expected = new ArrayList<>(Collections.nCopies(512, "avr"));
         expected.set(0, "new");
         expected.set(1, null);
-        assertRead(table, true, row -> row.isNullAt(1) ? null : row.getString(1).toString(), expected);
+        assertRead(table, false, row -> row.isNullAt(1) ? null : row.getString(1).toString(), expected);
     }
 
     @Test
@@ -1114,7 +1120,7 @@ public class PaimonRustReaderCompatibilityTest {
             }
             commit(table, inserts.toArray(new GenericRow[0]));
             commit(table, deletes.toArray(new GenericRow[0]));
-            assertRead(table, true, row -> row.getInt(1), survivor
+            assertRead(table, false, row -> row.getInt(1), survivor
                     ? Arrays.asList(-1, 2048) : Collections.emptyList());
         }
     }

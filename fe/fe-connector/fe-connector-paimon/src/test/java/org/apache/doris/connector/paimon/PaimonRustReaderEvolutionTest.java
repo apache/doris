@@ -30,6 +30,7 @@ import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -60,13 +61,13 @@ public class PaimonRustReaderEvolutionTest {
     @Test
     public void testTimestampToDate() throws Exception {
         assertNestedEvolution(DataTypes.TIMESTAMP(3), DataTypes.DATE(), true);
-        assertNestedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.DATE(), true);
+        assertNestedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.DATE(), false);
     }
 
     @Test
     public void testTimestampZoneChange() throws Exception {
-        assertNestedEvolution(DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), true);
-        assertNestedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.TIMESTAMP(3), true);
+        assertNestedEvolution(DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), false);
+        assertNestedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.TIMESTAMP(3), false);
     }
 
     @Test
@@ -80,7 +81,7 @@ public class PaimonRustReaderEvolutionTest {
         for (DataType source : Arrays.asList(DataTypes.FLOAT(), DataTypes.DOUBLE(), DataTypes.TIME(3),
                 DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
             for (DataType target : Arrays.asList(DataTypes.STRING(), DataTypes.VARCHAR(30), DataTypes.CHAR(30))) {
-                assertNestedEvolution(source, target, true);
+                assertNestedEvolution(source, target, !source.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE));
             }
         }
     }
@@ -90,6 +91,18 @@ public class PaimonRustReaderEvolutionTest {
         for (DataType source : Arrays.asList(DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT())),
                 DataTypes.ARRAY(DataTypes.INT()), DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()))) {
             assertNestedEvolution(source, DataTypes.STRING(), true);
+        }
+    }
+
+    @Test
+    public void testNestedFormattingRequiresCompatibleLeaves() throws Exception {
+        for (DataType leaf : List.of(DataTypes.BYTES(), DataTypes.BINARY(4),
+                DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
+            DataType row = DataTypes.ROW(DataTypes.FIELD(2, "child", leaf));
+            for (DataType nested : List.of(row, DataTypes.ARRAY(row), DataTypes.MAP(leaf, DataTypes.INT()),
+                    DataTypes.MAP(DataTypes.STRING(), DataTypes.ARRAY(row)))) {
+                assertNestedEvolution(nested, DataTypes.STRING(), false);
+            }
         }
     }
 
@@ -120,7 +133,7 @@ public class PaimonRustReaderEvolutionTest {
         assertNestedEvolution(DataTypes.STRING(), DataTypes.BOOLEAN(), true);
         assertNestedEvolution(DataTypes.BOOLEAN(), DataTypes.INT(), true);
         assertNestedEvolution(DataTypes.BIGINT(), DataTypes.BOOLEAN(), true);
-        assertNestedEvolution(DataTypes.DATE(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), true);
+        assertNestedEvolution(DataTypes.DATE(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), false);
         assertNestedEvolution(DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP(3), true);
         assertNestedEvolution(DataTypes.VARCHAR(10), DataTypes.VARCHAR(3), true);
         assertNestedEvolution(DataTypes.CHAR(3), DataTypes.CHAR(10), true);
@@ -167,7 +180,7 @@ public class PaimonRustReaderEvolutionTest {
         for (DataType source : Arrays.asList(DataTypes.STRING(), DataTypes.VARCHAR(20), DataTypes.CHAR(20))) {
             for (DataType target : Arrays.asList(DataTypes.DATE(), DataTypes.TIMESTAMP(0), DataTypes.TIMESTAMP(3),
                     DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
-                assertNestedEvolution(source, target, true);
+                assertNestedEvolution(source, target, !target.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE));
             }
         }
     }
