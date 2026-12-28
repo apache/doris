@@ -21,6 +21,8 @@ import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.thrift.TPaimonCatalogContext;
 import org.apache.doris.thrift.TPaimonTableDesc;
 
+import com.google.common.net.InetAddresses;
+import org.apache.commons.lang3.ObjectUtils;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
@@ -30,6 +32,7 @@ import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
+import java.net.URI;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -50,8 +53,11 @@ public final class PaimonTableDescriptor {
 
     public static TPaimonTableDesc describeForScan(FileStoreTable table, String database, String name,
             Map<String, String> storageOptions) {
-        return describe(table.location().toString(), PaimonScanParams.withoutTimeTravelSelectors(table.schema()),
-                database, name, storageOptions);
+        TPaimonTableDesc result = describe(table.location().toString(),
+                PaimonScanParams.withoutTimeTravelSelectors(table.schema()), database, name, storageOptions);
+        // Only the Rust reader gets this descriptor.
+        usePathStyleForIpEndpoint(result.getStorageOptions());
+        return result;
     }
 
     public static TPaimonTableDesc describe(String location, TableSchema schema, String database, String name,
@@ -138,6 +144,29 @@ public final class PaimonTableDescriptor {
             result.put("s3.anonymous", "true");
         }
         return result;
+    }
+
+    /**
+     * Without path style, the Rust SDK puts the bucket in front of the endpoint host, which gives an invalid URL
+     * for an IP address. The AWS SDKs of the Java readers and writers use path style there by themselves.
+     */
+    static void usePathStyleForIpEndpoint(Map<String, String> options) {
+        // The Rust SDK takes the first of these keys that is present.
+        String endpoint = ObjectUtils.firstNonNull(
+                options.get("s3.endpoint"), options.get("s3a.endpoint"), options.get("fs.s3a.endpoint"));
+        if (endpoint != null && hasIpHost(endpoint)) {
+            options.put("s3.path-style-access", "true");
+        }
+    }
+
+    private static boolean hasIpHost(String endpoint) {
+        try {
+            String host = URI.create(endpoint.contains("://") ? endpoint : "https://" + endpoint).getHost();
+            return host != null && InetAddresses.isUriInetAddress(host);
+        } catch (IllegalArgumentException e) {
+            // Leave the options of a malformed endpoint as they are.
+            return false;
+        }
     }
 
     private static void copyIfMissing(Map<String, String> options, String source, String target) {

@@ -480,6 +480,23 @@ public class PaimonBackendBoundTableTest {
     }
 
     @Test
+    public void onlyRustWritesForcePathStyleForAnIpEndpoint() {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path("s3://bucket/t"), new TableSchema(0,
+                        Collections.singletonList(new DataField(0, "c1", DataTypes.INT())),
+                        0, Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), null));
+        PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Collections.emptyMap(),
+                writeHandle(false, Collections.emptyMap(), Collections.emptySet()), false);
+        Map<String, String> storage = Map.of("AWS_ENDPOINT", "http://127.0.0.1:9000", "use_path_style", "false");
+
+        Assertions.assertEquals("true",
+                binding.getTableDescriptor(storage, true).getStorageOptions().get("s3.path-style-access"));
+        // A bucket of the Java writer can have its own endpoint, for which the setting has to stay.
+        Assertions.assertEquals("false",
+                binding.getTableDescriptor(storage, false).getStorageOptions().get("s3.path-style-access"));
+    }
+
+    @Test
     public void writeBindingTellsOnlyTheBackendWhetherToPadCharValues(@TempDir Path warehouse)
             throws Exception {
         // The BE writer reads doris.write.char-padding from the table it deserializes (PaimonWriteSchema); the FE

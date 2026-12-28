@@ -311,6 +311,9 @@ final class PaimonWriteBinding {
         boolean restDataToken = PaimonTableDescriptor.usesRestDataToken(table);
         TPaimonTableDesc descriptor = PaimonTableDescriptor.describe(restDataToken ? table : backendTable,
                 backendTable.schema().copy(options), databaseName, simpleTableName, storageOptions, false);
+        if (rust) {
+            PaimonTableDescriptor.usePathStyleForIpEndpoint(descriptor.getStorageOptions());
+        }
         if (restDataToken) {
             // The catalog-less table loses the REST endpoint/auth options needed to refresh tokens.
             // Keep that context and remote identity, without restoring BE catalog metadata lookups.

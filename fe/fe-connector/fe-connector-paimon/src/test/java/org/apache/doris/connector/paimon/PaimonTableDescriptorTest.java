@@ -19,7 +19,11 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.doris.thrift.TPaimonTableDesc;
 
+import org.apache.paimon.fs.Path;
+import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.TableSchema;
+import org.apache.paimon.table.FileStoreTable;
+import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Assertions;
@@ -123,6 +127,41 @@ public class PaimonTableDescriptorTest {
         Assertions.assertEquals("native-access", normalized.get("s3.access-key"));
         Assertions.assertEquals("false", normalized.get("s3.path-style-access"));
         Assertions.assertFalse(normalized.containsKey("s3.session.token"));
+    }
+
+    @Test
+    public void testRustReaderUsesPathStyleForIpEndpoint() {
+        for (String endpoint : Arrays.asList("http://127.0.0.1:9000", "https://10.0.0.1", "10.0.0.1:9000",
+                "http://[::1]:9000")) {
+            Assertions.assertEquals("true", scanPathStyle(Map.of("AWS_ENDPOINT", endpoint)), endpoint);
+        }
+        for (String endpoint : Arrays.asList("http://minio:9000", "https://s3.us-east-1.amazonaws.com",
+                "10.0.0.1.example.com:9000", "http://not a host", "http://[::ffff:192.0.2.999999999999]:9000")) {
+            Assertions.assertEquals("false", scanPathStyle(Map.of("AWS_ENDPOINT", endpoint)), endpoint);
+        }
+        for (String key : Arrays.asList("s3.endpoint", "s3a.endpoint", "fs.s3a.endpoint")) {
+            Assertions.assertEquals("true", scanPathStyle(Map.of(key, "http://127.0.0.1:9000")), key);
+        }
+        Assertions.assertEquals("true", scanPathStyle(
+                Map.of("s3.endpoint", "http://127.0.0.1:9000", "s3.path-style-access", "false")));
+    }
+
+    @Test
+    public void testPathStyleFollowsTheEndpointThatTheRustSdkPicks() {
+        Assertions.assertEquals("false", scanPathStyle(
+                Map.of("s3.endpoint", "http://minio:9000", "fs.s3a.endpoint", "http://127.0.0.1:9000")));
+        Assertions.assertEquals("false", scanPathStyle(
+                Map.of("s3.endpoint", "", "fs.s3a.endpoint", "http://127.0.0.1:9000")));
+    }
+
+    private static String scanPathStyle(Map<String, String> options) {
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), new Path("s3://bucket/t"),
+                new TableSchema(0, Collections.singletonList(DataTypes.FIELD(0, "id", DataTypes.INT())), 0,
+                        Collections.emptyList(), Collections.emptyList(), Collections.emptyMap(), null));
+        Map<String, String> storage = new HashMap<>(options);
+        storage.put("use_path_style", "false");
+        return PaimonTableDescriptor.describeForScan(table, "db", "t", storage)
+                .getStorageOptions().get("s3.path-style-access");
     }
 
     @Test
