@@ -2152,9 +2152,6 @@ public class Env {
 
     // start threads that should run on all FE
     protected void startNonMasterDaemonThreads() {
-        tokenManager.start();
-        // start load manager thread
-        loadManager.start();
         tabletStatMgr.start();
 
         // load and export job label cleaner thread
