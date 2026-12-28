@@ -20,6 +20,8 @@
 #include <arrow/array.h>
 #include <arrow/builder.h>
 #include <arrow/c/bridge.h>
+#include <arrow/compute/cast.h>
+#include <arrow/compute/exec.h>
 #include <arrow/extension_type.h>
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
@@ -52,6 +54,12 @@ RuntimeProfile::Counter* add_lance_counter(RuntimeProfile* profile, const char* 
 }
 
 namespace {
+
+bool needs_decimal128(const arrow::DataType& type) {
+    return type.id() == arrow::Type::DECIMAL256 &&
+           static_cast<const arrow::Decimal256Type&>(type).precision() <=
+                   arrow::Decimal128Type::kMaxPrecision;
+}
 
 constexpr std::string_view ARROW_EXTENSION_NAME = "ARROW:extension:name";
 constexpr std::string_view ARROW_JSON_EXTENSION = "arrow.json";
@@ -508,8 +516,9 @@ Status LanceArrowArrayNormalizer::create(const std::shared_ptr<arrow::Field>& fi
     result._storage_type = std::move(storage_type);
     result._unwrap_registered_extension = field->type()->id() == arrow::Type::EXTENSION;
     result._convert_bfloat16 = extension_kind == LanceExtensionKind::BFLOAT16;
-    result._requires_special_handling =
-            result._unwrap_registered_extension || result._convert_bfloat16;
+    result._requires_special_handling = result._unwrap_registered_extension ||
+                                        result._convert_bfloat16 ||
+                                        needs_decimal128(*result._storage_type);
     result._child_normalizers.reserve(result._storage_type->num_fields());
     for (const auto& child_field : result._storage_type->fields()) {
         LanceArrowArrayNormalizer child_normalizer;
@@ -543,7 +552,6 @@ Status LanceArrowArrayNormalizer::normalize_for_doris(
         }
         storage_array = extension_array->storage();
     }
-    // Extension and BFloat16 arrays are first converted to their physical storage representation.
     if (storage_array->type_id() != _storage_type->id()) {
         return Status::InvalidArgument(
                 "Lance field '{}' storage type {} does not match array type {}", _field_name,
@@ -552,8 +560,28 @@ Status LanceArrowArrayNormalizer::normalize_for_doris(
     if (_convert_bfloat16) {
         return convert_bfloat16_array(storage_array, memory_pool, normalized);
     }
+    if (needs_decimal128(*_storage_type)) {
+        // Doris chooses decimal storage width from precision. Its narrow decimal SerDes
+        // consume Arrow Decimal128 even when Lance stores the value in Decimal256.
+        const auto& decimal = static_cast<const arrow::Decimal256Type&>(*_storage_type);
+        const auto target_type = arrow::decimal128(decimal.precision(), decimal.scale());
+        const auto validation = storage_array->Validate();
+        if (!validation.ok()) {
+            return Status::InvalidArgument("invalid Lance decimal array for field '{}': {}",
+                                           _field_name, validation.message());
+        }
+        arrow::compute::ExecContext context(memory_pool);
+        auto casted = arrow::compute::Cast(*storage_array, target_type,
+                                           arrow::compute::CastOptions::Safe(), &context);
+        if (!casted.ok()) {
+            return Status::InvalidArgument("normalize Lance decimal field '{}' to {} failed: {}",
+                                           _field_name, target_type->ToString(),
+                                           casted.status().message());
+        }
+        return compact_lance_array_if_needed(*casted, memory_pool, normalized);
+    }
 
-    // Normalize extension children before compacting the parent. Arrow cannot create a builder
+    // Normalize special children before compacting the parent. Arrow cannot create a builder
     // for list/struct types whose child is still an ExtensionType (Arrow 24 returns
     // NotImplemented), while the rebuilt physical type can be compacted normally.
     const auto& child_data = storage_array->data()->child_data;
