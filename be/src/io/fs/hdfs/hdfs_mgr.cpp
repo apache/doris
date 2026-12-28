@@ -136,14 +136,11 @@ Status HdfsMgr::get_or_create_fs(const THdfsParams& hdfs_params, const std::stri
 #endif
     uint64_t hash_code = _hdfs_hash_code(hdfs_params, fs_name);
 
-    // First check without lock
+    // All readers share this mutex, so avoid per-file logging on cache hits.
     {
         std::lock_guard<std::mutex> lock(_mutex);
         auto it = _fs_handlers.find(hash_code);
         if (it != _fs_handlers.end()) {
-            LOG(INFO) << "Reuse existing HDFS handler, hash_code=" << hash_code
-                      << ", is_kerberos=" << it->second->is_kerberos_auth
-                      << ", principal=" << it->second->principal << ", fs_name=" << fs_name;
             it->second->update_access_time();
             *fs_handler = it->second;
             return Status::OK();
