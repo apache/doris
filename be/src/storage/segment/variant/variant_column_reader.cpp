@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_jsonb.h"
+#include "cpp/sync_point.h"
 #include "exec/common/variant_util.h"
 #include "io/fs/file_reader.h"
 #include "runtime/descriptors.h"
@@ -1442,7 +1443,11 @@ Status VariantColumnReader::init(const ColumnReaderOptions& opts, ColumnMetaAcce
             footer->version() >= SEGMENT_FOOTER_VERSION_V3_EXT_COL_META &&
             self_column_pb.variant_statistics().has_has_nested_group() &&
             !_statistics->has_nested_group;
-    if (_can_use_nested_group_read_path() && !skip_nested_group_scan) {
+    bool nested_group_discovery_enabled = _can_use_nested_group_read_path();
+    TEST_SYNC_POINT_CALLBACK("VariantColumnReader::init:nested_group_discovery_enabled",
+                             &nested_group_discovery_enabled);
+    if (nested_group_discovery_enabled && !skip_nested_group_scan) {
+        TEST_SYNC_POINT("VariantColumnReader::init:discover_nested_groups");
         RETURN_IF_ERROR(_nested_group_read_provider->init_readers(opts, footer, file_reader,
                                                                   accessor, _root_unique_id,
                                                                   num_rows, _nested_group_readers));
