@@ -144,6 +144,49 @@ class DeltaLakeVacuumTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void retainsInferredCdfInputsByCommitTimeEvenWhenTheTombstoneExpired() throws Exception {
+        long now = System.currentTimeMillis();
+        long old = now - TimeUnit.DAYS.toMillis(12);
+        long prepared = now - TimeUnit.DAYS.toMillis(8);
+        long committed = now - TimeUnit.DAYS.toMillis(6);
+        setupTable(DATA, DataLayoutSpec.noDataLayout(), Map.of("delta.enableChangeDataFeed", "true",
+                "delta.enableDeletionVectors", "true"), old);
+        Path data = touch("source.parquet", "old-data", old);
+        Path vector = touch("source.bin", "old-vector", old);
+        var dv = Map.of("storageType", "p", "pathOrInlineDv", vector.toUri().toASCIIString(),
+                "offset", 1, "sizeInBytes", 8, "cardinality", 1);
+        var add = addEntry("source.parquet", Files.size(data), old);
+        add.put("deletionVector", dv);
+        var firstRemove = removeEntry("source.parquet", Files.size(data), old + 2);
+        firstRemove.put("deletionVector", dv);
+        // A prior removal makes both paths LITE candidates even while v4 is retained.
+        log(1, Map.of("add", add));
+        log(2, Map.of("remove", firstRemove));
+        log(3, Map.of("add", add));
+        for (int v = 1; v <= 3; v++) {
+            Files.setLastModifiedTime(version(v), FileTime.fromMillis(old + v));
+        }
+        var remove = removeEntry("source.parquet", Files.size(data), prepared);
+        remove.put("deletionVector", dv);
+        log(4, Map.of("commitInfo", Map.of("operation", "RESTORE", "timestamp", committed)),
+                Map.of("remove", remove));
+        Files.setLastModifiedTime(version(4), FileTime.fromMillis(committed));
+
+        for (String mode : List.of("LITE", "FULL")) {
+            Assertions.assertTrue(vacuum(Map.of("mode", mode, "dry_run", "true")).getRows().isEmpty());
+            Assertions.assertEquals("0", vacuum(Map.of("mode", mode)).getRows().get(0).get(1));
+        }
+        Assertions.assertTrue(Files.exists(data));
+        Assertions.assertTrue(Files.exists(vector));
+
+        // Once the same commit falls outside the window, its inferred CDF inputs can be reclaimed.
+        Files.setLastModifiedTime(version(4), FileTime.fromMillis(prepared));
+        Assertions.assertEquals("2", vacuum(Map.of()).getRows().get(0).get(1));
+        Assertions.assertFalse(Files.exists(data));
+        Assertions.assertFalse(Files.exists(vector));
+    }
+
+    @Test
     void protectsSharedDeletionVectorContainerUntilAllFramesExpire() throws Exception {
         long now = System.currentTimeMillis();
         long expiredTs = now - TimeUnit.DAYS.toMillis(14);

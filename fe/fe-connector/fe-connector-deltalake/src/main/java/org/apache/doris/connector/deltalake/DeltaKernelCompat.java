@@ -178,9 +178,6 @@ final class DeltaKernelCompat {
             .add("deletionVector", DeletionVectorDescriptor.READ_SCHEMA);
     private static final StructType REFERENCES = new StructType().add("add", FILE_REFERENCE)
             .add("remove", FILE_REFERENCE).add("cdc", new StructType().add("path", StringType.STRING));
-    private static final StructType VACUUM_REMOVE = FILE_REFERENCE.add("deletionTimestamp", LongType.LONG);
-    private static final StructType VACUUM_REFERENCES = new StructType().add("add", FILE_REFERENCE)
-            .add("remove", VACUUM_REMOVE).add("cdc", new StructType().add("path", StringType.STRING));
     private static final StructType LITE_VACUUM_REFERENCES = new StructType().add("remove", FILE_REFERENCE)
             .add("cdc", new StructType().add("path", StringType.STRING));
     private static final StructType VACUUM_CDC_REFERENCES = new StructType()
@@ -2660,70 +2657,33 @@ final class DeltaKernelCompat {
             if (retainedStart > 0) {
                 latestOutside = OptionalLong.of(log.versionAt(retainedStart - 1));
             }
+            // A remove can be prepared before the cutoff but committed after it. Inferred CDF
+            // reads the removed file and DV by commit version, even when its tombstone has expired.
             for (int i = retainedStart; i < log.size(); i++) {
-                readVacuumCommitReferences(engine, tablePath, log.fileAt(i), cutoffMillis, false,
-                        actionPaths, diskVectors);
+                readVacuumCommitReferences(engine, tablePath, log.fileAt(i), REFERENCES, actionPaths, diskVectors);
             }
             // Always protect CDC files produced by the latest commit even when retain_hours = 0
             // puts cutoffMillis past latest's commit timestamp, without shielding expired tombstones.
             if (log.size() > 0 && retainedStart >= log.size()) {
-                readVacuumCommitCdcReferences(engine, log.fileAt(log.size() - 1), actionPaths);
+                readVacuumCommitReferences(engine, tablePath, log.fileAt(log.size() - 1),
+                        VACUUM_CDC_REFERENCES, actionPaths, diskVectors);
             }
         }
         for (FileStatus staged : extraStagedLogFiles) {
-            readVacuumCommitReferences(engine, tablePath, staged, cutoffMillis, true, actionPaths, diskVectors);
+            readVacuumCommitReferences(engine, tablePath, staged, REFERENCES, actionPaths, diskVectors);
         }
         return new VacuumReferences(actionPaths, diskVectors, latestOutside, earliestOpt);
     }
 
-    private static void readVacuumCommitCdcReferences(Engine engine, FileStatus logFile, Set<String> actionPaths)
-            throws IOException {
-        try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler()
-                .readJsonFiles(singleLogFile(logFile), VACUUM_CDC_REFERENCES, Optional.empty())) {
-            while (batches.hasNext()) {
-                try (CloseableIterator<Row> rows = batches.next().getRows()) {
-                    while (rows.hasNext()) {
-                        Row row = rows.next();
-                        if (!row.isNullAt(0)) {
-                            Row cdc = row.getStruct(0);
-                            if (!cdc.isNullAt(0)) {
-                                actionPaths.add(cdc.getString(0));
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     private static void readVacuumCommitReferences(Engine engine, String tablePath, FileStatus logFile,
-            long cutoffMillis, boolean protectAllRemovals, Set<String> actionPaths, Set<String> diskVectors)
-            throws IOException {
-        try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler()
-                .readJsonFiles(singleLogFile(logFile), VACUUM_REFERENCES, Optional.empty())) {
-            while (batches.hasNext()) {
-                try (CloseableIterator<Row> rows = batches.next().getRows()) {
-                    while (rows.hasNext()) {
-                        Row row = rows.next();
-                        if (!row.isNullAt(0)) {
-                            recordVacuumFileAction(tablePath, row.getStruct(0), actionPaths, diskVectors);
-                        }
-                        if (!row.isNullAt(1)) {
-                            Row rem = row.getStruct(1);
-                            if (protectAllRemovals || rem.isNullAt(2) || rem.getLong(2) >= cutoffMillis) {
-                                recordVacuumFileAction(tablePath, rem, actionPaths, diskVectors);
-                            }
-                        }
-                        if (!row.isNullAt(2)) {
-                            Row cdc = row.getStruct(2);
-                            if (!cdc.isNullAt(0)) {
-                                actionPaths.add(cdc.getString(0));
-                            }
-                        }
-                    }
+            StructType projection, Set<String> actionPaths, Set<String> diskVectors) throws IOException {
+        DeltaLakeCdfRange.readActions(engine, logFile, projection, row -> {
+            for (int i = 0; i < projection.length(); i++) {
+                if (!row.isNullAt(i)) {
+                    recordVacuumFileAction(tablePath, row.getStruct(i), actionPaths, diskVectors);
                 }
             }
-        }
+        });
     }
 
     static void collectLiteVacuumCandidates(DeltaLakeRuntime runtime, DeltaLakeTableHandle table,
@@ -2742,26 +2702,8 @@ final class DeltaKernelCompat {
                     + endVersion + " are incomplete; run VACUUM with \"mode\" = \"FULL\"");
         }
         for (FileStatus file : files) {
-            try (CloseableIterator<ColumnarBatch> batches = engine.getJsonHandler()
-                    .readJsonFiles(singleLogFile(file), LITE_VACUUM_REFERENCES, Optional.empty())) {
-                while (batches.hasNext()) {
-                    try (CloseableIterator<Row> rows = batches.next().getRows()) {
-                        while (rows.hasNext()) {
-                            Row row = rows.next();
-                            if (!row.isNullAt(0)) {
-                                recordVacuumFileAction(tablePath, row.getStruct(0),
-                                        candidateActionPaths, candidateDiskVectors);
-                            }
-                            if (!row.isNullAt(1)) {
-                                Row cdc = row.getStruct(1);
-                                if (!cdc.isNullAt(0)) {
-                                    candidateActionPaths.add(cdc.getString(0));
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            readVacuumCommitReferences(engine, tablePath, file, LITE_VACUUM_REFERENCES,
+                    candidateActionPaths, candidateDiskVectors);
         }
     }
 
