@@ -74,13 +74,13 @@ bool is_identity_numeric(const ParquetDecodeContext& context, PrimitiveType targ
            (target == TYPE_DOUBLE && context.physical_type == ParquetPhysicalType::DOUBLE);
 }
 
-template <typename T>
-bool release_vector_if_oversized(std::vector<T>* values, size_t max_retained_bytes) {
+template <typename T, typename Alloc>
+bool release_vector_if_oversized(std::vector<T, Alloc>* values, size_t max_retained_bytes) {
     DORIS_CHECK(values != nullptr);
     if (values->capacity() * sizeof(T) <= max_retained_bytes) {
         return false;
     }
-    std::vector<T>().swap(*values);
+    std::vector<T, Alloc>(values->get_allocator()).swap(*values);
     return true;
 }
 

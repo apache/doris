@@ -23,9 +23,33 @@
 
 #include "format_v2/parquet/selection_mask_compaction.h"
 #include "format_v2/parquet/selection_vector.h"
+#include "runtime/thread_context.h"
 
 namespace doris::format::parquet {
 namespace {
+
+TEST(ParquetSelectionCompactionTest, ChargesExpandedSelectionToQuery) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-selection");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto charged = [&] {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        return tracker->consumption();
+    };
+    const auto before = charged();
+    for (int64_t rows : {8192, 65535}) {
+        SelectionVector selection(rows);
+        ASSERT_EQ(charged(), before);
+        ASSERT_EQ(selection.append_mask(0, 0, 1ULL << 13), 1);
+        EXPECT_EQ(charged() - before, 2 * rows);
+        const uint8_t* filter = nullptr;
+        ASSERT_TRUE(selection.materialize_filter(1, rows, &filter).ok());
+        ASSERT_NE(filter, nullptr);
+        ASSERT_EQ(filter[13], 1);
+        EXPECT_EQ(charged() - before, 3 * rows);
+    }
+    EXPECT_EQ(charged(), before);
+}
 
 TEST(ParquetSelectionCompactionTest, ImplicitRowsAndVectorTail) {
     for (size_t count : {0, 1, 31, 32, 33, 63, 64, 65, 4097, 65535}) {
@@ -68,6 +92,33 @@ TEST(ParquetSelectionCompactionTest, InPlaceCascadeInvalidatesMaterializedMask) 
     for (size_t i = 0; i < rows; ++i) {
         ASSERT_EQ(materialized[i], i == 6 || (i >= 64 && i % 2 == 0)) << i;
     }
+}
+
+TEST(ParquetSelectionCompactionTest, PackedWordsKeepOnlySetRowsAcrossBatchResets) {
+    SelectionVector selection(205);
+    auto kept = selection.append_mask(0, 0, UINT64_MAX);
+    EXPECT_EQ(kept, 64);
+    EXPECT_FALSE(selection.is_set());
+    kept = selection.append_mask(kept, 64, (uint64_t {1} << 63) | 2);
+    kept = selection.append_mask(kept, 128, UINT64_MAX);
+    kept = selection.append_mask(kept, 192, 0x1001);
+    ASSERT_EQ(kept, 132);
+    const uint8_t* filter = nullptr;
+    ASSERT_TRUE(selection.materialize_filter(kept, 205, &filter).ok());
+    ASSERT_NE(filter, nullptr);
+    for (int i = 0; i < 205; ++i) {
+        EXPECT_EQ(filter[i], i < 64 || i == 65 || (i >= 127 && i <= 192) || i == 204) << i;
+    }
+
+    selection.resize(205);
+    EXPECT_EQ(selection.append_mask(0, 0, 0), 0);
+    EXPECT_FALSE(selection.is_set());
+    kept = selection.append_mask(0, 64, 0x80);
+    ASSERT_EQ(kept, 1);
+    ASSERT_TRUE(selection.materialize_filter(kept, 205, &filter).ok());
+    ASSERT_NE(filter, nullptr);
+    EXPECT_EQ(filter[71], 1);
+    EXPECT_EQ(std::count(filter, filter + 205, 1), 1);
 }
 
 TEST(ParquetSelectionCompactionTest, DenseAndEmptySelections) {

@@ -26,6 +26,7 @@
 
 #include "common/status.h"
 #include "core/column/column_nullable.h"
+#include "core/custom_allocator.h"
 #include "core/data_type_serde/parquet_decode_source.h"
 
 namespace doris::format::parquet::native {
@@ -63,8 +64,8 @@ class ColumnSelectVector {
 public:
     enum DataReadType : uint8_t { CONTENT = 0, NULL_DATA, FILTERED_CONTENT, FILTERED_NULL };
 
-    Status init(const std::vector<uint16_t>& run_length_null_map, size_t num_values,
-                NullMap* null_map, FilterMap* filter_map, size_t filter_map_index,
+    Status init(std::span<const uint16_t> run_length_null_map, size_t num_values, NullMap* null_map,
+                FilterMap* filter_map, size_t filter_map_index,
                 const std::unordered_set<size_t>* skipped_indices = nullptr);
 
     Status init_nested(std::vector<level_t>* repetition_levels,
@@ -101,11 +102,11 @@ public:
 
         size_t run_length = 0;
         while (run_length == 0) {
-            if (_read_index == _run_length_null_map->size()) {
+            if (_read_index == _run_length_null_map.size()) {
                 return 0;
             }
             *data_read_type = _read_index % 2 == 0 ? CONTENT : NULL_DATA;
-            run_length = (*_run_length_null_map)[_read_index++];
+            run_length = _run_length_null_map[_read_index++];
         }
         return run_length;
     }
@@ -113,8 +114,8 @@ public:
 private:
     void reset(bool has_filter);
 
-    std::vector<DataReadType> _data_map;
-    const std::vector<uint16_t>* _run_length_null_map = nullptr;
+    DorisVector<DataReadType> _data_map;
+    std::span<const uint16_t> _run_length_null_map;
     bool _has_filter = false;
     size_t _num_values = 0;
     size_t _num_nulls = 0;
@@ -122,7 +123,7 @@ private:
     size_t _read_index = 0;
 };
 
-Status build_filtered_nullable_selection(const std::vector<uint16_t>& run_length_null_map,
+Status build_filtered_nullable_selection(std::span<const uint16_t> run_length_null_map,
                                          size_t num_values, size_t num_nulls,
                                          NullMap* output_null_map, FilterMap* filter_map,
                                          size_t filter_map_index, ParquetSelection* selection,

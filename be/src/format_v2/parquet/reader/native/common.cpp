@@ -85,7 +85,7 @@ bool should_use_fused_nullable_selection(size_t num_values, size_t num_nulls,
     return num_null_runs >= std::max(MIN_NULL_RUNS, num_values / MAX_AVERAGE_NULL_RUN);
 }
 
-Status build_filtered_nullable_selection(const std::vector<uint16_t>& run_length_null_map,
+Status build_filtered_nullable_selection(std::span<const uint16_t> run_length_null_map,
                                          size_t num_values, size_t num_nulls,
                                          NullMap* output_null_map, FilterMap* filter_map,
                                          size_t filter_map_index, ParquetSelection* selection,
@@ -236,7 +236,7 @@ Status FilterMap::generate_nested_filter_map(const std::vector<level_t>& rep_lev
     return Status::OK();
 }
 
-Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map, size_t num_values,
+Status ColumnSelectVector::init(std::span<const uint16_t> run_length_null_map, size_t num_values,
                                 NullMap* null_map, FilterMap* filter_map, size_t filter_map_index,
                                 const std::unordered_set<size_t>* skipped_indices) {
     _num_values = num_values;
@@ -332,7 +332,7 @@ Status ColumnSelectVector::init(const std::vector<uint16_t>& run_length_null_map
         }
     } else {
         _num_filtered = 0;
-        _run_length_null_map = &run_length_null_map;
+        _run_length_null_map = run_length_null_map;
         if (null_map != nullptr) {
             size_t null_map_index = null_map->size();
             null_map->resize(null_map_index + num_values);
@@ -471,7 +471,7 @@ size_t ColumnSelectVector::compact_non_null_indices(std::span<uint32_t> indices)
 
 void ColumnSelectVector::reset(bool has_filter) {
     _data_map.clear();
-    _run_length_null_map = nullptr;
+    _run_length_null_map = {};
     _has_filter = has_filter;
     _num_values = 0;
     _num_nulls = 0;
