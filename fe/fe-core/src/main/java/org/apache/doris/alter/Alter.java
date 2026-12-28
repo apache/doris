@@ -798,28 +798,11 @@ public class Alter {
                         new BaseTableInfo(origTable), "Base table replace changed IVM baseline");
                 Env.getCurrentEnv().getMtmvService().getRelationManager().markIvmBaselineRebuild(
                         new BaseTableInfo(olapNewTbl), "Base table replace changed IVM baseline");
-                // Hold MV write locks (in table-ID order) across replaceTableInternal and edit-log
-                // submission so no OP_ALTER_MTMV carrying the new name can be journaled ahead of
-                // OP_REPLACE_TABLE.
-                List<MTMV> lockedMtmvs = Lists.newArrayListWithCapacity(tableList.size());
-                for (Table t : tableList) {
-                    if (t instanceof MTMV) {
-                        MTMV mv = (MTMV) t;
-                        mv.writeMvLock();
-                        lockedMtmvs.add(mv);
-                    }
-                }
-                try {
-                    replaceTableInternal(db, origTable, olapNewTbl, swapTable, false, isForce);
-                    // write edit log
-                    ReplaceTableOperationLog log = new ReplaceTableOperationLog(db.getId(),
-                            origTable.getId(), oldTblName, olapNewTbl.getId(), newTblName, swapTable, isForce);
-                    Env.getCurrentEnv().getEditLog().logReplaceTable(log);
-                } finally {
-                    for (int i = lockedMtmvs.size() - 1; i >= 0; i--) {
-                        lockedMtmvs.get(i).writeMvUnlock();
-                    }
-                }
+                replaceTableInternal(db, origTable, olapNewTbl, swapTable, false, isForce);
+                // write edit log
+                ReplaceTableOperationLog log = new ReplaceTableOperationLog(db.getId(),
+                        origTable.getId(), oldTblName, olapNewTbl.getId(), newTblName, swapTable, isForce);
+                Env.getCurrentEnv().getEditLog().logReplaceTable(log);
                 LOG.info("finish replacing table {} with table {}, is swap: {}", oldTblName, newTblName, swapTable);
             } finally {
                 MetaLockUtils.writeUnlockTables(tableList);
@@ -905,15 +888,16 @@ public class Alter {
             Env.getCurrentEnv().getConstraintManager().dropAndRenameConstraints(origTableInfo, newTableInfo);
         }
 
+        // drop origin table and new table
+        db.unregisterTable(oldTblName);
+        db.unregisterTable(newTblName);
+        // rename new table name to origin table name and add it to database
+        newTbl.checkAndSetName(oldTblName, false);
+        db.registerTable(newTbl);
         if (swapTable) {
-            newTbl.checkAndSetName(oldTblName, false);
+            // rename origin table name to new table name and add it to database
             origTable.checkAndSetName(newTblName, false);
-            db.swapTables(origTable, oldTblName, newTbl, newTblName);
-        } else {
-            // drop origin table and rename new table to origin table name
-            db.unregisterTable(oldTblName);
-            newTbl.checkAndSetName(oldTblName, false);
-            db.renameTable(newTbl, newTblName, oldTblName);
+            db.registerTable(origTable);
         }
         // Advance revisions after the name mapping changes, retaining both original dependency identities.
         Env.getCurrentEnv().onTableChanged(origTable, oldTblName);

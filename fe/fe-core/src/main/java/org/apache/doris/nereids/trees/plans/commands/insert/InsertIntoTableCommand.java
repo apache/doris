@@ -289,17 +289,6 @@ public class InsertIntoTableCommand extends Command
         }
     }
 
-    private void validateExpectedTargetTable(TableIf targetTable) throws AnalysisException {
-        if (insertCtx.isPresent() && insertCtx.get() instanceof OlapInsertCommandContext) {
-            Optional<Long> expectedId = ((OlapInsertCommandContext) insertCtx.get()).getExpectedTargetTableId();
-            if (expectedId.isPresent() && targetTable.getId() != expectedId.get()) {
-                throw new AnalysisException("Insert target table mismatch, expectedId="
-                        + expectedId.get() + ", actual=" + targetTable.getName()
-                        + "(id=" + targetTable.getId() + ")");
-            }
-        }
-    }
-
     // may be overridden
     protected TableIf getTargetTableIf(
             ConnectContext ctx, List<String> qualifiedTargetTableName) {
@@ -340,7 +329,6 @@ public class InsertIntoTableCommand extends Command
             ctx.getStatementContext().getTables().remove(qualifiedTargetTableName);
             ctx.getStatementContext().getOneLevelTables().remove(qualifiedTargetTableName);
             TableIf targetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
-            validateExpectedTargetTable(targetTableIf);
             DatabaseIf<?> targetDatabase = getTargetDatabase(targetTableIf);
             // check auth
             if (needAuthCheck(targetTableIf) && !Env.getCurrentEnv().getAccessManager()
@@ -410,7 +398,6 @@ public class InsertIntoTableCommand extends Command
 
             // lock after plan and check does table's schema changed to ensure we lock table order by id.
             TableIf newestTargetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
-            validateExpectedTargetTable(newestTargetTableIf);
             try {
                 newestTargetTableIf.readLock();
                 try {

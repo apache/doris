@@ -5909,34 +5909,24 @@ public class Env {
                 }
 
                 if (table.isManagedTable()) {
-                    // If not checked first, execute rename,
+                    // If not checked first, execute db.unregisterTable first,
                     // and then check the name in setName, it cannot guarantee atomicity
                     ((OlapTable) table).checkAndSetName(newTableName, true);
                 }
 
-                // Hold the MV write lock across setName and edit-log submission so no OP_ALTER_MTMV
-                // carrying the new name can be journaled ahead of OP_RENAME_TABLE.
-                boolean isMtmv = table instanceof MTMV;
-                if (isMtmv) {
-                    ((MTMV) table).writeMvLock();
-                }
-                try {
-                    if (table.isManagedTable()) {
-                        // olap table should also check if any rollup has same name as "newTableName"
-                        ((OlapTable) table).checkAndSetName(newTableName, false);
-                    } else {
-                        table.setName(newTableName);
-                    }
+                db.unregisterTable(oldTableName);
 
-                    db.renameTable(table, oldTableName, newTableName);
-                    TableInfo tableInfo = TableInfo.createForTableRename(db.getId(), table.getId(), oldTableName,
-                            newTableName);
-                    editLog.logTableRename(tableInfo);
-                } finally {
-                    if (isMtmv) {
-                        ((MTMV) table).writeMvUnlock();
-                    }
+                if (table.isManagedTable()) {
+                    // olap table should also check if any rollup has same name as "newTableName"
+                    ((OlapTable) table).checkAndSetName(newTableName, false);
+                } else {
+                    table.setName(newTableName);
                 }
+
+                db.registerTable(table);
+                TableInfo tableInfo = TableInfo.createForTableRename(db.getId(), table.getId(), oldTableName,
+                        newTableName);
+                editLog.logTableRename(tableInfo);
                 constraintManager.renameTable(
                         TableNameInfoUtils.fromDb(db, oldTableName),
                         TableNameInfoUtils.fromDb(db, newTableName));
@@ -5968,8 +5958,9 @@ public class Env {
             table.writeLock();
             try {
                 String tableName = table.getName();
+                db.unregisterTable(tableName);
                 table.setName(newTableName);
-                db.renameTable(table, tableName, newTableName);
+                db.registerTable(table);
                 onTableChanged(table, tableName);
                 constraintManager.renameTable(
                         TableNameInfoUtils.fromDb(db, tableName),

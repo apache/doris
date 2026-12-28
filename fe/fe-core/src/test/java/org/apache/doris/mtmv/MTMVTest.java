@@ -1607,8 +1607,8 @@ public class MTMVTest {
         Assertions.assertFalse(renamedState.isDirty());
 
         // Chained rename (simulating REPLACE swap via temporary name) with unequal dirty epochs:
-        // mv_new -> mv_tmp -> mv_swapped must preserve both refreshEpoch and latestEpoch (staying dirty).
-        MTMVPartitionState dirtyState = new MTMVPartitionState(1L, 3L);
+        // mv_new -> mv_tmp -> mv_swapped must preserve both refreshEpoch and latestEpoch (isDirty() == true).
+        MTMVPartitionState dirtyState = new MTMVPartitionState(2L, 5L);
         mtmv.alterPartitionStates(Collections.singletonMap("mv_new", dirtyState));
         mtmv.setName("mv_tmp");
         mtmv.setName("mv_swapped");
@@ -1617,12 +1617,12 @@ public class MTMVTest {
         Assertions.assertFalse(mtmv.getPartitionStates().containsKey("mv_tmp"));
         MTMVPartitionState swappedState = mtmv.getPartitionStates().get("mv_swapped");
         Assertions.assertNotNull(swappedState);
-        Assertions.assertEquals(1L, swappedState.getRefreshEpoch());
-        Assertions.assertEquals(3L, swappedState.getLatestEpoch());
+        Assertions.assertEquals(2L, swappedState.getRefreshEpoch());
+        Assertions.assertEquals(5L, swappedState.getLatestEpoch());
         Assertions.assertTrue(swappedState.isDirty());
 
-        // Partitioned MTMV (real RANGE type) with a partition named the same as the old MV must leave
-        // partitionStates unchanged on setName().
+        // Partitioned MTMV must leave partitionStates unchanged on setName() even when a partition
+        // happens to share the old MV name.
         MTMV partitionedMtmv = buildSerializableMTMV();
         partitionedMtmv.getIvmInfo().setEnableIvm(true);
         Deencapsulation.setField(partitionedMtmv, "name", "part_mv_old");
@@ -1635,31 +1635,6 @@ public class MTMVTest {
         Assertions.assertEquals(1, partitionedMtmv.getPartitionStates().size());
         Assertions.assertTrue(partitionedMtmv.getPartitionStates().containsKey("part_mv_old"));
         Assertions.assertFalse(partitionedMtmv.getPartitionStates().containsKey("part_mv_new"));
-    }
-
-    @Test
-    public void testMarkAllPartitionsForRebuildTracksRenamedUnpartitionedKey() {
-        MTMV mtmv = buildSerializableMTMV();
-        mtmv.getIvmInfo().setEnableIvm(true);
-        Deencapsulation.setField(mtmv, "name", "mv_old");
-        Map<String, Long> indexNameToId = Deencapsulation.getField(mtmv, "indexNameToId");
-        indexNameToId.put("mv_old", 10L);
-        Deencapsulation.setField(mtmv, "partitionInfo", new SinglePartitionInfo());
-        mtmv.alterPartitionStates(Collections.singletonMap("mv_old", new MTMVPartitionState(1L, 1L)));
-
-        // Rename moves the state to mv_new; markAllPartitionsForRebuild() marks the live key without
-        // relying on a caller-supplied stale partition name.
-        mtmv.setName("mv_new");
-        List<AlterMTMV> journaled = Lists.newArrayList();
-        withMockedEditLog(journaled, mtmv::markAllPartitionsForRebuild);
-
-        MTMVPartitionState marked = mtmv.getPartitionStates().get("mv_new");
-        Assertions.assertNotNull(marked);
-        Assertions.assertEquals(1L, marked.getRefreshEpoch());
-        Assertions.assertEquals(2L, marked.getLatestEpoch());
-        Assertions.assertTrue(marked.isDirty());
-        Assertions.assertEquals(1, journaled.size());
-        Assertions.assertEquals("mv_new", journaled.get(0).getMvName().getTbl());
     }
 
     /** Runs {@code action} against a mocked edit log and collects the payloads it journals. */

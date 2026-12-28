@@ -27,7 +27,6 @@ import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.exception.JobException;
@@ -146,17 +145,13 @@ public class MTMVRelationManager implements MTMVHookService {
             Map<String, Long> changedPartitions, String reason) {
         TableNameInfo baseTableName = new TableNameInfo(baseTableInfo.getCtlName(),
                 baseTableInfo.getDbName(), baseTableInfo.getTableName());
-        Set<Long> visitedMtmvIds = Sets.newHashSet();
         for (BaseTableInfo mtmvInfo : getMtmvsByBaseTableOneLevelAndFromView(baseTableInfo)) {
             MTMV mtmv;
             try {
-                mtmv = resolveMTMVForInvalidation(mtmvInfo);
-            } catch (UserException e) {
+                mtmv = MTMVUtil.getMTMV(mtmvInfo);
+            } catch (AnalysisException e) {
                 LOG.warn("Skip IVM baseline barrier because dependent MTMV is missing, "
                         + "baseTable={}, mtmv={}, reason={}", baseTableInfo, mtmvInfo, reason, e);
-                continue;
-            }
-            if (!visitedMtmvIds.add(mtmv.getId())) {
                 continue;
             }
             if (!mtmv.isIvm()) {
@@ -184,19 +179,6 @@ public class MTMVRelationManager implements MTMVHookService {
                 LOG.info("No MV partition reads the changed base partitions, nothing to invalidate. "
                         + "baseTable={}, mtmv={}, reason={}", baseTableInfo, mtmvInfo, reason);
             }
-        }
-    }
-
-    private MTMV resolveMTMVForInvalidation(BaseTableInfo mtmvInfo) throws UserException {
-        try {
-            return MTMVUtil.getMTMV(mtmvInfo);
-        } catch (AnalysisException e) {
-            // During a concurrent MV rename/replace, the old name may have been removed from
-            // nameToTable while the MV remains registered under its stable ID in idToTable.
-            if (mtmvInfo.isInternalTable() && mtmvInfo.getTableId() > 0) {
-                return MTMVUtil.getMTMV(mtmvInfo.getDbId(), mtmvInfo.getTableId());
-            }
-            throw e;
         }
     }
 
@@ -298,7 +280,7 @@ public class MTMVRelationManager implements MTMVHookService {
                 relation.getBaseTablesOneLevelAndFromView(), mtmvInfo);
     }
 
-    public void addMTMV(MTMVRelation relation, BaseTableInfo mtmvInfo) {
+    private void addMTMV(MTMVRelation relation, BaseTableInfo mtmvInfo) {
         if (relation == null) {
             return;
         }
@@ -334,7 +316,7 @@ public class MTMVRelationManager implements MTMVHookService {
         }
     }
 
-    public void removeMTMV(BaseTableInfo mtmvInfo) {
+    private void removeMTMV(BaseTableInfo mtmvInfo) {
         for (Set<BaseTableInfo> sets : tableMTMVs.values()) {
             sets.remove(mtmvInfo);
         }
