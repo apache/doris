@@ -481,14 +481,23 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     // one scanner reads the whole segment.
     def readLeaf = "SET_VAR(inverted_index_skip_threshold = 0, enable_inverted_index_query_cache = false, " +
             "enable_condition_cache = false, enable_sql_cache = false, enable_parallel_scan = false)"
+    // Runs a query that fails unless the index alone filters this many rows.
+    def withFilteredRows = { int rows, Closure query ->
+        try {
+            GetDebugPoint().enableDebugPointForAllBEs("segment_iterator.inverted_index.filtered_rows", [filtered_rows: rows])
+            query()
+        } finally {
+            GetDebugPoint().disableDebugPointForAllBEs("segment_iterator.inverted_index.filtered_rows")
+        }
+    }
 
     // The debug point flips a bit in the leaf after it is read, which turns row 5 of `score = 100` into
     // row 7. The predicate is then evaluated row by row, and SEARCH, which needs the index, fails.
+    def scoreIs100 = "SELECT /*+ ${readLeaf} */ id FROM test_storage_format_snii_bkd WHERE score = 100 ORDER BY id"
+    withFilteredRows(6) { order_qt_bkd_intact_leaf scoreIs100 }
     try {
         GetDebugPoint().enableDebugPointForAllBEs("BkdReader::read_leaves.flip_bit", [offset: 31])
-        order_qt_bkd_damaged_leaf """
-            SELECT /*+ ${readLeaf} */ id FROM test_storage_format_snii_bkd WHERE score = 100 ORDER BY id
-        """
+        withFilteredRows(0) { order_qt_bkd_damaged_leaf scoreIs100 }
         test {
             sql """
                 SELECT /*+ ${readLeaf} */ id FROM test_storage_format_snii_bkd WHERE SEARCH('score:100')
@@ -539,14 +548,11 @@ suite("test_storage_format_snii", "p0, nonConcurrent") {
     """
     // The index alone filters the 4 rows without a 30. Row 6, the last one, is a hit although the
     // index holds more elements than the segment has rows.
-    try {
-        GetDebugPoint().enableDebugPointForAllBEs("segment_iterator.inverted_index.filtered_rows", [filtered_rows: 4])
+    withFilteredRows(4) {
         order_qt_array_index_contains_30 """
             SELECT /*+ ${readLeaf} */ id FROM test_storage_format_snii_array_bkd
             WHERE array_contains(scores, 30) ORDER BY id
         """
-    } finally {
-        GetDebugPoint().disableDebugPointForAllBEs("segment_iterator.inverted_index.filtered_rows")
     }
     // Absent from every row.
     order_qt_array_contains_absent """
