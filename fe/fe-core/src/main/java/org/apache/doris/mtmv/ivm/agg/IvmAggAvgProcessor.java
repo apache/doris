@@ -51,6 +51,11 @@ class IvmAggAvgProcessor extends IvmAggSumLikeProcessor {
     }
 
     @Override
+    protected Expression sumStateInput(Expression argument) {
+        return Avg.getSumArgument(argument);
+    }
+
+    @Override
     boolean visibleColumnHoldsValueState(IvmAggTarget target) {
         // AVG is derived from the hidden SUM/COUNT states; the visible AVG value is not merged.
         return false;

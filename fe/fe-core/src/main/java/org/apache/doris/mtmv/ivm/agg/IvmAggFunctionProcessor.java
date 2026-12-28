@@ -206,6 +206,10 @@ public abstract class IvmAggFunctionProcessor {
         return ImmutableList.of(function.child(0));
     }
 
+    protected Expression sumStateInput(Expression argument) {
+        return argument;
+    }
+
     /**
      * Aggregate function used to materialize one hidden aggregate state during normalize.
      *
@@ -216,7 +220,7 @@ public abstract class IvmAggFunctionProcessor {
             long minMaxTopK) {
         return switch (stateKey) {
             case COUNT -> new Count(function.child(0));
-            case SUM -> new Sum(function.child(0));
+            case SUM -> new Sum(sumStateInput(function.child(0)));
             case BITMAP_UNION -> new BitmapUnion(function.child(0));
             case MIN_TOPK -> new MinTopK(function.child(0), new BigIntLiteral(minMaxTopK));
             case MAX_TOPK -> new MaxTopK(function.child(0), new BigIntLiteral(minMaxTopK));

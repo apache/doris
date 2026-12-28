@@ -19,23 +19,33 @@ package org.apache.doris.mtmv.ivm.agg;
 
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Truncate;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.types.BigIntType;
+import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.DecimalV3Type;
 import org.apache.doris.nereids.types.DoubleType;
+import org.apache.doris.nereids.types.FloatType;
+import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.LargeIntType;
+import org.apache.doris.nereids.types.SmallIntType;
+import org.apache.doris.nereids.types.TinyIntType;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -65,6 +75,30 @@ class IvmAggAvgProcessorTest extends IvmAggProcessorTestBase {
         Assertions.assertTrue(finalByName.get("avg_v").anyMatch(node -> node instanceof If));
         Assertions.assertTrue(finalByName.get("__ivm_sum") instanceof Add);
         Assertions.assertTrue(finalByName.get("__ivm_count").anyMatch(node -> node instanceof AssertTrue));
+    }
+
+    @Test
+    void testAvgSumStateAndDeltaTypes() {
+        assertAvgSumTypes(TinyIntType.INSTANCE, BigIntType.INSTANCE);
+        assertAvgSumTypes(SmallIntType.INSTANCE, BigIntType.INSTANCE);
+        assertAvgSumTypes(IntegerType.INSTANCE, BigIntType.INSTANCE);
+        assertAvgSumTypes(BigIntType.INSTANCE, LargeIntType.INSTANCE);
+        assertAvgSumTypes(LargeIntType.INSTANCE, LargeIntType.INSTANCE);
+        assertAvgSumTypes(FloatType.INSTANCE, DoubleType.INSTANCE);
+        assertAvgSumTypes(DoubleType.INSTANCE, DoubleType.INSTANCE);
+        assertAvgSumTypes(DecimalV3Type.createDecimalV3Type(18, 2), DecimalV3Type.createDecimalV3Type(38, 2));
+    }
+
+    private void assertAvgSumTypes(DataType inputType, DataType sumType) {
+        Slot input = slot("n", inputType);
+        Avg avg = new Avg(input);
+        IvmAggAvgProcessor processor = new IvmAggAvgProcessor();
+        IvmAggTarget target = processor.buildTargetSpec(0, avg, new Alias(avg, "avg_n"), new HashMap<>(),
+                new ArrayList<>(), new ArrayList<>(), IvmUtil.DEFAULT_MINMAX_TOP_K).toPlaceholderTarget();
+        Assertions.assertEquals(sumType, target.getHiddenStateSlot(IvmAggStateKey.SUM).getDataType());
+        List<NamedExpression> outputs = deltaOutputs(processor, target);
+        Assertions.assertEquals(sumType, outputs.get(0).getDataType());
+        Assertions.assertEquals(BigIntType.INSTANCE, outputs.get(1).getDataType());
     }
 
     @Test
