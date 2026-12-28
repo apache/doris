@@ -80,13 +80,16 @@ suite("test_gram_stop_gram", "p0") {
                    'disable_auto_compaction'='true')"""
     }
 
-    // Index bytes of the rows that queries see. The size in information_schema.tables is refreshed
-    // only once a minute, so it can miss the last loads.
+    // Index bytes of the rows that queries see, all of which must be indexed. The size in
+    // information_schema.tables is refreshed only once a minute, so it can miss the last loads.
     def dbName = context.config.getDbNameByFile(context.file)
-    def indexBytes = { String table ->
-        def usage = sql """SELECT SUM(total_bytes)
-                           FROM index_disk_usage("database" = "${dbName}", "table" = "${table}")"""
-        def bytes = (usage[0][0] ?: 0) as long
+    def indexBytes = { String table, int segments ->
+        def usage = """index_disk_usage("database" = "${dbName}", "table" = "${table}")"""
+        def indexed = sql """SELECT SUM(segment_count), SUM(row_count) FROM ${usage}
+                             WHERE index_name = 'idx_msg' AND structure = 'TERM'"""
+        assertEquals("[[${segments}, ${rows}]]".toString(), indexed.toString(),
+                "segments and rows that the index of ${table} covers")
+        def bytes = (sql("SELECT SUM(total_bytes) FROM ${usage}")[0][0] ?: 0) as long
         assertTrue(bytes > 0, "index_disk_usage reports no index bytes for ${table}")
         return bytes
     }
@@ -137,8 +140,8 @@ suite("test_gram_stop_gram", "p0") {
         // the five-segment one. Had nothing been dropped it would be about 0.9 -- the only
         // difference left would be four fewer per-segment dictionaries -- so a factor of two
         // separates the two outcomes with margin on both sides.
-        def droppedBytes = indexBytes(oneSegment)
-        def keptBytes = indexBytes(fiveSegments)
+        def droppedBytes = indexBytes(oneSegment, 1)
+        def keptBytes = indexBytes(fiveSegments, 5)
         logger.info("index bytes: one segment ${droppedBytes}, five segments ${keptBytes}")
         assertTrue(droppedBytes * 2 < keptBytes,
                 "the single-segment index (${droppedBytes} bytes) should be far smaller than " +
