@@ -65,6 +65,15 @@ request. The input still uses path/position/body; line and side are derived
 from the authoritative local pr.diff before any write. A summary-only review
 keeps the direct REST submission path.
 
+The publisher adds a PR-wide number after each new finding's priority, for
+example `[P1] [C3] Fix the estimate`. Submit the plain `[P1] Fix the estimate`
+as before. Numbering starts at C1 and continues across commits in submission
+order. Replies, confirmed blockers and older unnumbered reviews take no numbers.
+The line immediately above the completion marker (for example, `Added inline
+comments C3–C5.`) records the range. The next review uses the highest published
+number in the bot's review summaries. Readback uses the original review's range
+to verify its numbered comments even after a later review.
+
 The invocation marker, frozen head/base guards, exclusive review-submission.json
 intent and complete final readback remain required. A pending review, partial
 comment set or local journal never proves delivery. No write is automatically

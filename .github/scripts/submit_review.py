@@ -40,7 +40,8 @@ API_ERRORS_FILE = "review-api-errors.jsonl"
 DRAFT_FILE = "review-draft.json"
 RUN_FILE = "review-run.json"
 RESULT_FILE = "review-result.json"
-PRIORITY = re.compile(r"^\[P([0-3])\]\s+\S")
+PRIORITY = re.compile(r"^\[P([0-3])\](?=\s+\S)")
+COMMENT_RANGE = re.compile(r"\n\nAdded inline comments? C([1-9][0-9]*)(?:–C([1-9][0-9]*))?\.\Z")
 
 
 def write_json(path, value):
@@ -169,7 +170,28 @@ def check_target(run, remaining):
     return root
 
 
-def review_payload(submission, run, root, remaining):
+def first_comment_number(reviews, token):
+    # Count only ranges published by this helper, across all heads of the PR.
+    # The review list is already paginated for duplicate detection.
+    review_authors = ("github-actions[bot]", os.getenv("DORIS_REVIEW_APP_BOT", ""))
+    last = 0
+    for review in reviews:
+        if review.get("user", {}).get("login") not in review_authors:
+            continue
+        summary, marker, suffix = (review.get("body") or "").rpartition("\n\n<!-- code-review-completion:")
+        if not marker:
+            continue
+        numbers = COMMENT_RANGE.search(summary)
+        if suffix.startswith(f"{token}:"):
+            # Rebuild this invocation's payload even after later reviews. Reviews
+            # delivered before numbering must still verify with the old digest.
+            return int(numbers[1]) if numbers else None
+        if numbers and review.get("submitted_at"):
+            last = max(last, int(numbers[2] or numbers[1]))
+    return last + 1
+
+
+def review_payload(submission, run, root, remaining, reviews):
     counts = [0, 0, 0, 0]
     for comment in submission["comments"]:
         counts[priority(comment["body"])] += 1
@@ -189,8 +211,14 @@ def review_payload(submission, run, root, remaining):
             if level > 1:
                 raise ValueError(f"Existing finding {comment_id} is not P0/P1")
             counts[level] += 1
-    # The marker binds the entire declared final submission to this invocation,
-    # including the deduplicated findings. A parallel run cannot satisfy it.
+    # Keep the agent's input and frozen intent unchanged. Bind the rendered
+    # numbers to the digest and verify the same bodies in the draft and on GitHub.
+    first = first_comment_number(reviews, run["token"]) if submission["comments"] else None
+    if first is not None:
+        submission = dict(submission, comments=[
+            dict(c, body=PRIORITY.sub(rf"\g<0> [C{number}]", c["body"]))
+            for number, c in enumerate(submission["comments"], first)
+        ])
     digest = hashlib.sha256(json.dumps(submission, sort_keys=True).encode()).hexdigest()
     marker = f"<!-- code-review-completion:{run['token']}:{digest} -->"
     body = submission["body"]
@@ -208,6 +236,10 @@ def review_payload(submission, run, root, remaining):
             f"https://github.com/{run['repository']}/pull/{run['pr_number']}#discussion_r{i}"
             for i in ids
         )
+    if first is not None:
+        last = first + len(submission["comments"]) - 1
+        body += (f"\n\nAdded inline comment C{first}." if first == last
+                 else f"\n\nAdded inline comments C{first}–C{last}.")
     body += f"\n\n{marker}"
     return {
         "commit_id": run["head_sha"],
@@ -404,8 +436,8 @@ def _verify_completion(context, run, remaining, *, submit=False, submission=None
     if path.exists() and json.loads(path.read_text()) != submission:
         raise ValueError("Final submission already declared; refusing a different review")
     root = check_target(run, remaining)
-    payload, counts, marker = review_payload(submission, run, root, remaining)
     reviews = api(f"{root}/reviews", remaining, paginated=True)
+    payload, counts, marker = review_payload(submission, run, root, remaining, reviews)
     matching = [r for r in reviews if marker in (r.get("body") or "")]
     if not matching and submit:
         if another_bot_review(reviews, run):
