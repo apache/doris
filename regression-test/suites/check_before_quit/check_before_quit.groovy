@@ -257,127 +257,176 @@ suite("check_before_quit", "nonConcurrent,p0") {
     sql "set debug_variant_max_subcolumns_count = 0;"
     sql "set debug_variant_doc_hash_shard_count = 0;"
     sql "set debug_variant_doc_materialization_min_rows = 0;"
+    sql "set debug_variant_enable_typed_paths_to_sparse = false;"
+    sql "set debug_variant_enable_nested_group = false;"
     sql """
         ADMIN SET ALL FRONTENDS CONFIG ('enable_inverted_index_v1_for_variant' = 'true');
     """
 
-    for (int i = 0; i < num; i++) {
-        def db = allDataBases[i][0]
-        if (db == "__internal_schema" || db == "information_schema" || db == "mysql") {
-            continue
+    // On branch-4.2, earlier nonConcurrent suites use setFeConfigTemporary to create V2 VARIANT
+    // tables (serialize type v2, escaped dotted keys, or values indexes) and then restore
+    // enable_variant_v2 / enable_variant_escape_dots_in_keys back to false. Match both FE configs
+    // to each inspected table's SHOW CREATE TABLE markers so V2 tables pass ALTER and recreate as
+    // V2 while V1 tables still recreate as V1 without picking up default escaped-key storage.
+    boolean origEnableVariantV2 = getFeConfig("enable_variant_v2").toBoolean()
+    boolean origEnableVariantEscapeDots = getFeConfig("enable_variant_escape_dots_in_keys").toBoolean()
+    boolean curEnableVariantV2 = origEnableVariantV2
+    boolean curEnableVariantEscapeDots = origEnableVariantEscapeDots
+    def alignVariantFeConfigs = { String ddl ->
+        boolean needEscape = (ddl =~ /"variant_escape_dots_in_keys"\s*=\s*"true"/) as boolean
+        boolean needV2 = needEscape
+                || ddl.contains("/* variant_serialize_type = v2 */")
+                || ((ddl =~ /"variant_index_scope"\s*=\s*"values"/) as boolean)
+        if (curEnableVariantV2 != needV2) {
+            sql "ADMIN SET ALL FRONTENDS CONFIG ('enable_variant_v2' = '${needV2}');"
+            curEnableVariantV2 = needV2
         }
-        List<List<Object>> allTables = sql "show tables from `${db}`"
-        logger.info("show all tables: ${allTables}")
-        for (int j = 0; j < allTables.size(); j++) {
-            def tbl = allTables[j][0]
-            def createTableSql = ""
-            try {
-                // cloud mode not allowed to set light_schema_change = true
-                if (!isCloudMode()) {
+        if (curEnableVariantEscapeDots != needEscape) {
+            sql "ADMIN SET ALL FRONTENDS CONFIG ('enable_variant_escape_dots_in_keys' = '${needEscape}');"
+            curEnableVariantEscapeDots = needEscape
+        }
+        return needV2
+    }
+
+    try {
+        for (int i = 0; i < num; i++) {
+            def db = allDataBases[i][0]
+            if (db == "__internal_schema" || db == "information_schema" || db == "mysql") {
+                continue
+            }
+            List<List<Object>> allTables = sql "show tables from `${db}`"
+            logger.info("show all tables: ${allTables}")
+            for (int j = 0; j < allTables.size(); j++) {
+                def tbl = allTables[j][0]
+                def createTableSql = ""
+                boolean isV2VariantTable = false
+                try {
                     createTableSql = sql "show create table `${db}`.${tbl}"
                     if (createTableSql[0][1].contains("CREATE TABLE")) {
+                        isV2VariantTable = alignVariantFeConfigs(createTableSql[0][1].toString())
+                        // cloud mode not allowed to set light_schema_change = true
+                        if (!isCloudMode()) {
+                            try {
+                                sql " ALTER TABLE `${db}`.${tbl} SET (\"light_schema_change\" = \"true\") "
+                            } catch (Exception alterEx) {
+                                logger.warn("Failed to alter table `${db}`.${tbl} to set light_schema_change: ${alterEx.getMessage()}")
+                                failureList << [
+                                    operation: "ALTER TABLE",
+                                    target: "${tbl}",
+                                    error: alterEx.getMessage()
+                                ]
+                            }
+                            createTableSql = sql "show create table `${db}`.${tbl}"
+                        }
+                    }
+                } catch (Exception e) {
+                    if (e.getMessage().contains("not support async materialized view")) {
                         try {
-                            sql " ALTER TABLE `${db}`.${tbl} SET (\"light_schema_change\" = \"true\") "
-                        } catch (Exception alterEx) {
-                            logger.warn("Failed to alter table `${db}`.${tbl} to set light_schema_change: ${alterEx.getMessage()}")
-                            failureList << [
-                                operation: "ALTER TABLE",
-                                target: "${tbl}", 
-                                error: alterEx.getMessage()
-                            ]
+                            createTableSql = sql "show create materialized view `${db}`.${tbl}"
+                        } catch (Exception e2) {
+                            if (e2.getMessage().contains("table not found")) {
+                                continue
+                            } else {
+                                logger.info(e2.getMessage())
+                                failureList << [
+                                    operation: "SHOW CREATE MATERIALIZED VIEW",
+                                    target: "${db}.${tbl}",
+                                    error: e2.getMessage()
+                                ]
+                                continue
+                            }
                         }
-                    }
-                    createTableSql = sql "show create table `${db}`.${tbl}"
-                }
-            } catch (Exception e) {
-                if (e.getMessage().contains("not support async materialized view")) {
-                    try {
-                        createTableSql = sql "show create materialized view `${db}`.${tbl}"
-                    } catch (Exception e2) {
-                        if (e2.getMessage().contains("table not found")) {
-                            continue
-                        } else {
-                            logger.info(e2.getMessage())
-                            failureList << [
-                                operation: "SHOW CREATE MATERIALIZED VIEW", 
-                                target: "${db}.${tbl}", 
-                                error: e2.getMessage()
-                            ]
-                            continue
-                        }
-                    }
-                    logger.info("create materialized view sql: ${createTableSql}")
-                } else {
-                    logger.warn("Failed to show create table ${db}.${tbl}: ${e.getMessage()}")
-                    failureList << [
-                        operation: "SHOW CREATE TABLE",
-                        target: "${db}.${tbl}", 
-                        error: e.getMessage()
-                    ]
-                    continue
-                }
-            }
-
-            try {
-                if (createTableSql[0][1].contains("CREATE VIEW")) {
-                    sql "drop view if exists ${tbl}"
-                } else if (createTableSql[0][1].contains("CREATE MATERIALIZED VIEW")) {
-                    sql "drop materialized view if exists ${tbl}"
-                } else {
-                    sql "drop table if exists ${tbl}"
-                    // only re create table, because the table which view depends may be dropped,
-                    // so recreate view may fail
-                    try {
-                        if (createTableSql[0][1].contains("agg_state<")) {
-                            logger.info("Skipping table ${tbl} because it contains agg_state column type")
-                            continue
-                        }
-
-                        sql(createTableSql[0][1])
-                        def createTableSqlResult = sql "show create table ${tbl}"
-
-                        def eraseReplicationAllocationProperty = { String sql ->
-                            def result = sql.replaceAll(/(,\s*)?"replication_allocation"\s*=\s*"tag\.location\.default:\s*[^"]*"(,\s*|\s*\))/, '$2')
-                            result = result.replaceAll(/PROPERTIES\s*\(\s*,/, 'PROPERTIES (')
-                            result = result.replaceAll(/,(\s*,)+/, ',')
-                            result = result.replaceAll(/\s*\/\*\s*variant_serialize_type\s*=\s*v[12]\s*\*\//, '')
-                            return result.trim()
-                        }
-                        createTableSql = eraseReplicationAllocationProperty(createTableSql[0][1])
-                        createTableSqlResult = eraseReplicationAllocationProperty(createTableSqlResult[0][1])
-                        
-                        logger.info("target: ${createTableSqlResult}, origin: ${createTableSql}")
-
-                        if (createTableSqlResult.trim() != createTableSql.trim()) {
-                            failureList << [
-                                operation: "CREATE TABLE", 
-                                target: "${tbl}", 
-                                expected: createTableSql.trim(),
-                                actual: createTableSqlResult.trim()
-                            ]
-                        }
-                    } catch (Exception recreateEx) {
-                        logger.warn("Failed to recreate table ${tbl}: ${recreateEx.getMessage()}")
+                        logger.info("create materialized view sql: ${createTableSql}")
+                    } else {
+                        logger.warn("Failed to show create table ${db}.${tbl}: ${e.getMessage()}")
                         failureList << [
-                            operation: "RECREATE TABLE", 
-                            target: "${tbl}", 
-                            sql: createTableSql,
-                            error: recreateEx.getMessage()
+                            operation: "SHOW CREATE TABLE",
+                            target: "${db}.${tbl}",
+                            error: e.getMessage()
                         ]
+                        continue
                     }
                 }
-            } catch (Exception dropEx) {
-                logger.warn("Failed during drop operation for ${tbl}: ${dropEx.getMessage()}")
-                failureList << [
-                    operation: "DROP", 
-                    target: "${tbl}", 
-                    error: dropEx.getMessage()
-                ]
+
+                try {
+                    if (createTableSql[0][1].contains("CREATE VIEW")) {
+                        sql "drop view if exists ${tbl}"
+                    } else if (createTableSql[0][1].contains("CREATE MATERIALIZED VIEW")) {
+                        sql "drop materialized view if exists ${tbl}"
+                    } else {
+                        sql "drop table if exists ${tbl}"
+                        // only re create table, because the table which view depends may be dropped,
+                        // so recreate view may fail
+                        try {
+                            if (createTableSql[0][1].contains("agg_state<")) {
+                                logger.info("Skipping table ${tbl} because it contains agg_state column type")
+                                continue
+                            }
+
+                            String rawCreateSql = createTableSql[0][1].toString()
+                            // V1 SHOW CREATE TABLE prints variant_enable_typed_paths_to_sparse, while
+                            // the DDL parser ignores it and reads debug_variant_enable_typed_paths_to_sparse.
+                            boolean needTypedPathsToSparse = !isV2VariantTable
+                                    && ((rawCreateSql =~ /"variant_enable_typed_paths_to_sparse"\s*=\s*"true"/) as boolean)
+                            if (needTypedPathsToSparse) {
+                                sql "set debug_variant_enable_typed_paths_to_sparse = true;"
+                            }
+                            try {
+                                sql(rawCreateSql)
+                            } finally {
+                                if (needTypedPathsToSparse) {
+                                    sql "set debug_variant_enable_typed_paths_to_sparse = false;"
+                                }
+                            }
+                            def createTableSqlResult = sql "show create table ${tbl}"
+
+                            def eraseReplicationAllocationProperty = { String sql ->
+                                def result = sql.replaceAll(/(,\s*)?"replication_allocation"\s*=\s*"tag\.location\.default:\s*[^"]*"(,\s*|\s*\))/, '$2')
+                                result = result.replaceAll(/PROPERTIES\s*\(\s*,/, 'PROPERTIES (')
+                                result = result.replaceAll(/,(\s*,)+/, ',')
+                                return result.trim()
+                            }
+                            createTableSql = eraseReplicationAllocationProperty(rawCreateSql)
+                            createTableSqlResult = eraseReplicationAllocationProperty(createTableSqlResult[0][1])
+
+                            logger.info("target: ${createTableSqlResult}, origin: ${createTableSql}")
+
+                            if (createTableSqlResult.trim() != createTableSql.trim()) {
+                                failureList << [
+                                    operation: "CREATE TABLE",
+                                    target: "${tbl}",
+                                    expected: createTableSql.trim(),
+                                    actual: createTableSqlResult.trim()
+                                ]
+                            }
+                        } catch (Exception recreateEx) {
+                            logger.warn("Failed to recreate table ${tbl}: ${recreateEx.getMessage()}")
+                            failureList << [
+                                operation: "RECREATE TABLE",
+                                target: "${tbl}",
+                                sql: createTableSql,
+                                error: recreateEx.getMessage()
+                            ]
+                        }
+                    }
+                } catch (Exception dropEx) {
+                    logger.warn("Failed during drop operation for ${tbl}: ${dropEx.getMessage()}")
+                    failureList << [
+                        operation: "DROP",
+                        target: "${tbl}",
+                        error: dropEx.getMessage()
+                    ]
+                }
             }
         }
+    } finally {
+        sql "set debug_variant_enable_typed_paths_to_sparse = false;"
+        sql "ADMIN SET ALL FRONTENDS CONFIG ('enable_variant_escape_dots_in_keys' = '${origEnableVariantEscapeDots}');"
+        sql "ADMIN SET ALL FRONTENDS CONFIG ('enable_variant_v2' = '${origEnableVariantV2}');"
     }
 
     if (failureList.size() > 0) {
+        clear = false
         logger.error("Total failures: ${failureList.size()}")
         failureList.eachWithIndex { failure, idx ->
             logger.error("Failure #${idx + 1}:")
