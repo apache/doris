@@ -405,7 +405,12 @@ struct MergeValue {
     const variant_assembler_detail::PreparedMaterializedColumn* materialized = nullptr;
     StringRef cell;
     bool is_direct_subtree_value = false;
+    bool hidden = false;
     uint32_t depth = 0;
+
+    bool is_empty_array(size_t row) const {
+        return materialized && materialized->array && materialized->array->size_at(row) == 0;
+    }
 
     void set_materialized(const PathInData& path, StringRef raw,
                           const variant_assembler_detail::PreparedMaterializedColumn* column) {
@@ -457,29 +462,48 @@ int compare_with_raw_descendant_start(StringRef value, StringRef ancestor) noexc
     return 0;
 }
 
-Status append_visible_merge_values(const DorisVector<MergeValue>& values, size_t row,
+Status append_visible_merge_values(DorisVector<MergeValue>& values, size_t row,
                                    ObjectEmitter* emitter) {
     const auto end = values.end();
     for (auto current = values.begin(); current != end; ++current) {
-        bool has_descendant = false;
+        if (current->hidden) {
+            continue;
+        }
+        auto first = current + 1;
         if (current->is_direct_subtree_value) {
-            has_descendant = std::find_if(current + 1, end, [](const MergeValue& candidate) {
-                                 return !candidate.is_direct_subtree_value;
-                             }) != end;
+            first = std::find_if(first, end, [](const MergeValue& candidate) {
+                return !candidate.is_direct_subtree_value;
+            });
         } else {
-            const auto first_possible_descendant =
-                    std::lower_bound(current + 1, end, *current,
+            first = std::lower_bound(first, end, *current,
                                      [](const MergeValue& candidate, const MergeValue& ancestor) {
                                          return compare_with_raw_descendant_start(
                                                         candidate.raw_path, ancestor.raw_path) < 0;
                                      });
-            has_descendant = first_possible_descendant != end &&
-                             compare_with_raw_descendant_start(first_possible_descendant->raw_path,
-                                                               current->raw_path) == 0;
         }
-        if (!has_descendant) {
-            RETURN_IF_ERROR(append_merge_value(*current, row, emitter));
+        auto is_descendant = [&](auto it) {
+            return it != end &&
+                   (current->is_direct_subtree_value ||
+                    compare_with_raw_descendant_start(it->raw_path, current->raw_path) == 0);
+        };
+        if (is_descendant(first)) {
+            // A restored empty array must not hide a previously visible ancestor (e.g.
+            // {"a":"text","a.b":[]}). Any other descendant already hid that ancestor.
+            if (current->is_empty_array(row) || !first->is_empty_array(row)) {
+                continue;
+            }
+            auto last = first + 1;
+            while (is_descendant(last) && last->is_empty_array(row)) {
+                ++last;
+            }
+            if (is_descendant(last)) {
+                continue;
+            }
+            for (auto it = first; it != last; ++it) {
+                it->hidden = true;
+            }
         }
+        RETURN_IF_ERROR(append_merge_value(*current, row, emitter));
     }
     return Status::OK();
 }
