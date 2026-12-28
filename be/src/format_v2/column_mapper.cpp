@@ -707,7 +707,10 @@ static Status clone_table_expr_node(const VExpr& expr, VExprSPtr* cloned_expr) {
                 split_literal->data_type(), literal_field_from_expr(expr),
                 split_literal->original_type(), split_literal->original_field());
     } else if (const auto* vcast_expr = dynamic_cast<const VCastExpr*>(&expr);
-               vcast_expr != nullptr && vcast_expr->node_type() == TExprNodeType::CAST_EXPR) {
+               vcast_expr != nullptr && vcast_expr->node_type() == TExprNodeType::CAST_EXPR &&
+               !vcast_expr->is_strict_cast()) {
+        // A forced strict cast must keep VCastExpr's per-expression override on every clone.
+        // A format::Cast takes its strictness from the session.
         *cloned_expr = Cast::create_shared(vcast_expr->data_type());
     }
     return Status::OK();

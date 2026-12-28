@@ -2004,8 +2004,30 @@ Status TableReaderRuntime::_build_partition_prune_block(Block* block) const {
             }
         }
         block->insert({std::move(value_column), column.type, column.name});
+        if (column.is_partition_key) {
+            _truncate_partition_value_for_pruning(block, block->columns() - 1);
+        }
     }
     return Status::OK();
+}
+
+// Partition values come from split metadata without a file width. Both pruning stages
+// must see the same bounded string as the scanner, without changing the split metadata.
+void TableReaderRuntime::_truncate_partition_value_for_pruning(Block* block, size_t idx) const {
+    if (_runtime_state == nullptr ||
+        !_runtime_state->query_options().truncate_char_or_varchar_columns) {
+        return;
+    }
+    auto& column = block->get_by_position(idx);
+    const auto type = remove_nullable(column.type);
+    if (type->get_primitive_type() != TYPE_CHAR && type->get_primitive_type() != TYPE_VARCHAR) {
+        return;
+    }
+    const auto len = assert_cast<const DataTypeString&>(*type).len();
+    if (len > 0) {
+        column.column = column.column->convert_to_full_column_if_const();
+        _truncate_char_or_varchar_column(block, idx, len);
+    }
 }
 
 Status NativeTableReader::_parse_delete_predicates(const SplitReadOptions& options) {
@@ -2598,6 +2620,9 @@ Status NativeTableReader::_build_constant_filter_block(const TableFilter& table_
                                                                 &constant_column));
             eval_block->insert(
                     {std::move(constant_column), mapping.table_type, mapping.table_column_name});
+            if (_projected_columns[column_idx].is_partition_key) {
+                _truncate_partition_value_for_pruning(eval_block, column_idx);
+            }
         } else {
             eval_block->insert({mapping.table_type->create_column_const_with_default_value(1),
                                 mapping.table_type, mapping.table_column_name});
