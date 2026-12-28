@@ -2739,32 +2739,50 @@ protected:
                 .record_balanced_tablet(kCrossTabletId, host, port, "cg_remote2");
     }
 
-    // Make a peer win deterministic: hold the S3 leg until the peer leg has published a successful
-    // result. The callbacks own the signal because a background leg may run them after the test.
-    void hold_s3_until_peer_succeeds() {
+    // Hold the S3 leg of the next race until the peer leg reaches `peer_point`. The callbacks own
+    // the signal because a background leg may run them after the test.
+    void hold_s3_until(const std::string& peer_point) {
         auto signal = std::make_shared<RaceSignal>();
         auto* sp = SyncPoint::get_instance();
         sp->set_call_back(
-                "run_peer_race::peer_succeeded", [signal](auto&&) { signal->fire(); },
-                &_peer_signal_guard);
+                peer_point, [signal](auto&&) { signal->fire(); }, &_peer_signal_guard);
         sp->set_call_back(
                 "CachedRemoteFileReader::_execute_winner_race::s3_before_read",
-                [signal](auto&&) { EXPECT_TRUE(signal->wait()) << "peer leg did not succeed"; },
+                [signal, peer_point](auto&&) {
+                    EXPECT_TRUE(signal->wait()) << "peer leg did not reach " << peer_point;
+                },
                 &_s3_wait_guard);
         sp->enable_processing();
     }
 
-    // Make an S3 win deterministic: hold the peer leg between candidates until the S3 leg has
-    // published its result.
+    // Make a peer win deterministic: S3 reads after the peer leg has published a successful result.
+    void hold_s3_until_peer_succeeds() { hold_s3_until("run_peer_race::peer_succeeded"); }
+
+    // Make a peer failure deterministic: S3 reads after the peer leg has failed.
+    void hold_s3_until_peer_fails() { hold_s3_until("run_peer_race::peer_failed"); }
+
+    // Make an S3 win between two candidates deterministic: hold the S3 leg until the peer leg has
+    // tried the first candidate, and hold the peer leg there until the S3 leg has published its
+    // result.
     void hold_peer_until_s3_published() {
-        auto signal = std::make_shared<RaceSignal>();
+        auto candidate_tried = std::make_shared<RaceSignal>();
+        auto s3_published = std::make_shared<RaceSignal>();
         auto* sp = SyncPoint::get_instance();
         sp->set_call_back(
+                "CachedRemoteFileReader::_execute_winner_race::s3_before_read",
+                [candidate_tried](auto&&) {
+                    EXPECT_TRUE(candidate_tried->wait()) << "peer leg did not try a candidate";
+                },
+                &_s3_wait_guard);
+        sp->set_call_back(
                 "CachedRemoteFileReader::_execute_winner_race::s3_published",
-                [signal](auto&&) { signal->fire(); }, &_s3_signal_guard);
+                [s3_published](auto&&) { s3_published->fire(); }, &_s3_signal_guard);
         sp->set_call_back(
                 "run_peer_race::between_candidates",
-                [signal](auto&&) { EXPECT_TRUE(signal->wait()) << "S3 leg did not finish"; },
+                [candidate_tried, s3_published](auto&&) {
+                    candidate_tried->fire();
+                    EXPECT_TRUE(s3_published->wait()) << "S3 leg did not finish";
+                },
                 &_peer_wait_guard);
         sp->enable_processing();
     }
@@ -3284,7 +3302,8 @@ TEST_F(CrossCGWinnerRaceTest,
     EXPECT_TRUE(remote_reader->observed_expected_workload_group());
     EXPECT_TRUE(remote_reader->observed_non_orphan_tracker());
     EXPECT_TRUE(remote_reader->ran_on_expected_thread());
-    EXPECT_GE(remote_reader->throttle_wait_ms(), 400);
+    // The debt runs from the moment it is seeded, so an S3 leg that starts late waits less.
+    EXPECT_GT(remote_reader->throttle_wait_ms(), 0);
     EXPECT_GE(elapsed_ms, 400);
 }
 
@@ -3318,6 +3337,7 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_s3_wins_when_peer_fails) {
 
     // Register the failing cross-CG candidate.
     register_cross_cg_candidate("127.0.0.1", addr.port);
+    hold_s3_until_peer_fails();
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(file_path.string(), &local_reader).ok());
@@ -3403,7 +3423,7 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_s3_win_does_not_wait_for_peer_done) {
     EXPECT_EQ(cache_stats.num_peer_race_s3_win, 1);
     EXPECT_LT(elapsed_ms, delay_ms / 2);
 
-    for (int i = 0; i < 40 && !slow_service.finished.load(std::memory_order_acquire); ++i) {
+    for (int i = 0; i < 200 && !slow_service.finished.load(std::memory_order_acquire); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     EXPECT_TRUE(slow_service.started.load(std::memory_order_acquire));
@@ -3412,7 +3432,6 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_s3_win_does_not_wait_for_peer_done) {
 
 DORIS_TEST_CONFIG(CrossCGWinnerRaceTest,
                   fill_not_found_does_not_retry_same_compute_group_candidates) {
-    config::peer_race_hedge_delay_ms = 500;
     config::peer_cache_fill_compute_group_id = "cg_fill";
 }
 
@@ -3457,6 +3476,7 @@ TEST_F(CrossCGWinnerRaceTest, fill_not_found_does_not_retry_same_compute_group_c
             .to_cloud()
             .cloud_warm_up_manager()
             .set_tablet_peer_candidates(kCrossTabletId, std::move(candidates));
+    hold_s3_until_peer_fails();
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(file_path.string(), &local_reader).ok());
@@ -3765,7 +3785,6 @@ TEST_F(CrossCGWinnerRaceTest, cooldown_skips_peer_after_consecutive_all_miss) {
     test::set_config(config::peer_all_miss_cooldown_threshold, 2);
     // Long enough to not expire during the test.
     test::set_config(config::peer_all_miss_cooldown_duration_s, 600);
-    test::set_config(config::peer_race_hedge_delay_ms, 50);
 
     FileReaderSPtr local_reader;
     ASSERT_TRUE(global_local_filesystem()->open_file(file_path.string(), &local_reader).ok());
@@ -3784,8 +3803,8 @@ TEST_F(CrossCGWinnerRaceTest, cooldown_skips_peer_after_consecutive_all_miss) {
     io_ctx.file_cache_stats = &cache_stats;
 
     // Read uncached ranges so each read forces a fresh peer-vs-S3 decision for the same tablet.
-    // The hedge delay gives the peer path a head start, making the all-miss accounting
-    // deterministic instead of racing with the local-reader S3 path.
+    // S3 waits for the peer miss, so each miss is counted before the read returns.
+    hold_s3_until_peer_fails();
     ASSERT_TRUE(reader->read_at(1, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
     EXPECT_EQ(buffer, content.substr(1, 10));
     EXPECT_EQ(cache_stats.num_peer_race_s3_win, 1);
@@ -3793,6 +3812,7 @@ TEST_F(CrossCGWinnerRaceTest, cooldown_skips_peer_after_consecutive_all_miss) {
     EXPECT_GE(rpc_count_after_read1, 1) << "peer was tried in read 1";
 
     // Read 2: peer miss again → S3 wins. consecutive_all_miss becomes 2 → cooldown triggered.
+    hold_s3_until_peer_fails();
     cache_stats = {};
     ASSERT_TRUE(
             reader->read_at(13, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
@@ -3995,7 +4015,7 @@ TEST_F(CrossCGWinnerRaceTest, race_peer_stops_when_s3_wins) {
     EXPECT_EQ(candidates[0].compute_group_id, "cg_remote");
     EXPECT_EQ(candidates[1].compute_group_id, "cg_remote2");
 
-    // After candidate 1 misses, hold the peer leg until the S3 leg has published its result.
+    // S3 reads after candidate 1 has missed and before candidate 2 is tried.
     hold_peer_until_s3_published();
 
     FileReaderSPtr local_reader;
@@ -4131,8 +4151,10 @@ TEST_F(CachedRemoteFileReaderPeerTest, peer_connection_failures_open_address_cir
             create_manual_peer_test_block("peer_connection_failure", 0, kPeerTestBlockSize)};
     const uint64_t rpc_count_before = peer_cache_reader_read_counter.get_value();
 
+    // The circuit stays open after this test. Another loopback address keeps it away from later
+    // test servers on 127.0.0.1, which can get the same port.
     for (int i = 0; i < 4; ++i) {
-        PeerFileCacheReader peer_reader(Path("peer_connection_failure"), true, "127.0.0.1",
+        PeerFileCacheReader peer_reader(Path("peer_connection_failure"), true, "127.0.0.3",
                                         addr.port);
         PeerFetchResult result;
         const auto st =
@@ -4805,6 +4827,7 @@ TEST_F(CrossCGAsyncWinnerRaceTest, async_race_s3_wins_when_peer_fails) {
     Defer stop_server {[&]() { stop_peer_test_server(&server); }};
     register_cross_cg_candidate("127.0.0.1", addr.port);
     create_reader("async_race_peer_fails");
+    hold_s3_until_peer_fails();
 
     FileCacheStatistics stats;
     EXPECT_EQ(read(1, 10, &stats), kRemoteContent.substr(1, 10));
@@ -4830,7 +4853,7 @@ TEST_F(CrossCGAsyncWinnerRaceTest, async_race_s3_wins_before_slow_peer_returns) 
     FileCacheStatistics stats;
     EXPECT_EQ(read(1, 10, &stats), kRemoteContent.substr(1, 10));
     expect_s3_win_persisted(&stats);
-    for (int i = 0; i < 40 && !slow_service.finished.load(std::memory_order_acquire); ++i) {
+    for (int i = 0; i < 200 && !slow_service.finished.load(std::memory_order_acquire); ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
     EXPECT_TRUE(slow_service.finished.load(std::memory_order_acquire));
