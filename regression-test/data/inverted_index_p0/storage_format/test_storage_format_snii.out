@@ -178,11 +178,18 @@
 4
 7
 
+-- !bkd_damaged_leaf --
+5
+
 -- !array_contains_20 --
 1
 2
 
 -- !array_contains_30 --
+1
+6
+
+-- !array_index_contains_30 --
 1
 6
 

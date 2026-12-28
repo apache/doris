@@ -31,7 +31,7 @@
 #include "common/check.h"
 #include "roaring/roaring.hh"
 #include "storage/index/inverted/snii/encoding/crc32c.h"
-#include "storage/index/inverted/snii/io/batch_range_fetcher.h"
+#include "util/debug_points.h"
 
 namespace doris::snii::bkd {
 
@@ -370,21 +370,28 @@ Status BkdReader::open(io::FileReader* file, const BkdSections& sections, uint32
     RETURN_IF_ERROR(check_extent(sections.leaf_crc_offset, sections.leaf_crc_length, file_size,
                                  "the bkd_leaf_crc extent does not fit the file"));
 
-    // The writer puts bkd_leaf_crc right after bkd_index, so one read takes both.
-    io::BatchRangeFetcher fetcher(file);
-    const size_t index = fetcher.add(sections.index_offset, sections.index_length);
-    const size_t leaf_crcs =
-            sections.has_leaf_crcs ? fetcher.add(sections.leaf_crc_offset, sections.leaf_crc_length)
-                                   : 0;
-    RETURN_IF_ERROR(fetcher.fetch());
+    // The writer puts bkd_leaf_crc right after bkd_index, so one read takes both. It is a positioned
+    // read because read_batch would count a slow open as a slow text read.
+    const auto index_length = static_cast<size_t>(sections.index_length);
+    const auto leaf_crc_length = static_cast<size_t>(sections.leaf_crc_length);
+    std::vector<uint8_t> bytes(index_length + leaf_crc_length);
+    const bool adjacent = sections.leaf_crc_offset == sections.index_offset + index_length;
+    RETURN_IF_ERROR(file->read_into(sections.index_offset, bytes.data(),
+                                    adjacent ? bytes.size() : index_length));
+    if (!adjacent && sections.has_leaf_crcs) {
+        RETURN_IF_ERROR(file->read_into(sections.leaf_crc_offset, bytes.data() + index_length,
+                                        leaf_crc_length));
+    }
+    const Slice sub_files(bytes);
 
     auto reader = std::unique_ptr<BkdReader>(new BkdReader(file, sections, doc_id_end));
     // Validate leaf offsets against bkd_data before any leaf reads. The framer rejects an empty
     // section.
-    RETURN_IF_ERROR(
-            BkdIndexBlockReader::open(fetcher.get(index), sections.data_length, &reader->block_));
+    RETURN_IF_ERROR(BkdIndexBlockReader::open(sub_files.subslice(0, index_length),
+                                              sections.data_length, &reader->block_));
     if (sections.has_leaf_crcs) {
-        RETURN_IF_ERROR(reader->block_.read_leaf_crcs(fetcher.get(leaf_crcs)));
+        RETURN_IF_ERROR(
+                reader->block_.read_leaf_crcs(sub_files.subslice(index_length, leaf_crc_length)));
     }
     // Published only once everything is valid, so a failed open leaves the
     // caller's unique_ptr untouched.
@@ -678,6 +685,8 @@ Status BkdReader::read_leaves(uint32_t first, uint32_t end, std::vector<uint8_t>
     buffer->resize(length);
     // Use a positioned read so concurrent queries need no shared cursor.
     RETURN_IF_ERROR(file_->read_into(sections_.data_offset + begin, buffer->data(), length));
+    DBUG_EXECUTE_IF("BkdReader::read_leaves.flip_bit",
+                    { buffer->at(dp->param<size_t>("offset")) ^= 1; })
     if (!block_.has_leaf_crcs()) {
         return Status::OK();
     }

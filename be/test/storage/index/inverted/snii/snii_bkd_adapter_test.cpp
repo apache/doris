@@ -783,8 +783,13 @@ TEST_F(SniiBkdAdapterTest, DamageToAnySubFileNamesTheIndexFile) {
             expect_corrupted(reader->read_null_bitmap(fixture.context(), &handle), path);
         } else {
             // The whole column, so that every leaf is read.
-            expect_corrupted(
-                    query_snii_bkd(reader, InvertedIndexQueryType::GREATER_EQUAL_QUERY, -50), path);
+            const QueryOutcome outcome =
+                    query_snii_bkd(reader, InvertedIndexQueryType::GREATER_EQUAL_QUERY, -50);
+            expect_corrupted(outcome, path);
+            // The middle byte of bkd_data is in the second of three leaves.
+            const std::string expected = sub_file == "bkd_data" ? "leaf 1 " : sub_file + ": ";
+            EXPECT_NE(outcome.status.to_string().find(expected), std::string::npos)
+                    << outcome.status;
         }
     }
 }
