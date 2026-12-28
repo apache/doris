@@ -19,7 +19,9 @@
 
 #include <algorithm>
 #include <boost/uuid/string_generator.hpp>
+#include <cmath>
 #include <new>
+#include <string_view>
 
 #include "common/exception.h"
 #include "core/block/block.h"
@@ -32,8 +34,8 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "exec/common/hash_table/hash.h"
 #include "exec/sink/writer/iceberg/iceberg_partition_path.h"
-#include "exec/sink/writer/iceberg/iceberg_partition_route.h"
 #include "exec/sink/writer/iceberg/iceberg_write_validator.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exec/sink/writer/iceberg/viceberg_partition_writer.h"
@@ -44,6 +46,7 @@
 #include "format/table/iceberg/schema_parser.h"
 #include "io/fs/file_system.h"
 #include "runtime/runtime_state.h"
+#include "util/hash_util.hpp"
 #include "util/url_coding.h"
 
 namespace doris {
@@ -449,12 +452,132 @@ Status VIcebergTableWriter::_process_row_lineage_columns(Block& block) {
     return Status::OK();
 }
 
+VIcebergTableWriter::PartitionRouteIndex::PartitionRouteIndex(const Block& block) : _block(block) {
+    static_assert(sizeof(PartitionRouteIndex) <= 3 * 1024);
+    size_t dynamic = 0;
+    Field key {};
+    for (size_t i = 0; i < _block.columns(); ++i) {
+        auto field = _describe(i);
+        if (i < _fields.size()) {
+            _fields[i] = field;
+        }
+        if (field.values) {
+            key = field;
+            ++dynamic;
+        }
+    }
+    if (dynamic == 1) {
+        _ints = check_and_get_column<ColumnInt32>(key.values);
+        _nulls = key.nulls;
+    }
+}
+
+void VIcebergTableWriter::PartitionRouteIndex::insert(const Lookup& result, PartitionRows& group) {
+    if (result.vacant && _used < _entries.size()) {
+        _entries[_used] = {.tag = result.tag, .group = &group};
+        _children[_used] = {};
+        ++_used;
+        *result.vacant = static_cast<uint8_t>(_used);
+    }
+}
+
+VIcebergTableWriter::PartitionRouteIndex::Lookup VIcebergTableWriter::PartitionRouteIndex::find(
+        size_t row) {
+    const uint64_t tag = _ints ? _int_key(row) : _hash(row);
+    const uint64_t hash = _ints ? int_hash64(tag) : tag;
+    auto* link = &_roots[hash % _roots.size()];
+    // The low bits select a root. Each descent consumes one more bit.
+    // Even identical full hashes cannot turn a bucket into an unbounded scan.
+    for (unsigned bit = ROOT_BITS; *link; ++bit) {
+        const auto index = *link - 1;
+        const auto& entry = _entries[index];
+        if (entry.tag == tag && (_ints || _equal(entry.group->positions[0], row))) {
+            return {.match = entry.group, .vacant = nullptr, .tag = tag};
+        }
+        if (bit == 64) {
+            return {.match = nullptr, .vacant = nullptr, .tag = tag};
+        }
+        link = &_children[index][(hash >> bit) & 1];
+    }
+    return {.match = nullptr, .vacant = link, .tag = tag};
+}
+
+std::optional<StringRef> VIcebergTableWriter::PartitionRouteIndex::Field::at(size_t row) const {
+    if (nulls && nulls[row]) {
+        return std::nullopt;
+    }
+    // Iceberg formats every NaN as "NaN". Empty bytes are unambiguous
+    // within a fixed-width float field. Preserve the sign of zero.
+    if ((floating == Floating::FLOAT64 &&
+         std::isnan(static_cast<const ColumnFloat64*>(values)->get_data()[row])) ||
+        (floating == Floating::FLOAT32 &&
+         std::isnan(static_cast<const ColumnFloat32*>(values)->get_data()[row]))) {
+        return StringRef("", 0);
+    }
+    return values->get_data_at(row);
+}
+
+VIcebergTableWriter::PartitionRouteIndex::Field VIcebergTableWriter::PartitionRouteIndex::_describe(
+        size_t i) const {
+    const auto* column = _block.get_by_position(i).column.get();
+    // Static partition fields are constant within the block.
+    if (is_column_const(*column)) {
+        return {};
+    }
+    const UInt8* nulls = nullptr;
+    if (const auto* nullable = check_and_get_column<ColumnNullable>(column)) {
+        nulls = nullable->get_null_map_data().data();
+        column = &nullable->get_nested_column();
+    }
+    auto type = Field::Floating::NONE;
+    if (is_column<ColumnFloat64>(column)) {
+        type = Field::Floating::FLOAT64;
+    } else if (is_column<ColumnFloat32>(column)) {
+        type = Field::Floating::FLOAT32;
+    }
+    return {.values = column, .nulls = nulls, .floating = type};
+}
+
+VIcebergTableWriter::PartitionRouteIndex::Field VIcebergTableWriter::PartitionRouteIndex::_field(
+        size_t i) const {
+    return i < _fields.size() ? _fields[i] : _describe(i);
+}
+
+uint64_t VIcebergTableWriter::PartitionRouteIndex::_int_key(size_t row) const {
+    return _nulls && _nulls[row] ? (1ULL << 32) : static_cast<uint32_t>(_ints->get_data()[row]);
+}
+
+uint64_t VIcebergTableWriter::PartitionRouteIndex::_hash(size_t row) const {
+    size_t seed = 0;
+    for (size_t i = 0; i < _block.columns(); ++i) {
+        auto field = _field(i);
+        if (!field.values) {
+            continue;
+        }
+        auto value = field.at(row);
+        HashUtil::hash_combine(seed, value ? value->size : std::string_view::npos);
+        if (value && value->size) {
+            seed = HashUtil::xxHash64WithSeed(value->data, value->size, seed);
+        }
+    }
+    return seed;
+}
+
+bool VIcebergTableWriter::PartitionRouteIndex::_equal(size_t a, size_t b) const {
+    for (size_t i = 0; i < _block.columns(); ++i) {
+        auto field = _field(i);
+        if (field.values && field.at(a) != field.at(b)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
     RETURN_IF_ERROR(_process_row_lineage_columns(output_block));
     RETURN_IF_ERROR(iceberg::validate_write_block(*_schema, output_block));
 
-    std::unordered_map<std::shared_ptr<IPartitionWriterBase>, iceberg::PartitionRows>
-            writer_positions;
+    std::unordered_map<std::shared_ptr<IPartitionWriterBase>, PartitionRows> writer_positions;
     _row_count += output_block.rows();
 
     // Case 1: Full static partition - all data goes to a single partition
@@ -583,7 +706,7 @@ Status VIcebergTableWriter::_write_prepared_block(Block& output_block) {
             }
         }
         transforming = false;
-        iceberg::PartitionRouteIndex routes(transformed_block);
+        PartitionRouteIndex routes(transformed_block);
         for (int i = 0; i < output_block.rows(); ++i) {
             auto route = routes.find(i);
             if (route.match) {

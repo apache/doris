@@ -47,7 +47,6 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamptz.h"
 #include "core/data_type/data_type_varbinary.h"
-#include "exec/sink/writer/iceberg/iceberg_partition_route.h"
 #include "exec/sink/writer/iceberg/partition_transformers.h"
 #include "exec/sink/writer/iceberg/viceberg_partition_writer.h"
 #include "exec/sink/writer/iceberg/vpartition_writer_base.h"
@@ -765,8 +764,8 @@ TEST(VIcebergTableWriterTest, CompareLaterRouteFieldsOnHashCollision) {
         suffix->insert_data(value.data(), value.size());
     }
     Block block({{std::move(prefix), type, "p"}, {std::move(suffix), type, "q"}});
-    std::unordered_map<size_t, iceberg::PartitionRows> groups;
-    iceberg::PartitionRouteIndex routes(block);
+    std::unordered_map<size_t, VIcebergTableWriter::PartitionRows> groups;
+    VIcebergTableWriter::PartitionRouteIndex routes(block);
     // Force identical full hashes by attaching different representatives to row 0's
     // probe. Only the final field distinguishes them. Exhaustion must return a miss.
     size_t inserted = 0;
@@ -964,7 +963,7 @@ static void check_route_growth(bool direct) {
 
 TEST(VIcebergTableWriterTest, GrowRoutesOnlyForKeysInThisBlock) {
     // Guard the payload of the standard writer map independently of tracked allocations.
-    static_assert(sizeof(iceberg::PartitionRows) == sizeof(IColumn::Permutation));
+    static_assert(sizeof(VIcebergTableWriter::PartitionRows) == sizeof(IColumn::Permutation));
     const auto previous = config::mem_tracker_consume_min_size_bytes;
     Defer restore([&] { config::mem_tracker_consume_min_size_bytes = previous; });
     config::mem_tracker_consume_min_size_bytes = 1 << 20;
@@ -1071,9 +1070,9 @@ TEST(VIcebergTableWriterTest, CompareNonFinalFieldBeyondInlineStorageOnHashColli
         block.insert({std::move(values), type, fmt::format("p{}", i)});
     }
 
-    iceberg::PartitionRows different(1);
-    iceberg::PartitionRows same(0);
-    iceberg::PartitionRouteIndex routes(block);
+    VIcebergTableWriter::PartitionRows different(1);
+    VIcebergTableWriter::PartitionRows same(0);
+    VIcebergTableWriter::PartitionRouteIndex routes(block);
     // Give row 1 the full hash of row 0. Only field 17 distinguishes them.
     routes.insert(routes.find(0), different);
     auto miss = routes.find(0);
