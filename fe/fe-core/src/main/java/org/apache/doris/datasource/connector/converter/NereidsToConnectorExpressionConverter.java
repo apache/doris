@@ -222,7 +222,7 @@ public final class NereidsToConnectorExpressionConverter {
     }
 
     /** Mirrors {@code op} across the operands: {@code 1 < id} is {@code id > 1}. */
-    private static ConnectorComparison.Operator commute(ConnectorComparison.Operator op) {
+    static ConnectorComparison.Operator commute(ConnectorComparison.Operator op) {
         switch (op) {
             case LT:
                 return ConnectorComparison.Operator.GT;

@@ -35,9 +35,13 @@ import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.Between;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.LessThan;
+import org.apache.doris.nereids.trees.expressions.LessThanEqual;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 
@@ -93,6 +97,24 @@ public class UnboundExpressionToConnectorPredicateConverterTest {
         // it equals what the analyzed-plan-side converter would produce for the same Doris type.
         Assertions.assertEquals(ExprToConnectorExpressionConverter.typeToConnectorType(ScalarType.INT),
                 ((ConnectorColumnRef) cmp.getLeft()).getType());
+    }
+
+    @Test
+    public void literalFirstComparisonsPreserveTheRewriteScope() throws Exception {
+        UnboundSlot a = col("a");
+        IntegerLiteral five = new IntegerLiteral(5);
+        assertSamePredicate(new LessThan(five, a), new GreaterThan(a, five));
+        assertSamePredicate(new LessThanEqual(five, a), new GreaterThanEqual(a, five));
+        assertSamePredicate(new GreaterThan(five, a), new LessThan(a, five));
+        assertSamePredicate(new GreaterThanEqual(five, a), new LessThanEqual(a, five));
+        assertSamePredicate(new EqualTo(five, a), new EqualTo(a, five));
+    }
+
+    private static void assertSamePredicate(Expression literalFirst, Expression columnFirst) throws Exception {
+        ExternalTable target = table();
+        Assertions.assertEquals(
+                UnboundExpressionToConnectorPredicateConverter.convert(columnFirst, target).getExpression(),
+                UnboundExpressionToConnectorPredicateConverter.convert(literalFirst, target).getExpression());
     }
 
     @Test

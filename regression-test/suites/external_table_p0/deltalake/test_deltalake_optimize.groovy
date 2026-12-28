@@ -53,6 +53,10 @@ suite("test_deltalake_optimize", "p0,external,deltalake,external_docker") {
     assertEquals("BIN_PACK", dryRes[0][2])
     assertEquals("3", dryRes[0][3].toString())
     assertEquals("1", dryRes[0][5].toString())
+    def p2 = sql("""alter table opt_events execute optimize("dry_run"="true") where pt > 'p1'""")
+    assertEquals(1, p2.size())
+    assertEquals("{pt=p2}", p2[0][1])
+    assertEquals(p2, sql("""alter table opt_events execute optimize("dry_run"="true") where 'p1' < pt"""))
     assertEquals(vBeforeDry, sql('select max(version) from `opt_events$history`')[0][0] as long)
 
     // Execute OPTIMIZE scoped to pt='p1': compacts 3 files -> 1 file, purges 1 DV (1 deleted row), touches 0 p2 files.
