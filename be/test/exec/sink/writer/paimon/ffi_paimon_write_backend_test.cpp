@@ -755,6 +755,43 @@ TEST_F(FfiPaimonWriteBackendTest, EncoderScratchIsPartOfWriterCredit) {
     }
 }
 
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, KeyedAvroFlushSharesSdkCredit) {
+    config::paimon_rust_writer_memory_limit_bytes = 64 * 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, KeyedAvroFlushSharesSdkCredit) {
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,
+        "fields":[{"id":0,"name":"id","type":"INT NOT NULL"},
+                  {"id":1,"name":"v","type":"STRING"}],
+        "highestFieldId":1,"partitionKeys":[],"primaryKeys":["id"],
+        "options":{"bucket":"2","file.format":"avro","avro.codec":"null","metadata.stats-mode":"none",
+                   "write-only":"true","changelog-producer":"input","write-buffer-size":"1048576 b"},
+        "timeMillis":0
+    })");
+    _sink.__set_column_names({"id", "v"});
+    ASSERT_TRUE(open().ok());
+    auto keys = ColumnInt32::create();
+    auto values = ColumnString::create();
+    std::string value(1280, 'v');
+    for (int i = 0; i < 4096; ++i) {
+        keys->insert_value(i);
+        values->insert_data(value.data(), value.size());
+    }
+    Block block({{std::move(keys), std::make_shared<DataTypeInt32>(), "id"},
+                 {std::move(values), std::make_shared<DataTypeString>(), "v"}});
+    ASSERT_TRUE(write(block).ok());
+    std::vector<TPaimonCommitMessage> messages;
+    ASSERT_TRUE(_writer->prepare_commit(messages).ok());
+    EXPECT_EQ(counter("InputRows"), 4096);
+    EXPECT_GT(messages.size(), 1);
+    EXPECT_GT(file_count(), 2);
+    _writer.reset();
+    ASSERT_TRUE(_backend.close().ok());
+    _state->finalize_external_file_report_cleanup(ExternalFileReportOutcome::REJECTED);
+    EXPECT_EQ(file_count(), 0);
+}
+
 DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, AvroStagingAcrossPartitions) {
     config::paimon_rust_writer_memory_limit_bytes = 64 * 1024 * 1024;
 }
@@ -772,21 +809,18 @@ TEST_F(FfiPaimonWriteBackendTest, AvroStagingAcrossPartitions) {
     ASSERT_TRUE(open().ok());
     // Each file can retain its own output chunk even after the input batch drains.
     std::string value(4 * 1024 * 1024, 'x');
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 12; ++i) {
         auto values = ColumnString::create();
         values->insert_data(value.data(), value.size());
         auto partitions = ColumnInt32::create();
         partitions->insert_value(i);
         Block block({{std::move(values), std::make_shared<DataTypeString>(), "s"},
                      {std::move(partitions), std::make_shared<DataTypeInt32>(), "p"}});
-        auto status = write(block);
-        if (i < 3) {
-            ASSERT_TRUE(status.ok()) << status;
-        } else {
-            EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status;
-            EXPECT_NE(status.to_string().find("encoder allocation"), std::string::npos);
-        }
+        ASSERT_TRUE(write(block).ok());
     }
+    // Files closed at an internal prepare still belong to the same uncommitted operation.
+    EXPECT_GT(file_count(), 0);
+    EXPECT_GT(counter("PreparedCommitMessages"), 0);
     ASSERT_TRUE(_writer->abort().ok());
     _writer.reset();
     ASSERT_TRUE(_backend.close().ok());
@@ -810,7 +844,7 @@ TEST_F(FfiPaimonWriteBackendTest, SkewedRowPartitionTailsStayWithinCredit) {
     _sink.__set_column_names({"s", "p"});
     ASSERT_TRUE(open().ok());
     // Small rows fill a block. The last row keeps most of the bytes in each partition.
-    for (int i = 0; i <= 5; ++i) {
+    for (int i = 0; i <= 8; ++i) {
         auto values = ColumnString::create();
         auto partitions = ColumnInt32::create();
         for (int row = 0; row < 128; ++row) {
@@ -820,14 +854,12 @@ TEST_F(FfiPaimonWriteBackendTest, SkewedRowPartitionTailsStayWithinCredit) {
         }
         Block block({{std::move(values), std::make_shared<DataTypeString>(), "s"},
                      {std::move(partitions), std::make_shared<DataTypeInt32>(), "p"}});
-        auto status = write(block);
-        if (i < 5) {
-            ASSERT_TRUE(status.ok()) << status;
-        } else {
-            EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status;
-            EXPECT_NE(status.to_string().find("encoder allocation"), std::string::npos);
-        }
+        ASSERT_TRUE(write(block).ok());
     }
+    std::vector<TPaimonCommitMessage> messages;
+    ASSERT_TRUE(_writer->prepare_commit(messages).ok());
+    EXPECT_GT(messages.size(), 1);
+    EXPECT_GE(counter("PreparedCommitMessages"), 9);
     ASSERT_TRUE(_writer->abort().ok());
     _writer.reset();
     ASSERT_TRUE(_backend.close().ok());

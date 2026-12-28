@@ -159,6 +159,8 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             createPk("sum_${fmt}", "v INT", """${fixed}, 'merge-engine'='aggregation',
                 'fields.v.aggregate-function'='sum', 'deletion-vectors.enabled'='true',
                 'deletion-vectors.merge-on-read'='true'"""),
+            createPk("decimal_sum_${fmt}", "seq INT, v DECIMAL(3,0)", """${fixed}, 'merge-engine'='aggregation',
+                'sequence.field'='seq', 'fields.v.aggregate-function'='sum'"""),
             createPk("fixed_seq_${fmt}", "v INT, label STRING", "${fixed}, 'sequence.field'='v'"),
             createPk("many_buckets_${fmt}", "v INT", """'file.format'='${fmt}', 'metadata.stats-mode'='none',
                 'write-only'='true', 'bucket'='128'"""),
@@ -341,8 +343,14 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             checkWriter()
             assertEquals([[1,14],[2,0]], sql("SELECT id,v FROM ${sumTable} ORDER BY id"))
 
+            // Java keeps the intermediate 1100 in a long. Rust drops it and restarts at -200.
+            sql """INSERT INTO decimal_sum_${fmt} SELECT 1,1,900 UNION ALL SELECT 1,2,200
+                    UNION ALL SELECT 1,3,-200"""
+            checkWriter("Java JNI", "merge_semantics")
+            assertEquals([[1,900]], sql("SELECT id,CAST(v AS INT) FROM decimal_sum_${fmt}"))
+
             // Opening a single bucket must not reserve buffers for all 128 buckets.
-            sql "INSERT INTO many_buckets_${fmt} VALUES (1,10)"
+            sql "INSERT INTO many_buckets_${fmt} SELECT 1,10"
             checkWriter()
             assertEquals([[1,10]], sql("SELECT * FROM many_buckets_${fmt}"))
 

@@ -111,7 +111,49 @@ public final class PaimonRustWriteSupport {
         if (core.mergeEngine() == CoreOptions.MergeEngine.FIRST_ROW) {
             return Optional.of("first_row_requires_compaction");
         }
+        // The writer reduces duplicate keys before persisting a run. A reader
+        // fallback cannot recover rows already folded with different semantics.
+        if (!append && !postpone && (!PaimonRustReaderCapabilities.hasCompatibleAggregates(table.schema())
+                || !compatibleMergeOptions())) {
+            return Optional.of("merge_semantics");
+        }
         return Optional.empty();
+    }
+
+    private boolean compatibleMergeOptions() {
+        // Rust parses enum spellings with ASCII case folding and trims UTF-8 field names.
+        for (String key : List.of("merge-engine", "sequence.field.sort-order")) {
+            if (options.getOrDefault(key, "").chars().anyMatch(c -> c > 127)) {
+                return false;
+            }
+        }
+        String sequence = options.get("sequence.field");
+        if (sequence != null) {
+            for (String field : sequence.split(",", -1)) {
+                if (field.isEmpty() || !field.equals(field.strip()) || !table.schema().fieldNames().contains(field)) {
+                    return false;
+                }
+            }
+        }
+        if (core.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE) {
+            return true;
+        }
+        // Sequence groups, retracts and order-sensitive collection require a
+        // Java reduction across partial runs. Keep scalar insert-only aggregates.
+        if (options.containsKey("rowkind.field") || options.containsKey("partial-update.remove-record-on-delete")) {
+            return false;
+        }
+        for (Map.Entry<String, String> entry : options.entrySet()) {
+            String key = entry.getKey();
+            if (key.startsWith("fields.") && (key.endsWith(".sequence-group")
+                    || key.endsWith(".sequence-group.sort-order")
+                    || ((key.endsWith(".aggregate-function") || key.equals("fields.default-aggregate-function"))
+                            && !Set.of("sum", "min", "max", "last_value", "last_non_null_value")
+                                    .contains(entry.getValue())))) {
+                return false;
+            }
+        }
+        return true;
     }
 
     private Optional<String> checkFormats(List<String> columns) {
@@ -236,9 +278,6 @@ public final class PaimonRustWriteSupport {
             }
             if ((mergeOnRead && key.equals("deletion-vectors.enabled") && Boolean.parseBoolean(option.getValue()))
                     || (!append && key.equals("rowkind.field") && supportsRowKind(table, option.getValue()))
-                    // File indexes allocate a filter per open file outside the SDK credit.
-                    || ("parquet".equals(format) && (!input || "parquet".equals(logFormat))
-                            && supportedIndex(table, key, option.getValue()))
                     || (input && key.equals("changelog-producer"))) {
                 continue;
             }
@@ -248,6 +287,7 @@ public final class PaimonRustWriteSupport {
             }
             // External-path rolling differs from Java. Automatic compaction also
             // needs the Java writer; the FE committer only publishes Rust files.
+            // Each open file allocates a filter per indexed column outside SDK memory accounting.
             if (key.startsWith("file-index.") || key.startsWith("global-index.")
                     || key.startsWith("data-file.external-paths")
                     || (!core.writeOnly() && (key.startsWith("compaction.") || key.startsWith("num-sorted-run.")))
@@ -336,7 +376,7 @@ public final class PaimonRustWriteSupport {
         return options.containsKey("commit.force-compact") || !"parquet".equals(format)
                 || !"main".equals(CoreOptions.branch(options))
                 || "s3a".equals(scheme) || "oss".equals(scheme) || input
-                || options.containsKey("rowkind.field") || options.containsKey("file-index.bloom-filter.columns")
+                || options.containsKey("rowkind.field")
                 || Boolean.parseBoolean(options.get("deletion-vectors.enabled"))
                 || Boolean.parseBoolean(options.get("row-tracking.enabled"))
                 || table.schema().fields().stream().anyMatch(field -> field.defaultValue() != null
@@ -368,41 +408,6 @@ public final class PaimonRustWriteSupport {
                 && !table.schema().bucketKeys().contains(name)
                 && table.schema().fields().stream().anyMatch(field -> name.equals(field.name())
                         && field.type().getTypeRoot() == DataTypeRoot.VARCHAR && field.defaultValue() == null);
-    }
-
-    private static boolean supportedIndex(FileStoreTable table, String key, String columns) {
-        // Bitmap retains distinct keys until file close, outside the Rust writer's budget.
-        if (!key.equals("file-index.bloom-filter.columns")) {
-            return false;
-        }
-        for (String name : columns.split(",", -1)) {
-            if (table.schema().fields().stream().noneMatch(field -> field.name().equals(name.trim())
-                    && supportsBloomFilter(field.type()))) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private static boolean supportsBloomFilter(DataType type) {
-        switch (type.getTypeRoot()) {
-            case BINARY:
-            case VARBINARY:
-            case FLOAT:
-            case DOUBLE:
-            case DATE:
-            case TIMESTAMP_WITHOUT_TIME_ZONE:
-            case TIMESTAMP_WITH_LOCAL_TIME_ZONE:
-            case CHAR:
-            case TINYINT:
-            case SMALLINT:
-            case INTEGER:
-            case BIGINT:
-            case VARCHAR:
-                return true;
-            default:
-                return false;
-        }
     }
 
     private static boolean supportsDefault(DataField field) {

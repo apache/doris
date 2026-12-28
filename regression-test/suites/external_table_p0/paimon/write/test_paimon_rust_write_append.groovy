@@ -51,6 +51,10 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_nested;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_nested (
             id INT, items ARRAY<STRUCT<a:INT,b:STRING>>, attrs MAP<STRING,INT>
+        ) USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet');
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_nested_index;
+        CREATE TABLE paimon.test_paimon_rust_write_db.t_nested_index (
+            id INT, items ARRAY<STRUCT<a:INT,b:STRING>>, attrs MAP<STRING,INT>
         ) USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet',
             'file-index.bloom-filter.columns'='id');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc;
@@ -384,7 +388,9 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             batches.add(batch)
             sql "INSERT INTO t_nested ${batch}"
             checkWriter("Rust FFI", "supported_append", ["InputRows", "RustWriteTime"])
-            checkIndex("t_nested", "id", "bloom-filter", 2 * batches.size())
+            sql "INSERT INTO t_nested_index ${batch}"
+            checkWriter("Java JNI", "table_option:file-index.bloom-filter.columns", ["NativePageMemoryPeak"])
+            checkIndex("t_nested_index", "id", "bloom-filter", 2 * batches.size())
             def source = batches.join(" UNION ALL ")
             assertEquals(sql("SELECT ${nestedProjection} FROM (${source}) src ORDER BY id"),
                     sql("SELECT ${nestedProjection} FROM t_nested ORDER BY id"))
@@ -418,7 +424,9 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         def expectedRows = sql("SELECT ${projection} FROM (${replacementRows}) src ORDER BY id")
         sql "INSERT OVERWRITE TABLE t_nested ${replacementRows}"
         checkWriter("Rust FFI", "supported_overwrite", ["RustWriteTime"])
-        checkIndex("t_nested", "id", "bloom-filter", 2)
+        sql "INSERT OVERWRITE TABLE t_nested_index ${replacementRows}"
+        checkWriter("Java JNI", "table_option:file-index.bloom-filter.columns", ["NativePageMemoryPeak"])
+        checkIndex("t_nested_index", "id", "bloom-filter", 2)
         def replaced = sql("SELECT ${projection} FROM t_nested ORDER BY id")
         assertEquals(expectedRows, replaced)
         // Spark ANSI mode throws on items[0] for an empty array. get returns NULL like Doris.
@@ -470,7 +478,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                    CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6))
             UNION ALL
             SELECT 2, false, CAST(-1.5 AS DOUBLE), DATE '2020-02-02', CAST(NULL AS DATETIMEV2(6))"""
-        checkWriter("Java JNI", "table_option:file-index.bitmap.columns", ["NativePageMemoryPeak"])
+        checkWriter("Java JNI", "table_option:file-index.", ["NativePageMemoryPeak"])
         ["active", "ts"].each { checkIndex("t_index_types", it, "bitmap", 2) }
         ["v", "d"].each { checkIndex("t_index_types", it, "bloom-filter", 2) }
         assertEquals([[1]], sql("""SELECT id FROM t_index_types WHERE active AND v=0.5

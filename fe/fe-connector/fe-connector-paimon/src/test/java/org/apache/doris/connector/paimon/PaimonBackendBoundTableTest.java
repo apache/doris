@@ -460,7 +460,7 @@ public class PaimonBackendBoundTableTest {
         for (boolean append : List.of(false, true)) {
             for (boolean overwrite : List.of(false, true)) {
                 for (String producer : append ? List.of("none") : List.of("none", "input")) {
-                    Map<String, String> options = Map.of("bucket", append ? "-1" : "1", "write-only", "true",
+                    Map<String, String> options = Map.of("bucket", append ? "-1" : "+1", "write-only", "true",
                             "file.format", "PARQUET", "changelog-producer", producer, "changelog-file.format", "Row");
                     FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
                             new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
@@ -471,6 +471,8 @@ public class PaimonBackendBoundTableTest {
                     TableSchema rust = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
                             binding.getTableDescriptor(Map.of(), true).getSchemaJson(), TableSchema.class);
                     boolean log = !append && !overwrite && producer.equals("input");
+                    Assertions.assertEquals(append ? "-1" : "1", rust.options().get("bucket"));
+                    Assertions.assertEquals(append ? "-1" : "+1", table.options().get("bucket"));
                     Assertions.assertEquals("parquet", rust.options().get("file.format"));
                     Assertions.assertEquals(log ? "row" : null, rust.options().get("changelog-file.format"));
                     Assertions.assertEquals(log ? "1 mb" : "8 mb", rust.options().get("write.parquet-buffer-size"));

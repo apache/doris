@@ -41,6 +41,7 @@ import org.apache.paimon.types.VectorType;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.StreamCorruptedException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
@@ -48,7 +49,7 @@ import java.nio.ByteOrder;
 /** Distinguish the two positional layouts of a primary-key Row file before picking a reader. */
 final class PaimonRowLayout {
     // One writer fixes the layout for the entire file, but a per-write override leaves
-    // the schema ID unchanged. Inspect one record, bounded independently of file size.
+    // the schema ID unchanged. Inspect the first block, bounded independently of file size.
     private static final int MAX_BLOCK = 8 * 1024 * 1024;
     private final byte[] chunk = new byte[64 * 1024];
     private final ByteBuffer compressed = ByteBuffer.allocateDirect(chunk.length);
@@ -63,26 +64,38 @@ final class PaimonRowLayout {
             }
             int rows = block.getInt(block.limit() - 4);
             if (rows <= 0 || rows > (block.limit() - 4) / 4) {
-                throw new IOException("Invalid Row block count");
+                throw new StreamCorruptedException("Invalid Row block count");
             }
             int offsets = block.limit() - 4 - rows * 4;
-            int end = rows == 1 ? offsets : block.getInt(offsets + 4);
-            if (block.getInt(offsets) != 0 || end <= 0 || end > offsets) {
-                throw new IOException("Invalid Row record boundary");
-            }
-            block.limit(end);
             RowType values = schema.logicalRowType();
             RowType keys = PrimaryKeyTableUtils.addKeyNamePrefix(schema.logicalTrimmedPrimaryKeysType());
-            if (matches(KeyValue.schema(RowType.of(), values)) || !matches(KeyValue.schema(keys, values))) {
-                throw new DorisConnectorException("Cannot safely read a thin or ambiguous primary-key Paimon Row "
-                        + "file. Check data-file.thin-mode and rewrite the affected files.");
+            RowType full = KeyValue.schema(keys, values);
+            RowType thin = KeyValue.schema(RowType.of(), values);
+            // A nullable value preceding a required key can make the first record
+            // fit both widths. Use the remaining offsets before declaring ambiguity.
+            int start = 0;
+            for (int row = 0; row < rows; row++) {
+                int end = row + 1 == rows ? offsets : block.getInt(offsets + (row + 1) * 4);
+                if (block.getInt(offsets) != 0 || end <= start || end > offsets) {
+                    throw new StreamCorruptedException("Invalid Row record boundary");
+                }
+                if (!matches(full, start, end)) {
+                    break;
+                }
+                if (!matches(thin, start, end)) {
+                    return;
+                }
+                start = end;
             }
+            throw new DorisConnectorException("Cannot safely read a thin or ambiguous primary-key Paimon Row "
+                    + "file. Check data-file.thin-mode and rewrite the affected files.");
         } catch (IOException | ZstdException e) {
             // Leave genuinely missing or unreadable files to the SDK's scan policy.
             // Neither an ambiguous layout nor a probe limit is evidence of corruption.
             try {
                 if (options.scanIgnoreLostFile() || options.scanIgnoreCorruptFile()) {
-                    boolean corrupt = e instanceof EOFException || e instanceof ZstdException;
+                    boolean corrupt = e instanceof EOFException || e instanceof ZstdException
+                            || e instanceof StreamCorruptedException;
                     if (io.exists(path) ? corrupt && options.scanIgnoreCorruptFile() : options.scanIgnoreLostFile()) {
                         return;
                     }
@@ -127,13 +140,16 @@ final class PaimonRowLayout {
         }
     }
 
-    private boolean matches(RowType type) {
-        block.rewind();
+    private boolean matches(RowType type, int start, int end) {
+        int limit = block.limit();
+        block.position(start).limit(end);
         try {
             skipRow(type);
             return !block.hasRemaining();
         } catch (BufferUnderflowException | IllegalArgumentException e) {
             return false;
+        } finally {
+            block.limit(limit);
         }
     }
 
@@ -151,6 +167,9 @@ final class PaimonRowLayout {
         for (int i = 0; i < type.getFieldCount(); i++) {
             if (!isNull(start, i)) {
                 skipField(type.getTypeAt(i));
+            } else if (!type.getTypeAt(i).isNullable()) {
+                // In particular a mandatory key cannot be a NULL bit in a thin layout.
+                throw new BufferUnderflowException();
             }
         }
     }

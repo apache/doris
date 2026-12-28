@@ -68,6 +68,25 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
+    public void aggregateWritersCheckDuplicateReductionBeforeFlush() {
+        for (String format : List.of("avro", "row", "parquet")) {
+            Map<String, String> options = new HashMap<>(Map.of("file.format", format, "bucket", "1",
+                    "write-only", "true", "metadata.stats-mode", "none", "merge-engine", "aggregation",
+                    "sequence.field", "seq", "fields.v.aggregate-function", "sum"));
+            List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                    DataTypes.FIELD(1, "seq", DataTypes.INT()), DataTypes.FIELD(2, "v", DataTypes.DECIMAL(3, 0)));
+            Assertions.assertEquals(Optional.of("merge_semantics"),
+                    reason(writeTable(fields, List.of(), List.of("id"), options)));
+            options.remove("fields.v.aggregate-function");
+            options.put("fields.default-aggregate-function", "sum");
+            Assertions.assertEquals(Optional.of("merge_semantics"),
+                    reason(writeTable(fields, List.of(), List.of("id"), options)));
+            options.put("fields.v.aggregate-function", "last_value");
+            Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of(), List.of("id"), options)));
+        }
+    }
+
+    @Test
     public void testRowAndAvroRoutes() {
         List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
                 DataTypes.FIELD(1, "v", DataTypes.DECIMAL(18, 2)));
@@ -554,7 +573,7 @@ public class PaimonRustWriteSupportTest {
                 DataTypes.FIELD(0, "id", DataTypes.INT()));
         List<String> columns = Collections.singletonList("id");
         table.options().put("file-index.bloom-filter.columns", "id");
-        Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+        Assertions.assertEquals(Optional.of("table_option:file-index.bloom-filter.columns"), reason(table));
         table.options().remove("file-index.bloom-filter.columns");
         table.options().put("fields.id.ignore-delete", "true");
         Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
@@ -673,13 +692,25 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
+    public void wideParquetIndexUsesJava() {
+        DataField[] fields = new DataField[256];
+        for (int i = 0; i < fields.length; i++) {
+            fields[i] = DataTypes.FIELD(i, "c" + i, DataTypes.INT());
+        }
+        FileStoreTable table = table("file:/warehouse/events", fields);
+        table.options().put("write-only", "true");
+        table.options().put("commit.force-compact", "false");
+        table.options().put("file-index.bloom-filter.columns", String.join(",", table.schema().fieldNames()));
+        Assertions.assertEquals(Optional.of("table_option:file-index.bloom-filter.columns"), reason(table));
+    }
+
+    @Test
     public void testIndexColumnsAndUnknownIndexOnBranch() {
         List<String> columns = Collections.singletonList("id");
         FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "id", DataTypes.INT()));
         for (String key : Arrays.asList("file-index.bloom-filter.columns", "file-index.bitmap.columns")) {
             table.options().put(key, "id");
-            Assertions.assertEquals(key.equals("file-index.bloom-filter.columns"),
-                    PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
+            Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
             table.options().put(key, "id,missing");
             Assertions.assertFalse(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));
             table.options().remove(key);
@@ -700,7 +731,7 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
-    public void testIndexCodecsMatchTheIndexedType() {
+    public void testIndexedColumnsStayOnJavaAcrossTypes() {
         for (DataField field : List.of(DataTypes.FIELD(0, "v", DataTypes.BOOLEAN()),
                 DataTypes.FIELD(0, "v", DataTypes.BYTES()), DataTypes.FIELD(0, "v", DataTypes.DATE()),
                 DataTypes.FIELD(0, "v", DataTypes.DOUBLE()), DataTypes.FIELD(0, "v", DataTypes.TIMESTAMP(6)),
@@ -709,10 +740,8 @@ public class PaimonRustWriteSupportTest {
             for (String index : List.of("bitmap", "bloom-filter")) {
                 FileStoreTable table = table("file:/warehouse/events", field);
                 table.options().put("file-index." + index + ".columns", "v");
-                boolean expected = index.equals("bloom-filter") && !field.type().equals(DataTypes.DECIMAL(9, 2))
-                        && !field.type().equals(DataTypes.BOOLEAN());
-                Assertions.assertEquals(expected, PaimonRustWriteSupport.isSupported(table,
-                        List.of("v"), Collections.emptyMap()), index + " " + field.type());
+                Assertions.assertEquals(Optional.of("table_option:file-index." + index + ".columns"),
+                        reason(table), index + " " + field.type());
             }
         }
     }

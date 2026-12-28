@@ -305,6 +305,9 @@ final class PaimonWriteBinding {
             boolean input = !overwrite && !backendTable.primaryKeys().isEmpty()
                     && core.bucket() != BucketMode.POSTPONE_BUCKET
                     && core.changelogProducer() == CoreOptions.ChangelogProducer.INPUT;
+            // Java accepts signed and zero-padded bucket counts. Send its numeric
+            // interpretation so the native parser and encoder reserve the same buckets.
+            options.put("bucket", Integer.toString(core.bucket()));
             options.put("file.format", core.formatType());
             if (input && core.changelogFileFormat() != null) {
                 options.put("changelog-file.format", core.changelogFileFormat());

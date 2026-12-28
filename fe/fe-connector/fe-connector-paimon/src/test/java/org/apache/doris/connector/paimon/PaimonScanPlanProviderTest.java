@@ -2083,7 +2083,7 @@ public class PaimonScanPlanProviderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"full", "lost", "empty", "corrupt"})
+    @ValueSource(strings = {"full", "lost", "empty", "corrupt", "count", "offset"})
     public void rowLayoutUsesPhysicalEvidenceAndHonorsScanPolicy(String scenario, @TempDir Path warehouse)
             throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
@@ -2111,7 +2111,13 @@ public class PaimonScanPlanProviderTest {
             if (lost) {
                 java.nio.file.Files.delete(file);
             } else {
-                java.nio.file.Files.write(file, scenario.equals("empty") ? new byte[0] : new byte[64]);
+                byte[] broken = switch (scenario) {
+                    case "empty" -> new byte[0];
+                    case "count" -> com.github.luben.zstd.Zstd.compress(new byte[8]);
+                    case "offset" -> com.github.luben.zstd.Zstd.compress(new byte[] {0, 1, 0, 0, 0, 1, 0, 0, 0});
+                    default -> new byte[64];
+                };
+                java.nio.file.Files.write(file, broken);
             }
             Assertions.assertThrows(DorisConnectorException.class, () -> assertRowProjection(table, List.of()));
             String missing = "scan.ignore-lost-files";
@@ -2119,6 +2125,44 @@ public class PaimonScanPlanProviderTest {
             FileStoreTable strict = table.copy(Map.of(lost ? corrupt : missing, "true"));
             Assertions.assertThrows(DorisConnectorException.class, () -> assertRowProjection(strict, List.of()));
             assertRowProjection(table.copy(Map.of(lost ? missing : corrupt, "true")), List.of());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void nullableValueBeforePrimaryKeyUsesFullRowLayout(boolean nullableKey, @TempDir Path warehouse)
+            throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "row_projection");
+            catalog.createTable(id, Schema.newBuilder().column("v", DataTypes.BIGINT()).column("id", DataTypes.INT())
+                    .primaryKey("id").option("bucket", "1").option("file.format", "row")
+                    .option("primary-key.nullable", Boolean.toString(nullableKey))
+                    .option("data-file.thin-mode", "false").option("write-only", "true")
+                    .option("deletion-vectors.enabled", "false").build(), false);
+            Table table = catalog.getTable(id);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(null, 1));
+                if (nullableKey) {
+                    write.write(GenericRow.of(7L, 2));
+                }
+                commit.commit(write.prepareCommit());
+            }
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "row_projection", List.of(), List.of());
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")),
+                    ConnectorScanRequest.builder(handle, List.of(new PaimonColumnHandle("v", 0))).build());
+            List<Long> values = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = table.newReadBuilder()
+                    .withReadType(table.rowType().project(new int[] {0})).newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> values.add(row.isNullAt(0) ? null : row.getLong(0)));
+            }
+            Assertions.assertEquals(nullableKey ? Arrays.asList(null, 7L) : Collections.singletonList(null), values);
         }
     }
 
