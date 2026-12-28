@@ -86,6 +86,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -123,7 +124,7 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         }
         TupleDomain<ColumnHandle> summary = TupleDomain.all();
         TrinoConnectorPredicateConverter converter = new TrinoConnectorPredicateConverter(
-                source.getTargetTable().getColumnHandleMap(), source.getTargetTable().getColumnMetadataMap());
+                source.getSchema().getColumnHandleMap(), source.getSchema().getColumnMetadataMap());
         try {
             for (Expr conjunct : conjuncts) {
                 summary = summary.intersect(converter.convertExprToTrinoTupleDomain(conjunct));
@@ -146,12 +147,13 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
             // the SPI getTableMetadata also parses unrelated SerDe properties and can fail on them.
             ConnectorTableHandle table = source.getTrinoConnectorTableHandle();
             List<?> keys = (List<?>) table.getClass().getMethod("getPartitionColumns").invoke(table);
-            Map<String, String> options = source.getCatalog().getTrinoConnectorPropertiesWithCreateTime();
+            Map<String, String> options = source.getSchema().getHivePartitionOptions();
             Map<?, ?> projection = partitionProjection(table, options);
             boolean glue = projection.isEmpty() && "glue".equalsIgnoreCase(options.get("hive.metastore"));
             boolean canonical = Boolean.parseBoolean(
                     options.get("hive.metastore.glue.assume-canonical-partition-keys"));
-            return converter.hivePartitionConstraint(conjuncts, keys, projection, glue, canonical);
+            return converter.hivePartitionConstraint(conjuncts, keys, projection, glue, canonical,
+                    Locale.getDefault(Locale.Category.FORMAT));
         } catch (ReflectiveOperationException | RuntimeException e) {
             LOG.warn("Failed to recover Hive partition pruning for a local Trino filter", e);
             return Constraint.alwaysTrue();
@@ -233,8 +235,8 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         }
 
         // push down projection
-        Map<String, ColumnHandle> columnHandleMap = source.getTargetTable().getColumnHandleMap();
-        Map<String, ColumnMetadata> columnMetadataMap = source.getTargetTable().getColumnMetadataMap();
+        Map<String, ColumnHandle> columnHandleMap = source.getSchema().getColumnHandleMap();
+        Map<String, ColumnMetadata> columnMetadataMap = source.getSchema().getColumnMetadataMap();
         Map<String, ColumnHandle> assignments = Maps.newLinkedHashMap();
         List<ConnectorExpression> projections = Lists.newArrayList();
         for (SlotDescriptor slotDescriptor : desc.getSlots()) {
@@ -302,8 +304,8 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         fileDesc.setTrinoConnectorTableHandle(encodeObjectToString(
                 source.getTrinoConnectorTableHandle(), objectMapperProvider));
 
-        Map<String, ColumnHandle> columnHandleMap = source.getTargetTable().getColumnHandleMap();
-        Map<String, ColumnMetadata> columnMetadataMap = source.getTargetTable().getColumnMetadataMap();
+        Map<String, ColumnHandle> columnHandleMap = source.getSchema().getColumnHandleMap();
+        Map<String, ColumnMetadata> columnMetadataMap = source.getSchema().getColumnMetadataMap();
         List<ColumnHandle> columnHandles = new ArrayList<>();
         List<ColumnMetadata> columnMetadataList = new ArrayList<>();
         for (SlotDescriptor slotDescriptor : source.getDesc().getSlots()) {

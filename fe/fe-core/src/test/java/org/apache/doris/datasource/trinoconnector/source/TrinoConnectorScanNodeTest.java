@@ -26,18 +26,22 @@ import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.IsNullPredicate;
+import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.analysis.TableName;
 import org.apache.doris.analysis.TryCastExpr;
 import org.apache.doris.analysis.TupleDescriptor;
+import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalCatalog;
 import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalTable;
+import org.apache.doris.datasource.trinoconnector.TrinoSchemaCacheValue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
+import com.google.common.collect.Lists;
 import io.airlift.slice.Slices;
 import io.trino.connector.ConnectorName;
 import io.trino.spi.connector.CatalogHandle;
@@ -45,7 +49,9 @@ import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorMetadata;
+import io.trino.spi.connector.ConnectorSplitManager;
 import io.trino.spi.connector.ConnectorTableHandle;
+import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
@@ -62,10 +68,15 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
 public class TrinoConnectorScanNodeTest {
+    public interface HiveDateColumn extends ColumnHandle {
+        String getName();
+    }
+
     public interface HiveHandle extends ConnectorTableHandle {
         List<ColumnHandle> getPartitionColumns();
 
@@ -82,11 +93,12 @@ public class TrinoConnectorScanNodeTest {
     }
 
     private final TrinoConnectorScanNode node = Mockito.mock(TrinoConnectorScanNode.class, Mockito.CALLS_REAL_METHODS);
+    private final TrinoSchemaCacheValue schema = Mockito.mock(TrinoSchemaCacheValue.class);
     private final TrinoConnectorSource source = Mockito.mock(TrinoConnectorSource.class);
     private final ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
     private final HiveHandle handle = Mockito.mock(HiveHandle.class);
     private final TrinoConnectorExternalCatalog catalog = Mockito.mock(TrinoConnectorExternalCatalog.class);
-    private final ColumnHandle dateKey = Mockito.mock(ColumnHandle.class);
+    private final HiveDateColumn dateKey = Mockito.mock(HiveDateColumn.class);
     private final ColumnHandle flag = Mockito.mock(ColumnHandle.class);
     private final ColumnHandle k = Mockito.mock(ColumnHandle.class);
     private final ColumnHandle partition = Mockito.mock(ColumnHandle.class);
@@ -99,6 +111,7 @@ public class TrinoConnectorScanNodeTest {
     public void setUp() throws Exception {
         TrinoConnectorExternalTable table = Mockito.mock(TrinoConnectorExternalTable.class);
         Connector connector = Mockito.mock(Connector.class);
+        Mockito.when(dateKey.getName()).thenReturn("d");
         Mockito.when(source.getConnectorName()).thenReturn(new ConnectorName("postgresql"));
         Mockito.when(source.getTargetTable()).thenReturn(table);
         Mockito.when(source.getConnector()).thenReturn(connector);
@@ -107,9 +120,10 @@ public class TrinoConnectorScanNodeTest {
         Mockito.when(source.getTrinoSession()).thenReturn(TestingSession.testSession());
         Mockito.when(source.getCatalogHandle()).thenReturn(CatalogHandle.createRootCatalogHandle(
                 "test", new CatalogHandle.CatalogVersion("default")));
-        Mockito.when(table.getColumnHandleMap())
+        Mockito.when(source.getSchema()).thenReturn(schema);
+        Mockito.when(schema.getColumnHandleMap())
                 .thenReturn(ImmutableMap.of("k", k, "p", partition, "d", dateKey, "flag", flag));
-        Mockito.when(table.getColumnMetadataMap())
+        Mockito.when(schema.getColumnMetadataMap())
                 .thenReturn(ImmutableMap.of("k", new ColumnMetadata("k", IntegerType.INTEGER),
                         "p", new ColumnMetadata("p", VarcharType.VARCHAR),
                         "d", new ColumnMetadata("d", DateType.DATE),
@@ -135,6 +149,58 @@ public class TrinoConnectorScanNodeTest {
             Mockito.verify(metadata, Mockito.never()).applyLimit(Mockito.any(), Mockito.any(), Mockito.anyLong());
         }
         return filter.getValue();
+    }
+
+    @Test
+    public void testScanKeepsOneSchemaAcrossRefresh() throws Exception {
+        TupleDescriptor desc = Mockito.mock(TupleDescriptor.class);
+        TrinoConnectorExternalTable table = Mockito.mock(TrinoConnectorExternalTable.class);
+        SlotDescriptor projected = Mockito.mock(SlotDescriptor.class);
+        Mockito.when(projected.getColumn()).thenReturn(new Column("p", Type.STRING));
+        Mockito.when(desc.getSlots()).thenReturn(Lists.newArrayList(projected));
+        Mockito.doReturn(table).when(desc).getTable();
+        Mockito.doReturn(catalog).when(table).getCatalog();
+        Connector connector = Mockito.mock(Connector.class);
+        ConnectorSplitManager splits = Mockito.mock(ConnectorSplitManager.class);
+        ConnectorTransactionHandle transaction = Mockito.mock(ConnectorTransactionHandle.class);
+        CatalogHandle catalogHandle = source.getCatalogHandle();
+        Mockito.when(catalog.getTrinoCatalogHandle()).thenReturn(catalogHandle);
+        Mockito.when(catalog.getTrinoSession()).thenReturn(TestingSession.testSession());
+        Mockito.when(catalog.getConnector()).thenReturn(connector);
+        Mockito.when(catalog.getConnectorName()).thenReturn(new ConnectorName("hive"));
+        Mockito.when(connector.getSplitManager()).thenReturn(splits);
+        Mockito.when(splits.getSplits(Mockito.eq(transaction), Mockito.any(), Mockito.eq(handle),
+                Mockito.any(), Mockito.any())).thenThrow(stop);
+        Mockito.when(handle.getPartitionColumns()).thenReturn(ImmutableList.of(partition));
+        TrinoSchemaCacheValue first = new TrinoSchemaCacheValue(ImmutableList.of(), metadata, Optional.of(handle),
+                transaction, ImmutableMap.of("p", partition),
+                ImmutableMap.of("p", new ColumnMetadata("p", VarcharType.VARCHAR)), ImmutableMap.of());
+        // A refresh replaces the cache entry immediately after the first lookup.
+        TrinoSchemaCacheValue refreshed = new TrinoSchemaCacheValue(ImmutableList.of(),
+                Mockito.mock(ConnectorMetadata.class), Optional.of(Mockito.mock(HiveHandle.class)),
+                Mockito.mock(ConnectorTransactionHandle.class), ImmutableMap.of("p", Mockito.mock(ColumnHandle.class)),
+                ImmutableMap.of("p", new ColumnMetadata("p", IntegerType.INTEGER)), ImmutableMap.of());
+        Mockito.when(table.getSchemaCacheValue()).thenReturn(Optional.of(first)).thenReturn(Optional.of(refreshed));
+        Mockito.when(table.getSchemaForScan()).thenCallRealMethod();
+        Mockito.when(table.getConnectorTableHandle()).thenCallRealMethod();
+        Mockito.when(table.getConnectorMetadata()).thenCallRealMethod();
+        Mockito.when(table.getConnectorTransactionHandle()).thenCallRealMethod();
+        Mockito.when(table.getColumnHandleMap()).thenCallRealMethod();
+        Mockito.when(table.getColumnMetadataMap()).thenCallRealMethod();
+        TrinoConnectorSource pinned = new TrinoConnectorSource(desc);
+        Deencapsulation.setField(node, "source", pinned);
+        Deencapsulation.setField(node, "desc", desc);
+        Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("x"));
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(partition,
+                Domain.singleValue(VarcharType.VARCHAR, Slices.utf8Slice("x")))), scan(key, local).getSummary());
+        Mockito.verify(metadata).applyProjection(Mockito.any(), Mockito.eq(handle), Mockito.anyList(),
+                Mockito.eq(first.getColumnHandleMap()));
+        Mockito.verify(table).getSchemaCacheValue();
+        Mockito.verify(table, Mockito.never()).getColumnHandleMap();
+        Mockito.verify(table, Mockito.never()).getColumnMetadataMap();
+        Mockito.verifyNoInteractions(refreshed.getConnectorMetadata());
+        Mockito.verify(splits).getSplits(Mockito.eq(transaction), Mockito.any(), Mockito.eq(handle),
+                Mockito.any(), Mockito.any());
     }
 
     @Test
@@ -179,9 +245,88 @@ public class TrinoConnectorScanNodeTest {
     }
 
     @Test
+    public void testProjectionSettingsStayWithTheSchemaAfterCatalogAlter() throws Exception {
+        hivePartitionedBy(dateKey);
+        Mockito.when(schema.getHivePartitionOptions())
+                .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "true"));
+        // ALTER CATALOG disabled projection after the scan captured its schema and transaction.
+        Mockito.when(catalog.getHivePartitionOptions())
+                .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "false"));
+        Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
+                "projection.enabled", "true", "projection.d.type", "date", "projection.d.format", "yyyy-dd-MM")));
+        Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "d"),
+                new DateLiteral("2023-05-08", Type.DATEV2));
+        Constraint mixed = scan(key, local);
+        Assert.assertTrue(mixed.getSummary().isAll());
+        Assert.assertTrue(mixed.predicate().get().test(ImmutableMap.of(dateKey,
+                NullableValue.of(DateType.DATE, java.time.LocalDate.of(2023, 5, 8).toEpochDay()))));
+        Mockito.verify(catalog, Mockito.never()).getHivePartitionOptions();
+    }
+
+    @Test
+    public void testProjectedDateUsesPhysicalNameAndChecksHistoricalDate() throws Exception {
+        hivePartitionedBy(dateKey);
+        Mockito.when(dateKey.getName()).thenReturn("D");
+        Mockito.when(schema.getHivePartitionOptions())
+                .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "true"));
+        Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
+                "projection.enabled", "true", "projection.D.type", "injected", "projection.d.type", "date")));
+        assertDatePartition("1970-01-01", 0L);
+        Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
+                "projection.enabled", "true", "projection.D.type", "date", "projection.D.format", "yyyy-MM-dd")));
+        Expr historical = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "d"),
+                new DateLiteral("1582-10-04", Type.DATEV2));
+        Constraint mixed = scan(historical, local);
+        Assert.assertTrue(mixed.getSummary().isAll());
+        Assert.assertTrue(mixed.predicate().get().test(ImmutableMap.of(dateKey,
+                NullableValue.of(DateType.DATE, java.time.LocalDate.of(1582, 10, 4).toEpochDay()))));
+    }
+
+    @Test
+    public void testIsoProjectionUsesFormatCalendar() throws Exception {
+        TrinoConnectorPredicateConverter converter = new TrinoConnectorPredicateConverter(
+                source.getSchema().getColumnHandleMap(), source.getSchema().getColumnMetadataMap());
+        Map<String, String> projection = ImmutableMap.of("projection.d.type", "date",
+                "projection.d.format", "yyyy-MM-dd");
+        for (String date : ImmutableList.of("1969-12-31", "2024-01-01", "2567-01-01")) {
+            Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "d"),
+                    new DateLiteral(date, Type.DATEV2));
+            List<Expr> filters = ImmutableList.of(key, local);
+            long day = java.time.LocalDate.parse(date).toEpochDay();
+            Constraint ordinary = converter.hivePartitionConstraint(filters, ImmutableList.of(dateKey),
+                    projection, false, false, Locale.US);
+            Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(dateKey,
+                    Domain.singleValue(DateType.DATE, day))), ordinary.getSummary());
+            Constraint buddhist = converter.hivePartitionConstraint(filters, ImmutableList.of(dateKey),
+                    projection, false, false, Locale.forLanguageTag("th-TH-u-ca-buddhist"));
+            Assert.assertTrue(buddhist.getSummary().isAll());
+            Assert.assertTrue(buddhist.predicate().get().test(ImmutableMap.of(dateKey,
+                    NullableValue.of(DateType.DATE, day))));
+            Assert.assertFalse(buddhist.predicate().get().test(ImmutableMap.of(dateKey,
+                    NullableValue.of(DateType.DATE, java.time.LocalDate.parse(date).minusYears(543).toEpochDay()))));
+        }
+    }
+
+    @Test
+    public void testNegativeSubDayProjectionFiltersParsedDates() throws Exception {
+        hivePartitionedBy(dateKey);
+        Mockito.when(schema.getHivePartitionOptions())
+                .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "true"));
+        Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
+                "projection.enabled", "true", "projection.d.type", "date", "projection.d.format", "yyyy-MM-dd",
+                "projection.d.interval.unit", "hours")));
+        Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "d"),
+                new DateLiteral("1969-12-31", Type.DATEV2));
+        Constraint mixed = scan(key, local);
+        Assert.assertTrue(mixed.getSummary().isAll());
+        Assert.assertTrue(mixed.predicate().get().test(ImmutableMap.of(dateKey, NullableValue.of(DateType.DATE, -1L))));
+        Assert.assertFalse(mixed.predicate().get().test(ImmutableMap.of(dateKey, NullableValue.of(DateType.DATE, 0L))));
+    }
+
+    @Test
     public void testHiveDateProjectionChecksParsedPartitionValues() throws Exception {
         hivePartitionedBy(dateKey, partition);
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(schema.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "true"));
         Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
                 "projection.enabled", "true", "projection.d.type", "date", "projection.d.format", "yyyy-dd-MM",
@@ -204,7 +349,7 @@ public class TrinoConnectorScanNodeTest {
     public void testHiveGlueProjectionBypassesGlueExpressions() throws Exception {
         hivePartitionedBy(partition);
         Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("O'Brien"));
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(schema.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.metastore", "Glue", "hive.partition-projection-enabled", "true"));
         Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
                 "projection.enabled", "true", "projection.p.type", "injected")));
@@ -221,11 +366,11 @@ public class TrinoConnectorScanNodeTest {
         hivePartitionedBy(flag);
         Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "flag"),
                 new BoolLiteral(true));
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(schema.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.metastore", "glue"));
         Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(flag,
                 Domain.singleValue(BooleanType.BOOLEAN, true))), scan(key, local).getSummary());
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime()).thenReturn(ImmutableMap.of(
+        Mockito.when(schema.getHivePartitionOptions()).thenReturn(ImmutableMap.of(
                 "hive.metastore", "glue", "hive.metastore.glue.assume-canonical-partition-keys", "true"));
         Assert.assertTrue(scan(key, local).getSummary().isAll());
     }
@@ -238,7 +383,7 @@ public class TrinoConnectorScanNodeTest {
         Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(partition,
                 Domain.singleValue(VarcharType.VARCHAR, Slices.utf8Slice("O'Brien")))),
                 scan(quoted, local).getSummary());
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(schema.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.metastore", "glue"));
         Assert.assertTrue(scan(quoted, local).getSummary().isAll());
         for (String value : ImmutableList.of("a\0", "a\b", "a\032", "a\\b", "a\uffff")) {

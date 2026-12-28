@@ -73,9 +73,28 @@ import org.junit.Test;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.Properties;
 
 public class TrinoConnectorPredicateTest {
+
+    @Test
+    public void testHivePartitionOptionsUseAirliftPrecedence() {
+        String projection = "hive.partition-projection-enabled";
+        String canonical = "hive.metastore.glue.assume-canonical-partition-keys";
+        Map<String, String> catalog = ImmutableMap.of("hive.metastore", "${ENV:METASTORE}", projection, "false",
+                "unrelated", "ignored");
+        Properties system = new Properties();
+        system.setProperty(projection, "${ENV:ENABLED}");
+        system.setProperty(canonical, "true");
+        Map<String, String> options = TrinoConnectorExternalCatalog.resolveHivePartitionOptions(
+                catalog, system, ImmutableMap.of("METASTORE", "glue", "ENABLED", "true"));
+        Assert.assertEquals(ImmutableMap.of("hive.metastore", "glue", projection, "true", canonical, "true"),
+                options);
+        Assert.assertEquals("false", catalog.get(projection));
+        Assert.assertEquals("${ENV:METASTORE}", catalog.get("hive.metastore"));
+    }
 
     @Test
     public void testTimestampDomainsPreserveUtcAndFraction() throws Exception {
