@@ -90,6 +90,8 @@ suite("regression_test_variant_predefine_insert_into_select", "variant_type"){
         sql "DROP TABLE IF EXISTS ${prefix}"
         sql """CREATE TABLE ${prefix} (k INT,
                v VARIANT<'a.b':ARRAY<INT>, PROPERTIES("variant_max_subcolumns_count"="${limit}",
+                         "variant_enable_doc_mode"="false",
+                         "variant_doc_materialization_min_rows"="0",
                          "variant_enable_nested_group"="false")>,
                INDEX values_idx(v) USING INVERTED PROPERTIES("variant_index_scope"="values","parser"="english"))
                DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
