@@ -61,6 +61,40 @@ suite("test_datasketches_quantiles_doubles_union_agg") {
                ds_quantiles_doubles_estimate(sk, 0.95)
         FROM quantiles_doubles_input GROUP BY grp
     """
+    // Split [1, 2] and [3, 4] across separate partitions so phase-1 produces two nonempty partials
+    // for grp=1; dropping either partial changes the median and an endpoint.
+    def lowHalf = header + "0200000000000000" + one + two + one + two
+    def highHalf = header + "0200000000000000" + three + four + three + four
+    sql "DROP TABLE IF EXISTS quantiles_doubles_exchange"
+    sql """
+        CREATE TABLE quantiles_doubles_exchange (part INT, grp INT, sk STRING)
+        PARTITION BY LIST(part) (
+            PARTITION p1 VALUES IN ("1"),
+            PARTITION p2 VALUES IN ("2")
+        )
+        DISTRIBUTED BY HASH(part) BUCKETS 1 PROPERTIES ("replication_num" = "1")
+    """
+    sql """
+        INSERT INTO quantiles_doubles_exchange VALUES
+            (1, 1, unhex('${lowHalf}')), (2, 1, unhex('${highHalf}')),
+            (1, 2, NULL), (2, 2, unhex('${exact}'))
+    """
+    // Split [1, 2] and [3, 4] across separate partitions and UNION ALL branches so phase-1 emits
+    // two nonempty partials for grp=1 across VEXCHANGE rather than pre-shuffling by grp before
+    // local aggregation; dropping either partial changes both medians and an endpoint.
+    order_qt_exchange_merge """
+        SELECT /*+ SET_VAR(agg_phase=2) */
+               grp,
+               ds_quantiles_doubles_estimate(sk, 0.5),
+               ds_quantiles_doubles_estimate(sk, 0.5, 'EXCLUSIVE'),
+               ds_quantiles_doubles_estimate(sk, 0),
+               ds_quantiles_doubles_estimate(sk, 1)
+        FROM (
+            SELECT grp, sk FROM quantiles_doubles_exchange WHERE part = 1
+            UNION ALL
+            SELECT grp, sk FROM quantiles_doubles_exchange WHERE part = 2
+        ) t GROUP BY grp
+    """
     qt_no_rows "SELECT ds_quantiles_doubles_estimate(sk, 0.5) FROM quantiles_doubles_input WHERE id < 0"
     qt_null "SELECT ds_quantiles_doubles_estimate(NULL, 0.5)"
     qt_empty "SELECT ds_quantiles_doubles_estimate(unhex('${empty}'), 0.5)"

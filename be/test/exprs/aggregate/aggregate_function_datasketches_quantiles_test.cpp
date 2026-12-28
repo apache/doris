@@ -21,6 +21,7 @@
 #include <optional>
 #include <quantiles_sketch.hpp>
 #include <string_view>
+#include <utility>
 
 #include "agent/be_exec_version_manager.h"
 #include "common/config.h"
@@ -57,6 +58,15 @@ protected:
         Sketch sketch(k);
         for (int i = 0; i < count; ++i) {
             sketch.update(start + i);
+        }
+        const auto bytes = sketch.serialize();
+        return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
+    }
+
+    static std::string repeated_image(uint16_t k, int count, double value) {
+        Sketch sketch(k);
+        for (int i = 0; i < count; ++i) {
+            sketch.update(value);
         }
         const auto bytes = sketch.serialize();
         return {reinterpret_cast<const char*>(bytes.data()), bytes.size()};
@@ -214,6 +224,50 @@ TEST_F(DataSketchesQuantilesTest, MixedPrecisionAcrossExchange) {
         EXPECT_EQ(sketch.get_k(), small_first ? 2 : 128);
         EXPECT_EQ(sketch.get_min_item(), 1);
         EXPECT_EQ(sketch.get_max_item(), 258);
+    }
+}
+
+TEST_F(DataSketchesQuantilesTest, MixedCompactedPrecisionInteriorQuantile) {
+    struct Case {
+        std::string small;
+        std::string large;
+        uint64_t expected_n;
+        double low_rank;
+        double high_rank;
+    };
+    const Case cases[] = {
+            // k=2 (16 x 10.0, weight 8) + k=8 (64 x 1000.0, weight 8) => 20% at 10, 80% at 1000.
+            {.small = repeated_image(2, 16, 10.0),
+             .large = repeated_image(8, 64, 1000.0),
+             .expected_n = 80,
+             .low_rank = 0.15,
+             .high_rank = 0.5},
+            // k=2 (64 x 10.0) + k=8 (32 x 1000.0) => 66.7% at 10, 33.3% at 1000.
+            {.small = repeated_image(2, 64, 10.0),
+             .large = repeated_image(8, 32, 1000.0),
+             .expected_n = 96,
+             .low_rank = 0.5,
+             .high_rank = 0.8},
+    };
+    for (const auto& c : cases) {
+        for (bool small_first : {true, false}) {
+            for (const auto& [rank, expected] :
+                 {std::pair {c.low_rank, 10.0}, std::pair {c.high_rank, 1000.0}}) {
+                AggregateFunctionGuard local(fn.get());
+                AggregateFunctionGuard partial(fn.get());
+                AggregateFunctionGuard final_state(fn.get());
+                add(local.data(), small_first ? c.small : c.large, rank);
+                restore(partial.data(), serialize(local.data()));
+                add(final_state.data(), small_first ? c.large : c.small, rank);
+                fn->merge(final_state.data(), partial.data(), arena);
+                const auto state = serialize(final_state.data());
+                restore(final_state.data(), state);
+                const auto sketch = payload(serialize(final_state.data()));
+                EXPECT_EQ(sketch.get_n(), c.expected_n);
+                EXPECT_EQ(sketch.get_k(), 2);
+                EXPECT_EQ(result(final_state.data()), expected);
+            }
+        }
     }
 }
 
@@ -401,6 +455,34 @@ TEST_F(DataSketchesQuantilesTest, RejectSampleCountOverflow) {
     add(state.data(), bytes);
     EXPECT_THROW(add(state.data(), bytes), Exception);
     EXPECT_EQ(payload(serialize(state.data())).get_n(), uint64_t {1} << 63);
+}
+
+TEST_F(DataSketchesQuantilesTest, LargeRepresentableCountMergeAndFinalize) {
+    auto half = repeated_image(2, 4, 10.0);
+    unaligned_store<uint64_t>(half.data() + 8, uint64_t {1} << 62);
+    auto quarter = repeated_image(2, 4, 100.0);
+    unaligned_store<uint64_t>(quarter.data() + 8, uint64_t {1} << 61);
+    constexpr uint64_t expected_n = (uint64_t {1} << 63) + (uint64_t {1} << 61);
+
+    AggregateFunctionGuard last(fn.get());
+    for (const auto& [rank, expected] : {std::pair {0.5, 10.0}, std::pair {0.9, 100.0}}) {
+        AggregateFunctionGuard state(fn.get());
+        AggregateFunctionGuard restored(fn.get());
+        add(state.data(), half, rank);
+        add(state.data(), half, rank);
+        add(state.data(), quarter, rank);
+        restore(restored.data(), serialize(state.data()));
+        EXPECT_EQ(payload(serialize(restored.data())).get_n(), expected_n);
+        EXPECT_EQ(result(restored.data()), expected);
+        if (rank == 0.9) {
+            restore(last.data(), serialize(restored.data()));
+        }
+    }
+    constexpr uint64_t max_merged_n = expected_n + (uint64_t {1} << 62);
+    add(last.data(), half, 0.9);
+    EXPECT_EQ(payload(serialize(last.data())).get_n(), max_merged_n);
+    EXPECT_THROW(add(last.data(), half, 0.9), Exception);
+    EXPECT_EQ(payload(serialize(last.data())).get_n(), max_merged_n);
 }
 
 TEST_F(DataSketchesQuantilesTest, PreserveAllocationFailure) {

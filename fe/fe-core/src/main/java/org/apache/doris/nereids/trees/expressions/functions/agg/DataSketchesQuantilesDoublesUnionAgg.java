@@ -157,6 +157,7 @@ public class DataSketchesQuantilesDoublesUnionAgg extends AggregateFunction
 
     @Override
     public Expression rewriteWhenAnalyze() {
+        checkDistinct();
         if (hasUnboundPrepareParameter()) {
             return this;
         }

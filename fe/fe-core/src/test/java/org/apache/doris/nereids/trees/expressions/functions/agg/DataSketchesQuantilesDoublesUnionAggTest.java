@@ -24,6 +24,7 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
@@ -37,6 +38,7 @@ import org.apache.doris.nereids.types.HllType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
@@ -131,10 +133,15 @@ class DataSketchesQuantilesDoublesUnionAggTest {
             agg.checkLegalityBeforeTypeCoercion();
             Assertions.assertSame(agg, agg.rewriteWhenAnalyze());
             agg.checkLegalityAfterRewrite();
+            Expression bound = TypeCoercionUtils.processBoundFunction(agg);
+            Assertions.assertSame(bound, ((RewriteWhenAnalyze) bound).rewriteWhenAnalyze());
 
             DataSketchesQuantilesDoublesUnionAgg distinct = agg.withDistinctAndChildren(true, agg.children());
             Assertions.assertThrows(AnalysisException.class, distinct::checkLegalityBeforeTypeCoercion);
             Assertions.assertThrows(AnalysisException.class, distinct::checkLegalityAfterRewrite);
+            Expression boundDistinct = TypeCoercionUtils.processBoundFunction(distinct);
+            Assertions.assertThrows(AnalysisException.class,
+                    ((RewriteWhenAnalyze) boundDistinct)::rewriteWhenAnalyze);
 
             Assertions.assertThrows(AnalysisException.class,
                     () -> new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(2.0))

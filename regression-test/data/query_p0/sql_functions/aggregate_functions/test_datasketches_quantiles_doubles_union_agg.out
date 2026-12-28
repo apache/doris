@@ -13,6 +13,10 @@
 4	0	0
 5	0	Infinity
 
+-- !exchange_merge --
+1	2	3	1	4
+2	2	3	1	4
+
 -- !no_rows --
 \N
 
