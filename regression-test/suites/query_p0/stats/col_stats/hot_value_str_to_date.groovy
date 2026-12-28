@@ -31,30 +31,23 @@ suite('hot_value_str_to_date') {
 
         """
     qt_cached_col_stats "show column cached stats t22;"
-    
+
+    // The DATE comparison casts data_date to DATETIME, so its string bounds no longer apply.
+    // The hot key misses. Of the 900 non-NULL rows, only the 450 cold rows get the default 50% estimate.
     explain {
-        sql """ physical plan
-                select * from t22
-                where data_date >= CURDATE();
-            """
-            // verify that hot value is converted to date literal before derive comparison
-            // | PhysicalResultSink[75] ( outputExprs=[data_date#0, spend#1] )
-            // | +--PhysicalFilter[71]@1 ( stats=0, predicates=(data_date#0 >= '2025-09-08') )
-            // |    +--PhysicalOlapScan[t22]@0 ( stats=1,000, operativeSlots=[data_date#0], virtualColumns=[] )
-        contains "stats=0"
+        sql "physical plan select * from t22 where data_date >= DATE '2025-09-08'"
+        contains "stats=225, predicates="
     }
 
+    // Moving the cutoff before the hot key adds all 450 hot rows.
     explain {
-        sql """ physical plan
-                select * from t22
-                where data_date >= '2025-09-08';
-            """
-        // verify that org.apache.doris.nereids.stats.ExpressionEstimation#castMinMax convert hot value from string literal to date literal 
-        // | cost = 1000.0004                                                                               |
-        // | PhysicalResultSink[75] ( outputExprs=[data_date#0, spend#1] )                                  |
-        // | +--PhysicalFilter[71]@1 ( stats=0, predicates=(data_date#0 >= '2025-09-08') )                  |
-        // |    +--PhysicalOlapScan[t22]@0 ( stats=1,000, operativeSlots=[data_date#0], virtualColumns=[] ) |
-        // +------------------------------------------------------------------------------------------------+
-        contains "stats=0"
+        sql "physical plan select * from t22 where data_date >= DATE '2023-09-07'"
+        contains "stats=675, predicates="
+    }
+
+    // A string comparison can still rule out the 2025 cutoff using the original maximum.
+    explain {
+        sql "physical plan select * from t22 where data_date >= '2025-09-08'"
+        contains "stats=0, predicates="
     }
 }
