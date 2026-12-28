@@ -6347,7 +6347,9 @@ public class Env {
         //}
 
         // 3. modify index
-        List<Index> indexes = table.getIndexes();
+        // The index metas may have their own copies of the table's indexes, so update both.
+        List<Index> indexes = Lists.newArrayList(table.getIndexes());
+        indexIdToMeta.values().forEach(meta -> indexes.addAll(meta.getIndexes()));
         for (Index index : indexes) {
             List<String> columns = index.getColumns();
             for (int i = 0; i < columns.size(); i++) {
