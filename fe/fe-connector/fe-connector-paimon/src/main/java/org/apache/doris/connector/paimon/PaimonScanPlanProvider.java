@@ -1185,6 +1185,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
         RowType scanReadType = new RowType(rowType.getFields().stream()
                 .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
+        Map<String, List<List<String>>> logicalPaths = logicalReadPaths(columns);
         Set<Integer> nestedIds = new HashSet<>();
         scanReadType.getFields().forEach(field -> field.type().collectFieldIds(nestedIds));
         boolean readsTimestamp = containsTimestampType(scanReadType);
@@ -1198,7 +1199,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 () -> resolveSchemaDictTable(table, paimonHandle));
         // The wrappers read through JNI report the options of the main branch, but their splits come from a branch
         // of the pinned source, which the timestamp-history checks resolve the same way.
-        java.util.function.Supplier<Table> binaryPartitionSourceTable = paimonHandle.isForceJni()
+        java.util.function.Supplier<Table> physicalSource = paimonHandle.isForceJni() || audit
                 ? com.google.common.base.Suppliers.memoize(() -> withSchemaHistoryAuthentication(
                         () -> resolveTimestampHistoryTable(table, paimonHandle)))
                 : legacyOrcSchemaTable;
@@ -1208,7 +1209,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         java.util.function.Function<FileStoreTable, NativeCastChecks> checksFor = splitTable ->
                 branchChecks.computeIfAbsent(splitTable, branch -> new NativeCastChecks(historyHandle, branch,
                         nativeCastSchemas.computeIfAbsent(branch, k -> new HashMap<>()),
-                        () -> branch == table ? scanReadType : branchReadType(rowType, branch, readFieldIds)));
+                        () -> {
+                            // Audit and row-tracking wrappers add synthetic fields. Align by physical ID
+                            // before applying the positional mapping between fallback branches.
+                            RowType physical = physicalSource.get().rowType();
+                            return branch == table ? scanReadType : branchReadType(physical, branch, readFieldIds);
+                        }));
 
         // Only a resolved index has concrete row ranges. Deferred index queries still need the Java evaluator.
         for (Split split : nonDataSplits) {
@@ -1221,8 +1227,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
             if (split instanceof IndexedSplit indexed) {
                 DataSplit data = indexed.dataSplit();
-                if (!nestedIds.isEmpty() && legacyOrcSchemaTable.get() instanceof FileStoreTable schemaSource) {
-                    checksFor.apply(legacyOrcSplitTable(schemaSource, data)).validateNestedProjection(data);
+                if (!nestedIds.isEmpty() && physicalSource.get() instanceof FileStoreTable schemaSource) {
+                    checksFor.apply(legacyOrcSplitTable(schemaSource, data))
+                            .validateNestedProjection(data, logicalPaths);
                 }
                 if (!audit && rustReaderSelector != null && rustReaderSelector.canRead(data)) {
                     // Serializing just the underlying files would discard the index's row selection.
@@ -1247,7 +1254,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
             if (binaryPartitionFields.length > 0) {
                 checkBinaryPartitionFiles(paimonHandle, table, dataSplit, binaryPartitionFields,
-                        binaryPartitionSourceTable, legacyPartitionNameSchemas, fileExistence);
+                        physicalSource, legacyPartitionNameSchemas, fileExistence);
             }
 
             Map<String, String> partitionValues = getPartitionInfoMap(
@@ -1290,10 +1297,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             boolean needsSdkCast = false;
             boolean checkCasts = nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown);
             if ((checkCasts || !nestedIds.isEmpty())
-                    && legacyOrcSchemaTable.get() instanceof FileStoreTable schemaSource) {
+                    && physicalSource.get() instanceof FileStoreTable schemaSource) {
                 NativeCastChecks checks = checksFor.apply(legacyOrcSplitTable(schemaSource, dataSplit));
                 if (!nestedIds.isEmpty()) {
-                    checks.validateNestedProjection(dataSplit);
+                    checks.validateNestedProjection(dataSplit, logicalPaths);
                 }
                 needsSdkCast = checkCasts && checks.requiresSdkCast(optRawFiles.get(), readsTimestamp);
             }
@@ -2883,13 +2890,28 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }));
     }
 
-    private static boolean missingPhysicalChild(DataType old, DataType current) {
+    private static Map<String, List<List<String>>> logicalReadPaths(List<ConnectorColumnHandle> columns) {
+        Map<String, List<List<String>>> paths = new HashMap<>();
+        for (ConnectorColumnHandle handle : columns) {
+            if (handle instanceof PaimonColumnHandle column && !column.logicalReadPaths().isEmpty()) {
+                paths.put(column.getName().toLowerCase(Locale.ROOT), column.logicalReadPaths());
+            }
+        }
+        return paths;
+    }
+
+    private static boolean missingPhysicalChild(DataType old, DataType current, List<String> path, int depth) {
+        // Physical reads can be wider than the SQL projection. An unused sibling may have
+        // lost every child, but a whole-column request must validate all its descendants.
+        String child = depth < path.size() ? path.get(depth) : null;
         if (old instanceof RowType source && current instanceof RowType target) {
             boolean shared = false;
             for (DataField field : target.getFields()) {
                 if (source.containsField(field.id())) {
                     shared = true;
-                    if (missingPhysicalChild(source.getField(field.id()).type(), field.type())) {
+                    if ((child == null || field.name().equalsIgnoreCase(child))
+                            && missingPhysicalChild(source.getField(field.id()).type(), field.type(),
+                                    path, depth + 1)) {
                         return true;
                     }
                 }
@@ -2897,11 +2919,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return !shared;
         }
         if (old instanceof ArrayType source && current instanceof ArrayType target) {
-            return missingPhysicalChild(source.getElementType(), target.getElementType());
+            return missingPhysicalChild(source.getElementType(), target.getElementType(), path, depth + 1);
         }
         if (old instanceof MapType source && current instanceof MapType target) {
-            return missingPhysicalChild(source.getKeyType(), target.getKeyType())
-                    || missingPhysicalChild(source.getValueType(), target.getValueType());
+            // Missing either physical side can erase the entire map, including its offsets.
+            return missingPhysicalChild(source.getKeyType(), target.getKeyType(), path, depth + 1)
+                    || missingPhysicalChild(source.getValueType(), target.getValueType(), path, depth + 1);
         }
         return false;
     }
@@ -2929,7 +2952,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     .map(DataField::id).collect(Collectors.toSet()));
         }
 
-        void validateNestedProjection(DataSplit split) {
+        void validateNestedProjection(DataSplit split, Map<String, List<List<String>>> logicalPaths) {
             // These tables already read a hidden physical child to anchor the parent.
             if (branch.coreOptions().dataEvolutionNestedFieldEnabled()) {
                 return;
@@ -2943,10 +2966,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 RowType old = withSchemaHistoryAuthentication(() -> historicalType(handle, branch, id));
                 for (DataField field : projection.get().getFields()) {
-                    if (old.containsField(field.id())
-                            && missingPhysicalChild(old.getField(field.id()).type(), field.type())) {
-                        throw new DorisConnectorException("Cannot read Paimon column " + field.name()
-                                + " because a nested struct has no common child with file schema " + id);
+                    if (!old.containsField(field.id()) || !field.type().is(DataTypeFamily.CONSTRUCTED)) {
+                        continue;
+                    }
+                    List<List<String>> paths = logicalPaths.getOrDefault(
+                            field.name().toLowerCase(Locale.ROOT), List.of(List.of()));
+                    for (List<String> path : paths) {
+                        if (missingPhysicalChild(old.getField(field.id()).type(), field.type(), path, 1)) {
+                            throw new DorisConnectorException("Cannot read Paimon column " + field.name()
+                                    + " because a nested struct has no common child with file schema " + id);
+                        }
                     }
                 }
             }
@@ -3914,6 +3943,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final long generation;
         private final List<String> columnNames;
         private final List<Boolean> nestedProjections;
+        private final Map<String, List<List<String>>> logicalPaths;
         private final boolean rustBackendCapable;
         private final Optional<ConnectorExpression> filter;
         private final long limit;
@@ -3936,6 +3966,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             this.columnNames = request.getColumns().stream()
                     .map(PaimonScanReuseKey::toPaimonColumnName)
                     .collect(Collectors.toList());
+            // Two aliases can read the same physical column but require different historical children.
+            this.logicalPaths = logicalReadPaths(request.getColumns());
             this.nestedProjections = request.getColumns().stream()
                     .map(PaimonScanReuseKey::hasNestedProjection)
                     .collect(Collectors.toList());
@@ -3985,13 +4017,14 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && Objects.equals(scanOptions, that.scanOptions)
                     && Objects.equals(columnNames, that.columnNames)
                     && Objects.equals(nestedProjections, that.nestedProjections)
+                    && Objects.equals(logicalPaths, that.logicalPaths)
                     && Objects.equals(filter, that.filter);
         }
 
         @Override
         public int hashCode() {
             return Objects.hash(databaseName, tableName, branchName,
-                    scanOptions, generation, columnNames, nestedProjections,
+                    scanOptions, generation, columnNames, nestedProjections, logicalPaths,
                     rustBackendCapable, filter, limit, countPushdown, aggregatePushdown, coarseSplitSize);
         }
 

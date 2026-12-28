@@ -36,7 +36,6 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 
-import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -63,6 +62,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean tableCompatible;
     private final boolean deletionVectors;
     private final boolean requiresReduction;
+    private final boolean snapshotOrdering;
     private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
@@ -70,6 +70,7 @@ final class PaimonRustReaderCapabilities {
         this.schema = table.schema();
         CoreOptions options = table.coreOptions();
         deletionVectors = options.deletionVectorsEnabled();
+        snapshotOrdering = options.snapshotSequenceOrdering();
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
@@ -85,8 +86,11 @@ final class PaimonRustReaderCapabilities {
         // splits do not open a merge cursor for each run.
         boolean merge = !split.isStreaming() && !schema.primaryKeys().isEmpty() && (deletionVectors
                 ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
-                : requiresReduction || !split.rawConvertible());
-        if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
+                : requiresReduction || !split.rawConvertible()
+                        // Audit reads preserve the raw flag but the SDK still merges unknown deletes.
+                        || split.dataFiles().stream().anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L));
+        // Java orders conflicts by commit snapshot here. Rust compares physical writer sequences.
+        if (merge && (snapshotOrdering || split.dataFiles().size() > MAX_MERGE_FILES)) {
             return false;
         }
         long rows = 0;
@@ -198,7 +202,9 @@ final class PaimonRustReaderCapabilities {
             case DATE -> oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
             case TIME_WITHOUT_TIME_ZONE -> oldType.is(DataTypeFamily.CHARACTER_STRING)
                     || oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
-            case TIMESTAMP_WITHOUT_TIME_ZONE -> oldType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
+            // BIGINT seconds can overflow Arrow microseconds or the BE calendar. Java narrows days.
+            case TIMESTAMP_WITHOUT_TIME_ZONE -> oldType.is(DataTypeRoot.BIGINT)
+                    || oldType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
                     || oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> !oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
             case CHAR, VARCHAR -> unsafeStringSource(oldType);
@@ -229,9 +235,21 @@ final class PaimonRustReaderCapabilities {
         }
         if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             for (String key : options.keySet()) {
-                if (key.startsWith("fields.") && key.endsWith(".sequence-group")) {
-                    sequenceFields.addAll(Arrays.asList(key.substring("fields.".length(),
-                            key.length() - ".sequence-group".length()).split(",")));
+                if (!key.startsWith("fields.")) {
+                    continue;
+                }
+                // Java ignores group sort order and allows shared ordering columns.
+                // Rust applies the direction and rejects overlapping groups at open.
+                if (key.endsWith(".sequence-group.sort-order")) {
+                    return false;
+                }
+                if (key.endsWith(".sequence-group")) {
+                    for (String name : key.substring("fields.".length(),
+                            key.length() - ".sequence-group".length()).split(",")) {
+                        if (!sequenceFields.add(name.trim())) {
+                            return false;
+                        }
+                    }
                 }
             }
         }
@@ -245,6 +263,11 @@ final class PaimonRustReaderCapabilities {
             // A field override must win before checking the effective function's type support.
             if (function == null) {
                 function = options.get("fields.default-aggregate-function");
+            }
+            // Grouped partial updates append older values in Java, but Rust prepends them.
+            if ("collect".equals(function) && engine == CoreOptions.MergeEngine.PARTIAL_UPDATE
+                    && !sequenceFields.isEmpty()) {
+                return false;
             }
             if (function != null && !supportsAggregate(function, field.type(), options, "fields." + field.name())) {
                 return false;
@@ -265,7 +288,9 @@ final class PaimonRustReaderCapabilities {
             case "product":
                 return type.isAnyOf(DataTypeFamily.INTEGER_NUMERIC, DataTypeFamily.APPROXIMATE_NUMERIC);
             case "collect":
-                return type instanceof ArrayType;
+                // Java ignores count-limit and its distinct set can reorder the output array.
+                return type instanceof ArrayType && !options.containsKey(prefix + ".count-limit")
+                        && !Boolean.parseBoolean(options.get(prefix + ".distinct"));
             case "merge_map":
                 return type instanceof MapType;
             case "merge_map_with_keytime":

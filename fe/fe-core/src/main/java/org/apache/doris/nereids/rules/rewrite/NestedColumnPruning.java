@@ -20,6 +20,7 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.analysis.ColumnAccessPathType;
 import org.apache.doris.common.Pair;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.JobContext;
@@ -32,6 +33,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
@@ -89,7 +91,12 @@ public class NestedColumnPruning implements CustomRewriter {
                 return plan;
             }
             SessionVariable sessionVariable = statementContext.getConnectContext().getSessionVariable();
-            if (!sessionVariable.enablePruneNestedColumns
+            // A connector can need logical paths for schema validation even when it reads
+            // the full physical column. Do not turn physical pruning back on in that case.
+            boolean validatePaths = statementContext.hasNestedColumns() && plan.anyMatch(
+                    node -> node instanceof LogicalFileScan
+                            && ((LogicalFileScan) node).getTable() instanceof PluginDrivenExternalTable);
+            if ((!sessionVariable.enablePruneNestedColumns && !validatePaths)
                     || (!statementContext.hasNestedColumns()
                         && !containsVariant(plan)
                         && !containsStringLength(plan)
@@ -103,6 +110,17 @@ public class NestedColumnPruning implements CustomRewriter {
             collector.setSkipMetaPath(
                     jobContext.getCascadesContext().isMaterializedViewRewritePlanFragment());
             Map<Slot, List<CollectAccessPathResult>> slotToAccessPaths = collector.collect(plan, statementContext);
+            if (validatePaths) {
+                slotToAccessPaths.forEach((slot, accesses) -> {
+                    if (slot.getDataType() instanceof NestedColumnPrunable) {
+                        statementContext.setConnectorReadPaths(slot.getExprId(), accesses.stream()
+                                .map(access -> List.copyOf(access.getPath())).distinct().toList());
+                    }
+                });
+            }
+            if (!sessionVariable.enablePruneNestedColumns) {
+                return plan;
+            }
             Map<Integer, AccessPathInfo> slotToResult = pruneDataType(slotToAccessPaths);
 
             if (!slotToResult.isEmpty()) {

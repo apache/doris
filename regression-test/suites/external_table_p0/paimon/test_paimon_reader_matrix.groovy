@@ -264,7 +264,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                         ["jni"], ["jni"])
             }
             check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
-            check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["rust"])
+            check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["jni"])
             check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["rust"])
             // Key 2 distinguishes Java's UTF-16 timestamp ordering from Rust's UTF-8 ordering.
             check("""select struct_element(v[1],'ts'),struct_element(v[1],'x'),struct_element(v[2],'x')

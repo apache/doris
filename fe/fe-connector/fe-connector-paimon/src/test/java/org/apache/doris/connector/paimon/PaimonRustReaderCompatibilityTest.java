@@ -141,7 +141,7 @@ public class PaimonRustReaderCompatibilityTest {
                             DataTypes.TIMESTAMP(precision), true)));
                     table = FileStoreTableFactory.create(table.fileIO(), table.location());
                     // Paimon numeric timestamps use seconds independently of the target precision.
-                    assertRead(table, true, row -> {
+                    assertRead(table, !bigint, row -> {
                         InternalRow valueRow = nested ? row.getRow(1, 1) : row;
                         int pos = nested ? 0 : 1;
                         return valueRow.isNullAt(pos) ? null : valueRow.getTimestamp(pos, precision).toString();
@@ -149,6 +149,13 @@ public class PaimonRustReaderCompatibilityTest {
                 }
             }
         }
+    }
+
+    @Test
+    public void testBigintTimestampWrapsCalendarDays() throws Exception {
+        // 2^32 days wrap to day zero in Java and overflow a signed Arrow microsecond count.
+        assertPersistedEvolution(DataTypes.BIGINT(), DataTypes.TIMESTAMP(6), 371085174374400L, false,
+                row -> row.getTimestamp(1, 6).toLocalDateTime().toString(), "1970-01-01T00:00");
     }
 
     @Test
@@ -857,14 +864,63 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
-    public void testCollectDistinctLimitAndMergeMap() throws Exception {
-        FileStoreTable collect = table(DataTypes.ARRAY(DataTypes.STRING()), ImmutableMap.of(
-                "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
-                "fields.v.distinct", "true", "fields.v.count-limit", "2"));
-        for (String value : Arrays.asList("a", "b", "b")) {
-            commit(collect, GenericRow.of(1, new GenericArray(new BinaryString[] {BinaryString.fromString(value)})));
+    public void testSnapshotOrderingAcrossWriters() throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Map.of("sequence.snapshot-ordering", "true"));
+        GenericRow[] first = new GenericRow[1024];
+        Arrays.setAll(first, i -> GenericRow.of(i, 1));
+        commit(table, first);
+        commit(table, GenericRow.of(1023, 2));
+        // The last physical sequence in the first snapshot is larger than the second writer's sequence.
+        List<Integer> values = new ArrayList<>(Collections.nCopies(1024, 1));
+        values.set(1023, 2);
+        assertRead(table, false, row -> row.getInt(1), values);
+    }
+
+    @Test
+    public void testPartialUpdateSequenceGroupCompatibility() throws Exception {
+        for (boolean shared : List.of(false, true)) {
+            Map<String, String> options = new HashMap<>();
+            options.put("merge-engine", "partial-update");
+            options.put("fields.sa.sequence-group", "a");
+            options.put(shared ? "fields.sb,sa.sequence-group" : "fields.sb.sequence-group", "b");
+            if (!shared) {
+                options.put("fields.sa.sequence-group.sort-order", "descending");
+            }
+            FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("a", DataTypes.INT()).column("b", DataTypes.INT())
+                    .column("sa", DataTypes.INT()).column("sb", DataTypes.INT()).primaryKey("id"), options);
+            for (int i = 1; i <= 5; i++) {
+                commit(table, GenericRow.of(1, 10 * i, 20 * i, i, i));
+            }
+            assertRead(table, false, row -> List.of(row.getInt(1), row.getInt(2)), List.of(List.of(50, 100)));
         }
-        assertRead(collect, true, row -> row.getArray(1).size(), Collections.singletonList(2));
+    }
+
+    @Test
+    public void testCollectOrderAndCardinality() throws Exception {
+        for (String option : List.of("distinct", "count-limit")) {
+            FileStoreTable collect = table(DataTypes.ARRAY(DataTypes.INT()), Map.of(
+                    "merge-engine", "aggregation", "fields.default-aggregate-function", "collect",
+                    "fields.v." + option, option.equals("distinct") ? "true" : "2"));
+            for (int value : List.of(5, 1, 4, 3, 2)) {
+                commit(collect, GenericRow.of(1, new GenericArray(new Integer[] {value})));
+            }
+            // Java ignores count-limit and distinct is set-based. SQL can observe the first element.
+            assertRead(collect, false, row -> List.of(row.getArray(1).size(), row.getArray(1).getInt(0)),
+                    List.of(List.of(5, option.equals("distinct") ? 1 : 5)));
+        }
+        FileStoreTable grouped = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.INT())).column("seq", DataTypes.INT()).primaryKey("id"),
+                Map.of("merge-engine", "partial-update", "fields.v.aggregate-function", "collect",
+                        "fields.seq.sequence-group", "v"));
+        for (int value = 1; value <= 5; value++) {
+            commit(grouped, GenericRow.of(1, new GenericArray(new Integer[] {value}), 6 - value));
+        }
+        assertRead(grouped, false, row -> row.getArray(1).getInt(0), List.of(1));
+    }
+
+    @Test
+    public void testMergeMap() throws Exception {
         FileStoreTable map = table(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), aggregate("merge_map"));
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 11))));
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 33, 2, 22))));

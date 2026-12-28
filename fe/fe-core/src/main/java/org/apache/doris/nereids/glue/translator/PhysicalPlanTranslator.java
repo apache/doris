@@ -849,6 +849,14 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             // Forward the pruned partitions so the connector reads only the surviving partitions
             // (mirrors the legacy MaxCompute / Hive branches below).
             pluginScanNode.setSelectedPartitions(fileScan.getSelectedPartitions());
+            for (Slot slot : slots) {
+                List<List<String>> paths = context.getStatementContext().getConnectorReadPaths(slot.getExprId());
+                if (!paths.isEmpty()) {
+                    String name = slot instanceof SlotReference ref
+                            ? ref.getOriginalColumn().map(Column::getName).orElse(slot.getName()) : slot.getName();
+                    pluginScanNode.setLogicalReadPaths(name, paths);
+                }
+            }
             if (fileScan instanceof PhysicalLazyMaterializeFileScan) {
                 pluginScanNode.setTopnLazyMaterializedColumns(
                         lazyColumnNames(((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots()));

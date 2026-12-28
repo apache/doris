@@ -199,6 +199,17 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         createTag(topTable, "top_cp_promote", topCpPromote)
 
         spark_paimon_multi """
+            DROP TABLE IF EXISTS paimon.${dbName}.sibling_history;
+            CREATE TABLE paimon.${dbName}.sibling_history (
+                id INT, payload STRUCT<keep: INT, detail: STRUCT<a: INT>>
+            ) USING paimon;
+            INSERT INTO paimon.${dbName}.sibling_history VALUES
+                (1, named_struct('keep', 7, 'detail', named_struct('a', 11)));
+            ALTER TABLE paimon.${dbName}.sibling_history ADD COLUMN payload.detail.b INT;
+            ALTER TABLE paimon.${dbName}.sibling_history DROP COLUMN payload.detail.a;
+            INSERT INTO paimon.${dbName}.sibling_history VALUES
+                (2, named_struct('keep', 8, 'detail', named_struct('b', 12)));
+
             DROP TABLE IF EXISTS paimon.${dbName}.${nestedTable};
             CREATE TABLE paimon.${dbName}.${nestedTable} (
                 id INT,
@@ -580,6 +591,23 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         def incrementalJni = sql(incrementalQuery)
         sql """set force_jni_scanner=false"""
         assertFalse(incrementalJni.isEmpty())
+        // A widened physical read must not make an unused sibling part of the SQL projection.
+        [true, false].each { prune ->
+            sql "set enable_prune_nested_column=${prune}"
+            checkPaimonReaders { check ->
+                ['sibling_history', 'sibling_history$audit_log'].each { source ->
+                    check("select payload.keep from ${source} order by id", [[7],[8]])
+                    test {
+                        sql "select payload.detail from ${source}"
+                        exception "no common child"
+                    }
+                    test {
+                        sql "select payload.keep from ${source} where payload.detail.b is null"
+                        exception "no common child"
+                    }
+                }
+            }
+        }
         sql "set enable_prune_nested_column=true"
         checkPaimonReaders { check ->
             // Reading only new children must preserve the parent's null flag and collection sizes.

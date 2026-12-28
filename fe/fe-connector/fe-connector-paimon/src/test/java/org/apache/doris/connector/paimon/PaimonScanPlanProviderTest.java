@@ -2079,6 +2079,47 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
+    @Test
+    public void widenedProjectionValidatesOnlyReferencedSiblings(@TempDir Path warehouse) throws Exception {
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        LocalFileIO io = LocalFileIO.create();
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("payload", DataTypes.ROW(
+                DataTypes.FIELD(1, "keep", DataTypes.INT()),
+                DataTypes.FIELD(2, "detail", DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT())))))
+                .option("bucket", "-1").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(GenericRow.of(7, GenericRow.of(11))));
+            commit.commit(write.prepareCommit());
+        }
+        manager.commitChanges(List.of(SchemaChange.addColumn(
+                new String[] {"payload", "detail", "b"}, DataTypes.INT(), null, null)));
+        manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"payload", "detail", "a"})));
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = FileStoreTableFactory.create(io, location);
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle("db", "siblings", List.of(), List.of());
+        PaimonColumnHandle root = new PaimonColumnHandle("payload", 0);
+        List<String> keep = List.of("payload", "keep");
+        List<String> detail = List.of("payload", "detail", "b");
+        for (String force : List.of("true", "false")) {
+            ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", force,
+                    "enable_paimon_rust_reader", "true"), new TestStatementScope());
+            // A successful read of one sibling cannot satisfy the next alias from the range cache.
+            ConnectorScanRequest good = ConnectorScanRequest.builder(handle,
+                    List.of(root.withLogicalReadPaths(List.of(keep)))).build();
+            Assertions.assertFalse(provider.planScan(session, good).isEmpty());
+            for (ConnectorColumnHandle bad : List.of(root, root.withLogicalReadPaths(List.of(detail)),
+                    root.withLogicalReadPaths(List.of(keep, detail)))) {
+                ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(bad)).build();
+                Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(session, request)).getMessage().contains("no common child"));
+            }
+        }
+    }
+
     @ParameterizedTest
     @CsvSource({"parquet,false", "orc,false", "avro,false", "parquet,true", "orc,true", "avro,true"})
     public void rejectMissingPhysicalChildrenOnlyWhenReferenced(String format, boolean anchored, @TempDir Path warehouse)
@@ -2121,6 +2162,10 @@ public class PaimonScanPlanProviderTest {
             DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                     () -> provider.planScan(session, nested));
             Assertions.assertTrue(error.getMessage().contains("no common child"));
+            ConnectorScanRequest audit = ConnectorScanRequest.builder(auditHandle((FileStoreTable) ops.table),
+                    List.of(new PaimonColumnHandle("rowkind", 0), new PaimonColumnHandle("events", 2))).build();
+            Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(session, audit)).getMessage().contains("no common child"));
         }
     }
 
@@ -4691,6 +4736,41 @@ public class PaimonScanPlanProviderTest {
                 commit.commit(messages);
             }
         }
+    }
+
+    @Test
+    public void legacyAuditMergeRespectsDeleteBudget(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .primaryKey("id").option("bucket", "1").option("write-only", "true")
+                    .option("deletion-vectors.enabled", "false").build(), false);
+            FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+            GenericRow[] rows = new GenericRow[1025];
+            Arrays.setAll(rows, i -> GenericRow.of(i));
+            writeLegacyRows(table, rows);
+            PaimonTableHandle handle = auditHandle(table);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
+                    List.of(new PaimonColumnHandle("rowkind", 0), new PaimonColumnHandle("id", 1)))
+                    .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of(
+                    "enable_paimon_rust_reader", "true", "enable_file_scanner_v2", "true")), request);
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals("PAIMON_JNI", ranges.get(0).getProperties().get("paimon.reader_type"));
+        }
+    }
+
+    private static PaimonTableHandle auditHandle(FileStoreTable table) {
+        PaimonTableHandle handle = PaimonTableHandle.forSystemTable("db", table.name(), "audit_log", true);
+        handle.setPaimonTable(SystemTableLoader.load("audit_log", table));
+        handle.setSysBaseTable(table);
+        handle.setSystemTableSource(table);
+        return handle;
     }
 
     @ParameterizedTest

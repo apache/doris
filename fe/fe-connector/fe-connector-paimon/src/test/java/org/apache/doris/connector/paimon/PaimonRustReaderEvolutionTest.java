@@ -169,6 +169,14 @@ public class PaimonRustReaderEvolutionTest {
     }
 
     @Test
+    public void testTimestampSecondsMustFitThePhysicalRepresentation() throws Exception {
+        for (int precision : List.of(0, 3, 4, 6)) {
+            assertNestedEvolution(DataTypes.BIGINT(), DataTypes.TIMESTAMP(precision), false);
+            assertNestedEvolution(DataTypes.INT(), DataTypes.TIMESTAMP(precision), true);
+        }
+    }
+
+    @Test
     public void testHistoricalIntegerNarrowing() throws Exception {
         for (DataType target : Arrays.asList(DataTypes.TINYINT(), DataTypes.SMALLINT(), DataTypes.INT())) {
             assertNestedEvolution(DataTypes.BIGINT(), target, true);

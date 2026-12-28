@@ -25,7 +25,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
     def port = context.config.otherConfigs.get("iceberg_minio_port")
     def catalog = "test_paimon_rust_compatibility"
     def database = "test_paimon_rust_compatibility_db"
-    def settings = ["enable_paimon_rust_reader", "force_jni_scanner",
+    def settings = ["enable_paimon_rust_reader", "enable_paimon_rust_writer", "force_jni_scanner",
                     "enable_file_scanner_v2", "enable_profile", "enable_prune_nested_column",
                     "enable_push_down_no_group_agg", "time_zone"]
     def saved = settings.collectEntries { [(it): sql("select @@${it}")[0][0]] }
@@ -215,7 +215,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 sql "ALTER TABLE ${name} MODIFY COLUMN v DATETIME(${precision}) NULL"
                 // All target precisions must interpret the source number as epoch seconds.
                 check("select id,date_format(v,'%Y-%m-%d %H:%i:%s') from ${name} order by id",
-                        [[1,"2023-11-14 22:13:20"],[2,null]], true)
+                        [[1,"2023-11-14 22:13:20"],[2,null]], sourceType == "INT")
             }
         }
 
@@ -352,6 +352,35 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         sql "INSERT INTO collected_values VALUES (1,[22])"
         check("select element_at(array_sort(v),1), element_at(array_sort(v),2) from collected_values",
                 [[11,22]], true)
+
+        // Use Java to produce distinct writer sequences and keep every commit as a separate run.
+        sql "set enable_paimon_rust_writer=false"
+        createPk("snapshot_ordered", "v INT", ", 'sequence.snapshot-ordering'='true'")
+        sql """INSERT INTO snapshot_ordered SELECT CAST(number AS INT), 1 FROM numbers("number"="1024")"""
+        sql "INSERT INTO snapshot_ordered VALUES (1023,2)"
+        check("select v from snapshot_ordered where id=1023", [[2]], false)
+
+        createPk("limited_collect", "v ARRAY<INT>", ", 'merge-engine'='aggregation', "
+                + "'fields.v.aggregate-function'='collect', 'fields.v.count-limit'='2'")
+        createPk("grouped_collect", "v ARRAY<INT>, seq INT", ", 'merge-engine'='partial-update', "
+                + "'fields.v.aggregate-function'='collect', 'fields.seq.sequence-group'='v'")
+        (1..5).each { n ->
+            sql "INSERT INTO limited_collect VALUES (1,[${n}])"
+            sql "INSERT INTO grouped_collect VALUES (1,[${n}],${6-n})"
+        }
+        check("select size(v), v[1], v[5] from limited_collect", [[5,1,5]], false)
+        check("select v[1] from grouped_collect", [[1]], false)
+
+        ["'fields.sb,sa.sequence-group'='b'",
+         "'fields.sb.sequence-group'='b', 'fields.sa.sequence-group.sort-order'='descending'"].eachWithIndex {
+                group, index ->
+            def name = "sequence_groups_${index}"
+            createPk(name, "a INT, b INT, sa INT, sb INT",
+                    ", 'merge-engine'='partial-update', 'fields.sa.sequence-group'='a', ${group}")
+            (1..5).each { n -> sql "INSERT INTO ${name} VALUES (1,${10*n},${20*n},${n},${n})" }
+            check("select a,b from ${name}", [[50,100]], false)
+        }
+        sql "set enable_paimon_rust_writer=${saved.enable_paimon_rust_writer}"
 
         // Safe single-file merge engines remain positive controls for the Rust route.
         ["deduplicate", "first-row"].eachWithIndex { engine, index ->

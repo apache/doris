@@ -27,22 +27,29 @@ import org.apache.doris.datasource.mvcc.MvccSnapshot;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.processor.post.Validator;
 import org.apache.doris.nereids.properties.DistributionSpecAny;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.rules.rewrite.CTEInliner;
+import org.apache.doris.nereids.rules.rewrite.NestedColumnPruning;
 import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TExternalSearchRequest;
 
@@ -59,6 +66,33 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 public class LogicalFileScanTest {
+
+    @Test
+    public void testConnectorLogicalPathsSurvivePhysicalProjectionSettings() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
+        SlotReference payload = new SlotReference("payload", new StructType(List.of(
+                new StructField("keep", IntegerType.INSTANCE, true, ""),
+                new StructField("detail", IntegerType.INSTANCE, true, ""))));
+        LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, List.of("db"), List.of(),
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty())
+                .withCachedOutput(List.of(payload));
+        LogicalProject<?> project = new LogicalProject<>(
+                List.of(new Alias(new ElementAt(payload, new StringLiteral("keep")))), scan);
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = new StatementContext(context, null);
+        statement.setHasNestedColumns(true);
+        JobContext job = Mockito.mock(JobContext.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(job.getCascadesContext().getStatementContext()).thenReturn(statement);
+        for (boolean prune : List.of(false, true)) {
+            context.getSessionVariable().enablePruneNestedColumns = prune;
+            new NestedColumnPruning().rewriteRoot(project, job);
+            Assertions.assertEquals(List.of(List.of("payload", "keep")),
+                    statement.getConnectorReadPaths(payload.getExprId()));
+            statement.resetConnectorStatementScope();
+            Assertions.assertTrue(statement.getConnectorReadPaths(payload.getExprId()).isEmpty());
+        }
+    }
 
     @Test
     public void testComputeOutputIncludesInvisibleRowLineageColumnsForIcebergTable() {

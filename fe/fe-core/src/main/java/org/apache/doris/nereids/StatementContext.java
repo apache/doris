@@ -466,6 +466,9 @@ public class StatementContext implements Closeable {
     // neutral rewrite executor (ConnectorRewriteExecutor) reads it here and binds it onto its sink session so
     // the connector's planWrite resolves the SAME transaction (rather than each group opening its own).
     private ConnectorTransaction rewriteSharedTransaction = null;
+    // Logical consumers of a slot can be narrower than its storage projection. Keep them
+    // statement-local and keyed by ExprId so self-joins do not share a column's paths.
+    private final Map<ExprId, List<List<String>>> connectorReadPaths = new HashMap<>();
     private boolean hasNestedColumns;
     private boolean queryStatsRecorded = false;
 
@@ -1490,6 +1493,7 @@ public class StatementContext implements Closeable {
         this.connectorViews = Collections.synchronizedMap(new IdentityHashMap<>());
         this.connectorSessionProperties = null;
         this.connectorSessionPropertySource = null;
+        this.connectorReadPaths.clear();
         this.connectorWriteSchemas.clear();
         this.connectorWriteMetadataIdentities.clear();
         this.connectorDeleteTargets.clear();
@@ -2664,6 +2668,14 @@ public class StatementContext implements Closeable {
      */
     public ConnectorTransaction getRewriteSharedTransaction() {
         return this.rewriteSharedTransaction;
+    }
+
+    public void setConnectorReadPaths(ExprId slot, List<List<String>> paths) {
+        connectorReadPaths.put(slot, paths);
+    }
+
+    public List<List<String>> getConnectorReadPaths(ExprId slot) {
+        return connectorReadPaths.getOrDefault(slot, Collections.emptyList());
     }
 
     public boolean hasNestedColumns() {
