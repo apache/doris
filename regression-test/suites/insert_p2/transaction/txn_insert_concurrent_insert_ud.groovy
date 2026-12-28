@@ -22,7 +22,7 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.CompletableFuture
 
 // test update and delete command
-suite("txn_insert_concurrent_insert_ud") {
+suite("txn_insert_concurrent_insert_ud", "p2,nonConcurrent") {
     def tableName = "txn_insert_concurrent_insert_ud"
     List<String> errors = new ArrayList<>()
 
@@ -159,14 +159,22 @@ suite("txn_insert_concurrent_insert_ud") {
         }
     }
 
-    List<CompletableFuture<Void>> futures = new ArrayList<>()
-    def threadNum = 50
-    for (int i = 0; i < threadNum; i++) {
-        CompletableFuture<Void> future = CompletableFuture.runAsync(txn_insert)
-        futures.add(future)
+    def runConcurrentTxn = {
+        List<CompletableFuture<Void>> futures = new ArrayList<>()
+        def threadNum = 50
+        for (int i = 0; i < threadNum; i++) {
+            CompletableFuture<Void> future = CompletableFuture.runAsync(txn_insert)
+            futures.add(future)
+        }
+        CompletableFuture<?>[] futuresArray = futures.toArray(new CompletableFuture[0])
+        CompletableFuture.allOf(futuresArray).get(30, TimeUnit.MINUTES)
     }
-    CompletableFuture<?>[] futuresArray = futures.toArray(new CompletableFuture[0])
-    CompletableFuture.allOf(futuresArray).get(30, TimeUnit.MINUTES)
+    if (isCloudMode()) {
+        // Commits on the same MOW tables queue behind delete bitmap calculation.
+        setFeConfigTemporary([commit_timeout_second: 300], runConcurrentTxn)
+    } else {
+        runConcurrentTxn()
+    }
     sql """ sync """
 
     logger.info("error num: " + errors.size() + ", errors: " + errors)
