@@ -37,7 +37,9 @@ suite("test_trino_mongodb_metadata", "p0,external") {
     sql "SWITCH mongodb_metadata_test"
     sql "USE doris_mongodb_test"
 
-    order_qt_databases """SHOW DATABASES"""
+    // The native and M1 fixtures share this server with the Trino fixture.
+    def databases = sql("SHOW DATABASES").collect { it[0] } - ["doris_mongodb_m1", "doris_mongodb_native"]
+    assertEquals(["doris_mongodb_test", "information_schema", "mysql"], databases.sort())
 
     order_qt_tables """SHOW TABLES"""
 

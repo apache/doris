@@ -632,22 +632,14 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
                 (1..(dimension.toInteger() - 1)).collect { ", 0.0" }.join() + ")"
         def queryWithNulls = """select id from ann_l2
                 order by l2_distance_approximate(embedding, ${nullVector}) limit 5"""
-        def expectValidationError = { String q ->
-            try {
-                sql q
-                return null
-            } catch (Throwable t) {
-                return t.getMessage()
+        // Different backends can report the two failures. Check the validation error on each path.
+        for (int rustReader : [0, 1]) {
+            sql "set enable_paimon_rust_reader=${rustReader}"
+            test {
+                sql queryWithNulls
+                exception "[INVALID_ARGUMENT]Second argument for function l2_distance_approximate cannot have null"
             }
         }
-        sql "set enable_paimon_rust_reader=0"
-        def bruteError = expectValidationError(queryWithNulls)
-        sql "set enable_paimon_rust_reader=1"
-        def annError = expectValidationError(queryWithNulls)
-        assertNotNull("the ordinary path must reject a NULL query vector", bruteError)
-        assertEquals(bruteError, annError,
-                "the ANN path must reject a NULL query vector the same way, not search a zero vector")
-
 
         // ------------------------------------------- non-movable project expression
         // assert_true in the projection must keep evaluating below the TopN: the

@@ -29,10 +29,10 @@ final class StorageConfig {
         oss: "OSS", cos: "COS", obs: "OBS", aws: "S3", gcs: "GCP", azure: "Azure"
     ]
 
-    // Public OSS and OBS buckets require the bucket name in the host.
+    // Public OSS, OBS and COS buckets require the bucket name in the host.
     static boolean requiresVirtualHostedStyle(String provider) {
         String name = provider.trim()
-        return name.equalsIgnoreCase("OSS") || name.equalsIgnoreCase("OBS")
+        return name.equalsIgnoreCase("OSS") || name.equalsIgnoreCase("OBS") || name.equalsIgnoreCase("COS")
     }
 
     static String endpointUrl(String endpoint, String defaultScheme = "https") {
