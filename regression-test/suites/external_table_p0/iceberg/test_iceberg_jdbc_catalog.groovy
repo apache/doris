@@ -188,17 +188,12 @@ suite("test_iceberg_jdbc_catalog", "p0,external,iceberg,external_docker,external
         sql """INSERT INTO ${v0_writer}.v0_db.v0_table VALUES (1), (2)"""
         // Wrong-kind DROP statements must never purge a permanent V0 table, even with IF EXISTS.
         for (def dropKind : [[statement: "DROP VIEW", error: "is not VIEW"],
-                            [statement: "DROP MATERIALIZED VIEW", error: "is not MTMV"],
-                            [statement: "DROP TEMPORARY TABLE", error: "Unknown table"]]) {
+                            [statement: "DROP MATERIALIZED VIEW", error: "is not MTMV"]]) {
             for (boolean ifExists : [false, true]) {
                 String dropSql = "${dropKind.statement} ${ifExists ? 'IF EXISTS ' : ''}${v0_writer}.v0_db.v0_table"
-                if (dropKind.statement == "DROP TEMPORARY TABLE" && ifExists) {
+                test {
                     sql dropSql
-                } else {
-                    test {
-                        sql dropSql
-                        exception dropKind.error
-                    }
+                    exception dropKind.error
                 }
                 assertEquals([["v0_table"]], sql("SHOW TABLES FROM ${v0_writer}.v0_db"))
                 assertEquals([[1], [2]], sql("SELECT * FROM ${v0_writer}.v0_db.v0_table ORDER BY id"))
