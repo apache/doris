@@ -47,6 +47,7 @@ import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.thrift.TPaimonBlobResource;
 import org.apache.doris.thrift.TPaimonFileDesc;
+import org.apache.doris.thrift.TPaimonTableDesc;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.doris.thrift.TVectorSearchParams;
@@ -106,6 +107,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
@@ -567,6 +569,132 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertFalse(params.getBlobReadResources().get("raw.no-cache")
                     .getPaimonResource().isFileCacheAdmission());
         }
+    }
+
+    @Test
+    public void s3aKeysOfTheCatalogReachEveryReader(@TempDir Path directory) throws Exception {
+        // FE reads the metadata from the server that the Hadoop key names, so BE has to read the files there.
+        FileStoreTable table = PaimonStorageSettingsTest.createTable(
+                directory, Map.of("fs.s3a.endpoint", "http://hadoop:9000"), Schema.newBuilder()
+                        .column("id", DataTypes.INT()).column("payload", DataTypes.BLOB()).option("bucket", "-1")
+                        .option("blob-field", "payload").option("blob-as-descriptor", "true")
+                        .option("row-tracking.enabled", "true").option("data-evolution.enabled", "true").build());
+        PaimonScanPlanProvider provider = s3aProvider(table, Collections.emptyMap());
+        PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
+        ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader", "true"));
+        List<ConnectorColumnHandle> columns = Collections.singletonList(new PaimonColumnHandle("payload", 1));
+        Map<String, String> properties = provider.getScanNodeProperties(session, handle, columns, Optional.empty());
+        Assertions.assertEquals("http://hadoop:9000", properties.get("location.AWS_ENDPOINT"));
+        Assertions.assertEquals("typed-ak", properties.get("location.AWS_ACCESS_KEY"));
+
+        TPaimonTableDesc descriptor = new TPaimonTableDesc();
+        new TDeserializer(new TBinaryProtocol.Factory()).deserialize(descriptor,
+                Base64.getDecoder().decode(properties.get("paimon.table_descriptor")));
+        Assertions.assertEquals("http://hadoop:9000", descriptor.getStorageOptions().get("s3.endpoint"));
+
+        TFileScanRangeParams params = new TFileScanRangeParams();
+        provider.populateScanLevelParams(params, properties);
+        Assertions.assertEquals("http://hadoop:9000", params.getBlobReadResources().get("raw")
+                .getPaimonResource().getProperties().get("AWS_ENDPOINT"));
+
+        // Settings that a REST catalog vends for the table still win.
+        properties = s3aProvider(table, Map.of("AWS_ENDPOINT", "http://vended:9000"))
+                .getScanNodeProperties(session, handle, columns, Optional.empty());
+        Assertions.assertEquals("http://vended:9000", properties.get("location.AWS_ENDPOINT"));
+
+        // The read-optimized system table reads the files of its data table, which a handle may have lost.
+        for (FileStoreTable base : new FileStoreTable[] {table, null}) {
+            PaimonTableHandle system = PaimonTableHandle.forSystemTable("db", "t", "ro", false);
+            system.setPaimonTable(new ReadOptimizedTable(table));
+            system.setSysBaseTable(base);
+            properties = provider.getScanNodeProperties(session, system, columns, Optional.empty());
+            Assertions.assertEquals("http://hadoop:9000", properties.get("location.AWS_ENDPOINT"));
+        }
+    }
+
+    @Test
+    public void filesWithOtherS3aSettingsUseTheJavaReader(@TempDir Path directory) throws Exception {
+        // The native and the Rust reader open all files of a scan with the settings of the table's bucket.
+        Map<Map<String, String>, Boolean> sameSettings = Map.of(
+                Collections.emptyMap(), true,
+                Map.of("fs.s3a.endpoint", "http://hadoop:9000"), true,
+                Map.of("fs.s3a.bucket.other.endpoint", "http://typed:9000"), true,
+                Map.of("fs.s3a.bucket.other.endpoint", "http://hadoop:9000"), false,
+                Map.of("fs.s3a.bucket.warehouse.endpoint", "http://hadoop:9000"), false);
+        for (Map.Entry<Map<String, String>, Boolean> entry : sameSettings.entrySet()) {
+            String catalog = entry.getKey().toString();
+            String reader = entry.getValue() ? "PAIMON_NATIVE" : "PAIMON_JNI";
+            Path root = Files.createTempDirectory(directory, "warehouse");
+            Map<String, String> external = Map.of("data-file.external-paths", "s3a://other" + root.resolve("external"),
+                    "data-file.external-paths.strategy", "round-robin");
+            FileStoreTable table = s3aTable(root.resolve("own"), entry.getKey(), Collections.emptyMap());
+            Assertions.assertEquals("PAIMON_NATIVE", readerOf(table, false), catalog);
+            Assertions.assertEquals(reader, readerOf(
+                    s3aTable(root.resolve("data"), entry.getKey(), external), false), catalog);
+            // Now only the deletion vector is in the other bucket.
+            deleteFirstRow(table.copy(external));
+            Assertions.assertEquals(reader, readerOf(table, false), catalog);
+            Assertions.assertEquals(entry.getValue() ? "PAIMON_RUST" : reader, readerOf(table, true), catalog);
+        }
+    }
+
+    @Test
+    public void sessionTokenOfTheCatalogKeepsTheRustReaderOut(@TempDir Path directory) throws Exception {
+        // The Rust reader cannot use a session token.
+        Map<String, String> token = Map.of("fs.s3a.session.token", "token", "fs.s3a.aws.credentials.provider",
+                "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
+        Assertions.assertEquals("PAIMON_RUST", readerOf(
+                s3aTable(directory.resolve("keys"), Collections.emptyMap(), Collections.emptyMap()), true));
+        Assertions.assertEquals("PAIMON_NATIVE", readerOf(
+                s3aTable(directory.resolve("token"), token, Collections.emptyMap()), true));
+    }
+
+    private static String readerOf(FileStoreTable table, boolean rust) {
+        PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
+        List<ConnectorColumnHandle> columns = Collections.singletonList(new PaimonColumnHandle("id", 0));
+        List<ConnectorScanRange> ranges = s3aProvider(table, Collections.emptyMap()).planScan(
+                sessionWithProps(Map.of("enable_paimon_rust_reader", String.valueOf(rust))),
+                ConnectorScanRequest.builder(handle, columns).backendCapabilities(
+                        Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build());
+        Assertions.assertEquals(1, ranges.size());
+        return ranges.get(0).getProperties().getOrDefault("paimon.reader_type", "PAIMON_NATIVE");
+    }
+
+    private static PaimonScanPlanProvider s3aProvider(FileStoreTable table, Map<String, String> vended) {
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = table;
+        return new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops,
+                scanContext(new ConnectorStorageContext() {
+                    @Override
+                    public List<StorageProperties> getStorageProperties() {
+                        return List.of(PaimonStorageSettingsTest.typedS3(Collections.emptyMap()));
+                    }
+
+                    @Override
+                    public Map<String, String> vendStorageCredentials(Map<String, String> raw) {
+                        return vended;
+                    }
+
+                    @Override
+                    public String getBackendFileType(String rawUri, Map<String, String> rawVendedCredentials) {
+                        return TFileType.FILE_S3.name();
+                    }
+                }));
+    }
+
+    /** Creates a table with two rows. It keeps its deletion vectors next to the data files. */
+    private static FileStoreTable s3aTable(Path directory, Map<String, String> catalogProperties,
+            Map<String, String> options) throws Exception {
+        FileStoreTable table = PaimonStorageSettingsTest.createTable(directory, catalogProperties, Schema.newBuilder()
+                .column("id", DataTypes.INT()).option("bucket", "-1").option("deletion-vectors.enabled", "true")
+                .option("index-file-in-data-file-dir", "true").options(options).build());
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1));
+            write.write(GenericRow.of(2));
+            commit.commit(write.prepareCommit());
+        }
+        return table;
     }
 
     private static RowType rowType(String... columnNames) {
@@ -5461,7 +5589,7 @@ public class PaimonScanPlanProviderTest {
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                     PaimonCatalogProperties.of(Map.of()), new RecordingPaimonCatalogOps(), context);
             PaimonRustReaderSelector selector = new PaimonRustReaderSelector(session, true, table,
-                    provider.rustStorageProperties(), false, false, false);
+                    provider.rustStorageProperties(table), false, false, false);
             Assertions.assertEquals("OSS".equals(name), selector.canRead(split), name);
             Assertions.assertEquals("OSS".equals(name), selector.canPlanVectorSearch(), name);
         }

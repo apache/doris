@@ -296,7 +296,7 @@ public final class PaimonCatalogFactory {
      *       legacy {@code addResource(getHadoopStorageConfig())} then {@code appendUserHadoopConfig}).</li>
      * </ol>
      */
-    private static void applyStorageConfig(Map<String, String> storageHadoopConfig,
+    static void applyStorageConfig(Map<String, String> storageHadoopConfig,
             Map<String, String> props, BiConsumer<String, String> setter) {
         // Pre-computed canonical storage config, assembled by PaimonConnector from
         // getStorageProperties().toHadoopProperties().toHadoopConfigurationMap() (fe-filesystem is the

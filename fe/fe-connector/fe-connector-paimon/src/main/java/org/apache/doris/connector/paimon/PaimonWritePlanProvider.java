@@ -166,16 +166,19 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
 
         TPaimonTableSink sink = new TPaimonTableSink();
         List<String> columns = outputColumnNames(handle);
-        Map<String, String> storageOptions = new LinkedHashMap<>(binding.getHadoopConfig());
+        Map<String, String> catalogOptions = new LinkedHashMap<>(binding.getHadoopConfig());
         List<String> providers = new ArrayList<>();
         for (StorageProperties storage : context.getStorageContext().getStorageProperties()) {
             providers.add(storage.providerName());
-            storage.toBackendProperties().ifPresent(properties -> storageOptions.putAll(properties.toMap()));
+            storage.toBackendProperties().ifPresent(properties -> catalogOptions.putAll(properties.toMap()));
         }
-        storageOptions.putAll(table.options());
+        Map<String, String> storageOptions = PaimonStorageSettings.writerOptions(table, catalogOptions);
         TPaimonWriteMode mode = writeMode(handle);
+        // The Rust writer has to support the options before and after the translation. A catalog with two endpoints
+        // keeps the Java writer, which picks path style for an IP address by itself.
         Optional<String> fallbackReason = rustWriterFallbackReason(
-                session, table, columns, storageOptions, mode, providers);
+                session, table, columns, catalogOptions, mode, providers)
+                .or(() -> rustWriterFallbackReason(session, table, columns, storageOptions, mode, providers));
         boolean rust = fallbackReason.isEmpty();
         sink.setSerializedTable(LEGACY_BE_REJECTION_MARKER);
         sink.setTableDesc(binding.getTableDescriptor(storageOptions, rust));
@@ -575,13 +578,12 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
             storage.toHadoopProperties()
                     .ifPresent(properties -> config.putAll(properties.toHadoopConfigurationMap()));
         }
-        for (Map.Entry<String, String> entry : catalogProperties.getRaw().entrySet()) {
-            String key = entry.getKey();
-            if (key.startsWith("hadoop.") || key.startsWith("dfs.")
-                    || key.startsWith("fs.") || key.startsWith("ipc.")) {
-                config.put(key, entry.getValue());
+        PaimonCatalogFactory.applyStorageConfig(Collections.emptyMap(), catalogProperties.getRaw(), config::put);
+        catalogProperties.getRaw().forEach((key, value) -> {
+            if (key.startsWith("ipc.")) {
+                config.put(key, value);
             }
-        }
+        });
         String warehouse = catalogProperties.getRaw().get(CatalogOptions.WAREHOUSE.key());
         if (warehouse != null) {
             URI uri = URI.create(warehouse);

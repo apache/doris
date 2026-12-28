@@ -36,7 +36,6 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
-import org.apache.doris.filesystem.properties.StorageProperties;
 import org.apache.doris.foundation.format.AvroFileSplitSize;
 import org.apache.doris.rpc.HdfsParams;
 import org.apache.doris.thrift.TBlobReadProvider;
@@ -121,6 +120,7 @@ import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.time.LocalDate;
 import java.time.LocalTime;
@@ -146,6 +146,7 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiPredicate;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /**
  * Scan plan provider for Paimon tables.
@@ -638,7 +639,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         FileStoreTable table = (FileStoreTable) resolved;
         PaimonRustReaderSelector selector = new PaimonRustReaderSelector(session,
                 backendCapabilities.contains(PaimonRustReaderSelector.BACKEND_CAPABILITY), table,
-                rustStorageProperties(),
+                rustStorageProperties(table),
                 usesFallbackRead(table, paimonHandle), false, false);
         if (!selector.canPlanVectorSearch()) {
             return Optional.empty();
@@ -1129,7 +1130,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 ? rustSource(session, table, paimonHandle) : null;
         PaimonRustReaderSelector rustReaderSelector = source != null
                 ? new PaimonRustReaderSelector(session, backendsSupportRust,
-                        source, rustStorageProperties(),
+                        source, rustStorageProperties(source),
                         usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
                 : null;
 
@@ -1226,6 +1227,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         int[] binaryPartitionFields = binaryPartitionFields(table);
         Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas = new java.util.IdentityHashMap<>();
         Map<String, Boolean> fileExistence = new HashMap<>();
+        Map<URI, Boolean> rootsWithTableStorage = new HashMap<>();
         // Process DataSplits
         for (DataSplit dataSplit : dataSplits) {
             if (isCountPushdownSplit(countPushdown, dataSplit)) {
@@ -1264,7 +1266,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             Optional<List<RawFile>> optRawFiles = dataSplit.convertToRawFiles();
             Optional<List<DeletionFile>> optDeletionFiles = dataSplit.deletionFiles();
 
-            boolean nativeEligible = (!hasBlobProjection || !blobDescriptorFieldIds.isEmpty())
+            // The native and the Rust reader open all files of a scan with the settings of the table.
+            boolean usesTableStorage = usesTableStorage(dataSplit, table, paimonHandle, rootsWithTableStorage);
+            boolean nativeEligible = usesTableStorage && (!hasBlobProjection || !blobDescriptorFieldIds.isEmpty())
                     && shouldUseNativeReader(paimonHandle.isForceJni() || needsNanosecondReader,
                     isForceJniScannerEnabled(session), hasVariantProjection, physicalVariantSchemaIds, optRawFiles);
             if (nativeEligible && optRawFiles.get().stream().anyMatch(PaimonScanPlanProvider::isAvro)) {
@@ -1275,8 +1279,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             if (hasBlobProjection && nativeEligible) {
                 nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
             }
-            boolean rustEligible = rustReaderSelector != null && !(audit && dataSplit.isStreaming())
-                    && rustReaderSelector.canRead(dataSplit);
+            boolean rustEligible = usesTableStorage && rustReaderSelector != null
+                    && !(audit && dataSplit.isStreaming()) && rustReaderSelector.canRead(dataSplit);
             boolean needsSdkCast = false;
             if (nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown)
                     && legacyOrcSchemaTable.get() instanceof FileStoreTable schemaSource) {
@@ -1664,7 +1668,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // emitted as ANONYMOUS for credential-less catalogs — a fe-filesystem parity gap (out of P1 whitelist),
         // tracked as a follow-up; only affects OSS/COS/OBS catalogs with no static ak/sk.
         if (context != null) {
-            for (Map.Entry<String, String> e : backendStorageProperties().entrySet()) {
+            Table storageSource = storageSource(table, paimonHandle);
+            for (Map.Entry<String, String> e : backendStorageProperties(
+                    storageSource, PaimonStorageSettings.location(storageSource)).entrySet()) {
                 props.put(ScanNodePropertyKeys.LOCATION_PREFIX + e.getKey(), e.getValue());
             }
             if (hasBlobProjection && storage().getStorageProperties().stream()
@@ -3229,16 +3235,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
     private String encodeBlobReadResource(Table table, PaimonTableHandle handle,
             Map<String, String> properties, Map<String, String> vendedToken) {
-        Table source = table;
-        if (handle.isSystemTable()) {
-            source = handle.getSystemTableSource();
-            if (source == null) {
-                source = handle.getSysBaseTable();
-            }
-            if (source == null) {
-                source = reloadBaseTable(handle);
-            }
-        }
+        Table source = storageSource(table, handle);
         String location;
         if (source instanceof FileStoreTable) {
             location = ((FileStoreTable) source).location().toString();
@@ -3737,8 +3734,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return context.getStorageContext();
     }
 
-    Map<String, String> rustStorageProperties() {
-        Map<String, String> properties = backendStorageProperties();
+    Map<String, String> rustStorageProperties(FileStoreTable table) {
+        Map<String, String> properties = backendStorageProperties(table, table.location());
         // Backend serialization loses the provider identity. Preserve it for normal and ANN routing.
         if (context != null && storage().getStorageProperties().stream()
                 .anyMatch(storage -> "OSS_HDFS".equals(storage.providerName()))) {
@@ -3747,16 +3744,34 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return properties;
     }
 
-    private Map<String, String> backendStorageProperties() {
-        if (context == null) {
-            return Collections.emptyMap();
+    private Map<String, String> backendStorageProperties(Table table, Path path) {
+        return context == null ? Collections.emptyMap() : PaimonStorageSettings.backendProperties(
+                storage().getStorageProperties(), table, path);
+    }
+
+    /** Returns whether BE can open all files of a split with the settings of the table. */
+    private boolean usesTableStorage(DataSplit split, Table table, PaimonTableHandle handle, Map<URI, Boolean> roots) {
+        // A deletion vector can be in another bucket than its data file.
+        Stream<String> files = Stream.concat(
+                split.dataFiles().stream().flatMap(file -> file.externalPath().stream()),
+                split.deletionFiles().stream().flatMap(List::stream).filter(Objects::nonNull).map(DeletionFile::path));
+        return files.map(Path::new).allMatch(path -> roots.computeIfAbsent(path.toUri().resolve("/"), root -> {
+            Table source = storageSource(table, handle);
+            return backendStorageProperties(source, path).equals(
+                    backendStorageProperties(source, PaimonStorageSettings.location(source)));
+        }));
+    }
+
+    /** Returns the table whose files a scan of {@code table} reads. */
+    private Table storageSource(Table table, PaimonTableHandle handle) {
+        if (!handle.isSystemTable()) {
+            return table;
         }
-        Map<String, String> properties = new HashMap<>();
-        for (StorageProperties storageProperties : storage().getStorageProperties()) {
-            storageProperties.toBackendProperties()
-                    .ifPresent(backend -> properties.putAll(backend.toMap()));
+        Table source = handle.getSystemTableSource();
+        if (source == null) {
+            source = handle.getSysBaseTable();
         }
-        return properties;
+        return source == null ? reloadBaseTable(handle) : source;
     }
 
     /** Full identity used to resolve one statement-scoped Paimon {@link Table}. */

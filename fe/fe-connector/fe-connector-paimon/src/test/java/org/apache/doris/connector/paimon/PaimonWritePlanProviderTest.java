@@ -22,15 +22,19 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.handle.ConnectorWriteHandle;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorWriteDistribution;
+import org.apache.doris.thrift.TPaimonTableSink;
+import org.apache.doris.thrift.TPaimonWriteBackendType;
 import org.apache.doris.thrift.TPaimonWriteMode;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.BucketMode;
 import org.apache.paimon.table.FileStoreTable;
@@ -39,6 +43,7 @@ import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataTypes;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -121,6 +126,74 @@ public class PaimonWritePlanProviderTest {
         storage.put("fs.oss.endpoint", "cn-shanghai.oss-dls.aliyuncs.com");
         Assertions.assertEquals(Optional.of("oss_hdfs"), PaimonWritePlanProvider.rustWriterFallbackReason(
                 session, table, columns, storage, TPaimonWriteMode.APPEND, List.of()));
+    }
+
+    @Test
+    public void s3aKeysOfTheCatalogReachBothWriters(@TempDir java.nio.file.Path directory) throws Exception {
+        for (String prefix : List.of("fs.s3a.", "paimon.s3.")) {
+            for (String host : List.of("typed", "hadoop")) {
+                String endpoint = "http://" + host + ":9000";
+                Map<String, String> catalog = Map.of(
+                        prefix + "endpoint", endpoint, prefix + "path.style.access", "true",
+                        prefix + "access.key", "hadoop-ak", prefix + "secret.key", "hadoop-sk",
+                        prefix + "connection.maximum", "7", "ipc.client.connect.timeout", "1");
+                TPaimonTableSink sink = planInsert(
+                        s3Table(directory.resolve(prefix + host), catalog, Map.of()), catalog);
+                Map<String, String> storage = sink.getTableDesc().getStorageOptions();
+                // The S3 libraries of the writers accept both names of a setting, so both need the same value.
+                Map<String, String> expected = Map.of("s3.endpoint", endpoint,
+                        "s3.path-style-access", "true", "s3.access-key", "hadoop-ak", "s3.secret-key", "hadoop-sk",
+                        "fs.s3a.endpoint", endpoint, "fs.s3a.path.style.access", "true",
+                        "fs.s3a.access.key", "hadoop-ak", "fs.s3a.secret.key", "hadoop-sk",
+                        "fs.s3a.connection.maximum", "7");
+                expected.forEach((name, value) -> Assertions.assertEquals(value, storage.get(name), prefix + name));
+                Assertions.assertEquals("1", sink.getHadoopConfig().get("ipc.client.connect.timeout"));
+                // A catalog with two endpoints keeps the Java writer.
+                Assertions.assertEquals(
+                        host.equals("typed") ? TPaimonWriteBackendType.FFI : TPaimonWriteBackendType.JNI,
+                        sink.getBackendType(), prefix + host);
+            }
+        }
+    }
+
+    @Test
+    public void siteFilesCanRuleOutTheRustWriter(@TempDir java.nio.file.Path directory) throws Exception {
+        // Settings of site files are in the configuration of the table, but not in the properties of the catalog.
+        FileStoreTable table = s3Table(
+                directory, Map.of("fs.s3a.bucket.warehouse.endpoint", "http://site:9000"), Map.of());
+        TPaimonTableSink sink = planInsert(table, Map.of());
+        Assertions.assertEquals("s3_bucket_override", sink.getBackendSelectionReason());
+        Assertions.assertEquals(TPaimonWriteBackendType.JNI, sink.getBackendType());
+    }
+
+    @Test
+    public void optionsOfTheTableDoNotRedirectTheWriters(@TempDir java.nio.file.Path directory) throws Exception {
+        // FE opens the files of a table without its options.
+        Map<String, String> storage = planInsert(s3Table(directory, Map.of(), Map.of(
+                "s3.endpoint", "http://table:9000", "fs.s3a.endpoint", "http://table:9000")), Map.of())
+                .getTableDesc().getStorageOptions();
+        Assertions.assertEquals("http://typed:9000", storage.get("s3.endpoint"));
+        Assertions.assertEquals("http://typed:9000", storage.get("fs.s3a.endpoint"));
+    }
+
+    private static FileStoreTable s3Table(java.nio.file.Path directory, Map<String, String> catalogProperties,
+            Map<String, String> options) throws Exception {
+        return PaimonStorageSettingsTest.createTable(directory, catalogProperties, Schema.newBuilder()
+                .column("id", DataTypes.INT()).option("bucket", "-1").options(options).build());
+    }
+
+    private static TPaimonTableSink planInsert(FileStoreTable table, Map<String, String> catalogProperties) {
+        PaimonTableHandle tableHandle = new PaimonTableHandle(
+                "db", "t", Collections.emptyList(), Collections.emptyList());
+        tableHandle.setPaimonTable(table);
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        context.storageProperties = List.of(PaimonStorageSettingsTest.typedS3(Collections.emptyMap()));
+        PropertySession session = new PropertySession(Collections.emptyMap());
+        session.setCurrentTransaction(new PaimonConnectorTransaction(1, context));
+        return new PaimonWritePlanProvider(
+                PaimonCatalogProperties.of(catalogProperties), new RecordingPaimonCatalogOps(), context)
+                .planWrite(session, handle(tableHandle, columns("id"), columns("id"), WriteOperation.INSERT))
+                .getDataSink().getPaimonTableSink();
     }
 
     @Test
@@ -463,10 +536,15 @@ public class PaimonWritePlanProviderTest {
 
     private static ConnectorWriteHandle handle(List<ConnectorColumn> columns,
             List<ConnectorColumn> boundTargetColumns, WriteOperation operation) {
+        return handle(null, columns, boundTargetColumns, operation);
+    }
+
+    private static ConnectorWriteHandle handle(ConnectorTableHandle tableHandle, List<ConnectorColumn> columns,
+            List<ConnectorColumn> boundTargetColumns, WriteOperation operation) {
         return new ConnectorWriteHandle() {
             @Override
             public ConnectorTableHandle getTableHandle() {
-                return null;
+                return tableHandle;
             }
 
             @Override
@@ -499,9 +577,20 @@ public class PaimonWritePlanProviderTest {
     /** A session holding boolean session variables, read as ConnectorSessionImpl reads them. */
     private static final class PropertySession implements ConnectorSession {
         private final Map<String, String> properties;
+        private ConnectorTransaction transaction;
 
         PropertySession(Map<String, String> properties) {
             this.properties = properties;
+        }
+
+        @Override
+        public Optional<ConnectorTransaction> getCurrentTransaction() {
+            return Optional.ofNullable(transaction);
+        }
+
+        @Override
+        public void setCurrentTransaction(ConnectorTransaction txn) {
+            transaction = txn;
         }
 
         @Override
