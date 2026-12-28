@@ -260,7 +260,7 @@ public class RewriteDataFilePlanner {
 
         // Step 3: Convert to RewriteDataGroup
         List<RewriteDataGroup> rewriteDataGroups = groups.stream()
-                .map(RewriteDataGroup::new)
+                .map(group -> new RewriteDataGroup(group, parameters.getTargetFileSizeBytes()))
                 .collect(Collectors.toList());
 
         // Step 4: Filter groups if not rewriteAll

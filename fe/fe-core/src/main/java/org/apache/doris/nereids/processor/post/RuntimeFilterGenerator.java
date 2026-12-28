@@ -408,6 +408,11 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
             }
             AbstractPhysicalJoin<?, ?> decoupledBuilder = result.first;
             Expression resolvedSrcExpr = result.second;
+            // The descendant join evaluates this expression separately from the original projection.
+            // A different result could filter out a matching row on the other side of the join.
+            if (resolvedSrcExpr.containsNondeterministic()) {
+                continue;
+            }
 
             long decoupledNdv = getDecoupledBuildSideNdv(decoupledBuilder, resolvedSrcExpr);
             // Use strict NDV (returns -1 for unknown) for the preference comparison,

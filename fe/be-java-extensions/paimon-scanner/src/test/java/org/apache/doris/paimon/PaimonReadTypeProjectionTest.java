@@ -32,6 +32,20 @@ import java.util.Arrays;
 
 public class PaimonReadTypeProjectionTest {
     @Test
+    public void vectorProjectedAsArrayKeepsItsFixedDimension() {
+        DataType vector = DataTypes.VECTOR(2, DataTypes.FLOAT());
+        Assertions.assertSame(vector, PaimonReadTypeProjection.project(
+                vector, ColumnType.parseType("embedding", "array<float>")));
+
+        // Pruning a sibling rebuilds the parent, but the reader must still use getVector for this field.
+        RowType row = DataTypes.ROW(new DataField(1, "id", DataTypes.INT()), new DataField(2, "embedding", vector));
+        RowType projected = (RowType) PaimonReadTypeProjection.project(
+                row, ColumnType.parseType("root", "struct<embedding:array<float>>"));
+        Assertions.assertEquals(1, projected.getFieldCount());
+        Assertions.assertSame(vector, projected.getTypeAt(0));
+    }
+
+    @Test
     public void detectsBlobInCollectionOnlyAndNestedProjections() {
         DataType[] blobTypes = {DataTypes.BLOB(), DataTypes.ARRAY(DataTypes.BLOB()),
                 DataTypes.MAP(DataTypes.STRING(), DataTypes.BLOB()),

@@ -144,6 +144,10 @@ final class IcebergSpatialSchemaValidator {
             // A Parquet preflight may precede another client's ORC change. Validate the SDK's
             // actual candidate rather than the earlier load, without replacing its CAS/retry.
             // REST server-side rebases unseen by the client remain governed by REST requirements.
+            // A concurrent V2 schema change may introduce a collision after the upgrade preflight.
+            if (updated.formatVersion() > base.formatVersion()) {
+                IcebergWriterHelper.validateRowLineageSchema(updated.schema(), updated.formatVersion(), "upgrade to");
+            }
             if (containsSpatial(updated.schema())) {
                 Table candidate = new BaseTable(new StaticTableOperations(
                         updated, delegate.io(), delegate.locationProvider()), tableName);

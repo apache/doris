@@ -2668,8 +2668,8 @@ public class Config extends ConfigBase {
 
     /**
      * Used by TokenManager to control the number of tokens keep in memory.
-     * One token will keep alive for {token_queue_size * token_generate_period_hour} hours.
-     * By defaults, one token will keep for 3 days.
+     * Number of activated tokens to retain. A pending token may temporarily exceed this limit.
+     * Tokens are removed by rotation, not by a wall-clock expiration time.
      */
     @ConfField(mutable = false, masterOnly = true)
     public static int token_queue_size = 6;
@@ -2679,6 +2679,10 @@ public class Config extends ConfigBase {
      */
     @ConfField(mutable = false, masterOnly = true)
     public static int token_generate_period_hour = 12;
+
+    // Propagation delay after a pending internal token is first persisted, before activation.
+    @ConfField(mutable = true, masterOnly = true)
+    public static int token_rotation_wait_timeout_second = 60;
 
     /**
      * BDBJE file logging level
@@ -3457,6 +3461,10 @@ public class Config extends ConfigBase {
 
     @ConfField
     public static String deploy_mode = "";
+
+    @ConfField(sensitive = true,
+            description = "Operations HTTP token for node-local http_token rotation endpoints.")
+    public static volatile String http_token = "";
 
     // compatibily with elder version.
     // cloud_unique_id has higher priority than cluster_id.

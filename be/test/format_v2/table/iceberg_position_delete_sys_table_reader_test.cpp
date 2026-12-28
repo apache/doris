@@ -642,6 +642,21 @@ TEST(IcebergPositionDeleteSysTableV2ReaderTest, RecordsDeletionVectorRows) {
     EXPECT_EQ(1, read_rows);
     EXPECT_FALSE(eof);
     EXPECT_EQ(3, file_reader_stats.read_rows);
+
+    reader._has_split = true;
+    reader._delete_file_kind = decltype(reader._delete_file_kind)::DELETION_VECTOR;
+    // Closing inside the timed read would also charge close time to the read timer.
+    ASSERT_TRUE(reader._read_block(&block, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_TRUE(reader._has_split);
+    eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_FALSE(reader._has_split);
+    eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_EQ(3, file_reader_stats.read_rows);
 }
 
 TEST(IcebergPositionDeleteSysTableV2ReaderTest, PreservesUuidPartitionBytes) {

@@ -17,7 +17,6 @@
 
 import java.util.concurrent.atomic.AtomicBoolean
 import org.apache.doris.regression.suite.ClusterOptions
-import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("test_mow_compaction_and_read_stale_cloud_docker", "docker") {
     def options = new ClusterOptions()
@@ -62,23 +61,7 @@ suite("test_mow_compaction_and_read_stale_cloud_docker", "docker") {
         String trigger_backend_id = tablet.BackendId
         def be_host = backendId_to_backendIP[trigger_backend_id]
         def be_http_port = backendId_to_backendHttpPort[trigger_backend_id]
-        StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/show?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
+        def (code, out) = be_show_tablet_status(be_host, be_http_port, tablet_id.toString())
         logger.info("Get tablet status:  =" + code + ", out=" + out)
         assertEquals(code, 0)
         def tabletStatus = parseJson(out.trim())
@@ -93,23 +76,7 @@ suite("test_mow_compaction_and_read_stale_cloud_docker", "docker") {
         def running = true
         do {
             Thread.sleep(1000)
-            StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/run_status?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-            String command = sb.toString()
-            logger.info(command)
-            def process = command.execute()
-            def code = process.waitFor()
-            def out = process.getText()
+            def (code, out) = be_get_compaction_status(be_host, be_http_port, tablet_id.toString())
             logger.info("Get compaction status: code=" + code + ", out=" + out)
             assertEquals(code, 0)
             def compactionStatus = parseJson(out.trim())
@@ -123,21 +90,7 @@ suite("test_mow_compaction_and_read_stale_cloud_docker", "docker") {
         String trigger_backend_id = tablet.BackendId
         def be_host = backendId_to_backendIP[trigger_backend_id]
         def be_http_port = backendId_to_backendHttpPort[trigger_backend_id]
-        boolean running = true
-        StringBuilder sb = new StringBuilder();
-        sb.append("curl -X GET http://${be_host}:${be_http_port}")
-        sb.append("/api/delete_bitmap/count_local?verbose=true&tablet_id=")
-        sb.append(tablet_id)
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
-        logger.info("Get local delete bitmap count status:  =" + code + ", out=" + out)
-        assertEquals(code, 0)
-        def deleteBitmapStatus = parseJson(out.trim())
-        return deleteBitmapStatus
+        return be_get_delete_bitmap(be_host, be_http_port, tablet_id, "local", true)
     }
 
     def getMsDeleteBitmapStatus = { tablet ->
@@ -145,21 +98,7 @@ suite("test_mow_compaction_and_read_stale_cloud_docker", "docker") {
         String trigger_backend_id = tablet.BackendId
         def be_host = backendId_to_backendIP[trigger_backend_id]
         def be_http_port = backendId_to_backendHttpPort[trigger_backend_id]
-        boolean running = true
-        StringBuilder sb = new StringBuilder();
-        sb.append("curl -X GET http://${be_host}:${be_http_port}")
-        sb.append("/api/delete_bitmap/count_ms?verbose=true&tablet_id=")
-        sb.append(tablet_id)
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
-        logger.info("Get ms delete bitmap count status:  =" + code + ", out=" + out)
-        assertEquals(code, 0)
-        def deleteBitmapStatus = parseJson(out.trim())
-        return deleteBitmapStatus
+        return be_get_delete_bitmap(be_host, be_http_port, tablet_id, "ms", true)
     }
 
     docker(options) {

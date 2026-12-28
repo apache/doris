@@ -39,7 +39,7 @@ suite("test_stale_rowset") {
     def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func
@@ -51,24 +51,7 @@ suite("test_stale_rowset") {
     }
 
     backend_id = backendId_to_backendIP.keySet()[0]
-    StringBuilder showConfigCommand = new StringBuilder();
-    Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-    def protocol = enableTls ? "https" : "http" 
-    showConfigCommand.append("curl -X GET ${protocol}://")
-    showConfigCommand.append(backendId_to_backendIP.get(backend_id))
-    showConfigCommand.append(":")
-    showConfigCommand.append(backendId_to_backendHttpPort.get(backend_id))
-    showConfigCommand.append("/api/show_config")
-    if (enableTls) {
-        showConfigCommand.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-        showConfigCommand.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-        showConfigCommand.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-    }
-    logger.info(showConfigCommand.toString())
-    def process = showConfigCommand.toString().execute()
-    int code = process.waitFor()
-    String err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-    String out = process.getText()
+    def (code, out, err) = show_be_config(backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id))
     logger.info("Show config: code=" + code + ", out=" + out + ", err=" + err)
     assertEquals(code, 0)
     def configList = parseJson(out.trim())
@@ -132,7 +115,7 @@ suite("test_stale_rowset") {
                 sb.append("/vars/*file_cache_cache_size")
                 String command = sb.toString()
                 logger.info(command);
-                process = command.execute()
+                def process = command.execute()
                 code = process.waitFor()
                 err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
                 out = process.getText()

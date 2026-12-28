@@ -65,8 +65,12 @@ import org.apache.doris.nereids.trees.plans.commands.ForwardWithSync;
 import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor.InsertExecutorListener;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableStreamScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSetOperation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalBlackholeSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalConnectorTableSink;
@@ -120,6 +124,8 @@ public class InsertIntoTableCommand extends Command
 
     private final AtomicBoolean isCancelled = new AtomicBoolean(false);
     private final AtomicBoolean isRunning = new AtomicBoolean(false);
+    // Only the execution thread records this outcome for audit. A late cancel must not hide a completed INSERT.
+    private boolean cancelledBeforePlanning;
 
     private LogicalPlan originLogicalQuery;
     private Optional<LogicalPlan> logicalQuery;
@@ -264,10 +270,12 @@ public class InsertIntoTableCommand extends Command
      */
     public void runWithUpdateInfo(ConnectContext ctx, StmtExecutor executor,
                                   LoadStatistic loadStatistic) throws Exception {
+        cancelledBeforePlanning = false;
         // Consume a cancellation that arrived while this invocation was queued
         // (cancel-before-run) and reset the flag, so a reused command instance
         // (server-side prepared INSERT) can execute again after a cancelled run.
         if (isCancelled.getAndSet(false)) {
+            cancelledBeforePlanning = true;
             LOG.info("insert is cancelled before execution, queryId: {}",
                     ctx.getQueryIdentifier());
             return;
@@ -773,6 +781,7 @@ public class InsertIntoTableCommand extends Command
 
     private void runInternal(ConnectContext ctx, StmtExecutor executor) throws Exception {
         if (isCancelled.get()) {
+            cancelledBeforePlanning = true;
             LOG.info("insert is cancelled before execution, queryId: {}",
                     ctx.getQueryIdentifier());
             return;
@@ -967,6 +976,28 @@ public class InsertIntoTableCommand extends Command
             this.dataSink = dataSink;
             this.physicalSink = physicalSink;
         }
+    }
+
+    /** Return the original SELECT digest for auditing, before write-side casts and defaults are added. */
+    public Optional<String> getSelectDigest() {
+        // WARM UP SELECT and dictionary loads also use this command's execution path.
+        if (type != PlanType.INSERT_INTO_TABLE_COMMAND || cancelledBeforePlanning) {
+            return Optional.empty();
+        }
+        // A WITH clause preceding INSERT already wraps the source query.
+        Plan source = cte.isPresent() ? cte.get() : originLogicalQuery.child(0);
+        return isValuesSource(source) ? Optional.empty() : Optional.of(source.toDigest());
+    }
+
+    private static boolean isValuesSource(Plan source) {
+        // Ignore wrappers only for classification. Keep them in the digest of a SELECT.
+        while (source instanceof LogicalCTE || source instanceof LogicalSort || source instanceof LogicalLimit) {
+            source = source.child(0);
+        }
+        if (source instanceof LogicalSetOperation) {
+            return source.children().stream().allMatch(InsertIntoTableCommand::isValuesSource);
+        }
+        return source instanceof InlineTable;
     }
 
     @Override

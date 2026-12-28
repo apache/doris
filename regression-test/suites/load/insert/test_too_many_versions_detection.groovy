@@ -33,7 +33,7 @@ suite("too_many_versions_detection", "nonConcurrent") {
         for (String id in backendId_to_backendIP.keySet()) {
             def beIp = backendId_to_backendIP.get(id)
             def bePort = backendId_to_backendHttpPort.get(id)
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
+            def (code, out, err) = show_be_config(beIp, bePort, paramName)
             logger.info("get config: code=" + code + ", out=" + out + ", err=" + err)
             assertTrue(code == 0)
             assertTrue(out.contains(paramName))

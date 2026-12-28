@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-suite("test_ivm_null_repair_anti_join", "nonConcurrent") {
+suite("test_ivm_null_repair_anti_join") {
     sql "SET enable_materialized_view_rewrite = false"
     sql "SET enable_dml_materialized_view_rewrite = false"
     sql "DROP MATERIALIZED VIEW IF EXISTS ivm_repair_anti_mv"
@@ -51,11 +51,16 @@ suite("test_ivm_null_repair_anti_join", "nonConcurrent") {
         ALTER TABLE ivm_repair_anti_retained MODIFY COLUMN k SET STATS
         ('row_count'='4', 'ndv'='4', 'min_value'='10', 'max_value'='40')
     """
+    // REFRESH uses an admin planning context. Setting refresh_hints on the MV keeps a small
+    // broadcast threshold and join reorder enabled for this MV without mutating global variables.
     sql """
         CREATE MATERIALIZED VIEW ivm_repair_anti_mv
         BUILD DEFERRED REFRESH INCREMENTAL ON MANUAL
         DISTRIBUTED BY RANDOM BUCKETS 1
-        PROPERTIES ("replication_num"="1")
+        PROPERTIES (
+            "replication_num"="1",
+            "refresh_hints"="SET_VAR(broadcast_row_count_limit=128, disable_join_reorder=false)"
+        )
         AS SELECT a.id AS retained_id, b.id AS matching_id
         FROM ivm_repair_anti_retained a LEFT OUTER JOIN ivm_repair_anti_snapshot b ON a.k = b.k
     """
@@ -64,9 +69,10 @@ suite("test_ivm_null_repair_anti_join", "nonConcurrent") {
         sql "REFRESH MATERIALIZED VIEW ivm_repair_anti_mv ${mode}"
         waitingMTMVTaskFinishedByMvName("ivm_repair_anti_mv")
     }
-    def explainAntiJoin = { String type, boolean broadcast ->
+    def explainAntiJoin = { String type, boolean broadcast, String hint = "" ->
+        def refreshHint = hint ? " ${hint}" : ""
         explain {
-            sql "SHAPE PLAN REFRESH MATERIALIZED VIEW ivm_repair_anti_mv INCREMENTAL"
+            sql "SHAPE PLAN REFRESH${refreshHint} MATERIALIZED VIEW ivm_repair_anti_mv INCREMENTAL"
             check { plan ->
                 def antiJoins = plan.readLines().findAll { it.contains("ANTI_JOIN") }
                 !antiJoins.isEmpty() && antiJoins.every {
@@ -76,35 +82,22 @@ suite("test_ivm_null_repair_anti_join", "nonConcurrent") {
         }
     }
 
-    // REFRESH uses an admin planning context. A small global row cap exercises both sides of the
-    // broadcast threshold with a modest fixture.
-    def cap = sql_return_maparray("SHOW GLOBAL VARIABLES LIKE 'broadcast_row_count_limit'")[0].Value
-    def reorderDisabled = sql_return_maparray("SHOW GLOBAL VARIABLES LIKE 'disable_join_reorder'")[0].Value
-    try {
-        sql "SET GLOBAL broadcast_row_count_limit = 128"
-        sql "SET GLOBAL disable_join_reorder = false"
-        refresh("COMPLETE")
-        sql "INSERT INTO ivm_repair_anti_snapshot VALUES (4, 30)"
-        explainAntiJoin("LEFT_ANTI_JOIN", true)
-        refresh("INCREMENTAL")
-        order_qt_small "SELECT retained_id, matching_id FROM ivm_repair_anti_mv"
+    refresh("COMPLETE")
+    sql "INSERT INTO ivm_repair_anti_snapshot VALUES (4, 30)"
+    explainAntiJoin("LEFT_ANTI_JOIN", true)
+    refresh("INCREMENTAL")
+    order_qt_small "SELECT retained_id, matching_id FROM ivm_repair_anti_mv"
 
-        sql """
-            INSERT INTO ivm_repair_anti_snapshot
-            SELECT number + 100, number + 100 FROM numbers("number"="4096")
-        """
-        refresh("COMPLETE")
-        sql "INSERT INTO ivm_repair_anti_snapshot VALUES (5, 40)"
-        sql "DELETE FROM ivm_repair_anti_snapshot WHERE id IN (1, 3)"
-        explainAntiJoin("RIGHT_ANTI_JOIN", false)
+    sql """
+        INSERT INTO ivm_repair_anti_snapshot
+        SELECT number + 100, number + 100 FROM numbers("number"="4096")
+    """
+    refresh("COMPLETE")
+    sql "INSERT INTO ivm_repair_anti_snapshot VALUES (5, 40)"
+    sql "DELETE FROM ivm_repair_anti_snapshot WHERE id IN (1, 3)"
+    explainAntiJoin("RIGHT_ANTI_JOIN", false)
 
-        sql "SET GLOBAL disable_join_reorder = true"
-        explainAntiJoin("LEFT_ANTI_JOIN", false)
-        sql "SET GLOBAL disable_join_reorder = false"
-        refresh("INCREMENTAL")
-        order_qt_large "SELECT retained_id, matching_id FROM ivm_repair_anti_mv"
-    } finally {
-        sql "SET GLOBAL broadcast_row_count_limit = ${cap}"
-        sql "SET GLOBAL disable_join_reorder = ${reorderDisabled}"
-    }
+    explainAntiJoin("LEFT_ANTI_JOIN", false, "/*+ SET_VAR(disable_join_reorder=true) */")
+    refresh("INCREMENTAL")
+    order_qt_large "SELECT retained_id, matching_id FROM ivm_repair_anti_mv"
 }

@@ -206,15 +206,23 @@ public class PaimonJniScanner extends JniScanner {
                 return null;
             });
         } catch (Throwable e) {
-            try {
-                close();
-            } catch (IOException closeException) {
-                e.addSuppressed(closeException);
-            }
+            closeAfterFailure(e);
             LOG.warn("Failed to open paimon_scanner: " + e.getMessage(), e);
             throw new RuntimeException(e);
         } finally {
             openTimeNanos += System.nanoTime() - startTime;
+        }
+    }
+
+    private void closeAfterFailure(Throwable failure) {
+        // The SDK may rethrow the same exception on close. Never replace the original
+        // open or read failure with a cleanup error or a self-suppression exception.
+        try {
+            close();
+        } catch (IOException | RuntimeException cleanup) {
+            if (cleanup != failure) {
+                failure.addSuppressed(cleanup);
+            }
         }
     }
 
@@ -605,10 +613,11 @@ public class PaimonJniScanner extends JniScanner {
                 try {
                     reader.close();
                     reader = null;
-                } catch (IOException e) {
+                } catch (IOException | RuntimeException e) {
+                    // An unchecked SDK failure must not skip spill cleanup or prevent a close retry.
                     if (exception == null) {
-                        exception = e;
-                    } else {
+                        exception = e instanceof IOException ? (IOException) e : new IOException(e);
+                    } else if (exception != e) {
                         exception.addSuppressed(e);
                     }
                 }
@@ -621,7 +630,7 @@ public class PaimonJniScanner extends JniScanner {
                     LOG.warn("Failed to close Paimon JNI IOManager, temp dirs: {}", ioManagerTempDirs, e);
                     if (exception == null) {
                         exception = new IOException(e);
-                    } else {
+                    } else if (exception != e) {
                         exception.addSuppressed(e);
                     }
                 }
@@ -695,10 +704,10 @@ public class PaimonJniScanner extends JniScanner {
             }
             rowsRead += rows;
         } catch (Exception e) {
-            close();
-            LOG.warn("Failed to get the next batch of paimon. "
-                            + "split: {}, requiredFieldNames: {}, paimonAllFieldNames: {}, dataType: {}",
-                    getSplit(), params.get("required_fields"), paimonAllFieldNames, paimonDataTypeList, e);
+            closeAfterFailure(e);
+            // Deserializing a failed split again for logging could obscure the original error.
+            LOG.warn("Failed to read a Paimon batch. Required fields: {}, table fields: {}, types: {}",
+                    params.get("required_fields"), paimonAllFieldNames, paimonDataTypeList, e);
             throw new IOException(e);
         }
         return rows;

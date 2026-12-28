@@ -18,6 +18,7 @@
 #include "format_v2/table/load_reader.h"
 
 #include <cmath>
+#include <unordered_map>
 
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
@@ -44,10 +45,76 @@ namespace doris::format {
 
 namespace {
 
+struct LoadTextNode;
+
+// STRUCT casts are positional. Build a view in the destination's field order for each
+// consumer, sharing the original leaves so a sibling alias can still read the file order.
+struct LoadProjection {
+    size_t index = 0;
+    DataTypePtr type;
+    std::vector<LoadProjection> children;
+    bool normalize_map = false;
+    bool missing = false;
+    std::unique_ptr<LoadTextNode> cast_text;
+
+    ColumnPtr apply(const ColumnPtr& input) const {
+        if (!type) {
+            return input;
+        }
+        if (type->is_nullable()) {
+            const auto& nullable = assert_cast<const ColumnNullable&>(*input);
+            return ColumnNullable::create(project_nested(*nullable.get_nested_column_ptr()),
+                                          nullable.get_null_map_column_ptr());
+        }
+        return project_nested(*input);
+    }
+
+    ColumnPtr project_nested(const IColumn& input) const {
+        switch (remove_nullable(type)->get_primitive_type()) {
+        case TYPE_ARRAY: {
+            const auto& array = assert_cast<const ColumnArray&>(input);
+            return ColumnArray::create(children[0].apply(array.get_data_ptr()),
+                                       array.get_offsets_ptr());
+        }
+        case TYPE_MAP: {
+            const auto& map = assert_cast<const ColumnMap&>(input);
+            // The text cast kept the last value of each key, while a typed cast can pass
+            // through an unchanged MAP. Normalize a separate wrapper to preserve other aliases.
+            auto projected =
+                    ColumnMap::create(map.get_keys_ptr(), children[0].apply(map.get_values_ptr()),
+                                      map.get_offsets_ptr());
+            if (normalize_map) {
+                THROW_IF_ERROR(projected->deduplicate_keys());
+            }
+            return projected;
+        }
+        default: {
+            const auto& record = assert_cast<const ColumnStruct&>(input);
+            Columns fields;
+            fields.reserve(children.size());
+            for (const auto& child : children) {
+                if (child.missing) {
+                    // Nested records can have many more elements than the enclosing block has rows.
+                    auto nulls = child.type->create_column();
+                    nulls->insert_many_defaults(record.size());
+                    fields.emplace_back(std::move(nulls));
+                } else {
+                    fields.push_back(child.apply(record.get_column_ptr(child.index)));
+                }
+            }
+            return ColumnStruct::create(fields);
+        }
+        }
+    }
+};
+
+bool plan_struct_fields(const DataTypeStruct& a, const DataTypeStruct& b, LoadProjection& plan);
+
 // FE source expressions retain their VARCHAR contract. Only consumers whose value semantics
 // agree with a typed cast may bypass that view; in particular STRUCT equality ignores names.
-bool same_load_value_shape(const DataTypePtr& from, const DataTypePtr& to) {
-    if (from->is_nullable() && !to->is_nullable()) {
+bool plan_load_shape(const DataTypePtr& from, const DataTypePtr& to, LoadProjection& plan,
+                     bool root = false) {
+    if (!root && from->is_nullable() && !to->is_nullable()) {
         return false;
     }
     const auto source = remove_nullable(from);
@@ -63,41 +130,115 @@ bool same_load_value_shape(const DataTypePtr& from, const DataTypePtr& to) {
         const auto b = target->get_primitive_type();
         // Lossless Avro numeric widening must not force a sibling BYTES field through hex text:
         // STRUCT<blob:BYTES,n:INT> -> STRUCT<blob:STRING,n:BIGINT> retains the original blob.
-        return (a == TYPE_INT && (b == TYPE_BIGINT || b == TYPE_LARGEINT)) ||
+        return (a == TYPE_INT && (b == TYPE_BIGINT || b == TYPE_LARGEINT || b == TYPE_DOUBLE)) ||
                (a == TYPE_BIGINT && b == TYPE_LARGEINT) || (a == TYPE_FLOAT && b == TYPE_DOUBLE);
     }
     switch (source->get_primitive_type()) {
-    case TYPE_ARRAY:
-        return same_load_value_shape(assert_cast<const DataTypeArray&>(*source).get_nested_type(),
-                                     assert_cast<const DataTypeArray&>(*target).get_nested_type());
-    case TYPE_MAP: {
-        const auto& a = assert_cast<const DataTypeMap&>(*source);
-        const auto& b = assert_cast<const DataTypeMap&>(*target);
-        return same_load_value_shape(a.get_key_type(), b.get_key_type()) &&
-               same_load_value_shape(a.get_value_type(), b.get_value_type());
-    }
-    case TYPE_STRUCT: {
-        const auto& a = assert_cast<const DataTypeStruct&>(*source);
-        const auto& b = assert_cast<const DataTypeStruct&>(*target);
-        if (a.get_element_names() != b.get_element_names()) {
+    case TYPE_ARRAY: {
+        LoadProjection child;
+        if (!plan_load_shape(assert_cast<const DataTypeArray&>(*source).get_nested_type(),
+                             assert_cast<const DataTypeArray&>(*target).get_nested_type(), child)) {
             return false;
         }
-        for (size_t i = 0; i < a.get_elements().size(); ++i) {
-            if (!same_load_value_shape(a.get_element(i), b.get_element(i))) {
-                return false;
-            }
+        if (child.type) {
+            plan.type = std::make_shared<DataTypeArray>(child.type);
+            plan.children.push_back(std::move(child));
         }
-        return true;
+        break;
     }
+    case TYPE_MAP: {
+        // Avro map keys are always strings. Only values can contain reordered records.
+        const auto& a = assert_cast<const DataTypeMap&>(*source);
+        const auto& b = assert_cast<const DataTypeMap&>(*target);
+        LoadProjection key;
+        LoadProjection value;
+        if (!plan_load_shape(a.get_key_type(), b.get_key_type(), key) || key.type ||
+            !plan_load_shape(a.get_value_type(), b.get_value_type(), value)) {
+            return false;
+        }
+        // A non-identity MAP cast already deduplicates keys. Only normalize here when
+        // the projected type bypasses that cast, including after field reordering.
+        auto projected =
+                value.type ? std::make_shared<DataTypeMap>(a.get_key_type(), value.type) : source;
+        plan.normalize_map = projected->equals(*target);
+        if (plan.normalize_map || value.type) {
+            plan.type = std::move(projected);
+            plan.children.push_back(std::move(value));
+        }
+        break;
+    }
+    case TYPE_STRUCT:
+        if (!plan_struct_fields(assert_cast<const DataTypeStruct&>(*source),
+                                assert_cast<const DataTypeStruct&>(*target), plan)) {
+            return false;
+        }
+        break;
     default:
         return source->equals(*target);
     }
+    if (plan.type && from->is_nullable()) {
+        plan.type = make_nullable(plan.type);
+    }
+    return true;
 }
 
-bool can_bind_typed_load_cast(const DataTypePtr& from, const DataTypePtr& to) {
+bool plan_struct_fields(const DataTypeStruct& a, const DataTypeStruct& b, LoadProjection& plan) {
+    const auto count = b.get_elements().size();
+    if (a.get_elements().size() > count) {
+        return false;
+    }
+    const bool reordered = a.get_element_names() != b.get_element_names();
+    std::unordered_map<std::string, size_t> positions;
+    if (reordered) {
+        for (size_t i = 0; i < a.get_elements().size(); ++i) {
+            positions.emplace(a.get_element_name(i), i);
+        }
+    }
+    std::vector<LoadProjection> children(count);
+    bool changed = reordered;
+    for (size_t i = 0; i < count; ++i) {
+        auto& child = children[i];
+        child.index = i;
+        if (reordered) {
+            auto pos = positions.extract(b.get_element_name(i));
+            if (pos.empty()) {
+                // Named STRUCT parsing supplies NULL for an added nullable field. Project it
+                // here so unrelated binary siblings never make a round trip through hex text.
+                if (!b.get_element(i)->is_nullable()) {
+                    return false;
+                }
+                child.missing = true;
+                child.type = b.get_element(i);
+                continue;
+            }
+            child.index = pos.mapped();
+        }
+        if (!plan_load_shape(a.get_element(child.index), b.get_element(i), child)) {
+            return false;
+        }
+        changed |= child.type != nullptr;
+    }
+    if (!positions.empty()) {
+        // Unmatched source fields still need the original cast's strictness policy.
+        return false;
+    }
+    if (changed) {
+        DataTypes types;
+        types.reserve(count);
+        for (const auto& child : children) {
+            types.push_back(child.type ? child.type : a.get_element(child.index));
+        }
+        plan.type = std::make_shared<DataTypeStruct>(types, b.get_element_names());
+        plan.children = std::move(children);
+    }
+    return true;
+}
+
+bool can_bind_typed_load_cast(const DataTypePtr& from, const DataTypePtr& to,
+                              LoadProjection& plan) {
     const auto source = remove_nullable(from);
     const auto target = remove_nullable(to);
-    if (same_load_value_shape(source, target)) {
+    if (plan_load_shape(from, to, plan, true)) {
         return !is_string_type(target->get_primitive_type()) ||
                source->get_primitive_type() == TYPE_VARBINARY;
     }
@@ -132,6 +273,7 @@ struct LoadTextNode {
     DataTypeSerDeSPtr leaf;
     std::vector<LoadTextNode> children;
     Strings names;
+    bool raw_bytes = false;
 
     explicit LoadTextNode(DataTypePtr input) : type(std::move(input)) {
         const auto nested = remove_nullable(type);
@@ -156,6 +298,39 @@ struct LoadTextNode {
         default:
             leaf = nested->get_serde(2);
         }
+    }
+
+    // When a sibling requires the text parser, quote only BYTES destined for STRING.
+    // A separate formatter keeps raw aliases, JSON, and VARBINARY's hex syntax unchanged.
+    bool bind_binary_strings(const DataTypePtr& destination) {
+        const auto target = remove_nullable(destination);
+        const auto primitive = remove_nullable(type)->get_primitive_type();
+        if (primitive == TYPE_VARBINARY && is_string_type(target->get_primitive_type())) {
+            raw_bytes = true;
+            return true;
+        }
+        if (primitive != target->get_primitive_type()) {
+            return false;
+        }
+        if (primitive == TYPE_ARRAY) {
+            return children[0].bind_binary_strings(
+                    assert_cast<const DataTypeArray&>(*target).get_nested_type());
+        }
+        if (primitive == TYPE_MAP) {
+            return children[1].bind_binary_strings(
+                    assert_cast<const DataTypeMap&>(*target).get_value_type());
+        }
+        bool changed = false;
+        if (primitive == TYPE_STRUCT) {
+            const auto& record = assert_cast<const DataTypeStruct&>(*target);
+            for (size_t i = 0; i < names.size(); ++i) {
+                const auto pos = record.try_get_position_by_name(names[i]);
+                if (pos) {
+                    changed |= children[i].bind_binary_strings(record.get_element(*pos));
+                }
+            }
+        }
+        return changed;
     }
 
     static void quoted(BufferWritable& out, StringRef value, bool json) {
@@ -186,7 +361,7 @@ struct LoadTextNode {
             column = &nullable.get_nested_column();
         }
         const auto primitive = remove_nullable(type)->get_primitive_type();
-        if (is_string_type(primitive)) {
+        if (is_string_type(primitive) || raw_bytes) {
             const auto value = column->get_data_at(row);
             if (nested_value) {
                 quoted(out, value, json);
@@ -278,7 +453,8 @@ struct LoadTableReader::AvroLoadState {
         size_t json_position = 0;
 
         ColumnPtr render(const ColumnPtr& input, size_t rows, bool use_json,
-                         const DataTypeSerDe::FormatOptions& options) const {
+                         const DataTypeSerDe::FormatOptions& options,
+                         const LoadTextNode* cast_text = nullptr) const {
             auto strings = ColumnString::create();
             strings->reserve(rows);
             VectorBufferWriter out(*strings);
@@ -287,8 +463,9 @@ struct LoadTableReader::AvroLoadState {
                     primitive == TYPE_ARRAY || primitive == TYPE_MAP || primitive == TYPE_STRUCT;
             for (size_t row = 0; row < rows; ++row) {
                 if (!input->is_null_at(row)) {
-                    if (complex) {
-                        text->write(*input, row, out, use_json, false, options);
+                    if (complex || use_json) {
+                        (cast_text ? cast_text : text.get())
+                                ->write(*input, row, out, use_json, false, options);
                     } else {
                         const auto& nested = type->is_nullable()
                                                      ? assert_cast<const ColumnNullable&>(*input)
@@ -308,22 +485,19 @@ struct LoadTableReader::AvroLoadState {
             return ColumnNullable::create(std::move(strings), std::move(nulls));
         }
     };
-    enum class View { LEXICAL, TYPED, JSON };
     struct Binding {
-        View view = View::LEXICAL;
-        size_t source = 0;
-        size_t argument_depth = 1;
+        size_t source;
+        std::vector<size_t> path;
+        bool json;
+        std::optional<size_t> projection = std::nullopt;
     };
-    static VExprSPtr consumer(const VExprContextSPtr& expr, const Binding& binding) {
-        auto result = expr->root();
-        for (size_t depth = 1; depth < binding.argument_depth; ++depth) {
-            result = result->children()[0];
-        }
-        return result;
-    }
+    using Bindings = std::vector<Binding>;
     std::vector<Source> sources;
-    std::vector<Binding> bindings;
+    std::vector<LoadProjection> projections;
+    size_t projection_start = 0;
+    size_t filter_projection_count = 0;
     VExprContextSPtrs destinations;
+    VExprContextSPtrs filters;
 
     void require_lexical(const VExprContextSPtr& expr) {
         std::set<int> positions;
@@ -335,66 +509,109 @@ struct LoadTableReader::AvroLoadState {
         }
     }
 
-    static bool needs_json(const TExprNode& root, const VExprContextSPtr& expr,
-                           const VExprSPtr& consumer) {
-        const bool json_cast =
-                is_load_cast(root.node_type) &&
-                remove_nullable(consumer->data_type())->get_primitive_type() == TYPE_JSONB &&
-                !expr->fn_context(consumer->fn_context_index())->string_as_jsonb_string();
-        const bool json_parser = root.node_type == TExprNodeType::FUNCTION_CALL &&
-                                 root.__isset.fn && is_load_json_parser(root.fn.name.function_name);
-        return json_cast || json_parser;
+    static bool plan_cast(const DataTypePtr& from, const DataTypePtr& to, LoadProjection& plan) {
+        if (can_bind_typed_load_cast(from, to, plan)) {
+            return true;
+        }
+        if (!is_complex_type(remove_nullable(from)->get_primitive_type()) ||
+            !is_complex_type(remove_nullable(to)->get_primitive_type())) {
+            return false;
+        }
+        auto text = std::make_unique<LoadTextNode>(from);
+        if (!text->bind_binary_strings(to)) {
+            return false;
+        }
+        plan.type = make_nullable(std::make_shared<DataTypeString>());
+        plan.cast_text = std::move(text);
+        return true;
     }
 
-    Binding choose_binding(const TExpr& tree, const TupleDescriptor& tuple,
-                           const VExprContextSPtr& expr) {
-        if (tree.nodes.size() < 2) {
-            return {};
+    static bool distinct_json_spelling(PrimitiveType type) {
+        // Integers and decimals already render valid JSON. Keep their single lexical column,
+        // and preserve STRING documents supplied directly by the producer.
+        return is_complex_type(type) || type == TYPE_BOOLEAN || type == TYPE_VARBINARY ||
+               type == TYPE_FLOAT || type == TYPE_DOUBLE || type == TYPE_UUID ||
+               type == TYPE_DATEV2 || type == TYPE_TIMEV2 || type == TYPE_DATETIMEV2 ||
+               type == TYPE_TIMESTAMPTZ || type == TYPE_TIMESTAMP_NS;
+    }
+
+    static bool needs_json(const VExprContextSPtr& expr, const VExprSPtr& consumer) {
+        if (is_load_cast(consumer->node_type())) {
+            return remove_nullable(consumer->data_type())->get_primitive_type() == TYPE_JSONB &&
+                   !expr->fn_context(consumer->fn_context_index())->string_as_jsonb_string();
         }
-        size_t node = 0;
-        auto input_consumer = expr->root();
-        // The sink can cast a parser's generic VARIANT to the column's properties. Retain
-        // every outer cast and select the actual source consumer below that unary chain.
-        while (node + 1 < tree.nodes.size() && is_load_cast(tree.nodes[node].node_type) &&
-               tree.nodes[node].num_children == 1 &&
-               tree.nodes[node + 1].node_type != TExprNodeType::SLOT_REF) {
-            ++node;
-            input_consumer = input_consumer->children()[0];
-        }
-        const auto& root = tree.nodes[node];
-        // Rebind only the consumer's direct first argument. Preserve parser fallback subtrees;
-        // arbitrary SET expressions such as CONCAT(array_source, 'suffix') remain lexical.
-        if (node + 1 == tree.nodes.size() ||
-            (root.num_children != 1 && !needs_json(root, expr, input_consumer)) ||
-            tree.nodes[node + 1].node_type != TExprNodeType::SLOT_REF) {
-            return {};
-        }
-        const auto slot_id = tree.nodes[node + 1].slot_ref.slot_id;
-        for (size_t position = 0; position < sources.size(); ++position) {
-            if (tuple.slots()[position]->id() != slot_id) {
+        return consumer->node_type() == TExprNodeType::FUNCTION_CALL &&
+               is_load_json_parser(consumer->fn().name.function_name);
+    }
+
+    // The same slot can occur as both a JSON parser input and a lexical argument in one
+    // expression. Bind individual occurrences, including parsers below IF or VARIANT_TYPE.
+    void collect_bindings(const VExprContextSPtr& expr, const VExprSPtr& node,
+                          std::vector<size_t>& path, Bindings& result, bool allow_scalar_cast) {
+        const auto& children = node->children();
+        for (size_t i = 0; i < children.size(); ++i) {
+            const auto& child = children[i];
+            if (child->node_type() != TExprNodeType::SLOT_REF) {
+                path.push_back(i);
+                collect_bindings(expr, child, path, result,
+                                 allow_scalar_cast && is_load_cast(node->node_type()));
+                path.pop_back();
                 continue;
             }
+            const int id = assert_cast<const VSlotRef&>(*child).column_id();
+            if (id < 0 || cast_set<size_t>(id) >= sources.size()) {
+                continue;
+            }
+            const auto position = cast_set<size_t>(id);
             auto& source = sources[position];
-            // FE declares a NULL fallback for present nullable fields too. Only an absent physical
-            // field needs default synthesis; a declaration must not suppress typed/JSON views.
-            if (!source.file_position.has_value()) {
-                return {};
+            if (i != 0 || !source.file_position) {
+                source.lexical = true;
+                continue;
             }
-            if (is_load_cast(root.node_type) &&
-                can_bind_typed_load_cast(source.type, input_consumer->data_type())) {
+            LoadProjection plan;
+            // Wrapping a complex cast in a function must not turn nested BYTES into hex
+            // strings. Implicit scalar arguments still use their original lexical contract.
+            if (is_load_cast(node->node_type()) &&
+                (allow_scalar_cast ||
+                 is_complex_type(remove_nullable(node->data_type())->get_primitive_type())) &&
+                plan_cast(source.type, node->data_type(), plan)) {
                 source.typed = true;
-                return {.view = View::TYPED, .source = position, .argument_depth = node + 1};
-            }
-            // Complex Avro values need JSON escaping only for actual JSON consumers; native
-            // ARRAY/MAP/STRUCT parsers use the separate lexical view and prefix grammar.
-            if (is_complex_type(remove_nullable(source.type)->get_primitive_type()) &&
-                needs_json(root, expr, input_consumer)) {
+                auto& binding = result.emplace_back(
+                        Binding {.source = position, .path = path, .json = false});
+                if (plan.type) {
+                    plan.index = position;
+                    binding.projection = projections.size();
+                    projections.push_back(std::move(plan));
+                }
+            } else if (distinct_json_spelling(remove_nullable(source.type)->get_primitive_type()) &&
+                       needs_json(expr, node)) {
+                // Strings already contain JSON documents. Other physical values need the
+                // same JSON spelling as array elements, including dates, UUIDs and NaN.
                 source.json = true;
-                return {.view = View::JSON, .source = position, .argument_depth = node + 1};
+                result.push_back({.source = position, .path = path, .json = true});
+            } else {
+                source.lexical = true;
             }
-            return {};
         }
-        return {};
+    }
+
+    void append_projections(Block& block, size_t first, size_t last) const {
+        for (size_t i = first; i < last; ++i) {
+            const auto& plan = projections[i];
+            const auto& source = sources[plan.index];
+            const auto& input = block.get_by_position(source.typed_position).column;
+            ColumnPtr projected;
+            if (plan.cast_text) {
+                auto zone = cctz::utc_time_zone();
+                DataTypeSerDe::FormatOptions options;
+                options.timezone = &zone;
+                projected =
+                        source.render(input, input->size(), false, options, plan.cast_text.get());
+            } else {
+                projected = plan.apply(input);
+            }
+            block.insert({std::move(projected), plan.type, "load_projected"});
+        }
     }
 
     void assign_positions() {
@@ -410,38 +627,54 @@ struct LoadTableReader::AvroLoadState {
                 source.json_position = next++;
             }
         }
+        projection_start = next;
     }
 
-    Status prepare_destinations(const TupleDescriptor& source_tuple,
-                                const TupleDescriptor& destination_tuple,
-                                const TFileScanRangeParams& scan_params, RuntimeState* runtime,
-                                const RowDescriptor& source_row) {
+    Status bind_expressions(const TupleDescriptor& tuple, const std::vector<Bindings>& bindings,
+                            const std::vector<const TExpr*>& trees, RuntimeState* runtime,
+                            const RowDescriptor& source_row, VExprContextSPtrs& expressions) const {
         for (size_t i = 0; i < bindings.size(); ++i) {
-            const auto& binding = bindings[i];
-            if (binding.view == View::LEXICAL) {
+            if (bindings[i].empty()) {
                 continue;
             }
-            const auto& source = sources[binding.source];
-            const auto position =
-                    binding.view == View::TYPED ? source.typed_position : source.json_position;
-            const auto type = binding.view == View::TYPED
-                                      ? source.type
-                                      : make_nullable(std::make_shared<DataTypeString>());
+            // Build from the original tree so TRY_CAST, strictness and fallback expressions survive.
             VExprContextSPtr expr;
-            RETURN_IF_ERROR(VExpr::create_expr_tree(
-                    scan_params.expr_of_dest_slot.at(destination_tuple.slots()[i]->id()), expr));
-            const auto* slot = source_tuple.slots()[binding.source];
-            auto input_consumer = consumer(expr, binding);
-            auto children = input_consumer->children();
-            children[0] = VSlotRef::create_shared(slot->id(), cast_set<int>(position),
-                                                  slot->col_unique_id(), type, slot->col_name());
-            // Replacing only the source preserves every original fallback expression and policy.
-            input_consumer->set_children(std::move(children));
-            // Recreate the original root: CAST/TRY_CAST strictness and parser failure policy
-            // belong to the FE expression, independently of the load's strict_mode.
+            RETURN_IF_ERROR(VExpr::create_expr_tree(*trees[i], expr));
+            for (const auto& binding : bindings[i]) {
+                const auto& source = sources[binding.source];
+                auto position = binding.json ? source.json_position : source.typed_position;
+                auto type = binding.json ? make_nullable(std::make_shared<DataTypeString>())
+                                         : source.type;
+                if (binding.projection) {
+                    // filter_block discards predicate-only projections. Destination casts
+                    // reuse those positions after row selection.
+                    const size_t first = *binding.projection < filter_projection_count
+                                                 ? 0
+                                                 : filter_projection_count;
+                    position = projection_start + (*binding.projection - first);
+                    type = projections[*binding.projection].type;
+                }
+                auto consumer = expr->root();
+                for (auto index : binding.path) {
+                    if (index >= consumer->children().size()) {
+                        return Status::InternalError("Invalid Avro load expression path");
+                    }
+                    consumer = consumer->children()[index];
+                }
+                auto children = consumer->children();
+                const auto* slot = tuple.slots()[binding.source];
+                if (children.empty() || children[0]->node_type() != TExprNodeType::SLOT_REF ||
+                    assert_cast<const VSlotRef&>(*children[0]).slot_id() != slot->id()) {
+                    return Status::InternalError("Avro load expression source changed");
+                }
+                children[0] =
+                        VSlotRef::create_shared(slot->id(), cast_set<int>(position),
+                                                slot->col_unique_id(), type, slot->col_name());
+                consumer->set_children(std::move(children));
+            }
             RETURN_IF_ERROR(expr->prepare(runtime, source_row));
             RETURN_IF_ERROR(expr->open(runtime));
-            destinations[i] = std::move(expr);
+            expressions[i] = std::move(expr);
         }
         return Status::OK();
     }
@@ -686,6 +919,11 @@ Status LoadTableReader::_materialize_missing_values() {
 }
 
 Status LoadTableReader::_convert(Block* output) {
+    if (_avro_load) {
+        // Project after pre-filtering so aliases share the filtered columns and null maps.
+        _avro_load->append_projections(_source, _avro_load->filter_projection_count,
+                                       _avro_load->projections.size());
+    }
     const size_t rows = _source.rows();
     auto keep = ColumnUInt8::create(rows, 1);
     const std::vector<BitmapValue>* skip = nullptr;
@@ -767,33 +1005,37 @@ Status LoadTableReader::prepare_output() {
             source.lexical = true;
         }
     }
-    for (const auto& expr : _pre_filters) {
-        state->require_lexical(expr);
-    }
     for (const auto& [position, expr] : _source_defaults) {
-        state->sources[position].lexical = true;
         state->require_lexical(expr);
     }
-    state->bindings.reserve(_destination_exprs.size());
+    state->filters = _pre_filters;
+    std::vector<AvroLoadState::Bindings> filters(_pre_filters.size());
+    std::vector<AvroLoadState::Bindings> destinations(_destination_exprs.size());
+    std::vector<const TExpr*> filter_trees;
+    std::vector<const TExpr*> destination_trees;
+    std::vector<size_t> path;
+    for (size_t i = 0; i < _pre_filters.size(); ++i) {
+        filter_trees.push_back(_scan_params->__isset.pre_filter_exprs_list
+                                       ? &_scan_params->pre_filter_exprs_list[i]
+                                       : &_scan_params->pre_filter_exprs);
+        state->require_lexical(_pre_filters[i]);
+        state->collect_bindings(_pre_filters[i], _pre_filters[i]->root(), path, filters[i], false);
+    }
+    state->filter_projection_count = state->projections.size();
     for (size_t i = 0; i < _destination_exprs.size(); ++i) {
-        const auto& tree = _scan_params->expr_of_dest_slot.at(_destination_tuple->slots()[i]->id());
-        const auto binding = state->choose_binding(tree, *_source_tuple, _destination_exprs[i]);
-        // A parser's fallback may refer to another source (or the same source lexically).
-        if (binding.view == AvroLoadState::View::JSON) {
-            const auto& children =
-                    AvroLoadState::consumer(_destination_exprs[i], binding)->children();
-            for (size_t child = 1; child < children.size(); ++child) {
-                state->require_lexical(VExprContext::create_shared(children[child]));
-            }
+        destination_trees.push_back(
+                &_scan_params->expr_of_dest_slot.at(_destination_tuple->slots()[i]->id()));
+        const auto& expr = _destination_exprs[i];
+        if (expr->root()->children().empty()) {
+            state->require_lexical(expr);
         }
-        if (binding.view == AvroLoadState::View::LEXICAL) {
-            state->require_lexical(_destination_exprs[i]);
-        }
-        state->bindings.push_back(binding);
+        state->collect_bindings(expr, expr->root(), path, destinations[i], true);
     }
     state->assign_positions();
-    RETURN_IF_ERROR(state->prepare_destinations(*_source_tuple, *_destination_tuple, *_scan_params,
-                                                _runtime_state, _source_row));
+    RETURN_IF_ERROR(state->bind_expressions(*_source_tuple, filters, filter_trees, _runtime_state,
+                                            _source_row, state->filters));
+    RETURN_IF_ERROR(state->bind_expressions(*_source_tuple, destinations, destination_trees,
+                                            _runtime_state, _source_row, state->destinations));
     _avro_load = std::move(state);
     return Status::OK();
 }
@@ -861,8 +1103,15 @@ Status LoadTableReader::materialize_output(Block* block, size_t physical_rows) {
         RETURN_IF_ERROR(NativeTableReader::materialize_output(&_source, physical_rows));
     }
     RETURN_IF_ERROR(_materialize_missing_values());
+    if (_avro_load) {
+        // Predicates need their own projections before filtering. Delay destination work
+        // until we know which rows survived.
+        _avro_load->append_projections(_source, 0, _avro_load->filter_projection_count);
+    }
     const auto rows = _source.rows();
-    RETURN_IF_ERROR(VExprContext::filter_block(_pre_filters, &_source, _source.columns()));
+    RETURN_IF_ERROR(VExprContext::filter_block(
+            _avro_load ? _avro_load->filters : _pre_filters, &_source,
+            _avro_load ? _avro_load->projection_start : _source.columns()));
     _io_ctx->load_unselected_rows += cast_set<int64_t>(rows - _source.rows());
     if (_source.rows() > 0) {
         RETURN_IF_ERROR(_convert(block));

@@ -90,6 +90,49 @@ std::optional<std::string> NativeTableReader::_get_int96_timezone_override(
 
 namespace {
 
+// The namespace must be the same for both coarse and fine readers, even
+// when runtime filters are still pending on one of them.
+bool add_stable_s3_identity(const io::FileSystemProperties& fs, uint64_t& cache_digest) {
+    if (fs.system_type != TFileType::FILE_S3) {
+        return false;
+    }
+    const auto& properties = fs.properties;
+    auto property = [&](const char* name) -> std::string_view {
+        auto it = properties.find(name);
+        return it == properties.end() ? std::string_view {} : it->second;
+    };
+    // Different tenants can share a bucket and endpoint. Use the FE fingerprint
+    // only when both credentials and routing are fixed.
+    const auto identity = property("doris.fs.cache.key");
+    const auto override_endpoint = property("AWS_NEED_OVERRIDE_ENDPOINT");
+    const bool fixed_auth =
+            (!property("AWS_ACCESS_KEY").empty() && !property("AWS_SECRET_KEY").empty()) ||
+            property("AWS_CREDENTIALS_PROVIDER_TYPE") == "ANONYMOUS";
+    if (property("AWS_ENDPOINT").empty() || !fixed_auth ||
+        (!override_endpoint.empty() && override_endpoint != "true") || identity.size() != 32 ||
+        identity.find_first_not_of("0123456789abcdef") != std::string_view::npos) {
+        return false;
+    }
+    for (const char* key : {"doris.fs.cache.key", "provider", "AWS_REGION", "AWS_ENDPOINT",
+                            "AWS_NEED_OVERRIDE_ENDPOINT", "use_path_style"}) {
+        if (auto it = properties.find(key); it != properties.end()) {
+            cache_digest =
+                    HashUtil::xxHash64WithSeed(it->first.data(), it->first.size(), cache_digest);
+            cache_digest =
+                    HashUtil::xxHash64WithSeed(it->second.data(), it->second.size(), cache_digest);
+        }
+    }
+    return true;
+}
+
+bool supports_fine_filter(const FileScanRequest& request) {
+    return std::ranges::all_of(request.conjuncts, [](const auto& ctx) {
+        const auto& root = ctx->root();
+        const auto impl = root->get_impl();
+        return root->is_rf_wrapper() && impl && impl->is_safe_to_execute_on_selected_rows();
+    });
+}
+
 void extend_format_split_id_range(PhysicalFileSplit* destination, const PhysicalFileSplit& source) {
     DORIS_CHECK(destination != nullptr);
     DORIS_CHECK(destination->format_split_id >= 0 && source.format_split_id >= 0);
@@ -1108,6 +1151,12 @@ Status TableReaderRuntime::init(TableReadOptions&& options) {
 }
 
 Status NativeTableReader::init(TableReadOptions&& options) {
+    // Ordinary scans may also carry an empty argument list. Require explicit COUNT intent
+    // and keep metadata eligibility governed solely by the aggregate opcode.
+    _count_star_projection = (options.push_down_agg_type == TPushAggOp::COUNT ||
+                              options.count_star_projection_only) &&
+                             options.push_down_count_columns.has_value() &&
+                             options.push_down_count_columns->empty();
     RETURN_IF_ERROR(TableReaderRuntime::init(std::move(options)));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.init_timer);
@@ -1266,12 +1315,6 @@ Status NativeTableReader::refresh_conjuncts(
     refreshed_request->output_bindings = _data_reader.output_bindings;
     refreshed_request->row_ids = _row_ids;
     refreshed_request->predicate_snapshot = _predicate_snapshot;
-    // A refresh does not prove that every future runtime filter has arrived. Keep carrier values
-    // available whenever the split started with pending filters.
-    if (_push_down_agg_type == TPushAggOp::type::COUNT && _push_down_count_columns.has_value() &&
-        _push_down_count_columns->empty() && _all_runtime_filters_applied_for_split) {
-        refreshed_request->mark_count_star_placeholders();
-    }
     RETURN_IF_ERROR(customize_file_scan_request(refreshed_request.get()));
     RETURN_IF_ERROR(
             refreshed_mapper->reconcile_scan_request_after_customization(refreshed_request.get()));
@@ -1394,6 +1437,10 @@ Status NativeTableReader::_init_reader_condition_cache(const FileScanRequest& fi
     const auto cache_size = _condition_cache_source_range.has_value()
                                     ? _condition_cache_source_range->second
                                     : file.range_size;
+    const bool fine = _format == FileFormat::PARQUET && file.is_immutable &&
+                      !file_request.row_ids &&
+                      add_stable_s3_identity(*_system_properties, cache_digest) &&
+                      _all_runtime_filters_applied_for_split && supports_fine_filter(file_request);
     _condition_cache_key = segment_v2::ConditionCache::ExternalCacheKey(
             file.path, file.mtime, file.file_size, cache_digest, cache_start, cache_size,
             segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
@@ -1422,8 +1469,14 @@ Status NativeTableReader::_init_reader_condition_cache(const FileScanRequest& fi
         _condition_cache_ctx->is_hit = condition_cache_hit;
         _condition_cache_ctx->filter_result = _condition_cache;
         _condition_cache_ctx->num_granules = _condition_cache->size();
+        _condition_cache_ctx->allow_fine = fine;
         if (condition_cache_hit) {
             _condition_cache_ctx->base_granule = handle.get_base_granule();
+            if (fine) {
+                _condition_cache_ctx->fine = handle.get_fine();
+            }
+        } else if (fine && _condition_cache_split_context) {
+            _condition_cache_ctx->fine = _condition_cache_split_context->fine;
         }
         _data_reader.reader->set_condition_cache_context(_condition_cache_ctx);
     }
@@ -1498,7 +1551,8 @@ void NativeTableReader::_finalize_reader_condition_cache() {
             // Zero authoritative granules must not create an empty source-level cache entry.
             if (!published_filter->empty()) {
                 if (auto* cache = segment_v2::ConditionCache::instance(); cache != nullptr) {
-                    cache->insert(_condition_cache_key, std::move(published_filter), base_granule);
+                    cache->insert(_condition_cache_key, std::move(published_filter), base_granule,
+                                  _condition_cache_split_context->fine);
                 }
             }
         }
@@ -1845,6 +1899,12 @@ Result<ScanSplitPlan> NativeTableReader::build_physical_splits(const FileScanSpl
     if (physical_splits.size() > 1) {
         condition_cache_split_context =
                 std::make_shared<ConditionCacheSplitContext>(physical_splits.size());
+        if (_condition_cache_ctx && !_condition_cache_ctx->is_hit &&
+            _condition_cache_ctx->allow_fine && _runtime_state->get_query_ctx()) {
+            condition_cache_split_context->fine = FineFilter::create(
+                    _condition_cache_ctx->base_granule, _condition_cache_ctx->num_granules,
+                    _runtime_state->query_mem_tracker());
+        }
     }
     std::vector<FileScanSplit> splits;
     splits.reserve(physical_splits.size());
@@ -2364,18 +2424,6 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
         RETURN_IF_ERROR(close_current_reader());
         return Status::OK();
     }
-    // COUNT(*) has no semantic column argument, but Nereids retains a minimum-width scan slot
-    // so the scan node still has an output tuple. Record only the current non-predicate file
-    // columns before table-format hooks add row-position or equality-delete dependencies. This
-    // marker is independent of aggregate eligibility: with position deletes, for example,
-    // metadata COUNT must fall back to reading rows, but an arbitrary unsupported TIME_MILLIS
-    // placeholder still must not be validated or decoded merely to carry the surviving count.
-    // Pending runtime filters may later target this retained slot, so placeholder values are
-    // safe only after every filter for the split has arrived.
-    if (_push_down_agg_type == TPushAggOp::type::COUNT && _push_down_count_columns.has_value() &&
-        _push_down_count_columns->empty() && _all_runtime_filters_applied_for_split) {
-        file_request->mark_count_star_placeholders();
-    }
     RETURN_IF_ERROR(customize_file_scan_request(file_request));
     RETURN_IF_ERROR(
             _data_reader.column_mapper->reconcile_scan_request_after_customization(file_request));
@@ -2384,7 +2432,7 @@ Status NativeTableReader::_build_file_scan_request(FileScanRequest* file_request
     return Status::OK();
 }
 
-static bool contains_empty_struct(const DataTypePtr& type) {
+bool NativeTableReader::contains_empty_struct(const DataTypePtr& type) {
     const auto nested = remove_nullable(type);
     switch (nested->get_primitive_type()) {
     case TYPE_STRUCT: {
@@ -2585,6 +2633,12 @@ bool NativeTableReader::_filter_result_filters_all(const ColumnPtr& filter_colum
 }
 
 Status NativeTableReader::customize_file_scan_request(FileScanRequest* file_request) {
+    // A protected split can have only an encrypted delete. Parquet and ORC can then count
+    // virtual positions without opening data pages. Avro still reads blocks with no fields.
+    if (_count_star_projection && _all_runtime_filters_applied_for_split &&
+        (_push_down_agg_type == TPushAggOp::COUNT || _format == FileFormat::AVRO)) {
+        file_request->mark_count_star_placeholders();
+    }
     return _append_delete_predicate(file_request);
 }
 

@@ -109,6 +109,7 @@ import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.util.DateTimeUtil;
+import org.apache.iceberg.util.JsonUtil;
 import org.apache.iceberg.util.ScanTaskUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -337,6 +338,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      */
     @Override
     public boolean ignorePartitionPruneShortCircuit() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsPartitionEnforcedFilters() {
         return true;
     }
 
@@ -1061,6 +1067,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // a data file's consecutive byte-slices so partition JSON / identity map / delete carriers are computed
         // once per file, not per slice. The streaming source below holds its own.
         PerFileScratch scratch = new PerFileScratch();
+        if (partitioned && filter.isPresent()) {
+            scratch.partitionFilters = new IcebergPartitionFilterEvaluator(scanSchema, zone, filter.get());
+        }
         List<ConnectorScanRange> ranges = new ArrayList<>();
         try (SplitPlan plan = planFileScanTask(scan, session, table, filter, iceHandle, coarseSplitSize)) {
             for (FileScanTask task : plan.tasks) {
@@ -2075,6 +2084,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private List<Schema> retainedEqualitySchemas;
         private Iterator<Schema> remainingEqualitySchemas;
         private Map<Integer, Schema> visitedEqualitySchemas;
+        private IcebergPartitionFilterEvaluator partitionFilters;
+        private Set<Integer> enforced = Collections.emptySet();
         private DataFile file;
         private Integer partitionSpecId;
         private String partitionDataJson;
@@ -2195,6 +2206,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 .partitionSpecId(file.partitionSpecId)
                 .partitionDataJson(file.partitionDataJson)
                 .rawPartitionKey(file.rawPartitionKey)
+                .partitionEnforcedConjuncts(file.enforced)
                 .firstRowId(file.firstRowId)
                 .lastUpdatedSequenceNumber(file.lastUpdatedSequenceNumber)
                 .partitionValues(file.partitionValues)
@@ -2318,6 +2330,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         file.normalizedPath = normalizeFileLocation(dataFile, uriNormalizer);
         file.deleteCarriers = buildDeleteFiles(task, table, uriNormalizer, checkCancelled, encryptionBudget);
         file.encryption = encryption;
+        // A delete file can require a key even after the last SQL predicate on that key disappears.
+        if (file.partitionFilters != null) {
+            file.enforced = file.deleteCarriers.isEmpty()
+                    ? file.partitionFilters.enforced(dataFile, task::spec)
+                    : Collections.emptySet();
+        }
         return file;
     }
 
@@ -2547,20 +2565,29 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      * gate is the catalog flag ({@code vendedEnabled}) checked BEFORE extraction, equivalent to legacy's
      * "metastore is REST and vended enabled" guard; returns empty when disabled, the table/FileIO is null, so
      * the downstream {@code vendStorageCredentials} / {@code normalizeStorageUri} overlays are no-ops for
-     * non-REST reads. Iceberg (unlike paimon's {@code RESTTokenFileIO.validToken()}) has no explicit token
-     * refresh — the credentials are fresh because the REST catalog reloads the table per query.
+     * non-REST reads. Renewable S3 tables use the same credential source as FE request signing.
      */
     static Map<String, String> extractVendedToken(Table table, boolean vendedEnabled) {
+        return extractVendedToken(table, vendedEnabled, null);
+    }
+
+    static Map<String, String> extractVendedToken(Table table, boolean vendedEnabled, String outputPath) {
         if (!vendedEnabled || table == null || table.io() == null) {
             return Collections.emptyMap();
         }
         FileIO fileIO = table.io();
-        Map<String, String> ioProps = new HashMap<>(fileIO.properties());
+        Map<String, String> properties = fileIO.properties();
         // REST credentials live outside properties(). Authentication decorators must not hide them from BE.
         while (fileIO instanceof IcebergV4FileIO.Delegating || fileIO instanceof IcebergV4FileIO) {
             fileIO = fileIO instanceof IcebergV4FileIO.Delegating
                     ? ((IcebergV4FileIO.Delegating) fileIO).delegate() : ((IcebergV4FileIO) fileIO).delegate();
         }
+        if (fileIO instanceof VendedS3FileIO) {
+            // Native scans have one credential map per node, chosen before split enumeration.
+            String root = outputPath != null ? outputPath : IcebergWritePlanProvider.storageLocation(table);
+            return ((VendedS3FileIO) fileIO).propertiesFor(root);
+        }
+        Map<String, String> ioProps = new HashMap<>(properties);
         if (fileIO instanceof SupportsStorageCredentials) {
             for (StorageCredential storageCredential : ((SupportsStorageCredentials) fileIO).credentials()) {
                 ioProps.putAll(storageCredential.config());
@@ -2644,6 +2671,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     IcebergPartitionUtils.getIdentityPartitionColumns(table, scanSchema);
             if (!partitionKeys.isEmpty()) {
                 props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", partitionKeys));
+                // A plugin can be upgraded on its own. Keep the legacy property for old engines
+                // and let updated engines classify comma-containing names without splitting them.
+                if (partitionKeys.stream().anyMatch(key -> key.contains(","))) {
+                    props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS + ".json",
+                            JsonUtil.mapper().valueToTree(partitionKeys).toString());
+                }
             }
         }
         // Static storage credentials (T09, all flavors): the catalog's bound fe-filesystem StorageProperties,
@@ -2668,7 +2701,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // (the connector cannot import fe-core's StorageProperties). Vended overlays static (legacy precedence —
         // a colliding location.* key takes the vended value). Skipped when no context (offline tests) or the
         // table yields no vended token (flag off / non-REST -> empty -> no-op).
-        if (context != null) {
+        // Labels are carried in the task and an empty pin produces no ranges. Neither should
+        // depend on a storage credential request. Table admission above still applies to both.
+        boolean emptyScan = iceHandle.isResolvedEmptySnapshot() && !isSnapshotIndependentSystemTable(iceHandle);
+        if (context != null && !emptyScan && !IcebergLabelsSysTable.isLabels(iceHandle)) {
             Map<String, String> vendedBeProps =
                     storage().vendStorageCredentials(extractVendedToken(table, restVendedCredentialsEnabled()));
             vendedBeProps.forEach((k, v) -> props.put(ScanNodePropertyKeys.LOCATION_PREFIX + k, v));

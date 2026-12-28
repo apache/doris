@@ -5118,6 +5118,150 @@ TEST_F(NewParquetReaderTest, RespectsConfiguredBatchSize) {
     EXPECT_EQ(rows, 0);
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Compare cache fill and hit with the same row oracle.
+TEST_F(NewParquetReaderTest, ConditionCacheFineRoundTrip) {
+    write_condition_cache_parquet_file(_file_path);
+    for (int batch : {257, 512, 4096}) {
+        for (int threshold : {-1, 256, 3590, 4070}) {
+            auto bits = std::make_shared<std::vector<bool>>(2, false);
+            auto tracker =
+                    MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
+            auto fine = FineFilter::create(0, 2, tracker);
+            ASSERT_TRUE(fine);
+            for (bool hit : {false, true}) {
+                auto io_ctx = std::make_shared<io::IOContext>();
+                RuntimeProfile profile("scan");
+                auto reader = create_reader(0, -1, &profile, false, io_ctx);
+                reader->set_batch_size(batch);
+                RuntimeState state {TQueryOptions(), TQueryGlobals()};
+                ASSERT_TRUE(reader->init(&state).ok());
+                std::vector<format::ColumnDefinition> schema;
+                ASSERT_TRUE(reader->get_schema(&schema).ok());
+                auto request = std::make_shared<format::FileScanRequest>();
+                request->predicate_columns = {field_projection(0)};
+                request->conjuncts.push_back(create_int32_greater_than_conjunct(0, threshold));
+                use_schema_order_positions(request.get(), schema);
+                ASSERT_TRUE(reader->open(request).ok());
+                auto ctx = std::make_shared<ConditionCacheContext>();
+                ctx->is_hit = hit;
+                ctx->fine = fine;
+                ctx->filter_result = bits;
+                reader->set_condition_cache_context(ctx);
+                bool eof = false;
+                int32_t expected = threshold + 1;
+                while (!eof) {
+                    Block block = build_file_block(schema);
+                    size_t rows = 0;
+                    ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                    if (rows) {
+                        const auto& c = nullable_nested_column<ColumnInt32>(block, 0);
+                        for (size_t i = 0; i < rows; ++i) {
+                            ASSERT_EQ(c.get_element(i), expected++);
+                        }
+                    }
+                }
+                ASSERT_EQ(expected, 4096);
+                EXPECT_EQ(io_ctx->condition_cache_filtered_rows,
+                          hit && threshold >= 2048 ? 2048 : 0);
+                ASSERT_EQ(bits->size(), 2);
+                EXPECT_EQ((*bits)[0], threshold < 2047);
+                ASSERT_TRUE((*bits)[1]);
+                auto* counter = profile.get_counter("ConditionCacheFineFilteredRows");
+                ASSERT_NE(counter, nullptr);
+                if (batch == 257 && threshold == 256) {
+                    // [256,384) straddles the batch boundary. Rows 257..383 must survive.
+                    EXPECT_EQ(fine->keep[2], 0xff);
+                    EXPECT_EQ(counter->value(), hit ? 256 : 0);
+                }
+                if (hit && threshold == 4070) {
+                    EXPECT_GT(counter->value(), 0);
+                }
+                if (threshold == -1 || (batch == 4096 && threshold == 3590)) {
+                    EXPECT_EQ(counter->value(), 0);
+                    for (size_t j = 0; j < fine->bytes; ++j) {
+                        EXPECT_EQ(fine->keep[j], 0xff);
+                    }
+                }
+            }
+        }
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Check both children on fill and hit with one shared bitmap.
+TEST_F(NewParquetReaderTest, ConditionCacheFineAcrossUnalignedChildren) {
+    // Skip the first group. The children [2048,5120) and [5120,8192) share granule 2.
+    std::vector<int32_t> left(3072, -1);
+    std::vector<int32_t> right(3072, -1);
+    left[13] = 2061;
+    left[2048] = 4096;
+    right[0] = 5120;
+    right[3071] = 8191;
+    write_parquet_file_with_explicit_row_groups(_file_path,
+                                                {std::vector<int32_t>(2048, 1), left, right});
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    // The parent and both children must identify the same version to share the footer.
+    constexpr int64_t TEST_MTIME = 767676;
+    auto parent =
+            create_reader(0, -1, nullptr, false, nullptr, std::nullopt, false, {}, TEST_MTIME);
+    ASSERT_TRUE(parent->init(&state).ok());
+    const auto plan = TEST_TRY(parent->build_physical_splits());
+    ASSERT_TRUE(plan.has_value());
+    ASSERT_EQ(plan->size(), 3);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-split");
+    auto fine = FineFilter::create(1, 3, tracker);
+    ASSERT_TRUE(fine);
+    auto merged = std::make_shared<std::vector<bool>>(3, false);
+    for (bool hit : {false, true}) {
+        std::vector<int64_t> ids;
+        for (size_t index : {1, 2}) {
+            const auto& child = (*plan)[index];
+            RuntimeProfile profile("child");
+            auto reader = create_reader(child.start_offset, child.size, &profile, false, nullptr,
+                                        std::nullopt, false, {}, TEST_MTIME, std::nullopt, false,
+                                        child.file_context, child.format_split_id);
+            reader->set_batch_size(512);
+            ASSERT_TRUE(reader->init(&state).ok());
+            std::vector<format::ColumnDefinition> schema;
+            ASSERT_TRUE(reader->get_schema(&schema).ok());
+            auto request = std::make_shared<format::FileScanRequest>();
+            request->predicate_columns = {field_projection(0)};
+            request->conjuncts.push_back(create_int32_greater_than_conjunct(0, 0));
+            use_schema_order_positions(request.get(), schema);
+            ASSERT_TRUE(reader->open(request).ok());
+            auto ctx = std::make_shared<ConditionCacheContext>();
+            ctx->fine = fine;
+            ctx->is_hit = hit;
+            ctx->base_granule = 1;
+            ctx->filter_result = hit ? merged : std::make_shared<std::vector<bool>>(2, false);
+            reader->set_condition_cache_context(ctx);
+            bool eof = false;
+            while (!eof) {
+                Block block = build_file_block(schema);
+                size_t rows = 0;
+                ASSERT_TRUE(reader->get_block(&block, &rows, &eof).ok());
+                const auto column = remove_nullable(block.get_by_position(0).column);
+                for (size_t i = 0; i < rows; ++i) {
+                    ids.push_back(column->get_int(i));
+                }
+            }
+            if (!hit) {
+                ASSERT_EQ(ctx->base_granule, index);
+                ASSERT_EQ(*ctx->filter_result, std::vector<bool>({true, true}));
+                (*merged)[index - 1] = true;
+                (*merged)[index] = true;
+            }
+            auto* counter = profile.get_counter("ConditionCacheFineFilteredRows");
+            ASSERT_NE(counter, nullptr);
+            // Each child can prune all but one 16-row group in its complete granule.
+            EXPECT_EQ(counter->value(), hit ? 2048 - 16 : 0);
+        }
+        EXPECT_EQ(ids, std::vector<int64_t>({2061, 4096, 5120, 8191}));
+        for (size_t byte = 16; byte < 32; ++byte) {
+            EXPECT_EQ(fine->keep[byte], 0xff);
+        }
+    }
+}
+
 TEST_F(NewParquetReaderTest, ConditionCacheMissMarksSurvivingGranules) {
     write_condition_cache_parquet_file(_file_path);
     auto reader = create_reader();

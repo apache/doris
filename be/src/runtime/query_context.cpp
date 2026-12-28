@@ -138,22 +138,22 @@ QueryContext::QueryContext(TUniqueId query_id, ExecEnv* exec_env,
                 _query_id, query_options.file_cache_query_limit_percent);
     }
 
+    _io_context = std::make_unique<io::IOContext>();
     const bool initialize_remote_scan_cache_write_limiter =
             config::is_cloud_mode() && config::enable_file_cache &&
             query_options.__isset.file_cache_query_limit_bytes &&
             query_options.file_cache_query_limit_bytes >= 0 &&
             query_options.query_type == TQueryType::SELECT;
     if (initialize_remote_scan_cache_write_limiter) {
-        _remote_scan_cache_write_limiter = std::make_unique<io::RemoteScanCacheWriteLimiter>(
-                _query_id, query_options.file_cache_query_limit_bytes);
+        _io_context->remote_scan_cache_write_limiter =
+                std::make_shared<io::RemoteScanCacheWriteLimiter>(
+                        _query_id, query_options.file_cache_query_limit_bytes);
     }
 
-    _io_context = std::make_unique<io::IOContext>();
     _io_context->reader_type = ReaderType::READER_QUERY;
     _io_context->query_id = &_query_id;
     _io_context->read_file_cache = query_options.enable_file_cache;
     _io_context->is_disposable = query_options.disable_file_cache;
-    _io_context->remote_scan_cache_write_limiter = _remote_scan_cache_write_limiter.get();
     _io_context->inverted_index_snii_read_no_write_file_cache =
             query_options.inverted_index_snii_read_no_write_file_cache;
     if (query_options.__isset.enable_query_read_ahead && query_options.enable_query_read_ahead &&

@@ -37,10 +37,6 @@ suite("test_parquet_write_bloom_filter", "p0,external") {
     def container = null
     def client = null
     if (azure) {
-        endpoint = endpoint == "azure-endpoint" ? "https://${getS3AK()}.blob.core.windows.net" : endpoint
-        if (!endpoint.contains("://")) {
-            endpoint = "https://${endpoint}"
-        }
         container = new BlobServiceClientBuilder().endpoint(endpoint)
                 .credential(new StorageSharedKeyCredential(getS3AK(), getS3SK()))
                 .buildClient().getBlobContainerClient(bucket)

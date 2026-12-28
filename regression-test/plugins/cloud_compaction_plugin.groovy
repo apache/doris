@@ -16,7 +16,6 @@
 // under the License.
 
 import org.apache.doris.regression.suite.Suite
-import org.codehaus.groovy.runtime.IOGroovyMethods
 
 Suite.metaClass.doCloudCompaction = { String tableName /* param */ ->
     // which suite invoke current function?
@@ -52,30 +51,12 @@ Suite.metaClass.doCloudCompaction = { String tableName /* param */ ->
     String[][] tablets = sql """ show tablets from ${tableName}; """
     def doCompaction = { backend_id, compact_type ->
         // trigger compactions for all tablets in ${tableName}
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http" 
+        def ip = backendIdToBackendIP.get(backend_id)
+        def port = backendIdToBackendHttpPort.get(backend_id)
         for (String[] tablet in tablets) {
             Thread.sleep(10)
             String tablet_id = tablet[0]
-            StringBuilder sb = new StringBuilder();
-            sb.append("curl -X POST ${protocol}://")
-            sb.append(backendIdToBackendIP.get(backend_id))
-            sb.append(":")
-            sb.append(backendIdToBackendHttpPort.get(backend_id))
-            sb.append("/api/compaction/run?tablet_id=")
-            sb.append(tablet_id)
-            sb.append("&compact_type=${compact_type}")
-            if (enableTls) {
-                sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-                sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-                sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-            }
-
-            String command = sb.toString()
-            process = command.execute()
-            code = process.waitFor()
-            err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-            out = process.getText()
+            def (code, out, err) = suite._be_run_compaction(ip, port, tablet_id, compact_type)
             logger.info("Run compaction: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def compactJson = parseJson(out.trim())
@@ -88,25 +69,7 @@ Suite.metaClass.doCloudCompaction = { String tableName /* param */ ->
             do {
                 Thread.sleep(1000)
                 String tablet_id = tablet[0]
-                StringBuilder sb = new StringBuilder();
-                sb.append("curl -X GET ${protocol}://")
-                sb.append(backendIdToBackendIP.get(backend_id))
-                sb.append(":")
-                sb.append(backendIdToBackendHttpPort.get(backend_id))
-                sb.append("/api/compaction/run_status?tablet_id=")
-                sb.append(tablet_id)
-                if (enableTls) {
-                    sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-                    sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-                    sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-                }
-
-                String command = sb.toString()
-                logger.info(command)
-                process = command.execute()
-                code = process.waitFor()
-                err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-                out = process.getText()
+                def (code, out, err) = suite.be_get_compaction_status(ip, port, tablet_id)
                 logger.info("Get compaction status: code=" + code + ", out=" + out + ", err=" + err)
                 assertEquals(code, 0)
                 def compactionStatus = parseJson(out.trim())

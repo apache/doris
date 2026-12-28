@@ -22,6 +22,7 @@
 #include <glog/logging.h>
 #include <sys/types.h>
 
+#include <atomic>
 #include <cstddef> // for size_t
 #include <cstdint> // for uint32_t
 #include <functional>
@@ -58,7 +59,6 @@
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
 #include "storage/utils.h"
-#include "util/once.h"
 
 namespace doris {
 
@@ -164,7 +164,7 @@ public:
 
     Status seek_at_or_before(ordinal_t ordinal, OrdinalPageIndexIterator* iter,
                              const ColumnIteratorOptions& iter_opts);
-    Status get_ordinal_index_reader(OrdinalIndexReader*& reader,
+    Status get_ordinal_index_reader(OrdinalIndexReader*& reader, bool use_page_cache,
                                     OlapReaderStatistics* index_load_stats);
 
     // read a page from file into a page handle
@@ -221,15 +221,15 @@ public:
     uint64_t raw_data_bytes() const { return _raw_data_bytes; }
 
     void set_dict_encoding_type(DictEncodingType type) {
-        static_cast<void>(_set_dict_encoding_type_once.call([&] {
-            _dict_encoding_type = type;
-            return Status::OK();
-        }));
+        DCHECK(type != DictEncodingType::UNKNOWN_DICT_ENCODING);
+        DictEncodingType expected = DictEncodingType::UNKNOWN_DICT_ENCODING;
+        _dict_encoding_type.compare_exchange_strong(expected, type, std::memory_order_release,
+                                                    std::memory_order_relaxed);
     }
 
-    DictEncodingType get_dict_encoding_type() { return _dict_encoding_type; }
-
-    void disable_index_meta_cache() { _use_index_page_cache = false; }
+    DictEncodingType get_dict_encoding_type() const {
+        return _dict_encoding_type.load(std::memory_order_acquire);
+    }
 
     DataTypePtr get_vec_data_type() { return _data_type; }
 
@@ -301,7 +301,6 @@ private:
     FieldType _meta_type = FieldType::OLAP_FIELD_TYPE_NONE;
     FieldType _meta_children_column_type = FieldType::OLAP_FIELD_TYPE_NONE;
     bool _meta_is_nullable = false;
-    bool _use_index_page_cache = false;
     int _be_exec_version = -1;
 
     PagePointer _meta_dict_page;
@@ -314,7 +313,7 @@ private:
 
     io::FileReaderSPtr _file_reader;
 
-    DictEncodingType _dict_encoding_type = DictEncodingType::UNKNOWN_DICT_ENCODING;
+    std::atomic<DictEncodingType> _dict_encoding_type {DictEncodingType::UNKNOWN_DICT_ENCODING};
 
     DataTypePtr _data_type;
 
@@ -334,8 +333,6 @@ private:
     std::unordered_map<int64_t, IndexReaderPtr> _index_readers;
 
     std::vector<std::shared_ptr<ColumnReader>> _sub_readers;
-
-    DorisCallOnce<Status> _set_dict_encoding_type_once;
 };
 
 // Base iterator to read one column data

@@ -118,8 +118,7 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         sql "DROP TABLE IF EXISTS _wg_probe FORCE"
 
         def setSingleBeConfig = { def be, String key, Object val ->
-            def (code, out, err) = curl("POST",
-                    "http://${be.Host}:${be.HttpPort}/api/update_config?${key}=${val}")
+            def (code, out, err) = update_be_config(be.Host, be.HttpPort, key, val)
             assertEquals(0, code)
             assertTrue(out.contains("OK"), "Failed to set ${key}=${val} on BE ${be.BackendId}: ${out}")
         }
@@ -137,9 +136,8 @@ suite("test_clone_aggregate_key_bounds_overlap", "docker") {
         }
 
         def fetchHeader = { def be, String tabletId ->
-            def (code, out, err) = curl("GET",
-                    "http://${be.Host}:${be.HttpPort}/api/meta/header/${tabletId}",
-                    null, 10, context.config.feHttpUser, context.config.feHttpPassword, 10)
+            def (code, out, err) = opsGet("http://${be.Host}:${be.HttpPort}/api/meta/header/${tabletId}",
+                    10, 10, context.config.feHttpUser, context.config.feHttpPassword)
             assertEquals(0, code, "GET /api/meta/header/${tabletId} failed: ${err}")
             return parseJson(out)
         }
