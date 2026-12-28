@@ -15,6 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import com.amazonaws.auth.AWSStaticCredentialsProvider
+import com.amazonaws.auth.BasicAWSCredentials
+import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
+import com.amazonaws.services.s3.AmazonS3ClientBuilder
 import org.apache.doris.regression.action.ProfileAction
 
 suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
@@ -209,11 +213,14 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         createPk("fallback_${name}", "v INT", "'bucket'='1', 'write-only'='${writeOnly}', ${spec[0]}")
     }.join("\n"))
 
+    def minio = new EndpointConfiguration("http://${externalEnvIp}:${minioPort}", "us-east-1")
+    def credentials = new BasicAWSCredentials("admin", "password")
     sql "DROP CATALOG IF EXISTS test_paimon_rust_tables_catalog"
     sql """CREATE CATALOG test_paimon_rust_tables_catalog PROPERTIES (
         'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='s3://warehouse/wh',
-        's3.endpoint'='http://${externalEnvIp}:${minioPort}', 's3.region'='us-east-1',
-        's3.access_key'='admin', 's3.secret_key'='password', 'use_path_style'='true')"""
+        's3.endpoint'='${minio.serviceEndpoint}', 's3.region'='${minio.signingRegion}',
+        's3.access_key'='${credentials.AWSAccessKeyId}', 's3.secret_key'='${credentials.AWSSecretKey}',
+        'use_path_style'='true')"""
     sql "SWITCH test_paimon_rust_tables_catalog"
     sql "USE test_paimon_rust_tables_db"
     def originalRust = sql "SELECT @@enable_paimon_rust_writer"
@@ -232,6 +239,8 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                 spark_paimon("SELECT * FROM paimon.test_paimon_rust_tables_db.${table} ORDER BY id"),
                 sql("SELECT * FROM ${table} ORDER BY id"))
     }
+    def client = AmazonS3ClientBuilder.standard().withEndpointConfiguration(minio)
+            .withCredentials(new AWSStaticCredentialsProvider(credentials)).withPathStyleAccessEnabled(true).build()
     try {
         sql "SET enable_profile=true"
         sql "SET force_jni_scanner=true"
@@ -302,11 +311,14 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                 checkWriter()
                 def end = snapshotIds(name).last()
                 assertEquals([[data]], sql("SELECT DISTINCT file_format FROM ${name}\$files"))
-                // The SDK chooses the reader from the suffix, even if the log format option was ignored.
-                def path = spark_paimon("SELECT file_path FROM paimon.test_paimon_rust_tables_db.`${name}\$files` LIMIT 1")[0][0]
-                def bucket = path.substring(0, path.lastIndexOf('/'))
-                def physicalLogs = spark_paimon("SELECT path FROM binaryFile.`${bucket}/changelog-*`")
-                assertTrue(!physicalLogs.isEmpty() && physicalLogs.every { it[0].endsWith(".${log}") })
+                // Spark's binaryFile bypasses the Paimon catalog's S3 filesystem. Inspect the
+                // single bucket directly so a silently ignored log format cannot pass on readback.
+                def path = new URI(sql("SELECT file_path FROM ${name}\$files LIMIT 1")[0][0].toString())
+                def prefix = path.resolve("changelog-").path.substring(1)
+                def logs = client.listObjectsV2(path.host, prefix)
+                assertFalse(logs.truncated)
+                assertTrue(logs.objectSummaries.size() >= 2)
+                assertTrue(logs.objectSummaries.every { it.key.endsWith(".${log}") })
                 assertEquals([[1,44],[2,22],[3,55]], sql("SELECT id,v FROM ${name} ORDER BY id"))
                 assertEquals([[1,11],[2,22]], sql("SELECT id,v FROM ${name} FOR VERSION AS OF ${start} ORDER BY id"))
                 assertEquals([["+I",2,12],["+I",1,33],["+I",1,44],["+I",3,55]],
@@ -674,6 +686,7 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         order_qt_full_overwrite "SELECT * FROM t_dynamic ORDER BY id"
         compareWithSpark("t_dynamic")
     } finally {
+        client.shutdown()
         sql "SET enable_paimon_rust_writer=${originalRust[0][0]}"
         sql "SET force_jni_scanner=${originalScanner[0][0]}"
         sql "SET parallel_pipeline_task_num=${originalParallelism[0][0]}"
