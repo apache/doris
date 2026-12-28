@@ -29,7 +29,7 @@ final class StorageConfig {
         oss: "OSS", cos: "COS", obs: "OBS", aws: "S3", gcs: "GCP", azure: "Azure"
     ]
 
-    // Public OSS, OBS and COS buckets require the bucket name in the host.
+    // Use virtual-hosted requests for these fixtures. Older COS buckets may also accept path style.
     static boolean requiresVirtualHostedStyle(String provider) {
         String name = provider.trim()
         return name.equalsIgnoreCase("OSS") || name.equalsIgnoreCase("OBS") || name.equalsIgnoreCase("COS")

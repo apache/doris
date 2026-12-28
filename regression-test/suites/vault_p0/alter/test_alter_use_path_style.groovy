@@ -101,29 +101,29 @@ suite("test_alter_use_path_style", "nonConcurrent") {
     def result = sql """ select * from ${s3VaultName}; """
     assertEquals(result.size(), 1);
 
-    sql """
-        ALTER STORAGE VAULT ${s3VaultName}
-        PROPERTIES (
-            "type"="S3",
-            "use_path_style" = "true"
-        );
-    """
-
-    def vaultInfos = sql """ SHOW STORAGE VAULT; """
-    boolean found = false
-
-    for (int i = 0; i < vaultInfos.size(); i++) {
-        def name = vaultInfos[i][0]
-        logger.info("info ${vaultInfos[i]}")
-        if (name.equals(s3VaultName)) {
-            assertTrue(vaultInfos[i][2].contains("""use_path_style: true"""))
-            found = true
-            break
-        }
+    def alterPathStyle = { boolean enabled ->
+        sql """
+            ALTER STORAGE VAULT ${s3VaultName}
+            PROPERTIES (
+                "type"="S3",
+                "use_path_style" = "${enabled}"
+            );
+        """
+        def vault = sql("SHOW STORAGE VAULT").find { it[0] == s3VaultName }
+        assertNotNull(vault)
+        assertTrue(vault[2].contains("use_path_style: ${enabled}"))
     }
-    assertTrue(found)
 
-    if (StorageConfig.requiresVirtualHostedStyle(getS3Provider())) {
+    alterPathStyle(true)
+    String provider = getS3Provider().trim()
+    boolean isCos = provider.equalsIgnoreCase("COS")
+    if (isCos) {
+        // Only older COS buckets accept path style. Check both ALTERs, then write in the portable mode.
+        alterPathStyle(false)
+    }
+
+    boolean expectRejection = !isCos && StorageConfig.requiresVirtualHostedStyle(provider)
+    if (isCos || expectRejection) {
         // ALTER refreshes the BE asynchronously. Allow one default 60s refresh cycle plus slack.
         int key = 2
         awaitUntil(90, 1) {
@@ -138,10 +138,12 @@ suite("test_alter_use_path_style", "nonConcurrent") {
                     rejected = error != null
                 }
             }
-            return rejected
+            return rejected == expectRejection
         }
     } else {
         sql """ insert into ${s3VaultName} values(2, 2); """
+    }
+    if (!expectRejection) {
         sql """ sync;"""
         result = sql """ select * from ${s3VaultName}; """
         assertEquals(result.size(), 2);
