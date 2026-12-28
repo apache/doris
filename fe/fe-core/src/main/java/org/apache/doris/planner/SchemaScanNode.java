@@ -40,6 +40,7 @@ import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TSchemaScanNode;
 import org.apache.doris.thrift.TUserIdentity;
 
+import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -101,12 +102,20 @@ public class SchemaScanNode extends ScanNode {
         if (ConnectContext.get().getSessionVariable().enableSchemaScanFromMasterFe
                 && (tableName.equalsIgnoreCase("tables")
                         || tableName.equalsIgnoreCase("routine_load_jobs"))) {
-            frontendIP = Env.getCurrentEnv().getMasterHost();
-            frontendPort = Env.getCurrentEnv().getMasterRpcPort();
-        } else {
-            frontendIP = FrontendOptions.getLocalHostAddress();
-            frontendPort = Config.rpc_port;
+            Env env = Env.getCurrentEnv();
+            String masterHost = env.getMasterHost();
+            int masterRpcPort = env.getMasterRpcPort();
+            // A readable follower can be not ready (ignore_meta_check=true or UNKNOWN transition),
+            // in which case the master getters return an empty host and port 0. Keep the local
+            // callback rather than sending an invalid endpoint to the BE.
+            if (!Strings.isNullOrEmpty(masterHost) && masterRpcPort > 0) {
+                frontendIP = masterHost;
+                frontendPort = masterRpcPort;
+                return;
+            }
         }
+        frontendIP = FrontendOptions.getLocalHostAddress();
+        frontendPort = Config.rpc_port;
     }
 
     private void setFeAddrList(TPlanNode msg) {

@@ -682,4 +682,26 @@ public class RoutineLoadJobTest {
         Assertions.assertTrue(oldJob.isExpired());
     }
 
+    @Test
+    public void testErrorLogUrlsSnapshotIsLockedCopy() {
+        RoutineLoadJob job = new KafkaRoutineLoadJob();
+        job.getErrorLogUrls().add("http://127.0.0.1/error_log_1");
+        job.getErrorLogUrls().add("http://127.0.0.1/error_log_2");
+        job.getErrorLogUrls().add("http://127.0.0.1/error_log_3");
+
+        List<String> snapshot = job.getErrorLogUrlsSnapshot();
+        Assertions.assertEquals(Lists.newArrayList(
+                "http://127.0.0.1/error_log_1",
+                "http://127.0.0.1/error_log_2",
+                "http://127.0.0.1/error_log_3"), snapshot);
+
+        // A fourth append evicts the oldest entry from the live queue, but not from the snapshot.
+        job.getErrorLogUrls().add("http://127.0.0.1/error_log_4");
+        Assertions.assertEquals(3, snapshot.size());
+        Assertions.assertEquals(Lists.newArrayList(
+                "http://127.0.0.1/error_log_2",
+                "http://127.0.0.1/error_log_3",
+                "http://127.0.0.1/error_log_4"), job.getErrorLogUrlsSnapshot());
+    }
+
 }

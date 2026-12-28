@@ -828,6 +828,17 @@ public abstract class RoutineLoadJob
         return errorLogUrls;
     }
 
+    // Snapshot the live error-log URL queue under the read lock. Appends happen under the
+    // write lock and can evict entries from this EvictingQueue while a reader iterates it.
+    public List<String> getErrorLogUrlsSnapshot() {
+        readLock();
+        try {
+            return Lists.newArrayList(errorLogUrls);
+        } finally {
+            readUnlock();
+        }
+    }
+
     public String getFirstErrorMsg() {
         return Strings.nullToEmpty(firstErrorMsg);
     }
