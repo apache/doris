@@ -838,6 +838,22 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
     }
 
     @Test
+    void testFloatingRoundingLeavesInvalidScaleForBe() {
+        DoubleLiteral value = new DoubleLiteral(1.0);
+        for (int scale : new int[] {Short.MIN_VALUE - 1, Short.MAX_VALUE + 1}) {
+            IntegerLiteral invalid = new IntegerLiteral(scale);
+            for (Expression call : ImmutableList.of(
+                    new Round(value, invalid), new Ceil(value, invalid), new Floor(value, invalid))) {
+                Assertions.assertEquals(call, FoldConstantRuleOnFE.evaluateWithoutContext(call));
+            }
+        }
+        Assertions.assertEquals(new DoubleLiteral(0.0), FoldConstantRuleOnFE.evaluateWithoutContext(
+                new Round(value, new IntegerLiteral(Short.MIN_VALUE))));
+        Assertions.assertEquals(value, FoldConstantRuleOnFE.evaluateWithoutContext(
+                new Round(value, new IntegerLiteral(Short.MAX_VALUE))));
+    }
+
+    @Test
     void testleFoldNumeric() {
         executor = new ExpressionRuleExecutor(ImmutableList.of(
             bottomUp(FoldConstantRuleOnFE.VISITOR_INSTANCE)

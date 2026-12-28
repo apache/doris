@@ -461,6 +461,10 @@ public class NumericArithmetic {
     }
 
     private static DoubleLiteral roundDouble(double value, int scale, RoundingMode mode) {
+        // Leave invalid scales to the BE, which reports the SQL error.
+        if (scale < Short.MIN_VALUE || scale > Short.MAX_VALUE) {
+            throw new IllegalArgumentException("Floating rounding scale is out of bound: " + scale);
+        }
         // Match BE's binary64 scale and its uint64 pow10 saturation.
         long magnitude = Math.abs((long) scale);
         double factor = magnitude > 19 ? 0x1p64 : Math.pow(10, magnitude);
