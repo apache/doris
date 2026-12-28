@@ -20,10 +20,12 @@
 #include <gen_cpp/BackendService_types.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -39,7 +41,7 @@ public:
             : _on_close(std::move(on_close)) {}
     ~PooledShareConsumer() override { _on_close(); }
 
-    bool match(const KafkaLoadInfo& info) const override { return true; }
+    bool match(const KafkaLoadInfo& info) const override { return same_job; }
 
     bool fetched_while_idle() override {
         if (fetches_while_idle) {
@@ -48,6 +50,7 @@ public:
         return holds_locks();
     }
 
+    bool same_job = true;
     bool fetches_while_idle = false;
 
     void hold_locks() {
@@ -72,6 +75,13 @@ protected:
         return _pool.get(_info, &consumer).ok();
     }
 
+    std::thread put_later(std::shared_ptr<KafkaShareConsumer> consumer) {
+        return std::thread([this, consumer = std::move(consumer)]() mutable {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            _pool.put(std::move(consumer));
+        });
+    }
+
     KafkaLoadInfo _info;
     KafkaShareConsumerPool _pool;
 };
@@ -91,6 +101,39 @@ TEST_F(KafkaShareConsumerPoolTest, ReusesOnlyFreshIdleReaders) {
     _pool.put(std::make_shared<PooledShareConsumer>());
     _pool._entries.front().expire_at_ms = MonotonicMillis();
     EXPECT_FALSE(reuses_reader());
+}
+
+TEST_F(KafkaShareConsumerPoolTest, WaitsForReaderThatIsComingBack) {
+    auto reader = std::make_shared<PooledShareConsumer>();
+    _pool.expect_back(reader.get());
+    auto running = put_later(std::move(reader));
+    EXPECT_TRUE(reuses_reader());
+    running.join();
+    EXPECT_TRUE(_pool._returning.empty());
+}
+
+TEST_F(KafkaShareConsumerPoolTest, DoesNotWaitForUnusableReaders) {
+    const int64_t start = MonotonicMillis();
+    auto other_job = std::make_shared<PooledShareConsumer>();
+    other_job->same_job = false;
+    _pool.expect_back(other_job.get());
+    EXPECT_FALSE(reuses_reader());
+
+    auto failed = std::make_shared<PooledShareConsumer>();
+    failed->retire();
+    _pool.expect_back(failed.get());
+    auto running = put_later(std::move(failed));
+    EXPECT_FALSE(reuses_reader());
+    running.join();
+    EXPECT_LT(MonotonicMillis() - start, KafkaShareConsumerPool::MAX_RETURN_MS);
+}
+
+TEST_F(KafkaShareConsumerPoolTest, StopsWaitingForSlowReader) {
+    auto slow = std::make_shared<PooledShareConsumer>();
+    _pool.expect_back(slow.get());
+    EXPECT_FALSE(reuses_reader());
+    _pool.put(std::move(slow));
+    EXPECT_TRUE(reuses_reader());
 }
 
 TEST_F(KafkaShareConsumerPoolTest, KeepsFailedReaderUntilItsLocksExpire) {

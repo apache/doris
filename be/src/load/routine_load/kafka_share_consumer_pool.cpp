@@ -17,6 +17,7 @@
 
 #include "load/routine_load/kafka_share_consumer_pool.h"
 
+#include <algorithm>
 #include <chrono>
 #include <iterator>
 #include <utility>
@@ -31,20 +32,37 @@ namespace doris {
 Status KafkaShareConsumerPool::get(const KafkaLoadInfo& info,
                                    std::shared_ptr<KafkaShareConsumer>* consumer) {
     {
-        std::scoped_lock l(_lock);
-        const int64_t now = MonotonicMillis();
-        for (auto it = _entries.begin(); it != _entries.end(); ++it) {
-            if (it->expire_at_ms > now && it->consumer->reusable() && it->consumer->match(info)) {
-                *consumer = std::move(it->consumer);
-                _entries.erase(it);
-                return Status::OK();
-            }
+        std::unique_lock l(_lock);
+        _returned.wait_for(l, std::chrono::milliseconds(MAX_RETURN_MS), [&] {
+            *consumer = take_idle(info);
+            return *consumer != nullptr ||
+                   std::ranges::none_of(_returning, [&](const auto* c) { return c->match(info); });
+        });
+        if (*consumer != nullptr) {
+            return Status::OK();
         }
     }
     auto created = std::make_shared<KafkaShareConsumer>();
     RETURN_IF_ERROR(created->init(info));
     *consumer = std::move(created);
     return Status::OK();
+}
+
+std::shared_ptr<KafkaShareConsumer> KafkaShareConsumerPool::take_idle(const KafkaLoadInfo& info) {
+    const int64_t now = MonotonicMillis();
+    for (auto it = _entries.begin(); it != _entries.end(); ++it) {
+        if (it->expire_at_ms > now && it->consumer->reusable() && it->consumer->match(info)) {
+            auto consumer = std::move(it->consumer);
+            _entries.erase(it);
+            return consumer;
+        }
+    }
+    return nullptr;
+}
+
+void KafkaShareConsumerPool::expect_back(const KafkaShareConsumer* consumer) {
+    std::scoped_lock l(_lock);
+    _returning.push_back(consumer);
 }
 
 void KafkaShareConsumerPool::put(std::shared_ptr<KafkaShareConsumer> consumer) {
@@ -55,8 +73,10 @@ void KafkaShareConsumerPool::put(std::shared_ptr<KafkaShareConsumer> consumer) {
         keep_ms = LOCK_KEEP_MS;
     }
     std::scoped_lock l(_lock);
+    std::erase(_returning, consumer.get());
     _entries.push_back(
             {.consumer = std::move(consumer), .expire_at_ms = MonotonicMillis() + keep_ms});
+    _returned.notify_all();
     if (_cleaner == nullptr) {
         WARN_IF_ERROR(Thread::create(
                               "RoutineLoad", "clean_kafka_share_consumer",

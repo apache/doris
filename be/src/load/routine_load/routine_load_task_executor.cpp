@@ -655,6 +655,7 @@ Status RoutineLoadTaskExecutor::_load_share_batch(std::shared_ptr<StreamLoadCont
     ctx->load_cost_millis = UnixMillis() - ctx->start_millis;
 
     const int64_t commit_start_ms = MonotonicMillis();
+    _share_consumer_pool.expect_back(consumer);
     Status st = _exec_env->stream_load_executor()->commit_txn(ctx.get());
     g_routine_load_commit_and_publish_latency_ms << MonotonicMillis() - commit_start_ms;
     // After a publish timeout the rows are committed and will become visible.

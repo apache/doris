@@ -19,8 +19,11 @@
 #include <gen_cpp/FrontendService_types.h>
 #include <gtest/gtest.h>
 
+#include <chrono>
+#include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <vector>
 
@@ -48,6 +51,7 @@ public:
     bool fail_pipeline = false;
     bool fail_ack = false;
     int delivery_count = 1;
+    std::function<void()> on_ack = [] {};
     Acknowledgements acknowledgements;
 
     bool match(const KafkaLoadInfo& info) const override { return true; }
@@ -80,6 +84,7 @@ protected:
     }
 
     Status commit_acknowledgements() override {
+        on_ack();
         return fail_ack ? Status::InternalError("ack response lost") : Status::OK();
     }
 
@@ -153,6 +158,22 @@ TEST_F(KafkaShareTaskTest, AcceptsOnlyAfterCommit) {
         EXPECT_TRUE(consumer->reusable());
         _executor->_share_consumer_pool._entries.clear();
     }
+}
+
+TEST_F(KafkaShareTaskTest, NextTaskWaitsForTheAcknowledgement) {
+    auto consumer = std::make_shared<TaskShareConsumer>();
+    std::shared_ptr<KafkaShareConsumer> next;
+    std::thread next_task;
+    consumer->on_ack = [&] {
+        next_task = std::thread([&] {
+            static_cast<void>(
+                    _executor->_share_consumer_pool.get(KafkaLoadInfo(TKafkaLoadInfo()), &next));
+        });
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    };
+    run_share_task(consumer, TStatusCode::OK);
+    next_task.join();
+    EXPECT_EQ(next, consumer);
 }
 
 TEST_F(KafkaShareTaskTest, FailedLoadKeepsLocks) {
