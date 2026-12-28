@@ -1,0 +1,29 @@
+{
+  "version" : 3,
+  "id" : 0,
+  "fields" : [ {
+    "id" : 0,
+    "name" : "event_key",
+    "type" : "STRING"
+  }, {
+    "id" : 1,
+    "name" : "payload",
+    "type" : "STRING"
+  }, {
+    "id" : 2,
+    "name" : "seq_no",
+    "type" : "BIGINT"
+  }, {
+    "id" : 3,
+    "name" : "event_day",
+    "type" : "STRING"
+  } ],
+  "highestFieldId" : 3,
+  "partitionKeys" : [ "event_day" ],
+  "primaryKeys" : [ ],
+  "options" : {
+    "bucket" : "-1",
+    "file.format" : "parquet"
+  },
+  "timeMillis" : 1798436322594
+}
