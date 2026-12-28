@@ -73,7 +73,7 @@ suite("test_match_raw_index_first", "p0") {
     // Without index settings the text would be split in lower case and row 5 would match baz.
     order_qt_rows_case "SELECT id, CONCAT(w, '') MATCH_ANY 'bar baz' FROM test_match_raw_index_first"
 
-    // Rows 1 to 3 are written before the second index is added and have only the index without a parser.
+    // Rows 1 to 3 are written before the second index is added.
     sql "DROP TABLE IF EXISTS test_match_raw_index_first_added"
     sql """
         CREATE TABLE test_match_raw_index_first_added (
@@ -94,8 +94,11 @@ suite("test_match_raw_index_first", "p0") {
 
     // MATCH compares the old rows without an index and splits them with the new one.
     order_qt_added_match "SELECT id FROM test_match_raw_index_first_added WHERE y MATCH_ANY 'foo.bar'"
-    // SEARCH reads the index of each row, so an old row matches only as a whole and with the same case.
-    ["foo.bar", "Ba*", "BA*"].eachWithIndex { text, i ->
-        "order_qt_added_search_${i}" "SELECT id FROM test_match_raw_index_first_added WHERE SEARCH('y:${text}')"
+    // Cloud mode rewrites the old rows when a tokenized index is added, so they have the new index too.
+    if (!isCloudMode()) {
+        // SEARCH reads the index of each row, so an old row matches only as a whole and with the same case.
+        ["foo.bar", "Ba*", "BA*"].eachWithIndex { text, i ->
+            "order_qt_added_search_${i}" "SELECT id FROM test_match_raw_index_first_added WHERE SEARCH('y:${text}')"
+        }
     }
 }
