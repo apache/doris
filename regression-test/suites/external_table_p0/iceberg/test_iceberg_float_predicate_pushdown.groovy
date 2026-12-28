@@ -19,8 +19,7 @@
 // Doris matches rows with "NaN is greater than everything" and IEEE zero equality (-0.0 == 0.0), while
 // iceberg prunes files with Double.compare, where NaN is absent from the bounds entirely and -0.0 sorts
 // strictly before +0.0. A pruned file never becomes a split, so the rows are simply missing from the
-// result with no error -- which is why every assertion here is on inputSplitNum: it is the exact
-// observable the bug moves, and 0 vs 1 is the difference between losing rows and returning them.
+// result with no error. Check both inputSplitNum and the matching row IDs from the fixture.
 //
 // Fixtures are created by spark in run32.sql (one data file each, verified metadata):
 //   float_prune_nan_only        nan_value_count=1, no bounds          (NaN never reaches the bounds)
@@ -120,5 +119,30 @@ suite("test_iceberg_float_predicate_pushdown", "p0,external") {
         contains "inputSplitNum=0"
     }
 
+    def settings = ["enable_sql_cache", "enable_parquet_filter_by_min_max",
+                    "enable_count_push_down_for_external_table"].collectEntries { key ->
+        [(key): sql("select @@${key}")[0][0]]
+    }
+    try {
+        sql "set enable_sql_cache=false"
+        [false, true].each { prune ->
+            sql "set enable_parquet_filter_by_min_max=${prune}"
+            sql "set enable_count_push_down_for_external_table=${prune}"
+            [
+                ["nan_only", "0 < d", [7]],
+                ["nan_mixed", "not (d < 5)", [2]],
+                ["nan_mixed_float", "5 < f", [2]],
+                ["negzero", "d in (0, 3)", [7]],
+                ["negzero", "d > 0", []]
+            ].each { suffix, predicate, ids ->
+                String scan = "from float_prune_${suffix} where ${predicate}"
+                assertEquals(ids, sql("select id ${scan} order by id").collect { it[0] as int })
+                assertEquals(ids, sql("select id ${scan} order by id desc limit 1").collect { it[0] as int })
+                assertEquals(ids.size(), sql("select count(*) ${scan}")[0][0] as int)
+            }
+        }
+    } finally {
+        settings.each { key, value -> sql "set ${key}='${value}'" }
+    }
     sql """drop catalog if exists ${catalog_name}"""
 }

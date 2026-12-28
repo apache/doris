@@ -40,9 +40,9 @@ suite("test_iceberg_v4_read", "p0,external") {
         String catalog = "iceberg_v4_cache_${cached}"
         sql "DROP CATALOG IF EXISTS ${catalog}"
         // Explicit SDK FileIO needs its own property dialect alongside the native reader's storage settings.
-        sql """CREATE CATALOG ${catalog} PROPERTIES (
-            'type' = 'iceberg', 'iceberg.catalog.type' = 'hms',
-            'hive.metastore.uris' = 'thrift://${host}:${hmsPort}',
+        def createCatalog = { String name, String source ->
+            sql """CREATE CATALOG ${name} PROPERTIES (
+            'type' = 'iceberg', ${source},
             'io-impl' = 'org.apache.iceberg.aws.s3.S3FileIO',
             'client.region' = 'us-east-1', 's3.path-style-access' = 'true',
             's3.access-key-id' = 'admin', 's3.secret-access-key' = 'password',
@@ -52,6 +52,11 @@ suite("test_iceberg_v4_read", "p0,external") {
             'meta.cache.iceberg.table.enable' = '${cached}',
             'meta.cache.iceberg.manifest.enable' = '${cached}'
         )"""
+        }
+        createCatalog(catalog, "'iceberg.catalog.type'='hms', 'hive.metastore.uris'='thrift://${host}:${hmsPort}'")
+        String rest = "${catalog}_rest"
+        sql "DROP CATALOG IF EXISTS ${rest}"
+        createCatalog(rest, "'iceberg.catalog.type'='rest', 'iceberg.rest.uri'='http://${host}:${fixturePort}/rest'")
         // Both whole-table and row-level DELETE must refuse before entering an unadapted V4 write path.
         // The read matrix below also verifies that these refused statements preserve the fixture rows.
         for (String predicate : ["", " WHERE id = 1"]) {
@@ -61,9 +66,39 @@ suite("test_iceberg_v4_read", "p0,external") {
             }
         }
         try {
+            sql "SET enable_sql_cache=false"
             for (String batch : ["false", "true"]) {
                 sql "SET enable_external_table_batch_mode=${batch}"
                 sql "SET num_files_in_batch_mode=1"
+                for (String source : [catalog, rest]) {
+                    String mixed = "${source}.iceberg_v4_db.upgraded_mixed"
+                    // Follow the parent chain instead of ordering commits by millisecond timestamps.
+                    def history = sql("SELECT snapshot_id, parent_id FROM ${mixed}\$snapshots")
+                    assertEquals(4, history.size())
+                    def parents = history.collectEntries { [(it[0]): it[1]] }
+                    def latest = (parents.keySet() - parents.values()).first()
+                    def beforeDv = parents[latest]
+                    def beforeUpgrade = parents[beforeDv]
+                    def states = [
+                            [" FOR VERSION AS OF ${parents[beforeUpgrade]}", (1..8).toList()],
+                            [" FOR VERSION AS OF ${beforeUpgrade}", [1, 3, 4, 6, 8]],
+                            [" FOR VERSION AS OF ${beforeDv}", [1, 3, 4, 6, 8, 9, 10]],
+                            ["", [1, 3, 4, 6, 8, 9]]
+                    ]
+                    for (String pushdown : ["false", "true"]) {
+                        sql "SET enable_count_push_down_for_external_table=${pushdown}"
+                        states.each { suffix, expected ->
+                            assertEquals(expected, sql("SELECT id FROM ${mixed}${suffix} ORDER BY id")
+                                    .collect { it[0] as int })
+                            assertEquals(expected.size(), sql("SELECT count(*) FROM ${mixed}${suffix}")[0][0] as int)
+                        }
+                    }
+                    assertEquals([1, 1, 6], sql("SELECT pos FROM ${mixed}\$position_deletes ORDER BY pos")
+                            .collect { it[0] as int })
+                    assertEquals(["1:PARQUET", "1:PUFFIN", "2:PARQUET"],
+                            sql("SELECT content, file_format FROM ${mixed}\$files WHERE content <> 0")
+                                    .collect { "${it[0]}:${it[1]}".toString() }.sort())
+                }
                 for (int attempt = 0; attempt < 2; attempt++) {
                     order_qt_fresh "SELECT id FROM ${catalog}.iceberg_v4_db.fresh_v4"
                     order_qt_relative "SELECT id FROM ${catalog}.iceberg_v4_db.relative_v4"
@@ -81,6 +116,7 @@ suite("test_iceberg_v4_read", "p0,external") {
                 }
             }
         } finally {
+            sql "UNSET VARIABLE enable_sql_cache"
             sql "UNSET VARIABLE enable_external_table_batch_mode"
             sql "UNSET VARIABLE num_files_in_batch_mode"
             sql "UNSET VARIABLE enable_count_push_down_for_external_table"

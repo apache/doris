@@ -25,24 +25,21 @@ import java.util.Objects;
 import java.util.Set;
 
 /**
- * Used to cache LDAP information of user, such as password and privileges.
+ * Caches LDAP authentication and role membership, independently of Doris role privileges.
  */
 public class LdapUserInfo {
-    public LdapUserInfo(String userName, boolean isSetPasswd, String passwd, Set<Role> roles) {
-        this.userName = userName;
-        this.isExists = true;
-        this.isSetPasswd = isSetPasswd;
-        this.passwd = passwd;
-        this.roles = roles;
-        this.lastTimeStamp = System.currentTimeMillis();
+    LdapUserInfo(String userName, Set<String> roleNames, Role defaultRole) {
+        this(userName, false, "", Set.copyOf(roleNames), defaultRole, System.currentTimeMillis());
     }
 
-    private LdapUserInfo(String userName, boolean isSetPasswd, String passwd, Set<Role> roles, long lastTimeStamp) {
+    private LdapUserInfo(String userName, boolean isSetPasswd, String passwd, Set<String> roleNames,
+            Role defaultRole, long lastTimeStamp) {
         this.userName = userName;
         this.isExists = true;
         this.isSetPasswd = isSetPasswd;
         this.passwd = passwd;
-        this.roles = roles;
+        this.roleNames = roleNames;
+        this.defaultRole = defaultRole;
         this.lastTimeStamp = lastTimeStamp;
     }
 
@@ -51,7 +48,8 @@ public class LdapUserInfo {
         this.isExists = false;
         this.isSetPasswd = false;
         this.passwd = null;
-        this.roles = Collections.emptySet();
+        this.roleNames = Collections.emptySet();
+        this.defaultRole = null;
         this.lastTimeStamp = System.currentTimeMillis();
     }
 
@@ -63,7 +61,9 @@ public class LdapUserInfo {
 
     private final String passwd;
 
-    private final Set<Role> roles;
+    private final Set<String> roleNames;
+
+    private final Role defaultRole;
 
     private final long lastTimeStamp;
 
@@ -80,8 +80,12 @@ public class LdapUserInfo {
         return passwd;
     }
 
-    public Set<Role> getRoles() {
-        return roles;
+    Set<String> getRoleNames() {
+        return roleNames;
+    }
+
+    Role getDefaultRole() {
+        return defaultRole;
     }
 
     public boolean isExists() {
@@ -90,10 +94,10 @@ public class LdapUserInfo {
 
     public LdapUserInfo cloneWithPasswd(String passwd) {
         if (Objects.isNull(passwd)) {
-            return new LdapUserInfo(userName, isSetPasswd, this.passwd, roles, lastTimeStamp);
+            return new LdapUserInfo(userName, isSetPasswd, this.passwd, roleNames, defaultRole, lastTimeStamp);
         }
 
-        return new LdapUserInfo(userName, true, passwd, roles, lastTimeStamp);
+        return new LdapUserInfo(userName, true, passwd, roleNames, defaultRole, lastTimeStamp);
     }
 
     // Return true if LdapUserInfo is exceeded the time limit;

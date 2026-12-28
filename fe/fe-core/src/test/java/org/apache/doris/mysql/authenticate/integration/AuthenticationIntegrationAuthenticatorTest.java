@@ -71,8 +71,8 @@ class AuthenticationIntegrationAuthenticatorTest {
 
     @Test
     void testAuthenticateExistingUser() throws Exception {
-        mgr.replayCreateAuthenticationIntegration(meta("corp_ldap", true));
-        mgr.replayCreateAuthenticationIntegration(meta("backup_ldap", true));
+        mgr.replayUpsertAuthenticationIntegration(meta("corp_ldap", true), runtime);
+        mgr.replayUpsertAuthenticationIntegration(meta("backup_ldap", true), runtime);
         Mockito.when(runtime.authenticate(Mockito.anyList(), Mockito.any(), Mockito.anyBoolean()))
                 .thenReturn(AuthenticationOutcome.of(integration("corp_ldap", true), success()));
         Mockito.when(auth.getUserIdentityForExternalAuth("alice", "127.0.0.1"))
@@ -99,8 +99,8 @@ class AuthenticationIntegrationAuthenticatorTest {
 
     @Test
     void testAuthenticateJitUser() throws Exception {
-        mgr.replayCreateAuthenticationIntegration(meta("corp_ldap", true));
-        mgr.replayCreateAuthenticationIntegration(meta("backup_ldap", true));
+        mgr.replayUpsertAuthenticationIntegration(meta("corp_ldap", true), runtime);
+        mgr.replayUpsertAuthenticationIntegration(meta("backup_ldap", true), runtime);
         Mockito.when(runtime.authenticate(Mockito.anyList(), Mockito.any(), Mockito.anyBoolean()))
                 .thenReturn(AuthenticationOutcome.of(integration("corp_ldap", true), success()));
         Mockito.when(auth.getUserIdentityForExternalAuth("alice", "127.0.0.1"))
@@ -121,8 +121,8 @@ class AuthenticationIntegrationAuthenticatorTest {
 
     @Test
     void testAuthenticateFailsWhenJitDisabled() throws Exception {
-        mgr.replayCreateAuthenticationIntegration(meta("corp_ldap", false));
-        mgr.replayCreateAuthenticationIntegration(meta("backup_ldap", true));
+        mgr.replayUpsertAuthenticationIntegration(meta("corp_ldap", false), runtime);
+        mgr.replayUpsertAuthenticationIntegration(meta("backup_ldap", true), runtime);
         Mockito.when(runtime.authenticate(Mockito.anyList(), Mockito.any(), Mockito.anyBoolean()))
                 .thenReturn(AuthenticationOutcome.of(integration("corp_ldap", false), success()));
         Mockito.when(auth.getUserIdentityForExternalAuth("alice", "127.0.0.1"))
@@ -138,9 +138,9 @@ class AuthenticationIntegrationAuthenticatorTest {
 
     @Test
     void testClearPasswordExchangeDependsOnAvailableIntegrations() throws Exception {
-        mgr.replayCreateAuthenticationIntegration(meta("corp_ldap", false));
-        mgr.replayCreateAuthenticationIntegration(AuthenticationIntegrationMeta.fromCreateSql(
-                "corp_iam", Collections.singletonMap("type", "aws_iam"), null, CREATE_USER));
+        mgr.replayUpsertAuthenticationIntegration(meta("corp_ldap", false), runtime);
+        mgr.replayUpsertAuthenticationIntegration(AuthenticationIntegrationMeta.fromCreateSql(
+                "corp_iam", Collections.singletonMap("type", "aws_iam"), null, CREATE_USER), runtime);
         AuthenticationIntegrationAuthenticator mixedChain =
                 new AuthenticationIntegrationAuthenticator("corp_ldap,corp_iam", "authentication_chain");
         AuthenticationIntegrationAuthenticator bearerOnly =

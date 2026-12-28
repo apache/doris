@@ -279,8 +279,7 @@ FileScannerV2::FileScannerV2(RuntimeState* state, FileScanLocalState* local_stat
     }
 }
 
-Status FileScannerV2::init(RuntimeState* state, const VExprContextSPtrs& conjuncts) {
-    RETURN_IF_ERROR(Scanner::init(state, conjuncts));
+Status FileScannerV2::init(RuntimeState* state) {
     _is_load = state->desc_tbl().get_tuple_descriptor(_params->src_tuple_id) != nullptr;
     auto* profile = _local_state->scanner_profile();
     const auto hierarchy = file_scan_profile::ensure_hierarchy(profile);

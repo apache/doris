@@ -245,8 +245,12 @@ suite("mtmv_with_sql_cache") {
                             assertHasCache "select * from ${nested_mv_name1}" // nested mtmv don't change
                             assertNoCache nested_mtmv_sql1
 
+                            retryUntilHasSqlCache "select * from ${mv_name1}"
                             retryUntilHasSqlCache mtmv_sql1
+                            retryUntilHasSqlCache nested_mtmv_sql1
+                            assertHasCache "select * from ${mv_name1}"
                             assertHasCache mtmv_sql1
+                            assertHasCache nested_mtmv_sql1
                         }
                     }),
 

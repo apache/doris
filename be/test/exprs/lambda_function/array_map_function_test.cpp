@@ -62,6 +62,8 @@ public:
               _type(std::move(type)),
               _name(std::move(name)) {}
 
+    bool is_constant() const override { return false; }
+
     const std::string& expr_name() const override { return _name; }
 
     Status execute_column_impl(VExprContext* /*context*/, const Block* /*block*/,
@@ -110,6 +112,8 @@ public:
             : VExpr(type, TExprNodeType::FUNCTION_CALL),
               _type(std::move(type)),
               _name(std::move(name)) {}
+
+    bool is_constant() const override { return false; }
 
     const std::string& expr_name() const override { return _name; }
 
@@ -700,7 +704,7 @@ static void open_expr(const VExprSPtr& expr, VExprContext* context) {
     RowDescriptor row_desc;
     ASSERT_TRUE(expr->prepare(&state, row_desc, context).ok());
     ASSERT_TRUE(
-            expr->open(&state, context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            expr->open(&state, context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 }
 
 static void open_expr_with_batch_size(const VExprSPtr& expr, VExprContext* context,
@@ -712,7 +716,7 @@ static void open_expr_with_batch_size(const VExprSPtr& expr, VExprContext* conte
     RowDescriptor row_desc;
     ASSERT_TRUE(expr->prepare(&state, row_desc, context).ok());
     ASSERT_TRUE(
-            expr->open(&state, context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            expr->open(&state, context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 }
 
 static void open_expr_with_block_budget(const VExprSPtr& expr, VExprContext* context,
@@ -725,7 +729,7 @@ static void open_expr_with_block_budget(const VExprSPtr& expr, VExprContext* con
     RowDescriptor row_desc;
     ASSERT_TRUE(expr->prepare(&state, row_desc, context).ok());
     ASSERT_TRUE(
-            expr->open(&state, context, FunctionContext::FunctionStateScope::THREAD_LOCAL).ok());
+            expr->open(&state, context, FunctionContext::FunctionStateScope::FRAGMENT_LOCAL).ok());
 }
 
 static const ColumnInt32& get_int_array_values(const ColumnPtr& result) {

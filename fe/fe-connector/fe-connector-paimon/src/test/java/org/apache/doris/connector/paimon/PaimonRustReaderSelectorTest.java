@@ -100,6 +100,24 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
+    public void ossHdfsCannotUseTheObjectStoreReader() throws Exception {
+        FileStoreTable table = table("oss://bucket/table", Collections.emptyMap(), DataTypes.INT());
+        DataSplit split = split(file("data.parquet", table.schema().id(), null));
+        for (Map<String, String> properties : Arrays.asList(
+                Map.of("fs.oss-hdfs.support", "true"), Map.of("oss.hdfs.enabled", "TRUE"),
+                Map.of("fs.oss.endpoint", "https://region.oss-dls.aliyuncs.com:443"),
+                Map.of("AWS_ENDPOINT", "region.oss-dls.aliyuncs.com"))) {
+            PaimonRustReaderSelector selector = selector(enabledSession(), true, table, properties,
+                    false, false, false);
+            Assertions.assertFalse(selector.canRead(split), properties.toString());
+            Assertions.assertFalse(selector.canPlanVectorSearch());
+        }
+        Assertions.assertTrue(selector(enabledSession(), true, table,
+                Map.of("fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem",
+                        "fs.oss.endpoint", "oss-region.aliyuncs.com"), false, false, false).canRead(split));
+    }
+
+    @Test
     public void s3RequiresTranslatableCredentials() throws Exception {
         FileStoreTable table = table("s3://bucket/table", Collections.emptyMap(), DataTypes.INT());
         DataSplit split = split(file("data.parquet", table.schema().id(), null));

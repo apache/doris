@@ -19,6 +19,10 @@ package org.apache.doris.regression.util
 
 import com.sun.net.httpserver.HttpServer
 import groovy.json.JsonOutput
+import org.apache.doris.regression.Config
+import org.apache.doris.regression.suite.ScriptContext
+import org.apache.doris.regression.suite.Suite
+import org.apache.doris.regression.suite.SuiteContext
 import org.junit.jupiter.api.Test
 
 import java.util.concurrent.Executors
@@ -80,6 +84,45 @@ class HttpAuthenticationTest {
             server.stop(0)
             callers.shutdownNow()
             serverThreads.shutdownNow()
+        }
+    }
+
+    @Test
+    void debugPointsUseSuiteHttpCredentials() {
+        def config = new Config(suitePath: new File('suites').absolutePath, dataPath: 'data',
+                realDataPath: 'real-data', defaultDb: 'regression_test',
+                feHttpUser: 'debug_user', feHttpPassword: 'nonempty')
+        def file = new File(config.suitePath, 'debug/auth.groovy')
+        def script = new ScriptContext(file, null, null, config, [], { true })
+        def context = new SuiteContext(file, 'auth', 'nonConcurrent', script, null, null, null, config)
+        def points = new Suite('auth', 'nonConcurrent', context, null).debugPoint
+
+        def server = HttpServer.create(new InetSocketAddress('127.0.0.1', 0), 0)
+        int port = server.address.port
+        points.metaClass.getFEHostAndHTTPPort = { ["127.0.0.1:${port}"] }
+        points.metaClass.getBEHostAndHTTPPort = { [[1: '127.0.0.1'], [1: port]] }
+        def requests = Collections.synchronizedList([])
+        server.createContext('/api/debug_point/') { exchange ->
+            def authorized = exchange.requestHeaders.getFirst('Authorization') ==
+                    Http.basicAuthorization('debug_user', 'nonempty')
+            requests.add(exchange.requestURI.path)
+            byte[] body = (authorized ? '{"code":0,"status":"OK"}' : '{"code":401,"status":"DENIED"}').bytes
+            exchange.responseHeaders.set('Content-Type', 'application/json')
+            exchange.sendResponseHeaders(200, body.length)
+            exchange.responseBody.withCloseable { it.write(body) }
+        }
+        try {
+            server.start()
+            points.clearDebugPointsForAllFEs()
+            points.enableDebugPointForAllFEs('test')
+            points.disableDebugPointForAllFEs('test')
+            points.clearDebugPointsForAllBEs()
+            points.enableDebugPointForAllBEs('test')
+            points.disableDebugPointForAllBEs('test')
+            assertEquals(['/api/debug_point/clear', '/api/debug_point/add/test', '/api/debug_point/remove/test'] * 2,
+                    requests)
+        } finally {
+            server.stop(0)
         }
     }
 }

@@ -49,6 +49,7 @@ import org.apache.doris.common.util.MetaLockUtils;
 import org.apache.doris.common.util.PropertyAnalyzer;
 import org.apache.doris.common.util.PropertyAnalyzer.RewriteProperty;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableNameInfoUtils;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.extensions.mtmv.MTMVTask;
@@ -61,6 +62,7 @@ import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmUtil;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.trees.plans.commands.AlterSystemCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand.ReplaceTableBinding;
@@ -413,6 +415,16 @@ public class Alter {
                     : null;
             Env.getCurrentEnv().getMtmvService().alterTable(oldBaseTableInfo, newBaseTableInfo,
                     currentAlterOps.hasReplaceTableOp(), queryJudgedChange);
+        }
+        boolean renamedTable = currentAlterOps.hasRenameOp()
+                && alterOps.stream().anyMatch(op -> op instanceof RenameTableOp);
+        if (renamedTable) {
+            // Env.renameTable already fenced SQL revisions and sorted-partition entries under lock
+            // and swept obsolete SQL entries after unlock. SimpleAggCache keys by tableId and
+            // guards concurrent renames via boundExpectedTable; only clean up destination-name
+            // MTMV rewrite plans here after MTMV state transitions have run.
+            Env.getCurrentEnv().invalidateMtmvRewriteCaches(
+                    InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), olapTable.getName());
         }
         return needProcessOutsideTableLock;
     }
@@ -930,6 +942,8 @@ public class Alter {
 
     private void modifyViewDef(Database db, View view, String inlineViewDef, Map<String, String> variables,
                                List<Column> newFullSchema, String comment) throws DdlException {
+        FullTableName viewFullName;
+        boolean definitionChanged = !Strings.isNullOrEmpty(inlineViewDef);
         db.writeLockOrDdlException();
         try {
             view.writeLockOrDdlException();
@@ -938,12 +952,17 @@ public class Alter {
                     view.setComment(comment);
                 }
                 // when do alter view modify comment, inlineViewDef and newFullSchema will be empty.
-                if (!Strings.isNullOrEmpty(inlineViewDef)) {
+                if (definitionChanged) {
                     view.setInlineViewDefWithSessionVariables(inlineViewDef, variables);
                     view.setNewFullSchema(newFullSchema);
                 }
                 String viewName = view.getName();
+                viewFullName = new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), viewName);
                 db.unregisterTable(viewName);
+                if (definitionChanged) {
+                    Env.getCurrentEnv().getSqlCacheManager()
+                            .invalidateMetadataVersionsAboutTable(view.getId(), viewFullName);
+                }
                 db.registerTable(view);
                 AlterViewInfo alterViewInfo = new AlterViewInfo(db.getId(), view.getId(),
                         inlineViewDef, newFullSchema, variables, comment);
@@ -951,15 +970,18 @@ public class Alter {
                     Env.getCurrentEnv().getMtmvService().alterView(new BaseTableInfo(view));
                 }
                 Env.getCurrentEnv().getEditLog().logModifyViewDef(alterViewInfo);
-                if (!Strings.isNullOrEmpty(inlineViewDef)) {
-                    Env.getCurrentEnv().onTableChanged(view, Env.QUERY_AND_MTMV_CACHES);
-                }
                 LOG.info("modify view[{}] definition to {}", viewName, inlineViewDef);
             } finally {
                 view.writeUnlock();
             }
         } finally {
             db.writeUnlock();
+        }
+        if (definitionChanged) {
+            // alterView() above already invalidated dependent MTMV rewrite plans under the view and
+            // database locks, so only defer the SQL cache sweep here to avoid discarding fresh plans
+            // produced by an MV refresh after unlock.
+            Env.getCurrentEnv().sweepSqlCacheAboutTable(view.getId(), viewFullName);
         }
     }
 
