@@ -37,6 +37,7 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.EsQuery;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
@@ -187,6 +188,13 @@ class ConstantPropagationTest {
         Expression expr3 = ExpressionUtils.and(new EqualTo(b, new StringLiteral("hello")), new MatchAny(b, new StringLiteral("%ll%")));
         Expression rewrittenExpr3 = rewriteExpression(expr3, true);
         Assertions.assertEquals(expr3, rewrittenExpr3);
+
+        Expression numeric = ExpressionUtils.and(new EqualTo(a, new IntegerLiteral(1)),
+                new EsQuery(a, new StringLiteral("{\"term\":{\"a\":1}}")));
+        Assertions.assertEquals(numeric, rewriteExpression(numeric, true));
+        Expression keyword = ExpressionUtils.and(new EqualTo(b, new StringLiteral("cat")),
+                new EsQuery(b, new StringLiteral("{\"term\":{\"b\":\"cat\"}}")));
+        Assertions.assertEquals(keyword, rewriteExpression(keyword, true));
     }
 
     @Test

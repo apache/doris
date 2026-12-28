@@ -202,8 +202,17 @@ suite("test_es_source_fallback_types", "p2,external") {
                         quickTest("${prefix}_integer_control_${i}", control)
                     }
                     ["not(n <> 1)", "not(n = 1)", "not(not(n <> 1))", "not(n < 1 or n > 2)"].eachWithIndex { predicate, i ->
+                        def nativeTerm = """esquery(b, '{"term":{"b":"hit"}}')"""
                         def query = "select row_id,n from doris_retained_not where ${predicate} " +
-                                "or esquery(b, '{\"term\":{\"b\":\"hit\"}}') order by row_id"
+                                "or ${nativeTerm} order by row_id"
+                        if (!docvalues) {
+                            // The retained numeric NOT is local in source mode, but esquery is remote-only.
+                            test {
+                                sql query
+                                exception "Cannot evaluate esquery locally"
+                            }
+                            query = query.replace(nativeTerm, "b = 'hit'")
+                        }
                         quickTest("${prefix}_retained_not_${i}", query,
                                 "select row_id,n from ${notExpected} where ${predicate} or b = 'hit' order by row_id")
                         quickTest("${prefix}_retained_not_${i}", query)

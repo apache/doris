@@ -69,7 +69,8 @@ suite("test_es_source_review_cases", "p2,external") {
         distributed by hash(row_id) buckets 1 properties("replication_num"="1")"""
     String control = "internal.${context.dbName}.es_source_review_control"
     sql "drop table if exists es_source_review_dates"
-    sql """create table es_source_review_dates (row_id bigint, tag string, basic datetimev2(0))
+    sql """create table es_source_review_dates (row_id bigint, tag string,
+        basic datetimev2(0), epoch datetimev2(0))
         engine=elasticsearch properties("hosts"="${endpoint}", "index"="doris_source_review_cases",
             "nodes_discovery"="false", "enable_docvalue_scan"="false")"""
     String legacyDates = "internal.${context.dbName}.es_source_review_dates"
@@ -116,10 +117,14 @@ suite("test_es_source_review_cases", "p2,external") {
                 quickTest("${tag}_legacy_basic_date",
                     "select row_id,tag,basic from ${legacyDates} order by row_id",
                     "select row_id,tag,cast('2024-01-01' as datetimev2(0)) from ${control} order by row_id")
-                // epoch_millis-only accepts both the string and numeric 2024 as milliseconds, not a year.
+                // A catalog infers BIGINT for epoch_millis alone. Explicit DATETIMEV2 decodes the same values.
+                quickTest("${tag}_epoch_millis",
+                    "select row_id,tag,epoch from doris_source_review_cases order by row_id",
+                    "select row_id,tag,cast(if(row_id = 3, 0, 2024) as bigint) from ${control} order by row_id")
                 quickTest("${tag}_epoch_format",
-                    "select row_id,tag,cast(epoch as date) from doris_source_review_cases order by row_id",
-                    "select row_id,tag,cast('1970-01-01' as date) from ${control} order by row_id")
+                    "select row_id,tag,epoch from ${legacyDates} order by row_id",
+                    "select row_id,tag,cast(if(row_id = 3, '1970-01-01 00:00:00', " +
+                        "'1970-01-01 00:00:02') as datetimev2(0)) from ${control} order by row_id")
             }
         }
     } finally {

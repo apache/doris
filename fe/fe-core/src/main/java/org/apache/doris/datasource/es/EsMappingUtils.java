@@ -30,6 +30,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Collectors;
 
 /**
  * ES mapping parsing and field resolution utilities.
@@ -250,8 +251,10 @@ public final class EsMappingUtils {
                             || "date_nanos".equals(field.path("type").asText())) {
                         // Preserve the mapping's order: basic_date and epoch_millis interpret the
                         // same numeric text differently. Each alias backing keeps its own formats.
-                        dateFormats.put(column, field.path("format")
-                                .asText("strict_date_optional_time||epoch_millis"));
+                        // Match EsUtil's type inference without removing spaces within a date pattern.
+                        String format = field.path("format").asText("strict_date_optional_time||epoch_millis");
+                        dateFormats.put(column, Arrays.stream(format.split("\\|\\|", -1))
+                                .map(String::trim).collect(Collectors.joining("||")));
                     }
                 }
                 if (!dateFormats.isEmpty()) {
