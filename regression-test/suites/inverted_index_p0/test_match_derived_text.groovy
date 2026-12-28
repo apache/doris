@@ -22,25 +22,27 @@ suite("test_match_derived_text", "p0") {
         CREATE TABLE test_match_derived_text (
             id INT,
             a STRING,
-            b STRING,
+            b VARCHAR(20),
             c STRING,
             d STRING,
             e STRING,
             texts ARRAY<STRING>,
+            v VARIANT,
             INDEX idx_a (a) USING INVERTED PROPERTIES("parser"="english"),
             INDEX idx_b (b) USING INVERTED PROPERTIES("parser"="standard"),
             INDEX idx_c (c) USING INVERTED,
             INDEX idx_d (d) USING INVERTED PROPERTIES("parser"="english"),
             INDEX idx_e (e) USING INVERTED PROPERTIES("parser"="english", "lower_case"="false"),
-            INDEX idx_texts (texts) USING INVERTED
+            INDEX idx_texts (texts) USING INVERTED,
+            INDEX idx_v (v) USING INVERTED
         ) DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num"="1")
     """
     sql """INSERT INTO test_match_derived_text VALUES
-        (1, NULL, 'foo.bar', NULL, 'unused', 'FOO', ['foo.bar']),
-        (2, 'foo.bar', 'foo', NULL, 'unused', 'FOO', ['foo']),
-        (3, NULL, 'foo', NULL, 'unused', 'FOO', ['foo'])"""
+        (1, NULL, 'foo.bar', NULL, 'unused', 'FOO', ['foo.bar'], CAST('{"text": "foo.bar"}' AS JSON)),
+        (2, 'foo.bar', 'foo', NULL, 'unused', 'FOO', ['foo'], CAST('{"text": "foo"}' AS JSON)),
+        (3, NULL, 'foo', NULL, 'unused', 'FOO', ['foo'], CAST('{"text": "foo"}' AS JSON))"""
     sql "SYNC"
 
     // The condition reads a, but the matched text is b.
@@ -50,18 +52,39 @@ suite("test_match_derived_text", "p0") {
         FROM (SELECT id, IF(a IS NULL, b, NULL) AS v FROM test_match_derived_text) t"""
     order_qt_case """
         SELECT id, v, v MATCH 'foo', v MATCH 'foo.bar'
-        FROM (SELECT id, CASE WHEN a = 'foo.bar' THEN NULL ELSE b END AS v FROM test_match_derived_text) t"""
+        FROM (SELECT id, CASE WHEN a = 'foo.bar' THEN NULL WHEN d = 'unused' THEN b ELSE 'unused' END AS v
+              FROM test_match_derived_text) t"""
+    // CASE casts the inner IF from VARCHAR to the type of d.
     order_qt_nested """
-        SELECT id, IF(a IS NULL, CASE WHEN c IS NULL THEN CAST(b AS VARCHAR(20)) END, 'foo.bar') MATCH 'foo'
+        SELECT id, CASE WHEN a IS NULL THEN IF(c IS NULL, b, NULL) ELSE d END MATCH 'foo'
         FROM test_match_derived_text"""
     order_qt_array "SELECT id, IF(a IS NULL, texts, NULL) MATCH 'foo' FROM test_match_derived_text"
+
+    // A view keeps the settings of the session that created it. Other settings of the reader change nothing.
+    sql "SET enable_decimal256 = false"
+    sql "DROP VIEW IF EXISTS test_match_derived_text_view"
+    sql """CREATE VIEW test_match_derived_text_view AS
+        SELECT id, CAST((IF(a IS NULL, b, NULL) MATCH 'foo') AS INT) AS m FROM test_match_derived_text"""
+    order_qt_view "SELECT * FROM test_match_derived_text_view"
+    sql "SET enable_decimal256 = true"
+    order_qt_view_other_settings "SELECT * FROM test_match_derived_text_view"
 
     // Other branches keep the first column. NULLIF only compares with c.
     order_qt_nullif """
         SELECT id, IF(a IS NULL, NULLIF('foo bar', c), NULL) MATCH 'foo' FROM test_match_derived_text"""
+    // The array becomes one text, and each path of a VARIANT can have other indexes.
+    order_qt_array_as_text """
+        SELECT id, IF(a IS NULL, CAST(texts AS STRING), NULL) MATCH 'foo' FROM test_match_derived_text"""
+    order_qt_variant """
+        SELECT id, IF(a IS NULL, CAST(v['text'] AS STRING), NULL) MATCH 'foo' FROM test_match_derived_text"""
     // The repeated CONCAT is computed once and has no column of its own, so c decides and not d.
     order_qt_repeated """
         SELECT id, CONCAT(b, ' bar'), CAST((IF(c IS NULL, CONCAT(b, ' bar'), d) MATCH 'foo') AS INT)
+        FROM test_match_derived_text"""
+
+    // The condition is computed once, so its column is unknown and the settings of e still do not apply.
+    order_qt_named_repeated """
+        SELECT id, a IS NULL, CAST((IF(a IS NULL, e, NULL) MATCH 'foo' USING ANALYZER english) AS INT)
         FROM test_match_derived_text"""
 
     // A named analyzer comes from the first column if that column has it. e would not match in lower case.

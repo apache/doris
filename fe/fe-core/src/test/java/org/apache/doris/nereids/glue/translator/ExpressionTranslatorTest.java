@@ -53,6 +53,7 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.MatchAny;
 import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.SearchExpression;
+import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
@@ -69,6 +70,7 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VariantType;
@@ -116,6 +118,11 @@ public class ExpressionTranslatorTest {
         SlotReference array = matchSlot("array_text", org.apache.doris.catalog.ArrayType.create(
                 Type.STRING, true), "none", table, indexes, context);
         SlotReference number = matchSlot("number", Type.INT, null, table, indexes, context);
+        Column variant = new Column("v", Type.VARIANT);
+        SlotReference path = new SlotReference(StatementScopeIdGenerator.newExprId(), "v", StringType.INSTANCE, true,
+                ImmutableList.of(), table, variant, table, variant, List.of("path"));
+        context.addExprIdSlotRefPair(path.getExprId(), new SlotRef(Type.STRING, true));
+        indexes.add(new Index(100, "idx_v", List.of("v"), IndexType.INVERTED, Map.of("parser", "unicode"), ""));
         table.setIndexes(indexes);
         // An expression computed earlier in the plan has no table.
         SlotReference computed = new SlotReference("computed", StringType.INSTANCE, true);
@@ -127,17 +134,22 @@ public class ExpressionTranslatorTest {
         ArrayItemReference item = new ArrayItemReference("x", array);
 
         // Every branch is a text column or a literal, so the first returned column decides.
-        Map<Expression, String> returned = Map.of(
-                english, "english",
-                new If(noEnglish, text, none), "standard",
-                new If(noEnglish, literal, unicode), "unicode",
-                new If(noEnglish, text, unicode), "standard",
-                new If(new IsNull(number), text, none), "standard",
-                new If(noEnglish, array, new NullLiteral(array.getDataType())), "none",
-                new CaseWhen(List.of(new WhenClause(noEnglish, none)), text), "standard",
-                new CaseWhen(number, List.of(new WhenClause(new IntegerLiteral(1), text))), "standard",
-                new If(noEnglish, new CaseWhen(List.of(new WhenClause(new IsNull(unicode), text))), none), "standard",
-                new If(noEnglish, text, english), "english");
+        Map<Expression, String> returned = Map.ofEntries(
+                Map.entry(english, "english"),
+                Map.entry(new If(noEnglish, text, none), "standard"),
+                Map.entry(new If(noEnglish, literal, unicode), "unicode"),
+                Map.entry(new If(noEnglish, text, unicode), "standard"),
+                Map.entry(new If(new IsNull(number), text, none), "standard"),
+                Map.entry(new If(noEnglish, array, new NullLiteral(array.getDataType())), "none"),
+                Map.entry(new CaseWhen(List.of(new WhenClause(noEnglish, none)), text), "standard"),
+                Map.entry(new CaseWhen(number, List.of(new WhenClause(new IntegerLiteral(1), text))), "standard"),
+                Map.entry(new If(noEnglish, new CaseWhen(List.of(new WhenClause(new IsNull(unicode), text))), none),
+                        "standard"),
+                Map.entry(new If(noEnglish, new Cast(new If(new IsNull(unicode), standard, standard),
+                        StringType.INSTANCE), none), "standard"),
+                Map.entry(new SessionVarGuardExpr(new If(noEnglish, text, none), Map.of("enable_decimal256", "true")),
+                        "standard"),
+                Map.entry(new If(noEnglish, text, english), "english"));
         returned.forEach((left, parser) -> Assertions.assertEquals(parser,
                 translateMatch(left, null, context).getInvertedIndexParser(), left.toSql()));
 
@@ -150,6 +162,8 @@ public class ExpressionTranslatorTest {
                 new If(noEnglish, new NullIf(literal, text), none),
                 new If(noEnglish, new Elt(number, text), none),
                 new If(noEnglish, new Cast(number, StringType.INSTANCE), text),
+                new If(noEnglish, new Cast(array, StringType.INSTANCE), none),
+                new If(noEnglish, path, none),
                 new ArrayMap(new Lambda(ImmutableList.of("x"), new If(noEnglish, item.toSlot(), none),
                         ImmutableList.of(item))));
         for (Expression left : kept) {
@@ -175,6 +189,12 @@ public class ExpressionTranslatorTest {
         Assertions.assertFalse(translateMatch(text, "english", context).getInvertedIndexParserLowercase());
         Assertions.assertEquals("standard", translateMatch(left, "standard", context).getInvertedIndexParser());
         Assertions.assertThrows(AnalysisException.class, () -> translateMatch(left, "unicode", context));
+
+        // The condition was computed earlier, so the first column is unknown and the settings of text do not apply.
+        SlotReference computed = new SlotReference("computed", BooleanType.INSTANCE, true);
+        context.addExprIdSlotRefPair(computed.getExprId(), new SlotRef(Type.BOOLEAN, true));
+        Assertions.assertTrue(translateMatch(new If(computed, text, new NullLiteral(StringType.INSTANCE)), "english",
+                context).getInvertedIndexParserLowercase());
     }
 
     private static SlotReference matchSlot(String name, Type type, String parser, OlapTable table,

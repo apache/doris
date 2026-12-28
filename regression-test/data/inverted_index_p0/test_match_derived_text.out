@@ -15,8 +15,8 @@
 3	foo	true	false
 
 -- !nested --
-1	true
-2	true
+1	false
+2	false
 3	true
 
 -- !array --
@@ -24,7 +24,27 @@
 2	\N
 3	true
 
+-- !view --
+1	0
+2	\N
+3	1
+
+-- !view_other_settings --
+1	0
+2	\N
+3	1
+
 -- !nullif --
+1	true
+2	\N
+3	true
+
+-- !array_as_text --
+1	true
+2	\N
+3	true
+
+-- !variant --
 1	true
 2	\N
 3	true
@@ -33,6 +53,11 @@
 1	foo.bar bar	0
 2	foo bar	0
 3	foo bar	0
+
+-- !named_repeated --
+1	true	1
+2	false	\N
+3	true	1
 
 -- !named --
 1	true	false

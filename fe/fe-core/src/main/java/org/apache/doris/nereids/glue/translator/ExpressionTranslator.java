@@ -247,6 +247,12 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
      * Return false when a branch is not a text column of a table or a literal.
      */
     private boolean collectBranchColumns(Expression expression, List<SlotReference> columns) {
+        // These wrappers do not change the text. A cast from another type, such as an array, computes a new text.
+        while (expression instanceof SessionVarGuardExpr || (expression instanceof Cast
+                && expression.getDataType().isStringLikeType()
+                && expression.child(0).getDataType().isStringLikeType())) {
+            expression = expression.child(0);
+        }
         if (expression instanceof If) {
             return collectBranchColumns(expression.child(1), columns)
                     && collectBranchColumns(expression.child(2), columns);
@@ -257,9 +263,6 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                             .allMatch(clause -> collectBranchColumns(clause.getResult(), columns))
                     && caseWhen.getDefaultValue().map(value -> collectBranchColumns(value, columns)).orElse(true);
         }
-        while (expression instanceof Cast && expression.getDataType().isStringLikeType()) {
-            expression = expression.child(0);
-        }
         if (expression instanceof SlotReference) {
             SlotReference slot = (SlotReference) expression;
             columns.add(slot);
@@ -269,12 +272,13 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         return expression instanceof Literal;
     }
 
+    /** VARIANT is not included, because each of its paths can have other indexes. */
     private static boolean isTextColumn(Column column) {
         Type type = column.getType();
         if (type.isArrayType()) {
             type = ((ArrayType) type).getItemType();
         }
-        return type.isStringType() || type.isVariantType();
+        return type.isStringType();
     }
 
     /** Choose the column whose index decides how MATCH splits text. */
@@ -285,7 +289,8 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                         .map(SlotReference.class::cast)
                         .orElseThrow(() -> new AnalysisException(
                                     "No SlotReference found in Match, SQL is " + match.toSql()));
-        if (analyzer != null && hasAnalyzer(first, analyzer)) {
+        // Without a table, it is unknown whether the first column has the named analyzer.
+        if (analyzer != null && (getOlapTableDirectly(first) == null || hasAnalyzer(first, analyzer))) {
             return first;
         }
         // The first column may only be read by a condition. Use a column that the branches return.
