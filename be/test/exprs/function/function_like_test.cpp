@@ -168,6 +168,41 @@ void check_constant_pattern_batch(const std::vector<std::string>& values,
     }
 }
 
+TEST(FunctionLikeTest, clone_shares_compiled_like_database) {
+    TQueryOptions options;
+    RuntimeState runtime(options, TQueryGlobals {});
+    auto type = std::make_shared<DataTypeString>();
+    auto context = FunctionContext::create_context(&runtime, std::make_shared<DataTypeUInt8>(),
+                                                   {type, type});
+    const std::string pattern = "%special%requests%";
+    auto data = ColumnString::create();
+    data->insert_data(pattern.data(), pattern.size());
+    context->set_constant_cols({nullptr, std::make_shared<ConstantExprResult>(
+                                                 ColumnConst::create(std::move(data), 1))});
+    FunctionLike function;
+    ASSERT_TRUE(function.open(context.get(), FunctionContext::THREAD_LOCAL).ok());
+    auto* state =
+            static_cast<LikeState*>(context->get_function_state(FunctionContext::THREAD_LOCAL));
+    auto& source = state->search_state;
+    ASSERT_NE(source.hs_database, nullptr);
+    LikeSearchState copy;
+    ASSERT_TRUE(source.clone(copy).ok());
+    ASSERT_EQ(source.hs_database.get(), copy.hs_database.get());
+    ASSERT_NE(source.hs_scratch, nullptr);
+    ASSERT_NE(copy.hs_scratch, nullptr);
+    EXPECT_NE(source.hs_scratch.get(), copy.hs_scratch.get());
+    for (auto* search : {&source, &copy}) {
+        for (const auto& [value, expected] :
+             {std::pair {std::string("special delivery requests"), 1},
+              std::pair {std::string("requests before special"), 0}}) {
+            unsigned char match = 0;
+            ASSERT_TRUE(state->scalar_function(search, StringRef(value), StringRef(pattern), &match)
+                                .ok());
+            EXPECT_EQ(expected, match);
+        }
+    }
+}
+
 TEST(FunctionLikeTest, constant_like_compiled_per_fragment) {
     TQueryOptions options;
     RuntimeState runtime(options, TQueryGlobals {});

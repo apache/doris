@@ -232,6 +232,8 @@ struct LikeSearchState {
 
     LikeSearchState() = default;
 
+    Status init_from_database(const std::shared_ptr<hs_database_t>& database);
+
     Status clone(LikeSearchState& cloned) const;
 
     void set_search_string(const std::string& search_string_arg) {

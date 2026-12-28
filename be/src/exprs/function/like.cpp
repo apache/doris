@@ -193,31 +193,36 @@ struct VectorEndsWithSearchState : public VectorPatternSearchState {
     }
 };
 
+Status LikeSearchState::init_from_database(const std::shared_ptr<hs_database_t>& database) {
+    hs_scratch_t* scratch = nullptr;
+    if (hs_alloc_scratch(database.get(), &scratch) != HS_SUCCESS) {
+        return Status::RuntimeError<false>("hs_alloc_scratch allocate scratch space error");
+    }
+    hs_scratch.reset(scratch);
+    hs_database = database;
+    return Status::OK();
+}
+
 Status LikeSearchState::clone(LikeSearchState& cloned) const {
     cloned.set_search_string(search_string);
     cloned.enable_hyperscan_fallback = enable_hyperscan_fallback;
     cloned.enable_extended_regex = enable_extended_regex;
 
+    if (hs_database) {
+        return cloned.init_from_database(hs_database);
+    }
+
     std::string re_pattern;
     FunctionLike::convert_like_pattern(this, pattern_str, &re_pattern);
-    if (hs_database) { // use hyperscan
-        hs_database_t* database = nullptr;
-        hs_scratch_t* scratch = nullptr;
-        RETURN_IF_ERROR(FunctionLike::hs_prepare(nullptr, re_pattern.c_str(), &database, &scratch));
+    cloned.hs_database.reset();
+    cloned.hs_scratch.reset();
 
-        cloned.hs_scratch.reset(scratch);
-        cloned.hs_database.reset(database, hs_free_database);
-    } else { // fallback to re2
-        cloned.hs_database.reset();
-        cloned.hs_scratch.reset();
-
-        RE2::Options opts;
-        opts.set_never_nl(false);
-        opts.set_dot_nl(true);
-        cloned.regex = std::make_unique<RE2>(re_pattern, opts);
-        if (!cloned.regex->ok()) {
-            return Status::InternalError("Invalid regex expression: {}", re_pattern);
-        }
+    RE2::Options opts;
+    opts.set_never_nl(false);
+    opts.set_dot_nl(true);
+    cloned.regex = std::make_unique<RE2>(re_pattern, opts);
+    if (!cloned.regex->ok()) {
+        return Status::InternalError("Invalid regex expression: {}", re_pattern);
     }
 
     return Status::OK();
@@ -971,6 +976,31 @@ Status FunctionLike::construct_like_const_state(FunctionContext* context, const 
         state->function = constant_substring_fn;
         state->scalar_function = constant_substring_fn_scalar;
     } else {
+        state->function = constant_regex_fn;
+        state->scalar_function = constant_regex_fn_scalar;
+
+        // LIKE clones share immutable constant columns. JSON_SEARCH disables Hyperscan.
+        struct CompiledLike {
+            ColumnPtr pattern;
+            std::optional<char> escape;
+            std::shared_ptr<hs_database_t> database;
+        };
+        const auto escape =
+                state->has_custom_escape ? std::optional(state->escape_char) : std::nullopt;
+        const auto* pattern_arg = try_hyperscan ? context->get_constant_col(1) : nullptr;
+        Status hs_status;
+        if (try_hyperscan) {
+            auto* compiled = static_cast<const CompiledLike*>(
+                    context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
+            if (compiled && compiled->pattern.get() == pattern_arg->column_ptr().get() &&
+                compiled->escape == escape) {
+                hs_status = state->search_state.init_from_database(compiled->database);
+                if (hs_status.ok() || !state->search_state.enable_hyperscan_fallback) {
+                    return hs_status;
+                }
+            }
+        }
+
         std::string re_pattern;
         convert_like_pattern(&state->search_state, pattern_str, &re_pattern);
         if (VLOG_DEBUG_IS_ON) {
@@ -979,40 +1009,17 @@ Status FunctionLike::construct_like_const_state(FunctionContext* context, const 
                        << ", size: " << re_pattern.size();
         }
 
-        Status hs_status;
-        if (try_hyperscan) {
-            // LIKE clones share immutable constant columns. Use their identity
-            // to avoid retaining an extra converted pattern. JSON_SEARCH disables Hyperscan.
-            struct CompiledLike {
-                ColumnPtr pattern;
-                std::optional<char> escape;
-                std::shared_ptr<hs_database_t> database;
-            };
-            const auto& column = context->get_constant_col(1)->column_ptr();
-            const auto escape =
-                    state->has_custom_escape ? std::optional(state->escape_char) : std::nullopt;
-            auto* compiled = static_cast<const CompiledLike*>(
-                    context->get_function_state(FunctionContext::FRAGMENT_LOCAL));
+        if (try_hyperscan && hs_status.ok()) {
+            hs_database_t* database = nullptr;
             hs_scratch_t* scratch = nullptr;
-            if (compiled && compiled->pattern.get() == column.get() && compiled->escape == escape) {
-                if (hs_alloc_scratch(compiled->database.get(), &scratch) == HS_SUCCESS) {
-                    state->search_state.hs_database = compiled->database;
-                    state->search_state.hs_scratch.reset(scratch);
-                } else {
-                    hs_status = Status::RuntimeError<false>(
-                            "hs_alloc_scratch allocate scratch space error");
-                }
-            } else {
-                hs_database_t* database = nullptr;
-                hs_status = hs_prepare(context, re_pattern.c_str(), &database, &scratch);
-                if (hs_status.ok()) {
-                    state->search_state.hs_scratch.reset(scratch);
-                    state->search_state.hs_database.reset(database, hs_free_database);
-                    context->set_function_state(
-                            FunctionContext::FRAGMENT_LOCAL,
-                            std::make_shared<CompiledLike>(column, escape,
-                                                           state->search_state.hs_database));
-                }
+            hs_status = hs_prepare(context, re_pattern.c_str(), &database, &scratch);
+            if (hs_status.ok()) {
+                state->search_state.hs_scratch.reset(scratch);
+                state->search_state.hs_database.reset(database, hs_free_database);
+                context->set_function_state(
+                        FunctionContext::FRAGMENT_LOCAL,
+                        std::make_shared<CompiledLike>(pattern_arg->column_ptr(), escape,
+                                                       state->search_state.hs_database));
             }
         }
         if (!try_hyperscan || !hs_status.ok()) {
@@ -1033,9 +1040,6 @@ Status FunctionLike::construct_like_const_state(FunctionContext* context, const 
                                              pattern_str);
             }
         }
-
-        state->function = constant_regex_fn;
-        state->scalar_function = constant_regex_fn_scalar;
     }
     return Status::OK();
 }
