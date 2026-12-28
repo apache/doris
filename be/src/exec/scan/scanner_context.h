@@ -113,6 +113,9 @@ public:
     bool is_first_schedule = true;
     // Written by the worker, then read after completion under the context's transfer lock.
     bool resource_wait = false;
+    // Adaptive ThreadPool only. Owned by the context under its transfer lock, from admission
+    // until the operator takes the result. Zero on the TaskExecutor path.
+    int64_t charged_bytes = 0;
     // Use weak_ptr to avoid circular references and potential memory leaks with SplitRunner.
     // ScannerContext only needs to observe the lifetime of SplitRunner without owning it.
     // When SplitRunner is destroyed, split_runner.lock() will return nullptr, ensuring safe access.
@@ -265,6 +268,13 @@ public:
     // last available concurrency slot.
     std::mutex& transfer_lock() { return _transfer_lock; }
 
+    // Only a context with an outstanding adaptive attempt or result can defer submission
+    // and rely on operator consumption to retry.
+    bool has_adaptive_scan_charge(const std::unique_lock<std::mutex>& transfer_lock) const {
+        DORIS_CHECK(transfer_lock.owns_lock());
+        return _charged_scan_bytes > 0;
+    }
+
     // One Context submission represents many pending scanners in the ThreadPool scheduler.
     // Keeping this separate from scanner execution prevents duplicate runnables from accumulating.
     bool is_context_queued(const std::unique_lock<std::mutex>& transfer_lock) const;
@@ -283,9 +293,8 @@ public:
 
     // Return whether a Context worker can currently admit one pending scanner. This check has no
     // side effects, so the scheduler can avoid submitting a runnable that would immediately exit.
-    // It always admits one scanner when nothing is progressing so the operator can be woken, and it
-    // holds the Context at max(1, _min_scan_concurrency) while the scheduler pool has no slack,
-    // like _get_margin() on the TaskExecutor path. The caller must hold _transfer_lock.
+    // A context with no outstanding work admits one scanner to wake the operator. Adaptive
+    // workers recheck the shared byte budget at pickup. The caller must hold _transfer_lock.
     bool can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const;
 
     // Atomically check whether this context can start another scan task, move one task from
@@ -382,14 +391,17 @@ protected:
 
     std::atomic<int64_t> _block_memory_usage = 0;
 
+    // Includes charges of tasks which may never publish after cancellation. Protected by
+    // _transfer_lock, except during destruction when the last worker has already left.
+    int64_t _charged_scan_bytes = 0;
+    void _resize_scan_charge(ScanTask& task, int64_t bytes);
+
     // adaptive scan concurrency related
 
     ScannerScheduler* _scanner_scheduler = nullptr;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency_of_scan_scheduler = 0;
-    // The overall target of our system is to make full utilization of the resources.
-    // At the same time, we dont want too many tasks are queued by scheduler, that is not necessary.
-    // Each scan operator can submit _max_scan_concurrency scanner to scheduelr if scheduler has enough resource.
-    // So that for a single query, we can make sure it could make full utilization of the resource.
+    // For adaptive ThreadPool scans this is the physical limit (available scanners,
+    // serial execution and column readers). The shared byte budget controls growth below it.
     int32_t _max_scan_concurrency = 0;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency = 1;
 
