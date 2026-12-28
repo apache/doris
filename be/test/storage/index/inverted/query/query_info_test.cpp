@@ -42,6 +42,12 @@ TEST(InvertedIndexQueryInfoTest, TokensKeyDistinguishesTermBoundaries) {
     EXPECT_NE(tokens_key({{"a1", 1}}), tokens_key({{"a", 11}}));
     // A term that looks like an encoded one.
     EXPECT_NE(tokens_key({{"a1 1:b", 2}}), tokens_key({{"a", 1}, {"b", 2}}));
+    // Without the space, position 2 and length 11 would read as position 21 and length 1.
+    EXPECT_NE(tokens_key({{"a", 2}, {"b225:cdefg2", 3}}),
+              tokens_key({{"a", 21}, {"b", 22}, {"cdefg", 23}}));
+    // Without the colon, length 1 and term "1" would read as length 11.
+    EXPECT_NE(tokens_key({{"1", 1}, {"abcdefg1 1z", 2}}),
+              tokens_key({{"1 11abcdefg", 1}, {"z", 2}}));
     EXPECT_NE(tokens_key({{"", 1}}), tokens_key({}));
 }
 
