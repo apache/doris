@@ -26,6 +26,7 @@ import io.delta.kernel.engine.Engine;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
@@ -45,7 +46,8 @@ final class DeltaRestoreAction {
         try {
             var properties = runtime.properties;
             String path = runtime.resolver.writableTablePath(table);
-            Engine engine = runtime.writeStorage(table.reference()).engine();
+            var storage = runtime.writeStorage(table.reference());
+            Engine engine = storage.engine();
             var destination = new DeltaKernelCompat.AlterTarget(engine, path, table.getTableId(), () -> {
                 runtime.resolver.writableTablePath(table);
                 return table.loadLatest(runtime, engine);
@@ -64,24 +66,29 @@ final class DeltaRestoreAction {
 
             Set<String> paths = new HashSet<>();
             plan.additions().forEach(file -> DeltaKernelCompat.collectRestorePaths(path, file, paths));
-            checkFiles(runtime, engine, paths);
-            Throwable failure = null;
-            try {
-                if (DeltaKernelCompat.commitRestore(destination, plan)) {
-                    runtime.resolver.afterRestore(engine, table, latest);
-                }
-            } catch (IOException | RuntimeException | Error problem) {
-                failure = problem;
-                throw problem;
-            } finally {
-                // A failed invalidation must not hide an uncertain commit (SQLSTATE 08007).
+            try (var guard = DeltaMaintenanceGuard.acquire(storage.io(), path, "RESTORE", latest.getVersion())) {
+                checkFiles(runtime, engine, paths);
+                Throwable failure = null;
                 try {
-                    invalidate.run();
-                } catch (RuntimeException cacheFailure) {
-                    if (failure == null) {
-                        throw cacheFailure;
+                    if (DeltaKernelCompat.commitRestore(destination, plan)) {
+                        runtime.resolver.afterRestore(engine, table, latest);
                     }
-                    failure.addSuppressed(cacheFailure);
+                } catch (IOException | RuntimeException | Error problem) {
+                    failure = problem;
+                    if (problem.getCause() instanceof SQLException sql && "08007".equals(sql.getSQLState())) {
+                        guard.retainForRecovery();
+                    }
+                    throw problem;
+                } finally {
+                    // A failed invalidation must not hide an uncertain commit (SQLSTATE 08007).
+                    try {
+                        invalidate.run();
+                    } catch (RuntimeException cacheFailure) {
+                        if (failure == null) {
+                            throw cacheFailure;
+                        }
+                        failure.addSuppressed(cacheFailure);
+                    }
                 }
             }
             return plan.result();

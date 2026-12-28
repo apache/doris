@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.google.common.util.concurrent.Uninterruptibles;
 import io.delta.kernel.Snapshot;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.types.LongType;
@@ -152,10 +153,19 @@ final class DeltaVacuumAction {
                 return new ConnectorProcedureResult(DRY_RUN_COLUMNS, rows);
             }
 
-            DeletionTotals deleted = deleteCandidates(runtime, fs, sortedCandidates);
-            long deletedDirs = deleteEmptyDirectories(fs, discovery.candidateDirs(),
-                    protectedPaths.protectedDirs(), discovery.nonEmptyDirs());
-            persistLastVacuumInfo(fs, qualifiedRoot, refs.latestVersionOutsideRetention());
+            DeletionTotals deleted;
+            long deletedDirs;
+            try (var guard = DeltaMaintenanceGuard.acquire(io, tablePath, "VACUUM", latest.getVersion())) {
+                // Discovery runs outside the guard. A RESTORE may have committed since it began.
+                if (table.loadLatest(runtime, engine).getVersion() != latest.getVersion()) {
+                    throw new DorisConnectorException("Delta table changed during VACUUM planning for "
+                            + tablePath + ". Retry the statement");
+                }
+                deleted = deleteCandidates(runtime, fs, sortedCandidates);
+                deletedDirs = deleteEmptyDirectories(fs, discovery.candidateDirs(),
+                        protectedPaths.protectedDirs(), discovery.nonEmptyDirs());
+                persistLastVacuumInfo(fs, qualifiedRoot, refs.latestVersionOutsideRetention());
+            }
 
             return new ConnectorProcedureResult(EXECUTE_COLUMNS, List.of(List.of(
                     qualifiedRoot.toString(),
@@ -484,7 +494,11 @@ final class DeltaVacuumAction {
             }
             throw new IOException("Delta VACUUM file deletion failed: " + e.getCause().getMessage(), e.getCause());
         } finally {
-            pool.shutdownNow();
+            // Stop assigning work on failure or cancellation. A delete already submitted to
+            // storage must finish before RESTORE can revalidate files and publish its snapshot.
+            next.set(candidates.size());
+            pool.shutdown();
+            Uninterruptibles.awaitTerminationUninterruptibly(pool);
         }
     }
 
