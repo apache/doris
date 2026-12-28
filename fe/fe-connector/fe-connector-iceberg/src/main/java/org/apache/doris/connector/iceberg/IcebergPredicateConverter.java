@@ -433,9 +433,10 @@ public class IcebergPredicateConverter {
         Type type = field.type();
         String colName = field.name();
         // Iceberg 1.12 identity projection rebuilds sets from raw Longs and binds them as micros.
-        // Equality keeps the nanos literal. Older specs can still own files after partition evolution.
+        // Equality preserves nanos. Scans see a fixed spec history, but a write can reuse its
+        // filter after a refresh introduces an identity spec, even if it is no longer current.
         if (type.typeId() == TypeID.TIMESTAMP_NANO && !values.isEmpty()
-                && (table == null || table.specs().values().stream()
+                && (mode != Mode.SCAN || table == null || table.specs().values().stream()
                         .anyMatch(spec -> spec.identitySourceIds().contains(field.fieldId())))) {
             Expression matches = nanosIn(colName, values, 0, values.size());
             return negated ? Expressions.not(matches) : matches;

@@ -115,6 +115,40 @@ public class IcebergTimestampNsTest {
         Assertions.assertEquals(Expression.Operation.IN, dayScan.convert(in).get(0).op());
     }
 
+    @Test
+    public void writeFiltersSurviveIdentityAddedAfterPlanning() throws Exception {
+        Schema schema = new Schema(Types.NestedField.optional(1, "ts", Types.TimestampNanoType.withoutZone()));
+        InMemoryCatalog catalog = new InMemoryCatalog();
+        catalog.initialize("test", Collections.emptyMap());
+        catalog.createNamespace(Namespace.of("db"));
+        Table table = catalog.createTable(TableIdentifier.of("db", "evolved"), schema, PartitionSpec.unpartitioned(),
+                Collections.singletonMap("format-version", "3"));
+        ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
+        ConnectorIn in = new ConnectorIn(new ConnectorColumnRef("ts", type), List.of(
+                new ConnectorLiteral(type, "1970-01-01 00:00:00.000000001"),
+                new ConnectorLiteral(type, "1970-01-01 00:00:00.000000002")), false);
+        List<Expression> conflict = IcebergPredicateConverter.forTable(table, table.schema(), ZoneOffset.UTC,
+                IcebergPredicateConverter.Mode.CONFLICT).convert(in);
+        List<Expression> rewrite = IcebergPredicateConverter.forTable(table, table.schema(), ZoneOffset.UTC,
+                IcebergPredicateConverter.Mode.REWRITE).convert(in);
+
+        // A commit retry can see files that use a spec absent when the filter was built.
+        table.updateSpec().addField("ts").commit();
+        PartitionSpec spec = table.spec();
+        AppendFiles append = table.newAppend();
+        for (long nanos : List.of(1L, 1000L)) {
+            PartitionData partition = new PartitionData(spec.partitionType());
+            partition.set(0, nanos);
+            append.appendFile(DataFiles.builder(spec).withPath("memory://data/" + nanos + ".parquet")
+                    .withPartition(partition).withFileSizeInBytes(100).withRecordCount(1).build());
+        }
+        append.commit();
+        table.updateSpec().removeField("ts").commit();
+        Assertions.assertAll(
+                () -> Assertions.assertEquals(List.of(1L), plannedNanos(table, conflict)),
+                () -> Assertions.assertEquals(List.of(1L), plannedNanos(table, rewrite)));
+    }
+
     private static List<Long> plannedNanos(Table table, List<Expression> filters) throws Exception {
         Assertions.assertEquals(1, filters.size());
         List<Long> result = new ArrayList<>();
