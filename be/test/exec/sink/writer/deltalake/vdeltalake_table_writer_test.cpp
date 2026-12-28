@@ -675,7 +675,7 @@ TEST_F(VDeltaLakeTableWriterTest, ShreddedVariantLayoutBelongsToEachRolledFile) 
         const auto* schema = reader->metadata()->schema();
         ASSERT_EQ(schema->num_columns(), 6);
         const auto* node = schema->Column(0)->schema_node()->parent();
-        EXPECT_TRUE(node->logical_type()->is_variant());
+        EXPECT_TRUE(node->logical_type()->is_none());
         for (int index : {3, 5}) {
             const auto* member = schema->Column(index)->schema_node()->parent();
             EXPECT_TRUE(member->is_required());
@@ -735,8 +735,9 @@ TEST_F(VDeltaLakeTableWriterTest, ExcessPartitionAbortsRolledAndOpenFilesAcrossB
     }
 }
 
-TEST_F(VDeltaLakeTableWriterTest, AppendCannotConsumePositionDeleteInput) {
-    for (auto mode : {TDeltaLakeWriteMode::DELETE_DV, TDeltaLakeWriteMode::DELETE_COW}) {
+TEST_F(VDeltaLakeTableWriterTest, AppendCannotConsumeRowLevelInput) {
+    for (auto mode : {TDeltaLakeWriteMode::DELETE_DV, TDeltaLakeWriteMode::DELETE_COW,
+                      TDeltaLakeWriteMode::MERGE_DV, TDeltaLakeWriteMode::MERGE_COW}) {
         auto target = sink(false);
         target.deltalake_table_sink.__set_write_mode(mode);
         VDeltaLakeTableWriter writer(target, exprs);

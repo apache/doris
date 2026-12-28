@@ -169,7 +169,12 @@ public class CommitDataSerializerTest {
                         .setDvUuidEncoded("abc123").setDvOffset(37).setDvSizeInBytes(100)
                         .setDvCardinality(7).setAffectedRows(2).setSourceNumRecords(12),
                 new TDeltaLakeCommitData().setEntryType(TDeltaLakeCommitEntryType.ADD_CDC_FILE)
-                        .setFilePath("_change_data/cdc.parquet").setRowCount(3));
+                        .setFilePath("_change_data/cdc.parquet").setRowCount(3),
+                new TDeltaLakeCommitData().setEntryType(TDeltaLakeCommitEntryType.REMOVE_WHOLE_FILE)
+                        .setReferencedDataFilePath("tracked.parquet").setSourceNumRecords(1L << 35)
+                        .setAffectedRows((1L << 34) + 1).setUpdatedRows(1L << 34),
+                new TDeltaLakeCommitData().setEntryType(TDeltaLakeCommitEntryType.ADD_DATA_FILE)
+                        .setFilePath("part=new/insert.parquet").setRowCount(7).setUpdatedRows(0));
         report.setDeltalakeCommitDatas(input);
         Assertions.assertTrue(CommitDataSerializer.hasCommitData(report));
         List<byte[]> payloads = new ArrayList<>();

@@ -28,7 +28,6 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
-import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
@@ -48,7 +47,7 @@ import java.util.Optional;
 import java.util.stream.Collectors;
 
 /**
- * Merge-plan synthesizer for UPDATE on Iceberg tables, invoked via
+ * Merge-plan synthesizer for UPDATE on position-based tables, invoked via
  * PositionDeleteRowLevelDmlTransform.synthesize. The legacy Command execution half
  * was removed as dead code.
  *
@@ -56,7 +55,7 @@ import java.util.stream.Collectors;
  *   1. Scan rows matching WHERE condition with row_id injected
  *   2. Project operation + row_id + updated columns
  *   3. Merge sink writes position deletes and new data files
- *   4. RowDelta commits delete + insert atomically
+ *   4. The connector commits both images atomically
  */
 public class ExternalRowLevelUpdatePlanBuilder {
 
@@ -86,11 +85,17 @@ public class ExternalRowLevelUpdatePlanBuilder {
         for (EqualTo equalTo : assignments) {
             List<String> colNameParts = ((UnboundSlot) equalTo.left()).getNameParts();
             UpdateCommand.checkAssignmentColumn(ctx, colNameParts, this.nameParts, this.tableAlias);
-            colNameToExpression.put(colNameParts.get(colNameParts.size() - 1), equalTo.right());
+            String name = colNameParts.get(colNameParts.size() - 1);
+            if (colNameToExpression.put(name, equalTo.right()) != null) {
+                throw new AnalysisException("Duplicate UPDATE assignment for column: " + name);
+            }
         }
         List<NamedExpression> updateColumns = buildUpdateSelectItems(colNameToExpression, columns, tableName);
         LogicalPlan planWithRowId = RowLevelDmlRowIdUtils.injectRowIdColumn(logicalQuery);
-        NamedExpression rowIdColumn = getRowIdColumnExpr(planWithRowId);
+        // A self-join in UPDATE ... FROM exposes a locator on both relations.
+        List<String> qualifier = tableAlias == null ? nameParts : ImmutableList.of(tableAlias);
+        NamedExpression rowIdColumn = new UnboundSlot(ImmutableList.<String>builder()
+                .addAll(qualifier).add(Column.ICEBERG_ROWID_COL).build());
         NamedExpression operationColumn = new UnboundAlias(
                 new TinyIntLiteral(MergeOperation.UPDATE_OPERATION_NUMBER),
                 MergeOperation.OPERATION_COLUMN);
@@ -107,25 +112,28 @@ public class ExternalRowLevelUpdatePlanBuilder {
     }
 
     // package-visible: the generic RowLevelDmlCommand shell delegates synthesis here.
-    LogicalPlan buildMergePlan(ConnectContext ctx, LogicalPlan logicalQuery,
-                                       List<EqualTo> assignments, ExternalTable icebergTable) {
+    LogicalPlan buildMergePlan(ConnectContext ctx, ExternalTable target, Optional<LogicalPlan> cte) {
         String tableName = tableAlias != null
                 ? tableAlias
-                : Util.getTempTableDisplayName(icebergTable.getName());
-        List<Column> writeColumns = ConnectorWriteSchemaUtils.pinAndGet(ctx, icebergTable);
+                : Util.getTempTableDisplayName(target.getName());
+        List<Column> writeColumns = ConnectorWriteSchemaUtils.pinAndGet(ctx, target);
         // pinAndGet records the identity paired with these request-scoped columns. Capture the sink snapshot
         // afterwards so a cached identity can never fence output bound from a newer connector generation.
-        PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema =
-                ((PluginDrivenExternalTable) icebergTable).getWriteSchemaSnapshot();
+        PluginDrivenExternalTable table = (PluginDrivenExternalTable) target;
+        PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema = table.getWriteSchemaSnapshot();
         List<EqualTo> resolvedAssignments = assignments.stream()
                 .map(assignment -> (EqualTo) assignment.withChildren(ImmutableList.of(
                         assignment.left(),
                         ConnectorWriteSchemaUtils.resolveDefaultReferences(
-                                assignment.right(), writeColumns, icebergTable,
+                                assignment.right(), writeColumns, target,
                                 ctx, nameParts, tableAlias))))
                 .collect(Collectors.toList());
         LogicalPlan queryPlan = buildMergeProjectPlan(
                 ctx, logicalQuery, resolvedAssignments, writeColumns, tableName);
+        if (cte.isPresent()) {
+            // SET subqueries must see the same WITH definitions as FROM and WHERE.
+            queryPlan = (LogicalPlan) cte.get().withChildren(queryPlan);
+        }
 
         List<NamedExpression> outputExprs;
         if (!RowLevelDmlRowIdUtils.hasUnboundPlan(queryPlan)) {
@@ -139,8 +147,8 @@ public class ExternalRowLevelUpdatePlanBuilder {
         }
 
         return new LogicalExternalRowLevelMergeSink<>(
-                (ExternalDatabase) icebergTable.getDatabase(),
-                icebergTable,
+                (ExternalDatabase) target.getDatabase(),
+                target,
                 writeSchema.getWriteMetadataIdentity(),
                 writeColumns,
                 outputExprs,
@@ -149,16 +157,6 @@ public class ExternalRowLevelUpdatePlanBuilder {
                 Optional.empty(),
                 Optional.empty(),
                 queryPlan);
-    }
-
-    private NamedExpression getRowIdColumnExpr(LogicalPlan planWithRowId) {
-        if (!RowLevelDmlRowIdUtils.hasUnboundPlan(planWithRowId)) {
-            Optional<Slot> rowIdSlot = RowLevelDmlRowIdUtils.findRowIdSlot(planWithRowId.getOutput());
-            if (rowIdSlot.isPresent()) {
-                return (NamedExpression) rowIdSlot.get();
-            }
-        }
-        return new UnboundSlot(Column.ICEBERG_ROWID_COL);
     }
 
     @VisibleForTesting

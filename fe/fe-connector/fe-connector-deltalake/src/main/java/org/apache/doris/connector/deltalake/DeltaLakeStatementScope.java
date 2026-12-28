@@ -22,6 +22,7 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
 import io.delta.kernel.Snapshot;
@@ -114,17 +115,17 @@ final class DeltaLakeStatementScope {
     private record DeleteTarget(ReadTable table, DeltaLakeDeleteScan scan) {
     }
 
-    static DeltaLakeDeleteScan beginDelete(ConnectorSession session, DeltaLakeTableHandle handle,
-            DeltaLakeRuntime runtime, Snapshot base) {
+    static DeltaLakeDeleteScan beginRowChange(ConnectorSession session, DeltaLakeTableHandle handle,
+            DeltaLakeRuntime runtime, Snapshot base, WriteOperation operation) {
         if (session == null || session.getStatementScope() == ConnectorStatementScope.NONE) {
-            throw new DorisConnectorException("Delta DELETE requires a statement scope");
+            throw new DorisConnectorException("Delta " + operation + " requires a statement scope");
         }
         // Unlike the split-planning memo, this survives endPlanning until planWrite binds the transaction.
         ReadTable table = new ReadTable(memo(session).location(session, handle, runtime), handle.getTableId());
         DeleteTarget target = session.getStatementScope().computeIfAbsent(DELETE_NAMESPACE + ":" + session.getQueryId(),
-                () -> new DeleteTarget(table, new DeltaLakeDeleteScan(session, handle, base)));
-        if (!target.table().equals(table)) {
-            throw new DorisConnectorException("Delta DELETE target changed during planning");
+                () -> new DeleteTarget(table, new DeltaLakeDeleteScan(session, handle, base, operation)));
+        if (!target.table().equals(table) || target.scan().operation() != operation) {
+            throw new DorisConnectorException("Delta row change target or operation changed during planning");
         }
         target.scan().verify(session, handle, base.getVersion());
         return target.scan();

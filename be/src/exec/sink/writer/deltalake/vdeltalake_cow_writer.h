@@ -47,10 +47,12 @@ struct VDeltaLakeCowWriter {
 
     struct Rows {
         int64_t survivors;
-        // With CDC, exclude only prior deletions and route the new hits to the change file.
-        // Without CDC, exclude both sets in the reader.
+        // A survivor scan skips old deletes. Without CDC it also skips the new changes.
         std::shared_ptr<DeletionVector> excluded;
+        // CDC-only reads select just these positions. A combined scan splits them out
+        // of the live rows. The update subset is borrowed for this synchronous call.
         std::shared_ptr<DeletionVector> changes;
+        const DeletionVector& preimages;
     };
 
     Status rewrite(const TDeltaLakeDeleteTargetFile& source, const Rows& rows);

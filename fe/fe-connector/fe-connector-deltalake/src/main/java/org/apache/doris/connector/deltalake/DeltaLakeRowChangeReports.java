@@ -18,6 +18,7 @@
 package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeCommitEntryType;
 import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
@@ -32,12 +33,13 @@ import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.UUID;
 
 /** One logical change per source file, one cleanup owner per physical output. Guarded by the transaction. */
-final class DeltaLakeDeleteReports {
+final class DeltaLakeRowChangeReports {
     private static final long MAX_FRAME_BYTES = 1L << 30;
     private static final ObjectMapper JSON = new ObjectMapper()
             .enable(DeserializationFeature.USE_BIG_DECIMAL_FOR_FLOATS);
@@ -45,35 +47,82 @@ final class DeltaLakeDeleteReports {
     private final String queryId;
     private final Map<String, TDeltaLakeDeleteTargetFile> candidates;
     private final int prefixLength;
-    private final DeltaLakeWriteSchema rewrite;
+    private final DeltaLakeWriteSchema schema;
     private final boolean cdf;
+    private final WriteOperation operation;
+    private final boolean writeVectors;
     private final Map<String, Long> survivors = new HashMap<>();
-    private final Map<String, Long> changeRows = new HashMap<>();
+    private final Map<String, Images> before = new HashMap<>();
+    private final Map<Partition, Images> newData = new HashMap<>();
+    private final Map<Partition, Images> after = new HashMap<>();
     private final Map<String, TDeltaLakeCommitData> changes = new HashMap<>();
     private final Map<String, VectorFile> vectors = new HashMap<>();
-    private long deleted;
+    private long retired;
+    private long updated;
+    private long postimages;
+    private long inserted;
 
-    DeltaLakeDeleteReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
+    // A partition move has its preimage under the source partition and its postimage
+    // under the new key. Keep the original null mask distinct from an empty string.
+    private record Partition(List<String> values, List<Boolean> nulls) {
+    }
+
+    private record Images(long count, long updates) {
+        Images plus(Images other) {
+            return new Images(Math.addExact(count, other.count), Math.addExact(updates, other.updates));
+        }
+    }
+
+    DeltaLakeRowChangeReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
             int prefixLength) {
         this(location, queryId, candidates, prefixLength, null, false);
     }
 
-    DeltaLakeDeleteReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
+    DeltaLakeRowChangeReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
             int prefixLength, DeltaLakeWriteSchema rewrite, boolean cdf) {
+        this(location, queryId, candidates, prefixLength, rewrite, cdf, WriteOperation.DELETE, rewrite == null);
+    }
+
+    DeltaLakeRowChangeReports(String location, String queryId, Map<String, TDeltaLakeDeleteTargetFile> candidates,
+            int prefixLength, DeltaLakeWriteSchema schema, boolean cdf, WriteOperation operation,
+            boolean writeVectors) {
         this.root = location.endsWith("/") ? location : location + "/";
         this.queryId = queryId;
         this.candidates = candidates;
         this.prefixLength = prefixLength;
-        this.rewrite = rewrite;
+        this.schema = schema;
         this.cdf = cdf;
+        this.operation = operation;
+        this.writeVectors = writeVectors;
     }
 
-    DeltaLakeWriteSchema rewriteSchema() {
-        return rewrite;
+    DeltaLakeWriteSchema writeSchema() {
+        return schema;
+    }
+
+    boolean writesVectors() {
+        return writeVectors;
+    }
+
+    WriteOperation operation() {
+        return operation;
     }
 
     long affectedRows() {
-        return deleted;
+        // The exchange can send the two images to different workers. Count an update
+        // only at the source, regardless of which worker sent its report first.
+        return Math.addExact(retired, inserted);
+    }
+
+    Map<String, String> operationMetrics() {
+        return switch (operation) {
+            case DELETE -> Map.of("numDeletedRows", Long.toString(retired));
+            case UPDATE -> Map.of("numUpdatedRows", Long.toString(updated));
+            case MERGE -> Map.of("numTargetRowsInserted", Long.toString(inserted),
+                    "numTargetRowsUpdated", Long.toString(updated),
+                    "numTargetRowsDeleted", Long.toString(retired - updated));
+            default -> throw new IllegalStateException("Unexpected Delta row change: " + operation);
+        };
     }
 
     Map<String, TDeltaLakeCommitData> changes() {
@@ -91,17 +140,17 @@ final class DeltaLakeDeleteReports {
 
     void add(TDeltaLakeCommitData item) {
         if (!item.isSetEntryType() || !item.isSetReferencedDataFilePath()) {
-            throw new DorisConnectorException("Missing Delta DELETE entry type or source");
+            throw new DorisConnectorException("Missing Delta " + operation + " entry type or source");
         }
         String path = item.getReferencedDataFilePath();
         TDeltaLakeDeleteTargetFile target = candidates.get(path);
         if (target == null || !path.equals(target.getOriginalFilePath())) {
-            throw new DorisConnectorException("Unknown Delta DELETE target: " + path);
+            throw new DorisConnectorException("Unknown Delta " + operation + " target: " + path);
         }
         TDeltaLakeCommitData previous = changes.get(path);
         if (previous != null) {
             if (!previous.equals(item)) {
-                throw new DorisConnectorException("Conflicting Delta DELETE reports for " + path);
+                throw new DorisConnectorException("Conflicting Delta " + operation + " reports for " + path);
             }
             return;
         }
@@ -112,44 +161,76 @@ final class DeltaLakeDeleteReports {
                 || old < 0 || old >= count || !item.isSetAffectedRows() || hits <= 0 || hits > count - old
                 || item.isSetRowCount() || item.isSetPartitionValues() || item.isSetPartitionNullMask()
                 || item.isSetModificationTime() || item.isSetColumnStats()) {
-            throw new DorisConnectorException("Invalid Delta DELETE source counts or fields for " + path);
+            throw new DorisConnectorException("Invalid Delta " + operation + " source counts or fields for " + path);
         }
-        long total = Math.addExact(deleted, hits);
+        long updates = imageCounts(item, hits).updates();
+        long total = Math.addExact(retired, hits);
         if (item.getEntryType() == TDeltaLakeCommitEntryType.REMOVE_WHOLE_FILE) {
-            if (rewrite == null && hits != count - old || item.isSetFilePath() || item.isSetFileSize()
+            if (writeVectors && hits != count - old || item.isSetFilePath() || item.isSetFileSize()
                     || item.isSetDvUuidEncoded()
                     || item.isSetDvSizeInBytes() || item.isSetDvCardinality() || item.isSetDvOffset()) {
-                throw new DorisConnectorException("Invalid Delta DELETE whole-file removal: " + path);
+                throw new DorisConnectorException("Invalid Delta " + operation + " whole-file removal: " + path);
             }
         } else if (item.getEntryType() == TDeltaLakeCommitEntryType.UPDATE_DELETION_VECTOR) {
-            if (rewrite != null || hits == count - old || !item.isSetDvCardinality()
+            if (!writeVectors || hits == count - old || !item.isSetDvCardinality()
                     || item.getDvCardinality() != hits + old) {
                 throw new DorisConnectorException("Invalid merged Delta deletion vector cardinality: " + path);
             }
             addFrame(item);
         } else {
-            throw new DorisConnectorException("Unexpected Delta DELETE entry type " + item.getEntryType());
+            throw new DorisConnectorException("Unexpected Delta " + operation + " entry type " + item.getEntryType());
         }
         changes.put(path, item);
-        deleted = total;
+        retired = total;
+        updated = Math.addExact(updated, updates);
+    }
+
+    private Images imageCounts(TDeltaLakeCommitData item, long rows) {
+        long updates = item.getUpdatedRows();
+        if (item.isSetUpdatedRows() != (operation != WriteOperation.DELETE)
+                || updates < 0 || updates > rows || operation == WriteOperation.UPDATE && updates != rows) {
+            throw new DorisConnectorException("Invalid Delta " + operation + " update count for "
+                    + (item.isSetReferencedDataFilePath() ? item.getReferencedDataFilePath() : item.getFilePath()));
+        }
+        return new Images(rows, updates);
     }
 
     // Physical output paths have already been validated and de-duplicated by the transaction.
     void addData(TDeltaLakeCommitData file) {
         String path = file.getReferencedDataFilePath();
-        var target = path == null ? null : candidates.get(path);
-        if (rewrite == null || target == null || file.isSetAffectedRows() || file.isSetSourceNumRecords()
+        boolean event = file.getEntryType() == TDeltaLakeCommitEntryType.ADD_CDC_FILE;
+        if (schema == null || file.isSetAffectedRows() || file.isSetSourceNumRecords()
                 || file.isSetDvOffset() || file.isSetDvSizeInBytes() || file.isSetDvUuidEncoded()
-                || file.isSetDvCardinality() || !target.getPartitionValues().equals(file.getPartitionValues())
+                || file.isSetDvCardinality()) {
+            throw new DorisConnectorException("Invalid replacement file for Delta " + operation + ": "
+                    + file.getFilePath());
+        }
+        if (event && (!cdf || file.isSetColumnStats())) {
+            throw new DorisConnectorException("Unexpected Delta CDC output for " + file.getFilePath());
+        }
+        if (path == null && operation != WriteOperation.DELETE) {
+            var counts = imageCounts(file, file.getRowCount());
+            if (cdf) {
+                var key = new Partition(file.getPartitionValues(), file.getPartitionNullMask());
+                (event ? after : newData).merge(key, counts, Images::plus);
+            }
+            if (!event) {
+                postimages = Math.addExact(postimages, counts.updates());
+                inserted = Math.addExact(inserted, counts.count() - counts.updates());
+            }
+            return;
+        }
+        var target = path == null ? null : candidates.get(path);
+        if (target == null || !target.getPartitionValues().equals(file.getPartitionValues())
                 || !target.getPartitionNullMask().equals(file.getPartitionNullMask())) {
             throw new DorisConnectorException("Invalid replacement file or Delta partition for " + path);
         }
-        if (file.getEntryType() == TDeltaLakeCommitEntryType.ADD_CDC_FILE) {
-            if (!cdf || file.isSetColumnStats()) {
-                throw new DorisConnectorException("Unexpected Delta CDC output for " + path);
-            }
-            changeRows.merge(path, file.getRowCount(), Math::addExact);
+        if (event) {
+            before.merge(path, imageCounts(file, file.getRowCount()), Images::plus);
         } else {
+            if (writeVectors || file.isSetUpdatedRows()) {
+                throw new DorisConnectorException("Unexpected Delta survivor file for " + path);
+            }
             survivors.merge(path, file.getRowCount(), Math::addExact);
         }
     }
@@ -196,22 +277,29 @@ final class DeltaLakeDeleteReports {
     }
 
     void validateComplete() {
-        if (rewrite != null) {
-            if (!changes.keySet().containsAll(survivors.keySet())
-                    || !changes.keySet().containsAll(changeRows.keySet())) {
-                throw new DorisConnectorException("Delta replacement without a source removal");
-            }
-            for (var entry : changes.entrySet()) {
-                String path = entry.getKey();
+        if (updated != postimages) {
+            throw new DorisConnectorException("Delta update image count mismatch: retired " + updated
+                    + ", written " + postimages);
+        }
+        if (cdf && !newData.equals(after)) {
+            throw new DorisConnectorException("Delta CDC postimages do not match the new rows by partition");
+        }
+        if (!changes.keySet().containsAll(survivors.keySet()) || !changes.keySet().containsAll(before.keySet())) {
+            throw new DorisConnectorException("Delta replacement without a source removal");
+        }
+        for (var entry : changes.entrySet()) {
+            String path = entry.getKey();
+            if (!writeVectors) {
                 var file = candidates.get(path);
                 long old = file.isSetExistingDeletionVector() ? file.getExistingDeletionVector().getCardinality() : 0;
                 long expected = entry.getValue().getSourceNumRecords() - old - entry.getValue().getAffectedRows();
                 if (survivors.getOrDefault(path, 0L) != expected) {
                     throw new DorisConnectorException("Delta rewrite survivor count mismatch: " + path);
                 }
-                if (cdf && changeRows.getOrDefault(path, 0L) != entry.getValue().getAffectedRows()) {
-                    throw new DorisConnectorException("Delta rewrite CDC count mismatch: " + path);
-                }
+            }
+            if (cdf && !new Images(entry.getValue().getAffectedRows(), entry.getValue().getUpdatedRows())
+                    .equals(before.get(path))) {
+                throw new DorisConnectorException("Delta rewrite CDC count mismatch: " + path);
             }
         }
         for (var entry : vectors.entrySet()) {
@@ -230,7 +318,7 @@ final class DeltaLakeDeleteReports {
         JsonNode count = stats.get("numRecords");
         if (count != null && !count.isNull()
                 && (!count.isIntegralNumber() || !count.canConvertToLong() || count.longValue() != records)) {
-            throw new DorisConnectorException("Delta DELETE source row count changed");
+            throw new DorisConnectorException("Delta source row count changed");
         }
         JsonNode tight = stats.get("tightBounds");
         if (tight != null && !tight.isNull() && !tight.isBoolean()) {

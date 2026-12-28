@@ -298,19 +298,24 @@ protected:
         return reader.finalize_chunk(block, 3);
     }
 
-    void project_position() {
-        auto column = typed_column(
-                -1, BeConsts::ICEBERG_ROWID_COL,
-                std::make_shared<DataTypeStruct>(DataTypes {std::make_shared<DataTypeString>(),
-                                                            std::make_shared<DataTypeInt64>()},
-                                                 Strings {"file_path", "row_position"}));
+    void project_position(bool tracked = false) {
+        DataTypes types {std::make_shared<DataTypeString>(), std::make_shared<DataTypeInt64>()};
+        Strings names {"file_path", "row_position"};
+        if (tracked) {
+            types.push_back(make_nullable(std::make_shared<DataTypeInt64>()));
+            names.push_back("row_id");
+        }
+        auto column = typed_column(-1, BeConsts::ICEBERG_ROWID_COL,
+                                   std::make_shared<DataTypeStruct>(types, names));
         column.is_synthesized = true;
         columns = {column};
     }
 
     void check_positions(deltalake::DeltaReader& reader, const std::string& log_path,
-                         const std::vector<int64_t>& expected) {
+                         const std::vector<int64_t>& expected,
+                         const std::vector<int64_t>& expected_ids = {}) {
         std::vector<int64_t> positions;
+        std::vector<int64_t> ids;
         bool eos = false;
         while (!eos) {
             Block block;
@@ -325,9 +330,14 @@ protected:
                 ASSERT_FALSE(output.is_null_at(i));
                 EXPECT_EQ(log_path, tuple.get_column(0).get_data_at(i).to_string());
                 positions.push_back(offsets->get_int(i));
+                if (tuple.tuple_size() == 3) {
+                    ASSERT_FALSE(tuple.get_column(2).is_null_at(i));
+                    ids.push_back(remove_nullable(tuple.get_column_ptr(2))->get_int(i));
+                }
             }
         }
         EXPECT_EQ(expected, positions);
+        EXPECT_EQ(expected_ids, ids);
     }
 
     RuntimeProfile profile {"delta_test"};
@@ -642,6 +652,30 @@ TEST_F(DeltaReaderTest, RewriteTrackingRejectsNegativeMaterializedValuesAndOverf
                                {20, 21, 22}, {0, 0, 1});
     ASSERT_FALSE(status.ok());
     EXPECT_NE(std::string::npos, status.to_string().find("Invalid Delta row ID at position 8"));
+}
+
+TEST_F(DeltaReaderTest, MixedRewritePositionsFollowFilteredRowsAndResetOnOrdinaryReads) {
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    reader.set_batch_size(2);
+    auto hits = std::make_shared<DeletionVector>();
+    for (uint64_t row : {1, 7, 13, 38, 49}) {
+        hits->add(row);
+    }
+    auto options = split(table_params());
+    ASSERT_TRUE(reader.prepare_rewrite(options, hits, true, std::nullopt, true).ok());
+    std::vector<std::vector<std::string>> rows;
+    read_strings(&reader, &rows);
+    EXPECT_EQ((std::vector<std::vector<std::string>> {
+                      {"1", "1"}, {"7", "7"}, {"13", "13"}, {"38", "38"}, {"49", "49"}}),
+              rows);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    rows.clear();
+    read_strings(&reader, &rows);
+    ASSERT_EQ(50, rows.size());
+    EXPECT_EQ((std::vector<std::string> {"0"}), rows.front());
+    EXPECT_EQ((std::vector<std::string> {"49"}), rows.back());
+    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST_F(DeltaReaderTest, DiskAndInlineVectorsFilterIdenticallyAndResetBetweenSplits) {
@@ -1086,6 +1120,100 @@ TEST_F(DeltaReaderTest, DeletionVectorsUseFileGlobalPositionsAcrossByteRanges) {
         check_positions(target, log_path, expected);
     }
     ASSERT_TRUE(target.close().ok());
+}
+
+TEST_F(DeltaReaderTest, TrackedLocatorKeepsPhysicalOffsetsAndReadsMaterializedIdsAcrossSplits) {
+    const auto path = (std::filesystem::path(std::getenv("ROOT")) /
+                       "be/ut_build_ASAN/deltalake_tracked_locator.parquet")
+                              .string();
+    arrow::Int64Builder data;
+    arrow::Int64Builder hidden;
+    for (int64_t row = 0; row < 15; ++row) {
+        ASSERT_TRUE(data.Append(1000 + row).ok());
+        ASSERT_TRUE((row % 2 ? hidden.Append(200 + row) : hidden.AppendNull()).ok());
+    }
+    std::shared_ptr<arrow::Array> ids;
+    std::shared_ptr<arrow::Array> stable;
+    ASSERT_TRUE(data.Finish(&ids).ok());
+    ASSERT_TRUE(hidden.Finish(&stable).ok());
+    auto table = arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int64()),
+                                                   arrow::field("_stable", arrow::int64())}),
+                                    {ids, stable});
+    auto output = arrow::io::FileOutputStream::Open(path);
+    ASSERT_TRUE(output.ok()) << output.status();
+    ::parquet::WriterProperties::Builder properties;
+    properties.disable_dictionary();
+    ASSERT_TRUE(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *output, 5,
+                                             properties.build())
+                        .ok());
+    ASSERT_TRUE((*output)->Close().ok());
+    const auto metadata = ::parquet::ParquetFileReader::OpenFile(path)->metadata();
+    ASSERT_EQ(metadata->num_row_groups(), 3);
+
+    project_position(true);
+    deltalake::DeltaReader reader;
+    ASSERT_TRUE(init(&reader).ok());
+    reader.set_batch_size(2);
+    auto params = table_params(inline_dv(2));
+    params.__set_table_format_type("deltalake");
+    auto& desc = params.deltalake_params;
+    desc.__set_original_file_path("p=old/part%201.parquet");
+    desc.__set_base_row_id(1LL << 40);
+    desc.__set_materialized_row_id_column_name("_stable");
+    for (int group : {2, 0, 1}) {
+        auto options = split(params, path.c_str());
+        const auto chunk = metadata->RowGroup(group)->ColumnChunk(0);
+        options.current_range.__set_start_offset(chunk->data_page_offset());
+        options.current_range.__set_size(chunk->total_compressed_size());
+        ASSERT_TRUE(reader.prepare_split(options).ok());
+        std::vector<int64_t> old;
+        std::vector<int64_t> expected;
+        for (int row = group * 5; row < (group + 1) * 5; ++row) {
+            if (row != 0 && row != 7 && row != 14) {
+                old.push_back(row);
+                expected.push_back(row % 2 ? 200 + row : desc.base_row_id + row);
+            }
+        }
+        check_positions(reader, desc.original_file_path, old, expected);
+    }
+    // The next file has no materialized column. Its ordinal must not leak across files.
+    desc.__set_original_file_path("p=new/b.parquet");
+    desc.__set_base_row_id(500);
+    desc.__isset.deletion_vector = false;
+    ASSERT_TRUE(reader.prepare_split(split(params)).ok());
+    std::vector<int64_t> positions(50);
+    std::vector<int64_t> expected(50);
+    std::iota(positions.begin(), positions.end(), 0);
+    std::iota(expected.begin(), expected.end(), 500);
+    check_positions(reader, desc.original_file_path, positions, expected);
+    ASSERT_TRUE(reader.close().ok());
+    std::filesystem::remove(path);
+}
+
+TEST_F(DeltaReaderTest, RejectsIncompleteOrOverflowingTrackedLocator) {
+    project_position(true);
+    for (auto base : {int64_t(-1), int64_t(0), std::numeric_limits<int64_t>::max()}) {
+        SCOPED_TRACE(base);
+        deltalake::DeltaReader reader;
+        ASSERT_TRUE(init(&reader).ok());
+        auto params = table_params();
+        params.__set_table_format_type("deltalake");
+        params.deltalake_params.__set_original_file_path("bad.parquet");
+        params.deltalake_params.__set_base_row_id(base);
+        if (base != 0) {
+            params.deltalake_params.__set_materialized_row_id_column_name("_stable");
+        }
+        auto status = reader.prepare_split(split(params));
+        if (status.ok()) {
+            bool eos = false;
+            Block block;
+            block.insert({columns[0].type->create_column(), columns[0].type, columns[0].name});
+            status = reader.get_block(&block, &eos);
+        }
+        const auto* error = base > 0 ? "Invalid Delta row ID" : "Missing Delta row tracking";
+        EXPECT_NE(status.to_string().find(error), std::string::npos) << status;
+        ASSERT_TRUE(reader.close().ok());
+    }
 }
 
 TEST_F(DeltaReaderTest, DeleteLocatorRequiresLogPathAndResetsAcrossFiles) {

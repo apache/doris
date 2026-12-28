@@ -109,18 +109,22 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     @Override
     public void validateRowLevelDmlMode(ConnectorSession session, ConnectorTableHandle handle,
             WriteOperation operation) {
-        deleteSnapshot(session, (DeltaLakeTableHandle) handle, operation);
+        rowChangeSnapshot(session, (DeltaLakeTableHandle) handle, operation);
     }
 
-    private Snapshot deleteSnapshot(ConnectorSession session, DeltaLakeTableHandle table, WriteOperation operation) {
-        if (operation != WriteOperation.DELETE || table.kind() != DeltaLakeTableKind.DATA || table.isTimeTravel()) {
-            throw new DorisConnectorException("Delta Lake only supports DELETE on a current data table");
+    private Snapshot rowChangeSnapshot(ConnectorSession session, DeltaLakeTableHandle table,
+            WriteOperation operation) {
+        if (!DeltaLakeWritePlanProvider.isRowChange(operation)) {
+            throw new DorisConnectorException("Unsupported Delta Lake row operation: " + operation);
+        }
+        if (table.kind() != DeltaLakeTableKind.DATA || table.isTimeTravel()) {
+            throw new DorisConnectorException("Delta Lake only supports " + operation + " on a current data table");
         }
         var registration = runtime.resolver instanceof DeltaLakeGlueCatalog glue
                 ? runtime.execute(() -> glue.registrationForDelete(table)) : null;
         Snapshot base = DeltaLakeWritePlanProvider.pinnedSnapshot(session, table, runtime, metaCache);
-        DeltaKernelCompat.validateDelete(base, properties.getCatalogType());
-        var scan = DeltaLakeStatementScope.beginDelete(session, table, runtime, base);
+        DeltaKernelCompat.validateRowChange(base, properties.getCatalogType(), operation);
+        var scan = DeltaLakeStatementScope.beginRowChange(session, table, runtime, base, operation);
         if (registration != null) {
             scan.checkRegistration(registration);
         }
@@ -134,7 +138,7 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
             return OptionalLong.empty();
         }
         var table = (DeltaLakeTableHandle) handle;
-        Snapshot base = deleteSnapshot(session, table, WriteOperation.DELETE);
+        Snapshot base = rowChangeSnapshot(session, table, WriteOperation.DELETE);
         DeltaLakeWritePlanProvider.verifyBinding(table, base, boundWriteMetadataIdentity);
         var proof = new DeltaLakeMetadataDelete(base, DeltaLakePartitionValues.sessionZone(session), predicate.get());
         var scan = DeltaLakeStatementScope.deleteScan(session, table, runtime);

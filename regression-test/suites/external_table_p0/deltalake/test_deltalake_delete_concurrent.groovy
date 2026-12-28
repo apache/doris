@@ -15,13 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import software.amazon.awssdk.auth.credentials.AwsBasicCredentials
-import software.amazon.awssdk.auth.credentials.StaticCredentialsProvider
-import software.amazon.awssdk.regions.Region
-import software.amazon.awssdk.services.s3.S3Client
-
-import java.nio.file.Files
-import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
@@ -48,27 +41,7 @@ suite("test_deltalake_delete_concurrent", "p0,external,deltalake,external_docker
     sql "insert into compact values (6,'a')"
 
     boolean local = warehouse.startsWith("file:")
-    String endpoint = "http://${cfg.get('externalEnvIp')}:${cfg.get('deltalakeMinioPort')}"
-    S3Client s3 = local ? null : S3Client.builder().endpointOverride(URI.create(endpoint))
-            .region(Region.US_EAST_1).forcePathStyle(true)
-            .credentialsProvider(StaticCredentialsProvider.create(AwsBasicCredentials.create("admin", "password")))
-            .build()
-    def inventory = { String location ->
-        URI uri = URI.create(location)
-        def paths
-        if (local) {
-            Path root = Path.of(uri)
-            paths = Files.walk(root).withCloseable { stream ->
-                stream.filter { Files.isRegularFile(it) }.map { root.relativize(it).toString() }.toList()
-            }
-        } else {
-            String prefix = uri.path.substring(1) + "/"
-            paths = s3.listObjectsV2Paginator { request -> request.bucket(uri.host).prefix(prefix) }
-                    .contents().collect { it.key().substring(prefix.length()) }
-        }
-        paths.findAll { !it.startsWith("_delta_log/") && (it.endsWith(".parquet") || it.endsWith(".bin")) }.toSet()
-    }
-    try {
+    support.withInventory { inventory ->
         support.withSpark(db) { reference, actions ->
             support.withGlue("delta_delete_race", db, warehouse, modes.keySet().toList()) { callback ->
                 for (String name in modes.keySet()) {
@@ -84,8 +57,11 @@ suite("test_deltalake_delete_concurrent", "p0,external,deltalake,external_docker
                     def connection = new AtomicLong()
                     // GetTable is called again after the BE has closed the outputs, before log publication.
                     // Refuse to count a sequential run if the physical overlap was not observed.
+                    // In the cancellation case wait for both the survivor file and the CDC file.
+                    int minimum = name == "cancelled" ? 2 : 1
                     callback.set({ table ->
-                        if (table.Name == name && written.count && !(inventory(location) - original).isEmpty()) {
+                        if (table.Name == name && written.count
+                                && (inventory(location, true) - original).size() >= minimum) {
                             written.countDown()
                             if (!resume.await(60, TimeUnit.SECONDS)) {
                                 table.VersionId = "barrier-timeout"
@@ -173,7 +149,5 @@ suite("test_deltalake_delete_concurrent", "p0,external,deltalake,external_docker
                 }
             }
         }
-    } finally {
-        s3?.close()
     }
 }

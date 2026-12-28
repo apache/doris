@@ -48,7 +48,9 @@
 #include "core/value/variant/variant_value.h"
 #include "exec/sink/writer/deltalake/delta_test_schema.h"
 #include "exprs/function/parse/variant_string_parse.h"
+#include "format_v2/column_mapper.h"
 #include "format_v2/parquet/parquet_reader.h"
+#include "format_v2/table/parquet_variant_schema.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
@@ -426,7 +428,7 @@ TEST_F(VDeltaLakeParquetWriterTest, UnshreddedVariantAndNestedFieldIdsSurvivePar
         auto schema = reader->metadata()->schema();
         ASSERT_EQ(schema->num_columns(), 5);
         const auto* variant = schema->Column(0)->schema_node()->parent();
-        ASSERT_TRUE(variant->logical_type()->is_variant());
+        ASSERT_TRUE(variant->logical_type()->is_none());
         EXPECT_EQ(variant->name(), "col-v");
         EXPECT_EQ(schema->Column(0)->name(), "metadata");
         EXPECT_EQ(schema->Column(1)->name(), "value");
@@ -516,7 +518,7 @@ TEST_F(VDeltaLakeParquetWriterTest, ShreddedFootersKeepPhysicalBoundsAndNativeRe
     ASSERT_EQ(schema->num_columns(), 4);
     ASSERT_EQ(parquet->metadata()->num_row_groups(), 2);
     const auto* variant = schema->Column(0)->schema_node()->parent();
-    EXPECT_TRUE(variant->logical_type()->is_variant());
+    EXPECT_TRUE(variant->logical_type()->is_none());
     EXPECT_EQ(variant->field_id(), 17);
     EXPECT_TRUE(schema->Column(0)->schema_node()->is_required());
     EXPECT_TRUE(schema->Column(3)->schema_node()->parent()->is_required());
@@ -577,6 +579,17 @@ TEST_F(VDeltaLakeParquetWriterTest, ShreddedFootersKeepPhysicalBoundsAndNativeRe
     ASSERT_TRUE(reader.get_schema(&fields).ok());
     ASSERT_EQ(fields.size(), 1);
     auto request = std::make_shared<format::FileScanRequest>();
+    // Spark-compatible groups carry no logical annotation. Apply the same table schema
+    // override as DeltaReader before checking the native reader's reconstructed values.
+    ASSERT_EQ(remove_nullable(fields.front().type)->get_primitive_type(), TYPE_STRUCT);
+    format::ColumnDefinition projected;
+    projected.name = "mapped-v";
+    projected.type = first.get_by_position(0).type;
+    ASSERT_TRUE(format::annotate_parquet_variants({projected}, &fields,
+                                                  format::TableColumnMappingMode::BY_NAME,
+                                                  &request->variant_schema_overrides)
+                        .ok());
+    ASSERT_EQ(request->variant_schema_overrides.size(), 1);
     auto id = format::LocalColumnId(0);
     request->non_predicate_columns = {format::LocalColumnIndex::top_level(id)};
     request->local_positions.emplace(id, format::LocalIndex(0));
@@ -655,7 +668,7 @@ TEST_F(VDeltaLakeParquetWriterTest, ShredsStructChildrenButLeavesRepeatedVariant
     ASSERT_EQ(footer->num_columns(), 9);
     for (const auto col : {0, 4, 7}) {
         const auto* group = footer->Column(col)->schema_node()->parent();
-        EXPECT_TRUE(group->logical_type()->is_variant());
+        EXPECT_TRUE(group->logical_type()->is_none());
         EXPECT_EQ(static_cast<const ::parquet::schema::GroupNode&>(*group).field_count(),
                   col == 0 ? 3 : 2);
     }

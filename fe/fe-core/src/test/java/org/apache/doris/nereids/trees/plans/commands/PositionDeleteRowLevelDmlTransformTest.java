@@ -253,6 +253,11 @@ public class PositionDeleteRowLevelDmlTransformTest {
         AnalysisException error = Assertions.assertThrows(AnalysisException.class,
                 () -> transform.synthesize(null, args, RowLevelDmlOp.DELETE));
         Assertions.assertTrue(error.getMessage().contains("system table"));
+        RowLevelDmlArgs update = RowLevelDmlArgs.forUpdate(table, args.getNameParts(), null,
+                ImmutableList.of(), args.getLogicalQuery());
+        AnalysisException invalidUpdate = Assertions.assertThrows(AnalysisException.class,
+                () -> transform.synthesize(null, update, RowLevelDmlOp.UPDATE));
+        Assertions.assertTrue(invalidUpdate.getMessage().contains("Cannot UPDATE a system table"));
     }
 
     @Test

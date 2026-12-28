@@ -569,6 +569,9 @@ struct TDeltaLakeFileDesc {
     4: optional TDeltaLakeCdfDesc cdf
     // Log identity for position deletes. The storage path can be normalized or URI-decoded.
     5: optional string original_file_path
+    // Only a tracked UPDATE/MERGE target carries the extra stable ID in its row locator.
+    6: optional i64 base_row_id
+    7: optional string materialized_row_id_column_name
 }
 
 // Deprecated: the associated external table read support has been removed.

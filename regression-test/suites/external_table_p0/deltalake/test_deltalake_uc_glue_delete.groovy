@@ -48,14 +48,42 @@ suite("test_deltalake_uc_glue_delete", "p0,external,deltalake,external_docker") 
             String target = prefix + name
             String history = prefix + "`${name}\$history`"
             String files = prefix + "`${name}\$files`"
+            boolean managed = name == "uc_managed"
+            int lastVersion = managed ? 4 : 5
+            def checkManagedLog = { long version, boolean published ->
+                String api = "${uri}/api/2.1/unity-catalog/delta/v1/catalogs/doris_delta/schemas/${db}/tables/${name}"
+                def window = new JsonSlurper().parse(new URL(api))
+                assertEquals(version, sql("select max(version) from ${history}")[0][0] as long)
+                assertEquals(version, window["latest-table-version"] as long)
+                def pending = window.commits.find { it.version == window["latest-table-version"] }
+                assertNotNull(pending)
+                if (window.metadata.location.startsWith("file:")) {
+                    def log = new File(new File(new URI(window.metadata.location)), "_delta_log")
+                    File staged = new File(log, "_staged_commits/${pending['file-name']}")
+                    File numbered = new File(log, String.format("%020d.json", version))
+                    assertTrue(staged.isFile())
+                    if (published) {
+                        assertTrue(numbered.isFile())
+                        assertEquals(-1L, java.nio.file.Files.mismatch(staged.toPath(), numbered.toPath()))
+                    } else {
+                        assertFalse(numbered.exists())
+                    }
+                }
+            }
             quickTest("${name}_before", "select max(version) from ${history}")
             quickTest("${name}_dv", "delete from ${target} where id=1")
             quickTest("${name}_vector", "select sum(deletion_vector_cardinality) from ${files}")
             quickTest("${name}_whole", "delete from ${target} where p='keep'")
-            // UC requires DV at managed table creation. Turn off new DVs with an explicit metadata commit.
-            sql "alter table ${ddlTarget} set ('delta.enableDeletionVectors'='false')"
-            sql "refresh table ${target}"
-            quickTest("${name}_rewrite", "delete from ${target} where p='a/b%' or id=5")
+            // UC managed tables require DV throughout their lifetime. The fourth pending
+            // commit publishes the numbered log. External and Glue tables exercise CoW over DV.
+            if (managed) {
+                checkManagedLog(3L, false)
+            } else {
+                sql "alter table ${ddlTarget} set ('delta.enableDeletionVectors'='false')"
+                sql "refresh table ${target}"
+            }
+            String tag = managed ? "mixed_delete" : "rewrite"
+            quickTest("${name}_${tag}", "delete from ${target} where p='a/b%' or id=5")
             quickTest("${name}_repeat", "delete from ${target} where p='a/b%' or id=5")
             quickTest("${name}_history", """select version,readVersion from ${history}
                        where operation='DELETE' order by version""")
@@ -64,27 +92,18 @@ suite("test_deltalake_uc_glue_delete", "p0,external,deltalake,external_docker") 
             String rows = "select id,p from ${target} order by id"
             quickTest("${name}_live", rows)
             String columns = "select id,p,_change_type,_commit_version from "
-            String changes = columns + """table_changes('table'='${target}','start_version'='2','end_version'='5')
+            String changes = columns + """table_changes('table'='${target}','start_version'='2','end_version'='${lastVersion}')
                     order by _commit_version,id"""
             quickTest("${name}_changes", changes)
 
-            if (name == "uc_managed") {
-                String api = "${uri}/api/2.1/unity-catalog/delta/v1/catalogs/doris_delta/schemas/${db}/tables/${name}"
-                def window = new JsonSlurper().parse(new URL(api))
-                assertEquals(sql("select max(version) from ${history}")[0][0] as long,
-                        window["latest-table-version"] as long)
-                def pending = window.commits.find { it.version == window["latest-table-version"] }
-                assertNotNull(pending)
-                if (window.metadata.location.startsWith("file:")) {
-                    def log = new File(new File(new URI(window.metadata.location)), "_delta_log")
-                    assertTrue(new File(log, "_staged_commits/${pending['file-name']}").isFile())
-                    assertFalse(new File(log, String.format("%020d.json", pending.version)).exists())
-                }
+            if (managed) {
+                checkManagedLog(lastVersion, true)
             }
             boolean byName = name.startsWith("uc_") && namedUc
             if (byName || location) {
                 String source = byName ? "doris_delta.${db}.${name}" : "delta.`${location}`"
-                String feed = byName ? "table_changes('${source}',2,5)" : "table_changes_by_path('${location}',2,5)"
+                String feed = byName ? "table_changes('${source}',2,${lastVersion})" :
+                        "table_changes_by_path('${location}',2,${lastVersion})"
                 assertSparkDorisResultEquals(reference("select id,p from ${source} order by id"), sql(rows))
                 assertSparkDorisResultEquals(reference(columns + feed + " order by _commit_version,id"), sql(changes))
                 logger.info("Verified Spark snapshot and CDF for ${name} by ${byName ? 'catalog' : 'path'}")

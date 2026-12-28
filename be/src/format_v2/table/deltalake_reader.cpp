@@ -143,6 +143,43 @@ void mark_delta_instants(const ColumnDefinition& projected, ColumnDefinition& fi
     }
 }
 
+// A file rewritten by another writer can contain both materialized and default IDs.
+// For example, an updated row keeps ID 7 even at position 0 of a file with base ID 100.
+Status read_delta_lineage(const Block& file, const ColumnInt64& positions,
+                          std::optional<size_t> index, int64_t base, bool row_id,
+                          const std::string& name, ColumnInt64& values) {
+    const auto& offsets = positions.get_data();
+    const auto rows = offsets.size();
+    const uint8_t* null_map = nullptr;
+    const int64_t* stored = nullptr;
+    if (index) {
+        const IColumn& old = *file.get_by_position(*index).column;
+        const IColumn& nested = peel_nullable(old, 0, &null_map);
+        stored = assert_cast<const ColumnInt64&>(nested).get_data().data();
+    }
+    auto& output = values.get_data();
+    output.resize(rows);
+    for (size_t i = 0; i < rows; ++i) {
+        int64_t value;
+        if (stored != nullptr && (null_map == nullptr || !null_map[i])) {
+            value = stored[i];
+        } else if (row_id) {
+            const int64_t pos = offsets[i];
+            if (pos < 0 || pos > std::numeric_limits<int64_t>::max() - base) {
+                return Status::DataQualityError("Invalid Delta row ID at position {}", pos);
+            }
+            value = base + pos;
+        } else {
+            value = base;
+        }
+        if (value < 0) {
+            return Status::DataQualityError("Negative Delta tracking value for {}", name);
+        }
+        output[i] = value;
+    }
+    return Status::OK();
+}
+
 } // namespace
 
 Status DeltaReader::prepare_split(const SplitReadOptions& options) {
@@ -502,7 +539,15 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     }
     file_request->variant_schema_overrides = _variant_schema_overrides;
     _row_id_output.reset();
-    if (_rewrite_tracking) {
+    const bool tracked = delta.__isset.base_row_id || delta.__isset.materialized_row_id_column_name;
+    if (tracked &&
+        (!delta.__isset.base_row_id || delta.base_row_id < 0 ||
+         !delta.__isset.materialized_row_id_column_name ||
+         delta.materialized_row_id_column_name.empty() || !delta.__isset.original_file_path)) {
+        return Status::InvalidArgument("Missing Delta row tracking parameters for {}",
+                                       _current_file_range_desc.path);
+    }
+    if (_rewrite_tracking || tracked) {
         // Materialized lineage has physical names from the log and no mapping IDs, even
         // on an ID-mapped table. Read the two leaves directly by file-local ordinal.
         auto bind = [&](const std::string& name, std::optional<size_t>* index) -> Status {
@@ -522,8 +567,12 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
             }
             return Status::OK();
         };
-        RETURN_IF_ERROR(bind(_rewrite_tracking->id_name, &_materialized_id));
-        RETURN_IF_ERROR(bind(_rewrite_tracking->version_name, &_materialized_version));
+        RETURN_IF_ERROR(
+                bind(tracked ? delta.materialized_row_id_column_name : _rewrite_tracking->id_name,
+                     &_materialized_id));
+        if (_rewrite_tracking) {
+            RETURN_IF_ERROR(bind(_rewrite_tracking->version_name, &_materialized_version));
+        }
     }
     if (_rewrite_tracking || _append_rewrite_positions) {
         const auto position = LocalColumnId(ROW_POSITION_COLUMN_ID);
@@ -571,38 +620,14 @@ Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
     }
     const Block& file = _data_reader.block_template;
     const auto& positions =
-            assert_cast<const ColumnInt64&>(*file.get_by_position(_position_in_file_block).column)
-                    .get_data();
+            assert_cast<const ColumnInt64&>(*file.get_by_position(_position_in_file_block).column);
     const auto& tracking = *_rewrite_tracking;
+    DORIS_CHECK(positions.size() == rows);
     auto append = [&](const std::string& name, std::optional<size_t> index, bool row_id) -> Status {
-        const uint8_t* null_map = nullptr;
-        const int64_t* stored = nullptr;
-        if (index) {
-            const IColumn& old = *file.get_by_position(*index).column;
-            const IColumn& nested = peel_nullable(old, 0, &null_map);
-            stored = assert_cast<const ColumnInt64&>(nested).get_data().data();
-        }
         auto values = ColumnInt64::create();
-        auto& output = values->get_data();
-        output.resize(rows);
-        for (size_t i = 0; i < rows; ++i) {
-            int64_t value;
-            if (stored != nullptr && (null_map == nullptr || !null_map[i])) {
-                value = stored[i];
-            } else if (row_id) {
-                const int64_t pos = positions[i];
-                if (pos < 0 || pos > std::numeric_limits<int64_t>::max() - tracking.base_id) {
-                    return Status::DataQualityError("Invalid Delta row ID at position {}", pos);
-                }
-                value = tracking.base_id + pos;
-            } else {
-                value = tracking.default_version;
-            }
-            if (value < 0) {
-                return Status::DataQualityError("Negative Delta tracking value for {}", name);
-            }
-            output[i] = value;
-        }
+        RETURN_IF_ERROR(read_delta_lineage(file, positions, index,
+                                           row_id ? tracking.base_id : tracking.default_version,
+                                           row_id, name, *values));
         block->insert({std::move(values), std::make_shared<DataTypeInt64>(), name});
         return Status::OK();
     };
@@ -622,9 +647,25 @@ Status DeltaReader::materialize_virtual_columns(Block* block) {
     auto* nullable = check_and_get_column<ColumnNullable>(column.get());
     auto& row_id = assert_cast<ColumnStruct&>(nullable != nullptr ? nullable->get_nested_column()
                                                                   : *column);
-    DORIS_CHECK(row_id.tuple_size() == 2);
-    const auto& path =
-            _current_file_range_desc.table_format_params.deltalake_params.original_file_path;
+    const auto& format = _current_file_range_desc.table_format_params;
+    const auto& delta = format.deltalake_params;
+    const bool tracked = delta.__isset.base_row_id;
+    if (row_id.tuple_size() != (tracked ? 3 : 2)) {
+        return Status::InvalidArgument("Delta row locator does not match {}",
+                                       format.table_format_type);
+    }
+    if (tracked) {
+        auto& id = row_id.get_column(2);
+        auto* optional = check_and_get_column<ColumnNullable>(&id);
+        auto& values = assert_cast<ColumnInt64&>(optional ? optional->get_nested_column() : id);
+        RETURN_IF_ERROR(read_delta_lineage(_data_reader.block_template, positions, _materialized_id,
+                                           delta.base_row_id, true,
+                                           delta.materialized_row_id_column_name, values));
+        if (optional) {
+            optional->get_null_map_data().resize_fill(rows, 0);
+        }
+    }
+    const auto& path = delta.original_file_path;
     auto& files = row_id.get_column(0);
     auto& offsets = row_id.get_column(1);
     files.reserve(rows);

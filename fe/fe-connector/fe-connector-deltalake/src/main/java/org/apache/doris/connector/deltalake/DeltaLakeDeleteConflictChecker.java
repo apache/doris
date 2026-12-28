@@ -42,7 +42,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Predicate;
 
-/** Serializable validation of an already computed DELETE. Never extend the delete set on retry. */
+/** Serializable validation of a pinned row change. Never extend the write set on retry. */
 final class DeltaLakeDeleteConflictChecker {
     private static final String ROW_TRACKING = "delta.rowTracking";
     private static final ObjectMapper JSON = new ObjectMapper();
@@ -62,21 +62,21 @@ final class DeltaLakeDeleteConflictChecker {
     record ReadSet(Set<String> paths, Predicate<Map<String, String>> partitions, boolean additionalRead) {
     }
 
-    private final DeltaKernelCompat.DeleteFiles delete;
+    private final DeltaKernelCompat.RowChanges changes;
     private final ReadSet reads;
     private final Set<URI> removed = new HashSet<>();
     private final Set<URI> scanned = new HashSet<>();
 
-    DeltaLakeDeleteConflictChecker(DeltaKernelCompat.DeleteFiles delete, ReadSet reads) {
-        this.delete = delete;
+    DeltaLakeDeleteConflictChecker(DeltaKernelCompat.RowChanges changes, ReadSet reads) {
+        this.changes = changes;
         this.reads = reads;
         // Only build normalized membership sets after observing an actual concurrent version.
-        delete.expectedRemovals().forEach(file -> removed.add(fileUri(file.path())));
+        changes.expectedRemovals().forEach(file -> removed.add(fileUri(file.path())));
         reads.paths().forEach(path -> scanned.add(fileUri(path)));
     }
 
     private URI fileUri(String path) {
-        return DeltaKernelCompat.logicalFileUri(delete.tablePath, path);
+        return DeltaKernelCompat.logicalFileUri(changes.tablePath, path);
     }
 
     void check(Engine engine, Snapshot previous, Snapshot latest, CommitRange history) throws IOException {
@@ -88,7 +88,7 @@ final class DeltaLakeDeleteConflictChecker {
         boolean tracking = DeltaKernelCompat.supportsRowTracking(previous);
         long watermark = tracking ? highWatermark(previous) : -1;
         for (FileStatus file : history.getDeltaFiles()) {
-            delete.checkCancelled();
+            changes.checkCancelled();
             long version = DeltaKernelCompat.commitVersion(file);
             if (version != expected || version > latest.getVersion()) {
                 throw conflict(expected, "incomplete commit history");
@@ -98,7 +98,7 @@ final class DeltaLakeDeleteConflictChecker {
             try (var batches = engine.getJsonHandler().readJsonFiles(
                     DeltaKernelCompat.singleLogFile(file), CHANGES, Optional.empty())) {
                 while (batches.hasNext()) {
-                    delete.checkCancelled();
+                    changes.checkCancelled();
                     try (var rows = batches.next().getRows()) {
                         while (rows.hasNext()) {
                             nonempty = true;
@@ -119,7 +119,7 @@ final class DeltaLakeDeleteConflictChecker {
                                     lastAssigned = Math.max(lastAssigned, lastRowId(add, version));
                                 }
                             }
-                            if (!row.isNullAt(5) && delete.referencesOutput(row.getStruct(5))) {
+                            if (!row.isNullAt(5) && changes.referencesOutput(row.getStruct(5))) {
                                 throw conflict(version, "concurrent reference to a CDC output");
                             }
                         }
@@ -144,7 +144,7 @@ final class DeltaLakeDeleteConflictChecker {
         }
     }
 
-    private static long lastRowId(Row add, long version) {
+    private long lastRowId(Row add, long version) {
         if (add.isNullAt(4) || add.getLong(4) < 0 || add.isNullAt(5)) {
             throw conflict(version, "missing row tracking range for " + add.getString(0));
         }
@@ -167,10 +167,10 @@ final class DeltaLakeDeleteConflictChecker {
             throw conflict(version, "file selected for removal was replaced: " + path);
         }
         if (scanned.contains(identity)) {
-            throw conflict(version, "a file read by DELETE was replaced: " + path);
+            throw conflict(version, "a file read by " + changes.operation + " was replaced: " + path);
         }
-        if (delete.referencesOutput(file)) {
-            throw conflict(version, "concurrent reference to a DELETE output");
+        if (changes.referencesOutput(file)) {
+            throw conflict(version, "concurrent reference to a " + changes.operation + " output");
         }
         if (add && (file.isNullAt(2) || file.getBoolean(2))) {
             // Serializable applies to blind appends as well. A missing partition map is never
@@ -181,7 +181,7 @@ final class DeltaLakeDeleteConflictChecker {
         }
     }
 
-    private static long checkDomain(Row domain, long version, boolean tracking, long watermark) throws IOException {
+    private long checkDomain(Row domain, long version, boolean tracking, long watermark) throws IOException {
         if (!tracking || domain.isNullAt(0) || !ROW_TRACKING.equals(domain.getString(0))
                 || domain.isNullAt(1) || domain.isNullAt(2) || domain.getBoolean(2)) {
             throw conflict(version, "conflicting domain metadata");
@@ -205,13 +205,13 @@ final class DeltaLakeDeleteConflictChecker {
         if (!high.isIntegralNumber() || !high.canConvertToLong() || high.longValue() < -1
                 || config.size() != (config.has("domainName") ? 2 : 1)
                 || config.has("domainName") && !ROW_TRACKING.equals(config.get("domainName").asText())) {
-            throw conflict(version, "invalid row tracking domain");
+            throw new DorisConnectorException("Delta version " + version + " has an invalid row tracking domain");
         }
         return high.longValue();
     }
 
-    private static DorisConnectorException conflict(long version, String reason) {
-        return new DorisConnectorException("Delta DELETE conflicts with version " + version + ": "
+    private DorisConnectorException conflict(long version, String reason) {
+        return new DorisConnectorException("Delta " + changes.operation + " conflicts with version " + version + ": "
                 + reason + ". Retry the statement");
     }
 }

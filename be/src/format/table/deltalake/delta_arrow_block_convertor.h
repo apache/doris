@@ -49,7 +49,7 @@ public:
               _layouts(layouts),
               _sample(sample) {}
 
-    static constexpr auto SHREDDED_VARIANT_KEY = "doris.parquet.shredded_variant";
+    static constexpr auto VARIANT_KEY = "doris.delta.variant";
 
     static Status resolve_shredding_layouts(const schema::external::TSchema& schema,
                                             const std::map<std::string, std::string>& descriptions,

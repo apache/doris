@@ -35,7 +35,6 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
-import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
@@ -68,6 +67,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.function.Function;
 
 /**
  * Position-delete MERGE INTO plan synthesizer, invoked via PositionDeleteRowLevelDmlTransform.synthesize
@@ -84,6 +84,7 @@ public class ExternalRowLevelMergePlanBuilder {
     private final Expression onClause;
     private final List<MergeMatchedClause> matchedClauses;
     private final List<MergeNotMatchedClause> notMatchedClauses;
+    private final boolean writesDataFiles;
 
     /**
      * constructor.
@@ -105,6 +106,8 @@ public class ExternalRowLevelMergePlanBuilder {
                 Objects.requireNonNull(matchedClauses, "matchedClauses should not be null"));
         this.notMatchedClauses = Utils.fastToImmutableList(
                 Objects.requireNonNull(notMatchedClauses, "notMatchedClauses should not be null"));
+        this.writesDataFiles = matchedClauses.stream().anyMatch(clause -> !clause.isDelete())
+                || !notMatchedClauses.isEmpty();
     }
 
     private TableIf getTargetTable(ConnectContext ctx) {
@@ -126,39 +129,28 @@ public class ExternalRowLevelMergePlanBuilder {
     }
 
     private NamedExpression generateBranchLabel(Expression rowIdExpr) {
-        Expression matchedLabel = new NullLiteral(IntegerType.INSTANCE);
-        for (int i = matchedClauses.size() - 1; i >= 0; i--) {
-            MergeMatchedClause clause = matchedClauses.get(i);
-            if (i != matchedClauses.size() - 1 && !clause.getCasePredicate().isPresent()) {
-                throw new AnalysisException("Only the last matched clause could without case predicate.");
-            }
-            Expression currentResult = new IntegerLiteral(i);
-            if (clause.getCasePredicate().isPresent()) {
-                matchedLabel = MergeUtils.selectBranch(
-                        clause.getCasePredicate().get(), currentResult, matchedLabel);
-            } else {
-                matchedLabel = currentResult;
-            }
-        }
+        Expression matchedLabel = chooseAction(matchedClauses, MergeMatchedClause::getCasePredicate,
+                "Only the last matched clause could without case predicate.", 0,
+                new NullLiteral(IntegerType.INSTANCE));
+        Expression inserted = chooseAction(notMatchedClauses, MergeNotMatchedClause::getCasePredicate,
+                "Only the last not matched clause could without case predicate.",
+                matchedClauses.size(), new NullLiteral(IntegerType.INSTANCE));
+        Expression label = MergeUtils.selectBranch(new Not(new IsNull(rowIdExpr)), matchedLabel, inserted);
+        return new UnboundAlias(label, BRANCH_LABEL);
+    }
 
-        Expression notMatchedLabel = new NullLiteral(IntegerType.INSTANCE);
-        for (int i = notMatchedClauses.size() - 1; i >= 0; i--) {
-            MergeNotMatchedClause clause = notMatchedClauses.get(i);
-            if (i != notMatchedClauses.size() - 1 && !clause.getCasePredicate().isPresent()) {
-                throw new AnalysisException("Only the last not matched clause could without case predicate.");
+    private static <T> Expression chooseAction(List<T> clauses, Function<T, Optional<Expression>> predicate,
+            String missingPredicateError, int offset, Expression fallback) {
+        Expression label = fallback;
+        for (int i = clauses.size() - 1; i >= 0; i--) {
+            Optional<Expression> condition = predicate.apply(clauses.get(i));
+            if (i != clauses.size() - 1 && !condition.isPresent()) {
+                throw new AnalysisException(missingPredicateError);
             }
-            Expression currentResult = new IntegerLiteral(i + matchedClauses.size());
-            if (clause.getCasePredicate().isPresent()) {
-                notMatchedLabel = MergeUtils.selectBranch(
-                        clause.getCasePredicate().get(), currentResult, notMatchedLabel);
-            } else {
-                notMatchedLabel = currentResult;
-            }
+            Expression action = new IntegerLiteral(offset + i);
+            label = condition.isPresent() ? MergeUtils.selectBranch(condition.get(), action, label) : action;
         }
-
-        return new UnboundAlias(MergeUtils.selectBranch(
-                new Not(new IsNull(rowIdExpr)), matchedLabel, notMatchedLabel),
-                BRANCH_LABEL);
+        return label;
     }
 
     private List<Expression> buildDeleteProjection(Expression rowIdExpr, List<Column> columns) {
@@ -169,9 +161,11 @@ public class ExternalRowLevelMergePlanBuilder {
             if (!column.isVisible() && !column.isReservedPassthrough()) {
                 continue;
             }
-            List<String> nameParts = Lists.newArrayList(targetNameInPlan);
-            nameParts.add(column.getName());
-            projection.add(new UnboundSlot(nameParts));
+            // A delete-only position sink consumes the locator. Keep its output layout without
+            // pulling payload columns through the scan and join. ON and WHEN bind their own inputs.
+            boolean omitPayload = !writesDataFiles && !column.isReservedPassthrough();
+            projection.add(omitPayload
+                    ? new NullLiteral(DataType.fromCatalogType(column.getType())) : targetSlot(column.getName()));
         }
         return projection;
     }
@@ -192,9 +186,7 @@ public class ExternalRowLevelMergePlanBuilder {
         projection.add(rowIdExpr);
         for (Column column : columns) {
             if (column.isReservedPassthrough()) {
-                List<String> nameParts = Lists.newArrayList(targetNameInPlan);
-                nameParts.add(column.getName());
-                projection.add(new UnboundSlot(nameParts));
+                projection.add(targetSlot(column.getName()));
                 continue;
             }
             if (!column.isVisible()) {
@@ -211,9 +203,7 @@ public class ExternalRowLevelMergePlanBuilder {
                         value, columns, targetTable, ctx,
                         targetNameParts, targetAlias.orElse(null)));
             } else {
-                List<String> nameParts = Lists.newArrayList(targetNameInPlan);
-                nameParts.add(column.getName());
-                projection.add(new UnboundSlot(nameParts));
+                projection.add(targetSlot(column.getName()));
             }
         }
         if (!colNameToExpression.isEmpty()) {
@@ -308,8 +298,7 @@ public class ExternalRowLevelMergePlanBuilder {
             DataType outputType = outputTypes.get(i);
             Expression project = new NullLiteral(outputType);
             for (int j = 0; j < finalProjections.size(); j++) {
-                Expression branch = TypeCoercionUtils.castUnbound(
-                        finalProjections.get(j).get(i), outputType);
+                Expression branch = TypeCoercionUtils.castUnbound(finalProjections.get(j).get(i), outputType);
                 project = MergeUtils.selectBranch(
                         new EqualTo(new UnboundSlot(BRANCH_LABEL), new IntegerLiteral(j)),
                         branch, project);
@@ -319,53 +308,47 @@ public class ExternalRowLevelMergePlanBuilder {
         return output;
     }
 
-    private LogicalPlan buildMergeProjectPlan(ConnectContext ctx, ExternalTable icebergTable) {
-        List<Column> columns = ConnectorWriteSchemaUtils.pinAndGet(ctx, icebergTable);
-
-        LogicalPlan plan = generateBasePlan();
-        plan = injectRowIdColumn(plan, icebergTable);
-
-        Expression rowIdExpr = getTargetRowIdSlot();
-        if (!RowLevelDmlRowIdUtils.hasUnboundPlan(plan)) {
-            Optional<Slot> rowIdSlot = RowLevelDmlRowIdUtils.findRowIdSlot(plan.getOutput());
-            if (rowIdSlot.isPresent()) {
-                rowIdExpr = rowIdSlot.get();
-            }
-        }
-        List<NamedExpression> outputProjections = new ArrayList<>();
-        outputProjections.add(new UnboundStar(ImmutableList.of()));
+    private LogicalPlan buildMergeProjectPlan(ConnectContext ctx, PluginDrivenExternalTable table,
+            List<Column> columns) {
+        // A self-merge has two relations with the same table id. Only the target locator
+        // distinguishes matched rows from right-outer inserts.
+        NamedExpression rowIdExpr = targetSlot(Column.ICEBERG_ROWID_COL);
+        List<NamedExpression> hidden = new ArrayList<>();
         if (!Util.showHiddenColumns()) {
-            outputProjections.add((NamedExpression) rowIdExpr);
+            hidden.add(rowIdExpr);
             // Pass through the connector-reserved row-lineage columns in schema order (the connector appends
             // _row_id before _last_updated_sequence_number), read via the neutral reservedPassthrough marker
             // instead of matching iceberg column names.
             for (Column column : columns) {
                 if (column.isReservedPassthrough()) {
-                    outputProjections.add(getTargetRowLineageSlot(column.getName()));
+                    hidden.add(targetSlot(column.getName()));
                 }
             }
         }
-        outputProjections.add(generateBranchLabel(rowIdExpr));
-        plan = new LogicalProject<>(outputProjections, plan);
-
-        plan = new LogicalFilter<>(ImmutableSet.of(new Not(new IsNull(new UnboundSlot(BRANCH_LABEL)))), plan);
-
         List<List<Expression>> finalProjections = new ArrayList<>();
         for (MergeMatchedClause clause : matchedClauses) {
             if (clause.isDelete()) {
                 finalProjections.add(buildDeleteProjection(rowIdExpr, columns));
             } else {
-                finalProjections.add(buildUpdateProjection(
-                        clause, rowIdExpr, columns, ctx, icebergTable));
+                finalProjections.add(buildUpdateProjection(clause, rowIdExpr, columns, ctx, table));
             }
         }
 
         DataType rowIdType = DataType.fromCatalogType(
-                RowLevelDmlRowIdUtils.getRowIdColumn(icebergTable).getType());
+                RowLevelDmlRowIdUtils.getRowIdColumn(table).getType());
         for (MergeNotMatchedClause clause : notMatchedClauses) {
-            finalProjections.add(buildInsertProjection(
-                    clause, columns, ctx, icebergTable, rowIdType));
+            finalProjections.add(buildInsertProjection(clause, columns, ctx, table, rowIdType));
         }
+
+        NamedExpression label = generateBranchLabel(rowIdExpr);
+        LogicalPlan plan = generateBasePlan();
+        plan = injectRowIdColumn(plan, table);
+        List<NamedExpression> outputProjections = new ArrayList<>();
+        outputProjections.add(new UnboundStar(ImmutableList.of()));
+        outputProjections.addAll(hidden);
+        outputProjections.add(label);
+        plan = new LogicalProject<>(outputProjections, plan);
+        plan = new LogicalFilter<>(ImmutableSet.of(new Not(new IsNull(new UnboundSlot(BRANCH_LABEL)))), plan);
 
         List<String> colNames = new ArrayList<>();
         colNames.add(MergeOperation.OPERATION_COLUMN);
@@ -388,12 +371,13 @@ public class ExternalRowLevelMergePlanBuilder {
     }
 
     // package-visible: the generic RowLevelDmlCommand shell delegates synthesis here.
-    LogicalPlan buildMergePlan(ConnectContext ctx, ExternalTable icebergTable) {
-        LogicalPlan projectPlan = buildMergeProjectPlan(ctx, icebergTable);
+    LogicalPlan buildMergePlan(ConnectContext ctx, ExternalTable target) {
+        PluginDrivenExternalTable table = (PluginDrivenExternalTable) target;
+        List<Column> columns = ConnectorWriteSchemaUtils.pinAndGet(ctx, table);
+        LogicalPlan projectPlan = buildMergeProjectPlan(ctx, table, columns);
         // Project synthesis pins both the request-scoped writer columns and their identity. Read the snapshot
         // afterwards so the sink fence cannot retain the older cached identity while carrying newer columns.
-        PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema =
-                ((PluginDrivenExternalTable) icebergTable).getWriteSchemaSnapshot();
+        PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema = table.getWriteSchemaSnapshot();
 
         List<NamedExpression> outputExprs;
         if (!RowLevelDmlRowIdUtils.hasUnboundPlan(projectPlan)) {
@@ -407,13 +391,12 @@ public class ExternalRowLevelMergePlanBuilder {
         }
 
         return new LogicalExternalRowLevelMergeSink<>(
-                (ExternalDatabase) icebergTable.getDatabase(),
-                icebergTable,
+                (ExternalDatabase) table.getDatabase(),
+                table,
                 writeSchema.getWriteMetadataIdentity(),
-                ConnectorWriteSchemaUtils.pinAndGet(ctx, icebergTable),
+                columns,
                 outputExprs,
-                matchedClauses.stream().anyMatch(clause -> !clause.isDelete())
-                        || !notMatchedClauses.isEmpty(),
+                writesDataFiles,
                 true,
                 Optional.empty(),
                 Optional.empty(),
@@ -427,11 +410,7 @@ public class ExternalRowLevelMergePlanBuilder {
         return RowLevelDmlRowIdUtils.injectRowIdColumn(plan, targetTable);
     }
 
-    private Expression getTargetRowIdSlot() {
-        return new UnboundSlot(Column.ICEBERG_ROWID_COL);
-    }
-
-    private NamedExpression getTargetRowLineageSlot(String columnName) {
+    private NamedExpression targetSlot(String columnName) {
         List<String> nameParts = Lists.newArrayList(targetNameInPlan);
         nameParts.add(columnName);
         return new UnboundSlot(nameParts);

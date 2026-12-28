@@ -18,10 +18,16 @@
 
 package org.apache.doris.connector.deltalake;
 
+import io.delta.kernel.data.Row;
 import io.delta.kernel.defaults.engine.DefaultEngine;
+import io.delta.kernel.defaults.engine.DefaultJsonHandler;
+import io.delta.kernel.engine.JsonHandler;
 import io.delta.kernel.engine.ParquetHandler;
+import io.delta.kernel.utils.CloseableIterator;
 
-/** Default Kernel services with connector-owned Parquet publication and cleanup. */
+import java.io.IOException;
+
+/** Default Kernel services with connector-owned Parquet publication and checksum compatibility. */
 class DeltaLakeEngine extends DefaultEngine {
     private final ParquetHandler parquet;
     private final DeltaLakeFileIO fileIO;
@@ -38,6 +44,17 @@ class DeltaLakeEngine extends DefaultEngine {
 
     DeltaLakeFileIO fileIO() {
         return fileIO;
+    }
+
+    @Override
+    public JsonHandler getJsonHandler() {
+        return new DefaultJsonHandler(fileIO) {
+            @Override
+            public void writeJsonFileAtomically(String path, CloseableIterator<Row> rows, boolean overwrite)
+                    throws IOException {
+                super.writeJsonFileAtomically(path, DeltaKernelCompat.jsonWriteRows(path, rows), overwrite);
+            }
+        };
     }
 
     @Override

@@ -232,14 +232,23 @@ static void generate_data(Block* block, int8_t k1, int16_t k2, int32_t seq) {
 
 class TestDeltaWriterClusterKey : public ::testing::Test {
 public:
-    TestDeltaWriterClusterKey() {}
-    ~TestDeltaWriterClusterKey() {}
-    static void SetUpTestSuite() {
+    void SetUp() override {
+        // This local storage engine has no FileCacheFactory. Dropping the tablet would
+        // otherwise try to evict its segments through the uninitialized singleton.
+        config::enable_file_cache = false;
         config::min_file_descriptor_number = 100;
         set_up();
     }
 
-    static void TearDownTestSuite() { tear_down(); }
+    void TearDown() override {
+        tear_down();
+        config::min_file_descriptor_number = _saved_fd_limit;
+        config::enable_file_cache = _saved_file_cache;
+    }
+
+private:
+    const int32_t _saved_fd_limit = config::min_file_descriptor_number;
+    const bool _saved_file_cache = config::enable_file_cache;
 };
 
 TEST_F(TestDeltaWriterClusterKey, vec_sequence_col) {

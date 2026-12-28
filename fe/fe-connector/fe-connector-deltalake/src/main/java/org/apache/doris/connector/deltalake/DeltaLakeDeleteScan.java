@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.ConnectorTaskScheduler;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.thrift.TDeltaLakeDeleteTargetFile;
 import org.apache.doris.thrift.TDeltaLakeFileDesc;
 
@@ -37,14 +38,19 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 
-/** The DELETE target is identified by its projected row locator, not by how often the table was pinned. */
+/** The scan of old positions for a row change is identified by its projected locator. */
 final class DeltaLakeDeleteScan {
     // The position-delete plan builder in fe-core uses the same reserved name for all connectors.
     static final String ROW_ID = "__DORIS_ICEBERG_ROWID_COL__";
-    static final ConnectorColumn COLUMN = new ConnectorColumn(ROW_ID,
+    // ConnectorType validates fieldNames.contains(null), which List.of rejects even for a lookup.
+    private static final ConnectorColumn COLUMN = new ConnectorColumn(ROW_ID,
             ConnectorType.structOf(Arrays.asList("file_path", "row_position"),
                     List.of(ConnectorType.of("STRING"), ConnectorType.of("BIGINT"))),
             "Delta Lake file and physical row position", false, null, false).invisible();
+    private static final ConnectorColumn TRACKED_COLUMN = new ConnectorColumn(ROW_ID,
+            ConnectorType.structOf(Arrays.asList("file_path", "row_position", "row_id"),
+                    List.of(ConnectorType.of("STRING"), ConnectorType.of("BIGINT"), ConnectorType.of("BIGINT"))),
+            "Delta Lake file, physical row position and stable row ID", false, null, false).invisible();
 
     enum Locator implements ConnectorColumnHandle {
         INSTANCE
@@ -53,21 +59,37 @@ final class DeltaLakeDeleteScan {
     private final long catalogId;
     private final DeltaLakeTableHandle target;
     private final long version;
+    private final WriteOperation operation;
+    private final String materializedId;
     private final ConnectorTaskScheduler tasks;
     private final List<DeltaLakeMetadataDelete> filters = new ArrayList<>();
     private DeltaLakeMetadataDelete statementPredicate;
     private DeltaLakeGlueCatalog.DeleteRegistration glueRegistration;
     private boolean unfiltered;
     private volatile boolean additionalRead;
-    private volatile Map<String, TDeltaLakeDeleteTargetFile> candidates;
+    private Map<String, TDeltaLakeDeleteTargetFile> candidates;
+    private int pendingScans;
 
-    DeltaLakeDeleteScan(ConnectorSession session, DeltaLakeTableHandle target, Snapshot snapshot) {
+    DeltaLakeDeleteScan(ConnectorSession session, DeltaLakeTableHandle target, Snapshot snapshot,
+            WriteOperation operation) {
         catalogId = session.getCatalogId();
         this.target = target;
         version = snapshot.getVersion();
+        this.operation = operation;
+        // A DELETE never has to copy an ID into a new image of the changed row.
+        materializedId = operation != WriteOperation.DELETE && DeltaKernelCompat.rowTrackingEnabled(snapshot)
+                ? DeltaKernelCompat.rowTrackingColumns(snapshot).id() : null;
         // StmtExecutor closes the query task groups on cancellation, including while
         // FE is publishing a finished BE write. Split completion alone is not cancellation.
         tasks = session.getTaskScheduler(ConnectorTaskScheduler.Stage.METADATA);
+    }
+
+    WriteOperation operation() {
+        return operation;
+    }
+
+    ConnectorColumn locatorColumn() {
+        return materializedId == null ? COLUMN : TRACKED_COLUMN;
     }
 
     boolean isCancelled() {
@@ -76,7 +98,7 @@ final class DeltaLakeDeleteScan {
 
     synchronized void checkRegistration(DeltaLakeGlueCatalog.DeleteRegistration current) {
         if (glueRegistration != null && !glueRegistration.equals(current)) {
-            throw new DorisConnectorException("Delta Glue registration changed during DELETE");
+            throw new DorisConnectorException("Delta Glue registration changed during " + operation);
         }
         glueRegistration = current;
     }
@@ -92,7 +114,8 @@ final class DeltaLakeDeleteScan {
 
     void verify(ConnectorSession session, DeltaLakeTableHandle handle, long pinnedVersion) {
         if (!owns(session, handle) || pinnedVersion != version) {
-            throw new DorisConnectorException("Delta DELETE target changed during planning: " + handle.getPath());
+            throw new DorisConnectorException("Delta " + operation + " target changed during planning: "
+                    + handle.getPath());
         }
     }
 
@@ -110,7 +133,8 @@ final class DeltaLakeDeleteScan {
             files.forEach((path, file) -> {
                 var previous = union.putIfAbsent(path, file);
                 if (previous != null && !previous.equals(file)) {
-                    throw new DorisConnectorException("Conflicting Delta DELETE target scans for " + path);
+                    throw new DorisConnectorException("Conflicting Delta " + operation + " target scans for "
+                            + path);
                 }
             });
             files = union;
@@ -145,14 +169,64 @@ final class DeltaLakeDeleteScan {
     }
 
     Map<String, TDeltaLakeDeleteTargetFile> candidates() {
-        var files = candidates;
-        if (files == null) {
-            throw new DorisConnectorException("Missing Delta DELETE target scan for " + target.getPath());
-        }
-        return files;
+        return candidates(false);
     }
 
-    static TDeltaLakeDeleteTargetFile describe(Row row, TDeltaLakeFileDesc descriptor,
+    synchronized Map<String, TDeltaLakeDeleteTargetFile> candidates(boolean writesData) {
+        if (pendingScans != 0) {
+            throw new DorisConnectorException("Incomplete Delta " + operation + " target scan for "
+                    + target.getPath());
+        }
+        if (candidates == null) {
+            // For example, ON false folds the entire target side to a NULL locator. Grant no
+            // retirement rights: both BE and FE reject any old position against this empty set.
+            // The MERGE still uses its original snapshot and conflicts with every later version.
+            if (operation == WriteOperation.MERGE && writesData) {
+                return Map.of();
+            }
+            throw new DorisConnectorException("Missing Delta " + operation + " target scan for " + target.getPath());
+        }
+        return candidates;
+    }
+
+    synchronized Files beginFiles() {
+        ++pendingScans;
+        return new Files();
+    }
+
+    // Each invocation of planScan has private candidates. Publish them together only after
+    // successful enumeration, so a cancelled scan cannot leave a partial target list.
+    final class Files {
+        private final Map<String, TDeltaLakeDeleteTargetFile> files = new HashMap<>();
+
+        private Files() {
+        }
+
+        void add(Row row, TDeltaLakeFileDesc descriptor, String path, long size, Map<String, String> partitions) {
+            String original = DeltaKernelCompat.originalFilePath(row);
+            descriptor.setOriginalFilePath(original);
+            var file = describe(row, descriptor, path, size, partitions);
+            if (materializedId != null) {
+                if (!file.isSetBaseRowId() || file.getBaseRowId() < 0 || !file.isSetDefaultRowCommitVersion()
+                        || file.getDefaultRowCommitVersion() < 0) {
+                    throw new DorisConnectorException("Missing Delta row identity for " + original);
+                }
+                descriptor.setBaseRowId(file.getBaseRowId()).setMaterializedRowIdColumnName(materializedId);
+            }
+            if (files.putIfAbsent(original, file) != null) {
+                throw new DorisConnectorException("Multiple active Delta files at " + original);
+            }
+        }
+
+        void finish(DeltaLakeMetadataDelete filter) {
+            synchronized (DeltaLakeDeleteScan.this) {
+                complete(files, filter);
+                --pendingScans;
+            }
+        }
+    }
+
+    private static TDeltaLakeDeleteTargetFile describe(Row row, TDeltaLakeFileDesc descriptor,
             String path, long size, Map<String, String> partitions) {
         // Materialize values while the Kernel batch is still open. Keep the exact log identity
         // separate from the physical URI (for example, "dir%20a/f" versus "file:/.../dir a/f").

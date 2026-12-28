@@ -20,6 +20,7 @@
 #include <gen_cpp/DataSinks_types.h>
 
 #include <algorithm>
+#include <string_view>
 
 #include "core/block/materialize_block.h"
 #include "core/column/column_const.h"
@@ -107,8 +108,8 @@ Status delta_rewrite_column(const TFieldPtr& ref, ColumnDefinition* column) {
     return Status::OK();
 }
 
-// One reader per source. Each output rolls independently and stays private until both
-// row counts have been checked and the complete DELETE report can be published.
+// The reader and at most two independently rolling streams live only for this source.
+// Closed files remain owned by the local DELETE writer until the final report.
 class DeltaRewriteFile {
 public:
     DeltaRewriteFile(VDeltaLakeCowWriter& owner, const TDeltaLakeDeleteTargetFile& source,
@@ -146,13 +147,15 @@ public:
                                      .scanner_profile = _owner.profile}));
         reader.set_batch_size(_owner.state->batch_size());
         const auto events = _rows.changes ? static_cast<int64_t>(_rows.changes->cardinality()) : 0;
+        const bool mixed = events > 0 && !_rows.preimages.isEmpty() &&
+                           _rows.preimages.cardinality() != static_cast<uint64_t>(events);
         const bool only_events = _rows.survivors == 0;
         const bool split = !only_events && events > 0;
         const auto& mask = only_events ? _rows.changes : _rows.excluded;
-        auto status =
-                reader.prepare_rewrite(options, mask, only_events, std::move(_tracking), split);
+        auto status = reader.prepare_rewrite(options, mask, only_events, std::move(_tracking),
+                                             split || mixed);
         if (status.ok()) {
-            status = _copy(reader, split);
+            status = _copy(reader, mixed, split);
         }
         auto closed = reader.close();
         RETURN_IF_ERROR(status);
@@ -175,21 +178,8 @@ private:
         schema::external::TSchema schema;
         std::unique_ptr<VDeltaLakePartitionWriter> writer;
         int64_t rows = 0;
+        int64_t file_updates = 0;
     };
-
-    static void _append_hidden(schema::external::TSchema& schema, const std::string& name,
-                               TPrimitiveType::type type) {
-        auto field = std::make_shared<schema::external::TField>();
-        field->__set_name(name);
-        field->__set_is_optional(true);
-        // Hidden fields are addressed by physical name in all mapping modes. The
-        // Parquet writer uses -1 to omit the field ID.
-        field->__set_id(-1);
-        TColumnType column;
-        column.__set_type(type);
-        field->__set_type(column);
-        schema.root_field.fields.emplace_back().__set_field_ptr(field);
-    }
 
     Status _projection(format::SplitReadOptions* options) {
         const auto& sink = _owner.sink;
@@ -238,7 +228,8 @@ private:
             if (_rows.survivors > 0) {
                 _events.schema = _data.schema;
             }
-            _append_hidden(_events.schema, "_change_type", TPrimitiveType::STRING);
+            VDeltaLakeTableWriter::append_hidden(_events.schema, "_change_type",
+                                                 TPrimitiveType::STRING);
         }
         if (_rows.survivors > 0 && sink.__isset.materialized_row_id_column_name) {
             if (!_source.__isset.base_row_id || !_source.__isset.default_row_commit_version ||
@@ -250,13 +241,43 @@ private:
                     sink.materialized_row_id_column_name,
                     sink.materialized_row_commit_version_column_name, _source.base_row_id,
                     _source.default_row_commit_version});
-            _append_hidden(_data.schema, _tracking->id_name, TPrimitiveType::BIGINT);
-            _append_hidden(_data.schema, _tracking->version_name, TPrimitiveType::BIGINT);
+            VDeltaLakeTableWriter::append_hidden(_data.schema, _tracking->id_name,
+                                                 TPrimitiveType::BIGINT);
+            VDeltaLakeTableWriter::append_hidden(_data.schema, _tracking->version_name,
+                                                 TPrimitiveType::BIGINT);
         }
         return Status::OK();
     }
 
-    Status _copy(format::deltalake::DeltaReader& reader, bool split) {
+    void _append_change_type(Block& block, bool mixed) {
+        auto changes = ColumnString::create();
+        ColumnPtr column;
+        if (mixed) {
+            const auto offset = block.columns() - 1;
+            const auto& positions =
+                    assert_cast<const ColumnInt64&>(*block.get_by_position(offset).column);
+            DORIS_CHECK(positions.size() == block.rows());
+            changes->reserve(block.rows());
+            for (auto pos : positions.get_data()) {
+                const bool update = _rows.preimages.contains(static_cast<uint64_t>(pos));
+                _events.file_updates += update;
+                std::string_view type = update ? "update_preimage" : "delete";
+                changes->insert_data(type.data(), type.size());
+            }
+            block.erase_tail(offset);
+            column = std::move(changes);
+        } else {
+            // A single event type needs no per-row classification.
+            const bool update = !_rows.preimages.isEmpty();
+            _events.file_updates += update ? block.rows() : 0;
+            std::string_view type = update ? "update_preimage" : "delete";
+            changes->insert_data(type.data(), type.size());
+            column = ColumnConst::create(std::move(changes), block.rows());
+        }
+        block.insert({std::move(column), std::make_shared<DataTypeString>(), "_change_type"});
+    }
+
+    Status _copy(format::deltalake::DeltaReader& reader, bool mixed, bool split) {
         bool eof = false;
         while (!eof) {
             RETURN_IF_CANCELLED(_owner.state);
@@ -269,15 +290,15 @@ private:
                 continue;
             }
             if (split) {
-                RETURN_IF_ERROR(_split(block));
+                RETURN_IF_ERROR(_split(block, mixed));
             } else {
-                RETURN_IF_ERROR(_write(_rows.changes ? _events : _data, block));
+                RETURN_IF_ERROR(_write(_rows.changes ? _events : _data, block, mixed));
             }
         }
         return Status::OK();
     }
 
-    Status _split(Block& block) {
+    Status _split(Block& block, bool mixed) {
         // The reader already excluded the old DV. The extra file position comes before
         // any tracking columns. Only the surviving data rows retain those tracking columns.
         const size_t pos = _columns.size();
@@ -292,11 +313,11 @@ private:
         }
         if (events > 0) {
             Block before = block;
-            before.erase_tail(pos);
+            before.erase_tail(pos + (mixed ? 1 : 0));
             if (events < rows) {
                 Block::filter_block_internal(&before, selected);
             }
-            RETURN_IF_ERROR(_write(_events, before));
+            RETURN_IF_ERROR(_write(_events, before, mixed));
         }
         if (events < rows) {
             block.erase(pos);
@@ -306,20 +327,17 @@ private:
                 }
                 Block::filter_block_internal(&block, selected);
             }
-            RETURN_IF_ERROR(_write(_data, block));
+            RETURN_IF_ERROR(_write(_data, block, false));
         }
         return Status::OK();
     }
 
-    Status _write(Output& out, Block& block) {
+    Status _write(Output& out, Block& block, bool mixed) {
         if (out.writer && out.writer->should_roll(_owner.sink.target_file_size_bytes)) {
             RETURN_IF_ERROR(_finish(out));
         }
         if (out.cdc) {
-            auto change = ColumnString::create();
-            change->insert_data("delete", 6);
-            block.insert({ColumnConst::create(std::move(change), block.rows()),
-                          std::make_shared<DataTypeString>(), "_change_type"});
+            _append_change_type(block, mixed);
         }
         materialize_block_inplace(block);
         RETURN_IF_ERROR(deltalake::validate_write_block(out.schema, block));
@@ -346,6 +364,10 @@ private:
         int64_t stats_ns = 0;
         RETURN_IF_ERROR(out.writer->finish(&report, !out.cdc && _owner.sink.collect_column_stats,
                                            &stats_ns));
+        if (out.cdc && _owner.sink.write_mode != TDeltaLakeWriteMode::DELETE_COW) {
+            report.__set_updated_rows(out.file_updates);
+            out.file_updates = 0;
+        }
         out.rows += report.row_count;
         _owner.reports.emplace_back(std::move(report));
         out.writer->transfer_cleanup(_owner.cleanups);

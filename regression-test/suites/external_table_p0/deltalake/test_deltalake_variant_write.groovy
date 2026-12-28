@@ -101,6 +101,18 @@ suite("test_deltalake_variant_write", "p0,external,deltalake,external_docker") {
             sparkSql("set spark.sql.parquet.enableVectorizedReader=false")
             sparkSql("set spark.sql.variant.allowReadingShredded=true")
 
+            // Spark must also decode ordinary two-field Variant groups, including the
+            // distinction between a JSON null and a SQL NULL.
+            String plain = "${catalog}.${db}.unshredded"
+            String sparkPlain = "delta.`${root.resolve(db).resolve('unshredded').toUri()}`"
+            sql "create table ${plain} (id int not null, v variant)"
+            sql """insert into ${plain} values (1,parse_to_variant('{"a":1}')),
+                    (2,parse_to_variant('null')), (3,cast(null as variant))"""
+            String projection = "select id,to_json(v),cast(v is null as int) from "
+            def sparkRows = rows(sparkSql("${projection}${sparkPlain} order by id"))
+            assertEquals(3, sparkRows.size())
+            assertEquals(sparkRows, rows(sql("${projection}${plain} order by id")))
+
             for (String mode : ["none", "name"]) {
                 String shortName = "shredded_${mode}"
                 String target = "${catalog}.${db}.${shortName}"
@@ -132,8 +144,21 @@ suite("test_deltalake_variant_write", "p0,external,deltalake,external_docker") {
                 int physicallyShredded = 0
                 dorisPaths.each { location ->
                     def metadata = footer(location)
-                    def rootVariant = metadata.getSchema().find { it.getLogicalType()?.isSetVARIANT() }
-                    assertNotNull(rootVariant)
+                    // The root's first child is the primitive id. The second is the Variant
+                    // group, whose physical name depends on column mapping. Spark 4.0 reads
+                    // the logical type from Delta and rejects Parquet's VARIANT annotation.
+                    def schema = metadata.getSchema()
+                    assertEquals(2, schema[0].getNumChildren())
+                    assertTrue(schema[1].isSetType())
+                    def rootVariant = schema[2]
+                    assertFalse(rootVariant.isSetType())
+                    assertFalse(rootVariant.isSetLogicalType())
+                    assertTrue(rootVariant.getNumChildren() in [2, 3])
+                    assertEquals(["metadata", "value"], schema[3..4]*.name)
+                    assertEquals(FieldRepetitionType.REQUIRED, schema[3].getRepetitionType())
+                    if (rootVariant.getNumChildren() == 3) {
+                        assertEquals("typed_value", schema[5].name)
+                    }
                     assertEquals(mode == "name", rootVariant.isSetFieldId())
                     def internal = metadata.getSchema().findAll {
                         ["metadata", "value", "typed_value", "stable", "k", "o", "n"].contains(it.name)

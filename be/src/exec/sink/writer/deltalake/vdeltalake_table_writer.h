@@ -19,6 +19,7 @@
 
 #include <gen_cpp/DataSinks_types.h>
 
+#include <memory>
 #include <optional>
 #include <set>
 
@@ -33,7 +34,16 @@ class VDeltaLakePartitionWriter;
 
 class VDeltaLakeTableWriter final : public VDeltaLakeWriter {
 public:
+    // A row change publishes its data and CDC files only after every source file
+    // has been validated. Even a rolled file stays owned by the outer writer.
+    struct ImageOutput {
+        DorisVector<TDeltaLakeCommitData>& reports;
+        DorisVector<std::function<void()>>& cleanups;
+    };
+
     VDeltaLakeTableWriter(const TDataSink& sink, const VExprContextSPtrs& exprs);
+    VDeltaLakeTableWriter(std::shared_ptr<const TDeltaLakeTableSink> sink,
+                          const VExprContextSPtrs& exprs, ImageOutput output);
     ~VDeltaLakeTableWriter() override;
 
     using Key = DorisVector<std::optional<std::string>>;
@@ -43,20 +53,30 @@ public:
                                      const std::shared_ptr<const IDataType>& type,
                                      const schema::external::TField& field,
                                      const std::optional<std::string>& value, Field* result);
+    static void append_hidden(schema::external::TSchema& schema, const std::string& name,
+                              TPrimitiveType::type type);
 
 private:
+    struct Partition;
     Status _open(RuntimeProfile* profile) override;
     Status _write(Block block) override;
     Status _finish_writes() override;
     void _reset() override;
-    Status _finish(const Key& key, VDeltaLakePartitionWriter* writer);
+    Status _finish(const Key& key, Partition& partition);
+    Status _finish_file(const Key& key, VDeltaLakePartitionWriter& writer, bool cdc,
+                        int64_t updates);
     Status _write_partition(const Key& key, Block& block);
+    Status _write_images(Partition& partition, Block& block);
 
-    const TDeltaLakeTableSink _sink;
+    const std::shared_ptr<const TDeltaLakeTableSink> _spec;
+    const TDeltaLakeTableSink& _sink;
+    const schema::external::TSchema& _input_schema;
+    std::optional<ImageOutput> _images;
     VExprContextSPtrs _file_exprs;
     schema::external::TSchema _file_schema;
+    schema::external::TSchema _cdc_schema;
     std::set<size_t> _partition_indices;
-    DorisMap<Key, std::unique_ptr<VDeltaLakePartitionWriter>> _writers;
+    DorisMap<Key, std::unique_ptr<Partition>> _writers;
     int64_t _target_size = 0;
     RuntimeProfile::Counter* _rows = nullptr;
     RuntimeProfile::Counter* _files = nullptr;

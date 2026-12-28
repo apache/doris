@@ -166,11 +166,20 @@ final class DeltaLakeHistorySystemTable implements DeltaLakeSystemTable {
         return splits;
     }
 
-    private static long[] normalizedMtimes(List<FileStatus> files, int first) {
+    static long[] normalizedMtimes(List<FileStatus> files, int first) {
         long[] timestamps = new long[files.size() - first];
         long previous = Long.MIN_VALUE;
         for (int i = 0; i < files.size(); i++) {
-            long mtime = files.get(i).getModificationTime();
+            FileStatus file = files.get(i);
+            long mtime = file.getModificationTime();
+            // Spark history uses getFileStatus for pre-ICT commits. S3 HEAD exposes whole
+            // seconds even when LIST returns milliseconds. Match HEAD without a request
+            // per commit, before disambiguating commits in the same second.
+            String path = file.getPath();
+            if (path.regionMatches(true, 0, "s3:", 0, 3) || path.regionMatches(true, 0, "s3a:", 0, 4)
+                    || path.regionMatches(true, 0, "s3n:", 0, 4)) {
+                mtime -= Math.floorMod(mtime, 1000L);
+            }
             previous = DeltaKernelCompat.monotonicMtime(previous, mtime);
             if (i >= first) {
                 timestamps[i - first] = previous;
