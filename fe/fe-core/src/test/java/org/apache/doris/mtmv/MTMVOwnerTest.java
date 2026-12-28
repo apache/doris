@@ -20,6 +20,7 @@ package org.apache.doris.mtmv;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.PrimitiveType;
@@ -301,6 +302,12 @@ public class MTMVOwnerTest {
         Auth mockAuth = Mockito.mock(Auth.class);
         AccessControllerManager mockAccess = Mockito.mock(AccessControllerManager.class);
         Mockito.when(mockAuth.doesUserExist(alice)).thenReturn(true);
+        Mockito.when(mockAccess.checkWorkloadGroupPriv(
+                Mockito.any(ConnectContext.class), Mockito.anyString(), Mockito.eq(PrivPredicate.USAGE)))
+                .thenReturn(true);
+        Mockito.when(mockAccess.checkWorkloadGroupPriv(
+                Mockito.any(UserIdentity.class), Mockito.anyString(), Mockito.eq(PrivPredicate.USAGE)))
+                .thenReturn(true);
         Mockito.when(mockAccess.checkTblPriv(Mockito.any(ConnectContext.class),
                 Mockito.eq(InternalCatalog.INTERNAL_CATALOG_NAME),
                 Mockito.eq("db1"), Mockito.eq("mv1"), Mockito.eq(PrivPredicate.CREATE)))
@@ -332,9 +339,12 @@ public class MTMVOwnerTest {
                         .thenReturn(new MTMVPlanUtil.QueryAnalysisResult(
                                 Collections.emptySet(), Collections.emptySet(), false));
                 JobException ex = Assertions.assertThrows(JobException.class, task::run);
-                Assertions.assertTrue(ex.getMessage().toLowerCase().contains("denied"),
+                Assertions.assertTrue(ex.getMessage().contains("Create_priv"),
                         "Expected CREATE denial, got: " + ex.getMessage());
             }
+            Mockito.verify(mockAccess).checkTblPriv(Mockito.any(ConnectContext.class),
+                    Mockito.eq(InternalCatalog.INTERNAL_CATALOG_NAME),
+                    Mockito.eq("db1"), Mockito.eq("mv1"), Mockito.eq(PrivPredicate.CREATE));
             Mockito.verify(mtmv, Mockito.never()).markPartitionsForRebuild(Mockito.anySet());
         } finally {
             Deencapsulation.setField(Env.getCurrentEnv(), "auth", originalAuth);
@@ -447,6 +457,10 @@ public class MTMVOwnerTest {
         Mockito.when(mockAccess.checkWorkloadGroupPriv(
                 Mockito.argThat((ConnectContext c) -> c != null && alice.equals(c.getCurrentUserIdentity())),
                 Mockito.eq("wg_allowed"), Mockito.eq(PrivPredicate.USAGE))).thenReturn(true);
+        Mockito.when(mockAccess.checkWorkloadGroupPriv(
+                Mockito.eq(alice), Mockito.eq("wg_allowed"), Mockito.eq(PrivPredicate.USAGE))).thenReturn(true);
+        Mockito.when(mockAccess.checkWorkloadGroupPriv(
+                Mockito.eq(alice), Mockito.eq("wg_revoked"), Mockito.eq(PrivPredicate.USAGE))).thenReturn(false);
         Mockito.when(mockAccess.checkResourcePriv(
                 Mockito.argThat((ConnectContext c) -> c != null && alice.equals(c.getCurrentUserIdentity())),
                 Mockito.eq("ai_restricted"), Mockito.eq(PrivPredicate.USAGE))).thenReturn(false);
@@ -462,13 +476,25 @@ public class MTMVOwnerTest {
         try {
             Assertions.assertThrows(AnalysisException.class,
                     () -> MTMVPropertyUtil.validateResourceBindingForOwner(
-                            alice, null, null, "SET_VAR(workload_group='wg_restricted')", false, true));
+                            alice, null, null, "SET_VAR(workload_group='wg_restricted')", false, false, true));
             Assertions.assertThrows(AnalysisException.class,
                     () -> MTMVPropertyUtil.validateResourceBindingForOwner(
-                            alice, null, null, "SET_VAR(default_ai_resource='ai_restricted')", false, true));
+                            alice, null, null, "SET_VAR(default_ai_resource='ai_restricted')", false, false, true));
             Assertions.assertDoesNotThrow(() -> MTMVPropertyUtil.validateResourceBindingForOwner(
                     alice, null, null, "SET_VAR(workload_group='wg_allowed', default_ai_resource='ai_allowed')",
-                    false, true));
+                    false, false, true));
+            // Untouched MV workload_group 'wg_revoked' shadowed by refresh_hints 'wg_allowed' must not
+            // reject an unrelated tuning-hint ALTER (validateWorkloadGroup=false), while explicitly
+            // altering workload_group to 'wg_revoked' (validateWorkloadGroup=true) must still fail.
+            Assertions.assertDoesNotThrow(() -> MTMVPropertyUtil.validateResourceBindingForOwner(
+                    alice, null, "wg_revoked",
+                    "SET_VAR(workload_group='wg_allowed', parallel_pipeline_task_num=4)",
+                    false, false, true));
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> MTMVPropertyUtil.validateResourceBindingForOwner(
+                            alice, null, "wg_revoked",
+                            "SET_VAR(workload_group='wg_allowed')",
+                            false, true, false));
             Assertions.assertSame(adminCaller, ConnectContext.get());
         } finally {
             Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", originalAccess);
@@ -597,6 +623,41 @@ public class MTMVOwnerTest {
                     ExternalSearchTableValuedFunction.class, "refuseDataPolicies",
                     "es_ctl", table, Collections.singleton("c1"), "search", "t1"));
         } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testFunctionRegistryFindUdfBuilderUsesMvCacheOwnerIdentity() {
+        UserIdentity alice = UserIdentity.createAnalyzedUserIdentWithIp("alice", "%");
+        AccessControllerManager originalAccess = Env.getCurrentEnv().getAccessManager();
+        AccessControllerManager mockAccess = Mockito.mock(AccessControllerManager.class);
+        // ADMIN has DB SELECT on db1, but MV owner alice does not.
+        Mockito.when(mockAccess.checkDbPriv(
+                Mockito.any(ConnectContext.class), Mockito.eq(InternalCatalog.INTERNAL_CATALOG_NAME),
+                Mockito.eq("db1"), Mockito.eq(PrivPredicate.SELECT))).thenReturn(true);
+        Mockito.when(mockAccess.checkDbPriv(
+                Mockito.eq(alice), Mockito.eq(InternalCatalog.INTERNAL_CATALOG_NAME),
+                Mockito.eq("db1"), Mockito.eq(PrivPredicate.SELECT))).thenReturn(false);
+        Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", mockAccess);
+
+        ConnectContext adminCtx = new ConnectContext();
+        adminCtx.setEnv(Env.getCurrentEnv());
+        adminCtx.setCurrentUserIdentity(UserIdentity.ADMIN);
+        adminCtx.setThreadLocalInfo();
+        try (StatementContext stmtCtx = new StatementContext(adminCtx, null)) {
+            adminCtx.setStatementContext(stmtCtx);
+            stmtCtx.setMvCacheOwnerIdentity(alice);
+            FunctionRegistry registry = new FunctionRegistry();
+            registry.findUdfBuilder("db1", "my_alias_fn");
+            Mockito.verify(mockAccess).checkDbPriv(
+                    Mockito.eq(alice), Mockito.eq(InternalCatalog.INTERNAL_CATALOG_NAME),
+                    Mockito.eq("db1"), Mockito.eq(PrivPredicate.SELECT));
+            Mockito.verify(mockAccess, Mockito.never()).checkDbPriv(
+                    Mockito.any(ConnectContext.class), Mockito.eq(InternalCatalog.INTERNAL_CATALOG_NAME),
+                    Mockito.eq("db1"), Mockito.eq(PrivPredicate.SELECT));
+        } finally {
+            Deencapsulation.setField(Env.getCurrentEnv(), "accessManager", originalAccess);
             ConnectContext.remove();
         }
     }

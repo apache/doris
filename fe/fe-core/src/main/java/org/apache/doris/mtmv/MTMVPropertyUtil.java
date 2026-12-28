@@ -236,7 +236,7 @@ public class MTMVPropertyUtil {
      */
     public static void validateResourceBindingForOwner(UserIdentity owner, String effectiveComputeGroup,
             String effectiveWorkloadGroup, String effectiveRefreshHints,
-            boolean validateComputeGroup, boolean validateRefreshHints) {
+            boolean validateComputeGroup, boolean validateWorkloadGroup, boolean validateRefreshHints) {
         // Install a clean owner-only ConnectContext so role resolution uses only the owner's durable
         // privileges (matching background refresh tasks, never caller session-only authenticated roles)
         // while keeping a valid thread-local context for downstream cloud compute-group diagnostics.
@@ -270,8 +270,12 @@ public class MTMVPropertyUtil {
             if (validateComputeGroup && !StringUtils.isEmpty(effectiveComputeGroup)) {
                 analyzeComputeGroup(effectiveOwner, effectiveComputeGroup);
             }
-            if (!StringUtils.isEmpty(effectiveWorkloadGroup)) {
+            if (validateWorkloadGroup && !StringUtils.isEmpty(effectiveWorkloadGroup)) {
                 analyzeWorkloadGroup(effectiveOwner, effectiveWorkloadGroup);
+            }
+            if (!StringUtils.isEmpty(runtimeWorkloadGroup)
+                    && (!validateWorkloadGroup || !runtimeWorkloadGroup.equals(effectiveWorkloadGroup))) {
+                analyzeWorkloadGroup(effectiveOwner, runtimeWorkloadGroup);
             }
             if (Config.isCloudMode() && !StringUtils.isEmpty(runtimeComputeGroup)
                     && !StringUtils.isEmpty(runtimeWorkloadGroup)) {

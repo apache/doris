@@ -542,7 +542,7 @@ public class MTMV extends OlapTable {
         return true;
     }
 
-    private static final class ResourceBinding {
+    public static final class ResourceBinding {
         private final String computeGroup;
         private final String workloadGroup;
         private final String refreshHints;
@@ -553,6 +553,22 @@ public class MTMV extends OlapTable {
             this.workloadGroup = workloadGroup;
             this.refreshHints = refreshHints;
             this.owner = owner;
+        }
+
+        public String getComputeGroup() {
+            return computeGroup;
+        }
+
+        public String getWorkloadGroup() {
+            return workloadGroup;
+        }
+
+        public String getRefreshHints() {
+            return refreshHints;
+        }
+
+        public UserIdentity getOwner() {
+            return owner;
         }
 
         private boolean matches(String currentCg, String currentWg, String currentRefreshHints,
@@ -595,11 +611,11 @@ public class MTMV extends OlapTable {
                     : binding.refreshHints;
             MTMVPropertyUtil.validateResourceBindingForOwner(
                     binding.owner, effectiveCg, effectiveWg, effectiveRefreshHints,
-                    changesCg, changesRefreshHints);
+                    changesCg, changesWg, changesRefreshHints);
         } while (!tryApplyMvProperties(alterMTMV, false, binding));
     }
 
-    private ResourceBinding readResourceBinding() {
+    public ResourceBinding readResourceBinding() {
         readMvLock();
         try {
             return new ResourceBinding(

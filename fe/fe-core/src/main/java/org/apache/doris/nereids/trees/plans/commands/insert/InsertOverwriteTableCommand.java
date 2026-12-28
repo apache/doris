@@ -231,6 +231,22 @@ public class InsertOverwriteTableCommand extends Command
             );
         }
         LogicalPlan logicalQuery = this.logicalQuery.get();
+        // For internal MV refresh, check the owner's target CREATE privilege before planner.plan()
+        // acquires table read locks so any synchronous LDAP role cache refresh happens outside
+        // metadata lock scope.
+        if (targetTableIf instanceof OlapTable
+                && InsertIntoTableCommand.resolveInternalMvRefreshTarget(ctx, targetTableIf)) {
+            OlapTable targetOlapTable = (OlapTable) targetTableIf;
+            if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
+                    targetOlapTable.getDatabase().getCatalog().getName(),
+                    targetOlapTable.getQualifiedDbName(), targetOlapTable.getName(), PrivPredicate.CREATE)) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLEACCESS_DENIED_ERROR, "CREATE",
+                        ctx.getQualifiedUser(),
+                        ctx.getRemoteIP() != null ? ctx.getRemoteIP()
+                                : ctx.getCurrentUserIdentity().getHost(),
+                        targetOlapTable.getQualifiedDbName() + ": " + targetOlapTable.getName());
+            }
+        }
         LogicalPlanAdapter logicalPlanAdapter = new LogicalPlanAdapter(logicalQuery, ctx.getStatementContext());
         NereidsPlanner planner = new NereidsPlanner(ctx.getStatementContext());
         LineageInfoExtractor.registerAnalyzePlanHook(ctx.getStatementContext(), planner);

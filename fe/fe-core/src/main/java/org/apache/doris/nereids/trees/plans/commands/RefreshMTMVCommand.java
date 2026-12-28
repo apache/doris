@@ -76,6 +76,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     private final Optional<IvmDryRunLimit> dryRunLimit;
     private Plan explainPlan;
     private Optional<NereidsPlanner> explainPlanner = Optional.empty();
+    private MTMV explainMtmv;
 
     public RefreshMTMVCommand(RefreshMTMVInfo refreshMTMVInfo) {
         this(refreshMTMVInfo, false, false, Optional.empty());
@@ -230,6 +231,7 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
         refreshMTMVInfo.analyze(ctx);
         MTMV mtmv = getMtmv();
         MTMVPlanUtil.checkOwnerExists(mtmv.getOwner());
+        explainMtmv = mtmv;
         explainPlan = null;
         explainPlanner = Optional.empty();
         ConnectContext explainCtx = createExplainConnectContext(mtmv);
@@ -243,7 +245,8 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
 
     @Override
     public Plan getExplainPlan(ConnectContext ctx) throws Exception {
-        initializeExplainPlanIfNeeded(getMtmv(), ctx.getStatementContext(), ctx);
+        MTMV targetMtmv = explainMtmv != null ? explainMtmv : getMtmv();
+        initializeExplainPlanIfNeeded(targetMtmv, ctx.getStatementContext(), ctx);
         return explainPlan;
     }
 
@@ -285,7 +288,8 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
     @Override
     public Optional<NereidsPlanner> getExplainPlanner(
             LogicalPlan logicalPlan, StatementContext ctx) throws Exception {
-        initializeExplainPlanIfNeeded(getMtmv(), ctx, ctx.getConnectContext());
+        MTMV targetMtmv = explainMtmv != null ? explainMtmv : getMtmv();
+        initializeExplainPlanIfNeeded(targetMtmv, ctx, ctx.getConnectContext());
         return explainPlanner;
     }
 
@@ -294,6 +298,13 @@ public class RefreshMTMVCommand extends Command implements Forward, Explainable 
             throws Exception {
         if (explainPlan != null) {
             return;
+        }
+        if (statementContext != null && statementContext.getMtmvRefreshTargetId() != -1L
+                && statementContext.getMtmvRefreshTargetId() != mtmv.getId()) {
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                    "Resolved materialized view '" + mtmv.getName() + "' (id=" + mtmv.getId()
+                            + ") does not match explain target id "
+                            + statementContext.getMtmvRefreshTargetId());
         }
         // createRefreshCommand installs an EXPLAIN-kind rewrite context for both the
         // INCREMENTAL and COMPLETE branches, so guards that protect real execution (and

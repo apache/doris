@@ -1739,9 +1739,16 @@ public class MTMVTask extends AbstractTask {
         }
         if (Config.isCloudMode()) {
             checkComputeGroupBeforeTask(ctx, declaredComputeGroup);
-            String boundCluster = ctx.getCloudCluster(false);
-            if (!Strings.isNullOrEmpty(boundCluster)) {
-                ((org.apache.doris.cloud.catalog.CloudEnv) Env.getCurrentEnv()).checkCloudClusterPriv(boundCluster);
+            if (!declaredComputeGroup.isPresent()) {
+                String boundCluster = ctx.getCloudCluster(false);
+                if (!Strings.isNullOrEmpty(boundCluster)) {
+                    // For borrowed placement, resolve virtual compute groups to their effective physical
+                    // group (matching backend placement) before checking owner USAGE privilege.
+                    String effectiveCluster = Env.getCurrentEnv().getComputeGroupMgr()
+                            .getComputeGroupByName(boundCluster).getName();
+                    ((org.apache.doris.cloud.catalog.CloudEnv) Env.getCurrentEnv())
+                            .checkCloudClusterPriv(effectiveCluster);
+                }
             }
         }
         if (Config.enable_workload_group && Env.getCurrentEnv().getWorkloadGroupMgr() != null) {
