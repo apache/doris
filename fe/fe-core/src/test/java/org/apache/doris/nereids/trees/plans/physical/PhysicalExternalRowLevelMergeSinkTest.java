@@ -331,15 +331,14 @@ public class PhysicalExternalRowLevelMergeSinkTest {
     }
 
     @Test
-    public void requiredDistributionUsesLogicalNamesEvenWithOptionalPartitioningDisabled() {
-        connectContext.getSessionVariable().enableIcebergMergePartitioning = false;
+    public void nameBoundIdentityPartitionUsesLogicalNamesAndPreservesUserOperationColumn() {
+        connectContext.getSessionVariable().enableIcebergMergePartitioning = true;
         Column key = new Column("p", PrimitiveType.INT);
         SlotReference keySlot = new SlotReference("new_p", IntegerType.INSTANCE);
         SlotReference op = new SlotReference(MergeOperation.OPERATION_COLUMN, IntegerType.INSTANCE);
         SlotReference rowId = new SlotReference(Column.ICEBERG_ROWID_COL, IntegerType.INSTANCE);
         PluginDrivenExternalTable table = pluginTable(spec(0, field("identity", null, "p", "p", -1)),
                 ImmutableList.of(key), true);
-        Mockito.when(table.requiresRowLevelWriteDistribution()).thenReturn(true);
         Column data = new Column("operation", PrimitiveType.INT);
         SlotReference dataSlot = new SlotReference("operation", IntegerType.INSTANCE);
         PhysicalExternalRowLevelMergeSink<Plan> sink = sinkWith(table, ImmutableList.of(data, key),

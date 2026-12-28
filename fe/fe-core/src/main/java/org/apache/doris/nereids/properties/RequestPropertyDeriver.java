@@ -18,8 +18,6 @@
 package org.apache.doris.nereids.properties;
 
 import org.apache.doris.common.Pair;
-import org.apache.doris.datasource.ExternalTable;
-import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.PlanContext;
 import org.apache.doris.nereids.hint.DistributeHint;
 import org.apache.doris.nereids.hint.Hint;
@@ -153,16 +151,10 @@ public class RequestPropertyDeriver extends PlanVisitor<Void, PlanContext> {
         return null;
     }
 
-    private boolean canRelaxRowLevelDistribution(ExternalTable target) {
-        return connectContext != null && !connectContext.getSessionVariable().enableStrictConsistencyDml
-                && (!(target instanceof PluginDrivenExternalTable)
-                        || !((PluginDrivenExternalTable) target).requiresRowLevelWriteDistribution());
-    }
-
     @Override
     public Void visitPhysicalExternalRowLevelDeleteSink(
             PhysicalExternalRowLevelDeleteSink<? extends Plan> deleteSink, PlanContext context) {
-        if (canRelaxRowLevelDistribution(deleteSink.getTargetTable())) {
+        if (connectContext != null && !connectContext.getSessionVariable().enableStrictConsistencyDml) {
             addRequestPropertyToChildren(PhysicalProperties.ANY);
         } else {
             addRequestPropertyToChildren(deleteSink.getRequirePhysicalProperties());
@@ -174,7 +166,8 @@ public class RequestPropertyDeriver extends PlanVisitor<Void, PlanContext> {
     public Void visitPhysicalExternalRowLevelMergeSink(
             PhysicalExternalRowLevelMergeSink<? extends Plan> mergeSink, PlanContext context) {
         if (!mergeSink.isRequireMergeCardinalityCheck()
-                && canRelaxRowLevelDistribution(mergeSink.getTargetTable())) {
+                && connectContext != null
+                && !connectContext.getSessionVariable().enableStrictConsistencyDml) {
             addRequestPropertyToChildren(PhysicalProperties.ANY);
         } else {
             // SQL MERGE cardinality is mandatory even when optional UPDATE consistency is disabled.

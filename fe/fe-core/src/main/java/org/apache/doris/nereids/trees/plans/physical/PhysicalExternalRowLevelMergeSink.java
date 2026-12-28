@@ -261,10 +261,7 @@ public class PhysicalExternalRowLevelMergeSink<CHILD_TYPE extends Plan>
         }
 
         ConnectContext ctx = ConnectContext.get();
-        // A connector can require distribution independently of the optional Iceberg setting.
-        if (ctx == null || (!ctx.getSessionVariable().isEnableIcebergMergePartitioning()
-                && (!(targetTable instanceof PluginDrivenExternalTable)
-                        || !((PluginDrivenExternalTable) targetTable).requiresRowLevelWriteDistribution()))) {
+        if (ctx == null || !ctx.getSessionVariable().isEnableIcebergMergePartitioning()) {
             if (rowIdExprId != null && operationExprId != null) {
                 // Route only delete images by row ID; unmatched inserts have NULL row IDs and must
                 // remain distributable instead of collapsing onto one exchange channel.

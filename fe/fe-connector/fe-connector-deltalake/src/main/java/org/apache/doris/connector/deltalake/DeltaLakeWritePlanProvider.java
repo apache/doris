@@ -85,12 +85,6 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
     }
 
     @Override
-    public boolean requiresRowLevelWriteDistribution() {
-        // Every original file must have exactly one writer assembling its vector or replacement.
-        return true;
-    }
-
-    @Override
     public ConnectorWritePartitionSpec getWritePartitioning(ConnectorSession session, ConnectorTableHandle handle) {
         var table = (DeltaLakeTableHandle) handle;
         Snapshot snapshot = DeltaLakeStatementScope.dataSnapshot(session, table, runtime,

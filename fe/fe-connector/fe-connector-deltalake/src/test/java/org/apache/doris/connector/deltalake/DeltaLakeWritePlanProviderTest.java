@@ -162,7 +162,6 @@ class DeltaLakeWritePlanProviderTest {
         Request bound = bind(Map.of());
         var table = bound.table();
         var writes = connector.getWritePlanProvider(table);
-        Assertions.assertTrue(writes.requiresRowLevelWriteDistribution());
         var update = new Request(table, bound.columns(), bound.identity(), Map.of(),
                 operation, false, Optional.empty());
         Assertions.assertThrows(DorisConnectorException.class, () -> writes.planWrite(session, update));
