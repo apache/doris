@@ -20,16 +20,21 @@ package org.apache.doris.nereids.trees.expressions.functions.agg;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.expression.CheckLegalityAfterRewrite;
+import org.apache.doris.nereids.trees.expressions.Add;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Crc32;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DecimalV3Literal;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.PreparePlaceholderLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.types.CharType;
@@ -104,6 +109,38 @@ class DataSketchesQuantilesDoublesUnionAggTest {
     }
 
     @Test
+    void testBeFoldableParametersDeferredUntilPostRewrite() {
+        Expression beRank = new Add(MEDIAN, new Cast(new Crc32(new VarcharLiteral("")), DoubleType.INSTANCE));
+        Expression beCriteria = new Cast(new Crc32(new VarcharLiteral("")), VarcharType.SYSTEM_DEFAULT);
+        DataSketchesQuantilesDoublesUnionAgg agg =
+                new DataSketchesQuantilesDoublesUnionAgg(SKETCH, beRank, beCriteria);
+        agg.checkLegalityBeforeTypeCoercion();
+        Assertions.assertSame(agg, agg.rewriteWhenAnalyze());
+        Assertions.assertThrows(AnalysisException.class,
+                () -> CheckLegalityAfterRewrite.INSTANCE.rewrite(agg, null));
+
+        DataSketchesQuantilesDoublesUnionAgg onlyBeCriteria =
+                new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(-0.0), beCriteria);
+        onlyBeCriteria.checkLegalityBeforeTypeCoercion();
+        Expression partiallyCanonical = onlyBeCriteria.rewriteWhenAnalyze();
+        Assertions.assertEquals(0L,
+                Double.doubleToRawLongBits(((DoubleLiteral) partiallyCanonical.child(1)).getValue()));
+        Assertions.assertSame(beCriteria, partiallyCanonical.child(2));
+        Assertions.assertThrows(AnalysisException.class,
+                () -> CheckLegalityAfterRewrite.INSTANCE.rewrite(partiallyCanonical, null));
+
+        Expression checked = CheckLegalityAfterRewrite.INSTANCE.rewrite(
+                new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(-0.0),
+                        new StringLiteral("exclusive")), null);
+        Assertions.assertEquals(new DoubleLiteral(-0.0), checked.child(1));
+        Assertions.assertEquals(new StringLiteral("exclusive"), checked.child(2));
+        Assertions.assertThrows(AnalysisException.class, () -> CheckLegalityAfterRewrite.INSTANCE.rewrite(
+                new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(2.0)), null));
+        Assertions.assertThrows(AnalysisException.class, () -> CheckLegalityAfterRewrite.INSTANCE.rewrite(
+                new DataSketchesQuantilesDoublesUnionAgg(SKETCH, MEDIAN, new StringLiteral("invalid")), null));
+    }
+
+    @Test
     void testDistinctSurvivesRewritesAndIsRejected() {
         DataSketchesQuantilesDoublesUnionAgg agg = new DataSketchesQuantilesDoublesUnionAgg(SKETCH, MEDIAN);
         DataSketchesQuantilesDoublesUnionAgg distinct = agg.withDistinctAndChildren(true, agg.children());
@@ -147,6 +184,20 @@ class DataSketchesQuantilesDoublesUnionAggTest {
                     () -> new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(2.0))
                             .rewriteWhenAnalyze());
 
+            DataSketchesQuantilesDoublesUnionAgg badRankWithCriteriaParam =
+                    new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(2.0), criteriaParam);
+            Assertions.assertThrows(AnalysisException.class, badRankWithCriteriaParam::rewriteWhenAnalyze);
+            Expression coercedBadRank = TypeCoercionUtils.processBoundFunction(badRankWithCriteriaParam);
+            Assertions.assertThrows(AnalysisException.class,
+                    ((RewriteWhenAnalyze) coercedBadRank)::rewriteWhenAnalyze);
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(SKETCH, rankParam, new StringLiteral("UNKNOWN"))
+                            .rewriteWhenAnalyze());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(
+                            SKETCH, SlotReference.of("r", DoubleType.INSTANCE), criteriaParam)
+                            .rewriteWhenAnalyze());
+
             stmtCtx.setPrepareStage(false);
             Assertions.assertThrows(AnalysisException.class, agg::checkLegalityBeforeTypeCoercion);
             Assertions.assertThrows(AnalysisException.class, agg::rewriteWhenAnalyze);
@@ -166,38 +217,51 @@ class DataSketchesQuantilesDoublesUnionAggTest {
             stmtCtx.setPrepareStage(true);
             ImmutableList<Placeholder> placeholders = ImmutableList.of(
                     new Placeholder(stmtCtx.getNextPlaceholderId()),
+                    new Placeholder(stmtCtx.getNextPlaceholderId()),
                     new Placeholder(stmtCtx.getNextPlaceholderId()));
             stmtCtx.setPlaceholders(placeholders);
             ctx.setStatementContext(stmtCtx);
             ctx.setThreadLocalInfo();
 
             DataSketchesQuantilesDoublesUnionAgg agg = new DataSketchesQuantilesDoublesUnionAgg(
-                    SKETCH, new StringLiteral("0"), new StringLiteral("1"));
+                    SKETCH, new PreparePlaceholderLiteral("0"), new PreparePlaceholderLiteral("1"));
             agg.checkLegalityBeforeTypeCoercion();
             Assertions.assertSame(agg, agg.rewriteWhenAnalyze());
             agg.checkLegalityAfterRewrite();
 
+            DataSketchesQuantilesDoublesUnionAgg castRank = new DataSketchesQuantilesDoublesUnionAgg(
+                    SKETCH, new Cast(new PreparePlaceholderLiteral("2"), DoubleType.INSTANCE));
+            castRank.checkLegalityBeforeTypeCoercion();
+            Assertions.assertSame(castRank, castRank.rewriteWhenAnalyze());
+            castRank.checkLegalityAfterRewrite();
+
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(2.0))
+                            .rewriteWhenAnalyze());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new StringLiteral("0"))
+                            .checkLegalityBeforeTypeCoercion());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> new DataSketchesQuantilesDoublesUnionAgg(
+                            SKETCH, new PreparePlaceholderLiteral("0"), new StringLiteral("UNKNOWN"))
+                            .rewriteWhenAnalyze());
             Assertions.assertThrows(AnalysisException.class,
                     () -> new DataSketchesQuantilesDoublesUnionAgg(
                             SKETCH, SlotReference.of("r", DoubleType.INSTANCE)).checkLegalityBeforeTypeCoercion());
             Assertions.assertThrows(AnalysisException.class,
                     () -> new DataSketchesQuantilesDoublesUnionAgg(
-                            SKETCH, new StringLiteral("0"), SKETCH).checkLegalityBeforeTypeCoercion());
+                            SKETCH, new PreparePlaceholderLiteral("0"), SKETCH).checkLegalityBeforeTypeCoercion());
             Assertions.assertThrows(AnalysisException.class,
                     () -> new DataSketchesQuantilesDoublesUnionAgg(
-                            new IntegerLiteral(1), new StringLiteral("0")).checkLegalityBeforeTypeCoercion());
+                            new IntegerLiteral(1), new PreparePlaceholderLiteral("0"))
+                            .checkLegalityBeforeTypeCoercion());
             DataSketchesQuantilesDoublesUnionAgg distinct = agg.withDistinctAndChildren(true, agg.children());
             Assertions.assertThrows(AnalysisException.class, distinct::checkLegalityBeforeTypeCoercion);
 
-            stmtCtx.setPlaceholders(ImmutableList.of());
-            Assertions.assertThrows(AnalysisException.class,
-                    () -> new DataSketchesQuantilesDoublesUnionAgg(SKETCH, new DoubleLiteral(2.0))
-                            .rewriteWhenAnalyze());
-
-            stmtCtx.setPlaceholders(placeholders);
             stmtCtx.setPrepareStage(false);
             Assertions.assertThrows(AnalysisException.class, agg::checkLegalityBeforeTypeCoercion);
             Assertions.assertThrows(AnalysisException.class, agg::rewriteWhenAnalyze);
+            Assertions.assertThrows(AnalysisException.class, castRank::rewriteWhenAnalyze);
         } finally {
             ConnectContext.remove();
             FeConstants.runningUnitTest = savedRunningUnitTest;

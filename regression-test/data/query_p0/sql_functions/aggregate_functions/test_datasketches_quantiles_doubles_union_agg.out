@@ -53,3 +53,6 @@
 -- !weighted_mixed_k --
 10	1000	10
 
+-- !fold_be --
+2	3
+

@@ -18,7 +18,6 @@
 package org.apache.doris.nereids.trees.expressions.functions.agg;
 
 import org.apache.doris.catalog.FunctionSignature;
-import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
@@ -26,7 +25,9 @@ import org.apache.doris.nereids.trees.expressions.functions.AlwaysNullable;
 import org.apache.doris.nereids.trees.expressions.functions.ExplicitlyCastableSignature;
 import org.apache.doris.nereids.trees.expressions.functions.RewriteWhenAnalyze;
 import org.apache.doris.nereids.trees.expressions.literal.DoubleLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.literal.NumericLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.PreparePlaceholderLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.expressions.visitor.ExpressionVisitor;
@@ -36,7 +37,6 @@ import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.VarBinaryType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.ExpressionUtils;
-import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
@@ -86,35 +86,28 @@ public class DataSketchesQuantilesDoublesUnionAgg extends AggregateFunction
     @Override
     public void checkLegalityBeforeTypeCoercion() {
         checkDistinct();
-        if (FlightSqlPlaceholder.hasUnboundValue(this)) {
-            return;
+        if (!hasUnboundPrepareParameter(getArgument(0))) {
+            DataType input = getArgumentType(0);
+            if (!(input.isStringType() || input.isVarcharType() || input.isVarBinaryType() || input.isNullType())) {
+                throw new AnalysisException(NAME + " requires a STRING, VARCHAR or VARBINARY sketch, got " + input);
+            }
         }
-        DataType input = getArgumentType(0);
-        if (!(input.isStringType() || input.isVarcharType() || input.isVarBinaryType() || input.isNullType())) {
-            throw new AnalysisException(NAME + " requires a STRING, VARCHAR or VARBINARY sketch, got " + input);
-        }
-        boolean deferMysqlPrepareTypes = isMysqlPrepareWithPlaceholders();
-        if (!getArgument(1).isConstant() || (!deferMysqlPrepareTypes && !getArgumentType(1).isNumericType())) {
+        Expression rank = getArgument(1);
+        if (!hasUnboundPrepareParameter(rank) && (!rank.isConstant() || !getArgumentType(1).isNumericType())) {
             throw invalidRank();
         }
-        if (arity() == 3 && (!getArgument(2).isConstant()
-                || (!deferMysqlPrepareTypes && !getArgumentType(2).isStringLikeType()))) {
-            throw invalidCriteria();
+        if (arity() == 3) {
+            Expression criteria = getArgument(2);
+            if (!hasUnboundPrepareParameter(criteria)
+                    && (!criteria.isConstant() || !getArgumentType(2).isStringLikeType())) {
+                throw invalidCriteria();
+            }
         }
     }
 
-    private boolean isMysqlPrepareWithPlaceholders() {
-        ConnectContext context = ConnectContext.get();
-        if (context == null || context.getConnectType() == ConnectContext.ConnectType.ARROW_FLIGHT_SQL) {
-            return false;
-        }
-        StatementContext statementContext = context.getStatementContext();
-        return statementContext != null && statementContext.isPrepareStage()
-                && !statementContext.getPlaceholders().isEmpty();
-    }
-
-    private boolean hasUnboundPrepareParameter() {
-        return FlightSqlPlaceholder.hasUnboundValue(this) || isMysqlPrepareWithPlaceholders();
+    private static boolean hasUnboundPrepareParameter(Expression argument) {
+        return FlightSqlPlaceholder.hasUnboundValue(argument)
+                || PreparePlaceholderLiteral.hasUnboundValue(argument);
     }
 
     private void checkDistinct() {
@@ -131,8 +124,7 @@ public class DataSketchesQuantilesDoublesUnionAgg extends AggregateFunction
         return new AnalysisException(NAME + " requires search_criteria to be a constant 'INCLUSIVE' or 'EXCLUSIVE'");
     }
 
-    private DoubleLiteral checkedRank() {
-        Expression folded = ExpressionUtils.foldConstantArgument(getArgument(1));
+    private DoubleLiteral checkedRankLiteral(Expression folded) {
         if (!(folded instanceof NumericLiteral)) {
             throw invalidRank();
         }
@@ -143,8 +135,7 @@ public class DataSketchesQuantilesDoublesUnionAgg extends AggregateFunction
         return new DoubleLiteral(rank == 0 ? 0.0 : rank);
     }
 
-    private VarcharLiteral checkedCriteria() {
-        Expression folded = ExpressionUtils.foldConstantArgument(getArgument(2));
+    private VarcharLiteral checkedCriteriaLiteral(Expression folded) {
         if (!(folded instanceof StringLikeLiteral)) {
             throw invalidCriteria();
         }
@@ -155,30 +146,59 @@ public class DataSketchesQuantilesDoublesUnionAgg extends AggregateFunction
         return new VarcharLiteral(criteria);
     }
 
-    @Override
-    public Expression rewriteWhenAnalyze() {
+    private DataSketchesQuantilesDoublesUnionAgg canonicalizeConstantArguments(boolean allowDeferredFold) {
         checkDistinct();
-        if (hasUnboundPrepareParameter()) {
+        Expression rank = getArgument(1);
+        Expression newRank = rank;
+        if (!hasUnboundPrepareParameter(rank)) {
+            if (!rank.isConstant()) {
+                throw invalidRank();
+            }
+            Expression folded = ExpressionUtils.foldConstantArgument(rank);
+            if (folded instanceof Literal || !allowDeferredFold) {
+                DoubleLiteral canonical = checkedRankLiteral(folded);
+                if (!(rank instanceof DoubleLiteral)
+                        || Double.doubleToRawLongBits(((DoubleLiteral) rank).getValue())
+                                != Double.doubleToRawLongBits(canonical.getValue())) {
+                    newRank = canonical;
+                }
+            }
+        }
+        if (arity() == 2) {
+            return newRank == rank ? this
+                    : withDistinctAndChildren(isDistinct(), ImmutableList.of(getArgument(0), newRank));
+        }
+        Expression criteria = getArgument(2);
+        Expression newCriteria = criteria;
+        if (!hasUnboundPrepareParameter(criteria)) {
+            if (!criteria.isConstant()) {
+                throw invalidCriteria();
+            }
+            Expression folded = ExpressionUtils.foldConstantArgument(criteria);
+            if (folded instanceof Literal || !allowDeferredFold) {
+                VarcharLiteral canonical = checkedCriteriaLiteral(folded);
+                if (!(criteria instanceof VarcharLiteral)
+                        || !((VarcharLiteral) criteria).getValue().equals(canonical.getValue())) {
+                    newCriteria = canonical;
+                }
+            }
+        }
+        if (newRank == rank && newCriteria == criteria) {
             return this;
         }
-        // Bind the validated literals even when general constant folding is disabled.
-        DoubleLiteral rank = checkedRank();
-        if (arity() == 2) {
-            return withChildren(ImmutableList.of(getArgument(0), rank));
-        }
-        return withChildren(ImmutableList.of(getArgument(0), rank, checkedCriteria()));
+        return withDistinctAndChildren(isDistinct(), ImmutableList.of(getArgument(0), newRank, newCriteria));
+    }
+
+    @Override
+    public Expression rewriteWhenAnalyze() {
+        // Bind FE-foldable literals even when general constant folding is disabled, while leaving
+        // BE-foldable constant expressions for FoldConstantRuleOnBE before post-rewrite validation.
+        return canonicalizeConstantArguments(true);
     }
 
     @Override
     public void checkLegalityAfterRewrite() {
-        checkDistinct();
-        if (hasUnboundPrepareParameter()) {
-            return;
-        }
-        checkedRank();
-        if (arity() == 3) {
-            checkedCriteria();
-        }
+        canonicalizeConstantArguments(false);
     }
 
     @Override

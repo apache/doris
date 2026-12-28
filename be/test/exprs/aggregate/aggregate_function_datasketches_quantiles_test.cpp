@@ -271,15 +271,92 @@ TEST_F(DataSketchesQuantilesTest, MixedCompactedPrecisionInteriorQuantile) {
     }
 }
 
+TEST_F(DataSketchesQuantilesTest, ExactMixedPrecisionOrderIndependent) {
+    auto skewed_k16 = [&]() {
+        Sketch sketch(16);
+        for (int i = 0; i < 15; ++i) {
+            sketch.update(10.0);
+        }
+        sketch.update(1000.0);
+        const auto bytes = sketch.serialize();
+        return std::string(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    }();
+    struct Case {
+        std::string small;
+        std::string large;
+        uint64_t expected_n;
+        bool expected_estimation;
+        double expected_median;
+    };
+    const Case cases[] = {
+            {.small = skewed_k16,
+             .large = repeated_image(128, 16, 1000.0),
+             .expected_n = 32,
+             .expected_estimation = false,
+             .expected_median = 1000.0},
+            {.small = repeated_image(16, 16, 10.0),
+             .large = repeated_image(128, 240, 1000.0),
+             .expected_n = 256,
+             .expected_estimation = true,
+             .expected_median = 1000.0},
+    };
+    for (const auto& c : cases) {
+        for (bool small_first : {true, false}) {
+            // Direct merge in both arrival orders.
+            {
+                AggregateFunctionGuard state(fn.get());
+                add(state.data(), small_first ? c.small : c.large, 0.5);
+                add(state.data(), small_first ? c.large : c.small, 0.5);
+                const auto sketch = payload(serialize(state.data()));
+                EXPECT_EQ(sketch.get_n(), c.expected_n);
+                EXPECT_EQ(sketch.get_k(), 128);
+                EXPECT_EQ(sketch.is_estimation_mode(), c.expected_estimation);
+                EXPECT_EQ(result(state.data()), c.expected_median);
+            }
+            // Merge across exchange serialize/restore in both arrival orders.
+            {
+                AggregateFunctionGuard local(fn.get());
+                AggregateFunctionGuard partial(fn.get());
+                AggregateFunctionGuard final_state(fn.get());
+                add(local.data(), small_first ? c.small : c.large, 0.5);
+                restore(partial.data(), serialize(local.data()));
+                add(final_state.data(), small_first ? c.large : c.small, 0.5);
+                fn->merge(final_state.data(), partial.data(), arena);
+                const auto state = serialize(final_state.data());
+                restore(final_state.data(), state);
+                const auto sketch = payload(serialize(final_state.data()));
+                EXPECT_EQ(sketch.get_n(), c.expected_n);
+                EXPECT_EQ(sketch.get_k(), 128);
+                EXPECT_EQ(sketch.is_estimation_mode(), c.expected_estimation);
+                EXPECT_EQ(result(final_state.data()), c.expected_median);
+            }
+        }
+    }
+}
+
 TEST_F(DataSketchesQuantilesTest, EndpointsAndNativeRounding) {
     AggregateFunctionGuard state(fn.get());
-    for (const auto* criterion : {"INCLUSIVE", "EXCLUSIVE"}) {
-        for (double rank : {0.0, 1.0}) {
+    for (const auto* criterion : {"INCLUSIVE", "EXCLUSIVE", "inClusive", "exclusive"}) {
+        for (double rank : {0.0, -0.0, 1.0}) {
             fn->reset(state.data());
             add(state.data(), image(2, 4), rank, criterion);
             EXPECT_EQ(result(state.data()), rank == 0 ? 1 : 4);
+            if (rank == 0) {
+                const auto state_bytes = serialize(state.data());
+                EXPECT_EQ(unaligned_load<uint64_t>(state_bytes.data() + 2), 0ULL);
+            }
         }
     }
+    fn->reset(state.data());
+    add(state.data(), image(2, 4), -0.0, "inClusive");
+    add(state.data(), image(2, 4), 0.0, "INCLUSIVE");
+    EXPECT_EQ(result(state.data()), 1);
+    fn->reset(state.data());
+    add(state.data(), image(128, 4), 0.5, "inClusive");
+    EXPECT_EQ(result(state.data()), 2);
+    fn->reset(state.data());
+    add(state.data(), image(128, 4), 0.5, "exclusive");
+    EXPECT_EQ(result(state.data()), 3);
     fn->reset(state.data());
     add(state.data(), image(128, 100), 0.07);
     EXPECT_EQ(result(state.data()), 8);

@@ -17,9 +17,11 @@
 
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <optional>
 #include <quantiles_sketch.hpp>
+#include <string_view>
 
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
@@ -39,6 +41,20 @@ namespace {
 
 constexpr auto NAME = "datasketches_quantiles_doubles_union_agg";
 using Sketch = datasketches::quantiles_sketch<double, std::less<>, CustomStdAllocator<double>>;
+
+bool equals_ascii_upper(std::string_view input, std::string_view upper) {
+    if (input.size() != upper.size()) {
+        return false;
+    }
+    for (size_t i = 0; i < input.size(); ++i) {
+        const auto c = static_cast<unsigned char>(input[i]);
+        const auto folded = (c >= 'a' && c <= 'z') ? static_cast<char>(c - ('a' - 'A')) : input[i];
+        if (folded != upper[i]) {
+            return false;
+        }
+    }
+    return true;
+}
 
 // Validate Compact SerVer 3 items directly from the serialized bytes before
 // Sketch::deserialize(). quantiles_sketch::const_iterator copies the entire sketch
@@ -172,7 +188,7 @@ struct QuantilesState {
                 throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: invalid rank", NAME);
             }
             adopt(std::forward<Input>(input));
-            rank = input_rank;
+            rank = input_rank == 0 ? 0.0 : input_rank;
             inclusive = input_inclusive;
             return;
         }
@@ -182,6 +198,14 @@ struct QuantilesState {
         }
         if (input.get_n() > std::numeric_limits<uint64_t>::max() - sketch->get_n()) {
             throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: sample count overflow", NAME);
+        }
+        if (!sketch->is_estimation_mode() && !input.is_estimation_mode() &&
+            input.get_k() > sketch->get_k()) {
+            Sketch upgraded(input.get_k());
+            upgraded.merge(*sketch);
+            upgraded.merge(std::forward<Input>(input));
+            sketch.emplace(std::move(upgraded));
+            return;
         }
         sketch->merge(std::forward<Input>(input));
     }
@@ -237,16 +261,16 @@ public:
         if (input.is_empty()) {
             return;
         }
-        // FE folds both parameters to non-null canonical literals.
+        // FE canonicalizes FE-foldable literals; BE-folded literals may retain casing or -0.0.
         const auto rank =
                 assert_cast<const ColumnFloat64&, TypeCheckOnRelease::DISABLE>(*columns[1])
                         .get_element(row_num);
         bool inclusive = true;
         if (argument_types.size() == 3) {
             const auto criterion = columns[2]->get_data_at(row_num).to_string_view();
-            inclusive = criterion == "INCLUSIVE";
+            inclusive = equals_ascii_upper(criterion, "INCLUSIVE");
             // An unknown criterion must not silently select exclusive search.
-            if (!inclusive && criterion != "EXCLUSIVE") {
+            if (!inclusive && !equals_ascii_upper(criterion, "EXCLUSIVE")) {
                 throw Exception(ErrorCode::INVALID_ARGUMENT, "{}: invalid search criterion", NAME);
             }
         }
@@ -312,7 +336,7 @@ public:
         }
         auto& state = data(place);
         state.adopt(std::move(sketch));
-        state.rank = rank;
+        state.rank = rank == 0 ? 0.0 : rank;
         state.inclusive = flags & INCLUSIVE;
     }
 

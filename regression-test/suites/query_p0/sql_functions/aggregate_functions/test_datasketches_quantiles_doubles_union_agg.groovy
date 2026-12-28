@@ -165,6 +165,20 @@ suite("test_datasketches_quantiles_doubles_union_agg") {
             exception reason
         }
     }
+    sql "set enable_fold_constant_by_be = true"
+    qt_fold_be """
+        SELECT ds_quantiles_doubles_estimate(sk, 0.5 + CAST(crc32('') AS DOUBLE)),
+               ds_quantiles_doubles_estimate(sk, 0.5 + CAST(crc32('') AS DOUBLE),
+                   if(crc32('') = 0, 'exclusive', 'inclusive'))
+        FROM quantiles_doubles_input WHERE grp = 1
+    """
+    expectFailure("""SELECT ds_quantiles_doubles_estimate(sk, 2.0 + CAST(crc32('') AS DOUBLE))
+        FROM quantiles_doubles_input WHERE grp = 1""", "requires rank")
+    expectFailure("""SELECT ds_quantiles_doubles_estimate(sk, 0.5, if(crc32('') = 0, 'invalid', 'inclusive'))
+        FROM quantiles_doubles_input WHERE grp = 1""", "requires search_criteria")
+    sql "set enable_fold_constant_by_be = false"
+    expectFailure("""SELECT ds_quantiles_doubles_estimate(sk, 0.5 + CAST(crc32('') AS DOUBLE))
+        FROM quantiles_doubles_input WHERE grp = 1""", "requires rank")
     [updatable + body64, updatable + metadata512 + zero * 256 + ten * 192 + thousand * 64].each { value ->
         expectFailure("SELECT ds_quantiles_doubles_estimate(unhex('${value}'), 0.5)", "requires a Compact sketch")
     }
