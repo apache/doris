@@ -20,7 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
-#include <vector>
+#include <optional>
 
 #include "common/status.h"
 #include "core/block/block.h"
@@ -47,12 +47,14 @@ struct SparseColumnData {
 class SparseFlushOutput {
 public:
     using Column = SparseColumnData;
-    using Columns = std::vector<std::unique_ptr<Column>>;
+    // Store the owners inline so the flush tracker covers both the array and
+    // each encoded column, including all-NULL columns with no payload.
+    using Columns = DorisVector<std::optional<Column>>;
 
     // Validate the complete attachment before publishing an immutable shared pointer.
     static Status create(Columns columns, std::shared_ptr<const SparseFlushOutput>* result);
 
-    bool has_column(size_t cid) const { return cid < _columns.size() && _columns[cid] != nullptr; }
+    bool has_column(size_t cid) const { return cid < _columns.size() && _columns[cid].has_value(); }
 
     Status append_to(size_t cid, size_t row_pos, size_t num_rows, const IColumn& prototype,
                      segment_v2::ColumnWriter& writer) const;

@@ -416,7 +416,7 @@ private:
     bool _enable_sparse = false;
     const bool _enable_sparse_snapshot;
     const SparseOptions _sparse_options;
-    std::vector<SparseNullableSidecar> _sparse_columns;
+    DorisVector<SparseNullableSidecar> _sparse_columns;
 }; // class MemTable
 
 } // namespace doris

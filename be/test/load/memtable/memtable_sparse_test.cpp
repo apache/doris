@@ -32,16 +32,31 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "io/fs/local_file_system.h"
 #include "load/delta_writer/delta_writer_context.h"
 #include "load/memtable/memtable.h"
+#include "load/memtable/memtable_flush_executor.h"
+#include "load/memtable/memtable_writer.h"
 #include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
+#include "storage/index/bloom_filter/bloom_filter.h"
+#include "storage/index/bloom_filter/bloom_filter_index_reader.h"
+#include "storage/iterators.h"
+#include "storage/rowset/beta_rowset.h"
+#include "storage/rowset/beta_rowset_writer.h"
+#include "storage/rowset/beta_rowset_writer_v2.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "storage/rowset/unique_rowset_id_generator.h"
+#include "storage/schema.h"
+#include "storage/segment/segment.h"
 #include "storage/sparse_flush_output.h"
+#include "storage/storage_engine.h"
 #include "storage/transform/block_transform.h"
 #include "storage/utils.h"
 #include "testutil/desc_tbl_builder.h"
+#include "util/defer_op.h"
 #include "util/jsonb/serialize.h"
 
 namespace doris {
@@ -556,6 +571,134 @@ protected:
         ASSERT_NO_FATAL_FAILURE(expect_same(*expected.block, *output.block));
     }
 
+    static void check_value_index(const std::shared_ptr<segment_v2::Segment>& segment,
+                                  OlapReaderStatistics* stats) {
+        segment_v2::BloomFilterIndexPB index;
+        auto status = segment->traverse_column_meta_pbs([&](const segment_v2::ColumnMetaPB& col) {
+            if (col.unique_id() == 2) {
+                for (const auto& meta : col.indexes()) {
+                    if (meta.has_bloom_filter_index()) {
+                        index = meta.bloom_filter_index();
+                    }
+                }
+            }
+        });
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_TRUE(index.has_bloom_filter());
+        segment_v2::BloomFilterIndexReader reader(segment->file_reader(), index);
+        ASSERT_TRUE(reader.load(false, false, stats).ok());
+        std::unique_ptr<segment_v2::BloomFilterIndexIterator> iter;
+        ASSERT_TRUE(reader.new_iterator(&iter, stats).ok());
+        std::unique_ptr<segment_v2::BloomFilter> filter;
+        ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+        // The first sorted page starts with 15 NULLs before the value at input row 4080.
+        EXPECT_TRUE(filter->has_null());
+        const int64_t first_value = 4080 * 11;
+        EXPECT_TRUE(filter->test_bytes(reinterpret_cast<const char*>(&first_value),
+                                       sizeof(first_value)));
+    }
+
+    static void flush_and_check_rows(RowsetWriter& writer, const MemTableFlushOutput& output) {
+        auto segment_id = writer.allocate_segment_id();
+        ASSERT_TRUE(segment_id.has_value());
+        int64_t flush_size = 0;
+        auto status = writer.flush_memtable(output, *segment_id, &flush_size);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_GT(flush_size, 0);
+        EXPECT_EQ(writer.num_rows(), output.block->rows());
+    }
+
+    static void write_rowset(const RowsetWriterContext& context, bool streaming,
+                             const MemTableFlushOutput& output, RowsetSharedPtr& rowset) {
+        EngineOptions options;
+        StorageEngine engine(options);
+        BetaRowsetWriter local(engine);
+        ASSERT_TRUE(local.init(context).ok());
+        BetaRowsetWriterV2 stream({});
+        RowsetWriter* writer = &local;
+        if (streaming) {
+            // V2 delegates file I/O and rowset finalization to the receiving BE.
+            // Use a local receiver so the real V2 flush can be read back without RPC.
+            ASSERT_TRUE(stream.init(context).ok());
+            stream._context.file_writer_creator = local.context().file_writer_creator;
+            stream._context.segment_collector = local.context().segment_collector;
+            writer = &stream;
+        }
+        ASSERT_NO_FATAL_FAILURE(flush_and_check_rows(*writer, output));
+        if (streaming) {
+            ASSERT_TRUE(stream._segment_creator.close().ok());
+        }
+        auto status = local.build(rowset);
+        ASSERT_TRUE(status.ok()) << status;
+    }
+
+    void check_persisted_rows(const TabletSchemaSPtr& schema, const RowsetSharedPtr& rowset,
+                              const Block& expected) {
+        OlapReaderStatistics stats;
+        std::shared_ptr<segment_v2::Segment> segment;
+        auto* beta = static_cast<BetaRowset*>(rowset.get());
+        ASSERT_TRUE(beta->load_segment(0, &stats, &segment).ok());
+        ASSERT_NO_FATAL_FAILURE(check_value_index(segment, &stats));
+        StorageReadOptions read_options(stats);
+        std::unique_ptr<RowwiseIterator> iterator;
+        auto read_schema = std::make_shared<ReadSchema>(schema->columns());
+        ASSERT_TRUE(segment->new_iterator(read_schema, read_options, &iterator).ok());
+        MutableBlock contents(schema->create_storage_block());
+        while (true) {
+            Block batch = schema->create_storage_block();
+            auto st = iterator->next_batch(&batch);
+            if (st.is<ErrorCode::END_OF_FILE>()) {
+                break;
+            }
+            ASSERT_TRUE(st.ok()) << st;
+            ASSERT_TRUE(contents.add_rows(&batch, 0, batch.rows()).ok());
+        }
+        expect_same(expected, contents.to_block());
+    }
+
+    void check_rowset_flush(bool streaming) {
+        auto pb = create_schema_pb(DUP_KEYS);
+        pb.mutable_column(1)->set_is_bf_column(true);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(pb);
+        auto input =
+                fill_block(schema->create_storage_block(), kSparseMemtableSampleRows, 20, false);
+        MemTableStat dense_stat;
+        auto expected = run(DUP_KEYS, input, false, &dense_stat);
+
+        config::enable_sparse_memtable = true;
+        SCOPED_ATTACH_TASK(_resource_ctx);
+        auto* tuple = create_tuple();
+        MemTable memtable(1, schema, &tuple->slots(), tuple, false, nullptr, _resource_ctx);
+        TabletAddRowsPayload rows;
+        rows.row_idxs.resize(input.rows());
+        std::iota(rows.row_idxs.begin(), rows.row_idxs.end(), 0);
+        ASSERT_TRUE(memtable.insert(&input, rows).ok());
+        MemTableFlushOutput output;
+        ASSERT_TRUE(memtable.to_flush_output(&output).ok());
+        ASSERT_NE(output.sparse_attachment, nullptr);
+        ASSERT_TRUE(output.sparse_attachment->has_column(1));
+        ASSERT_TRUE(output.sparse_attachment->has_column(2));
+
+        RowsetWriterContext context;
+        context.rowset_id = UniqueRowsetIdGenerator(UniqueId::gen_uid()).next_id();
+        context.tablet_id = 1;
+        context.tablet_path = "./ut_dir/memtable_sparse_" + context.rowset_id.to_string();
+        context.rowset_state = VISIBLE;
+        context.version = {1, 1};
+        context.tablet_schema = schema;
+        context.write_type = DataWriteType::TYPE_DIRECT;
+        auto fs = io::global_local_filesystem();
+        ASSERT_TRUE(fs->create_directory(context.tablet_path).ok());
+        Defer cleanup([&] { EXPECT_TRUE(fs->delete_directory(context.tablet_path).ok()); });
+
+        RowsetSharedPtr rowset;
+        ASSERT_NO_FATAL_FAILURE(write_rowset(context, streaming, output, rowset));
+        ASSERT_EQ(rowset->num_segments(), 1);
+        ASSERT_EQ(rowset->num_rows(), input.rows());
+        check_persisted_rows(schema, rowset, *expected);
+    }
+
     ObjectPool _pool;
     std::shared_ptr<ResourceContext> _resource_ctx;
     bool _old_enable = false;
@@ -571,17 +714,24 @@ TEST_F(MemTableSparseTest, SparseThresholdConstantsAndConfigDefaults) {
     EXPECT_EQ(config::sparse_memtable_max_rows, INT64_C(10000000));
 }
 
+TEST_F(MemTableSparseTest, SparseMemTableThroughBetaRowsetWriter) {
+    check_rowset_flush(false);
+}
+
+TEST_F(MemTableSparseTest, SparseMemTableThroughBetaRowsetWriterV2) {
+    check_rowset_flush(true);
+}
+
 TEST_F(MemTableSparseTest, SparseFlushOutputMaterializesRanges) {
     SparseFlushOutput::Columns columns(2);
-    auto sparse = std::make_unique<SparseFlushOutput::Column>();
-    sparse->row_count = 8;
-    sparse->rowids = {0, 3, 7};
+    auto& sparse = columns[1].emplace();
+    sparse.row_count = 8;
+    sparse.rowids = {0, 3, 7};
     auto values = ColumnInt64::create();
     values->insert_value(10);
     values->insert_value(30);
     values->insert_value(70);
-    sparse->values = std::move(values);
-    columns[1] = std::move(sparse);
+    sparse.values = std::move(values);
     std::shared_ptr<const SparseFlushOutput> output;
     ASSERT_TRUE(SparseFlushOutput::create(std::move(columns), &output).ok());
 
@@ -616,26 +766,24 @@ TEST_F(MemTableSparseTest, SparseFlushOutputRejectsMalformedInput) {
     EXPECT_FALSE(missing->materialize(0, 0, 0, *prototype, &result).ok());
 
     SparseFlushOutput::Columns invalid_columns(1);
-    auto sparse = std::make_unique<SparseFlushOutput::Column>();
-    sparse->row_count = 3;
-    sparse->rowids = {2, 1};
+    auto& sparse = invalid_columns[0].emplace();
+    sparse.row_count = 3;
+    sparse.rowids = {2, 1};
     auto values = ColumnInt64::create();
     values->insert_value(20);
     values->insert_value(10);
-    sparse->values = std::move(values);
-    invalid_columns[0] = std::move(sparse);
+    sparse.values = std::move(values);
     std::shared_ptr<const SparseFlushOutput> invalid;
     EXPECT_FALSE(SparseFlushOutput::create(std::move(invalid_columns), &invalid).ok());
     EXPECT_EQ(invalid, nullptr);
 
     SparseFlushOutput::Columns valid_columns(1);
-    auto valid = std::make_unique<SparseFlushOutput::Column>();
-    valid->row_count = 3;
-    valid->rowids = {1};
+    auto& valid = valid_columns[0].emplace();
+    valid.row_count = 3;
+    valid.rowids = {1};
     auto valid_values = ColumnInt64::create();
     valid_values->insert_value(10);
-    valid->values = std::move(valid_values);
-    valid_columns[0] = std::move(valid);
+    valid.values = std::move(valid_values);
     ASSERT_TRUE(SparseFlushOutput::create(std::move(valid_columns), &invalid).ok());
     EXPECT_FALSE(invalid->materialize(0, 2, 2, *prototype, &result).ok());
     auto non_nullable = ColumnInt64::create();
@@ -643,11 +791,10 @@ TEST_F(MemTableSparseTest, SparseFlushOutputRejectsMalformedInput) {
     EXPECT_FALSE(result);
 
     SparseFlushOutput::Columns mismatch(1);
-    auto mismatched = std::make_unique<SparseFlushOutput::Column>();
-    mismatched->row_count = 2;
-    mismatched->rowids = {0};
-    mismatched->values = ColumnInt64::create();
-    mismatch[0] = std::move(mismatched);
+    auto& mismatched = mismatch[0].emplace();
+    mismatched.row_count = 2;
+    mismatched.rowids = {0};
+    mismatched.values = ColumnInt64::create();
     EXPECT_FALSE(SparseFlushOutput::create(std::move(mismatch), &invalid).ok());
     EXPECT_EQ(invalid, nullptr);
 }
@@ -923,18 +1070,108 @@ TEST_F(MemTableSparseTest, UniqueSparseFailureDoesNotPublishPartialResults) {
     EXPECT_NE(last.values.get(), nullptr);
 }
 
+TEST_F(MemTableSparseTest, LoadProfileKeepsWriteAndNonWritePeaksSeparate) {
+    auto load = _resource_ctx->memory_context()->mem_tracker();
+    auto write = load->write_tracker();
+    // The two peaks occur at different times. Neither is the overall load peak.
+    load->consume(123);
+    load->release(123);
+    write->consume(456);
+    write->release(456);
+
+    WriteRequest req;
+    req.tablet_id = 1;
+    MemTableWriter writer(req);
+    writer._resource_ctx = _resource_ctx;
+    writer._rowset_writer =
+            std::make_shared<BetaRowsetWriterV2>(std::vector<std::shared_ptr<LoadStreamStub>> {});
+    writer._flush_token = FlushToken::create_shared(nullptr, nullptr);
+    RuntimeProfile profile("load");
+    writer._update_profile(&profile);
+    auto* child = profile.get_child("MemTableWriter 1");
+    ASSERT_NE(child, nullptr);
+    auto* non_write_peak = child->get_counter("LoadNonWritePeakMemoryBytes");
+    auto* write_peak = child->get_counter("LoadWritePeakMemoryBytes");
+    ASSERT_NE(non_write_peak, nullptr);
+    ASSERT_NE(write_peak, nullptr);
+    EXPECT_EQ(non_write_peak->value(), 123);
+    EXPECT_EQ(write_peak->value(), 456);
+    EXPECT_EQ(child->get_counter("ImportPeakMemoryBytes"), nullptr);
+}
+
+TEST_F(MemTableSparseTest, WideSchemaTracksAndReleasesSparseColumnMetadata) {
+    auto pb = create_schema_pb(DUP_KEYS);
+    const auto fixed = pb.column(1);
+    while (pb.column_size() < 256) {
+        auto* column = pb.add_column();
+        column->CopyFrom(fixed);
+        column->set_unique_id(pb.column_size());
+        column->set_name("v" + std::to_string(column->unique_id()));
+    }
+    pb.set_next_column_unique_id(pb.column_size() + 1);
+    auto schema = std::make_shared<TabletSchema>();
+    schema->init_from_pb(pb);
+    auto block = schema->create_storage_block();
+    DescriptorTblBuilder builder(&_pool);
+    auto& descriptor = builder.declare_tuple();
+    for (const auto& col : block) {
+        descriptor << std::make_tuple(col.type, col.name);
+    }
+    auto* tuple = builder.build()->get_tuple_descriptor(0);
+
+    config::enable_sparse_memtable = true;
+    SCOPED_ATTACH_TASK(_resource_ctx);
+    std::shared_ptr<MemTracker> tracker;
+    {
+        MemTable memtable(1, schema, &tuple->slots(), tuple, false, nullptr, _resource_ctx);
+        tracker = memtable.mem_tracker();
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
+                _resource_ctx->memory_context()->mem_tracker()->write_tracker());
+        SCOPED_CONSUME_MEM_TRACKER(tracker);
+        const auto before = memtable.memory_usage();
+        // Isolate the retained array from row allocations and encoded payloads.
+        memtable._init_sparse_columns(block);
+        ASSERT_EQ(memtable._sparse_columns.size(), block.columns());
+        const auto bytes = block.columns() * sizeof(MemTable::SparseNullableSidecar);
+        EXPECT_GE(memtable.memory_usage(), before + bytes);
+        EXPECT_GE(memtable._sparse_sidecar_bytes(), bytes);
+
+        const auto before_flush = memtable.memory_usage();
+        {
+            SparseFlushOutput::Columns columns(block.columns());
+            EXPECT_GE(memtable.memory_usage(), before_flush + columns.size() * sizeof(columns[0]));
+        }
+        EXPECT_EQ(memtable.memory_usage(), before_flush);
+    }
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
 TEST_F(MemTableSparseTest, LaterDenseRowsMaterializeAndPermanentlyFallBack) {
     auto* tuple = create_tuple();
     auto input =
             create_block(tuple, kSparseMemtableSampleRows * 2, 0, false, kSparseMemtableSampleRows);
     MemTableStat dense_stat;
-    MemTableStat sparse_stat;
     auto dense = run(DUP_KEYS, input, false, &dense_stat, nullptr, kSparseMemtableSampleRows);
-    auto sparse = run(DUP_KEYS, input, true, &sparse_stat, nullptr, kSparseMemtableSampleRows);
-    expect_same(*dense, *sparse);
-    EXPECT_EQ(sparse_stat.sparse_encoded_columns, 2);
-    EXPECT_EQ(sparse_stat.sparse_fallback_columns, 2);
-    EXPECT_GT(sparse_stat.sparse_materialize_bytes, 0);
+    config::enable_sparse_memtable = true;
+    SCOPED_ATTACH_TASK(_resource_ctx);
+    auto schema = create_schema(DUP_KEYS);
+    MemTable memtable(1, schema, &tuple->slots(), tuple, false, nullptr, _resource_ctx);
+    TabletAddRowsPayload rows;
+    rows.row_idxs.resize(kSparseMemtableSampleRows);
+    for (size_t offset : {size_t {0}, kSparseMemtableSampleRows}) {
+        std::iota(rows.row_idxs.begin(), rows.row_idxs.end(), offset);
+        ASSERT_TRUE(memtable.insert(&input, rows).ok());
+    }
+    const auto& stat = memtable.stat();
+    EXPECT_EQ(stat.sparse_encoded_columns, 2);
+    EXPECT_EQ(stat.sparse_fallback_columns, 2);
+    EXPECT_GT(stat.sparse_materialize_bytes, 0);
+    const auto insert_time = stat.sparse_materialize_ns.load();
+    EXPECT_GT(insert_time, 0);
+    MemTableFlushOutput output;
+    ASSERT_TRUE(memtable.to_flush_output(&output).ok());
+    EXPECT_EQ(stat.sparse_materialize_ns, insert_time);
+    expect_same(*dense, *output.block);
 }
 
 TEST_F(MemTableSparseTest, MaterializeLimitTriggersFlush) {

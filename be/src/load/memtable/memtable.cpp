@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "bvar/bvar.h"
+#include "common/cast_set.h"
 #include "common/config.h"
 #include "common/consts.h"
 #include "core/column/column.h"
@@ -227,8 +228,8 @@ MemTable::~MemTable() {
         _vec_row_comparator.reset();
         _row_in_blocks.reset();
         _agg_functions.clear();
-        _sparse_columns.clear();
-        _sparse_columns.shrink_to_fit();
+        // shrink_to_fit may retain capacity. Release it while the MemTable tracker is active.
+        DorisVector<SparseNullableSidecar>().swap(_sparse_columns);
         _input_mutable_block.clear();
         _output_mutable_block.clear();
         // Reset the LSN sidecar to release its capacity tracked by the memtable tracker.
@@ -450,7 +451,7 @@ void MemTable::_init_sparse_columns(const Block& clone_block) {
             tablet_col.is_row_store_column() ||
             std::ranges::any_of(special_columns,
                                 [cid](int32_t idx) { return std::cmp_equal(cid, idx); }) ||
-            _tablet_schema->seq_col_idx_to_value_cols_idx().contains(cid) ||
+            _tablet_schema->seq_col_idx_to_value_cols_idx().contains(cast_set<uint32_t>(cid)) ||
             !_is_sparse_supported_type(tablet_col.type()) || !block_col.type->is_nullable()) {
             continue;
         }
@@ -460,8 +461,7 @@ void MemTable::_init_sparse_columns(const Block& clone_block) {
     }
     if (!has_candidate) {
         _enable_sparse = false;
-        _sparse_columns.clear();
-        _sparse_columns.shrink_to_fit();
+        DorisVector<SparseNullableSidecar>().swap(_sparse_columns);
     }
 }
 
@@ -591,6 +591,8 @@ Status MemTable::_materialize_sparse_column(size_t column_idx, bool fallback) {
     if (!sidecar.encoded()) {
         return Status::OK();
     }
+    // Density can trigger conversion during insertion, before the flush-time scan.
+    SCOPED_ATOMIC_TIMER(&_stat.sparse_materialize_ns);
     auto dense = _input_mutable_block.get_column_by_position(column_idx)->clone_empty();
     auto& nullable = assert_cast<ColumnNullable&>(*dense);
     nullable.reserve(sidecar.data.row_count);
@@ -620,13 +622,9 @@ Status MemTable::_materialize_sparse_columns() {
     if (!_enable_sparse) {
         return Status::OK();
     }
-    MonotonicStopWatch watch;
-    watch.start();
     for (size_t cid = 0; cid < _sparse_columns.size(); ++cid) {
         RETURN_IF_ERROR(_materialize_sparse_column(cid, false));
     }
-    watch.stop();
-    _stat.sparse_materialize_ns += watch.elapsed_time();
     return Status::OK();
 }
 
@@ -652,7 +650,8 @@ size_t MemTable::_dense_equivalent_bytes() const {
 }
 
 size_t MemTable::_sparse_sidecar_bytes() const {
-    size_t bytes = 0;
+    // Every projected column retains a slot, even before the first value is encoded.
+    size_t bytes = _sparse_columns.capacity() * sizeof(SparseNullableSidecar);
     for (const auto& sidecar : _sparse_columns) {
         if (!sidecar.encoded()) {
             continue;
@@ -906,17 +905,16 @@ Status MemTable::_put_into_sparse_output(bool merge_duplicates,
         }
         std::ranges::sort(positions);
 
-        auto sparse_column = std::make_unique<SparseFlushOutput::Column>();
-        sparse_column->row_count = permutation.size();
+        auto& sparse_column = columns[cid].emplace();
+        sparse_column.row_count = permutation.size();
         auto reordered_values = sidecar.data.values->clone_empty();
         reordered_values->reserve(positions.size());
-        sparse_column->rowids.reserve(positions.size());
+        sparse_column.rowids.reserve(positions.size());
         for (const auto& [output_row, value_idx] : positions) {
-            sparse_column->rowids.emplace_back(output_row);
+            sparse_column.rowids.emplace_back(output_row);
             reordered_values->insert_from(*sidecar.data.values, value_idx);
         }
-        sparse_column->values = std::move(reordered_values);
-        columns[cid] = std::move(sparse_column);
+        sparse_column.values = std::move(reordered_values);
     }
     RETURN_IF_ERROR(SparseFlushOutput::create(std::move(columns), sparse_output));
     _output_allocated_lsns->swap(lsns);

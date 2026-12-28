@@ -718,16 +718,15 @@ TEST_F(VerticalSegmentWriterWritePathsTest, SparseColumnsMatchDenseAfterWriteBlo
         for (size_t cid : {size_t {1}, size_t {2}}) {
             const auto& column =
                     assert_cast<const ColumnNullable&>(*block.get_by_position(cid).column);
-            auto sparse = std::make_unique<SparseFlushOutput::Column>();
-            sparse->row_count = num_rows;
-            sparse->values = column.get_nested_column().clone_empty();
+            auto& sparse = columns[cid].emplace();
+            sparse.row_count = num_rows;
+            sparse.values = column.get_nested_column().clone_empty();
             for (size_t row = 0; row < num_rows; ++row) {
                 if (!column.is_null_at(row)) {
-                    sparse->rowids.push_back(static_cast<uint32_t>(row));
-                    sparse->values->insert_from(column.get_nested_column(), row);
+                    sparse.rowids.push_back(static_cast<uint32_t>(row));
+                    sparse.values->insert_from(column.get_nested_column(), row);
                 }
             }
-            columns[cid] = std::move(sparse);
             sparse_block.get_by_position(cid).column = column.clone_empty();
         }
         std::shared_ptr<const SparseFlushOutput> attachment;
@@ -772,13 +771,12 @@ TEST_F(VerticalSegmentWriterWritePathsTest, SparseScalarAppendsBorrowValuesAndPr
     RecordingScalarWriter writer(scalar._opts, create_int_value(1), holder->file_writer.get());
 
     SparseFlushOutput::Columns columns(2);
-    auto sparse = std::make_unique<SparseFlushOutput::Column>();
-    sparse->row_count = 12;
-    sparse->rowids = {0, 3, 4, 5, 8, 11};
-    sparse->values = ColumnInt32::create();
-    sparse->values->insert_many_defaults(sparse->rowids.size());
-    writer.expected = sparse->values.get();
-    columns[1] = std::move(sparse);
+    auto& sparse = columns[1].emplace();
+    sparse.row_count = 12;
+    sparse.rowids = {0, 3, 4, 5, 8, 11};
+    sparse.values = ColumnInt32::create();
+    sparse.values->insert_many_defaults(sparse.rowids.size());
+    writer.expected = sparse.values.get();
     std::shared_ptr<const SparseFlushOutput> attachment;
     ASSERT_TRUE(SparseFlushOutput::create(std::move(columns), &attachment).ok());
     auto prototype = ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create());
@@ -811,18 +809,17 @@ TEST_F(VerticalSegmentWriterWritePathsTest, SparseCharBoundsLongValueRuns) {
     RecordingScalarWriter writer(scalar._opts, schema->columns()[1], holder->file_writer.get());
 
     SparseFlushOutput::Columns columns(2);
-    auto sparse = std::make_unique<SparseFlushOutput::Column>();
-    sparse->row_count = 4111;
-    sparse->rowids.push_back(0);
+    auto& sparse = columns[1].emplace();
+    sparse.row_count = 4111;
+    sparse.rowids.push_back(0);
     for (uint32_t row = 4; row < 4103; ++row) {
-        sparse->rowids.push_back(row);
+        sparse.rowids.push_back(row);
     }
-    sparse->rowids.push_back(4105);
-    sparse->rowids.push_back(4110);
-    sparse->values = ColumnString::create();
-    sparse->values->insert_many_defaults(sparse->rowids.size());
-    writer.expected = sparse->values.get();
-    columns[1] = std::move(sparse);
+    sparse.rowids.push_back(4105);
+    sparse.rowids.push_back(4110);
+    sparse.values = ColumnString::create();
+    sparse.values->insert_many_defaults(sparse.rowids.size());
+    writer.expected = sparse.values.get();
     std::shared_ptr<const SparseFlushOutput> attachment;
     ASSERT_TRUE(SparseFlushOutput::create(std::move(columns), &attachment).ok());
     auto prototype = ColumnNullable::create(ColumnString::create(), ColumnUInt8::create());
