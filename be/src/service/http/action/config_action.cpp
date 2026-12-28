@@ -111,8 +111,9 @@ void ConfigAction::handle_update_config(HttpRequest* req) {
             }
             const bool is_sensitive = key == "cloud_unique_id" || key == "http_token" ||
                                       key == "tls_private_key_password";
-            const std::string_view log_value =
-                    is_sensitive ? std::string_view("******") : std::string_view(value);
+            const std::string_view log_value = (is_sensitive && !value.empty())
+                                                       ? std::string_view("******")
+                                                       : std::string_view(value);
             s = config::set_config(key, value, need_persist);
             if (s.ok()) {
                 LOG(INFO) << "set_config " << key << "=" << log_value

@@ -35,6 +35,7 @@ import org.apache.doris.cloud.rpc.MetaServiceProxy;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.LogUtils;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.DebugPointUtil;
@@ -622,7 +623,7 @@ public class CloudSchemaChangeHandler extends SchemaChangeHandler {
             }
             requestBuilder.setCloudUniqueId(Config.cloud_unique_id);
             Cloud.UpdateTabletRequest updateTabletReq = requestBuilder.build();
-            LOG.info("UpdateTabletRequest: {} ", updateTabletReq);
+            LOG.info("UpdateTabletRequest: {} ", LogUtils.maskCloudUniqueIdInLog(updateTabletReq));
 
             Cloud.UpdateTabletResponse response;
             try {

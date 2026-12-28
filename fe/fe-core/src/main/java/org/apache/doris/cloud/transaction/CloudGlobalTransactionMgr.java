@@ -345,7 +345,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
             while (retryTime < Config.metaServiceRpcRetryTimes()) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retryTime:{}, beginTxnRequest:{}", retryTime, beginTxnRequest);
+                    LOG.debug("retryTime:{}, beginTxnRequest:{}",
+                            retryTime, LogUtils.maskCloudUniqueIdInLog(beginTxnRequest));
                 }
                 beginTxnResponse = MetaServiceProxy.getInstance().beginTxn(beginTxnRequest);
                 if (LOG.isDebugEnabled()) {
@@ -419,7 +420,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final PrecommitTxnRequest precommitTxnRequest = builder.build();
         PrecommitTxnResponse precommitTxnResponse = null;
         try {
-            LOG.info("precommitTxnRequest: {}", precommitTxnRequest);
+            LOG.info("precommitTxnRequest: {}", LogUtils.maskCloudUniqueIdInLog(precommitTxnRequest));
             precommitTxnResponse = MetaServiceProxy
                     .getInstance().precommitTxn(precommitTxnRequest);
             LOG.info("precommitTxnResponse: {}", precommitTxnResponse);
@@ -982,7 +983,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         try {
             while (retryTime < Config.metaServiceRpcRetryTimes()) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retryTime:{}, commitTxnRequest:{}", retryTime, commitTxnRequest);
+                    LOG.debug("retryTime:{}, commitTxnRequest:{}",
+                            retryTime, LogUtils.maskCloudUniqueIdInLog(commitTxnRequest));
                 }
                 commitTxnResponse = MetaServiceProxy.getInstance().commitTxn(commitTxnRequest);
                 if (LOG.isDebugEnabled()) {
@@ -2164,7 +2166,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         try {
             while (retryTime < Config.metaServiceRpcRetryTimes()) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retryTime:{}, abortTxnRequest:{}", retryTime, abortTxnRequest);
+                    LOG.debug("retryTime:{}, abortTxnRequest:{}",
+                            retryTime, LogUtils.maskCloudUniqueIdInLog(abortTxnRequest));
                 }
                 abortTxnResponse = MetaServiceProxy
                         .getInstance().abortTxn(abortTxnRequest);
@@ -2260,7 +2263,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         try {
             while (retryTime < Config.metaServiceRpcRetryTimes()) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retyTime:{}, abortTxnRequest:{}", retryTime, abortTxnRequest);
+                    LOG.debug("retyTime:{}, abortTxnRequest:{}",
+                            retryTime, LogUtils.maskCloudUniqueIdInLog(abortTxnRequest));
                 }
                 abortTxnResponse = MetaServiceProxy
                         .getInstance().abortTxn(abortTxnRequest);
@@ -2333,7 +2337,9 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final CheckTxnConflictRequest checkTxnConflictRequest = builder.build();
         CheckTxnConflictResponse checkTxnConflictResponse = null;
         try {
-            LOG.debug("CheckTxnConflictRequest:{}", checkTxnConflictRequest);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("CheckTxnConflictRequest:{}", LogUtils.maskCloudUniqueIdInLog(checkTxnConflictRequest));
+            }
             checkTxnConflictResponse = MetaServiceProxy
                 .getInstance().checkTxnConflict(checkTxnConflictRequest);
             LOG.debug("CheckTxnConflictResponse: {}", checkTxnConflictResponse);
@@ -2390,7 +2396,9 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final CheckTxnConflictRequest checkTxnConflictRequest = builder.build();
         CheckTxnConflictResponse checkTxnConflictResponse = null;
         try {
-            LOG.debug("CheckTxnConflictRequest:{}", checkTxnConflictRequest);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("CheckTxnConflictRequest:{}", LogUtils.maskCloudUniqueIdInLog(checkTxnConflictRequest));
+            }
             checkTxnConflictResponse = MetaServiceProxy
                     .getInstance().checkTxnConflict(checkTxnConflictRequest);
             LOG.debug("CheckTxnConflictResponse: {}", checkTxnConflictResponse);
@@ -2428,7 +2436,9 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final CheckTxnConflictRequest checkTxnConflictRequest = builder.build();
         CheckTxnConflictResponse checkTxnConflictResponse = null;
         try {
-            LOG.debug("CheckTxnConflictRequest:{}", checkTxnConflictRequest);
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("CheckTxnConflictRequest:{}", LogUtils.maskCloudUniqueIdInLog(checkTxnConflictRequest));
+            }
             checkTxnConflictResponse = MetaServiceProxy
                     .getInstance().checkTxnConflict(checkTxnConflictRequest);
             LOG.debug("CheckTxnConflictResponse: {}", checkTxnConflictResponse);
@@ -2465,7 +2475,8 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             // 5 times retry is enough for clean label
             while (retryTime < 5) {
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("retryTime:{}, cleanTxnLabel:{}", retryTime, cleanTxnLabelRequest);
+                    LOG.debug("retryTime:{}, cleanTxnLabel:{}",
+                            retryTime, LogUtils.maskCloudUniqueIdInLog(cleanTxnLabelRequest));
                 }
                 cleanTxnLabelResponse = MetaServiceProxy.getInstance().cleanTxnLabel(cleanTxnLabelRequest);
                 if (LOG.isDebugEnabled()) {
@@ -2689,7 +2700,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         GetTxnResponse getTxnResponse = null;
         try {
             if (LOG.isDebugEnabled()) {
-                LOG.info("getTxnRequest:{}", getTxnRequest);
+                LOG.info("getTxnRequest:{}", LogUtils.maskCloudUniqueIdInLog(getTxnRequest));
             }
             getTxnResponse = MetaServiceProxy
                     .getInstance().getTxn(getTxnRequest);
@@ -2731,7 +2742,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final GetTxnIdRequest getTxnIdRequest = builder.build();
         GetTxnIdResponse getTxnIdResponse = null;
         try {
-            LOG.info("getTxnRequest:{}", getTxnIdRequest);
+            LOG.info("getTxnRequest:{}", LogUtils.maskCloudUniqueIdInLog(getTxnIdRequest));
             getTxnIdResponse = MetaServiceProxy
                     .getInstance().getTxnId(getTxnIdRequest);
             LOG.info("getTxnIdReponse: {}", getTxnIdResponse);
@@ -2772,7 +2783,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         final GetCurrentMaxTxnRequest getCurrentMaxTxnRequest = builder.build();
         GetCurrentMaxTxnResponse getCurrentMaxTxnResponse = null;
         try {
-            LOG.info("GetCurrentMaxTxnRequest:{}", getCurrentMaxTxnRequest);
+            LOG.info("GetCurrentMaxTxnRequest:{}", LogUtils.maskCloudUniqueIdInLog(getCurrentMaxTxnRequest));
             getCurrentMaxTxnResponse = MetaServiceProxy
                     .getInstance().getCurrentMaxTxnId(getCurrentMaxTxnRequest);
             LOG.info("GetCurrentMaxTxnResponse: {}", getCurrentMaxTxnResponse);

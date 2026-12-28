@@ -62,6 +62,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.LogUtils;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.util.ColumnsUtil;
 import org.apache.doris.common.util.PropertyAnalyzer;
@@ -1087,7 +1088,8 @@ public class CloudInternalCatalog extends InternalCatalog {
         Cloud.CreateTabletsRequest createTabletsReq = requestBuilder.build();
         Preconditions.checkState(createTabletsReq.hasDbId(), "createTabletsReq must set dbId");
         if (LOG.isDebugEnabled()) {
-            LOG.debug("send create tablets rpc, createTabletsReq: {}", createTabletsReq);
+            LOG.debug("send create tablets rpc, createTabletsReq: {}",
+                    LogUtils.maskCloudUniqueIdInLog(createTabletsReq));
         }
         Cloud.CreateTabletsResponse response = null;
         int tryTimes = 0;

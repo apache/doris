@@ -17,12 +17,21 @@
 
 package org.apache.doris.common;
 
+import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.cloud.proto.Cloud;
+import org.apache.doris.cloud.rpc.MetaServiceProxy;
+import org.apache.doris.cloud.system.CloudSystemInfoService;
+import org.apache.doris.cloud.transaction.CloudGlobalTransactionMgr;
+import org.apache.doris.mysql.authenticate.TestLogAppender;
 import org.apache.doris.resource.Tag;
 import org.apache.doris.system.Backend;
 
+import org.apache.logging.log4j.Level;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
 
 import java.util.Collections;
 import java.util.HashMap;
@@ -155,5 +164,79 @@ public class LogUtilsCloudUniqueIdMaskTest {
         Assertions.assertEquals(SECRET_UID, be.getCloudUniqueId());
         Assertions.assertEquals(SECRET_UID, be.getTagMap().get(Tag.CLOUD_UNIQUE_ID));
         Assertions.assertTrue(be.getTagMapString().contains(SECRET_UID));
+    }
+
+    @Test
+    public void testCallSitesMaskCloudUniqueIdInRealLogs() throws Exception {
+        String originalCloudUniqueId = Config.cloud_unique_id;
+        MetaServiceProxy mockProxy = Mockito.mock(MetaServiceProxy.class);
+        Mockito.when(mockProxy.getCurrentMaxTxnId(Mockito.any())).thenReturn(
+                Cloud.GetCurrentMaxTxnResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder()
+                                .setCode(Cloud.MetaServiceCode.OK)
+                                .build())
+                        .setCurrentMaxTxnId(100L)
+                        .build());
+        Mockito.when(mockProxy.createTablets(Mockito.any())).thenReturn(
+                Cloud.CreateTabletsResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder()
+                                .setCode(Cloud.MetaServiceCode.OK)
+                                .build())
+                        .build());
+        Mockito.when(mockProxy.getInstance(Mockito.any())).thenReturn(
+                Cloud.GetInstanceResponse.newBuilder()
+                        .setStatus(Cloud.MetaServiceResponseStatus.newBuilder()
+                                .setCode(Cloud.MetaServiceCode.OK)
+                                .build())
+                        .setInstance(Cloud.InstanceInfoPB.newBuilder()
+                                .setInstanceId("inst-123")
+                                .addClusters(buildCluster())
+                                .build())
+                        .build());
+
+        try (MockedStatic<MetaServiceProxy> proxyStatic = Mockito.mockStatic(MetaServiceProxy.class)) {
+            proxyStatic.when(MetaServiceProxy::getInstance).thenReturn(mockProxy);
+            Config.cloud_unique_id = SECRET_UID;
+
+            try (TestLogAppender txnLogs = TestLogAppender.attach(CloudGlobalTransactionMgr.class)) {
+                long nextTxnId = new CloudGlobalTransactionMgr().getNextTransactionId();
+                Assertions.assertEquals(100L, nextTxnId);
+                ArgumentCaptor<Cloud.GetCurrentMaxTxnRequest> captor =
+                        ArgumentCaptor.forClass(Cloud.GetCurrentMaxTxnRequest.class);
+                Mockito.verify(mockProxy).getCurrentMaxTxnId(captor.capture());
+                Assertions.assertEquals(SECRET_UID, captor.getValue().getCloudUniqueId());
+                Assertions.assertTrue(txnLogs.contains(Level.INFO, "GetCurrentMaxTxnRequest:"));
+                Assertions.assertTrue(txnLogs.contains(Level.INFO, "cloud_unique_id: \"******\""));
+                Assertions.assertFalse(txnLogs.contains(Level.INFO, SECRET_UID));
+            }
+
+            try (TestLogAppender catalogLogs = TestLogAppender.attach(CloudInternalCatalog.class)) {
+                Cloud.CreateTabletsRequest.Builder reqBuilder = Cloud.CreateTabletsRequest.newBuilder()
+                        .setDbId(10001L);
+                new CloudInternalCatalog().sendCreateTabletsRpc(reqBuilder);
+                ArgumentCaptor<Cloud.CreateTabletsRequest> captor =
+                        ArgumentCaptor.forClass(Cloud.CreateTabletsRequest.class);
+                Mockito.verify(mockProxy).createTablets(captor.capture());
+                Assertions.assertEquals(SECRET_UID, captor.getValue().getCloudUniqueId());
+                Assertions.assertTrue(catalogLogs.contains(Level.DEBUG, "send create tablets rpc"));
+                Assertions.assertTrue(catalogLogs.contains(Level.DEBUG, "cloud_unique_id: \"******\""));
+                Assertions.assertFalse(catalogLogs.contains(Level.DEBUG, SECRET_UID));
+            }
+
+            try (TestLogAppender sysInfoLogs = TestLogAppender.attach(CloudSystemInfoService.class)) {
+                String instanceId = new CloudSystemInfoService().getInstanceId(SECRET_UID);
+                Assertions.assertEquals("inst-123", instanceId);
+                ArgumentCaptor<Cloud.GetInstanceRequest> captor =
+                        ArgumentCaptor.forClass(Cloud.GetInstanceRequest.class);
+                Mockito.verify(mockProxy).getInstance(captor.capture());
+                Assertions.assertEquals(SECRET_UID, captor.getValue().getCloudUniqueId());
+                Assertions.assertTrue(sysInfoLogs.contains(Level.INFO, "get instance info"));
+                Assertions.assertTrue(sysInfoLogs.contains(Level.INFO, "cloud_unique_id: \"******\""));
+                Assertions.assertFalse(sysInfoLogs.contains(Level.INFO, SECRET_UID));
+                Assertions.assertFalse(sysInfoLogs.contains(Level.INFO, PREV_SECRET_UID));
+            }
+        } finally {
+            Config.cloud_unique_id = originalCloudUniqueId;
+        }
     }
 }
