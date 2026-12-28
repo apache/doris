@@ -21,6 +21,7 @@
 
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -2367,28 +2368,37 @@ TEST_F(ColumnMapperCastTest, ArrayMapWaitsForCapturedStringTruncation) {
     lengths.type = make_nullable(lengths.type);
     set_name_identifiers(&lengths, 1);
 
-    // array_contains(array_map(x -> x = length(city), lengths), TRUE)
     auto length = std::make_shared<TestFunctionExpr>("length", make_nullable(i32()));
     length->add_child(table_slot(20, 0, city.type, "city"));
-    auto lambda = std::make_shared<TestFunctionExpr>("lambda", make_nullable(u8()),
-                                                     TExprNodeType::LAMBDA_FUNCTION_EXPR);
-    lambda->add_child(
-            binary_predicate(TExprOpcode::EQ,
-                             std::make_shared<TestFunctionExpr>("x", make_nullable(i32()),
-                                                                TExprNodeType::COLUMN_REF),
-                             length));
-    auto call = std::make_shared<TestFunctionExpr>(
-            "array_map", make_nullable(std::make_shared<DataTypeArray>(make_nullable(u8()))),
-            TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
-    call->add_child(lambda);
-    call->add_child(table_slot(21, 1, lengths.type, "lengths"));
-    auto contains = std::make_shared<TestFunctionExpr>("array_contains", make_nullable(u8()));
-    contains->add_child(call);
-    contains->add_child(literal(u8(), Field::create_field<TYPE_BOOLEAN>(true)));
-    TableFilter filter {.conjunct = VExprContext::create_shared(contains),
-                        .global_indices = {GlobalIndex(0), GlobalIndex(1)}};
+    auto three = literal(i32(), Field::create_field<TYPE_INT>(3));
+    auto make_filter = [&](const VExprSPtr& rhs, const VExprSPtr& needle,
+                           std::vector<GlobalIndex> indices) {
+        auto x = std::make_shared<TestFunctionExpr>("x", make_nullable(i32()),
+                                                    TExprNodeType::COLUMN_REF);
+        auto lambda = std::make_shared<TestFunctionExpr>("lambda", make_nullable(u8()),
+                                                         TExprNodeType::LAMBDA_FUNCTION_EXPR);
+        lambda->add_child(binary_predicate(TExprOpcode::EQ, x, rhs));
+        auto call = std::make_shared<TestFunctionExpr>(
+                "array_map", make_nullable(std::make_shared<DataTypeArray>(make_nullable(u8()))),
+                TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
+        call->add_child(lambda);
+        call->add_child(table_slot(21, 1, lengths.type, "lengths"));
+        auto contains = std::make_shared<TestFunctionExpr>("array_contains", make_nullable(u8()));
+        contains->add_child(call);
+        contains->add_child(needle);
+        return TableFilter {.conjunct = VExprContext::create_shared(contains),
+                            .global_indices = std::move(indices)};
+    };
 
-    auto check_capture = [&](bool truncate, DataTypePtr file_type, bool localized) {
+    // For city='hangzhou' and lengths=[3], truncating to 'han' changes both predicates.
+    // array_contains(array_map(x -> x = length(city), lengths), TRUE)
+    // array_contains(array_map(x -> x = 3, lengths), length(city) = 3)
+    const auto yes = literal(u8(), Field::create_field<TYPE_BOOLEAN>(true));
+    const auto captured = make_filter(length, yes, {GlobalIndex(0), GlobalIndex(1)});
+    const auto sibling = make_filter(three, binary_predicate(TExprOpcode::EQ, length, three),
+                                     {GlobalIndex(0), GlobalIndex(1)});
+    const auto independent = make_filter(three, yes, {GlobalIndex(1)});
+    auto check_filters = [&](bool truncate, DataTypePtr file_type, bool localized) {
         auto options = state.query_options();
         options.__set_truncate_char_or_varchar_columns(truncate);
         state.set_query_options(options);
@@ -2397,13 +2407,19 @@ TEST_F(ColumnMapperCastTest, ArrayMapWaitsForCapturedStringTruncation) {
                                  {.independent_predicate_projection = true});
         ASSERT_TRUE(mapper.create_mapping({city, lengths}, {}, {file_city, lengths}).ok());
         FileScanRequest request;
-        ASSERT_TRUE(mapper.create_scan_request({filter}, {city, lengths}, &request, &state).ok());
-        EXPECT_EQ(request.conjuncts.empty(), !localized);
+        ASSERT_TRUE(mapper.create_scan_request({captured, sibling, independent}, {city, lengths},
+                                               &request, &state)
+                            .ok());
+        ASSERT_EQ(request.conjuncts.size(), localized ? 3 : 1);
+        // The independent predicate still runs in the reader and references only lengths.
+        std::set<int> slots;
+        request.conjuncts.back()->root()->collect_slot_column_ids(slots);
+        EXPECT_EQ(slots.size(), 1);
     };
-    check_capture(false, str(), true);
-    check_capture(true, str(), false);
-    check_capture(true, std::make_shared<DataTypeString>(3, TYPE_VARCHAR), true);
-    check_capture(true, std::make_shared<DataTypeString>(8, TYPE_VARCHAR), false);
+    check_filters(false, str(), true);
+    check_filters(true, str(), false);
+    check_filters(true, std::make_shared<DataTypeString>(3, TYPE_VARCHAR), true);
+    check_filters(true, std::make_shared<DataTypeString>(8, TYPE_VARCHAR), false);
 }
 
 TEST_F(ColumnMapperCastTest, NullableFileRootsKeepRequiredPredicatesAboveReader) {

@@ -420,6 +420,7 @@ struct FileSlotRewriteInfo {
 };
 
 struct RewriteContext {
+    const std::vector<GlobalIndex>& predicate_indices;
     RuntimeState* runtime_state = nullptr;
     std::vector<VExprSPtr> created_exprs {};
 
@@ -1534,15 +1535,15 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
     }
 
     if (expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR) {
-        // A lambda can observe both the whole array element and captured table columns.
-        std::set<int> slot_ids;
-        expr->collect_slot_column_ids(slot_ids);
+        // The reader evaluates the entire conjunct. A sibling of the lambda can also
+        // reference a column that changes during table materialization.
+        const auto& indices = rewrite_context->predicate_indices;
         const auto* state = rewrite_context->runtime_state;
         const bool truncate =
                 state != nullptr && state->query_options().truncate_char_or_varchar_columns;
         for (const auto& mapping : filter_mappings) {
             if (!mapping.file_local_id.has_value() ||
-                !slot_ids.contains(cast_set<int>(mapping.global_index.value()))) {
+                std::ranges::find(indices, mapping.global_index) == indices.end()) {
                 continue;
             }
             const bool nested =
@@ -3200,7 +3201,8 @@ Status TableColumnMapper::localize_filters(const std::vector<TableFilter>& table
             }
             // Scanner evaluates the original conjunct after final materialization. Only predicates
             // whose result is stable across repeated execution may also run as a file-local copy.
-            RewriteContext rewrite_context {.runtime_state = runtime_state};
+            RewriteContext rewrite_context {.predicate_indices = table_filter.global_indices,
+                                            .runtime_state = runtime_state};
             VExprSPtr rewrite_root;
             Status clone_status;
             try {
