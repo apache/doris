@@ -324,7 +324,7 @@ TEST_F(BlockFileCacheTest, evict_io_batch_load_skips_record_pending_removal) {
         // No cell at the position: the record is not handled here, so the loader still gets to
         // delete a leftover tmp file, and add_cell() drops the evicted block's record.
         SCOPED_CACHE_LOCK(cache._mutex, (&cache));
-        EXPECT_FALSE(storage->handle_already_loaded_block(&cache, key, 0, kBlockSize / 2, 0,
+        EXPECT_FALSE(storage->handle_already_loaded_block(&cache, key, 0, kBlockSize / 2, context,
                                                           cache_lock));
     }
 
@@ -336,7 +336,7 @@ TEST_F(BlockFileCacheTest, evict_io_batch_load_skips_record_pending_removal) {
     {
         SCOPED_CACHE_LOCK(cache._mutex, (&cache));
         // The evicted block was half the size of the block reserved in its place.
-        EXPECT_TRUE(storage->handle_already_loaded_block(&cache, key, 0, kBlockSize / 2, 0,
+        EXPECT_TRUE(storage->handle_already_loaded_block(&cache, key, 0, kBlockSize / 2, context,
                                                          cache_lock));
     }
     EXPECT_EQ(block->range().size(), kBlockSize);
