@@ -76,12 +76,37 @@ suite("regression_test_variant_predefine_insert_into_select", "variant_type"){
            (5, JSON_PARSE('{"a":[1]}'))"""
     sql "INSERT INTO ${dst} SELECT * FROM ${src}"
     [src, dst].each { table ->
-        def rows = sql """SELECT CAST(v AS STRING), CAST(v['a'] AS STRING),
+        qt_empty_array """SELECT k, CAST(v AS STRING), CAST(v['a'] AS STRING),
                                  CAST(v['x'] AS STRING) FROM ${table} ORDER BY k"""
-        assertEquals([['{"a":[]}', '[]', null],
-                      ['{}', null, null],
-                      ['{}', null, null],
-                      ['{"a":[null],"x":{"b":[]}}', '[null]', '{"b":[]}'],
-                      ['{"a":[1]}', '[1]', null]], rows)
+    }
+
+    // A dotted empty child must not displace a scalar that the values index still sees.
+    sql "SET enable_sql_cache=false"
+    sql "SET enable_query_cache=false"
+    sql "SET enable_condition_cache=false"
+    sql "SET enable_inverted_index_query_cache=false"
+    for (int limit : [0, 64]) {
+        def prefix = "${table_name}_prefix_${limit}"
+        sql "DROP TABLE IF EXISTS ${prefix}"
+        sql """CREATE TABLE ${prefix} (k INT,
+               v VARIANT<'a.b':ARRAY<INT>, PROPERTIES("variant_max_subcolumns_count"="${limit}",
+                         "variant_enable_nested_group"="false")>,
+               INDEX values_idx(v) USING INVERTED PROPERTIES("variant_index_scope"="values","parser"="english"))
+               DUPLICATE KEY(k) DISTRIBUTED BY HASH(k) BUCKETS 1
+               PROPERTIES("replication_num"="1","variant_escape_dots_in_keys"="false",
+                          "inverted_index_storage_format"="SNII")"""
+        sql """INSERT INTO ${prefix} VALUES
+               (1, parse_to_variant('{"a":"sentinel","a.b":[]}')),
+               (2, parse_to_variant('{"a.b":[]}')),
+               (3, parse_to_variant('{"a":"sentinel","a.b":[7]}')),
+               (4, parse_to_variant('{"a":"sentinel","a.b":[],"a.c":1}')),
+               (5, parse_to_variant('{"a":"sentinel"}'))"""
+        qt_prefix """SELECT k, CAST(v AS STRING), CAST(v['a'] AS STRING),
+                            CAST(v['a']['b'] AS STRING) FROM ${prefix} ORDER BY k"""
+        for (boolean indexed : [true, false]) {
+            sql "SET enable_inverted_index_query=${indexed}"
+            sql "SET enable_match_without_inverted_index=${!indexed}"
+            qt_match_prefix "SELECT k FROM ${prefix} WHERE v MATCH_ANY 'sentinel' ORDER BY k"
+        }
     }
 }
