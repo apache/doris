@@ -48,6 +48,7 @@
 #include <tuple>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 #include "common/bvars.h"
@@ -119,44 +120,30 @@ std::string get_instance_id(const std::shared_ptr<ResourceManager>& rc_mgr,
             return "";
         }
 
-        if (config::enable_check_instance_id) {
-            InstanceInfoPB instance;
-            auto [code, msg] = rc_mgr->get_instance(nullptr, id, &instance);
-            { TEST_SYNC_POINT_CALLBACK("is_instance_id_registered", &code); }
-            if (code == TxnErrorCode::TXN_KEY_NOT_FOUND) {
-                LOG(WARNING)
-                        << "use degraded format cloud_unique_id, but instance is not registered, "
-                           "instance_id="
-                        << id;
-                return "";
-            }
-            if (code != TxnErrorCode::TXN_OK) {
-                // Reject rather than accept a cloud_unique_id whose node membership is unchecked.
-                LOG(WARNING) << "use degraded format cloud_unique_id, but failed to get instance, "
-                                "instance_id="
-                             << id << " err=" << msg;
-                return "";
-            }
-            if (instance.has_status() && instance.status() == InstanceInfoPB::DELETED) {
-                msg = "instance status has been set delete, plz check it, recycle_state=" +
-                      InstanceRecycleState_Name(instance.recycle_state());
-                LOG(WARNING) << msg << ", instance_id=" << id;
-                return "";
-            }
-            // Anyone knowing the instance_id can build a degraded format cloud_unique_id, so it
-            // is only trusted when it is a registered node of that instance.
-            bool registered = false;
-            for (const auto& cluster : instance.clusters()) {
-                for (const auto& node : cluster.nodes()) {
-                    registered |= node.cloud_unique_id() == cloud_unique_id;
-                }
-            }
-            if (!registered) {
-                LOG(WARNING) << "use degraded format cloud_unique_id, but node is not registered, "
-                                "instance_id="
-                             << id;
-                return "";
-            }
+        InstanceInfoPB instance;
+        auto [code, msg] = rc_mgr->get_instance(nullptr, id, &instance);
+        { TEST_SYNC_POINT_CALLBACK("is_instance_id_registered", &code); }
+        if (code == TxnErrorCode::TXN_KEY_NOT_FOUND && !config::enable_check_instance_id) {
+            return id;
+        }
+        if (code != TxnErrorCode::TXN_OK) {
+            LOG(WARNING) << "use degraded format cloud_unique_id, but failed to get instance, "
+                            "instance_id="
+                         << id << " err=" << msg;
+            return "";
+        }
+        if (instance.status() == InstanceInfoPB::DELETED) {
+            LOG(WARNING) << "instance status has been set delete, recycle_state="
+                         << InstanceRecycleState_Name(instance.recycle_state())
+                         << ", instance_id=" << id;
+            return "";
+        }
+        if (!ResourceManager::accepts_cloud_unique_id(instance, cloud_unique_id,
+                                                      config::enable_check_instance_id)) {
+            LOG(WARNING) << "use degraded format cloud_unique_id, but node is not registered "
+                            "or ID has expired, instance_id="
+                         << id;
+            return "";
         }
         return id;
     }
@@ -3472,6 +3459,30 @@ void MetaServiceImpl::get_rowset(::google::protobuf::RpcController* controller,
         }
         VLOG_DEBUG << "tablet_id=" << tablet_id << " stats=" << proto_to_json(tablet_stat);
 
+        if (request->need_alter_job_info()) {
+            // The requester caches this tablet in NOT_READY state. Report whether the
+            // tablet still has an active schema change job, so that BE can tell an
+            // in-progress schema change new tablet from an abandoned shadow tablet
+            // whose job has been cancelled or removed. The schema change job is
+            // registered under the new tablet's own job key when the job starts and
+            // cleared from it when the job is committed or aborted.
+            auto job_key = job_tablet_key(
+                    {instance_id, idx.table_id(), idx.index_id(), idx.partition_id(), tablet_id});
+            std::string job_val;
+            TxnErrorCode job_err = txn->get(job_key, &job_val);
+            if (job_err != TxnErrorCode::TXN_OK && job_err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                code = cast_as<ErrCategory::READ>(job_err);
+                msg = fmt::format("failed to get tablet job, tablet_id={}, err={}", tablet_id,
+                                  job_err);
+                LOG(WARNING) << msg;
+                return;
+            }
+            TabletJobInfoPB job_pb;
+            response->set_has_alter_job(job_err == TxnErrorCode::TXN_OK &&
+                                        job_pb.ParseFromString(job_val) &&
+                                        job_pb.has_schema_change());
+        }
+
         int64_t bc_cnt = tablet_stat.base_compaction_cnt();
         int64_t cc_cnt = tablet_stat.cumulative_compaction_cnt();
         int64_t fc_cnt =
@@ -3598,6 +3609,9 @@ void MetaServiceImpl::get_tablet_stats(::google::protobuf::RpcController* contro
 
     bool is_versioned_read = is_version_read_enabled(instance_id);
     CloneChainReader reader(instance_id, txn_kv_.get(), resource_mgr_.get());
+    const std::unordered_set<int64_t> versioned_row_counts(
+            request->tablet_ids_with_row_count_version().begin(),
+            request->tablet_ids_with_row_count_version().end());
     for (auto& i : request->tablet_idx()) {
         TabletIndexPB idx(i);
         // FIXME(plat1ko): Get all tablet stats in one txn
@@ -3636,6 +3650,32 @@ void MetaServiceImpl::get_tablet_stats(::google::protobuf::RpcController* contro
                 LOG(WARNING) << msg;
                 response->clear_tablet_stats();
                 return;
+            }
+        }
+        if (versioned_row_counts.contains(idx.tablet_id())) {
+            // Read coverage from the same KV transaction as tablet_stats.
+            VersionPB version;
+            if (is_versioned_read) {
+                err = reader.get_partition_version(txn.get(), idx.partition_id(), &version,
+                                                   nullptr);
+            } else {
+                auto key = partition_version_key(
+                        {instance_id, idx.db_id(), idx.table_id(), idx.partition_id()});
+                std::string value;
+                err = txn->get(key, &value);
+                if (err == TxnErrorCode::TXN_OK && !version.ParseFromString(value)) {
+                    err = TxnErrorCode::TXN_INVALID_DATA;
+                }
+            }
+            if (err != TxnErrorCode::TXN_OK && err != TxnErrorCode::TXN_KEY_NOT_FOUND) {
+                // The statistics were already read successfully. Omit only the optional coverage.
+                LOG(WARNING) << "failed to get row-count version, err=" << err
+                             << ", tablet_id=" << idx.tablet_id()
+                             << ", instance_id=" << instance_id;
+            } else {
+                // A new partition starts at version 1. Do not count pending lazy versions here.
+                tablet_stats->set_row_count_partition_version(
+                        version.has_version() ? version.version() : 1);
             }
         }
 #ifdef NDEBUG
@@ -6252,6 +6292,9 @@ std::pair<MetaServiceCode, std::string> MetaServiceImpl::get_instance_info(
     // maybe do not decrypt ak/sk?
     MetaServiceCode code = MetaServiceCode::OK;
     std::string msg;
+    for (auto& cluster : *instance->mutable_clusters()) {
+        clear_rotation_history(cluster);
+    }
     decrypt_instance_info(*instance, cloned_instance_id, code, msg, txn);
     return {code, std::move(msg)};
 }

@@ -132,6 +132,10 @@ public final class HudiTypeMapping {
                 return "string";
             case FIXED:
             case BYTES:
+                // Hudi normalizes logical UUIDs to FIXED(16); Hive must retain the bytes for JNI.
+                if (logicalType != null && "uuid".equals(logicalType.getName())) {
+                    return "binary";
+                }
                 if (logicalType instanceof LogicalTypes.Decimal) {
                     LogicalTypes.Decimal decimalType = (LogicalTypes.Decimal) logicalType;
                     return String.format("decimal(%d,%d)",
@@ -207,6 +211,10 @@ public final class HudiTypeMapping {
     }
 
     private static ConnectorType mapFixedOrBytesType(LogicalType logicalType) {
+        // The physical carrier can change during Hudi's internal-schema round trip.
+        if (logicalType != null && "uuid".equals(logicalType.getName())) {
+            return ConnectorType.of("UUID");
+        }
         if (logicalType instanceof LogicalTypes.Decimal) {
             int precision = ((LogicalTypes.Decimal) logicalType).getPrecision();
             int scale = ((LogicalTypes.Decimal) logicalType).getScale();

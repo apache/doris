@@ -23,6 +23,8 @@
 
 namespace doris {
 
+bool contains_uuid_type(const DataTypePtr& type);
+
 class DataTypeUUID final : public DataTypeNumberBase<PrimitiveType::TYPE_UUID> {
 public:
     PrimitiveType get_primitive_type() const override { return PrimitiveType::TYPE_UUID; }
@@ -31,10 +33,7 @@ public:
 
     bool equals(const IDataType& rhs) const override;
 
-    Field get_field(const TExprNode& node) const override {
-        return Field::create_field<TYPE_UUID>(
-                UUIDValue::from_parts(node.uuid_literal.hi, node.uuid_literal.lo));
-    }
+    Field get_field(const TExprNode& node) const override;
 
     MutableColumnPtr create_column() const override;
 

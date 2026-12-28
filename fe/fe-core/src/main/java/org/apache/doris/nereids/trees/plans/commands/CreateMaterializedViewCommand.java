@@ -88,6 +88,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
@@ -95,6 +96,7 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 
 import com.google.common.base.Preconditions;
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Maps;
 
 import java.util.ArrayList;
@@ -247,9 +249,11 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
         private Map<ExprId, Expression> groupByExprs;
         private List<NamedExpression> orderByExprs;
         private Map<Slot, Expression> exprReplaceMap = Maps.newHashMap();
+        private final ConnectContext connectContext;
 
         public ValidateContext(CascadesContext cascadesContext) {
             this.planTranslatorContext = new PlanTranslatorContext(cascadesContext);
+            this.connectContext = cascadesContext.getConnectContext();
         }
     }
 
@@ -475,6 +479,7 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
                 }
             });
             context.selectItems = new ArrayList<>(outputs.size());
+            Map<ExprId, Expression> exprDefinitions = null;
             boolean meetAggFunction = false;
             boolean meetNoneAggExpr = false;
             for (int i = 0; i < outputs.size(); ++i) {
@@ -517,9 +522,16 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
                     }
                     meetNoneAggExpr = true;
                     try {
-                        context.selectItems
-                                .add(new MVColumnItem(colName,
-                                        translateToLegacyExpr(expr, context.planTranslatorContext)));
+                        MVColumnItem mvItem = new MVColumnItem(colName,
+                                translateToLegacyExpr(expr, context.planTranslatorContext));
+                        if (expr.getDataType() instanceof VariantType) {
+                            if (exprDefinitions == null) {
+                                exprDefinitions = VariantType.collectExprDefinitions(resultSink);
+                            }
+                            mvItem.setType(VariantType.resolveForNewColumn(
+                                    expr, exprDefinitions, context.connectContext, true).toCatalogDataType());
+                        }
+                        context.selectItems.add(mvItem);
                     } catch (Exception ex) {
                         throw new AnalysisException(ex.getMessage());
                     }
@@ -639,7 +651,12 @@ public class CreateMaterializedViewCommand extends Command implements ForwardWit
                 mvDataType = defineExpr.getDataType();
             }
             Expr expr = translateToLegacyExpr(defineExpr, ctx.planTranslatorContext);
-            return new MVColumnItem(name, mvDataType.toCatalogDataType(), mvAggType, expr);
+            DataType catalogType = mvDataType;
+            if (mvDataType instanceof VariantType) {
+                catalogType = VariantType.resolveForNewColumn(
+                        aggregateFunction, ImmutableMap.of(), ctx.connectContext, true);
+            }
+            return new MVColumnItem(name, catalogType.toCatalogDataType(), mvAggType, expr);
         }
 
         private Expr translateToLegacyExpr(Expression expression, PlanTranslatorContext context) {

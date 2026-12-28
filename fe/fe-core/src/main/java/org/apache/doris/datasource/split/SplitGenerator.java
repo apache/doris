@@ -20,6 +20,7 @@ package org.apache.doris.datasource.split;
 import org.apache.doris.common.NotImplementedException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.spi.Split;
+import org.apache.doris.thrift.TScanRangeLocations;
 
 import java.util.List;
 
@@ -53,6 +54,10 @@ public interface SplitGenerator {
     }
 
     default void startSplit(int numBackends) throws UserException {
+    }
+
+    /** Binds resources whose query-wide IDs were not available when these ranges were produced. */
+    default void bindBlobReadResources(List<TScanRangeLocations> ranges) {
     }
 
     /**

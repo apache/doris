@@ -228,6 +228,17 @@ void check_batch_vector_vector<double>() {
         double adjusted_rhs = rhs[i] + static_cast<double>(expected_null);
         expect_same_double(result[i], reference_fmod(lhs[i], adjusted_rhs), lhs[i], adjusted_rhs);
     }
+
+    // Mask additional rows independently of the zero divisors in the batch.
+    for (size_t i = 0; i < lhs.size(); i += 3) {
+        null_map[i] = 1;
+    }
+    fmod_fast::vector_vector_masked(lhs.data(), rhs.data(), result.data(), null_map.data(),
+                                    lhs.size());
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        const double expected = null_map[i] ? 0.0 : reference_fmod(lhs[i], rhs[i]);
+        expect_same_double(result[i], expected, lhs[i], rhs[i]);
+    }
 }
 
 template <>
@@ -261,13 +272,22 @@ void check_batch_const_shapes<double>() {
     fmod_fast::vector_constant(lhs.data(), 0.0, result.data(), null_map.data(), lhs.size());
     for (size_t i = 0; i < lhs.size(); ++i) {
         ASSERT_EQ(1, null_map[i]) << i;
-        ASSERT_EQ(bits(-777.0), bits(result[i])) << i;
+        ASSERT_EQ(bits(0.0), bits(result[i])) << i;
     }
 
     fmod_fast::vector_constant(lhs.data(), 0.125, result.data(), null_map.data(), lhs.size());
     for (size_t i = 0; i < lhs.size(); ++i) {
         ASSERT_EQ(0, null_map[i]) << i;
         expect_same_double(result[i], reference_fmod(lhs[i], 0.125), lhs[i], 0.125);
+    }
+
+    for (size_t i = 0; i < lhs.size(); i += 3) {
+        null_map[i] = 1;
+    }
+    fmod_fast::vector_constant_masked(lhs.data(), -7.0, result.data(), null_map.data(), lhs.size());
+    for (size_t i = 0; i < lhs.size(); ++i) {
+        const double expected = null_map[i] ? 0.0 : reference_fmod(lhs[i], -7.0);
+        expect_same_double(result[i], expected, lhs[i], -7.0);
     }
 
     fmod_fast::constant_vector(12345.678, rhs.data(), result.data(), null_map.data(), rhs.size());
@@ -291,7 +311,7 @@ void check_batch_const_shapes<float>() {
     fmod_fast::vector_constant(lhs.data(), 0.0F, result.data(), null_map.data(), lhs.size());
     for (size_t i = 0; i < lhs.size(); ++i) {
         ASSERT_EQ(1, null_map[i]) << i;
-        ASSERT_EQ(bits(-777.0F), bits(result[i])) << i;
+        ASSERT_EQ(bits(0.0F), bits(result[i])) << i;
     }
 
     fmod_fast::vector_constant(lhs.data(), 0.125F, result.data(), null_map.data(), lhs.size());

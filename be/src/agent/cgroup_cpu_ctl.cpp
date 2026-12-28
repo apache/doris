@@ -21,6 +21,8 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <set>
 
@@ -257,7 +259,7 @@ Status CgroupCpuCtl::add_thread_to_cgroup(std::string task_path) {
 #endif
 }
 
-Status CgroupCpuCtl::delete_unused_cgroup_path(std::set<uint64_t>& used_wg_ids) {
+Status CgroupCpuCtl::delete_unused_cgroup_path(const std::set<uint64_t>& cgroup_ids_in_use) {
     if (!_is_cgroup_query_path_valid) {
         return Status::InternalError<false>("not find a valid cgroup query path");
     }
@@ -276,7 +278,7 @@ Status CgroupCpuCtl::delete_unused_cgroup_path(std::set<uint64_t>& used_wg_ids) 
             }
             if (std::all_of(wg_dir_name.begin(), wg_dir_name.end(), ::isdigit)) {
                 uint64_t id_in_path = std::stoll(wg_dir_name);
-                if (used_wg_ids.find(id_in_path) == used_wg_ids.end()) {
+                if (!cgroup_ids_in_use.contains(id_in_path)) {
                     unused_wg_ids.insert(wg_dir_name);
                 }
             }
@@ -290,9 +292,10 @@ Status CgroupCpuCtl::delete_unused_cgroup_path(std::set<uint64_t>& used_wg_ids) 
                                      : _doris_cgroup_cpu_query_path;
     for (const std::string& unused_wg_id : unused_wg_ids) {
         std::string wg_path = query_path + unused_wg_id;
-        int ret = rmdir(wg_path.c_str());
-        if (ret < 0) {
-            LOG(WARNING) << "remove cgroup path failed, path=" << wg_path << ", error=" << ret;
+        if (rmdir(wg_path.c_str()) != 0) {
+            int err = errno;
+            LOG(WARNING) << "remove cgroup path failed, path=" << wg_path << ", errno=" << err
+                         << " (" << std::strerror(err) << ")";
             failed_count++;
         }
     }

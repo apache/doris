@@ -265,6 +265,8 @@ message NodeInfoPB {
     optional string host = 13;
     optional string public_endpoint = 14;
     optional string private_endpoint = 15;
+    optional string previous_cloud_unique_id = 16;
+    optional int64 previous_cloud_unique_id_expire_at_ms = 17;
 }
 
 enum NodeStatusPB {
@@ -1026,6 +1028,8 @@ message TabletStatsPB {
     // - Normal case: dynamically filled with ClusterPB.mtime (not persisted)
     // - Deleted case: persisted when first detected as deleted, reused thereafter
     optional int64 last_active_cluster_status_mtime_ms = 19;
+    // Partition version from the same metadata snapshot as num_rows. Set on request.
+    optional int64 row_count_partition_version = 20;
 }
 
 message ObjectFilePB {
@@ -1143,6 +1147,18 @@ message TableStatsPB {
     optional int64 table_version = 3;
 }
 
+// Physical changelog rows written by this transaction, separate from base table statistics.
+message ChangelogStatsPB {
+    optional int64 table_id = 1;
+    optional int64 partition_id = 2;
+    optional int64 index_id = 3;
+    optional int64 updated_row_count = 4;
+    // Preserve tablet identity so a late response cannot update replacement data.
+    repeated int64 tablet_ids = 5;
+    // Final partition version, including all subtransactions in this commit.
+    optional int64 version = 6;
+}
+
 message CommitTxnResponse {
     optional MetaServiceResponseStatus status = 1;
     optional TxnInfoPB txn_info = 2;
@@ -1159,6 +1175,8 @@ message CommitTxnResponse {
     optional bool is_lazy_commit_incomplete = 9;
     // The current master fence when commit_tso is rejected as stale.
     optional int64 tso_fence = 10;
+    // Absent on retries of visible transactions and before lazy visibility completes.
+    repeated ChangelogStatsPB changelog_stats = 11;
 }
 
 message AbortTxnRequest {
@@ -1507,6 +1525,10 @@ message GetRowsetRequest {
     optional SchemaOp schema_op = 8  [default = FILL_WITH_DICT];
     optional string request_ip = 9;
     optional int64 full_compaction_cnt = 10;
+    // Set by BE when the locally cached tablet is in NOT_READY state, asking MS
+    // to additionally report whether the tablet still has an active alter job,
+    // see GetRowsetResponse.has_alter_job
+    optional bool need_alter_job_info = 11;
 }
 
 message GetRowsetResponse {
@@ -1519,6 +1541,12 @@ message GetRowsetResponse {
     optional int64 partition_max_version = 5;
     // The cluster_id of the requester
     optional string requester_cluster_id = 6;
+    // Only filled when GetRowsetRequest.need_alter_job_info is set: whether the
+    // tablet still has an active schema change job registered in MS. A NOT_READY
+    // tablet without an alter job is an abandoned shadow tablet (its schema
+    // change job has been cancelled or removed) waiting to be recycled; it will
+    // never be converted or compacted.
+    optional bool has_alter_job = 7;
 }
 
 message GetSchemaDictRequest {
@@ -1772,6 +1800,7 @@ message GetTabletStatsRequest {
     optional string cloud_unique_id = 1;
     repeated TabletIndexPB tablet_idx = 2;
     optional string request_ip = 3;
+    repeated int64 tablet_ids_with_row_count_version = 4;
 }
 
 message GetTabletStatsResponse {

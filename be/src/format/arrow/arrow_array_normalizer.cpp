@@ -21,14 +21,17 @@
 #include <arrow/array/array_nested.h>
 #include <arrow/array/builder_base.h>
 #include <arrow/array/builder_nested.h>
+#include <arrow/array/util.h>
 #include <arrow/compute/cast.h>
 #include <arrow/type.h>
 
 #include <limits>
 #include <memory>
+#include <type_traits>
 
 #include "common/check.h"
 #include "common/status.h"
+#include "format/arrow/arrow_utils.h"
 
 namespace doris {
 
@@ -151,12 +154,22 @@ arrow::Result<std::shared_ptr<arrow::Array>> canonicalize_list_view(const ViewAr
         logical_value_count += value_length;
     }
 
-    auto child_builder_result = arrow::MakeBuilder(source.value_type(), pool);
+    // UUID and other extension arrays have no Arrow builder. Copy their physical storage, then
+    // restore the logical child fields so cached-schema validation never infers UUID from width.
+    const auto storage_type = arrow_storage_type(source.value_type());
+    const auto storage_values =
+            arrow::MakeArray(restore_arrow_logical_type(source.values()->data(), storage_type));
+    auto child_builder_result = arrow::MakeBuilder(storage_type, pool);
     if (!child_builder_result.ok()) {
         return child_builder_result.status();
     }
     std::shared_ptr<arrow::ArrayBuilder> child_builder(child_builder_result.MoveValueUnsafe());
-    ListBuilder builder(pool, child_builder);
+    const auto storage_field =
+            source.var_length_list_like_type()->value_field()->WithType(storage_type);
+    const auto storage_list_type = std::is_same_v<OffsetType, int32_t>
+                                           ? arrow::list(storage_field)
+                                           : arrow::large_list(storage_field);
+    ListBuilder builder(pool, child_builder, storage_list_type);
     auto reserve_status = builder.Reserve(source.length());
     if (!reserve_status.ok()) {
         return reserve_status;
@@ -166,7 +179,7 @@ arrow::Result<std::shared_ptr<arrow::Array>> canonicalize_list_view(const ViewAr
         return reserve_status;
     }
 
-    arrow::ArraySpan values(*source.values()->data());
+    arrow::ArraySpan values(*storage_values->data());
     for (int64_t i = 0; i < source.length(); ++i) {
         if (source.IsNull(i)) {
             auto append_status = builder.AppendNull();
@@ -191,7 +204,11 @@ arrow::Result<std::shared_ptr<arrow::Array>> canonicalize_list_view(const ViewAr
     if (!finish_status.ok()) {
         return finish_status;
     }
-    return std::static_pointer_cast<arrow::Array>(out);
+    const auto logical_list_type =
+            std::is_same_v<OffsetType, int32_t>
+                    ? arrow::list(source.var_length_list_like_type()->value_field())
+                    : arrow::large_list(source.var_length_list_like_type()->value_field());
+    return arrow::MakeArray(restore_arrow_logical_type(out->data(), logical_list_type));
 }
 
 } // namespace

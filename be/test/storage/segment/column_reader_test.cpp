@@ -54,20 +54,28 @@
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
+#include "io/fs/read_ahead_io_resources.h"
 #include "io/fs/read_ahead_metrics.h"
+#include "runtime/thread_context.h"
 #include "storage/iterators.h"
 #include "storage/olap_common.h"
+#include "storage/olap_define.h"
+#include "storage/predicate/block_column_predicate.h"
+#include "storage/predicate/comparison_predicate.h"
 #include "storage/segment/column_read_ahead_controller.h"
-#include "storage/segment/column_read_ahead_resources.h"
 #include "storage/segment/column_reader_cache.h"
 #include "storage/segment/column_writer.h"
 #include "storage/segment/mock/mock_segment.h"
 #include "storage/segment/read_ahead_file_column_iterator.h"
+#include "storage/segment/rle_page.h"
 #include "storage/segment/segment.h"
 #include "storage/segment/variant/variant_column_reader.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/types.h"
+#include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
+#include "util/faststring.h"
 #include "util/json/path_in_data.h"
 #include "util/threadpool.h"
 
@@ -687,11 +695,30 @@ ThreadPool* read_ahead_test_executor() {
 
 static const std::string COLUMN_READER_FILE_TEST_DIR = "./ut_dir/column_reader_test";
 
+std::shared_ptr<const io::FileReadAheadResources> make_file_read_ahead_resources(
+        io::FileReaderSPtr source, io::FileRangeReadScheduler* scheduler,
+        io::FileRangePlanOptions range_plan = {}, io::FileReadAheadCallbacks callbacks = {},
+        size_t eager_window_bytes = 1, size_t lazy_window_bytes = 1) {
+    io::FileRangeReadIOContext snapshot;
+    snapshot.io_context.query_read_ahead = std::make_shared<io::QueryReadAheadResources>(
+            scheduler, nullptr, std::move(range_plan), eager_window_bytes, lazy_window_bytes);
+    return std::make_shared<io::FileReadAheadResources>(std::move(source), std::move(snapshot),
+                                                        std::move(callbacks));
+}
+
+Status new_read_ahead_iterator(const std::shared_ptr<ColumnReader>& reader,
+                               ColumnIteratorUPtr* iterator,
+                               std::shared_ptr<const io::FileReadAheadResources> resources) {
+    OlapReaderStatistics stats;
+    StorageReadOptions options(stats);
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    options.file_read_ahead = std::move(resources);
+    return reader->new_iterator(iterator, nullptr, &options);
+}
+
 class ColumnReaderTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        _old_disable_storage_page_cache = config::disable_storage_page_cache;
-        config::disable_storage_page_cache = true;
         auto st = io::global_local_filesystem()->delete_directory(COLUMN_READER_FILE_TEST_DIR);
         ASSERT_TRUE(st.ok()) << st.to_string();
         st = io::global_local_filesystem()->create_directory(COLUMN_READER_FILE_TEST_DIR);
@@ -701,11 +728,11 @@ protected:
     void TearDown() override {
         EXPECT_TRUE(
                 io::global_local_filesystem()->delete_directory(COLUMN_READER_FILE_TEST_DIR).ok());
-        config::disable_storage_page_cache = _old_disable_storage_page_cache;
     }
 
     Status create_int_column_file(const std::string& name, size_t num_rows, size_t page_size,
-                                  ColumnMetaPB* meta, io::FileReaderSPtr* file_reader) {
+                                  ColumnMetaPB* meta, io::FileReaderSPtr* file_reader,
+                                  bool need_zone_map = false, bool need_bloom_filter = false) {
         DORIS_CHECK(meta != nullptr);
         DORIS_CHECK(file_reader != nullptr);
         const std::string path = COLUMN_READER_FILE_TEST_DIR + "/" + name;
@@ -723,7 +750,8 @@ protected:
         meta->set_compression(segment_v2::CompressionTypePB::LZ4F);
         meta->set_is_nullable(false);
         writer_options.data_page_size = page_size;
-        writer_options.need_zone_map = false;
+        writer_options.need_zone_map = need_zone_map;
+        writer_options.need_bloom_filter = need_bloom_filter;
 
         TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                             FieldType::OLAP_FIELD_TYPE_INT);
@@ -738,13 +766,21 @@ protected:
         RETURN_IF_ERROR(writer->finish());
         RETURN_IF_ERROR(writer->write_data());
         RETURN_IF_ERROR(writer->write_ordinal_index());
+        if (need_zone_map) {
+            RETURN_IF_ERROR(writer->write_zone_map());
+        }
+        if (need_bloom_filter) {
+            RETURN_IF_ERROR(writer->write_bloom_filter_index());
+        }
         RETURN_IF_ERROR(file_writer->close());
         return fs->open_file(path, file_reader);
     }
 
     Status create_dict_column_file(size_t num_rows, ColumnMetaPB* meta,
-                                   io::FileReaderSPtr* file_reader) {
-        const std::string path = COLUMN_READER_FILE_TEST_DIR + "/read_ahead_dict";
+                                   io::FileReaderSPtr* file_reader,
+                                   const std::string& name = "read_ahead_dict",
+                                   bool partial_dict = false) {
+        const std::string path = COLUMN_READER_FILE_TEST_DIR + "/" + name;
         auto fs = io::global_local_filesystem();
         io::FileWriterPtr file_writer;
         RETURN_IF_ERROR(fs->create_file(path, &file_writer));
@@ -758,6 +794,9 @@ protected:
         ColumnWriterOptions options;
         options.meta = meta;
         options.data_page_size = 128;
+        if (partial_dict) {
+            options.dict_page_size = 64;
+        }
         options.need_zone_map = false;
         TabletColumn column(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
                             FieldType::OLAP_FIELD_TYPE_VARCHAR);
@@ -767,7 +806,8 @@ protected:
         RETURN_IF_ERROR(writer->init());
         auto values = ColumnString::create();
         for (size_t i = 0; i < num_rows; ++i) {
-            std::string value(i % 7 + 1, 'a');
+            std::string value =
+                    partial_dict ? "dict_val_" + std::to_string(i) : std::string(i % 7 + 1, 'a');
             values->insert_data(value.data(), value.size());
         }
         RETURN_IF_ERROR(writer->append(*values, 0, num_rows));
@@ -817,27 +857,27 @@ protected:
                  .max_bytes_per_be = 2 * 1024 * 1024},
                 read_ahead_test_executor(), &scheduler);
         ASSERT_TRUE(status.ok()) << status;
-        auto resources = std::make_shared<ColumnReadAheadResources>(
-                source, scheduler.get(), scheduler->create_context(), io::FileRangeReadIOContext {},
-                ColumnReadAheadIOOptions {
-                        .range_plan = {.coalesce_options = {.max_gap_bytes = 64 * 1024,
-                                                            .max_range_bytes = 1024 * 1024,
-                                                            .max_read_amplification_ratio = 2.0},
-                                       .cache_block_size = 1024 * 1024,
-                                       .block_fill_min_coverage = 1.0},
+        auto resources = make_file_read_ahead_resources(
+                source, scheduler.get(),
+                {.coalesce_options = {.max_gap_bytes = 64 * 1024,
+                                      .max_range_bytes = 1024 * 1024,
+                                      .max_read_amplification_ratio = 2.0},
+                 .cache_block_size = 1024 * 1024,
+                 .block_fill_min_coverage = 1.0},
+                io::FileReadAheadCallbacks {
                         .page_cache_probe = cached && !cache_race
                                                     ? make_storage_page_cache_probe(source)
-                                                    : ReadAheadPageCacheProbe {},
+                                                    : io::ReadAheadPageCacheProbe {},
                         .range_consumer_factory = {}});
         OlapReaderStatistics stats;
         stats.read_ahead_stats = resources->statistics;
         ColumnIteratorUPtr iterator;
-        ASSERT_TRUE(reader->new_iterator(&iterator, nullptr, nullptr, true).ok());
+        ASSERT_TRUE(new_read_ahead_iterator(reader, &iterator, resources).ok());
         ASSERT_TRUE(iterator->init({.use_page_cache = cached,
                                     .file_reader = source.get(),
                                     .stats = &stats,
-                                    .io_ctx = {},
-                                    .read_ahead = resources})
+                                    .io_ctx = {.reader_type = ReaderType::READER_QUERY},
+                                    .file_read_ahead = resources})
                             .ok());
         roaring::Roaring rows;
         rows.addRange(0, num_rows);
@@ -902,7 +942,7 @@ protected:
         iterator.reset();
         scheduler->shutdown();
         read_ahead_test_executor()->wait();
-        EXPECT_EQ(resources->context->resident_bytes(), 0);
+        EXPECT_EQ(resources->query_resources().context->resident_bytes(), 0);
     }
 
     void check_exact_row_read_ahead(bool corrupt) {
@@ -917,7 +957,7 @@ protected:
         ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
         OrdinalIndexReader* index = nullptr;
         OlapReaderStatistics stats;
-        ASSERT_TRUE(reader->get_ordinal_index_reader(index, &stats).ok());
+        ASSERT_TRUE(reader->get_ordinal_index_reader(index, false, &stats).ok());
         const auto pointer = index->begin().page();
         const io::FileRange expected {.offset = pointer.offset, .size = pointer.size};
         std::unique_ptr<io::FileRangeReadScheduler> scheduler;
@@ -926,25 +966,23 @@ protected:
                                                        read_ahead_test_executor(), &scheduler)
                             .ok());
         std::vector<io::FileRange> consumed;
-        auto resources = std::make_shared<ColumnReadAheadResources>(
-                source, scheduler.get(), scheduler->create_context(), io::FileRangeReadIOContext {},
-                ColumnReadAheadIOOptions {
-                        .range_plan = {.coalesce_options = {.max_gap_bytes = 0,
-                                                            .max_range_bytes = 1024 * 1024,
-                                                            .max_read_amplification_ratio = 1.0},
-                                       .cache_block_size = 1024 * 1024,
-                                       .block_fill_min_coverage = 1.0},
-                        .range_consumer_factory = [&]() -> io::ReadAheadRangeConsumer {
-                            return [&](const io::FileRangeRead& read) {
-                                consumed.push_back(read.range());
-                            };
-                        }});
+        auto resources = make_file_read_ahead_resources(
+                source, scheduler.get(),
+                {.coalesce_options = {.max_gap_bytes = 0,
+                                      .max_range_bytes = 1024 * 1024,
+                                      .max_read_amplification_ratio = 1.0},
+                 .cache_block_size = 1024 * 1024,
+                 .block_fill_min_coverage = 1.0},
+                io::FileReadAheadCallbacks {.range_consumer_factory =
+                                                    [&]() -> io::ReadAheadRangeConsumer {
+                    return [&](const io::FileRangeRead& read) { consumed.push_back(read.range()); };
+                }});
         ColumnIteratorUPtr iterator;
-        ASSERT_TRUE(reader->new_iterator(&iterator, nullptr, nullptr, true).ok());
+        ASSERT_TRUE(new_read_ahead_iterator(reader, &iterator, resources).ok());
         ASSERT_TRUE(iterator->init({.file_reader = source.get(),
                                     .stats = &stats,
-                                    .io_ctx = {},
-                                    .read_ahead = resources})
+                                    .io_ctx = {.reader_type = ReaderType::READER_QUERY},
+                                    .file_read_ahead = resources})
                             .ok());
         if (corrupt) {
             source->corrupt_next_read();
@@ -969,13 +1007,17 @@ protected:
     }
 
 private:
-    bool _old_disable_storage_page_cache = false;
 };
 
-TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
-    const bool old_low_cardinality = config::enable_low_cardinality_optimize;
-    Defer restore {[&] { config::enable_low_cardinality_optimize = old_low_cardinality; }};
+DORIS_TEST_SUITE_CONFIG(ColumnReaderTest) {
+    config::disable_storage_page_cache = true;
+}
+
+DORIS_TEST_CONFIG(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
     config::enable_low_cardinality_optimize = true;
+}
+
+TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccessPaths) {
     constexpr size_t num_rows = 128;
     ColumnMetaPB meta;
     io::FileReaderSPtr file;
@@ -992,17 +1034,16 @@ TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccess
         ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
         OlapReaderStatistics stats;
         OrdinalIndexReader* index = nullptr;
-        ASSERT_TRUE(reader->get_ordinal_index_reader(index, &stats).ok());
-        auto resources = std::make_shared<ColumnReadAheadResources>(
-                source, scheduler.get(), scheduler->create_context(), io::FileRangeReadIOContext {},
-                ColumnReadAheadIOOptions {
-                        .range_plan = {.coalesce_options = {.max_gap_bytes = 0,
-                                                            .max_range_bytes = 1024 * 1024,
-                                                            .max_read_amplification_ratio = 1.0},
-                                       .cache_block_size = 1024 * 1024,
-                                       .block_fill_min_coverage = 1.0}});
+        ASSERT_TRUE(reader->get_ordinal_index_reader(index, false, &stats).ok());
+        auto resources = make_file_read_ahead_resources(
+                source, scheduler.get(),
+                {.coalesce_options = {.max_gap_bytes = 0,
+                                      .max_range_bytes = 1024 * 1024,
+                                      .max_read_amplification_ratio = 1.0},
+                 .cache_block_size = 1024 * 1024,
+                 .block_fill_min_coverage = 1.0});
         ColumnIteratorUPtr iterator;
-        ASSERT_TRUE(reader->new_iterator(&iterator, nullptr, nullptr, true).ok());
+        ASSERT_TRUE(new_read_ahead_iterator(reader, &iterator, resources).ok());
         ASSERT_NE(dynamic_cast<ReadAheadStringColumnIterator*>(iterator.get()), nullptr);
         iterator->set_column_name("s");
         if (offsets_only) {
@@ -1019,7 +1060,7 @@ TEST_F(ColumnReaderTest, ReadAheadSubclassPreservesDictionaryInitAndOffsetAccess
                                       .file_reader = source.get(),
                                       .stats = &stats,
                                       .io_ctx = {.reader_type = ReaderType::READER_QUERY},
-                                      .read_ahead = resources});
+                                      .file_read_ahead = resources});
         ASSERT_TRUE(status.ok()) << status;
         EXPECT_TRUE(iterator->is_all_dict_encoding());
         EXPECT_GT(stats.total_pages_num, 0);
@@ -1063,23 +1104,22 @@ TEST_F(ColumnReaderTest, ReadAheadSubclassMaterializesFilteredLazyRows) {
                         {.max_bytes_per_query = 1024 * 1024, .max_bytes_per_be = 2 * 1024 * 1024},
                         read_ahead_test_executor(), &scheduler)
                         .ok());
-    auto resources = std::make_shared<ColumnReadAheadResources>(
-            source, scheduler.get(), scheduler->create_context(), io::FileRangeReadIOContext {},
-            ColumnReadAheadIOOptions {
-                    .range_plan = {.coalesce_options = {.max_gap_bytes = 0,
-                                                        .max_range_bytes = 1024 * 1024,
-                                                        .max_read_amplification_ratio = 1.0},
-                                   .cache_block_size = 1024 * 1024,
-                                   .block_fill_min_coverage = 1.0}});
+    auto resources = make_file_read_ahead_resources(
+            source, scheduler.get(),
+            {.coalesce_options = {.max_gap_bytes = 0,
+                                  .max_range_bytes = 1024 * 1024,
+                                  .max_read_amplification_ratio = 1.0},
+             .cache_block_size = 1024 * 1024,
+             .block_fill_min_coverage = 1.0});
     ColumnIteratorUPtr iterator;
-    ASSERT_TRUE(reader->new_iterator(&iterator, nullptr, nullptr, true).ok());
+    ASSERT_TRUE(new_read_ahead_iterator(reader, &iterator, resources).ok());
     iterator->set_column_name("lazy_output");
     iterator->set_lazy_output_requirement();
     OlapReaderStatistics stats;
     ASSERT_TRUE(iterator->init({.file_reader = source.get(),
                                 .stats = &stats,
-                                .io_ctx = {},
-                                .read_ahead = resources})
+                                .io_ctx = {.reader_type = ReaderType::READER_QUERY},
+                                .file_read_ahead = resources})
                         .ok());
     iterator->set_read_phase(ColumnIterator::ReadPhase::PREDICATE);
     roaring::Roaring rows;
@@ -1114,12 +1154,21 @@ TEST_F(ColumnReaderTest, ReadAheadSubclassMaterializesFilteredLazyRows) {
 }
 
 TEST_F(ColumnReaderTest, ReadAheadSelectionDoesNotPropagateToNestedChildren) {
+    ColumnMetaPB meta;
+    io::FileReaderSPtr source;
+    ASSERT_TRUE(create_int_column_file("nested_read_ahead_selection", 64, 32, &meta, &source).ok());
+    std::unique_ptr<io::FileRangeReadScheduler> scheduler;
+    ASSERT_TRUE(io::FileRangeReadScheduler::create(
+                        {.max_bytes_per_query = 4096, .max_bytes_per_be = 8192},
+                        read_ahead_test_executor(), &scheduler)
+                        .ok());
+    auto resources = make_file_read_ahead_resources(source, scheduler.get(), {});
     auto reader = create_test_reader(false, 64, FieldType::OLAP_FIELD_TYPE_ARRAY);
     reader->_sub_readers = {
             create_test_reader(false, 64),
             create_test_reader(false, 64, FieldType::OLAP_FIELD_TYPE_UNSIGNED_BIGINT)};
     ColumnIteratorUPtr iterator;
-    ASSERT_TRUE(reader->new_iterator(&iterator, nullptr, nullptr, true).ok());
+    ASSERT_TRUE(new_read_ahead_iterator(reader, &iterator, resources).ok());
     auto* array = dynamic_cast<ArrayFileColumnIterator*>(iterator.get());
     ASSERT_NE(array, nullptr);
     EXPECT_EQ(dynamic_cast<ReadAheadFileColumnIterator*>(array->_item_iterator.get()), nullptr);
@@ -1128,17 +1177,6 @@ TEST_F(ColumnReaderTest, ReadAheadSelectionDoesNotPropagateToNestedChildren) {
 }
 
 TEST_F(ColumnReaderTest, SegmentSelectsReadAheadScalarSubclasses) {
-    const auto old_cloud_id = config::cloud_unique_id;
-    const bool old_read_ahead = config::enable_query_read_ahead;
-    const bool old_async_write = config::enable_async_file_cache_write;
-    Defer restore {[&] {
-        config::cloud_unique_id = old_cloud_id;
-        config::enable_query_read_ahead = old_read_ahead;
-        config::enable_async_file_cache_write = old_async_write;
-    }};
-    config::cloud_unique_id = "ReadAheadIteratorTest";
-    config::enable_query_read_ahead = true;
-    config::enable_async_file_cache_write = true;
     ColumnMetaPB meta;
     io::FileReaderSPtr source;
     ASSERT_TRUE(create_int_column_file("wrapper_factory", 64, 32, &meta, &source).ok());
@@ -1163,6 +1201,13 @@ TEST_F(ColumnReaderTest, SegmentSelectsReadAheadScalarSubclasses) {
     OlapReaderStatistics stats;
     StorageReadOptions options(stats);
     options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    std::unique_ptr<io::FileRangeReadScheduler> scheduler;
+    ASSERT_TRUE(io::FileRangeReadScheduler::create(
+                        {.max_bytes_per_query = 4096, .max_bytes_per_be = 8192},
+                        read_ahead_test_executor(), &scheduler)
+                        .ok());
+    auto resources = make_file_read_ahead_resources(source, scheduler.get(), {});
+    options.file_read_ahead = resources;
     options.all_access_paths[0] = {create_data_access_path({"i"})};
     options.predicate_access_paths = options.all_access_paths;
     ColumnIteratorUPtr iterator;
@@ -1183,13 +1228,10 @@ TEST_F(ColumnReaderTest, SegmentSelectsReadAheadScalarSubclasses) {
     ASSERT_TRUE(segment.new_column_iterator(missing, &iterator, &options).ok());
     EXPECT_EQ(dynamic_cast<ReadAheadFileColumnIterator*>(iterator.get()), nullptr);
     EXPECT_NE(dynamic_cast<ConstantColumnIterator*>(iterator.get()), nullptr);
-    for (int disabled_gate = 0; disabled_gate < 4; ++disabled_gate) {
-        SCOPED_TRACE(disabled_gate);
-        config::enable_query_read_ahead = disabled_gate != 0;
-        config::enable_async_file_cache_write = disabled_gate != 1;
-        config::cloud_unique_id = disabled_gate == 2 ? "" : "ReadAheadIteratorTest";
+    for (bool has_scan_resources : {false, true}) {
+        options.file_read_ahead = has_scan_resources ? resources : nullptr;
         options.io_ctx.reader_type =
-                disabled_gate == 3 ? ReaderType::READER_BASE_COMPACTION : ReaderType::READER_QUERY;
+                has_scan_resources ? ReaderType::READER_BASE_COMPACTION : ReaderType::READER_QUERY;
         ASSERT_TRUE(segment.new_column_iterator(column, &iterator, &options).ok());
         EXPECT_NE(dynamic_cast<FileColumnIterator*>(iterator.get()), nullptr);
         EXPECT_EQ(dynamic_cast<ReadAheadFileColumnIterator*>(iterator.get()), nullptr);
@@ -1216,6 +1258,495 @@ TEST_F(ColumnReaderTest, PageCacheHitAfterPlanningReleasesUnusedRange) {
     check_page_driven_scan(false, true, false, true);
 }
 
+DORIS_TEST_CONFIG(ColumnReaderTest, SharedColumnReaderUsesEachIteratorsIndexCachePolicy) {
+    config::disable_storage_page_cache = false;
+}
+
+TEST_F(ColumnReaderTest, SharedColumnReaderUsesEachIteratorsIndexCachePolicy) {
+    ScopedStoragePageCache scoped_cache(64 * 1024 * 1024, 20);
+    static std::atomic<uint64_t> run_id {0};
+    const std::string file_name = "shared_index_cache_policy_" +
+                                  std::to_string(run_id.fetch_add(1, std::memory_order_relaxed));
+    constexpr size_t num_rows = 128;
+    ColumnMetaPB meta;
+    io::FileReaderSPtr source;
+    ASSERT_TRUE(create_int_column_file(file_name, num_rows, sizeof(int32_t) * 32, &meta, &source,
+                                       /*need_zone_map=*/true, /*need_bloom_filter=*/true)
+                        .ok());
+
+    // First verify uncached index loads do not populate the page cache.
+    {
+        std::shared_ptr<ColumnReader> uncached_reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &uncached_reader).ok());
+        OlapReaderStatistics uncached_stats;
+        OrdinalIndexReader* index = nullptr;
+        ASSERT_TRUE(uncached_reader->get_ordinal_index_reader(index, false, &uncached_stats).ok());
+        ASSERT_GT(index->num_data_pages(), 1);
+        EXPECT_EQ(uncached_stats.cached_pages_num, 0);
+
+        const std::vector<ZoneMapPB>* zone_maps = nullptr;
+        ASSERT_TRUE(uncached_reader
+                            ->get_page_zone_maps({.use_page_cache = false,
+                                                  .file_reader = source.get(),
+                                                  .stats = &uncached_stats,
+                                                  .io_ctx = {}},
+                                                 &zone_maps)
+                            .ok());
+        ASSERT_NE(zone_maps, nullptr);
+        EXPECT_EQ(uncached_stats.cached_pages_num, 0);
+    }
+
+    // Warm ordinal and zone-map index pages via separate readers so subsequent readers still
+    // execute their own first _load_once call.
+    for (int pass = 0; pass < 2; ++pass) {
+        std::shared_ptr<ColumnReader> warmup_reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &warmup_reader).ok());
+        OlapReaderStatistics ordinal_warmup_stats;
+        OrdinalIndexReader* index = nullptr;
+        ASSERT_TRUE(
+                warmup_reader->get_ordinal_index_reader(index, true, &ordinal_warmup_stats).ok());
+        ASSERT_GT(index->num_data_pages(), 1);
+        if (pass == 0) {
+            EXPECT_EQ(ordinal_warmup_stats.cached_pages_num, 0);
+        } else {
+            EXPECT_EQ(ordinal_warmup_stats.cached_pages_num, 1);
+        }
+
+        OlapReaderStatistics zm_warmup_stats;
+        const std::vector<ZoneMapPB>* zone_maps = nullptr;
+        ASSERT_TRUE(warmup_reader
+                            ->get_page_zone_maps({.use_page_cache = true,
+                                                  .file_reader = source.get(),
+                                                  .stats = &zm_warmup_stats,
+                                                  .io_ctx = {}},
+                                                 &zone_maps)
+                            .ok());
+        ASSERT_NE(zone_maps, nullptr);
+        if (pass == 0) {
+            EXPECT_EQ(zm_warmup_stats.cached_pages_num, 0);
+        } else {
+            EXPECT_GT(zm_warmup_stats.cached_pages_num, 0);
+        }
+    }
+
+    // 1. Ordinal index load via seek_to_ordinal after an uncached iterator init on shared reader.
+    {
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+        ColumnIteratorUPtr uncached;
+        ColumnIteratorUPtr cached;
+        ASSERT_TRUE(reader->new_iterator(&uncached, nullptr).ok());
+        ASSERT_TRUE(reader->new_iterator(&cached, nullptr).ok());
+        OlapReaderStatistics uncached_stats;
+        OlapReaderStatistics cached_stats;
+        ASSERT_TRUE(uncached->init({.use_page_cache = false,
+                                    .file_reader = source.get(),
+                                    .stats = &uncached_stats,
+                                    .io_ctx = {}})
+                            .ok());
+        ASSERT_TRUE(cached->init({.use_page_cache = true,
+                                  .file_reader = source.get(),
+                                  .stats = &cached_stats,
+                                  .io_ctx = {}})
+                            .ok());
+
+        // Initializing the uncached iterator must not suppress the cached iterator's index hit.
+        ASSERT_TRUE(cached->seek_to_ordinal(0).ok());
+        EXPECT_EQ(cached_stats.cached_pages_num, 1);
+    }
+
+    // 2. Zone-map index load after an uncached iterator init on shared reader.
+    {
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+        ColumnIteratorUPtr uncached;
+        ASSERT_TRUE(reader->new_iterator(&uncached, nullptr).ok());
+        OlapReaderStatistics uncached_stats;
+        ASSERT_TRUE(uncached->init({.use_page_cache = false,
+                                    .file_reader = source.get(),
+                                    .stats = &uncached_stats,
+                                    .io_ctx = {}})
+                            .ok());
+
+        OlapReaderStatistics zm_stats;
+        const std::vector<ZoneMapPB>* zone_maps = nullptr;
+        ASSERT_TRUE(reader->get_page_zone_maps({.use_page_cache = true,
+                                                .file_reader = source.get(),
+                                                .stats = &zm_stats,
+                                                .io_ctx = {}},
+                                               &zone_maps)
+                            .ok());
+        ASSERT_NE(zone_maps, nullptr);
+        EXPECT_GT(zm_stats.cached_pages_num, 0);
+    }
+
+    // 3. Read-ahead window initialization (get_ordinal_index_reader) after uncached iterator init.
+    {
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+        ColumnIteratorUPtr uncached;
+        ASSERT_TRUE(reader->new_iterator(&uncached, nullptr).ok());
+        OlapReaderStatistics uncached_stats;
+        ASSERT_TRUE(uncached->init({.use_page_cache = false,
+                                    .file_reader = source.get(),
+                                    .stats = &uncached_stats,
+                                    .io_ctx = {}})
+                            .ok());
+
+        std::unique_ptr<io::FileRangeReadScheduler> scheduler;
+        ASSERT_TRUE(io::FileRangeReadScheduler::create({.max_bytes_per_query = 1024 * 1024,
+                                                        .max_bytes_per_be = 2 * 1024 * 1024},
+                                                       read_ahead_test_executor(), &scheduler)
+                            .ok());
+        auto resources = make_file_read_ahead_resources(
+                source, scheduler.get(),
+                {.coalesce_options = {.max_gap_bytes = 0,
+                                      .max_range_bytes = 1024 * 1024,
+                                      .max_read_amplification_ratio = 1.0},
+                 .cache_block_size = 1024 * 1024,
+                 .block_fill_min_coverage = 1.0});
+        OlapReaderStatistics ra_stats;
+        ColumnIteratorUPtr ra_iter;
+        ASSERT_TRUE(new_read_ahead_iterator(reader, &ra_iter, resources).ok());
+        ASSERT_TRUE(ra_iter->init({.use_page_cache = true,
+                                   .file_reader = source.get(),
+                                   .stats = &ra_stats,
+                                   .io_ctx = {.reader_type = ReaderType::READER_QUERY},
+                                   .file_read_ahead = resources})
+                            .ok());
+        roaring::Roaring rows;
+        rows.addRange(0, num_rows);
+        ASSERT_TRUE(ra_iter->prepare_read_ahead(
+                                   ScanReadAheadHint {.candidate_rows = &rows, .reverse = false})
+                            .ok());
+        EXPECT_EQ(ra_stats.cached_pages_num, 1);
+        ra_iter.reset();
+        scheduler->shutdown();
+        read_ahead_test_executor()->wait();
+    }
+
+    // 4. Uncached seek and uncached read-ahead on fresh readers bypass the warm ordinal cache.
+    {
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+        ColumnIteratorUPtr uncached;
+        ASSERT_TRUE(reader->new_iterator(&uncached, nullptr).ok());
+        OlapReaderStatistics uncached_stats;
+        ASSERT_TRUE(uncached->init({.use_page_cache = false,
+                                    .file_reader = source.get(),
+                                    .stats = &uncached_stats,
+                                    .io_ctx = {}})
+                            .ok());
+        ASSERT_TRUE(uncached->seek_to_ordinal(0).ok());
+        EXPECT_EQ(uncached_stats.cached_pages_num, 0);
+    }
+    {
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+        std::unique_ptr<io::FileRangeReadScheduler> scheduler;
+        ASSERT_TRUE(io::FileRangeReadScheduler::create({.max_bytes_per_query = 1024 * 1024,
+                                                        .max_bytes_per_be = 2 * 1024 * 1024},
+                                                       read_ahead_test_executor(), &scheduler)
+                            .ok());
+        auto resources = make_file_read_ahead_resources(
+                source, scheduler.get(),
+                {.coalesce_options = {.max_gap_bytes = 0,
+                                      .max_range_bytes = 1024 * 1024,
+                                      .max_read_amplification_ratio = 1.0},
+                 .cache_block_size = 1024 * 1024,
+                 .block_fill_min_coverage = 1.0});
+        OlapReaderStatistics ra_stats;
+        ColumnIteratorUPtr ra_iter;
+        ASSERT_TRUE(new_read_ahead_iterator(reader, &ra_iter, resources).ok());
+        ASSERT_TRUE(ra_iter->init({.use_page_cache = false,
+                                   .file_reader = source.get(),
+                                   .stats = &ra_stats,
+                                   .io_ctx = {.reader_type = ReaderType::READER_QUERY},
+                                   .file_read_ahead = resources})
+                            .ok());
+        roaring::Roaring rows;
+        rows.addRange(0, num_rows);
+        ASSERT_TRUE(ra_iter->prepare_read_ahead(
+                                   ScanReadAheadHint {.candidate_rows = &rows, .reverse = false})
+                            .ok());
+        EXPECT_EQ(ra_stats.cached_pages_num, 0);
+        ra_iter.reset();
+        scheduler->shutdown();
+        read_ahead_test_executor()->wait();
+    }
+
+    // 5. Scalar zone-map pruning and Bloom pruning through FileColumnIterator honor each
+    // iterator's cache policy and return identical row ranges.
+    AndBlockColumnPredicate eq_pred;
+    std::shared_ptr<ColumnPredicate> eq_col_pred(
+            new ComparisonPredicateBase<TYPE_INT, PredicateType::EQ>(
+                    0, "", Field::create_field<TYPE_INT>(17)));
+    eq_pred.add_column_predicate(SingleColumnBlockPredicate::create_unique(eq_col_pred));
+    {
+        std::string cached_zm_ranges;
+        std::string uncached_zm_ranges;
+        for (bool use_cache : {true, false}) {
+            std::shared_ptr<ColumnReader> reader;
+            ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+            ColumnIteratorUPtr iter;
+            ASSERT_TRUE(reader->new_iterator(&iter, nullptr).ok());
+            OlapReaderStatistics stats;
+            ASSERT_TRUE(iter->init({.use_page_cache = use_cache,
+                                    .file_reader = source.get(),
+                                    .stats = &stats,
+                                    .io_ctx = {}})
+                                .ok());
+            RowRanges ranges = RowRanges::create_single(num_rows);
+            ASSERT_TRUE(iter->get_row_ranges_by_zone_map(&eq_pred, nullptr, &ranges).ok());
+            EXPECT_GT(ranges.count(), 0);
+            EXPECT_LT(ranges.count(), num_rows);
+            if (use_cache) {
+                cached_zm_ranges = ranges.to_string();
+                EXPECT_GT(stats.cached_pages_num, 0);
+            } else {
+                uncached_zm_ranges = ranges.to_string();
+                EXPECT_EQ(stats.cached_pages_num, 0);
+            }
+        }
+        EXPECT_EQ(cached_zm_ranges, uncached_zm_ranges);
+    }
+    {
+        std::shared_ptr<ColumnReader> shared_reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &shared_reader).ok());
+        // Warm Bloom filter pages via a cached iterator.
+        {
+            ColumnIteratorUPtr warm_iter;
+            ASSERT_TRUE(shared_reader->new_iterator(&warm_iter, nullptr).ok());
+            OlapReaderStatistics warm_stats;
+            ASSERT_TRUE(warm_iter
+                                ->init({.use_page_cache = true,
+                                        .file_reader = source.get(),
+                                        .stats = &warm_stats,
+                                        .io_ctx = {}})
+                                .ok());
+            RowRanges warm_ranges = RowRanges::create_single(num_rows);
+            ASSERT_TRUE(warm_iter->get_row_ranges_by_bloom_filter(&eq_pred, &warm_ranges).ok());
+        }
+        std::string cached_bf_ranges;
+        std::string uncached_bf_ranges;
+        for (bool use_cache : {true, false}) {
+            ColumnIteratorUPtr iter;
+            ASSERT_TRUE(shared_reader->new_iterator(&iter, nullptr).ok());
+            OlapReaderStatistics stats;
+            ASSERT_TRUE(iter->init({.use_page_cache = use_cache,
+                                    .file_reader = source.get(),
+                                    .stats = &stats,
+                                    .io_ctx = {}})
+                                .ok());
+            RowRanges ranges = RowRanges::create_single(num_rows);
+            ASSERT_TRUE(iter->get_row_ranges_by_bloom_filter(&eq_pred, &ranges).ok());
+            EXPECT_GT(ranges.count(), 0);
+            EXPECT_LT(ranges.count(), num_rows);
+            if (use_cache) {
+                cached_bf_ranges = ranges.to_string();
+                EXPECT_GT(stats.cached_pages_num, 0);
+            } else {
+                uncached_bf_ranges = ranges.to_string();
+                EXPECT_EQ(stats.cached_pages_num, 0);
+            }
+        }
+        EXPECT_EQ(cached_bf_ranges, uncached_bf_ranges);
+    }
+}
+
+DORIS_TEST_CONFIG(ColumnReaderTest, SharedColumnReaderConcurrentIteratorInitAndSeek) {
+    config::disable_storage_page_cache = false;
+}
+
+TEST_F(ColumnReaderTest, SharedColumnReaderConcurrentIteratorInitAndSeek) {
+    ScopedStoragePageCache scoped_cache(64 * 1024 * 1024, 20);
+    static std::atomic<uint64_t> run_id {0};
+    const std::string file_name = "shared_concurrent_init_seek_" +
+                                  std::to_string(run_id.fetch_add(1, std::memory_order_relaxed));
+    constexpr size_t num_rows = 64;
+    ColumnMetaPB meta;
+    io::FileReaderSPtr source;
+    ASSERT_TRUE(create_int_column_file(file_name, num_rows, sizeof(int32_t) * 2, &meta, &source,
+                                       /*need_zone_map=*/true)
+                        .ok());
+
+    for (int round = 0; round < 8; ++round) {
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+
+        constexpr size_t num_threads = 8;
+        std::mutex start_mutex;
+        std::condition_variable start_cv;
+        size_t ready_threads = 0;
+        bool start = false;
+        bool abort = false;
+        std::vector<std::thread> workers;
+        workers.reserve(num_threads);
+        Defer join_workers([&] {
+            {
+                std::unique_lock lock(start_mutex);
+                abort = true;
+                start = true;
+            }
+            start_cv.notify_all();
+            for (auto& worker : workers) {
+                if (worker.joinable()) {
+                    worker.join();
+                }
+            }
+        });
+
+        for (size_t tid = 0; tid < num_threads; ++tid) {
+            workers.emplace_back([&, tid] {
+                SCOPED_INIT_THREAD_CONTEXT();
+                const bool use_cache = (tid % 2 == 1);
+                {
+                    std::unique_lock lock(start_mutex);
+                    ++ready_threads;
+                    start_cv.notify_all();
+                    start_cv.wait(lock, [&] { return start; });
+                    if (abort) {
+                        return;
+                    }
+                }
+                ColumnIteratorUPtr iter;
+                ASSERT_TRUE(reader->new_iterator(&iter, nullptr).ok());
+                OlapReaderStatistics stats;
+                ASSERT_TRUE(iter->init({.use_page_cache = use_cache,
+                                        .file_reader = source.get(),
+                                        .stats = &stats,
+                                        .io_ctx = {}})
+                                    .ok());
+                const std::array<rowid_t, 4> rowids {0, 17, 33, 63};
+                MutableColumnPtr dst = ColumnInt32::create();
+                ASSERT_TRUE(iter->read_by_rowids(rowids.data(), rowids.size(), dst).ok());
+                const auto& data = assert_cast<const ColumnInt32&>(*dst).get_data();
+                ASSERT_EQ(data.size(), rowids.size());
+                for (size_t i = 0; i < rowids.size(); ++i) {
+                    EXPECT_EQ(data[i], static_cast<int32_t>(rowids[i]));
+                }
+            });
+        }
+        {
+            std::unique_lock lock(start_mutex);
+            start_cv.wait(lock, [&] { return ready_threads == num_threads; });
+            start = true;
+        }
+        start_cv.notify_all();
+        for (auto& worker : workers) {
+            worker.join();
+        }
+    }
+}
+
+DORIS_TEST_CONFIG(ColumnReaderTest, SharedColumnReaderConcurrentDictEncodingInit) {
+    config::disable_storage_page_cache = false;
+    config::enable_low_cardinality_optimize = true;
+}
+
+TEST_F(ColumnReaderTest, SharedColumnReaderConcurrentDictEncodingInit) {
+    ScopedStoragePageCache scoped_cache(64 * 1024 * 1024, 20);
+    static std::atomic<uint64_t> run_id {0};
+    const uint64_t invocation_id = run_id.fetch_add(1, std::memory_order_relaxed);
+    constexpr size_t num_rows = 128;
+    for (bool partial_dict : {false, true}) {
+        SCOPED_TRACE(partial_dict);
+        ColumnMetaPB meta;
+        io::FileReaderSPtr source;
+        const std::string file_name =
+                std::string(partial_dict ? "concurrent_partial_dict_" : "concurrent_all_dict_") +
+                std::to_string(invocation_id);
+        ASSERT_TRUE(
+                create_dict_column_file(num_rows, &meta, &source, file_name, partial_dict).ok());
+        const auto expected_type = partial_dict
+                                           ? ColumnReader::DictEncodingType::PARTIAL_DICT_ENCODING
+                                           : ColumnReader::DictEncodingType::ALL_DICT_ENCODING;
+
+        for (bool all_predicate_threads : {false, true}) {
+            SCOPED_TRACE(all_predicate_threads);
+            for (int round = 0; round < 6; ++round) {
+                std::shared_ptr<ColumnReader> reader;
+                ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
+                EXPECT_EQ(reader->get_dict_encoding_type(),
+                          ColumnReader::DictEncodingType::UNKNOWN_DICT_ENCODING);
+
+                constexpr size_t num_threads = 8;
+                std::mutex start_mutex;
+                std::condition_variable start_cv;
+                size_t ready_threads = 0;
+                bool start = false;
+                bool abort = false;
+                std::vector<std::thread> workers;
+                workers.reserve(num_threads);
+                Defer join_workers([&] {
+                    {
+                        std::unique_lock lock(start_mutex);
+                        abort = true;
+                        start = true;
+                    }
+                    start_cv.notify_all();
+                    for (auto& worker : workers) {
+                        if (worker.joinable()) {
+                            worker.join();
+                        }
+                    }
+                });
+
+                for (size_t tid = 0; tid < num_threads; ++tid) {
+                    workers.emplace_back([&, tid] {
+                        SCOPED_INIT_THREAD_CONTEXT();
+                        const bool is_pred = all_predicate_threads || (tid % 2 == 0);
+                        {
+                            std::unique_lock lock(start_mutex);
+                            ++ready_threads;
+                            start_cv.notify_all();
+                            start_cv.wait(lock, [&] { return start; });
+                            if (abort) {
+                                return;
+                            }
+                        }
+                        ColumnIteratorUPtr iter;
+                        ASSERT_TRUE(reader->new_iterator(&iter, nullptr).ok());
+                        OlapReaderStatistics stats;
+                        ASSERT_TRUE(
+                                iter->init({.use_page_cache = true,
+                                            .is_predicate_column = is_pred,
+                                            .file_reader = source.get(),
+                                            .stats = &stats,
+                                            .io_ctx = {.reader_type = ReaderType::READER_QUERY}})
+                                        .ok());
+                        if (is_pred) {
+                            EXPECT_EQ(iter->is_all_dict_encoding(), !partial_dict);
+                        }
+                        ASSERT_TRUE(iter->seek_to_ordinal(0).ok());
+                        MutableColumnPtr dst = ColumnString::create();
+                        size_t count = num_rows;
+                        ASSERT_TRUE(iter->next_batch(&count, dst).ok());
+                        ASSERT_EQ(count, num_rows);
+                        for (size_t row = 0; row < num_rows; ++row) {
+                            const std::string expected = partial_dict
+                                                                 ? "dict_val_" + std::to_string(row)
+                                                                 : std::string(row % 7 + 1, 'a');
+                            EXPECT_EQ(dst->get_data_at(row).to_string(), expected);
+                        }
+                    });
+                }
+                {
+                    std::unique_lock lock(start_mutex);
+                    start_cv.wait(lock, [&] { return ready_threads == num_threads; });
+                    start = true;
+                }
+                start_cv.notify_all();
+                for (auto& worker : workers) {
+                    worker.join();
+                }
+
+                EXPECT_EQ(reader->get_dict_encoding_type(), expected_type);
+            }
+        }
+    }
+}
+
 TEST_F(ColumnReaderTest, IndependentIteratorsShareBudgetAndOutliveDestroyedController) {
     constexpr size_t num_rows = 64;
     ColumnMetaPB meta;
@@ -1227,30 +1758,28 @@ TEST_F(ColumnReaderTest, IndependentIteratorsShareBudgetAndOutliveDestroyedContr
     ASSERT_TRUE(ColumnReader::create({}, meta, num_rows, source, &reader).ok());
     OlapReaderStatistics stats;
     OrdinalIndexReader* index = nullptr;
-    ASSERT_TRUE(reader->get_ordinal_index_reader(index, &stats).ok());
+    ASSERT_TRUE(reader->get_ordinal_index_reader(index, false, &stats).ok());
     const auto first_page = index->begin().page();
     std::unique_ptr<io::FileRangeReadScheduler> scheduler;
     ASSERT_TRUE(io::FileRangeReadScheduler::create(
                         {.max_bytes_per_query = first_page.size, .max_bytes_per_be = 1024 * 1024},
                         read_ahead_test_executor(), &scheduler)
                         .ok());
-    auto options = ColumnReadAheadIOOptions {
-            .range_plan = {.coalesce_options = {.max_gap_bytes = 0,
-                                                .max_range_bytes = 1024 * 1024,
-                                                .max_read_amplification_ratio = 1.0},
-                           .cache_block_size = 1024 * 1024,
-                           .block_fill_min_coverage = 1.0}};
-    auto resources = std::make_shared<ColumnReadAheadResources>(
-            source, scheduler.get(), scheduler->create_context(), io::FileRangeReadIOContext {},
-            options);
+    auto range_plan =
+            io::FileRangePlanOptions {.coalesce_options = {.max_gap_bytes = 0,
+                                                           .max_range_bytes = 1024 * 1024,
+                                                           .max_read_amplification_ratio = 1.0},
+                                      .cache_block_size = 1024 * 1024,
+                                      .block_fill_min_coverage = 1.0};
+    auto resources = make_file_read_ahead_resources(source, scheduler.get(), range_plan);
     ColumnIteratorUPtr first, second;
-    ASSERT_TRUE(reader->new_iterator(&first, nullptr, nullptr, true).ok());
-    ASSERT_TRUE(reader->new_iterator(&second, nullptr, nullptr, true).ok());
+    ASSERT_TRUE(new_read_ahead_iterator(reader, &first, resources).ok());
+    ASSERT_TRUE(new_read_ahead_iterator(reader, &second, resources).ok());
     for (auto* iterator : {first.get(), second.get()}) {
         ASSERT_TRUE(iterator->init({.file_reader = source.get(),
                                     .stats = &stats,
-                                    .io_ctx = {},
-                                    .read_ahead = resources})
+                                    .io_ctx = {.reader_type = ReaderType::READER_QUERY},
+                                    .file_read_ahead = resources})
                             .ok());
     }
     std::mutex mutex;
@@ -1292,8 +1821,8 @@ TEST_F(ColumnReaderTest, IndependentIteratorsShareBudgetAndOutliveDestroyedContr
     ASSERT_TRUE(second->prepare_read_ahead(ExactRowReadAheadHint {{&last_row, 1}}).ok());
     EXPECT_GT(resources->statistics->rejected_batches.value(), 0);
     first.reset();
-    EXPECT_FALSE(resources->context->cancelled());
-    EXPECT_EQ(resources->context->resident_bytes(), first_page.size);
+    EXPECT_FALSE(resources->query_resources().context->cancelled());
+    EXPECT_EQ(resources->query_resources().context->resident_bytes(), first_page.size);
     {
         std::lock_guard lock(mutex);
         released = true;
@@ -1301,7 +1830,7 @@ TEST_F(ColumnReaderTest, IndependentIteratorsShareBudgetAndOutliveDestroyedContr
     cv.notify_all();
     scheduler->shutdown();
     read_ahead_test_executor()->wait();
-    EXPECT_EQ(resources->context->resident_bytes(), 0);
+    EXPECT_EQ(resources->query_resources().context->resident_bytes(), 0);
     MutableColumnPtr output = ColumnInt32::create();
     ASSERT_TRUE(second->read_by_rowids(&last_row, 1, output).ok());
     EXPECT_EQ(assert_cast<const ColumnInt32&>(*output).get_data()[0], last_row);
@@ -1322,22 +1851,21 @@ TEST_F(ColumnReaderTest, FileColumnIteratorPreparesCompressedPageByteWindow) {
                         {.max_bytes_per_query = 1024 * 1024, .max_bytes_per_be = 2 * 1024 * 1024},
                         read_ahead_test_executor(), &scheduler)
                         .ok());
-    auto resources = std::make_shared<ColumnReadAheadResources>(
-            source, scheduler.get(), scheduler->create_context(), io::FileRangeReadIOContext {},
-            ColumnReadAheadIOOptions {
-                    .range_plan = {.coalesce_options = {.max_gap_bytes = 64 * 1024,
-                                                        .max_range_bytes = 1024 * 1024,
-                                                        .max_read_amplification_ratio = 2.0},
-                                   .cache_block_size = 1024 * 1024,
-                                   .block_fill_min_coverage = 1.0}},
-            ColumnReadAheadOptions {.window_bytes = 1024 * 1024});
+    auto resources = make_file_read_ahead_resources(
+            source, scheduler.get(),
+            {.coalesce_options = {.max_gap_bytes = 64 * 1024,
+                                  .max_range_bytes = 1024 * 1024,
+                                  .max_read_amplification_ratio = 2.0},
+             .cache_block_size = 1024 * 1024,
+             .block_fill_min_coverage = 1.0},
+            {}, static_cast<size_t>(1024 * 1024));
     ColumnIteratorUPtr iterator;
-    ASSERT_TRUE(reader->new_iterator(&iterator, nullptr, nullptr, true).ok());
+    ASSERT_TRUE(new_read_ahead_iterator(reader, &iterator, resources).ok());
     OlapReaderStatistics stats;
     ASSERT_TRUE(iterator->init({.file_reader = source.get(),
                                 .stats = &stats,
-                                .io_ctx = {},
-                                .read_ahead = resources})
+                                .io_ctx = {.reader_type = ReaderType::READER_QUERY},
+                                .file_read_ahead = resources})
                         .ok());
     roaring::Roaring rows;
     rows.addRange(0, num_rows);
@@ -1551,6 +2079,129 @@ TEST_F(ColumnReaderTest, StructLazyMapReadAllowsDifferentChildOrdinals) {
         EXPECT_EQ(skipped_ptr->get_current_ordinal(), 0);
         EXPECT_EQ(active_ptr->get_current_ordinal(), 6);
         EXPECT_TRUE(active_ptr->read_ahead_batches.empty());
+    }
+}
+
+TEST_F(ColumnReaderTest, NullableBooleanRowIdsKeepCapacityAcrossRuns) {
+    constexpr size_t num_rows = 2048;
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    // The first one-value append should already leave room for the remaining runs.
+    class CheckingDecoder final : public RlePageDecoder<type> {
+    public:
+        using RlePageDecoder::RlePageDecoder;
+
+        Status read_by_rowids(const rowid_t* ids, ordinal_t first, size_t* n,
+                              MutableColumnPtr& dst) override {
+            EXPECT_EQ(1U, *n);
+            RETURN_IF_ERROR(RlePageDecoder::read_by_rowids(ids, first, n, dst));
+            const auto& data = assert_cast<const ColumnUInt8&>(*dst).get_data();
+            EXPECT_GE(data.capacity(), size_t {num_rows});
+            return Status::OK();
+        }
+    };
+
+    faststring bitmap;
+    RleEncoder<bool> encoder(&bitmap, 1);
+    std::vector<rowid_t> rowids(num_rows);
+    for (rowid_t i = 0; i < num_rows; ++i) {
+        rowids[i] = i;
+        encoder.Put(i % 2 != 0);
+    }
+    encoder.Flush();
+    // 1024 non-NULL values, all true, in a single repeated run.
+    const uint8_t bytes[] = {0, 4, 0, 0, 0x80, 0x10, 1};
+    TrackingFileColumnIterator iterator(create_test_reader(true, num_rows, type));
+    auto* page = iterator.get_current_page();
+    page->num_rows = num_rows;
+    page->has_null = true;
+    page->null_decoder = RleDecoder<bool>(bitmap.data(), encoder.len(), 1);
+    page->data_decoder =
+            std::make_unique<CheckingDecoder>(Slice(bytes, sizeof(bytes)), PageDecoderOptions {});
+    ASSERT_TRUE(page->data_decoder->init().ok());
+    MutableColumnPtr dst = ColumnNullable::create(ColumnUInt8::create(), ColumnUInt8::create());
+    ASSERT_TRUE(iterator.FileColumnIterator::read_by_rowids(rowids.data(), num_rows, dst).ok());
+    const auto& result = assert_cast<const ColumnNullable&>(*dst);
+    const auto& values = assert_cast<const ColumnUInt8&>(result.get_nested_column()).get_data();
+    ASSERT_EQ(num_rows, result.size());
+    ASSERT_EQ(num_rows, values.size());
+    for (size_t i = 0; i < num_rows; ++i) {
+        EXPECT_EQ(i % 2, result.get_null_map_data()[i]);
+        EXPECT_EQ(1 - i % 2, values[i]);
+    }
+}
+
+TEST_F(ColumnReaderTest, BooleanRowIdsAcrossSegments) {
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    constexpr size_t rows_per_segment = 32;
+    constexpr size_t num_segments = 64;
+    std::array<rowid_t, rows_per_segment> rowids {};
+    for (rowid_t i = 0; i < rows_per_segment; ++i) {
+        rowids[i] = i;
+    }
+
+    // A partial update opens a new iterator per segment and appends into the same value column.
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        MutableColumnPtr dst = ColumnUInt8::create();
+        if (nullable) {
+            dst = ColumnNullable::create(std::move(dst), ColumnUInt8::create());
+        }
+        const auto& column =
+                nullable ? assert_cast<const ColumnNullable&>(*dst).get_nested_column() : *dst;
+        const auto& values = assert_cast<const ColumnUInt8&>(column).get_data();
+        // The nullable page alternates TRUE and NULL, starting with TRUE.
+        const uint8_t bitmap[] = {9, 0xAA, 0xAA, 0xAA, 0xAA};
+        const uint8_t count = nullable ? 16 : 32;
+        const uint8_t bytes[] = {count, 0, 0, 0, static_cast<uint8_t>(count * 2), 1};
+        size_t growths = 0;
+        for (size_t segment = 0; segment < num_segments; ++segment) {
+            TrackingFileColumnIterator iterator(
+                    create_test_reader(nullable, rows_per_segment, type));
+            auto* page = iterator.get_current_page();
+            page->num_rows = rows_per_segment;
+            page->has_null = nullable;
+            if (nullable) {
+                page->null_decoder = RleDecoder<bool>(bitmap, sizeof(bitmap), 1);
+            }
+            page->data_decoder = std::make_unique<RlePageDecoder<type>>(Slice(bytes, sizeof(bytes)),
+                                                                        PageDecoderOptions {});
+            ASSERT_TRUE(page->data_decoder->init().ok());
+            const auto capacity = values.capacity();
+            ASSERT_TRUE(
+                    iterator.FileColumnIterator::read_by_rowids(rowids.data(), rowids.size(), dst)
+                            .ok());
+            growths += values.capacity() != capacity;
+        }
+        EXPECT_EQ(1U, growths);
+        ASSERT_EQ(num_segments * rows_per_segment, dst->size());
+        ASSERT_EQ(dst->size(), values.size());
+        for (size_t i = 0; i < values.size(); ++i) {
+            const bool is_null = nullable && i % 2 != 0;
+            EXPECT_EQ(is_null, dst->is_null_at(i));
+            EXPECT_EQ(!is_null, values[i]);
+        }
+    }
+}
+
+TEST_F(ColumnReaderTest, FailedBooleanSeekPreservesNullBitmapPosition) {
+    // Only row 0 is NULL. The data run has eight of the fifteen declared values.
+    const uint8_t bitmap[] = {5, 1, 0};
+    const uint8_t data[] = {15, 0, 0, 0, 5, 0x55};
+    constexpr auto type = FieldType::OLAP_FIELD_TYPE_BOOL;
+    for (int bitmap_size : {2, 3}) {
+        FileColumnIterator iterator(create_test_reader(true, 16, type));
+        auto* page = iterator.get_current_page();
+        page->has_null = true;
+        page->null_decoder = RleDecoder<bool>(bitmap, bitmap_size, 1);
+        page->data_decoder = std::make_unique<RlePageDecoder<type>>(Slice(data, sizeof(data)),
+                                                                    PageDecoderOptions {});
+        ASSERT_TRUE(page->data_decoder->init().ok());
+
+        // The shorter bitmap fails first. With the full bitmap the data seek fails.
+        EXPECT_TRUE(iterator._seek_to_pos_in_page(page, 10).is<ErrorCode::CORRUPTION>());
+        EXPECT_EQ(0, page->offset_in_page);
+        ASSERT_TRUE(iterator._seek_to_pos_in_page(page, 1).ok());
+        EXPECT_EQ(0, page->data_decoder->current_index());
     }
 }
 
@@ -5477,6 +6128,202 @@ TEST_F(ColumnReaderTest, MapAccessAllWithOffsetDoesNotPropagateOffsetToKey) {
     auto* val_ptr = static_cast<StringFileColumnIterator*>(map_iter._val_iterator.get());
     ASSERT_EQ(val_ptr->_read_requirement, ColumnIterator::ReadRequirement::LAZY_OUTPUT);
     ASSERT_TRUE(val_ptr->read_offset_only());
+}
+
+TEST_F(ColumnReaderTest, RleReadByRowidsCursorSyncAndPageTailRepeat) {
+    constexpr size_t kNumRows = 192;
+    std::vector<uint8_t> expected(kNumRows);
+    auto data_col = ColumnUInt8::create();
+    for (size_t i = 0; i < kNumRows; ++i) {
+        expected[i] = static_cast<uint8_t>(((i * 7 + 3) % 11) < 5 ? 1 : 0);
+        data_col->insert_value(expected[i]);
+    }
+
+    auto fs = io::global_local_filesystem();
+    for (EncodingTypePB encoding : {RLE, PLAIN_ENCODING, BIT_SHUFFLE}) {
+        const std::string file_name = COLUMN_READER_FILE_TEST_DIR + "/bool_col_" +
+                                      std::to_string(static_cast<int>(encoding));
+        io::FileWriterPtr file_writer;
+        ASSERT_TRUE(fs->create_file(file_name, &file_writer).ok());
+
+        ColumnMetaPB meta;
+        meta.set_column_id(0);
+        meta.set_unique_id(0);
+        meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_BOOL));
+        meta.set_length(1);
+        meta.set_encoding(encoding);
+        meta.set_compression(segment_v2::CompressionTypePB::NO_COMPRESSION);
+        meta.set_is_nullable(false);
+
+        ColumnWriterOptions writer_options;
+        writer_options.meta = &meta;
+        writer_options.data_page_size = 12;
+        writer_options.need_zone_map = false;
+
+        TabletColumn tablet_col(FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE,
+                                FieldType::OLAP_FIELD_TYPE_BOOL);
+        tablet_col.set_is_nullable(false);
+
+        std::unique_ptr<ColumnWriter> writer;
+        ASSERT_TRUE(
+                ColumnWriter::create(writer_options, &tablet_col, file_writer.get(), &writer).ok());
+        ASSERT_TRUE(writer->init().ok());
+        for (size_t off = 0; off < kNumRows; off += 64) {
+            ASSERT_TRUE(writer->append(*data_col, off, std::min<size_t>(64, kNumRows - off)).ok());
+        }
+        ASSERT_TRUE(writer->finish().ok());
+        ASSERT_TRUE(writer->write_data().ok());
+        ASSERT_TRUE(writer->write_ordinal_index().ok());
+        ASSERT_TRUE(file_writer->close().ok());
+
+        io::FileReaderSPtr file_reader;
+        ASSERT_TRUE(fs->open_file(file_name, &file_reader).ok());
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(
+                ColumnReader::create(ColumnReaderOptions {}, meta, kNumRows, file_reader, &reader)
+                        .ok());
+
+        ColumnIteratorUPtr it;
+        ASSERT_TRUE(reader->new_iterator(&it, &tablet_col).ok());
+        OlapReaderStatistics stats;
+        ColumnIteratorOptions opts;
+        opts.file_reader = file_reader.get();
+        opts.stats = &stats;
+        ASSERT_TRUE(it->init(opts).ok());
+        ASSERT_TRUE(it->seek_to_ordinal(0).ok());
+
+        auto* file_it = static_cast<FileColumnIterator*>(it.get());
+        const ordinal_t page0_rows = file_it->get_current_page()->num_rows;
+        ASSERT_GT(page0_rows, 8u);
+        ASSERT_LT(page0_rows, kNumRows);
+        const rowid_t page0_tail = cast_set<rowid_t>(page0_rows - 1);
+
+        // 1. Sparse read inside page 0 must keep offset_in_page synchronized with the decoder
+        //    so seeking back to r0 followed by next_batch returns all remaining rows.
+        const rowid_t r0 = 2;
+        const rowid_t r1 = cast_set<rowid_t>(page0_rows - 2);
+        const std::vector<rowid_t> in_page0 = {r0, r1};
+        MutableColumnPtr sparse_out = ColumnUInt8::create();
+        ASSERT_TRUE(it->read_by_rowids(in_page0.data(), in_page0.size(), sparse_out).ok());
+        ASSERT_EQ(2u, sparse_out->size());
+        const auto& sparse_vals = assert_cast<const ColumnUInt8&>(*sparse_out).get_data();
+        EXPECT_EQ(expected[r0], sparse_vals[0]);
+        EXPECT_EQ(expected[r1], sparse_vals[1]);
+
+        const ordinal_t expected_cursor = (encoding == RLE) ? (r1 + 1) : r0;
+        EXPECT_EQ(expected_cursor, file_it->get_current_page()->data_decoder->current_index());
+        EXPECT_EQ(expected_cursor, file_it->get_current_page()->offset_in_page);
+
+        ASSERT_TRUE(it->seek_to_ordinal(r0).ok());
+        MutableColumnPtr seq_out = ColumnUInt8::create();
+        size_t seq_n = kNumRows - r0;
+        bool has_null = false;
+        ASSERT_TRUE(it->next_batch(&seq_n, seq_out, &has_null).ok());
+        ASSERT_EQ(kNumRows - r0, seq_n);
+        ASSERT_EQ(seq_n, seq_out->size());
+        const auto& seq_vals = assert_cast<const ColumnUInt8&>(*seq_out).get_data();
+        for (size_t i = 0; i < seq_n; ++i) {
+            EXPECT_EQ(expected[r0 + i], seq_vals[i]) << "encoding=" << encoding << " i=" << i;
+        }
+
+        // 2. Repeated page-tail reads, backward batch starts in the same page, and cross-page reads.
+        const std::vector<std::vector<rowid_t>> batches = {
+                {page0_tail, page0_tail},
+                {page0_tail},
+                {2, page0_tail},
+                {2, 5},
+                {3, cast_set<rowid_t>(page0_rows + 1), 190},
+        };
+        for (size_t b = 0; b < batches.size(); ++b) {
+            MutableColumnPtr out = ColumnUInt8::create();
+            ASSERT_TRUE(it->read_by_rowids(batches[b].data(), batches[b].size(), out).ok())
+                    << "encoding=" << encoding << " b=" << b;
+            ASSERT_EQ(batches[b].size(), out->size());
+            const auto& vals = assert_cast<const ColumnUInt8&>(*out).get_data();
+            for (size_t i = 0; i < batches[b].size(); ++i) {
+                EXPECT_EQ(expected[batches[b][i]], vals[i])
+                        << "encoding=" << encoding << " b=" << b << " i=" << i;
+            }
+        }
+    }
+}
+
+TEST_F(ColumnReaderTest, DefaultAndTypedConstructorsInitializeMembers) {
+    ColumnReader default_reader;
+    EXPECT_EQ(0, default_reader._meta_length);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_NONE, default_reader._meta_type);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_NONE, default_reader._meta_children_column_type);
+    EXPECT_FALSE(default_reader.is_nullable());
+    EXPECT_EQ(NO_COMPRESSION, default_reader.get_compression());
+    EXPECT_EQ(0, default_reader._num_rows);
+    EXPECT_EQ(ColumnReader::DictEncodingType::UNKNOWN_DICT_ENCODING,
+              default_reader.get_dict_encoding_type());
+
+    ColumnReader typed_reader(FieldType::OLAP_FIELD_TYPE_ARRAY, FieldType::OLAP_FIELD_TYPE_INT);
+    EXPECT_EQ(0, typed_reader._meta_length);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_ARRAY, typed_reader._meta_type);
+    EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_INT, typed_reader._meta_children_column_type);
+    EXPECT_FALSE(typed_reader.is_nullable());
+    EXPECT_EQ(NO_COMPRESSION, typed_reader.get_compression());
+    EXPECT_EQ(0, typed_reader._num_rows);
+    EXPECT_EQ(ColumnReader::DictEncodingType::UNKNOWN_DICT_ENCODING,
+              typed_reader.get_dict_encoding_type());
+}
+
+// A writer before the carry fix raised a cut max p + "\xff" (p being 511 bytes) to p + "\x00",
+// below the rows it covers. A segment zone map with such a max must not prove a predicate always
+// true, or those rows come back unfiltered. Exact bounds still prove it.
+TEST_F(ColumnReaderTest, ZoneMapProvesNothingWithAWrappedCutMax) {
+    auto prune = [](const std::string& min, const std::string& max,
+                    std::shared_ptr<ColumnPredicate> predicate, bool* pruned) {
+        ColumnMetaPB meta;
+        meta.set_column_id(0);
+        meta.set_unique_id(0);
+        meta.set_type(static_cast<int32_t>(FieldType::OLAP_FIELD_TYPE_STRING));
+        meta.set_encoding(DICT_ENCODING);
+        meta.set_compression(segment_v2::CompressionTypePB::LZ4F);
+        meta.set_is_nullable(false);
+        auto* index = meta.add_indexes();
+        index->set_type(ZONE_MAP_INDEX);
+        auto* zone_map = index->mutable_zone_map_index()->mutable_segment_zone_map();
+        zone_map->set_min(min);
+        zone_map->set_max(max);
+        zone_map->set_has_null(false);
+        zone_map->set_has_not_null(true);
+        zone_map->set_pass_all(false);
+
+        // Pruning reads only the column metadata, so the reader needs no file.
+        std::shared_ptr<ColumnReader> reader;
+        ASSERT_TRUE(ColumnReader::create({}, meta, 0, nullptr, &reader).ok());
+        std::vector<std::shared_ptr<ColumnPredicate>> predicates {std::move(predicate)};
+        ASSERT_TRUE(reader->prune_predicates_by_zone_map(predicates, 0, pruned).ok());
+        EXPECT_EQ(*pruned, predicates.empty());
+    };
+    auto equals = [](const std::string& value) {
+        return std::make_shared<ComparisonPredicateBase<TYPE_STRING, PredicateType::EQ>>(
+                0, "s", Field::create_field<TYPE_STRING>(value));
+    };
+    auto less_than = [](const std::string& value) {
+        return std::make_shared<ComparisonPredicateBase<TYPE_STRING, PredicateType::LT>>(
+                0, "s", Field::create_field<TYPE_STRING>(value));
+    };
+
+    bool pruned = false;
+    ASSERT_NO_FATAL_FAILURE(prune("abc", "abc", equals("abc"), &pruned));
+    EXPECT_TRUE(pruned);
+    ASSERT_NO_FATAL_FAILURE(prune("a", "abc", less_than("b"), &pruned));
+    EXPECT_TRUE(pruned);
+
+    const std::string p(MAX_ZONE_MAP_INDEX_SIZE - 1, 'b');
+    const std::string wrapped = p + '\0';
+
+    // Rows p + "\x00" and p + "\xff" stored min = max = p + "\x00".
+    ASSERT_NO_FATAL_FAILURE(prune(wrapped, wrapped, equals(wrapped), &pruned));
+    EXPECT_FALSE(pruned);
+
+    // Rows "a" and p + "\xff" stored max p + "\x00", and p + "\xff" is not below p + "\x01".
+    ASSERT_NO_FATAL_FAILURE(prune("a", wrapped, less_than(p + "\x01"), &pruned));
+    EXPECT_FALSE(pruned);
 }
 
 } // namespace doris::segment_v2

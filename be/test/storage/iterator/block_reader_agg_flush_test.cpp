@@ -41,6 +41,7 @@
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -85,7 +86,7 @@ void configure_reader_for_int64_sum(BlockReader& reader, const Block& src_block,
                                     size_t batch_max_rows) {
     reader._reader_context.batch_size = batch_max_rows;
     // Adaptive disabled so batch_max_rows() == _reader_context.batch_size.
-    config::enable_adaptive_batch_size = false;
+    test::set_config(config::enable_adaptive_batch_size, false);
 
     // Column layout: [0]=key, [1]=agg value. Output layout matches input.
     reader._agg_columns_idx = {1};
@@ -115,11 +116,6 @@ int64_t read_int64(const IColumn& col, size_t row) {
 
 class BlockReaderAggFlushTest : public testing::Test {
 protected:
-    void SetUp() override { _saved_enable_adaptive = config::enable_adaptive_batch_size; }
-
-    void TearDown() override { config::enable_adaptive_batch_size = _saved_enable_adaptive; }
-
-    bool _saved_enable_adaptive = false;
 };
 
 // Sanity baseline: a single group whose size is below batch_max_rows triggers

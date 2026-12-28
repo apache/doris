@@ -24,6 +24,7 @@
 #include "cloud/cloud_tablet.h"
 #include "cloud/config.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/time.h"
 #include "util/uid_util.h"
 
@@ -102,7 +103,7 @@ TEST_F(CloudClusterInfoTest, IsInStandby) {
 
 // Case 1: Feature disabled, should never skip
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionDisabled) {
-    config::enable_compaction_rw_separation = false;
+    test::set_config(config::enable_compaction_rw_separation, false);
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
@@ -112,7 +113,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionDisabled) {
 
 // Case 2: No last_active_cluster, allow compaction
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionNoActiveCluster) {
-    config::enable_compaction_rw_separation = true;
+    test::set_config(config::enable_compaction_rw_separation, true);
 
     _cluster_info->set_my_cluster_id("cluster_a");
     // tablet has no last_active_cluster set (empty)
@@ -122,7 +123,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionNoActiveCluster) {
 
 // Case 3: This is the active cluster, allow compaction
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSameCluster) {
-    config::enable_compaction_rw_separation = true;
+    test::set_config(config::enable_compaction_rw_separation, true);
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_a", UnixMillis());
@@ -132,7 +133,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSameCluster) {
 
 // Case 4: Active cluster not in cache (deleted), allow takeover
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionClusterDeleted) {
-    config::enable_compaction_rw_separation = true;
+    test::set_config(config::enable_compaction_rw_separation, true);
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_deleted", UnixMillis());
@@ -143,7 +144,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionClusterDeleted) {
 
 // Case 5: Active cluster is NORMAL, skip compaction
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionActiveClusterNormal) {
-    config::enable_compaction_rw_separation = true;
+    test::set_config(config::enable_compaction_rw_separation, true);
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
@@ -154,8 +155,8 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionActiveClusterNormal) {
 
 // Case 6: Active cluster SUSPENDED, timeout not reached, skip
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSuspendedNotTimedOut) {
-    config::enable_compaction_rw_separation = true;
-    config::compaction_cluster_takeover_timeout_ms = 60000; // 60s
+    test::set_config(config::enable_compaction_rw_separation, true);
+    test::set_config(config::compaction_cluster_takeover_timeout_ms, 60000); // 60s
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
@@ -167,8 +168,8 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSuspendedNotTimedOut) {
 
 // Case 7: Active cluster SUSPENDED, timeout exceeded, allow takeover
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSuspendedTimedOut) {
-    config::enable_compaction_rw_separation = true;
-    config::compaction_cluster_takeover_timeout_ms = 1000; // 1s
+    test::set_config(config::enable_compaction_rw_separation, true);
+    test::set_config(config::compaction_cluster_takeover_timeout_ms, 1000); // 1s
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
@@ -181,8 +182,8 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionSuspendedTimedOut) {
 
 // Case 8: Active cluster MANUAL_SHUTDOWN, timeout exceeded, allow takeover
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionManualShutdownTimedOut) {
-    config::enable_compaction_rw_separation = true;
-    config::compaction_cluster_takeover_timeout_ms = 1000;
+    test::set_config(config::enable_compaction_rw_separation, true);
+    test::set_config(config::compaction_cluster_takeover_timeout_ms, 1000);
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
@@ -209,7 +210,7 @@ TEST_F(CloudClusterInfoTest, TabletLastActiveClusterInfo) {
 
 // Case 9: Active cluster is NORMAL but version count exceeds 80% threshold, force compaction
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionForceOnHighVersionCount) {
-    config::enable_compaction_rw_separation = true;
+    test::set_config(config::enable_compaction_rw_separation, true);
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
@@ -228,8 +229,8 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionForceOnHighVersionCount) {
 
 // Case 10: Active cluster SUSPENDED, not timed out, but version count exceeds threshold
 TEST_F(CloudClusterInfoTest, ShouldSkipCompactionForceOnHighVersionCountSuspended) {
-    config::enable_compaction_rw_separation = true;
-    config::compaction_cluster_takeover_timeout_ms = 60000; // 60s
+    test::set_config(config::enable_compaction_rw_separation, true);
+    test::set_config(config::compaction_cluster_takeover_timeout_ms, 60000); // 60s
 
     _cluster_info->set_my_cluster_id("cluster_a");
     _tablet->set_last_active_cluster_info("cluster_b", UnixMillis());
@@ -245,8 +246,7 @@ TEST_F(CloudClusterInfoTest, ShouldSkipCompactionForceOnHighVersionCountSuspende
 // _bg_worker_func, and _refresh_cluster_status (early return branch since no CloudStorageEngine)
 TEST_F(CloudClusterInfoTest, BgWorkerStartStop) {
     // Use a very short refresh interval so the bg thread loops quickly
-    auto old_interval = config::cluster_status_cache_refresh_interval_sec;
-    config::cluster_status_cache_refresh_interval_sec = 1;
+    test::set_config(config::cluster_status_cache_refresh_interval_sec, 1);
 
     // Start the bg worker — this spawns a thread that calls _bg_worker_func,
     // which calls _refresh_cluster_status (returns early since no CloudStorageEngine)
@@ -263,14 +263,12 @@ TEST_F(CloudClusterInfoTest, BgWorkerStartStop) {
 
     // Double stop should be safe
     _cluster_info->stop_bg_worker();
-
-    config::cluster_status_cache_refresh_interval_sec = old_interval;
 }
 
 // Test destructor stops bg worker
 TEST_F(CloudClusterInfoTest, DestructorStopsBgWorker) {
     auto info = std::make_unique<CloudClusterInfo>();
-    config::cluster_status_cache_refresh_interval_sec = 1;
+    test::set_config(config::cluster_status_cache_refresh_interval_sec, 1);
     info->start_bg_worker();
     std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     // Destructor should call stop_bg_worker

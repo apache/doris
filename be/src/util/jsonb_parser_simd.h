@@ -197,12 +197,20 @@ public:
     // parse a UTF-8 JSON string with length
     // will reset writer before parse
     static Status parse(const char* pch, size_t len, JsonbWriter& writer) {
+        simdjson::ondemand::parser simdjson_parser;
+        return parse(pch, len, writer, simdjson_parser);
+    }
+
+    // Reuse parser buffers across documents, e.g. when converting a column of JSON strings.
+    // No ondemand values escape this call, so the parser can parse the next row on return.
+    template <typename Writer>
+    static Status parse(const char* pch, size_t len, Writer& writer,
+                        simdjson::ondemand::parser& simdjson_parser) {
         if (!pch || len == 0) {
             return Status::InvalidArgument("Empty JSON document");
         }
         writer.reset();
         try {
-            simdjson::ondemand::parser simdjson_parser;
             simdjson::padded_string json_str {pch, len};
             simdjson::ondemand::document doc = simdjson_parser.iterate(json_str);
             bool root_number_validated_from_raw_token = false;
@@ -259,8 +267,8 @@ public:
     }
 
 private:
-    template <typename JsonValue>
-    static Status write_null(JsonValue& value, JsonbWriter& writer) {
+    template <typename JsonValue, typename Writer>
+    static Status write_null(JsonValue& value, Writer& writer) {
         if (!value.is_null()) {
             return Status::InvalidArgument("Invalid null literal");
         }
@@ -270,7 +278,8 @@ private:
         return Status::OK();
     }
 
-    static Status parse_number(simdjson::ondemand::value& value, JsonbWriter& writer) {
+    template <typename Writer>
+    static Status parse_number(simdjson::ondemand::value& value, Writer& writer) {
         simdjson::ondemand::number num;
         const auto result = value.get_number().get(num);
         const auto raw_token = trim_json_whitespace(value.raw_json_token());
@@ -283,7 +292,8 @@ private:
 
     // parse json, recursively if necessary, by simdjson
     //  and serialize to binary format by writer
-    static Status parse(simdjson::ondemand::value value, JsonbWriter& writer,
+    template <typename Writer>
+    static Status parse(simdjson::ondemand::value value, Writer& writer,
                         StringCache* cache = nullptr) {
         switch (value.type()) {
         case simdjson::ondemand::json_type::null: {
@@ -352,8 +362,9 @@ private:
         return Status::OK();
     }
 
+    template <typename Writer>
     static Status write_floating_number(double number, std::string_view raw_string,
-                                        JsonbWriter& writer) {
+                                        Writer& writer) {
         // When a double exceeds the precision that can be represented by a double type in
         // simdjson, it gets converted to 0. The correct approach is to truncate the value instead.
         if (number == 0) {
@@ -371,7 +382,8 @@ private:
         return Status::OK();
     }
 
-    static Status write_big_integer(std::string_view raw_string, JsonbWriter& writer) {
+    template <typename Writer>
+    static Status write_big_integer(std::string_view raw_string, Writer& writer) {
         StringParser::ParseResult result;
         auto value = StringParser::string_to_int<int128_t>(raw_string.data(), raw_string.size(),
                                                            &result);
@@ -396,7 +408,8 @@ private:
         return Status::OK();
     }
 
-    static Status write_string(std::string_view str, JsonbWriter& writer) {
+    template <typename Writer>
+    static Status write_string(std::string_view str, Writer& writer) {
         // start writing string
         if (!writer.writeStartString()) {
             return Status::InvalidArgument("writeStartString failed");
@@ -416,9 +429,10 @@ private:
         return Status::OK();
     }
 
+    template <typename Writer>
     static Status write_number(simdjson::ondemand::number num,
                                simdjson ::ondemand::number_type num_type,
-                               std::string_view raw_string, JsonbWriter& writer) {
+                               std::string_view raw_string, Writer& writer) {
         // The simdjson library supports four types of numbers:
         // 1. floating_point_number: A binary64 number, which will be converted to jsonb's double type.
         // 2. signed_integer: A signed integer that fits in a 64-bit word using two's complement.

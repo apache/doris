@@ -21,11 +21,15 @@ import org.apache.doris.cloud.security.SecurityChecker;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorPluginManager;
+import org.apache.doris.connector.hive.HiveConnectorProvider;
+import org.apache.doris.connector.iceberg.IcebergConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
-import org.apache.doris.connector.spi.ConnectorProvider;
-import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.filesystem.hdfs.OssHdfsFileSystemProvider;
+import org.apache.doris.filesystem.oss.OssFileSystemProvider;
+import org.apache.doris.fs.FileSystemFactory;
+import org.apache.doris.fs.FileSystemPluginManager;
 
 import com.google.common.net.HostAndPort;
 import org.junit.jupiter.api.AfterEach;
@@ -57,36 +61,38 @@ import java.util.Map;
 public class PluginDrivenExternalCatalogSsrfGateTest {
 
     private RecordingChecker checker;
+    private FileSystemPluginManager previousFileSystemManager;
 
     @BeforeEach
     public void setUp() {
         checker = new RecordingChecker();
         SecurityChecker.setInstanceForTest(checker);
         ConnectorPluginManager manager = new ConnectorPluginManager();
-        manager.registerProvider(new ConnectorProvider() {
-            @Override
-            public String getType() {
-                return "hms";
-            }
-
+        manager.registerProvider(new HiveConnectorProvider() {
             @Override
             public Connector create(Map<String, String> properties, ConnectorContext context) {
                 throw new AssertionError("Security-surface lookup must not initialize a connector");
             }
-
+        });
+        manager.registerProvider(new IcebergConnectorProvider() {
             @Override
-            public ConnectorSecuritySurface securitySurface() {
-                // Mirrors HiveConnectorProvider.securitySurface().
-                return ConnectorSecuritySurface.ofSsrfEndpoints("hive.metastore.uris", "uri", "metastore.thrift.uris");
+            public Connector create(Map<String, String> properties, ConnectorContext context) {
+                throw new AssertionError("Security-surface lookup must not initialize a connector");
             }
         });
         ConnectorFactory.initPluginManager(manager);
+        previousFileSystemManager = FileSystemFactory.getPluginManager();
+        FileSystemPluginManager fileSystems = new FileSystemPluginManager();
+        fileSystems.registerProvider(new OssFileSystemProvider());
+        fileSystems.registerProvider(new OssHdfsFileSystemProvider());
+        FileSystemFactory.initPluginManager(fileSystems);
     }
 
     @AfterEach
     public void tearDown() {
         // Revert to the Config-driven singleton so a reused surefire fork is not left with the fake.
         SecurityChecker.setInstanceForTest(null);
+        FileSystemFactory.initPluginManager(previousFileSystemManager);
         // An empty manager, not null: a null singleton would make later tests' ConnectorFactory calls
         // silently no-op instead of fail (same shape as the sibling driver-url gate test's tearDown).
         ConnectorFactory.initPluginManager(new ConnectorPluginManager());
@@ -343,6 +349,266 @@ public class PluginDrivenExternalCatalogSsrfGateTest {
 
         Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
         Assertions.assertTrue(checker.probed.isEmpty(), checker.probed.toString());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"dlf.endpoint, 127.0.0.1, 443", "dlf.catalog.endpoint, 127.0.0.1, 443",
+            "dlf.endpoint, 127.0.0.1:8443, 8443", "dlf.catalog.endpoint, https://127.0.0.1:8443, 8443"})
+    public void dlfEndpointIsCheckedOnCreate(String key, String endpoint, int port) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> properties = dlf();
+        properties.put("oss.region", "cn-hangzhou");
+        properties.put("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        properties.put(key, endpoint);
+        TestCatalog catalog = new TestCatalog(properties);
+        catalog.checkProperties();
+        Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertEquals(Collections.singletonList("127.0.0.1:" + port), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"dlf.endpoint, 127.0.0.1, 443", "dlf.catalog.endpoint, 127.0.0.1, 443",
+            "dlf.endpoint, 127.0.0.1:8443, 8443", "dlf.catalog.endpoint, https://127.0.0.1:8443, 8443"})
+    public void dlfEndpointIsCheckedOnAlter(String key, String endpoint, int port) {
+        checker.intranetHost = "127.0.0.1";
+        Map<String, String> properties = dlf();
+        properties.put("oss.region", "cn-hangzhou");
+        properties.put("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com");
+        properties.put(key, "dlf.example.test");
+        TestCatalog catalog = new TestCatalog(properties);
+        Assertions.assertThrows(DdlException.class,
+                () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, endpoint)));
+        Assertions.assertEquals(Collections.singletonList("127.0.0.1:" + port), checker.probed);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
+            "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
+    public void dlfUrlAuthorityIsCheckedOnCreate(String type, String key) throws Exception {
+        for (String endpoint : List.of("dlf-vpc.test@127.0.0.1:443/.aliyuncs.com",
+                "user:password@127.0.0.1:443/path?ignored#ignored", "user@127.0.0.1",
+                "127.0.0.1?ignored", "127.0.0.1#ignored", "%31%32%37.0.0.1",
+                "user@127.0.0.1:443/path?redirect=https://example.test")) {
+            Map<String, String> properties = icebergDlf();
+            properties.put("type", type);
+            properties.put(key, endpoint);
+            checker.intranetHost = "127.0.0.1";
+            checker.probed.clear();
+            TestCatalog catalog = new TestCatalog(properties);
+            catalog.checkProperties();
+
+            Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating, endpoint);
+            Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed, endpoint);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
+            "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
+    public void dlfUrlAuthorityIsCheckedOnAlter(String type, String key) {
+        for (String endpoint : List.of("dlf-vpc.test@127.0.0.1:443/.aliyuncs.com",
+                "user:password@127.0.0.1:443/path?ignored#ignored", "user@127.0.0.1",
+                "127.0.0.1?ignored", "127.0.0.1#ignored", "%31%32%37.0.0.1",
+                "user@127.0.0.1:443/path?redirect=https://example.test")) {
+            Map<String, String> properties = icebergDlf();
+            properties.put("type", type);
+            properties.put(key, "dlf.example.test");
+            TestCatalog catalog = new TestCatalog(properties);
+            checker.intranetHost = "127.0.0.1";
+            checker.probed.clear();
+
+            Assertions.assertThrows(DdlException.class,
+                    () -> catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, endpoint)),
+                    endpoint);
+            Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed, endpoint);
+            Assertions.assertEquals("dlf.example.test", catalog.getProperties().get(key));
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
+            "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
+    public void dlfUrlAuthorityPreservesPublicDestinationsAndDisabledChecker(String type, String key) throws Exception {
+        Map<String, String> properties = icebergDlf();
+        properties.put("type", type);
+        properties.put(key, "user:password@dlf.example.test:8443/path?ignored#ignored");
+        TestCatalog catalog = new TestCatalog(properties);
+        catalog.checkProperties();
+        catalog.checkWhenCreating();
+        Assertions.assertEquals(List.of("dlf.example.test:8443"), checker.probed);
+        checker.probed.clear();
+        catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, "user@other.example.test"));
+        Assertions.assertEquals(List.of("other.example.test:443"), checker.probed);
+
+        checker.enabled = false;
+        checker.probed.clear();
+        checker.intranetHost = "127.0.0.1";
+        properties.put(key, "dlf-vpc.test@127.0.0.1:443/.aliyuncs.com");
+        new TestCatalog(properties).checkWhenCreating();
+        catalog.validatePropertiesBeforeUpdate(catalog.getProperties(), Map.of(key, properties.get(key)));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"hms, dlf.endpoint", "hms, dlf.catalog.endpoint",
+            "iceberg, dlf.endpoint", "iceberg, dlf.catalog.endpoint"})
+    public void malformedDlfEndpointsDoNotThrowUnexpectedExceptions(String type, String key) throws Exception {
+        for (String endpoint : List.of("bad host", "@", "127.0.0.1:99999")) {
+            Map<String, String> properties = icebergDlf();
+            properties.put("type", type);
+            properties.put(key, endpoint);
+            TestCatalog catalog = new TestCatalog(properties);
+            catalog.checkProperties();
+            Assertions.assertDoesNotThrow(catalog::checkWhenCreating, endpoint);
+
+            properties.put(key, "dlf.example.test");
+            TestCatalog current = new TestCatalog(properties);
+            Assertions.assertDoesNotThrow(
+                    () -> current.validatePropertiesBeforeUpdate(current.getProperties(), Map.of(key, endpoint)),
+                    endpoint);
+            Assertions.assertTrue(checker.probed.isEmpty(), checker.probed.toString());
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"http://%31%32%37.0.0.1/path, 80", "https://%31%32%37.0.0.1, 443",
+            "https://%31%32%37.0.0.1:8443/path?ignored#ignored, 8443"})
+    public void encodedWebHostsAreCheckedOnCreateAndAlter(String endpoint, int port) throws Exception {
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog catalog = new TestCatalog(hms(endpoint));
+        catalog.checkProperties();
+        Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertEquals(List.of("127.0.0.1:" + port), checker.probed);
+
+        TestCatalog current = new TestCatalog(hms("thrift://hms.example.test:9083"));
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class,
+                () -> current.validatePropertiesBeforeUpdate(current.getProperties(),
+                        Map.of("hive.metastore.uris", endpoint)));
+        Assertions.assertEquals(List.of("127.0.0.1:" + port), checker.probed);
+        Assertions.assertEquals("thrift://hms.example.test:9083", current.getProperties().get("hive.metastore.uris"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"http://bad host", "https://@", "https://127.0.0.1:99999"})
+    public void malformedWebEndpointsHaveNoProbeDestination(String endpoint) {
+        Assertions.assertNull(PluginDrivenExternalCatalog.parseEndpoint(endpoint));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"METASTORE_ONLY", "METASTORE_DLF_FAILURE", "METASTORE_DLF_SUCCESS",
+            "DLF_METASTORE_SUCCESS", "DLF_METASTORE_FAILURE"})
+    public void hmsDlfProxyValidatesAuthenticationOnCreateAndAlter(String mode) {
+        Map<String, String> properties = icebergDlf();
+        properties.put("type", "hms");
+        properties.put("dlf.proxy.mode", mode);
+        properties.put("hive.metastore.uris", "thrift://hms.example.test:9083");
+        properties.put("hive.metastore.authentication.type", "kerberos");
+        TestCatalog catalog = new TestCatalog(properties);
+        DdlException createError = Assertions.assertThrows(DdlException.class, catalog::checkProperties);
+        Assertions.assertTrue(createError.getMessage().contains("are required"), createError.getMessage());
+
+        properties.put("hive.metastore.authentication.type", "simple");
+        TestCatalog current = new TestCatalog(properties);
+        DdlException alterError = Assertions.assertThrows(DdlException.class,
+                () -> current.validatePropertiesBeforeUpdate(current.getProperties(),
+                        Map.of("hive.metastore.authentication.type", "kerberos")));
+        Assertions.assertTrue(alterError.getMessage().contains("are required"), alterError.getMessage());
+        Assertions.assertEquals("simple", current.getProperties().get("hive.metastore.authentication.type"));
+    }
+
+    @Test
+    public void canonicalDlfRegionPassesCreateAndAlterStorageValidation() throws Exception {
+        Map<String, String> properties = dlf();
+        properties.put("dlf.catalog.region", "cn-hangzhou");
+        TestCatalog catalog = new TestCatalog(properties);
+        catalog.checkProperties();
+        catalog.checkWhenCreating();
+        Assertions.assertTrue(catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
+                Map.of("dlf.catalog.region", "cn-beijing")));
+        Assertions.assertEquals("cn-hangzhou", catalog.getProperties().get("dlf.catalog.region"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"METASTORE_ONLY", "METASTORE_DLF_FAILURE", "METASTORE_DLF_SUCCESS",
+            "DLF_METASTORE_SUCCESS", "DLF_METASTORE_FAILURE"})
+    public void nativeIcebergDlfProxyChecksHmsAliasesOnCreateAndAlter(String mode) throws Exception {
+        for (String key : List.of("hive.metastore.uris", "uri", "metastore.thrift.uris")) {
+            Map<String, String> properties = icebergDlf();
+            properties.put("dlf.proxy.mode", mode);
+            properties.put(key, "thrift://127.0.0.1:9083");
+            checker.intranetHost = "127.0.0.1";
+            checker.probed.clear();
+            TestCatalog catalog = new TestCatalog(properties);
+            catalog.checkProperties();
+            Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating, mode + ": " + key);
+            Assertions.assertEquals(List.of("127.0.0.1:9083"), checker.probed);
+
+            properties.put(key, "thrift://hms.example.test:9083");
+            catalog = new TestCatalog(properties);
+            checker.probed.clear();
+            TestCatalog current = catalog;
+            Assertions.assertThrows(DdlException.class,
+                    () -> current.validatePropertiesBeforeUpdate(current.getProperties(),
+                            Map.of(key, "thrift://127.0.0.1:9083")), mode + ": " + key);
+            Assertions.assertEquals(List.of("127.0.0.1:9083"), checker.probed);
+            Assertions.assertEquals("thrift://hms.example.test:9083", current.getProperties().get(key));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"dlf.endpoint", "dlf.catalog.endpoint"})
+    public void nativeIcebergDlfChecksBareEndpointsOnCreateAndAlter(String key) throws Exception {
+        Map<String, String> properties = icebergDlf();
+        properties.put(key, "127.0.0.1");
+        checker.intranetHost = "127.0.0.1";
+        TestCatalog catalog = new TestCatalog(properties);
+        catalog.checkProperties();
+        Assertions.assertThrows(DdlException.class, catalog::checkWhenCreating);
+        Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed);
+
+        properties.put(key, "dlf.example.test");
+        TestCatalog current = new TestCatalog(properties);
+        checker.probed.clear();
+        Assertions.assertThrows(DdlException.class,
+                () -> current.validatePropertiesBeforeUpdate(current.getProperties(), Map.of(key, "127.0.0.1")));
+        Assertions.assertEquals(List.of("127.0.0.1:443"), checker.probed);
+    }
+
+    @Test
+    public void nativeIcebergDlfAcceptsPublicProxyAndRespectsDisabledChecker() throws Exception {
+        Map<String, String> properties = icebergDlf();
+        properties.put("dlf.proxy.mode", "METASTORE_ONLY");
+        properties.put("hive.metastore.uris", "thrift://hms.example.test:9083");
+        TestCatalog catalog = new TestCatalog(properties);
+        catalog.checkProperties();
+        catalog.checkWhenCreating();
+        Assertions.assertEquals(List.of("hms.example.test:9083"), checker.probed);
+        checker.enabled = false;
+        checker.probed.clear();
+        catalog.validatePropertiesBeforeUpdate(catalog.getProperties(),
+                Map.of("hive.metastore.uris", "thrift://127.0.0.1:9083"));
+        Assertions.assertTrue(checker.probed.isEmpty());
+    }
+
+    private static Map<String, String> icebergDlf() {
+        Map<String, String> properties = dlf();
+        properties.put("type", "iceberg");
+        properties.put("iceberg.catalog.type", "dlf");
+        properties.put("dlf.catalog.region", "test-region");
+        properties.put("oss.region", "test-region");
+        properties.put("oss.endpoint", "oss-test-region.aliyuncs.com");
+        return properties;
+    }
+
+    private static Map<String, String> dlf() {
+        Map<String, String> properties = new HashMap<>();
+        properties.put("type", "hms");
+        properties.put("hive.metastore.type", "dlf");
+        properties.put("dlf.catalog.accessKeyId", "test-access-key");
+        properties.put("dlf.catalog.accessKeySecret", "test-secret-key");
+        properties.put("test_connection", "false");
+        return properties;
     }
 
     private static Map<String, String> hms(String metastoreUris) {

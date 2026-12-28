@@ -45,6 +45,7 @@ import org.apache.doris.cloud.proto.Cloud.BeginSubTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.BeginSubTxnResponse;
 import org.apache.doris.cloud.proto.Cloud.BeginTxnRequest;
 import org.apache.doris.cloud.proto.Cloud.BeginTxnResponse;
+import org.apache.doris.cloud.proto.Cloud.ChangelogStatsPB;
 import org.apache.doris.cloud.proto.Cloud.CheckTxnConflictRequest;
 import org.apache.doris.cloud.proto.Cloud.CheckTxnConflictResponse;
 import org.apache.doris.cloud.proto.Cloud.CleanTxnLabelRequest;
@@ -563,6 +564,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
         env.getAnalysisManager().updateUpdatedRows(updatedRows, dbId, reportedPartitions);
         // 2. update table and partition version
         Map<Long, List<Long>> tablePartitionMap = updateVersion(commitTxnResponse);
+        updateChangelogRowCounts(commitTxnResponse);
         // 3. notify partition first load
         env.getAnalysisManager().setNewPartitionLoaded(
                 tablePartitionMap.keySet().stream().collect(Collectors.toList()));
@@ -602,6 +604,41 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             // According to normal logic, no exceptions will be thrown,
             // but in order to avoid bugs affecting the original logic, all exceptions are caught
             LOG.warn("produceEvent failed, db {}, tables {} ", dbId, tableList, t);
+        }
+    }
+
+    void updateChangelogRowCounts(CommitTxnResponse response) {
+        // Lazy commit may return txn_info while its visibility task has not finished. Failed or
+        // incomplete responses must not make uncommitted changelog rows available to estimation.
+        if (response.getStatus().getCode() != MetaServiceCode.OK
+                || response.getTxnInfo().getStatus() != TxnStatusPB.TXN_STATUS_VISIBLE
+                || response.getIsLazyCommitIncomplete() || response.getChangelogStatsCount() == 0) {
+            return;
+        }
+        Database db = Env.getCurrentInternalCatalog().getDbNullable(response.getTxnInfo().getDbId());
+        if (db == null) {
+            return;
+        }
+        for (ChangelogStatsPB stats : response.getChangelogStatsList()) {
+            Table table = db.getTableNullable(stats.getTableId());
+            if (!(table instanceof OlapTable)) {
+                continue;
+            }
+            OlapTable olapTable = (OlapTable) table;
+            olapTable.writeLock();
+            try {
+                Partition partition = olapTable.getPartition(stats.getPartitionId());
+                MaterializedIndex index = partition == null ? null : partition.getIndex(stats.getIndexId());
+                // Reject the whole aggregate if its tablet list is empty or any listed tablet
+                // no longer belongs to the current changelog index.
+                if (index == null || !index.isChangelog() || stats.getTabletIdsCount() == 0
+                        || stats.getTabletIdsList().stream().anyMatch(id -> index.getTablet(id) == null)) {
+                    continue;
+                }
+                index.addChangelogRows(stats.getVersion(), stats.getUpdatedRowCount());
+            } finally {
+                olapTable.writeUnlock();
+            }
         }
     }
 
@@ -2571,6 +2608,38 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public TransactionStatus getLabelState(long dbId, String label) throws AnalysisException {
+        GetTxnResponse getTxnResponse = getTxnByLabel(dbId, label);
+        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("getLabelState failed, dbId:{} label:{} getTxnResponse:{}", dbId, label, getTxnResponse);
+            throw new AnalysisException("getLabelState failed, errMsg:" + getTxnResponse.getStatus().getMsg());
+        }
+
+        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo()).getTransactionStatus();
+    }
+
+    // Reads the label's latest transaction. Only TXN_ID_NOT_FOUND means the label has no transaction; any other
+    // failure is an error, not an absence.
+    @Override
+    public Long getTransactionId(Long dbId, String label) throws AnalysisException {
+        TransactionState txnState = getTransactionStateByLabel(dbId, label);
+        return txnState == null ? null : txnState.getTransactionId();
+    }
+
+    private TransactionState getTransactionStateByLabel(long dbId, String label) throws AnalysisException {
+        GetTxnResponse getTxnResponse = getTxnByLabel(dbId, label);
+        if (getTxnResponse.getStatus().getCode() == MetaServiceCode.TXN_ID_NOT_FOUND) {
+            return null;
+        }
+        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("get transaction id by label failed, dbId:{} label:{} getTxnResponse:{}",
+                    dbId, label, getTxnResponse);
+            throw new AnalysisException("get transaction id by label " + label + " failed, errMsg:"
+                    + getTxnResponse.getStatus().getMsg());
+        }
+        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo());
+    }
+
+    private GetTxnResponse getTxnByLabel(long dbId, String label) throws AnalysisException {
         GetTxnRequest.Builder builder = GetTxnRequest.newBuilder()
                 .setRequestIp(FrontendOptions.getLocalHostAddressCached());
         builder.setDbId(dbId).setCloudUniqueId(Config.cloud_unique_id).setLabel(label);
@@ -2584,7 +2653,7 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                 if (getTxnResponse.getStatus().getCode() != MetaServiceCode.KV_TXN_CONFLICT) {
                     break;
                 }
-                LOG.info("getLabelState KV_TXN_CONFLICT, dbId:{}, label:{}, retryTime:{}", dbId, label, retryTime);
+                LOG.info("getTxnByLabel KV_TXN_CONFLICT, dbId:{}, label:{}, retryTime:{}", dbId, label, retryTime);
                 backoff();
                 retryTime++;
                 continue;
@@ -2593,29 +2662,10 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             Preconditions.checkNotNull(getTxnResponse);
             Preconditions.checkNotNull(getTxnResponse.getStatus());
         } catch (Exception e) {
-            LOG.warn("getLabelState failed, dbId:{}, exception:", dbId, e);
-            throw new AnalysisException("getLabelState failed, errMsg:" + e.getMessage());
+            LOG.warn("getTxnByLabel failed, dbId:{}, label:{}, exception:", dbId, label, e);
+            throw new AnalysisException("get txn by label " + label + " failed, errMsg:" + e.getMessage());
         }
-
-        if (getTxnResponse.getStatus().getCode() != MetaServiceCode.OK) {
-            LOG.warn("getLabelState failed, dbId:{} label:{} retryTime:{} getTxnResponse:{}",
-                    dbId, label, retryTime, getTxnResponse);
-            throw new AnalysisException("getLabelState failed, errMsg:" + getTxnResponse.getStatus().getMsg());
-        }
-
-        return TxnUtil.transactionStateFromPb(getTxnResponse.getTxnInfo()).getTransactionStatus();
-    }
-
-    @Override
-    public Long getTransactionId(Long dbId, String label)  {
-        try {
-            TransactionStatus labelState = getLabelState(dbId, label);
-            List<TransactionStatus> statusList = Lists.newArrayList(labelState);
-            return getTransactionIdByLabel(dbId, label, statusList);
-        } catch (UserException e) {
-            LOG.warn("Get transaction id by label " + label + " failed", e);
-            return null;
-        }
+        return getTxnResponse;
     }
 
     @Override
@@ -2685,14 +2735,18 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
                     .getInstance().getTxnId(getTxnIdRequest);
             LOG.info("getTxnIdReponse: {}", getTxnIdResponse);
         } catch (RpcException e) {
-            LOG.info("getTransactionId exception: {}", e.getMessage());
-            throw new TransactionNotFoundException("transaction not found, label=" + label);
+            LOG.warn("getTransactionIdByLabel exception, label:{}", label, e);
+            throw new UserException("get transaction id by label " + label + " failed, errMsg:" + e.getMessage());
         }
 
-        if (getTxnIdResponse.getStatus().getCode() != MetaServiceCode.OK) {
-            LOG.info("getTransactionState exception: {}, {}", getTxnIdResponse.getStatus().getCode(),
-                    getTxnIdResponse.getStatus().getMsg());
+        if (getTxnIdResponse.getStatus().getCode() == MetaServiceCode.TXN_ID_NOT_FOUND) {
             throw new TransactionNotFoundException("transaction not found, label=" + label);
+        }
+        if (getTxnIdResponse.getStatus().getCode() != MetaServiceCode.OK) {
+            LOG.warn("getTransactionIdByLabel failed, label:{}, code:{}, msg:{}", label,
+                    getTxnIdResponse.getStatus().getCode(), getTxnIdResponse.getStatus().getMsg());
+            throw new UserException("get transaction id by label " + label + " failed, errMsg:"
+                    + getTxnIdResponse.getStatus().getMsg());
         }
         return getTxnIdResponse.getTxnId();
     }
@@ -2811,11 +2865,27 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
 
     @Override
     public List<List<String>> getSingleTranInfo(long dbId, long txnId) throws AnalysisException {
-        List<List<String>> infos = new ArrayList<List<String>>();
         TransactionState txnState = this.getTransactionState(dbId, txnId);
         if (txnState == null) {
             throw new AnalysisException("transaction with id " + txnId + " does not exist");
         }
+        return toSingleTranInfo(dbId, txnState);
+    }
+
+    // Reads the label's latest transaction. Only TXN_ID_NOT_FOUND means the label has no transaction; any other
+    // failure is an error, not an absence.
+    @Override
+    public List<List<String>> getSingleTranInfoByLabel(long dbId, String label) throws AnalysisException {
+        TransactionState txnState = getTransactionStateByLabel(dbId, label);
+        if (txnState == null) {
+            throw new AnalysisException("transaction with label " + label + " does not exist");
+        }
+        return toSingleTranInfo(dbId, txnState);
+    }
+
+    private static List<List<String>> toSingleTranInfo(long dbId, TransactionState txnState)
+            throws AnalysisException {
+        List<List<String>> infos = new ArrayList<List<String>>();
         TransactionUtil.checkAuth(dbId, txnState);
         infos.add(TransactionUtil.getTxnStateInfo(txnState, Lists.newArrayList()));
         return infos;

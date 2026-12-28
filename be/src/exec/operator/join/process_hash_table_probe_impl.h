@@ -316,9 +316,8 @@ Status ProcessHashTableProbe<JoinOpType>::
                 typename std::remove_reference_t<decltype(asof_groups)>::value_type::int_type;
         const auto& probe_data = typed_probe_col->get_data();
 
-        const auto& next_arr = hash_table_ctx.hash_table->get_next();
-        const auto* build_keys = hash_table_ctx.hash_table->get_build_keys();
-        const auto* bucket_row_to_group = shared_state->asof_build_row_to_bucket.data();
+        using Table = std::remove_reference_t<decltype(*hash_table_ctx.hash_table)>;
+        const auto& table = *hash_table_ctx.hash_table;
 
         // Determine the batch range: [probe_index, batch_end)
         uint32_t batch_end = std::min(probe_rows, probe_index + static_cast<uint32_t>(_batch_size));
@@ -356,11 +355,10 @@ Status ProcessHashTableProbe<JoinOpType>::
             for (uint32_t i = 0; i < batch_count; ++i) {
                 uint32_t pi = batch_start + i;
 
-                // Prefetch: look ahead at the first[] entry for a future probe row.
-                if (i + PREFETCH_AHEAD < batch_count) {
-                    uint32_t future_pi = batch_start + i + PREFETCH_AHEAD;
-                    uint32_t future_bucket = hash_table_ctx.bucket_nums[future_pi];
-                    __builtin_prefetch(&next_arr[future_bucket], 0, 1);
+                if constexpr (!Table::is_direct_mapping) {
+                    if (i + PREFETCH_AHEAD < batch_count) {
+                        table.prefetch_asof_group(hash_table_ctx.bucket_nums[pi + PREFETCH_AHEAD]);
+                    }
                 }
 
                 // Skip NULL probe keys
@@ -370,26 +368,17 @@ Status ProcessHashTableProbe<JoinOpType>::
                     continue;
                 }
 
-                // Walk hash chain
-                uint32_t row = hash_table_ctx.bucket_nums[pi];
-                uint32_t match = 0;
-                while (row != 0) {
-                    DCHECK(row < next_arr.size());
-                    if (build_keys[row] == hash_table_ctx.keys[pi]) {
-                        match = row;
-                        break;
-                    }
-                    row = next_arr[row];
+                // pre_build_idxs already replaced bucket numbers with one-based
+                // group IDs. Only hashed keys can collide and require an equality check.
+                uint32_t id = hash_table_ctx.bucket_nums[pi];
+                if constexpr (!Table::is_direct_mapping) {
+                    id = table.find_asof_group(id, hash_table_ctx.keys[pi]);
                 }
-                if (match == 0) {
-                    resolved_group_ids[i] = 0;
+                DCHECK_LE(id, asof_groups.size());
+                resolved_group_ids[i] = id;
+                if (id == 0) {
                     continue;
                 }
-
-                DCHECK(match < shared_state->asof_build_row_to_bucket.size());
-                uint32_t group_id = bucket_row_to_group[match];
-                DCHECK(group_id < asof_groups.size());
-                resolved_group_ids[i] = group_id + 1;
                 probe_values[i] = key_getter(probe_data[pi]);
             }
         }

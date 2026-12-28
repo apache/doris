@@ -262,7 +262,7 @@ public class DataSourceConfigValidator {
                 }
                 continue;
             }
-            throw new IllegalArgumentException("Not support target properties key " + key);
+            throw new IllegalArgumentException("Unsupported target property '" + key + "'.");
         }
     }
 

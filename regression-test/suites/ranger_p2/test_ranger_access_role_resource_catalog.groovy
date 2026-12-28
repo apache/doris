@@ -96,7 +96,7 @@ suite("test_ranger_access_role_resource_catalog", "p2,ranger,external") {
 	String rangerServiceName = context.config.otherConfigs.get("rangerServiceName")
 	String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
 	String HmsPort = context.config.otherConfigs.get("hive3HmsPort")
-	String jdbcUrl = context.config.jdbcUrl + "&sessionVariables=return_object_data_as_binary=true"
+	String jdbcUrl = context.config.catalogJdbcUrl + "&sessionVariables=return_object_data_as_binary=true"
 	String jdbcUser = context.config.jdbcUser
 	String jdbcPassword = context.config.jdbcPassword
 	String s3Endpoint = getS3Endpoint()

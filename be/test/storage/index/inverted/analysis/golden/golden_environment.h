@@ -35,8 +35,10 @@ namespace doris::segment_v2::inverted_index::golden {
 
 // What the golden configurations need around them: a dictionary directory laid out as in the BE
 // package, with the repository's dictionaries and a fixed kuromoji dictionary; kuromoji enabled;
-// and the policies of the configurations registered in a policy manager of its own. Everything
-// is restored when the environment is destroyed. Unit tests run from the source root.
+// and the policies of the configurations registered in a policy manager of its own. init() sets
+// the configuration with test::set_config(), which the test config framework resets after the
+// test, and the policy manager is restored when the environment is destroyed: an environment is a
+// member of a test's fixture. Unit tests run from the source root.
 class GoldenEnvironment {
 public:
     GoldenEnvironment();
@@ -52,8 +54,6 @@ public:
 private:
     const std::filesystem::path _source_root;
     doris::test::ScopedTempDirectory _dict_dir {"analysis_golden_dict"};
-    const std::string _saved_dict_path;
-    const bool _saved_enable_kuromoji;
     IndexPolicyMgr* const _saved_policy_mgr;
     std::unique_ptr<IndexPolicyMgr> _policy_mgr;
 };

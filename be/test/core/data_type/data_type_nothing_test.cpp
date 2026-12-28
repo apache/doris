@@ -18,6 +18,7 @@
 #include "core/data_type/data_type_nothing.h"
 
 #include <cctz/time_zone.h>
+#include <gen_cpp/Exprs_types.h>
 #include <gtest/gtest.h>
 
 #include "core/column/column_nothing.h"

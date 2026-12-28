@@ -41,6 +41,11 @@ Aws::Client::ClientConfiguration make_s3_sdk_config(const ObjStorageConnectionCo
     const bool http =
             automatic_endpoint ? automatic_http : connection.endpoint.starts_with("http://");
     options.scheme = http ? Aws::Http::Scheme::HTTP : Aws::Http::Scheme::HTTPS;
+    // Disable transport redirects from SQL-selected endpoints. The SDK default preserves
+    // the special handling for aws-global when the operator opts back in.
+    options.followRedirects = connection.follow_redirects
+                                      ? Aws::Client::FollowRedirectsPolicy::DEFAULT
+                                      : Aws::Client::FollowRedirectsPolicy::NEVER;
     if (connection.ca_cert_file) {
         options.caFile = *connection.ca_cert_file;
     }

@@ -63,6 +63,7 @@ class Adder;
 namespace doris {
 
 class Tablet;
+class TabletManager;
 class CumulativeCompactionPolicy;
 class CompactionMixin;
 class RowsetWriter;
@@ -94,10 +95,15 @@ static inline constexpr auto TRACE_TABLET_LOCK_THRESHOLD = std::chrono::seconds(
 
 struct WriteCooldownMetaExecutors {
     WriteCooldownMetaExecutors(size_t executor_nums = 5);
+    ~WriteCooldownMetaExecutors();
 
     void stop();
 
     void submit(TabletSharedPtr tablet);
+    // Submits again the tablets with a write that failed with anything but ABORTED since the last
+    // call. A failed write does not resubmit itself: StorageEngine's cooldown producer calls this
+    // once a round, which spaces the attempts of a write that keeps failing.
+    void resubmit_failed(TabletManager& tablet_manager);
     size_t _get_executor_pos(int64_t tablet_id) const {
         return std::hash<int64_t>()(tablet_id) % _executor_nums;
     };
@@ -109,6 +115,8 @@ struct WriteCooldownMetaExecutors {
     // StackTraceCache which would then result in heap use after free like #23834
     std::vector<std::unique_ptr<PriorityThreadPool>> _executors;
     std::unordered_set<int64_t> _pending_tablets;
+    // Tablets with a write that failed since the last resubmit_failed(). Guarded by _latch.
+    std::unordered_set<int64_t> _failed_tablets;
     std::mutex _latch;
     size_t _executor_nums;
 };
@@ -295,7 +303,7 @@ public:
     std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_full_compaction();
     std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_changelog_compaction(
             std::optional<int64_t> changelog_ttl_cutoff_tso = std::nullopt);
-    std::vector<RowsetSharedPtr> pick_candidate_rowsets_to_build_inverted_index(
+    Result<std::vector<RowsetSharedPtr>> pick_candidate_rowsets_to_build_inverted_index(
             const std::set<int64_t>& alter_index_uids, bool is_drop_op);
 
     // used for single compaction to get the local versions

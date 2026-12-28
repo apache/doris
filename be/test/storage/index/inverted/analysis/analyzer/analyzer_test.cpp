@@ -32,6 +32,7 @@
 #include "storage/index/inverted/analysis/inverted_index_parser.h"
 #include "storage/index/inverted/analysis/scratch.h"
 #include "storage/index/inverted/analysis/token_batch.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris::segment_v2::inverted_index {
@@ -404,11 +405,11 @@ TEST_F(AnalyzerTest, TestIndexCharFilterReleasesTheCopyOfALongValue) {
 // A missing dictionary is an analyzer error for a query value too.
 TEST_F(AnalyzerTest, TestMissingChineseDictionaryIsAnAnalyzerError) {
     const std::string saved = config::inverted_index_dict_path;
-    config::inverted_index_dict_path = "./ut_dir/no_such_dictionary";
+    test::set_config(config::inverted_index_dict_path, "./ut_dir/no_such_dictionary");
     std::vector<TermInfo> out;
     const Status status =
             InvertedIndexAnalyzer::analyze("中文分词", nullptr, {{"parser", "chinese"}}, &out);
-    config::inverted_index_dict_path = saved;
+    test::set_config(config::inverted_index_dict_path, saved);
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_ANALYZER_ERROR) << status;
 }
 
@@ -464,10 +465,8 @@ TEST_F(AnalyzerTest, TestAnalyzeQueryValue) {
 // through the character filter, the width folding of IK and kuromoji, and the parser's own
 // lowercasing.
 TEST_F(AnalyzerTest, TestNormalizeMatchesTheTermsOfBuiltinParsers) {
-    const std::string saved_dict_path = config::inverted_index_dict_path;
-    Defer restore_dict_path {[&] { config::inverted_index_dict_path = saved_dict_path; }};
     // Unit tests run from the source root, as in the ICU tokenizer tests.
-    config::inverted_index_dict_path = "./be/dict";
+    test::set_config(config::inverted_index_dict_path, "./be/dict");
 
     const std::string eclair =
             "\xC3\x89"

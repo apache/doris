@@ -22,16 +22,19 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/status.h"
 #include "storage/index/inverted/snii/encoding/byte_sink.h"
 #include "storage/index/inverted/snii/encoding/section_framer.h"
 #include "storage/index/inverted/snii/format/format_constants.h"
+#include "storage/index/inverted/snii/snii_query_test_util.h"
 
 using namespace doris::snii;         // NOLINT
 using namespace doris::snii::format; // NOLINT
 using doris::Status;
+using doris::snii::snii_test::frame_sampled_terms;
 
 namespace {
 
@@ -345,4 +348,53 @@ TEST(SniiSampledTermIndex, EmptyIndexLocateOutOfRange) {
     uint32_t ord = 7;
     ASSERT_TRUE(reader.locate("anything", &maybe_present, &ord).ok());
     EXPECT_FALSE(maybe_present);
+}
+
+// locate binary-searches the samples, so open must reject samples that do not strictly ascend,
+// wherever the wrong pair is. The checksum is valid and min/max match the first and last
+// samples, so only the order check can reject these.
+TEST(SniiSampledTermIndex, RejectsSamplesThatDoNotStrictlyAscend) {
+    const std::vector<std::pair<std::string, std::vector<std::string>>> cases = {
+            {"swapped pair", {"alpha", "kappa", "delta", "omega"}},
+            {"repeated sample", {"alpha", "delta", "delta", "omega"}},
+            {"first sample not the smallest", {"delta", "alpha", "kappa", "omega"}},
+            {"last pair descending", {"alpha", "delta", "omega", "kappa"}},
+    };
+    for (const auto& [name, samples] : cases) {
+        const std::vector<uint8_t> bytes = frame_sampled_terms(samples);
+        SampledTermIndexReader reader;
+        const Status status = SampledTermIndexReader::open(Slice(bytes), &reader);
+        EXPECT_TRUE(status.is<doris::ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << name << ": " << status.to_string();
+        EXPECT_NE(status.to_string().find("not strictly ascending"), std::string::npos)
+                << name << ": " << status.to_string();
+    }
+}
+
+// The order check compares unsigned bytes, as locate and the writer's term sort do: a term sorts
+// before the longer terms it prefixes, and 0x80 sorts after 0x7F.
+TEST(SniiSampledTermIndex, OrderCheckComparesUnsignedBytes) {
+    const std::vector<std::pair<std::string, std::vector<std::string>>> ascending = {
+            {"empty term first", {"", "a"}},
+            {"prefix first", {"ab", "abc"}},
+            {"0x7F before 0x80", {"\x7F", "\x80"}},
+    };
+    for (const auto& [name, samples] : ascending) {
+        const SampledTermIndexReader reader = OpenOrDie(frame_sampled_terms(samples));
+        ASSERT_EQ(reader.n_blocks(), samples.size()) << name;
+        for (uint32_t i = 0; i < samples.size(); ++i) {
+            bool maybe_present = false;
+            uint32_t ord = 0xFFFFFFFFU;
+            ASSERT_TRUE(reader.locate(samples[i], &maybe_present, &ord).ok()) << name;
+            EXPECT_TRUE(maybe_present) << name << ", sample " << i;
+            EXPECT_EQ(ord, i) << name << ", sample " << i;
+        }
+
+        const std::vector<std::string> descending(samples.rbegin(), samples.rend());
+        const std::vector<uint8_t> bytes = frame_sampled_terms(descending);
+        SampledTermIndexReader rejected;
+        const Status status = SampledTermIndexReader::open(Slice(bytes), &rejected);
+        EXPECT_TRUE(status.is<doris::ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>())
+                << name << " reversed: " << status.to_string();
+    }
 }

@@ -82,6 +82,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TUniqueId;
 
@@ -127,6 +128,63 @@ public class PluginDrivenScanNodeBatchModeTest {
 
     private static final int THRESHOLD = 1024; // Explicit threshold, independent of session defaults.
     private static final AtomicInteger NEXT_REFRESH_GENERATION_QUERY = new AtomicInteger();
+
+    @Test
+    void batchRequestCarriesEligibleBackendCapabilities() throws Exception {
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext.remove();
+        try {
+            for (int mode = 0; mode < 3; mode++) {
+                ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+                PluginDrivenScanNode node = streamingNode(provider);
+                ConnectorSession session = Mockito.mock(ConnectorSession.class);
+                Mockito.when(session.getQueryId()).thenReturn(DebugUtil.printId(new TUniqueId(70808, mode)));
+                Mockito.when(session.getStatementScope()).thenReturn(ConnectorStatementScope.NONE);
+                Connector connector = Deencapsulation.getField(node, "connector");
+                ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+                Mockito.when(connector.getMetadata(session)).thenReturn(metadata);
+                ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+                Mockito.when(metadata.getColumnHandles(session, handle)).thenReturn(Collections.emptyMap());
+                Deencapsulation.setField(node, "connectorSession", session);
+                Deencapsulation.setField(node, "currentHandle", handle);
+                Deencapsulation.setField(node, "conjuncts", new ArrayList<Expr>());
+                TupleDescriptor descriptor = Deencapsulation.getField(node, "desc");
+                Mockito.when(descriptor.getSlots()).thenReturn(new ArrayList<>());
+                Mockito.doReturn(Mockito.mock(PluginDrivenExternalTable.class)).when(node).getTargetTable();
+                SplitAssignment assignment = Mockito.mock(SplitAssignment.class);
+                ConnectorScanContext context = new ConnectorScanContext();
+                Mockito.when(assignment.getScanContext()).thenReturn(context);
+                Deencapsulation.setField(node, "splitAssignment", assignment);
+                FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+                Backend capable = Mockito.mock(Backend.class);
+                Backend second = Mockito.mock(Backend.class);
+                Set<String> capabilities = Set.of("native-avro-reader", "paimon-rust-reader");
+                Mockito.when(capable.getConnectorCapabilities()).thenReturn(capabilities);
+                Mockito.when(second.getConnectorCapabilities()).thenReturn(mode == 0
+                        ? capabilities : Collections.emptySet());
+                Mockito.when(policy.getBackends()).thenReturn(mode == 2
+                        ? Collections.emptyList() : List.of(capable, second));
+                Deencapsulation.setField(node, "backendPolicy", policy);
+                PluginDrivenScanNode.QueryFinishCleanup cleanup = Deencapsulation.newInstance(
+                        PluginDrivenScanNode.QueryFinishCleanup.class, session);
+                try {
+                    // Exercise the engine builder: connector tests that inject the set miss this boundary.
+                    ConnectorScanRequest request = Deencapsulation.invoke(node, "prepareBatchScan", cleanup);
+                    Assertions.assertEquals(mode == 0 ? capabilities : Collections.emptySet(),
+                            request.getBackendCapabilities(), "Eligible backend intersection, mode=" + mode);
+                    Assertions.assertEquals(request.getBackendCapabilities(),
+                            request.withRequiredPartitions(List.of("p=1")).getBackendCapabilities());
+                    Assertions.assertSame(context, request.getScanContext());
+                } finally {
+                    cleanup.run();
+                }
+            }
+        } finally {
+            if (previous != null) {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
 
     private static SelectedPartitions pruned(int count) {
         Map<String, PartitionItem> items = new LinkedHashMap<>();
@@ -762,6 +820,10 @@ public class PluginDrivenScanNodeBatchModeTest {
     /** A node whose connector exposes the given provider, with a single-slot desc + non-count agg. */
     private static PluginDrivenScanNode streamingNode(ConnectorScanPlanProvider provider) {
         PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+        // Partial nodes bypass the constructor; batch requests still inspect eligible backends.
+        FederationBackendPolicy policy = Mockito.mock(FederationBackendPolicy.class);
+        Mockito.when(policy.getBackends()).thenReturn(Collections.emptyList());
+        Deencapsulation.setField(node, "backendPolicy", policy);
         Connector connector = Mockito.mock(Connector.class);
         // The node resolves the provider PER TABLE via getScanPlanProvider(currentHandle); a real connector
         // delegates that overload to the no-arg getter, so the mock answers the arg form (currentHandle is

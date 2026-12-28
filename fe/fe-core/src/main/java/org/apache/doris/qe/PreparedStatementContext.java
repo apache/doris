@@ -18,6 +18,8 @@
 package org.apache.doris.qe;
 
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.parser.AuditSqlRedactor.RedactedCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.commands.PrepareCommand;
 import org.apache.doris.planner.GroupCommitPlanner;
 
@@ -31,7 +33,11 @@ public class PreparedStatementContext {
     public PrepareCommand command;
     public ConnectContext ctx;
     private StatementContext statementContext;
+    final long prepareSqlMode;
+    private RedactedCommand redactedAuditTemplate;
     public String stmtString;
+    // Preserve the effective PREPARE hash, including SQL conversion fallback, across connection commands.
+    private final String sqlHash;
     public Optional<ShortCircuitQueryContext> shortCircuitQueryContext = Optional.empty();
     public Optional<GroupCommitPlanner> groupCommitPlanner = Optional.empty();
     // Long data belongs to a prepared statement and survives individual upload commands.
@@ -44,10 +50,46 @@ public class PreparedStatementContext {
 
     public PreparedStatementContext(PrepareCommand command,
                 ConnectContext ctx, StatementContext statementContext, String stmtString) {
+        this(command, ctx, statementContext, stmtString, statementContext == null
+                ? ctx.getSessionVariable().getSqlMode()
+                : statementContext.getParsedSqlMode(ctx.getSessionVariable().getSqlMode()));
+    }
+
+    public PreparedStatementContext(PrepareCommand command, ConnectContext ctx,
+            StatementContext statementContext, String stmtString, long auditSqlMode) {
         this.command = command;
         this.ctx = ctx;
         this.statementContext = statementContext;
+        this.prepareSqlMode = auditSqlMode;
         this.stmtString = stmtString;
+        this.sqlHash = ctx.getSqlHash();
+    }
+
+    String getOriginalSql() {
+        OriginStatement original = command.getOriginalStmt();
+        return original == null ? null : original.originStmt;
+    }
+
+    RedactedCommand getRedactedAuditTemplate() {
+        // Executions on this connection share the template, even when they update placeholder types.
+        if (redactedAuditTemplate != null) {
+            return redactedAuditTemplate;
+        }
+        RedactedCommand redacted = AuditLogHelper.redactPreparedAuditTemplate(getOriginalSql(), prepareSqlMode);
+        // Datasource property masking follows operator settings that can change after PREPARE.
+        if (!redacted.usesDynamicPropertyMasking()) {
+            redactedAuditTemplate = redacted;
+        }
+        return redacted;
+    }
+
+    public boolean shouldMaskAuditTemplate() {
+        return command.getLogicalPlan() instanceof NeedAuditEncryption redactor
+                && redactor.needAuditEncryption();
+    }
+
+    public String getSqlHash() {
+        return sqlHash;
     }
 
     public boolean isEmptyCursorOpen() {

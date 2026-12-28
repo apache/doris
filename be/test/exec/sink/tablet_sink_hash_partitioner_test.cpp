@@ -56,6 +56,7 @@
 #include "storage/tablet_info.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_descriptors.h"
+#include "testutil/test_config.h"
 #include "util/client_cache.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -236,15 +237,14 @@ private:
     int64_t _index_id;
 };
 
+DORIS_TEST_CONFIG(TabletSinkHashPartitionerTest,
+                  ExchangeCreatesRemotePartitionWithoutLocalTlsCredentials) {
+    config::enable_tls = false;
+    config::tls_certificate_path = "";
+    config::tls_excluded_protocols = "";
+}
+
 TEST(TabletSinkHashPartitionerTest, ExchangeCreatesRemotePartitionWithoutLocalTlsCredentials) {
-    auto old_tls = std::exchange(config::enable_tls, false);
-    auto old_certificate = std::exchange(config::tls_certificate_path, "");
-    auto old_excluded = std::exchange(config::tls_excluded_protocols, "");
-    Defer restore_config {[&] {
-        config::enable_tls = old_tls;
-        config::tls_certificate_path = old_certificate;
-        config::tls_excluded_protocols = old_excluded;
-    }};
     DNSCache dns;
     auto* env = ExecEnv::GetInstance();
     auto* old_rpc_env = ThriftRpcHelper::get_exec_env();
@@ -266,7 +266,7 @@ TEST(TabletSinkHashPartitionerTest, ExchangeCreatesRemotePartitionWithoutLocalTl
     Defer stop_server {[&] { server.stop_for_testing(); }};
 
     // External callbacks must not load the local cluster's private TLS identity.
-    config::enable_tls = true;
+    test::set_config(config::enable_tls, true);
     ClientCache<FrontendServiceClient> internal_cache(2, true);
     ClientCache<FrontendServiceClient> remote_cache(2, false);
     auto* old_internal = std::exchange(env->_frontend_client_cache, &internal_cache);
@@ -366,7 +366,7 @@ TEST(TabletSinkHashPartitionerTest, TryCutInLineCreatesPartitionAndReturnsBatche
     auto partitioner = _create_partitioner(ctx, &local_state, partition_count, txn_id, tschema,
                                            tpartition, tlocation, tablet_sink_tuple_id);
 
-    doris::config::enable_debug_points = true;
+    doris::test::set_config(doris::config::enable_debug_points, true);
     doris::DebugPoints::instance()->clear();
 
     bool injected = false;
@@ -426,7 +426,6 @@ TEST(TabletSinkHashPartitionerTest, TryCutInLineCreatesPartitionAndReturnsBatche
     }
 
     doris::DebugPoints::instance()->clear();
-    doris::config::enable_debug_points = false;
 }
 
 TEST(TabletSinkHashPartitionerTest, OlapTabletFinderRoundRobinEveryBatch) {

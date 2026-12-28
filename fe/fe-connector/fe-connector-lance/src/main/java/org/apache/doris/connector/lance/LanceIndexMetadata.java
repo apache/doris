@@ -17,6 +17,10 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceMetadataMetrics.Stage;
+
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.lance.Dataset;
@@ -25,23 +29,27 @@ import org.lance.index.IndexDescription;
 import org.lance.schema.LanceField;
 import org.lance.schema.LanceSchema;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.OptionalInt;
+import java.util.function.Supplier;
 
 /**
  * The top-level field ids and the user indexes of one fixed dataset version.
  *
  * <p>Read only for a scan that can use an index segment: a scan with a pushed predicate and no debug
- * grouping. Schema reads and plain scans never read it, so an index the SDK cannot describe does not stop
- * them.
+ * grouping, or a vector or full-text search. Schema reads and plain scans never read it, so an index the SDK
+ * cannot describe does not stop them.
  */
 final class LanceIndexMetadata {
     private static final Logger LOG = LogManager.getLogger(LanceIndexMetadata.class);
+    private static final ObjectMapper JSON = new ObjectMapper();
 
     private final boolean fieldIdsAvailable;
     private final Map<String, Integer> lanceFieldIds;
@@ -63,11 +71,23 @@ final class LanceIndexMetadata {
         return new LanceIndexMetadata(false, Collections.emptyMap(), indexSegments);
     }
 
-    /** Reads the field ids and the index segments of the caller's open snapshot. */
-    static LanceIndexMetadata read(Dataset dataset) {
-        Map<String, Integer> lanceFieldIds = loadTopLevelFieldIds(dataset);
+    /** Reads the field ids and the index segments of the caller's open snapshot, timing each into {@code timer}. */
+    static LanceIndexMetadata read(Dataset dataset, LanceMetadataMetrics.Timer timer) {
+        return read(dataset::getLanceSchema, () -> LanceDatasetIndexDiscovery.describeUserIndexes(dataset),
+                dataset.version(), timer);
+    }
+
+    /**
+     * {@link #read(Dataset, LanceMetadataMetrics.Timer)} over the two SDK reads it makes: the Lance schema, and the
+     * validated user indexes.
+     */
+    static LanceIndexMetadata read(Supplier<LanceSchema> lanceSchema, Supplier<List<IndexDescription>> userIndexes,
+            long version, LanceMetadataMetrics.Timer timer) {
+        Map<String, Integer> lanceFieldIds = timer.measure(Stage.FIELD_IDS,
+                () -> loadTopLevelFieldIds(lanceSchema, version));
         // Keep index validation even when the known schema conversion error disables field-ID mapping.
-        List<LanceIndexSegmentInfo> indexSegments = loadIndexSegments(dataset);
+        List<LanceIndexSegmentInfo> indexSegments = timer.measure(Stage.INDEXES,
+                () -> loadIndexSegments(userIndexes.get()));
         return lanceFieldIds == null
                 ? withUnavailableFieldIds(indexSegments)
                 : new LanceIndexMetadata(lanceFieldIds, indexSegments);
@@ -87,10 +107,10 @@ final class LanceIndexMetadata {
         return fieldId == null ? OptionalInt.empty() : OptionalInt.of(fieldId);
     }
 
-    private static Map<String, Integer> loadTopLevelFieldIds(Dataset dataset) {
+    private static Map<String, Integer> loadTopLevelFieldIds(Supplier<LanceSchema> lanceSchema, long version) {
         LanceSchema schema;
         try {
-            schema = dataset.getLanceSchema();
+            schema = lanceSchema.get();
         } catch (IllegalArgumentException e) {
             if (!"ArrowSchema conversion error".equals(e.getMessage())) {
                 throw e;
@@ -101,7 +121,7 @@ final class LanceIndexMetadata {
             // the SDK call: invalid ids and duplicate names below must remain errors.
             LOG.warn("Lance SDK schema conversion failed at dataset version {}; "
                     + "disabling FE scalar index segment planning for this snapshot: {}",
-                    dataset.version(), e.getMessage());
+                    version, e.getMessage());
             return null;
         }
         Map<String, Integer> result = new LinkedHashMap<>();
@@ -118,9 +138,10 @@ final class LanceIndexMetadata {
         return result;
     }
 
-    private static List<LanceIndexSegmentInfo> loadIndexSegments(Dataset dataset) {
+    private static List<LanceIndexSegmentInfo> loadIndexSegments(List<IndexDescription> userIndexes) {
         List<LanceIndexSegmentInfo> result = new ArrayList<>();
-        for (IndexDescription description : LanceDatasetIndexDiscovery.describeUserIndexes(dataset)) {
+        for (IndexDescription description : userIndexes) {
+            String metric = parseMetric(description.getDetailsJson());
             for (Index segment : description.getSegments()) {
                 if (segment.indexType() == null) {
                     continue;
@@ -135,9 +156,26 @@ final class LanceIndexMetadata {
                         })
                         .orElse(null);
                 result.add(new LanceIndexSegmentInfo(segment.uuid(), description.getName(),
-                        description.getFieldIds(), fragmentIds, segment.indexType()));
+                        description.getFieldIds(), fragmentIds, segment.indexType(), metric));
             }
         }
         return result;
+    }
+
+    /**
+     * The {@code metric_type} a vector index's details name, upper case; null when they name none. A vector
+     * search uses only the segments of an index built with the metric it asks for, so an index whose details
+     * are missing or malformed is not used for one; the details never stop an ordinary scan.
+     */
+    static String parseMetric(String detailsJson) {
+        if (detailsJson == null || detailsJson.isEmpty()) {
+            return null;
+        }
+        try {
+            JsonNode metric = JSON.readTree(detailsJson).get("metric_type");
+            return metric == null || !metric.isTextual() ? null : metric.asText().toUpperCase(Locale.ROOT);
+        } catch (IOException | RuntimeException e) {
+            return null;
+        }
     }
 }

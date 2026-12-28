@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.Http
 import org.apache.arrow.driver.jdbc.shaded.com.google.protobuf.Any
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.flight.FlightClient
 import org.apache.arrow.driver.jdbc.shaded.org.apache.arrow.flight.Location
@@ -43,11 +44,20 @@ suite("test_flight_cancel_cleanup", "arrow_flight_sql") {
         def info = client.execute(query, auth)
         def rows = 0
         info.endpoints.each { endpoint ->
-            FlightClient.builder(allocator, endpoint.locations[0]).build().withCloseable { beClient ->
-                beClient.getStream(endpoint.ticket, auth).withCloseable { stream ->
+            def readFrom = { FlightClient reader ->
+                reader.getStream(endpoint.ticket, auth).withCloseable { stream ->
                     while (stream.next()) {
                         rows += stream.root.rowCount
                     }
+                }
+            }
+            // An endpoint with no location (an FE-held result under arrow_flight_fe_result_empty_location) is
+            // redeemed on the client that issued the ticket, as the Flight SQL JDBC driver does.
+            if (endpoint.locations.isEmpty()) {
+                readFrom(feClient)
+            } else {
+                FlightClient.builder(allocator, endpoint.locations[0]).build().withCloseable { beClient ->
+                    readFrom(beClient)
                 }
             }
         }
@@ -105,7 +115,7 @@ suite("test_flight_cancel_cleanup", "arrow_flight_sql") {
                 remaining = []
                 backends.each { backend ->
                     ids.each { id ->
-                        def body = new URL("http://${backend.Host}:${backend.HttpPort}/api/query_pipeline_tasks/${id}")
+                        def body = new URL(Http.opsRequest("http://${backend.Host}:${backend.HttpPort}/api/query_pipeline_tasks/${id}").url)
                                 .getText(connectTimeout: 3000, readTimeout: 3000)
                         if (!body.contains("not found")) {
                             remaining.add("${id}: ${body}")

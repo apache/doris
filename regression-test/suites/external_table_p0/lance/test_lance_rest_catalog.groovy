@@ -25,10 +25,8 @@ suite("test_lance_rest_catalog", "p0,external") {
      *     -> FE pins the Lance dataset version and fragments
      *     -> BE lance-c reads the real dataset from MinIO
      *
-     * managed_versioning is false for all_types: the table's versions live in its own
-     * _versions/ directory. all_types_managed is the same dataset described with
-     * managed_versioning=true, which Doris refuses until it resolves versions through
-     * the namespace.
+     * managed_versioning is false here: the table's versions live in its own
+     * _versions/ directory. test_lance_rest_time_travel covers namespace-managed versions.
      */
     String enabled = context.config.otherConfigs.get("enableIcebergTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
@@ -144,11 +142,6 @@ suite("test_lance_rest_catalog", "p0,external") {
         notContains "PREDICATES:"
     }
     qt_rest_predicate_pushdown pushedQuery
-
-    test {
-        sql """SELECT count(*) FROM `${catalogName}`.`default`.`all_types_managed`"""
-        exception "has its versions managed by the namespace (managed_versioning), which is not supported yet"
-    }
 
     String showCreate = sql("""SHOW CREATE CATALOG `${catalogName}`""")[0][1].toString()
     assertFalse(showCreate.contains(bearerToken))

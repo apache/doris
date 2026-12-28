@@ -22,10 +22,11 @@ suite("test_mc_limit_split_optimization", "p2,external,maxcompute,external_remot
         return
     }
 
-    String ak = context.config.otherConfigs.get("ak")
-    String sk = context.config.otherConfigs.get("sk")
+    String endpoint = requireConf("mcEndpoint")
+    String ak = requireConf("mcAccessKey")
+    String sk = requireConf("mcSecretKey")
     String mc_catalog_name = "test_mc_limit_split_opt"
-    String defaultProject = "mc_doris_test_write"
+    String defaultProject = requireConf("mcWriteProject")
     // String defaultProject = "doris_test_schema"
 
     sql """drop catalog if exists ${mc_catalog_name}"""
@@ -35,8 +36,8 @@ suite("test_mc_limit_split_optimization", "p2,external,maxcompute,external_remot
         "mc.default.project" = "${defaultProject}",
         "mc.access_key" = "${ak}",
         "mc.secret_key" = "${sk}",
-        "mc.endpoint" = "http://service.cn-beijing-vpc.maxcompute.aliyun-inc.com/api",
-        "mc.quota" = "pay-as-you-go",
+        "mc.endpoint" = "${endpoint}",
+        "mc.quota" = "${requireConf("mcStorageQuota")}",
         "mc.enable.namespace.schema" = "true"
     );
     """

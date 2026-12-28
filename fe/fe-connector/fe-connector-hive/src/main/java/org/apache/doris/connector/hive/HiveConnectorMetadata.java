@@ -30,7 +30,9 @@ import org.apache.doris.connector.hms.HmsPartitionBatchStats;
 import org.apache.doris.connector.hms.HmsPartitionFilterSaturatedException;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
+import org.apache.doris.connector.hms.HmsTableInfo.RelationKind;
 import org.apache.doris.connector.hms.HmsTypeMapping;
+import org.apache.doris.connector.hms.HmsViewText;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -46,7 +48,9 @@ import org.apache.doris.connector.spi.ConnectorTableNotFoundException;
 import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.connector.spi.ConnectorTableStatistics;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorBucketSpec;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
@@ -74,25 +78,25 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
+import org.apache.doris.connector.spi.search.ConnectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchOps;
+import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.thrift.THiveTable;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
 
-import com.google.gson.Gson;
-import com.google.gson.JsonObject;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.math.BigDecimal;
-import java.nio.charset.StandardCharsets;
 import java.time.DateTimeException;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.Base64;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.HashMap;
@@ -108,7 +112,6 @@ import java.util.Set;
 import java.util.TreeMap;
 import java.util.function.BooleanSupplier;
 import java.util.function.Function;
-import java.util.function.Supplier;
 import java.util.function.ToLongBiFunction;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -121,13 +124,13 @@ import java.util.stream.Collectors;
  * <ul>
  *   <li>List databases and tables</li>
  *   <li>Get table schema (columns + partition keys)</li>
- *   <li>Table format detection (HIVE/HUDI/ICEBERG)</li>
+ *   <li>Table format detection (HIVE/HUDI/ICEBERG/PAIMON)</li>
  *   <li>Partition name listing</li>
  *   <li>Column handle resolution for scan planning</li>
  *   <li>Partition pruning via {@code applyFilter}</li>
  * </ul>
  */
-public class HiveConnectorMetadata implements ConnectorMetadata {
+public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearchOps {
 
     private static final Logger LOG = LogManager.getLogger(HiveConnectorMetadata.class);
     static final String TABLE_INFO_NAMESPACE = "hms.table-info";
@@ -211,14 +214,6 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     // a Hive view carries tableType VIRTUAL_VIEW.
     private static final String VIRTUAL_VIEW_TABLE_TYPE = "VIRTUAL_VIEW";
 
-    // Presto/Trino view markers, replicating legacy HMSExternalTable.getViewText / parseTrinoViewDefinition. A
-    // Presto/Trino-authored hive view stores the bare sentinel as its expanded text (skipped) and the real
-    // definition as base64-encoded JSON inside the original text ("/* Presto View: <base64> */").
-    private static final String PRESTO_VIEW_EXPANDED_SENTINEL = "/* Presto View */";
-    private static final String PRESTO_VIEW_PREFIX = "/* Presto View: ";
-    private static final String PRESTO_VIEW_SUFFIX = " */";
-    private static final String PRESTO_VIEW_ORIGINAL_SQL_KEY = "originalSql";
-
     // Placeholder SQL dialect for a hive view. fe-core never reads ConnectorViewDefinition.getDialect() (the
     // view body is converted by the session dialect in BindRelation.parseAndAnalyzeExternalView), but the DTO
     // requires a non-null value; legacy getSqlDialect was likewise never consumed by the query path.
@@ -242,49 +237,17 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     // Upper bound on partitions listed from HMS for the file-list estimate, matching HiveScanPlanProvider.
     private static final int MAX_PARTITIONS_FOR_STATS = 100000;
 
-    // A Supplier installed by the 3-arg constructor when no iceberg sibling is available (hive-only
-    // construction, e.g. unit tests exercising only hive-handle paths). It is invoked only when a NON-hive
-    // handle is delegated — which such a construction never does — so it fails loud instead of NPEing.
-    private static final Supplier<Connector> NO_ICEBERG_SIBLING = () -> {
-        throw new DorisConnectorException("no iceberg sibling connector configured for this hive metadata");
-    };
-
-    // The hudi analog of NO_ICEBERG_SIBLING installed by the 3-arg constructor (hive-only construction). Invoked
-    // only when a HUDI table is diverted BY TYPE — which such a construction never triggers — so it fails loud
-    // instead of NPEing.
-    private static final Supplier<Connector> NO_HUDI_SIBLING = () -> {
-        throw new DorisConnectorException("no hudi sibling connector configured for this hive metadata");
-    };
-
-    // The by-handle owner resolver installed by the 3-arg constructor (hive-only construction). Invoked only when
-    // a NON-hive handle reaches a per-handle guard-and-forward site — which such a construction never does — so it
-    // fails loud instead of NPEing.
-    private static final Function<ConnectorTableHandle, SiblingOwner> NO_SIBLING_OWNER = handle -> {
-        throw new DorisConnectorException("no sibling connector configured for this hive metadata");
-    };
-
     private final HmsClient hmsClient;
+    // iceberg.view.dialect-mode=true: classify HMS objects by their markers and read Iceberg views through the
+    // Iceberg sibling. Off keeps the original rule, under which any object carrying view text is a Hive view.
+    private final boolean viewDialectMode;
     // Carries the fe-core-injected environment (getEnvironment()) with the FE-global CREATE TABLE defaults
     // (hive_default_file_format / enable_create_hive_bucket_table / doris_version) that the plugin cannot
     // read from FE Config. The default getEnvironment() is an empty map, so direct-construction tests that
     // pass a bare context degrade to the hard-coded fallbacks in createTable.
     private final ConnectorContext context;
-    // Supplies the embedded iceberg SIBLING connector BY TYPE, for the getTableHandle ICEBERG divert only (an
-    // iceberg-detected table has no handle yet to route by, so the sibling is force-built and asked directly).
-    // Lazy: HiveConnector.getOrCreateIcebergSibling builds it only on first use, so a pure-hive query never
-    // triggers it. Used ONLY through the parent-first Connector / ConnectorMetadata interfaces — its concrete
-    // iceberg types are never cast here (cross-loader CCE).
-    private final Supplier<Connector> icebergSiblingSupplier;
-    // The hudi analog of icebergSiblingSupplier: supplies the embedded hudi SIBLING connector BY TYPE, for the
-    // getTableHandle HUDI divert only (a hudi-detected table has no handle yet to route by). Lazy via
-    // HiveConnector.getOrCreateHudiSibling; used ONLY through the parent-first Connector / ConnectorMetadata
-    // interfaces — its concrete hudi types are never cast here (cross-loader CCE).
-    private final Supplier<Connector> hudiSiblingSupplier;
-    // Resolves the embedded sibling connector that OWNS a foreign (non-hive) table handle, for the per-handle
-    // guard-and-forward methods below. Backed by HiveConnector.resolveSiblingOwner (a 3-way ownsHandle dispatch
-    // over the ALREADY-BUILT iceberg / hudi siblings). Used ONLY through the parent-first Connector /
-    // ConnectorMetadata interfaces — the owning sibling's concrete types are never cast here (cross-loader CCE).
-    private final Function<ConnectorTableHandle, SiblingOwner> siblingOwnerResolver;
+    private final Function<HiveTableType, SiblingConnector> siblingFactory;
+    private final Function<ConnectorTableHandle, SiblingConnector> siblingOwnerResolver;
     // Connector-owned directory-listing cache, shared with the scan provider so estimateDataSizeByListingFiles
     // (the periodic ExternalRowCountCache refresh source) reads complete listings warmed by scans. Injected
     // by HiveConnector.newMetadata as the SAME instance; the convenience constructors below build a private
@@ -303,111 +266,40 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache;
 
     public HiveConnectorMetadata(HmsClient hmsClient, HiveCatalogProperties properties, ConnectorContext context) {
-        this(hmsClient, properties, context, NO_ICEBERG_SIBLING, NO_HUDI_SIBLING, NO_SIBLING_OWNER);
+        this(hmsClient, properties, context, type -> {
+            throw new DorisConnectorException("no " + type.connectorType() + " sibling configured");
+        }, handle -> {
+            throw new DorisConnectorException("no sibling connector configured for this hive metadata");
+        });
     }
 
-    public HiveConnectorMetadata(HmsClient hmsClient, HiveCatalogProperties properties, ConnectorContext context,
-            Supplier<Connector> icebergSiblingSupplier,
-            Supplier<Connector> hudiSiblingSupplier,
-            Function<ConnectorTableHandle, SiblingOwner> siblingOwnerResolver) {
-        this(hmsClient, properties, context, icebergSiblingSupplier, hudiSiblingSupplier, siblingOwnerResolver,
-                new HiveFileListingCache(properties));
+    HiveConnectorMetadata(HmsClient hmsClient, HiveCatalogProperties properties, ConnectorContext context,
+            Function<HiveTableType, SiblingConnector> siblingFactory,
+            Function<ConnectorTableHandle, SiblingConnector> siblingOwnerResolver) {
+        this(hmsClient, properties, context, siblingFactory, siblingOwnerResolver,
+                new HiveFileListingCache(properties), null);
     }
 
-    /** Convenience ctor without the PERF-06 derived partition-view cache (null -> listPartitions always live). */
-    public HiveConnectorMetadata(HmsClient hmsClient, HiveCatalogProperties properties, ConnectorContext context,
-            Supplier<Connector> icebergSiblingSupplier,
-            Supplier<Connector> hudiSiblingSupplier,
-            Function<ConnectorTableHandle, SiblingOwner> siblingOwnerResolver,
-            HiveFileListingCache fileListingCache) {
-        this(hmsClient, properties, context, icebergSiblingSupplier, hudiSiblingSupplier, siblingOwnerResolver,
-                fileListingCache, null);
-    }
-
-    /**
-     * Full ctor used by {@link HiveConnector#newMetadata}, adding the PERF-06 derived partition-view cache
-     * (cache A): {@code partitionViewCache} memoizes {@link #listPartitions}'s built
-     * {@code List<ConnectorPartitionInfo>}, keyed by {@code (db, table, -1, -1)}. {@code null} for the
-     * convenience/test ctors (no cross-query derived layer -&gt; compute directly every call).
-     */
-    public HiveConnectorMetadata(HmsClient hmsClient, HiveCatalogProperties properties, ConnectorContext context,
-            Supplier<Connector> icebergSiblingSupplier,
-            Supplier<Connector> hudiSiblingSupplier,
-            Function<ConnectorTableHandle, SiblingOwner> siblingOwnerResolver,
+    HiveConnectorMetadata(HmsClient hmsClient, HiveCatalogProperties properties, ConnectorContext context,
+            Function<HiveTableType, SiblingConnector> siblingFactory,
+            Function<ConnectorTableHandle, SiblingConnector> siblingOwnerResolver,
             HiveFileListingCache fileListingCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache) {
         this.hmsClient = hmsClient;
+        this.viewDialectMode = properties.viewDialectModeEnabled();
         this.context = context;
-        this.icebergSiblingSupplier = icebergSiblingSupplier;
-        this.hudiSiblingSupplier = hudiSiblingSupplier;
+        this.siblingFactory = siblingFactory;
         this.siblingOwnerResolver = siblingOwnerResolver;
         this.fileListingCache = fileListingCache;
         this.partitionViewCache = partitionViewCache;
     }
 
-    /**
-     * Obtains the sibling's {@link ConnectorMetadata} through the per-statement funnel: within one statement, the
-     * first forward for a given owner runs {@code owner.getMetadata(session)} and every later forward (read / scan
-     * / DDL / MVCC / the per-handle {@code beginTransaction} open) reuses that ONE memoized instance — mirroring
-     * fe-core's own {@code PluginDrivenMetadata} funnel for a plain connector (the sibling's heavy catalog/caches
-     * live on the single memoized sibling CONNECTOR regardless of this). The key is
-     * {@code "metadata:" + catalogId + ":" + ownerLabel}: the three connectors of a heterogeneous gateway
-     * (hive + iceberg + hudi) share ONE catalogId, so the owner label keeps their metadata entries distinct — a
-     * plain catalogId key would collapse them onto one metadata and misroute. Under a
-     * {@link org.apache.doris.connector.spi.ConnectorStatementScope#NONE NONE} scope (offline / no statement) the
-     * factory runs on every call — byte-identical to the pre-funnel behavior. Only fe-connector-spi types are
-     * touched, so no fe-core dependency is introduced. The returned metadata and any handle it produces are used
-     * ONLY through the parent-first SPI interfaces and MUST NOT be cast (the sibling's concrete iceberg/hudi types
-     * would CCE across the loader split).
-     */
-    private ConnectorMetadata memoizedSiblingMetadata(ConnectorSession session, Connector owner, String ownerLabel) {
-        String key = "metadata:" + session.getCatalogId() + ":" + ownerLabel;
-        return session.getStatementScope().getOrCreateMetadata(key, () -> owner.getMetadata(session));
+    SiblingConnector siblingFor(HiveTableType type) {
+        return siblingFactory.apply(type);
     }
 
-    /**
-     * The embedded iceberg sibling's metadata resolved BY TYPE, for the getTableHandle ICEBERG divert only (an
-     * iceberg-detected table has no handle yet, so the sibling is force-built and asked directly). Routed through
-     * {@link #memoizedSiblingMetadata} under {@link SiblingOwner#ICEBERG_LABEL}, so the divert and the same
-     * statement's later per-handle forwards share ONE iceberg metadata instance. The returned metadata and any
-     * handle it produces are used ONLY through the parent-first SPI interfaces and MUST NOT be cast.
-     *
-     * <p>Package-private (not private) so HiveConnectorThreeWayRoutingTest can assert that
-     * {@link HiveConnector#getMetadata} wires the iceberg by-TYPE supplier to THIS arm (the two same-typed
-     * supplier args are otherwise transposable at that sole production wiring point).
-     */
-    ConnectorMetadata icebergSiblingMetadata(ConnectorSession session) {
-        return memoizedSiblingMetadata(session, icebergSiblingSupplier.get(), SiblingOwner.ICEBERG_LABEL);
-    }
-
-    /**
-     * The embedded hudi sibling's metadata resolved BY TYPE, for the getTableHandle HUDI divert only (a
-     * hudi-detected table has no handle yet, so the sibling is force-built and asked directly). Same lifecycle and
-     * casting contract as {@link #icebergSiblingMetadata}: routed through {@link #memoizedSiblingMetadata} under
-     * {@link SiblingOwner#HUDI_LABEL}, used ONLY through the parent-first SPI interfaces, and never cast.
-     *
-     * <p>Package-private (not private) so HiveConnectorThreeWayRoutingTest can assert that
-     * {@link HiveConnector#getMetadata} wires the hudi by-TYPE supplier to THIS arm (see
-     * {@link #icebergSiblingMetadata}).
-     */
-    ConnectorMetadata hudiSiblingMetadata(ConnectorSession session) {
-        return memoizedSiblingMetadata(session, hudiSiblingSupplier.get(), SiblingOwner.HUDI_LABEL);
-    }
-
-    /**
-     * The OWNING sibling's metadata for a foreign (non-hive) table handle, resolved BY HANDLE (3-way ownsHandle
-     * dispatch over the already-built iceberg / hudi siblings — see HiveConnector.resolveSiblingOwnerLabeled).
-     * Every per-handle guard-and-forward method (and the per-handle {@code beginTransaction} open) routes through
-     * here, so a hudi handle reaches the hudi sibling and an iceberg handle the iceberg sibling. The resolver
-     * supplies the owner label from its matched arm, and {@link #memoizedSiblingMetadata} keys the funnel by it —
-     * so a statement's forwards for one owner share ONE metadata instance, and the by-HANDLE label matches the
-     * by-TYPE label above (same owner &rarr; same key &rarr; the getTableHandle divert and these forwards reuse
-     * one instance). The handle is used ONLY through the parent-first SPI interfaces and MUST NOT be cast
-     * (cross-loader CCE).
-     */
-    private ConnectorMetadata siblingMetadata(ConnectorSession session, ConnectorTableHandle handle) {
-        SiblingOwner owner = siblingOwnerResolver.apply(handle);
-        return memoizedSiblingMetadata(session, owner.connector(), owner.label());
+    private SiblingConnector ownerOf(ConnectorTableHandle handle) {
+        return siblingOwnerResolver.apply(handle);
     }
 
     // ========== ConnectorSchemaOps ==========
@@ -467,30 +359,24 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         if (tableInfo == null) {
             return Optional.empty();
         }
-        HiveTableType tableType = HiveTableFormatDetector.detect(tableInfo);
-        // Foreign-handle divert: an iceberg-on-HMS or hudi-on-HMS table registered in this HMS catalog is served by
-        // the embedded iceberg / hudi SIBLING connector, not by hive. Return the sibling's OWN table handle (the
-        // raw foreign iceberg/hudi handle) verbatim — NOT a HiveTableHandle stamped ICEBERG/HUDI — so the sibling's
-        // scan/metadata path, which unconditionally casts the handle to its concrete IcebergTableHandle /
-        // HudiTableHandle, succeeds. This is the pivot that activates the guard-and-forward overrides throughout
-        // this class: every gateway consumer discriminates by `instanceof HiveTableHandle` (the gateway's OWN
-        // hive-loader type) and forwards any non-hive handle to whichever sibling OWNS it (3-way ownsHandle
-        // dispatch); the foreign handle is NEVER cast here (its concrete type is invisible across the classloader
-        // split). Iceberg is checked before hudi, matching the detector's own precedence (a table carrying both
-        // resolves iceberg). Live since the hms flip: getTableHandle is the entry point for every read on a
-        // flipped hms catalog.
-        if (tableType == HiveTableType.ICEBERG) {
-            return icebergSiblingMetadata(session).getTableHandle(session, dbName, tableName);
+        RelationKind relationKind = relationKind(tableInfo);
+        if (relationKind == RelationKind.ICEBERG_VIEW) {
+            // Read through its Iceberg metadata, never scanned.
+            return Optional.empty();
         }
-        if (tableType == HiveTableType.HUDI) {
-            return hudiSiblingMetadata(session).getTableHandle(session, dbName, tableName);
+        HiveTableType tableType = viewDialectMode && relationKind != RelationKind.TABLE
+                ? HiveTableType.UNKNOWN : HiveTableFormatDetector.detect(tableInfo);
+        if (tableType.usesSibling()) {
+            SiblingConnector sibling = siblingFor(tableType);
+            return sibling.forward(session, metadata -> metadata.getTableHandle(session, dbName, tableName))
+                    .map(sibling::requireOwned);
         }
         // Fail-loud parity with legacy HMSExternalTable.supportedHiveTable(), which threw on a null or
         // unrecognized input format instead of silently degrading (the old detector returned UNKNOWN). A view
         // short-circuits: legacy returns true for a view before the format check — a view has no data files so
         // its (usually null) input format is irrelevant, and it is served through the view SPI, not the scan
         // path, so its handle keeps the UNKNOWN type (never scanned) rather than being rejected here.
-        if (tableType == HiveTableType.UNKNOWN && !isViewTable(tableInfo)) {
+        if (tableType == HiveTableType.UNKNOWN && relationKind == RelationKind.TABLE) {
             String inputFormat = tableInfo.getInputFormat();
             throw new DorisConnectorException(inputFormat == null
                     ? "remote table's storage input format is null"
@@ -521,6 +407,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
                 .sdParameters(tableInfo.getSdParameters())
                 .tableParameters(tableInfo.getParameters())
                 .firstColumnIsString(firstColumnIsString(tableInfo))
+                .avroStringCoercionColumns(HiveAvroSchemaPolicy.stringCoercionColumns(tableInfo.getColumns()))
                 .build();
         return Optional.of(handle);
     }
@@ -529,7 +416,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
      * Renders native hive {@code SHOW CREATE TABLE} DDL from a FRESH metastore read (see
      * {@link HiveShowCreateTableRenderer}). Fetches via {@link HmsClient#getTableFresh} — SHOW CREATE must show
      * the latest schema even while {@code DESC}, served from the schema cache, is stale (the {@code use_meta_cache}
-     * freshness contract). A delegated iceberg/hudi-on-HMS table routes through THIS hive gateway metadata
+     * freshness contract). A delegated sibling table routes through THIS hive gateway metadata
      * ({@code getTableHandle} returns the sibling's foreign handle), so guard exactly like {@link #getTableSchema}:
      * a non-{@link HiveTableHandle} is not a plain-hive base table — return empty to defer to the engine
      * ({@code Env.getDdlStmt}), keeping delegated-table SHOW CREATE at today's behavior.
@@ -549,16 +436,6 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public ConnectorTableSchema getTableSchema(
             ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            // An iceberg/hudi-on-HMS table's schema is built by the embedded sibling connector, but fe-core's
-            // PluginDrivenExternalTable.hasCapability only ever reads the CATALOG connector (this HIVE
-            // connector), never the sibling — so a per-table capability the sibling declares connector-wide
-            // (auto-analyze / Top-N lazy / nested-column prune / storage predicate pruning) would be lost for
-            // the embedded table. Reflect the
-            // SIBLING_INHERITABLE_CAPABILITIES subset of the owning sibling's connector-wide set onto the
-            // delegated schema as a per-table marker so it survives delegation (mirrors Trino table-redirection,
-            // where the redirected-to connector's capabilities govern the table). Only the subset fe-core
-            // actually resolves per-table is reflected; a catalog-wide capability (view / show-create / mvcc)
-            // would be discarded by the reader, so emitting it would only record an unhonoured intent.
             return delegatedTableSchema(session, handle, sibling -> sibling.getTableSchema(session, handle));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
@@ -629,16 +506,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
                 perTableCapabilities, writeMetadata.getIdentity());
     }
 
-    /**
-     * The capabilities a delegated (iceberg/hudi-on-HMS) table INHERITS from its owning sibling connector —
-     * exactly the set fe-core resolves per-table ({@code PluginDrivenExternalTable.hasCapability}). Every
-     * other capability is resolved catalog-wide, so reflecting it would record an intent the engine never
-     * honours. Listing the subset here (rather than reflecting whatever the sibling happens to declare) is what
-     * keeps a delegated table's behaviour independent of the sibling's declaration: an iceberg-on-HMS table's
-     * SHOW CREATE TABLE / view / metadata-preload behaviour cannot start differing from a plain-hive table's
-     * without an edit to this constant. Listed by capability rather than by "what iceberg declares today" so a
-     * sibling later declaring sampled analyze inherits it exactly like the others.
-     */
+    /** Only capabilities resolved per table are safe to inherit in a mixed catalog. */
     private static final Set<ConnectorCapability> SIBLING_INHERITABLE_CAPABILITIES = Collections.unmodifiableSet(
             EnumSet.of(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE,
                     ConnectorCapability.SUPPORTS_SAMPLE_ANALYZE,
@@ -647,62 +515,62 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
                     ConnectorCapability.SUPPORTS_FIELD_ID_ACCESS_PATH,
                     ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING,
                     ConnectorCapability.SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE,
-                    ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS));
+                    ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS,
+                    ConnectorCapability.SUPPORTS_PARTITION_STATS,
+                    ConnectorCapability.SUPPORTS_SCAN_PARAM_OPTIONS));
 
-    /**
-     * A delegated (iceberg/hudi-on-HMS) table's schema as {@code buildSchema} asks its owning sibling for it,
-     * with the capabilities the table inherits from that sibling reflected onto it
-     * ({@link #reflectSiblingCapabilities}). Both {@code getTableSchema} overloads go through here because
-     * fe-core reads a table's per-table capabilities from whichever of the two schemas the statement uses: a
-     * statement that pins the table (explicit time travel, and every read of an iceberg table, whose
-     * latest-snapshot pin retains its schema) uses the snapshot overload's, so the two must carry the same
-     * capabilities. The owner is resolved ONCE (getMetadata is not free) and reused for the schema build and the
-     * capability read.
-     */
+    /** Latest and pinned schemas must inherit the same capabilities from the same owner. */
     private ConnectorTableSchema delegatedTableSchema(ConnectorSession session, ConnectorTableHandle handle,
             Function<ConnectorMetadata, ConnectorTableSchema> buildSchema) {
-        SiblingOwner owner = siblingOwnerResolver.apply(handle);
-        ConnectorTableSchema siblingSchema = buildSchema.apply(
-                memoizedSiblingMetadata(session, owner.connector(), owner.label()));
-        return reflectSiblingCapabilities(owner.connector(), siblingSchema);
+        SiblingConnector sibling = ownerOf(handle);
+        ConnectorTableSchema schema = sibling.forward(session, buildSchema);
+        return sibling.call(owner -> reflectSiblingCapabilities(owner, schema, sibling.type()));
     }
 
-    /**
-     * Reflects the {@link #SIBLING_INHERITABLE_CAPABILITIES} subset of the owning sibling connector's
-     * connector-wide capability set onto a delegated (iceberg/hudi-on-HMS) table's schema as per-table
-     * capabilities, merged with whatever the sibling already declared for that table. fe-core's
-     * {@code PluginDrivenExternalTable.hasCapability} resolves a table-scoped capability from the CATALOG
-     * (hive) connector-wide set OR the table's own set, and NEVER consults the sibling connector directly, so
-     * without this reflection an iceberg-on-HMS table would silently lose every such capability the iceberg
-     * sibling declares connector-wide (auto-analyze / Top-N lazy / nested-column prune / storage predicate
-     * pruning / nested column DDL / write-only defaults).
-     * Returns the sibling schema unchanged when nothing is inherited and the sibling declared nothing itself
-     * (e.g. a hudi sibling, which declares no capabilities at all).
-     */
-    private ConnectorTableSchema reflectSiblingCapabilities(Connector owner, ConnectorTableSchema siblingSchema) {
+    private ConnectorTableSchema reflectSiblingCapabilities(Connector owner, ConnectorTableSchema siblingSchema,
+            String type) {
         Set<ConnectorCapability> inherited = EnumSet.noneOf(ConnectorCapability.class);
-        for (ConnectorCapability cap : owner.getCapabilities()) {
+        Set<ConnectorCapability> capabilities = owner.getCapabilities();
+        for (ConnectorCapability cap : capabilities) {
             if (SIBLING_INHERITABLE_CAPABILITIES.contains(cap)) {
                 inherited.add(cap);
             }
         }
-        if (inherited.isEmpty()) {
-            return siblingSchema;
+        // Only a sibling that can also be explicitly created here can supply the full CREATE DDL.
+        // Use the plugin declaration, never an HMS property, to authorize rendering its options.
+        if (HiveConnectorProvider.DELEGATED_ENGINES.contains(type)
+                && capabilities.contains(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL)) {
+            inherited.add(ConnectorCapability.SUPPORTS_SHOW_CREATE_DDL);
         }
         inherited.addAll(siblingSchema.getTableCapabilities());
+        // Every sibling's table carries its owner's schema-cache policy, whether or not the engine can be created
+        // here: its table cache settings (e.g. meta.cache.iceberg.table.*) then govern the cached schema of its
+        // tables as in its own catalog, while unrelated Hive tables keep the catalog's schema TTL.
         // Delegation may enrich capabilities, but it must preserve the sibling generation bound with the schema.
         return new ConnectorTableSchema(siblingSchema.getTableName(), siblingSchema.getColumns(),
                 siblingSchema.getTableFormatType(), siblingSchema.getProperties(), inherited,
-                siblingSchema.getWriteMetadataIdentity());
+                siblingSchema.getWriteMetadataIdentity(),
+                new ConnectorTableSchema.Delegation(type, owner.schemaCacheTtlSecondOverride()));
     }
 
     // ========== ConnectorTableOps: Column Handles ==========
 
     @Override
+    public Map<String, ConnectorColumnHandle> getColumnHandles(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorMvccSnapshot snapshot) {
+        if (!(handle instanceof HiveTableHandle)) {
+            // A Hudi historical UUID must retain its pinned type through the HMS gateway, or reader
+            // admission can mistake the latest plain-text column for the historical UUID payload.
+            return ownerOf(handle).forward(session, metadata -> metadata.getColumnHandles(session, handle, snapshot));
+        }
+        return getColumnHandles(session, handle);
+    }
+
+    @Override
     public Map<String, ConnectorColumnHandle> getColumnHandles(
             ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).getColumnHandles(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.getColumnHandles(session, handle));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
         HmsTableInfo tableInfo = hmsClient.getTable(
@@ -746,73 +614,123 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         return desc;
     }
 
-    // ========== ConnectorTableOps: Views ==========
+    // ========== ConnectorViewOps ==========
 
     /**
-     * Whether {@code dbName.viewName} is a hive VIEW, a connector-side port of legacy
-     * {@code HMSExternalTable.isView}: the authoritative signal is the PRESENCE OF VIEW TEXT
-     * ({@code viewOriginalText} or {@code viewExpandedText} set), not the {@code tableType} — a hive view
-     * always carries view text and a base table never does. Consumed by {@code PluginDrivenExternalTable}
-     * to resolve {@code isView()} (only when the connector declares {@link ConnectorCapability#SUPPORTS_VIEW})
-     * and by {@code PluginDrivenExternalCatalog.dropTable} to route a DROP onto {@link #dropView}; returning
-     * {@code false} for a base table is exactly what keeps a normal DROP TABLE on the table-handle path. This
-     * uses the same single {@code getTable} the caller path needs and does NOT wrap in an auth context
-     * (ThriftHmsClient authenticates internally, unlike the iceberg connector). A missing table is not a view.
-     *
-     * <p>Distinct from the {@code tableType}-based {@link #isView(HmsTableInfo)} the Top-N gate uses: that gate
-     * only excludes views from an optimization (a tableType proxy is adequate there and its unit test relies on
-     * it), whereas this view signal must be the legacy-exact text predicate so {@link #getViewDefinition} is
-     * only reached when the text needed to build the view SQL exists.
+     * Whether {@code dbName.viewName} is a view. Without {@code iceberg.view.dialect-mode} this is the original
+     * port of legacy {@code HMSExternalTable.isView}: an object carrying view text is a view, and any metastore
+     * failure, including a missing object, answers {@code false}. In dialect mode the HMS markers classify the
+     * object, an Iceberg view counts as a view with or without a copy of its SQL, and only a missing object
+     * answers {@code false}; other failures propagate and fail the statement instead of answering {@code false}.
      */
     @Override
     public boolean viewExists(ConnectorSession session, String dbName, String viewName) {
+        if (!viewDialectMode) {
+            try {
+                return relationKind(hmsClient.getTable(dbName, viewName)) != RelationKind.TABLE;
+            } catch (HmsClientException e) {
+                LOG.debug("View existence check: '{}.{}' not found: {}", dbName, viewName, e.getMessage());
+                return false;
+            }
+        }
         try {
-            return isViewTable(hmsClient.getTable(dbName, viewName));
+            return loadViewRelation(session, dbName, viewName).getRelationKind() != RelationKind.TABLE;
         } catch (HmsClientException e) {
-            LOG.debug("View existence check: '{}.{}' not found: {}", dbName, viewName, e.getMessage());
-            return false;
+            if (ExceptionUtils.indexOfType(e, ConnectorTableNotFoundException.class) >= 0) {
+                return false;
+            }
+            throw e;
         }
     }
 
     /**
-     * Loads the stored definition of a hive view, a connector-side port of legacy
-     * {@code HMSExternalTable.getViewText} plus the view-column half of {@code initHiveSchema}. ONE
-     * {@code hmsClient.getTable} supplies both the SQL body (via {@link #resolveViewText}) and the view's
-     * columns — a hive view exposes ordinary columns from its StorageDescriptor, built exactly like a base
-     * table's data columns. fe-core ({@code PluginDrivenExternalTable.initSchema}) takes a view's columns
-     * SOLELY from here (it never calls {@code getTableSchema} for a view), so the column list is non-empty for
-     * a real view. The {@code dialect} is a required-non-null placeholder fe-core never reads. Callers gate on
-     * {@link #viewExists}, so the view text is present; a defensive fail-loud guards the pathological
-     * empty-text case rather than letting the DTO constructor NPE.
+     * Loads a view's stored definition. Without dialect mode every view is read as a Hive view: its SQL is the
+     * view text in the metastore (for an Iceberg view, the copy Iceberg keeps there) and its columns are the
+     * metastore columns, a port of legacy {@code HMSExternalTable.getViewText} plus the view half of
+     * {@code initHiveSchema}. In dialect mode an Iceberg view is read through the Iceberg sibling instead.
      */
     @Override
     public ConnectorViewDefinition getViewDefinition(ConnectorSession session, String dbName, String viewName) {
-        HmsTableInfo tableInfo = hmsClient.getTable(dbName, viewName);
-        String sql = resolveViewText(tableInfo);
-        if (sql == null) {
-            throw new DorisConnectorException(
-                    "Hive view " + dbName + "." + viewName + " has no view definition text");
+        if (!viewDialectMode) {
+            return readHiveViewDefinition(hmsClient.getTable(dbName, viewName));
         }
-        List<ConnectorColumn> columns = buildColumns(tableInfo);
-        return new ConnectorViewDefinition(sql, HIVE_VIEW_DIALECT, columns);
+        HmsTableInfo relation = loadViewRelation(session, dbName, viewName);
+        return switch (relation.getRelationKind()) {
+            case ICEBERG_VIEW -> withIcebergViewMetadata(session,
+                    metadata -> metadata.getViewDefinition(session, dbName, viewName));
+            case HIVE_VIEW -> readHiveViewDefinition(relation);
+            case TABLE -> throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+        };
+    }
+
+    @Override
+    public ConnectorViewMetadata getViewMetadata(ConnectorSession session, String dbName, String viewName) {
+        if (!viewDialectMode) {
+            return ConnectorMetadata.super.getViewMetadata(session, dbName, viewName);
+        }
+        HmsTableInfo relation = loadViewRelation(session, dbName, viewName);
+        return switch (relation.getRelationKind()) {
+            case ICEBERG_VIEW -> withIcebergViewMetadata(session,
+                    metadata -> metadata.getViewMetadata(session, dbName, viewName));
+            case HIVE_VIEW -> ConnectorViewMetadata.unversioned(ConnectorViewMetadata.Kind.HIVE_VIEW,
+                    dbName, viewName, readHiveViewDefinition(relation));
+            case TABLE -> throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+        };
     }
 
     /**
-     * Drops a hive view, a connector-side port of the way legacy {@code HiveMetadataOps.dropTableImpl} dropped a
-     * view: hive has no separate drop-view, a view is deleted through the same metastore {@code dropTable}. This
-     * is reached only via {@code PluginDrivenExternalCatalog.dropTable} after {@link #viewExists} confirmed the
-     * target is a view; a view is never transactional, so the transactional-table guard the table drop applies
-     * is unnecessary here. Failures are normalized into a {@link DorisConnectorException} (not a bare
-     * RuntimeException) so {@code PluginDrivenExternalCatalog.dropTable} rewraps them as a {@code DdlException}.
+     * Drops a view. Without dialect mode a view, Iceberg views included, is deleted the way legacy
+     * {@code HiveMetadataOps.dropTableImpl} did: one metastore {@code dropTable}, which leaves an Iceberg view's
+     * metadata files in storage. In dialect mode an Iceberg view is dropped through the Iceberg sibling, which also
+     * deletes its current metadata file. Failures become a {@link DorisConnectorException} so
+     * {@code PluginDrivenExternalCatalog.dropTable} rewraps them as a {@code DdlException}.
      */
     @Override
     public void dropView(ConnectorSession session, String dbName, String viewName) {
         try {
+            if (viewDialectMode) {
+                RelationKind kind = loadViewRelation(session, dbName, viewName).getRelationKind();
+                if (kind == RelationKind.ICEBERG_VIEW) {
+                    withIcebergViewMetadata(session, metadata -> {
+                        metadata.dropView(session, dbName, viewName);
+                        return null;
+                    });
+                    return;
+                }
+                if (kind != RelationKind.HIVE_VIEW) {
+                    throw new DorisConnectorException(dbName + "." + viewName + " is not a view");
+                }
+            }
             hmsClient.dropTable(dbName, viewName);
         } catch (HmsClientException e) {
             throw new DorisConnectorException("Failed to drop Hive view "
                     + dbName + "." + viewName + ": " + e.getMessage(), e);
         }
+    }
+
+    /**
+     * Classifies an HMS object for the view paths. In dialect mode the markers decide; without it the original
+     * rule applies, under which only view text marks a view and an Iceberg view with a SQL copy is a Hive view.
+     */
+    private RelationKind relationKind(HmsTableInfo tableInfo) {
+        if (viewDialectMode) {
+            return tableInfo.getRelationKind();
+        }
+        return tableInfo.getViewOriginalText() != null || tableInfo.getViewExpandedText() != null
+                ? RelationKind.HIVE_VIEW : RelationKind.TABLE;
+    }
+
+    private HmsTableInfo loadViewRelation(ConnectorSession session, String dbName, String viewName) {
+        return ConnectorStatementScopes.resolveInStatement(session, TABLE_INFO_NAMESPACE, dbName, viewName,
+                () -> hmsClient.getTable(dbName, viewName));
+    }
+
+    private ConnectorViewDefinition readHiveViewDefinition(HmsTableInfo relation) {
+        return HmsViewText.toViewDefinition(relation, HIVE_VIEW_DIALECT, buildColumns(relation));
+    }
+
+    private <T> T withIcebergViewMetadata(ConnectorSession session, Function<ConnectorMetadata, T> operation) {
+        return siblingFor(HiveTableType.ICEBERG).forward(session, operation);
     }
 
     /**
@@ -831,7 +749,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         } catch (HmsClientException e) {
             // The engine owns lookup cleanup and still degrades this display failure to an empty comment.
             Optional<ConnectorTableNotFoundException> missing =
-                    org.apache.commons.lang3.exception.ExceptionUtils.getThrowableList(e).stream()
+                    ExceptionUtils.getThrowableList(e).stream()
                             .filter(ConnectorTableNotFoundException.class::isInstance)
                             .map(ConnectorTableNotFoundException.class::cast).findFirst();
             if (missing.isPresent()) {
@@ -847,54 +765,6 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     // SHOW TABLES with a plain addAll (no dedup). Returning view names here would DOUBLE-list every hive view;
     // the SPI default (empty) keeps SHOW TABLES listing each view exactly once, matching legacy. This is the
     // opposite of iceberg, whose listTableNames subtracts views and whose listViewNames re-supplies them.
-
-    /**
-     * Whether the metastore table carries view text, the exact predicate of legacy
-     * {@code HMSExternalTable.isView} ({@code isSetViewOriginalText() || isSetViewExpandedText()}).
-     */
-    private static boolean isViewTable(HmsTableInfo tableInfo) {
-        return tableInfo.getViewOriginalText() != null || tableInfo.getViewExpandedText() != null;
-    }
-
-    /**
-     * Resolves a hive view's SQL body, a byte-faithful port of legacy {@code HMSExternalTable.getViewText}:
-     * prefer {@code viewExpandedText} unless it is empty or the bare {@code "/* Presto View *}{@code /"}
-     * sentinel, otherwise parse the base64 Presto/Trino definition out of {@code viewOriginalText}.
-     */
-    private static String resolveViewText(HmsTableInfo tableInfo) {
-        String expanded = tableInfo.getViewExpandedText();
-        if (expanded != null && !expanded.isEmpty() && !PRESTO_VIEW_EXPANDED_SENTINEL.equals(expanded)) {
-            return expanded;
-        }
-        return parseTrinoViewDefinition(tableInfo.getViewOriginalText());
-    }
-
-    /**
-     * Extracts the SQL out of a Presto/Trino view definition stored in {@code originalText}, a port of legacy
-     * {@code HMSExternalTable.parseTrinoViewDefinition}. The format is
-     * {@code "/* Presto View: <base64-json> *}{@code /"} where the JSON carries an {@code originalSql} field.
-     * Returns {@code originalText} unchanged when it is not a Presto view, and falls back to the raw
-     * {@code originalText} on ANY decode/parse failure (legacy parity).
-     */
-    private static String parseTrinoViewDefinition(String originalText) {
-        if (originalText == null || !originalText.contains(PRESTO_VIEW_PREFIX)) {
-            return originalText;
-        }
-        try {
-            String base64String = originalText.substring(
-                    originalText.indexOf(PRESTO_VIEW_PREFIX) + PRESTO_VIEW_PREFIX.length(),
-                    originalText.lastIndexOf(PRESTO_VIEW_SUFFIX)).trim();
-            byte[] decodedBytes = Base64.getDecoder().decode(base64String);
-            String decodedString = new String(decodedBytes, StandardCharsets.UTF_8);
-            JsonObject jsonObject = new Gson().fromJson(decodedString, JsonObject.class);
-            if (jsonObject.has(PRESTO_VIEW_ORIGINAL_SQL_KEY)) {
-                return jsonObject.get(PRESTO_VIEW_ORIGINAL_SQL_KEY).getAsString();
-            }
-        } catch (Exception e) {
-            LOG.warn("Decoding Presto view definition failed", e);
-        }
-        return originalText;
-    }
 
     // ========== ConnectorStatisticsOps ==========
 
@@ -922,7 +792,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public Optional<ConnectorTableStatistics> getTableStatistics(
             ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).getTableStatistics(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.getTableStatistics(session, handle));
         }
         Map<String, String> params = ((HiveTableHandle) handle).getTableParameters();
         if (params == null) {
@@ -968,7 +838,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public Optional<ConnectorColumnStatistics> getColumnStatistics(
             ConnectorSession session, ConnectorTableHandle handle, String columnName) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).getColumnStatistics(session, handle, columnName);
+            return ownerOf(handle).forward(session,
+                    metadata -> metadata.getColumnStatistics(session, handle, columnName));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
         if (hiveHandle.getTableType() != HiveTableType.HIVE) {
@@ -1019,7 +890,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public long estimateDataSizeByListingFiles(ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).estimateDataSizeByListingFiles(session, handle);
+            return ownerOf(handle).forward(session,
+                    metadata -> metadata.estimateDataSizeByListingFiles(session, handle));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
         if (hiveHandle.getTableType() != HiveTableType.HIVE) {
@@ -1041,7 +913,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     /**
      * Returns the raw byte length of every data file across ALL partitions (not sampled, not summed), a port of
      * legacy {@code HMSExternalTable.getChunkSizes} for {@code ANALYZE ... WITH SAMPLE}. Only plain-hive tables
-     * are listed (iceberg/hudi-on-HMS are served by their own connectors via the sibling divert; a view has no
+     * are listed (sibling are served by their own connectors via the sibling divert; a view has no
      * data files) — anything else returns empty. Lists EVERY partition (no {@link #STATS_PARTITION_SAMPLE_SIZE}
      * sampling, unlike {@link #estimateDataSizeByListingFiles}) because the fe-core sampler needs the individual
      * file sizes to seed-shuffle and cumulate. A listing error PROPAGATES here (unlike
@@ -1055,7 +927,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public List<Long> listFileSizes(ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).listFileSizes(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.listFileSizes(session, handle));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
         if (hiveHandle.getTableType() != HiveTableType.HIVE) {
@@ -1120,7 +992,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         } catch (RuntimeException e) {
             // Let the engine retire the stale lookup before degrading this estimate to UNKNOWN.
             Optional<ConnectorTableNotFoundException> missing =
-                    org.apache.commons.lang3.exception.ExceptionUtils.getThrowableList(e).stream()
+                    ExceptionUtils.getThrowableList(e).stream()
                             .filter(ConnectorTableNotFoundException.class::isInstance)
                             .map(ConnectorTableNotFoundException.class::cast).findFirst();
             if (missing.isPresent()) {
@@ -1196,7 +1068,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
             ConnectorFilterConstraint constraint) {
         if (!(handle instanceof HiveTableHandle)) {
             // Forward AND return the sibling's result UNMODIFIED (a rewrap would poison a downstream scan cast).
-            return siblingMetadata(session, handle).applyFilter(session, handle, constraint);
+            return ownerOf(handle).forward(session, metadata -> metadata.applyFilter(session, handle, constraint));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
         List<String> partKeyNames = hiveHandle.getPartitionKeyNames();
@@ -1232,7 +1104,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public List<String> listPartitionNames(ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).listPartitionNames(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.listPartitionNames(session, handle));
         }
         // SHOW PARTITIONS / partitions metadata TVF: FRESH listing (bypass cache), matching legacy's raw-client
         // read — else an externally-added partition stays invisible until TTL/REFRESH (test_hive_use_meta_cache_true).
@@ -1264,7 +1136,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public List<ConnectorPartitionInfo> listPartitions(ConnectorSession session,
             ConnectorTableHandle handle, Optional<ConnectorExpression> filter) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).listPartitions(session, handle, filter);
+            return ownerOf(handle).forward(session, metadata -> metadata.listPartitions(session, handle, filter));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
         if (hiveHandle.getPrunedPartitions() != null) {
@@ -1489,7 +1361,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
             // Diverts in lockstep with getTableFreshness/getPartitionFreshnessMillis: the pin's
             // isLastModifiedFreshness flag (false for an iceberg snapshot-id pin) gates whether fe-core consults
             // freshness at all, so half-diverting the pin would corrupt MVCC.
-            return siblingMetadata(session, handle).beginQuerySnapshot(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.beginQuerySnapshot(session, handle));
         }
         return Optional.of(ConnectorMvccSnapshot.builder().snapshotId(-1L).lastModifiedFreshness(true).build());
     }
@@ -1512,7 +1384,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public Optional<ConnectorTableFreshness> getTableFreshness(ConnectorSession session,
             ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).getTableFreshness(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.getTableFreshness(session, handle));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
         List<String> partKeyNames = hiveHandle.getPartitionKeyNames();
@@ -1554,7 +1426,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public OptionalLong getPartitionFreshnessMillis(ConnectorSession session, ConnectorTableHandle handle,
             String partitionName) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).getPartitionFreshnessMillis(session, handle, partitionName);
+            return ownerOf(handle).forward(session,
+                    metadata -> metadata.getPartitionFreshnessMillis(session, handle, partitionName));
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
         List<HmsPartitionInfo> partitions = hmsClient.getExistingPartitions(hiveHandle.getDbName(),
@@ -1569,8 +1442,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public Map<String, Long> getPartitionsFreshnessMillis(ConnectorSession session, ConnectorTableHandle handle,
             List<String> partitionNames) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle)
-                    .getPartitionsFreshnessMillis(session, handle, partitionNames);
+            return ownerOf(handle).forward(session,
+                    metadata -> metadata.getPartitionsFreshnessMillis(session, handle, partitionNames));
         }
         if (partitionNames.isEmpty()) {
             return Collections.emptyMap();
@@ -1601,13 +1474,66 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
         return Long.parseLong(parameters.get(TRANSIENT_LAST_DDL_TIME)) * 1000;
     }
 
-    // ========== Iceberg-on-HMS sibling delegation (forward-absent) ==========
-    // Handle-based methods hive does NOT implement (it uses the SPI default) but iceberg DOES. Without an
-    // override here a delegated iceberg-on-HMS table would get hive's SPI default — a SILENT wrong answer
-    // (empty MVCC/time-travel/sys-tables, or an unthreaded snapshot pin), not a fail-loud. Each forwards a
-    // foreign handle to the sibling and reproduces the SPI default for a real hive handle. The handle-out
-    // methods (apply* / getSysTableHandle) return the sibling's handle UNMODIFIED — a rewrap would poison a
-    // downstream scan cast.
+    // ========== Table-specific operations implemented by sibling connectors ==========
+
+    @Override
+    public boolean supportsCastPredicatePushdown(ConnectorSession session, ConnectorTableHandle handle) {
+        if (handle instanceof HiveTableHandle) {
+            return ConnectorMetadata.super.supportsCastPredicatePushdown(session, handle);
+        }
+        return ownerOf(handle).forward(session, metadata -> metadata.supportsCastPredicatePushdown(session, handle));
+    }
+
+    @Override
+    public boolean supportsColumnHandleSnapshotPin(ConnectorSession session, ConnectorTableHandle handle) {
+        if (handle instanceof HiveTableHandle) {
+            return ConnectorMetadata.super.supportsColumnHandleSnapshotPin(session, handle);
+        }
+        return ownerOf(handle).forward(session, metadata -> metadata.supportsColumnHandleSnapshotPin(session, handle));
+    }
+
+    @Override
+    public boolean usesStatementSnapshotForOptions(ConnectorSession session, ConnectorTableHandle handle,
+            Map<String, String> options) {
+        if (handle instanceof HiveTableHandle) {
+            return ConnectorMetadata.super.usesStatementSnapshotForOptions(session, handle, options);
+        }
+        return ownerOf(handle).forward(session,
+                metadata -> metadata.usesStatementSnapshotForOptions(session, handle, options));
+    }
+
+    @Override
+    public Optional<ConnectorTableStatistics> getTableStatistics(ConnectorSession session,
+            ConnectorTableHandle handle, ConnectorMvccSnapshot snapshot) {
+        if (handle instanceof HiveTableHandle) {
+            return getTableStatistics(session, handle);
+        }
+        return ownerOf(handle).forward(session, metadata -> metadata.getTableStatistics(session, handle, snapshot));
+    }
+
+    @Override
+    public ConnectorSearch prepareSearch(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorSearchRequest request) {
+        return withSearch(session, handle, ops -> ops.prepareSearch(session, handle, request));
+    }
+
+    @Override
+    public ConnectorSearch applyFilter(ConnectorSession session, ConnectorSearch search, ConnectorExpression filter) {
+        return withSearch(session, search.getScanHandle(), ops -> ops.applyFilter(session, search, filter));
+    }
+
+    private ConnectorSearch withSearch(ConnectorSession session, ConnectorTableHandle handle,
+            Function<ConnectorSearchOps, ConnectorSearch> operation) {
+        if (handle instanceof HiveTableHandle) {
+            throw new DorisConnectorException("Search is not supported for Hive tables");
+        }
+        return ownerOf(handle).forward(session, metadata -> {
+            if (!(metadata instanceof ConnectorSearchOps)) {
+                throw new DorisConnectorException("Search is not supported for this table");
+            }
+            return operation.apply((ConnectorSearchOps) metadata);
+        });
+    }
 
     @Override
     public ConnectorTableSchema getTableSchema(ConnectorSession session, ConnectorTableHandle handle,
@@ -1626,7 +1552,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public Optional<ConnectorMvccPartitionView> getMvccPartitionView(ConnectorSession session,
             ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).getMvccPartitionView(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.getMvccPartitionView(session, handle));
         }
         // Hive has no range-aware partition view; fe-core builds it from listPartitions (SPI default empty).
         return Optional.empty();
@@ -1636,7 +1562,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public Optional<ConnectorMvccSnapshot> resolveTimeTravel(ConnectorSession session,
             ConnectorTableHandle handle, ConnectorTimeTravelSpec spec) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).resolveTimeTravel(session, handle, spec);
+            return ownerOf(handle).forward(session, metadata -> metadata.resolveTimeTravel(session, handle, spec));
         }
         // Hive has no time travel (SPI default empty): an explicit spec on a hive table is unsupported upstream.
         return Optional.empty();
@@ -1646,10 +1572,21 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public ConnectorTableHandle applySnapshot(ConnectorSession session, ConnectorTableHandle handle,
             ConnectorMvccSnapshot snapshot) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).applySnapshot(session, handle, snapshot);
+            return ownerOf(handle).forward(session, metadata -> metadata.applySnapshot(session, handle, snapshot));
         }
         // Hive's empty pin carries no scan options; the SPI default returns the handle unchanged.
         return handle;
+    }
+
+    @Override
+    public ConnectorMvccSnapshot restorePartitionValuesSnapshot(ConnectorSession session,
+            ConnectorTableHandle handle, long snapshotId, long schemaId, String fingerprint) {
+        if (handle instanceof HiveTableHandle) {
+            return ConnectorMetadata.super.restorePartitionValuesSnapshot(
+                    session, handle, snapshotId, schemaId, fingerprint);
+        }
+        return ownerOf(handle).forward(session, metadata -> metadata.restorePartitionValuesSnapshot(
+                session, handle, snapshotId, schemaId, fingerprint));
     }
 
     @Override
@@ -1659,7 +1596,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
             // real partition set for a FOR TIME/VERSION AS OF query or an empty one, and only the sibling knows
             // whether its listPartitions reads the pin. Answering for it would report the gateway's own
             // snapshot-blindness and leave every time-travel query with partition=0/0.
-            return siblingMetadata(session, handle).listsPartitionsAtSnapshot(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.listsPartitionsAtSnapshot(session, handle));
         }
         // Hive has no time travel at all (resolveTimeTravel above returns empty), so nothing ever asks this of
         // a hive handle; false is the honest answer either way.
@@ -1673,7 +1610,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
             // Route a foreign (iceberg / hudi) handle to its owning sibling so a hudi-on-HMS @incr read gets
             // its row-level `_hoodie_commit_time` window filter. Without this the foreign handle would inherit
             // the empty SPI default -> no filter -> out-of-window rows leak (a SILENT correctness bug).
-            return siblingMetadata(session, handle).getSyntheticScanPredicates(session, handle, snapshot);
+            return ownerOf(handle).forward(session,
+                    metadata -> metadata.getSyntheticScanPredicates(session, handle, snapshot));
         }
         // Plain hive has no synthetic scan predicate (SPI default empty).
         return List.of();
@@ -1683,7 +1621,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public ConnectorTableHandle applyRewriteFileScope(ConnectorSession session, ConnectorTableHandle handle,
             Set<String> rawDataFilePaths) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).applyRewriteFileScope(session, handle, rawDataFilePaths);
+            return ownerOf(handle).forward(session,
+                    metadata -> metadata.applyRewriteFileScope(session, handle, rawDataFilePaths));
         }
         // Hive has no distributed rewrite scope; the SPI default returns the handle unchanged.
         return handle;
@@ -1693,7 +1632,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
             ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).applyTopnLazyMaterialization(session, handle);
+            return ownerOf(handle).forward(session,
+                    metadata -> metadata.applyTopnLazyMaterialization(session, handle));
         }
         // Hive scan metadata already spans all columns; the SPI default returns the handle unchanged.
         return handle;
@@ -1702,7 +1642,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public List<String> listSupportedSysTables(ConnectorSession session, ConnectorTableHandle baseTableHandle) {
         if (!(baseTableHandle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, baseTableHandle).listSupportedSysTables(session, baseTableHandle);
+            return ownerOf(baseTableHandle).forward(session,
+                    metadata -> metadata.listSupportedSysTables(session, baseTableHandle));
         }
         // Hive exposes the "partitions" system table (t$partitions), served by the generic partition_values
         // TVF (see isPartitionValuesSysTable). Exposed UNCONDITIONALLY (partitioned or not), mirroring legacy
@@ -1716,7 +1657,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
             ConnectorTableHandle baseTableHandle, String sysName) {
         if (!(baseTableHandle instanceof HiveTableHandle)) {
             // Return the sibling's sys-table handle UNMODIFIED (a rewrap would poison a downstream scan cast).
-            return siblingMetadata(session, baseTableHandle).getSysTableHandle(session, baseTableHandle, sysName);
+            return ownerOf(baseTableHandle).forward(session,
+                    metadata -> metadata.getSysTableHandle(session, baseTableHandle, sysName));
         }
         // Hive's "partitions" sys table is TVF-backed (isPartitionValuesSysTable), so the native handle path
         // never consults this — no hive sys-table handle to return.
@@ -1727,10 +1669,10 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public boolean isPartitionValuesSysTable(ConnectorSession session, ConnectorTableHandle baseTableHandle,
             String sysName) {
         if (!(baseTableHandle instanceof HiveTableHandle)) {
-            // A foreign (iceberg/hudi-on-HMS) handle's sys tables are NATIVE — delegate so fe-core wraps them
+            // A foreign (sibling) handle's sys tables are NATIVE — delegate so fe-core wraps them
             // native. Dropping this guard would misroute an iceberg-on-HMS t$partitions into the hive TVF.
-            return siblingMetadata(session, baseTableHandle).isPartitionValuesSysTable(session, baseTableHandle,
-                    sysName);
+            return ownerOf(baseTableHandle).forward(session,
+                    metadata -> metadata.isPartitionValuesSysTable(session, baseTableHandle, sysName));
         }
         // Plain hive's only sys table, "partitions", is served by the generic partition_values TVF.
         return "partitions".equals(sysName);
@@ -1815,6 +1757,10 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
      */
     @Override
     public void createTable(ConnectorSession session, ConnectorCreateTableRequest request) {
+        if (HiveTableType.PAIMON.connectorType().equalsIgnoreCase(request.getEngineName())) {
+            siblingFor(HiveTableType.PAIMON).execute(session, metadata -> metadata.createTable(session, request));
+            return;
+        }
         // Per-source create-time validation moved off fe-core CreateTableInfo.validate (NOT NULL columns and the
         // hive external partition rules). Runs at the top of createTable, before any remote mutation, mirroring
         // MaxComputeConnectorMetadata.createTable -> validateColumns.
@@ -2003,7 +1949,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void dropTable(ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).dropTable(session, handle);
+            ownerOf(handle).execute(session, metadata -> metadata.dropTable(session, handle));
             return;
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
@@ -2027,7 +1973,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void truncateTable(ConnectorSession session, ConnectorTableHandle handle, List<String> partitions) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).truncateTable(session, handle, partitions);
+            ownerOf(handle).execute(session, metadata -> metadata.truncateTable(session, handle, partitions));
             return;
         }
         HiveTableHandle hiveHandle = (HiveTableHandle) handle;
@@ -2049,7 +1995,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void renameTable(ConnectorSession session, ConnectorTableHandle handle, String newName) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).renameTable(session, handle, newName);
+            ownerOf(handle).execute(session, metadata -> metadata.renameTable(session, handle, newName));
             return;
         }
         // hive does not support ALTER TABLE RENAME (legacy HMSCachedClient has no rename).
@@ -2060,7 +2006,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void setTableProperties(ConnectorSession session, ConnectorTableHandle handle,
             Map<String, String> properties) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).setTableProperties(session, handle, properties);
+            ownerOf(handle).execute(session, metadata -> metadata.setTableProperties(session, handle, properties));
             return;
         }
         throw new DorisConnectorException("SET TABLE PROPERTIES not supported");
@@ -2070,7 +2016,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void addColumn(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumn column,
             ConnectorColumnPosition position) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).addColumn(session, handle, column, position);
+            ownerOf(handle).execute(session, metadata -> metadata.addColumn(session, handle, column, position));
             return;
         }
         throw new DorisConnectorException("ADD COLUMN not supported");
@@ -2079,7 +2025,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void addColumns(ConnectorSession session, ConnectorTableHandle handle, List<ConnectorColumn> columns) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).addColumns(session, handle, columns);
+            ownerOf(handle).execute(session, metadata -> metadata.addColumns(session, handle, columns));
             return;
         }
         throw new DorisConnectorException("ADD COLUMNS not supported");
@@ -2088,7 +2034,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void dropColumn(ConnectorSession session, ConnectorTableHandle handle, String columnName) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).dropColumn(session, handle, columnName);
+            ownerOf(handle).execute(session, metadata -> metadata.dropColumn(session, handle, columnName));
             return;
         }
         throw new DorisConnectorException("DROP COLUMN not supported");
@@ -2098,7 +2044,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void renameColumn(ConnectorSession session, ConnectorTableHandle handle, String oldName,
             String newName) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).renameColumn(session, handle, oldName, newName);
+            ownerOf(handle).execute(session, metadata -> metadata.renameColumn(session, handle, oldName, newName));
             return;
         }
         throw new DorisConnectorException("RENAME COLUMN not supported");
@@ -2108,7 +2054,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void modifyColumn(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumn column,
             ConnectorColumnPosition position) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).modifyColumn(session, handle, column, position);
+            ownerOf(handle).execute(session, metadata -> metadata.modifyColumn(session, handle, column, position));
             return;
         }
         throw new DorisConnectorException("MODIFY COLUMN not supported");
@@ -2117,7 +2063,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void reorderColumns(ConnectorSession session, ConnectorTableHandle handle, List<String> newOrder) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).reorderColumns(session, handle, newOrder);
+            ownerOf(handle).execute(session, metadata -> metadata.reorderColumns(session, handle, newOrder));
             return;
         }
         throw new DorisConnectorException("REORDER COLUMNS not supported");
@@ -2132,7 +2078,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void addNestedColumn(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumnPath path,
             ConnectorColumn column, ConnectorColumnPosition position) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).addNestedColumn(session, handle, path, column, position);
+            ownerOf(handle).execute(session,
+                    metadata -> metadata.addNestedColumn(session, handle, path, column, position));
             return;
         }
         throw new DorisConnectorException("nested ADD COLUMN not supported");
@@ -2141,7 +2088,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void dropNestedColumn(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumnPath path) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).dropNestedColumn(session, handle, path);
+            ownerOf(handle).execute(session, metadata -> metadata.dropNestedColumn(session, handle, path));
             return;
         }
         throw new DorisConnectorException("nested DROP COLUMN not supported");
@@ -2151,7 +2098,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void renameNestedColumn(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumnPath path,
             String newName) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).renameNestedColumn(session, handle, path, newName);
+            ownerOf(handle).execute(session, metadata -> metadata.renameNestedColumn(session, handle, path, newName));
             return;
         }
         throw new DorisConnectorException("nested RENAME COLUMN not supported");
@@ -2161,7 +2108,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void modifyNestedColumn(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumnPath path,
             ConnectorColumn column, ConnectorColumnPosition position) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).modifyNestedColumn(session, handle, path, column, position);
+            ownerOf(handle).execute(session,
+                    metadata -> metadata.modifyNestedColumn(session, handle, path, column, position));
             return;
         }
         throw new DorisConnectorException("nested MODIFY COLUMN not supported");
@@ -2171,7 +2119,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void modifyColumnComment(ConnectorSession session, ConnectorTableHandle handle, ConnectorColumnPath path,
             String comment) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).modifyColumnComment(session, handle, path, comment);
+            ownerOf(handle).execute(session, metadata -> metadata.modifyColumnComment(session, handle, path, comment));
             return;
         }
         throw new DorisConnectorException("MODIFY COLUMN COMMENT not supported");
@@ -2180,7 +2128,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void createOrReplaceBranch(ConnectorSession session, ConnectorTableHandle handle, BranchChange branch) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).createOrReplaceBranch(session, handle, branch);
+            ownerOf(handle).execute(session, metadata -> metadata.createOrReplaceBranch(session, handle, branch));
             return;
         }
         throw new DorisConnectorException("CREATE/REPLACE BRANCH not supported");
@@ -2189,7 +2137,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void createOrReplaceTag(ConnectorSession session, ConnectorTableHandle handle, TagChange tag) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).createOrReplaceTag(session, handle, tag);
+            ownerOf(handle).execute(session, metadata -> metadata.createOrReplaceTag(session, handle, tag));
             return;
         }
         throw new DorisConnectorException("CREATE/REPLACE TAG not supported");
@@ -2198,7 +2146,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void dropBranch(ConnectorSession session, ConnectorTableHandle handle, DropRefChange branch) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).dropBranch(session, handle, branch);
+            ownerOf(handle).execute(session, metadata -> metadata.dropBranch(session, handle, branch));
             return;
         }
         throw new DorisConnectorException("DROP BRANCH not supported");
@@ -2207,7 +2155,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void dropTag(ConnectorSession session, ConnectorTableHandle handle, DropRefChange tag) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).dropTag(session, handle, tag);
+            ownerOf(handle).execute(session, metadata -> metadata.dropTag(session, handle, tag));
             return;
         }
         throw new DorisConnectorException("DROP TAG not supported");
@@ -2217,7 +2165,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void addPartitionField(ConnectorSession session, ConnectorTableHandle handle,
             PartitionFieldChange change) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).addPartitionField(session, handle, change);
+            ownerOf(handle).execute(session, metadata -> metadata.addPartitionField(session, handle, change));
             return;
         }
         throw new DorisConnectorException("ADD PARTITION FIELD not supported");
@@ -2227,7 +2175,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void dropPartitionField(ConnectorSession session, ConnectorTableHandle handle,
             PartitionFieldChange change) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).dropPartitionField(session, handle, change);
+            ownerOf(handle).execute(session, metadata -> metadata.dropPartitionField(session, handle, change));
             return;
         }
         throw new DorisConnectorException("DROP PARTITION FIELD not supported");
@@ -2237,7 +2185,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void replacePartitionField(ConnectorSession session, ConnectorTableHandle handle,
             PartitionFieldChange change) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).replacePartitionField(session, handle, change);
+            ownerOf(handle).execute(session, metadata -> metadata.replacePartitionField(session, handle, change));
             return;
         }
         throw new DorisConnectorException("REPLACE PARTITION FIELD not supported");
@@ -2251,7 +2199,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public void validateRowLevelDmlMode(ConnectorSession session, ConnectorTableHandle handle, WriteOperation op) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).validateRowLevelDmlMode(session, handle, op);
+            ownerOf(handle).execute(session, metadata -> metadata.validateRowLevelDmlMode(session, handle, op));
             return;
         }
         // hive: no per-table row-level DML mode constraint (SPI default no-op). A hive handle MUST stay
@@ -2267,8 +2215,9 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
             Optional<ConnectorExpression> predicate, String boundWriteMetadataIdentity,
             BooleanSupplier isCancelled) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).deleteUsingMetadata(
-                    session, handle, predicate, boundWriteMetadataIdentity, isCancelled);
+            return ownerOf(handle).forward(session,
+                    metadata -> metadata.deleteUsingMetadata(
+                            session, handle, predicate, boundWriteMetadataIdentity, isCancelled));
         }
         return OptionalLong.empty();
     }
@@ -2293,8 +2242,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void validateStaticPartitionColumns(ConnectorSession session, ConnectorTableHandle handle,
             List<String> staticPartitionColumnNames) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle)
-                    .validateStaticPartitionColumns(session, handle, staticPartitionColumnNames);
+            ownerOf(handle).execute(session,
+                    metadata -> metadata.validateStaticPartitionColumns(session, handle, staticPartitionColumnNames));
             return;
         }
         if (staticPartitionColumnNames == null || staticPartitionColumnNames.isEmpty()) {
@@ -2333,7 +2282,8 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     public void validateWritePartitionNames(ConnectorSession session, ConnectorTableHandle handle,
             List<String> partitionNames) {
         if (!(handle instanceof HiveTableHandle)) {
-            siblingMetadata(session, handle).validateWritePartitionNames(session, handle, partitionNames);
+            ownerOf(handle).execute(session,
+                    metadata -> metadata.validateWritePartitionNames(session, handle, partitionNames));
             return;
         }
         if (partitionNames != null && !partitionNames.isEmpty()) {
@@ -2368,7 +2318,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
     @Override
     public ConnectorTransaction beginTransaction(ConnectorSession session, ConnectorTableHandle handle) {
         if (!(handle instanceof HiveTableHandle)) {
-            return siblingMetadata(session, handle).beginTransaction(session, handle);
+            return ownerOf(handle).forward(session, metadata -> metadata.beginTransaction(session, handle));
         }
         return beginTransaction(session);
     }
@@ -2407,13 +2357,13 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
      * property, replicating legacy {@code SessionVariable.hiveTextCompression()} (the "uncompressed" alias maps
      * to "plain"). The value rides on the request; the write converter only consults it for a text table.
      */
-    private static String resolveTextCompressionDefault(ConnectorSession session) {
+    static String resolveTextCompressionDefault(ConnectorSession session) {
         String textCompression = session.getSessionProperties()
                 .get(SESSION_HIVE_TEXT_COMPRESSION);
-        if (TEXT_COMPRESSION_UNCOMPRESSED.equals(textCompression)) {
+        if (TEXT_COMPRESSION_UNCOMPRESSED.equalsIgnoreCase(textCompression)) {
             return TEXT_COMPRESSION_PLAIN;
         }
-        return textCompression;
+        return textCompression == null ? null : textCompression.toLowerCase(Locale.ROOT);
     }
 
     // ========== Internal helpers ==========
@@ -2435,16 +2385,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
 
     private String detectFormatType(HmsTableInfo tableInfo) {
         HiveTableType type = HiveTableFormatDetector.detect(tableInfo);
-        switch (type) {
-            case HIVE:
-                return resolveHiveFileFormat(tableInfo.getInputFormat());
-            case HUDI:
-                return "HUDI";
-            case ICEBERG:
-                return "ICEBERG";
-            default:
-                return "UNKNOWN";
-        }
+        return type == HiveTableType.HIVE ? resolveHiveFileFormat(tableInfo.getInputFormat()) : type.name();
     }
 
     /**
@@ -2468,7 +2409,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
 
     /**
      * Whether {@code tableInfo} is a plain-hive ORC/Parquet base table. These tables support both Top-N lazy
-     * materialization and storage-level min/max predicate pruning. Views and iceberg/hudi-on-HMS tables are
+     * materialization and storage-level min/max predicate pruning. Views and sibling tables are
      * excluded; their connector-specific pruning semantics are validated separately.
      */
     private boolean supportsHiveOrcOrParquetScan(HmsTableInfo tableInfo) {
@@ -2486,7 +2427,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
      * Whether {@code tableInfo} is a plain-hive data table (any file format) eligible for background per-column
      * auto-analyze, replicating legacy {@code StatisticsUtil.supportAutoAnalyze}'s {@code dlaType==HIVE} gate.
      * Unlike {@link #supportsHiveOrcOrParquetScan} there is NO orc/parquet restriction (legacy analyzed any hive
-     * format); a view is excluded (nothing to analyze) and an iceberg/hudi-on-HMS table is excluded here
+     * format); a view is excluded (nothing to analyze) and a sibling table is excluded here
      * ({@code detect() != HIVE}) — iceberg-on-HMS instead inherits the capability from its sibling via
      * {@link #reflectSiblingCapabilities}, and hudi-on-HMS is withheld.
      */
@@ -2498,7 +2439,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata {
      * Whether {@code tableInfo} is a plain-hive data table (any file format) eligible for {@code ANALYZE ... WITH
      * SAMPLE}, replicating legacy {@code AnalysisManager.canSample}'s {@code dlaType==HIVE} gate. Like
      * {@link #supportsHiveColumnAutoAnalyze} there is NO orc/parquet restriction (legacy sampled any hive format);
-     * a view is excluded and an iceberg/hudi-on-HMS table is excluded ({@code detect() != HIVE}) so sampled
+     * a view is excluded and a sibling table is excluded ({@code detect() != HIVE}) so sampled
      * analyze stays rejected for them (their {@code doSample} is unimplemented).
      */
     private boolean supportsHiveSampleAnalyze(HmsTableInfo tableInfo) {

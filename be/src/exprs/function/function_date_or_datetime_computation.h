@@ -64,6 +64,7 @@
 #include "exprs/function/function.h"
 #include "exprs/function/function_helpers.h"
 #include "exprs/function/function_needs_to_handle_null.h"
+#include "exprs/function/function_null_map.h"
 #include "exprs/function_context.h"
 #include "runtime/runtime_state.h"
 #include "util/string_parser.hpp"
@@ -643,30 +644,19 @@ struct SubtractSecondMicrosecondImpl
 
 DECLARE_DATE_FUNCTIONS(DateDiffImpl, datediff, TYPE_INT, (ts0.daynr() - ts1.daynr()));
 
-// DECLARE_DATE_FUNCTIONS(TimeDiffImpl, timediff, DataTypeTime, ts0.datetime_diff_in_seconds(ts1));
-// Expands to below here because it use Time type which need some special deal.
 template <PrimitiveType DateType>
 struct TimeDiffImpl {
     static constexpr PrimitiveType ArgPType = DateType;
     static constexpr PrimitiveType IntervalPType = DateType;
     using ValueType = typename PrimitiveTypeTraits<DateType>::CppType;
     using ArgType = typename PrimitiveTypeTraits<DateType>::DataType::FieldType;
-    //TODO: remove V1 since FE already removed it.
-    static constexpr bool UsingTimev2 = is_date_v2_or_datetime_v2(DateType) ||
-                                        DateType == TYPE_TIMESTAMP_NS ||
-                                        DateType == TYPE_TIMESTAMPTZ;
     static constexpr PrimitiveType ReturnType = TYPE_TIMEV2;
 
     static constexpr auto name = "timediff";
     static inline DataTypeTimeV2::FieldType execute(const ArgType& t0, const ArgType& t1) {
         const auto& ts0 = reinterpret_cast<const ValueType&>(t0);
         const auto& ts1 = reinterpret_cast<const ValueType&>(t1);
-        if constexpr (UsingTimev2) {
-            int64_t diff_m = ts0.datetime_diff_in_microseconds(ts1);
-            return TimeValue::limit_with_bound(diff_m);
-        } else {
-            return TimeValue::from_seconds_with_limit(ts0.datetime_diff_in_seconds(ts1));
-        }
+        return TimeValue::limit_with_bound(ts0.datetime_diff_in_microseconds(ts1));
     }
 
     /// both non-virtual function. for compile-time function resolution for base template FunctionTimeDiff.
@@ -774,6 +764,24 @@ struct DateTimeOp {
 
     static ToType execute(const ValueType0& from, const ValueType1& delta,
                           FunctionContext* context) {
+        if constexpr (std::is_same_v<Transform, AddMinutesImpl<DataType0>> ||
+                      std::is_same_v<Transform, SubtractMinutesImpl<DataType0>>) {
+            // Check both signs before negation or abs (INT64_MIN). Scaling 2^62 + 5 minutes
+            // to seconds wraps to 300, so the later calendar range check cannot catch it.
+            constexpr Int64 minute_span = static_cast<Int64>(DATE_MAX_DAYNR) * 24 * 60;
+            if (delta <= -minute_span || delta >= minute_span) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
+        if constexpr (std::is_same_v<Transform, AddMillisecondsImpl<DataType0>> ||
+                      std::is_same_v<Transform, SubtractMillisecondsImpl<DataType0>>) {
+            // Check both signs before negation or abs (INT64_MIN). Scaling 2^61 + 1000 ms
+            // to microseconds wraps to one second, so the later calendar check cannot catch it.
+            constexpr Int64 millisecond_span = static_cast<Int64>(DATE_MAX_DAYNR) * 86400 * 1000;
+            if (delta <= -millisecond_span || delta >= millisecond_span) [[unlikely]] {
+                throw_out_of_bound_date_int(Transform::name, from, delta);
+            }
+        }
         // Date add/sub needs the session zone; diff and extract transforms take two arguments.
         if constexpr (std::is_same_v<Transform, AddYearsImpl<TYPE_TIMESTAMPTZ>> ||
                       std::is_same_v<Transform, SubtractYearsImpl<TYPE_TIMESTAMPTZ>>) {
@@ -1628,48 +1636,74 @@ public:
     String get_name() const override { return name; }
     size_t get_number_of_arguments() const override { return 3; }
 
+    bool use_default_implementation_for_nulls() const override { return false; }
+
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
+        for (const auto& arg : arguments) {
+            if (arg->is_nullable()) {
+                return make_nullable(std::make_shared<DataTypeFloat64>());
+            }
+        }
         return std::make_shared<DataTypeFloat64>();
     }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
         CHECK_EQ(arguments.size(), 3);
+        const auto& result_type = block.get_by_position(result).type;
+        const auto nulls = FunctionNullMap::collect<3>(block, arguments);
+        if (nulls.only_null) {
+            block.replace_by_position(result,
+                                      result_type->create_column_const(input_rows_count, Field()));
+            return Status::OK();
+        }
         auto res = ColumnFloat64::create();
-
-        auto date_type = block.get_by_position(arguments[0]).type->get_primitive_type();
-        DORIS_CHECK_EQ(date_type, block.get_by_position(arguments[1]).type->get_primitive_type());
+        const auto& left = block.get_by_position(arguments[0]);
+        const auto& right = block.get_by_position(arguments[1]);
+        const auto date_type = remove_nullable(left.type)->get_primitive_type();
+        DORIS_CHECK_EQ(date_type, remove_nullable(right.type)->get_primitive_type());
         auto round_off =
                 ColumnView<TYPE_BOOLEAN>::create(block.get_by_position(arguments[2]).column);
+        auto execute = [&]<PrimitiveType T>() {
+            const auto date1 = ColumnView<T>::create(left.column);
+            const auto date2 = ColumnView<T>::create(right.column);
+            if (nulls.column) {
+                execute_typed<true>(input_rows_count, date1, date2, round_off, *res);
+            } else {
+                execute_typed<false>(input_rows_count, date1, date2, round_off, *res);
+            }
+        };
         if (date_type == TYPE_TIMESTAMP_NS) {
-            auto date1 = ColumnView<TYPE_TIMESTAMP_NS>::create(
-                    block.get_by_position(arguments[0]).column);
-            auto date2 = ColumnView<TYPE_TIMESTAMP_NS>::create(
-                    block.get_by_position(arguments[1]).column);
-            execute_typed(input_rows_count, date1, date2, round_off, *res);
+            execute.template operator()<TYPE_TIMESTAMP_NS>();
         } else {
             DORIS_CHECK_EQ(date_type, TYPE_DATEV2);
-            auto date1 =
-                    ColumnView<TYPE_DATEV2>::create(block.get_by_position(arguments[0]).column);
-            auto date2 =
-                    ColumnView<TYPE_DATEV2>::create(block.get_by_position(arguments[1]).column);
-            execute_typed(input_rows_count, date1, date2, round_off, *res);
+            execute.template operator()<TYPE_DATEV2>();
         }
 
-        block.replace_by_position(result, std::move(res));
+        if (result_type->is_nullable()) {
+            block.replace_by_position(result, nulls.wrap(std::move(res)));
+        } else {
+            block.replace_by_position(result, std::move(res));
+        }
         return Status::OK();
     }
 
 private:
-    template <PrimitiveType DateType>
+    template <bool has_null, PrimitiveType DateType>
     static void execute_typed(size_t input_rows_count, const ColumnView<DateType>& date1,
                               const ColumnView<DateType>& date2,
                               const ColumnView<TYPE_BOOLEAN>& round_off, ColumnFloat64& res) {
+        // A hidden DateV2 month can be 15. Substitute each argument independently so a
+        // NULL round_off still computes the unrounded difference of the two valid dates.
+        auto read = []<PrimitiveType T>(const ColumnView<T>& input, size_t i) {
+            return has_null && input.is_null_at(i) ? ColumnVector<T>::default_value()
+                                                   : input.value_at(i);
+        };
         res.reserve(input_rows_count);
         for (size_t i = 0; i < input_rows_count; ++i) {
-            auto months_between = calc_months_between(date_v2_from_date_like(date1.value_at(i)),
-                                                      date_v2_from_date_like(date2.value_at(i)));
-            if (round_off.value_at(i)) {
+            auto months_between = calc_months_between(date_v2_from_date_like(read(date1, i)),
+                                                      date_v2_from_date_like(read(date2, i)));
+            if (read(round_off, i)) {
                 months_between = round_months_between(months_between);
             }
             res.insert_value(months_between);

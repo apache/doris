@@ -77,7 +77,7 @@ Status decode_map_orc_values(const DataTypeSerDeSPtr& key_serde,
     auto key_view =
             orc_serde_utils::make_child_orc_view(orc_view, file_key_type, selected_key_type,
                                                  orc_map->keys.get(), child_rows, child_selection);
-    RETURN_IF_ERROR(orc_serde_utils::read_orc_child_column(key_serde, key_column, key_view));
+    RETURN_IF_ERROR(orc_serde_utils::read_orc_column(key_serde, key_column, key_view));
     map_column.get_keys_ptr() = std::move(key_column);
     const auto* file_value_type = orc_view.file_type->getSubtype(1);
     const auto* selected_value_type = orc_view.selected_type->getSubtype(1);
@@ -89,7 +89,7 @@ Status decode_map_orc_values(const DataTypeSerDeSPtr& key_serde,
             orc_view.selected_rows == nullptr ? element_size
                                               : static_cast<size_t>(orc_map->elements->numElements),
             child_selection);
-    RETURN_IF_ERROR(orc_serde_utils::read_orc_child_column(value_serde, value_column, value_view));
+    RETURN_IF_ERROR(orc_serde_utils::read_orc_column(value_serde, value_column, value_view));
     map_column.get_values_ptr() = std::move(value_column);
     return Status::OK();
 }
@@ -397,16 +397,38 @@ void DataTypeMapSerDe::write_one_cell_to_jsonb(const IColumn& column, JsonbWrite
 Status DataTypeMapSerDe::write_column_to_arrow(const IColumn& column, const NullMap* null_map,
                                                arrow::ArrayBuilder* array_builder, int64_t start,
                                                int64_t end, const cctz::time_zone& ctz) const {
-    auto& builder = assert_cast<arrow::MapBuilder&>(*array_builder);
     const auto& map_column = assert_cast<const ColumnMap&>(column);
     const IColumn& nested_keys_column = map_column.get_keys();
     const IColumn& nested_values_column = map_column.get_values();
     // now we default set key value in map is nullable
     DCHECK(nested_keys_column.is_nullable());
     DCHECK(nested_values_column.is_nullable());
+    const auto& offsets = map_column.get_offsets();
+    // The opted-in Flight LIST schema can retain MAP(NULL, 100), which Arrow MAP rejects.
+    if (array_builder->type()->id() == arrow::Type::LIST) {
+        auto& list = assert_cast<arrow::ListBuilder&>(*array_builder);
+        auto& entries = assert_cast<arrow::StructBuilder&>(*list.value_builder());
+        for (int64_t row = start; row < end; ++row) {
+            if (null_map && (*null_map)[row]) {
+                RETURN_IF_ERROR(checkArrowStatus(list.AppendNull(), column, *array_builder));
+                continue;
+            }
+            RETURN_IF_ERROR(checkArrowStatus(list.Append(), column, *array_builder));
+            RETURN_IF_ERROR(
+                    checkArrowStatus(entries.AppendValues(offsets[row] - offsets[row - 1], nullptr),
+                                     column, *array_builder));
+            RETURN_IF_ERROR(key_serde->write_column_to_arrow(nested_keys_column, nullptr,
+                                                             entries.field_builder(0),
+                                                             offsets[row - 1], offsets[row], ctz));
+            RETURN_IF_ERROR(value_serde->write_column_to_arrow(
+                    nested_values_column, nullptr, entries.field_builder(1), offsets[row - 1],
+                    offsets[row], ctz));
+        }
+        return Status::OK();
+    }
+    auto& builder = assert_cast<arrow::MapBuilder&>(*array_builder);
     const auto* keys_nullmap_data =
             assert_cast<const ColumnNullable&>(nested_keys_column).get_null_map_data().data();
-    const auto& offsets = map_column.get_offsets();
     auto* key_builder = builder.key_builder();
     auto* value_builder = builder.item_builder();
 

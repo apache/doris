@@ -185,6 +185,8 @@ public:
     void update_crc32c_batch_default_on_null(uint32_t* __restrict hashes,
                                              const uint8_t* __restrict null_map) const override;
 
+    void update_equal_flags(EqualFlags& flags, const uint8_t* __restrict null_map) const override;
+
     void update_crc32c_single(size_t start, size_t end, uint32_t& hash,
                               const uint8_t* __restrict null_map) const override;
 
@@ -194,6 +196,11 @@ public:
                                const uint8_t* __restrict null_data) const override;
 
     int compare_at(size_t n, size_t m, const IColumn& rhs_, int nan_direction_hint) const override;
+
+    bool can_use_partial_sort(size_t limit) const override {
+        return limit != 0 && static_cast<double>(limit) < static_cast<double>(size()) / 8.0;
+    }
+
     void get_permutation(bool reverse, size_t limit, int nan_direction_hint, HybridSorter& sorter,
                          IColumn::Permutation& res) const override;
 
@@ -262,16 +269,6 @@ public:
     CppNativeType get_intergral_part(size_t n) const;
     CppNativeType get_fractional_part(size_t n) const;
 
-    void erase(size_t start, size_t length) override {
-        if (start >= data.size() || length == 0) {
-            return;
-        }
-        length = std::min(length, data.size() - start);
-        size_t elements_to_move = data.size() - start - length;
-        memmove(data.data() + start, data.data() + start + length,
-                elements_to_move * sizeof(value_type));
-        data.resize(data.size() - length);
-    }
     size_t serialize_impl(char* pos, const size_t row) const override;
     size_t deserialize_impl(const char* pos) override;
     size_t serialize_size_at(size_t row) const override { return sizeof(value_type); }

@@ -68,12 +68,12 @@ suite("test_lance_catalog_all_types", "p0,external") {
      * | fixed_size_list<float16> | array<float> | Item type is widened recursively |
      * | map | map<...,...> | Key/value types are converted recursively |
      * | dictionary<int16, utf8> | smallint | SDK currently exposes only the physical index type |
-     * | Lance Blob v2 | UNSUPPORTED | Blob materialization is not implemented |
+     * | Lance Blob v2 | file | Payloads are read explicitly with FL_GET_BINARY |
      * | Arrow JSON extension | json | Returned as Doris JSON |
      * | fixed_size_list<Lance BFloat16> | array<float> | BFloat16 values are widened exactly |
      *
      * Dataset.getSchema() preserves extension metadata for Blob, JSON, and BFloat16,
-     * allowing Doris to reject them without interpreting their physical storage.
+     * allowing Doris to map their logical types without interpreting their physical storage.
      * The current Lance Java SDK erases Dictionary metadata from getSchema(), and
      * getLanceSchema() fails on a schema containing Dictionary, so Dictionary remains
      * a physical fallback until the SDK conversion is fixed.
@@ -192,6 +192,24 @@ suite("test_lance_catalog_all_types", "p0,external") {
     test {
         sql """SHOW DATABASES FROM `test_lance_assume_role_not_supported`"""
         exception "Lance S3 AssumeRole access is not supported yet"
+    }
+
+    // How long a table's described URI and options are reused, in seconds; 0 describes on every read.
+    sql """DROP CATALOG IF EXISTS `test_lance_negative_access_cache_ttl`"""
+    test {
+        sql """
+            CREATE CATALOG `test_lance_negative_access_cache_ttl` PROPERTIES (
+                "type" = "lance",
+                "warehouse" = "s3://warehouse/lance",
+                "s3.endpoint" = "http://${externalEnvIp}:${minioPort}",
+                "s3.access_key" = "admin",
+                "s3.secret_key" = "password",
+                "s3.region" = "us-east-1",
+                "use_path_style" = "true",
+                "lance.table_access_cache_ttl_seconds" = "-1"
+            )
+        """
+        exception "Property 'lance.table_access_cache_ttl_seconds' must be non-negative"
     }
 
 }

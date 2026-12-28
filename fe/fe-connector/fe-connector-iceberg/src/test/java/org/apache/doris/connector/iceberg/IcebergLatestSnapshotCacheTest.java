@@ -17,10 +17,18 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
+
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -35,6 +43,23 @@ public class IcebergLatestSnapshotCacheTest {
 
     private static TableIdentifier id() {
         return TableIdentifier.of("db", "t");
+    }
+
+    @Test
+    public void wideStatisticsFitWithinTheCacheBudget() {
+        Map<Integer, ColumnNdv> columns = new HashMap<>();
+        for (int id = 1; id <= 5100; id++) {
+            columns.put(id, new ColumnNdv(id, 1000));
+        }
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            IcebergLatestSnapshotCache cache = new IcebergLatestSnapshotCache(owner,
+                    CacheSpec.ofWeight(true, 100, 10, 1024L * 1024L));
+            IcebergLatestSnapshotCache.CachedSnapshot pin = cache.getOrLoad(id(),
+                    () -> new IcebergLatestSnapshotCache.CachedSnapshot(1, 1,
+                            ConnectorMvccPartitionView.Style.UNPARTITIONED,
+                            new ConnectorSnapshotStatistics(10000, columns)));
+            Assertions.assertSame(pin, cache.getOrLoad(id(), () -> Assertions.fail("Unexpected metadata reload")));
+        }
     }
 
     @Test

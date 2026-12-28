@@ -20,9 +20,11 @@ package org.apache.doris.catalog;
 import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.Pair;
 
 import com.google.common.base.Preconditions;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -39,17 +41,56 @@ import java.util.stream.Collectors;
 public class OlapChangelogTableWrapper extends OlapTableWrapper {
 
     private final MaterializedIndexMeta changelogIndexMeta;
+    private final boolean streamScan;
 
     public OlapChangelogTableWrapper(OlapTable originTable) {
         this(originTable, Collections.emptyMap());
     }
 
     public OlapChangelogTableWrapper(OlapTable originTable, Map<Long, PartitionScanState> partitionScanStates) {
+        this(originTable, partitionScanStates, false);
+    }
+
+    /** Build the changelog branch of a stream read or its snapshot reconstruction. */
+    public static OlapChangelogTableWrapper forStream(OlapTable originTable,
+            Map<Long, PartitionScanState> partitionScanStates) {
+        return new OlapChangelogTableWrapper(originTable, partitionScanStates, true);
+    }
+
+    private OlapChangelogTableWrapper(OlapTable originTable, Map<Long, PartitionScanState> partitionScanStates,
+            boolean streamScan) {
         super(originTable, originTable.getName(), originTable.getChangelogIndexMeta().getSchema(), KeysType.DUP_KEYS,
                 partitionScanStates);
         this.changelogIndexMeta = originTable.getChangelogIndexMeta();
+        this.streamScan = streamScan;
         Preconditions.checkNotNull(changelogIndexMeta, "changelog meta is null, table=%s", originTable.getName());
         this.setBaseIndexId(changelogIndexMeta.getIndexId());
+    }
+
+    public boolean isStreamScan() {
+        return streamScan;
+    }
+
+    /**
+     * Discover relationships once at the catalog boundary. Both scan-slot preservation and
+     * final tuple serialization use these same column identities, never tuple positions.
+     */
+    public List<Pair<Column, Column>> getChangelogReadColumnPairs() {
+        if (!originTable.getChangelogConfig().getNeedHistoricalValue()) {
+            return Collections.emptyList();
+        }
+        List<Pair<Column, Column>> pairs = new ArrayList<>();
+        for (Column source : originTable.getBaseSchema()) {
+            if (source.isKey() || !source.isVisible()) {
+                continue;
+            }
+            Column current = getColumn(source.getName());
+            Column before = getColumn(Column.generateBeforeColName(source.getName()));
+            Preconditions.checkState(current != null && before != null,
+                    "Missing changelog read pair for column %s", source.getName());
+            pairs.add(Pair.of(current, before));
+        }
+        return Collections.unmodifiableList(pairs);
     }
 
     @Override
@@ -103,11 +144,11 @@ public class OlapChangelogTableWrapper extends OlapTableWrapper {
             return false;
         }
         OlapChangelogTableWrapper other = (OlapChangelogTableWrapper) obj;
-        return changelogIndexMeta.equals(other.changelogIndexMeta);
+        return streamScan == other.streamScan && changelogIndexMeta.equals(other.changelogIndexMeta);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), changelogIndexMeta.getChangelogIndexId());
+        return Objects.hash(super.hashCode(), changelogIndexMeta.getChangelogIndexId(), streamScan);
     }
 }

@@ -255,6 +255,14 @@ public:
             }
             DORIS_CHECK(values != nullptr || rows == 0);
             DORIS_CHECK(matches != nullptr || rows == 0);
+            // INT already carries the exact bits used by fixed_len_to_uint32_v2. Other types
+            // may require a conversion or a hash even when the physical width is the same.
+            if constexpr (type == TYPE_INT) {
+                if (rows >= 32) {
+                    _bloom_filter->test_uint32_batch(values, rows, matches);
+                    return Status::OK();
+                }
+            }
             for (size_t row = 0; row < rows; ++row) {
                 ValueType value;
                 std::memcpy(&value, values + row * sizeof(ValueType), sizeof(ValueType));

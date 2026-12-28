@@ -43,8 +43,10 @@ public:
 // The name BM25 statistics of a MATCH are kept under. Two indexes of one column hold different
 // terms and lengths under the same field, so the field alone cannot key them: over Apple and
 // apple, an index that folds case has df(apple) = 2 and one that does not has df(apple) = 1.
+// SEARCH keys its statistics by the field itself, which starts with the column's unique id and may
+// hold any VARIANT key, so this name starts with '@' to stay apart from every field name.
 inline std::wstring match_statistics_field(const std::wstring& field, int64_t index_id) {
-    return field + L"@" + std::to_wstring(index_id);
+    return L"@" + std::to_wstring(index_id) + L"@" + field;
 }
 
 } // namespace doris::segment_v2

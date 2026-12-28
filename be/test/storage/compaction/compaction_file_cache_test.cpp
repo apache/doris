@@ -21,6 +21,7 @@
 #include "io/fs/file_writer.h"
 #include "storage/olap_common.h"
 #include "storage/rowset/rowset_writer_context.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -34,34 +35,29 @@ class CompactionFileCacheTest : public testing::Test {
 public:
     void SetUp() override {
         // Save original configuration
-        _orig_index_file_only_config = config::enable_file_cache_write_index_file_only;
-        _orig_base_config = config::enable_file_cache_write_base_compaction_index_only;
-        _orig_cumu_config = config::enable_file_cache_write_cumu_compaction_index_only;
-
-        config::enable_file_cache_write_index_file_only = false;
     }
 
     void TearDown() override {
         // Restore original configuration
-        config::enable_file_cache_write_index_file_only = _orig_index_file_only_config;
-        config::enable_file_cache_write_base_compaction_index_only = _orig_base_config;
-        config::enable_file_cache_write_cumu_compaction_index_only = _orig_cumu_config;
     }
 
 private:
-    bool _orig_index_file_only_config;
-    bool _orig_base_config;
-    bool _orig_cumu_config;
 };
+
+DORIS_TEST_SUITE_CONFIG(CompactionFileCacheTest) {
+    config::enable_file_cache_write_index_file_only = false;
+}
 
 // ============================================================================
 // Base Compaction Tests
 // ============================================================================
 
-TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_False_IndexFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, BaseCompaction_IndexOnly_False_IndexFile) {
     // Setup: Disable index-only mode for base compaction
     config::enable_file_cache_write_base_compaction_index_only = false;
+}
 
+TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_False_IndexFile) {
     // Create context
     RowsetWriterContext ctx;
     ctx.write_file_cache = true;
@@ -74,10 +70,12 @@ TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_False_IndexFile) {
     EXPECT_TRUE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_False_DataFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, BaseCompaction_IndexOnly_False_DataFile) {
     // Setup: Disable index-only mode for base compaction
     config::enable_file_cache_write_base_compaction_index_only = false;
+}
 
+TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_False_DataFile) {
     // Create context
     RowsetWriterContext ctx;
     ctx.write_file_cache = true;
@@ -90,10 +88,12 @@ TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_False_DataFile) {
     EXPECT_TRUE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_True_IndexFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, BaseCompaction_IndexOnly_True_IndexFile) {
     // Setup: Enable index-only mode for base compaction
     config::enable_file_cache_write_base_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_True_IndexFile) {
     // Create context
     RowsetWriterContext ctx;
     ctx.write_file_cache = true;
@@ -106,10 +106,12 @@ TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_True_IndexFile) {
     EXPECT_TRUE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_True_DataFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, BaseCompaction_IndexOnly_True_DataFile) {
     // Setup: Enable index-only mode for base compaction
     config::enable_file_cache_write_base_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_True_DataFile) {
     // Create context
     RowsetWriterContext ctx;
     ctx.write_file_cache = true;
@@ -126,10 +128,12 @@ TEST_F(CompactionFileCacheTest, BaseCompaction_IndexOnly_True_DataFile) {
 // Cumulative Compaction Tests
 // ============================================================================
 
-TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_False_IndexFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, CumuCompaction_IndexOnly_False_IndexFile) {
     // Setup: Disable index-only mode for cumulative compaction
     config::enable_file_cache_write_cumu_compaction_index_only = false;
+}
 
+TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_False_IndexFile) {
     // Create context
     RowsetWriterContext ctx;
     ctx.write_file_cache = true;
@@ -142,10 +146,12 @@ TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_False_IndexFile) {
     EXPECT_TRUE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_False_DataFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, CumuCompaction_IndexOnly_False_DataFile) {
     // Setup: Disable index-only mode for cumulative compaction
     config::enable_file_cache_write_cumu_compaction_index_only = false;
+}
 
+TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_False_DataFile) {
     // Create context
     RowsetWriterContext ctx;
     ctx.write_file_cache = true;
@@ -158,10 +164,12 @@ TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_False_DataFile) {
     EXPECT_TRUE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_True_IndexFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, CumuCompaction_IndexOnly_True_IndexFile) {
     // Setup: Enable index-only mode for cumulative compaction
     config::enable_file_cache_write_cumu_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_True_IndexFile) {
     // Create context
     RowsetWriterContext ctx;
     ctx.write_file_cache = true;
@@ -174,10 +182,12 @@ TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_True_IndexFile) {
     EXPECT_TRUE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_True_DataFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, CumuCompaction_IndexOnly_True_DataFile) {
     // Setup: Enable index-only mode for cumulative compaction
     config::enable_file_cache_write_cumu_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_True_DataFile) {
     // Create context
     RowsetWriterContext ctx;
     ctx.write_file_cache = true;
@@ -194,10 +204,13 @@ TEST_F(CompactionFileCacheTest, CumuCompaction_IndexOnly_True_DataFile) {
 // Base Compaction Tests with write_file_cache = false
 // ============================================================================
 
-TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_False_IndexFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest,
+                  BaseCompaction_WriteCacheFalse_IndexOnly_False_IndexFile) {
     // Setup: Disable index-only mode for base compaction
     config::enable_file_cache_write_base_compaction_index_only = false;
+}
 
+TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_False_IndexFile) {
     // Create context with write_file_cache = false
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
@@ -210,10 +223,13 @@ TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_False_I
     EXPECT_FALSE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_False_DataFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest,
+                  BaseCompaction_WriteCacheFalse_IndexOnly_False_DataFile) {
     // Setup: Disable index-only mode for base compaction
     config::enable_file_cache_write_base_compaction_index_only = false;
+}
 
+TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_False_DataFile) {
     // Create context with write_file_cache = false
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
@@ -226,10 +242,13 @@ TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_False_D
     EXPECT_FALSE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_True_IndexFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest,
+                  BaseCompaction_WriteCacheFalse_IndexOnly_True_IndexFile) {
     // Setup: Enable index-only mode for base compaction
     config::enable_file_cache_write_base_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_True_IndexFile) {
     // Create context with write_file_cache = false
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
@@ -242,10 +261,12 @@ TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_True_In
     EXPECT_FALSE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_True_DataFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_True_DataFile) {
     // Setup: Enable index-only mode for base compaction
     config::enable_file_cache_write_base_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_True_DataFile) {
     // Create context with write_file_cache = false
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
@@ -262,10 +283,13 @@ TEST_F(CompactionFileCacheTest, BaseCompaction_WriteCacheFalse_IndexOnly_True_Da
 // Cumulative Compaction Tests with write_file_cache = false
 // ============================================================================
 
-TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_False_IndexFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest,
+                  CumuCompaction_WriteCacheFalse_IndexOnly_False_IndexFile) {
     // Setup: Disable index-only mode for cumulative compaction
     config::enable_file_cache_write_cumu_compaction_index_only = false;
+}
 
+TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_False_IndexFile) {
     // Create context with write_file_cache = false
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
@@ -278,10 +302,13 @@ TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_False_I
     EXPECT_FALSE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_False_DataFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest,
+                  CumuCompaction_WriteCacheFalse_IndexOnly_False_DataFile) {
     // Setup: Disable index-only mode for cumulative compaction
     config::enable_file_cache_write_cumu_compaction_index_only = false;
+}
 
+TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_False_DataFile) {
     // Create context with write_file_cache = false
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
@@ -294,10 +321,13 @@ TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_False_D
     EXPECT_FALSE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_True_IndexFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest,
+                  CumuCompaction_WriteCacheFalse_IndexOnly_True_IndexFile) {
     // Setup: Enable index-only mode for cumulative compaction
     config::enable_file_cache_write_cumu_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_True_IndexFile) {
     // Create context with write_file_cache = false
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
@@ -310,10 +340,12 @@ TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_True_In
     EXPECT_FALSE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_True_DataFile) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_True_DataFile) {
     // Setup: Enable index-only mode for cumulative compaction
     config::enable_file_cache_write_cumu_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_True_DataFile) {
     // Create context with write_file_cache = false
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
@@ -326,11 +358,14 @@ TEST_F(CompactionFileCacheTest, CumuCompaction_WriteCacheFalse_IndexOnly_True_Da
     EXPECT_FALSE(opts.write_file_cache);
 }
 
-TEST_F(CompactionFileCacheTest, GlobalIndexFileOnlyTakesPrecedenceOverCompactionConfigs) {
+DORIS_TEST_CONFIG(CompactionFileCacheTest,
+                  GlobalIndexFileOnlyTakesPrecedenceOverCompactionConfigs) {
     config::enable_file_cache_write_index_file_only = true;
     config::enable_file_cache_write_base_compaction_index_only = true;
     config::enable_file_cache_write_cumu_compaction_index_only = true;
+}
 
+TEST_F(CompactionFileCacheTest, GlobalIndexFileOnlyTakesPrecedenceOverCompactionConfigs) {
     RowsetWriterContext ctx;
     ctx.write_file_cache = false;
     ctx.compaction_output_write_index_only = false;

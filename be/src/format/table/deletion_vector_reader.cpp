@@ -17,8 +17,14 @@
 
 #include "format/table/deletion_vector_reader.h"
 
+#include <algorithm>
 #include <limits>
+#include <utility>
 
+#include "format/encryption/aes_gcm_file_reader.h"
+#include "format/format_common.h"
+#include "gen_cpp/PlanNodes_types.h"
+#include "io/file_factory.h"
 #include "rapidjson/document.h"
 #include "rapidjson/stringbuffer.h"
 #include "runtime/runtime_state.h"
@@ -30,7 +36,6 @@ namespace {
 constexpr int64_t ICEBERG_DELETION_VECTOR_MIN_BYTES =
         static_cast<int64_t>(ICEBERG_DELETION_VECTOR_BLOB_OVERHEAD_BYTES);
 constexpr int64_t PAIMON_DELETION_VECTOR_MIN_BYTES = 8;
-
 enum class DeletionVectorSizeLimitStatus {
     DATA_QUALITY,
     NOT_SUPPORTED,
@@ -138,8 +143,14 @@ Status DeletionVectorReader::open() {
 
     _init_system_properties();
     _init_file_description();
+    // A DV blob is an independent input, including when rewriting deletes to another backend.
+    FileFactory::resolve_file_location(_file_description.path, _system_properties.system_type,
+                                       _file_description.fs_name);
     RETURN_IF_ERROR(missing_file_as_error(_create_file_reader(), _desc.path));
 
+    if (_desc.encryption_info != nullptr) {
+        RETURN_IF_ERROR(_open_encryption());
+    }
     RETURN_IF_ERROR(validate_file_range(_desc.start_offset, _desc.size));
     _is_opened = true;
     return Status::OK();
@@ -156,7 +167,29 @@ Status DeletionVectorReader::validate_file_range(size_t offset, size_t size) con
     return Status::OK();
 }
 
+size_t DeletionVectorReader::file_size() const {
+    return _file_reader->size();
+}
+
 Status DeletionVectorReader::read_at(size_t offset, Slice result) {
+    RETURN_IF_ERROR(validate_file_range(offset, result.size));
+    return _read_fully(offset, result);
+}
+
+Status DeletionVectorReader::_open_encryption() {
+    // Avro and Puffin use the same AGS1 framing; keep authentication and bounded caching shared.
+    return AesGcmFileReader::create(_file_reader,
+                                    {.properties = _system_properties,
+                                     .file = _file_description,
+                                     .encryption = *_desc.encryption_info,
+                                     .state = _state,
+                                     .profile = _profile,
+                                     .cache = _cache,
+                                     .blocks_read_counter = "EncryptedDeletionVectorBlocksRead"},
+                                    _io_ctx, &_file_reader);
+}
+
+Status DeletionVectorReader::_read_fully(size_t offset, Slice result) {
     if (UNLIKELY(_parent_io_ctx && _parent_io_ctx->should_stop)) {
         return Status::EndOfFile("stop read.");
     }

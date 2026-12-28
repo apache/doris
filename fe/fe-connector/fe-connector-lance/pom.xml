@@ -75,7 +75,7 @@ under the License.
              darwin-aarch64; build.sh swaps the linux-x86-64 one for a glibc 2.17 build after it unzips this
              plugin (docker/thirdparties/lance-jni-helpers.sh). arrow-dataset is excluded: none of
              lance-core's classes reference org.apache.arrow.dataset, and it is a 78 MB jar that fe/pom.xml
-             does not manage, so it would arrive as Arrow 18.3.0 beside the managed 19.0.0. -->
+             does not manage, so it would bring a different version of Arrow into the plugin. -->
         <dependency>
             <groupId>org.lance</groupId>
             <artifactId>lance-core</artifactId>
@@ -108,6 +108,36 @@ under the License.
         <dependency>
             <groupId>org.apache.commons</groupId>
             <artifactId>commons-lang3</artifactId>
+        </dependency>
+
+        <!-- Parses a vector search's query vector and an index's details (its metric). lance-core already brings
+             this version (the jackson-bom one) into the plugin zip; declared because the plugin's own code uses
+             it. -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+
+        <!-- The table-access cache (LanceNamespaceClient) expires each entry after its own time, which
+             Caffeine's Expiry expresses. The plugin carries its own copy, as the other connector plugins do,
+             rather than whichever version the FE classpath happens to hold; pinned to 2.9.3, the version they
+             bundle. -->
+        <dependency>
+            <groupId>com.github.ben-manes.caffeine</groupId>
+            <artifactId>caffeine</artifactId>
+            <version>2.9.3</version>
+            <exclusions>
+                <!-- Annotation-only jars. Guava, which lance-core brings, needs newer ones, and these older
+                     ones would win by being nearer in the dependency tree. -->
+                <exclusion>
+                    <groupId>org.checkerframework</groupId>
+                    <artifactId>checker-qual</artifactId>
+                </exclusion>
+                <exclusion>
+                    <groupId>com.google.errorprone</groupId>
+                    <artifactId>error_prone_annotations</artifactId>
+                </exclusion>
+            </exclusions>
         </dependency>
 
         <dependency>

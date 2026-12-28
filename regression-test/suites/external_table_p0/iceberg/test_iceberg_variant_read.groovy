@@ -477,13 +477,18 @@ public class AppendVariantEqualityDelete {
                 's3a://warehouse/wh/${dbName}/variant_page_pruning/metadata/${shreddedMetadataName}')
     """
     String shreddedOnlySnapshot = latestSnapshotId("variant_page_pruning")
+    // Disable shredding for the append so the scan covers both physical layouts.
     spark_iceberg_multi """
         ALTER TABLE demo.${dbName}.variant_page_pruning SET TBLPROPERTIES (
             'read.parquet.vectorization.enabled'='false',
-            'write.delete.mode'='merge-on-read'
+            'write.delete.mode'='merge-on-read',
+            'write.parquet.shred-variants'='false'
         );
         INSERT INTO demo.${dbName}.variant_page_pruning VALUES
             (5000, parse_json('{"n":5000,"padding":"mixed-unshredded"}'));
+        ALTER TABLE demo.${dbName}.variant_page_pruning SET TBLPROPERTIES (
+            'write.parquet.shred-variants'='true'
+        );
     """
     String mixedBeforeDeleteSnapshot = latestSnapshotId("variant_page_pruning")
     // One deletion vector targets the shredded fixture and another targets the appended
@@ -1668,6 +1673,23 @@ public class AppendVariantEqualityDelete {
         FROM variant_evolution FOR VERSION AS OF ${evolutionReadded}
         ORDER BY id
     """
+
+    // The old event and the re-added event have different IDs. A cached predicate or a
+    // pruned Variant projection must use the schema of the requested snapshot on every visit.
+    [evolutionRenamed, evolutionWithAux, evolutionReadded, evolutionRenamed].each { snapshot ->
+        def metrics = spark_iceberg("""
+            select id, variant_get(event, '\$.metric', 'int')
+            from demo.${dbName}.variant_evolution version as of ${snapshot} order by id
+        """)
+        String source = "variant_evolution for version as of ${snapshot}"
+        String metric = "cast(event['metric'] as int)"
+        assertSparkDorisResultEquals(metrics.findAll { it[1] == null }.collect { [it[0]] },
+                sql("select id from ${source} where ${metric} is null order by id"))
+        assertSparkDorisResultEquals(metrics.findAll { it[1] != null && it[1] >= 20 },
+                sql("select id, ${metric} from ${source} where ${metric} >= 20 order by id"))
+        assertSparkDorisResultEquals(metrics.reverse().take(2),
+                sql("select id, ${metric} from ${source} order by id desc limit 2"))
+    }
 
     test {
         sql """SELECT payload FROM variant_evolution"""

@@ -31,6 +31,7 @@ import org.apache.doris.catalog.SupportBinarySearchFilteringPartitions;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.connector.spi.Connector;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
@@ -532,15 +533,20 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
                             latestSnapshotFence.get()).getConnectorSnapshot()))
                     : materializeLatest();
         }
-        // Mutual exclusion — parity with legacy PaimonScanNode.getProcessedTable:891-892.
-        if (tableSnapshot.isPresent() && scanParams.isPresent()) {
-            throw new RuntimeException("Can not specify scan params and table snapshot at same time.");
-        }
-        ConnectorTimeTravelSpec spec = toTimeTravelSpec(tableSnapshot, scanParams, latestSnapshotFence);
-
         makeSureInitialized();
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
         Connector connector = pluginCatalog.getConnector();
+        boolean snapshotInBranch = tableSnapshot.isPresent() && scanParams.isPresent();
+        // Mutual exclusion — parity with legacy PaimonScanNode.getProcessedTable:891-892 — except for a version
+        // or a time inside an @branch, which a connector declaring SUPPORTS_BRANCH_TIME_TRAVEL resolves on the
+        // branch's own chain. Any other connector would read its main chain instead.
+        if (snapshotInBranch && (!scanParams.get().isBranch()
+                || !connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL))) {
+            throw new RuntimeException("Can not specify scan params and table snapshot at same time.");
+        }
+        ConnectorTimeTravelSpec unqualified = toTimeTravelSpec(tableSnapshot, scanParams, latestSnapshotFence);
+        ConnectorTimeTravelSpec spec = snapshotInBranch
+                ? unqualified.withinBranch(extractBranchOrTagName(scanParams.get())) : unqualified;
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
         MetadataRead read = observeConnectorMetadata(session, metadata);
@@ -616,7 +622,8 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
 
     /**
      * Source-agnostic dispatch of the analyzer's {@code FOR VERSION/TIME AS OF} ({@link TableSnapshot})
-     * or {@code @tag/@branch/@incr} ({@link TableScanParams}) into a {@link ConnectorTimeTravelSpec}.
+     * or {@code @tag/@branch/@incr} ({@link TableScanParams}) into a {@link ConnectorTimeTravelSpec}; a
+     * {@code FOR VERSION/TIME AS OF} wins over the scan params, which the caller rejects or adds as a branch.
      * A digital {@code FOR VERSION AS OF} is a snapshot id; a non-digital one is a source-resolved ref
      * ({@link ConnectorTimeTravelSpec.Kind#VERSION_REF}) — fe-core does NOT pre-decide tag-vs-branch
      * (the connector owns that: iceberg accepts a branch or a tag, paimon resolves it as a tag).
@@ -682,8 +689,16 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         return params.getListParams().get(0);
     }
 
-    /** Translates a {@code resolveTimeTravel}-returned empty into a kind-specific user error message. */
+    /**
+     * Translates a {@code resolveTimeTravel}-returned empty into a user error message, which names the branch of a
+     * spec resolved inside an {@code @branch}: the branch's versions and times are not its main chain's.
+     */
     private static String notFoundMessage(ConnectorTimeTravelSpec spec) {
+        return notFoundMessageByKind(spec) + spec.getBranch().map(branch -> " in branch " + branch).orElse("");
+    }
+
+    /** The kind-specific part of {@link #notFoundMessage}. */
+    private static String notFoundMessageByKind(ConnectorTimeTravelSpec spec) {
         switch (spec.getKind()) {
             case SNAPSHOT_ID:
                 return "can't find snapshot by id: " + spec.getStringValue();   // parity PaimonUtil:687

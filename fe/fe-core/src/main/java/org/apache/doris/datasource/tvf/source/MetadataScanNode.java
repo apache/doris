@@ -25,6 +25,7 @@ import org.apache.doris.planner.ScanContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.system.Backend;
 import org.apache.doris.tablefunction.MetadataTableValuedFunction;
+import org.apache.doris.tablefunction.PartitionValuesTableValuedFunction;
 import org.apache.doris.thrift.TMetaScanNode;
 import org.apache.doris.thrift.TMetaScanRange;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -33,8 +34,10 @@ import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
+import org.apache.doris.thrift.TTypeDesc;
 import org.apache.doris.thrift.TUserIdentity;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 
 import java.util.List;
@@ -42,6 +45,7 @@ import java.util.List;
 public class MetadataScanNode extends ExternalScanNode {
 
     private final MetadataTableValuedFunction tvf;
+    private List<TTypeDesc> partitionValueTypes;
     private boolean initedScanRangeLocations = false;
     private final List<TScanRangeLocations> scanRangeLocations = Lists.newArrayList();
 
@@ -51,10 +55,13 @@ public class MetadataScanNode extends ExternalScanNode {
         this.tvf = tvf;
     }
 
-    // for Nereids
     @Override
-    public void init() throws UserException {
-        super.init();
+    public void finalizeForNereids() throws UserException {
+        super.finalizeForNereids();
+        // EXPLAIN also needs to validate the pruned slots, before ranges are requested.
+        if (tvf instanceof PartitionValuesTableValuedFunction) {
+            partitionValueTypes = ((PartitionValuesTableValuedFunction) tvf).projectedTypes(desc.getSlots());
+        }
     }
 
     @Override
@@ -74,6 +81,9 @@ public class MetadataScanNode extends ExternalScanNode {
                 .map(slot -> slot.getColumn().getName())
                 .collect(java.util.stream.Collectors.toList());
         TMetaScanRange metaScanRange = tvf.getMetaScanRange(requiredFields);
+        if (metaScanRange.isSetPartitionValuesParams()) {
+            metaScanRange.getPartitionValuesParams().setProjectedTypes(Preconditions.checkNotNull(partitionValueTypes));
+        }
 
         if (!metaScanRange.isSetSerializedSplits()) {
             // no need to split ranges to send to backends

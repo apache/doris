@@ -21,10 +21,12 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -38,6 +40,7 @@
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
+#include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_jsonb.h"
@@ -48,11 +51,12 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/value/jsonb_value.h"
 #include "cpp/obj-storage/client/obj_storage_client_factory.h"
+#include "cpp/sync_point.h"
 #include "exec/scan/scanner.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_data.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/native_table_reader.h"
 #include "io/io_common.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
@@ -60,6 +64,7 @@
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
 
@@ -348,10 +353,12 @@ bool nullable_is_null_at(const IColumn& column, size_t row) {
 
 class NullableIntGreaterThanExpr final : public VExpr {
 public:
-    NullableIntGreaterThanExpr(size_t block_position, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+    NullableIntGreaterThanExpr(size_t block_position, int32_t value,
+                               std::optional<size_t> child = std::nullopt)
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _block_position(block_position),
-              _value(value) {}
+              _value(value),
+              _child(child) {}
 
     const std::string& expr_name() const override { return _name; }
 
@@ -360,8 +367,12 @@ public:
     Status execute_column_impl(VExprContext*, const Block* block, const Selector* selector,
                                size_t count, ColumnPtr& result_column) const override {
         DORIS_CHECK(block != nullptr);
+        const auto& root = block->get_by_position(_block_position).get_nullable_column();
         const auto& nullable =
-                assert_cast<const ColumnNullable&>(*block->get_by_position(_block_position).column);
+                _child ? assert_cast<const ColumnNullable&>(
+                                 assert_cast<const ColumnStruct&>(root.get_nested_column())
+                                         .get_column(*_child))
+                       : root;
         const auto& data = assert_cast<const ColumnInt32&>(nullable.get_nested_column());
 
         auto result = ColumnUInt8::create();
@@ -369,8 +380,8 @@ public:
         result_data.resize(count);
         for (size_t row = 0; row < count; ++row) {
             const auto source_row = selector == nullptr ? row : (*selector)[row];
-            result_data[row] =
-                    !nullable.is_null_at(source_row) && data.get_element(source_row) > _value;
+            result_data[row] = !root.is_null_at(source_row) && !nullable.is_null_at(source_row) &&
+                               data.get_element(source_row) > _value;
         }
         result_column = std::move(result);
         return Status::OK();
@@ -378,13 +389,15 @@ public:
 
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
-        *cloned_expr = std::make_shared<NullableIntGreaterThanExpr>(_block_position, _value);
+        *cloned_expr =
+                std::make_shared<NullableIntGreaterThanExpr>(_block_position, _value, _child);
         return Status::OK();
     }
 
 private:
     size_t _block_position;
     int32_t _value;
+    std::optional<size_t> _child;
     const std::string _name = "NullableIntGreaterThanExpr";
 };
 
@@ -561,6 +574,13 @@ TEST_F(JsonReaderSplitTest, FourRangesPreserveEveryRecord) {
 // Cover line scans, whole-document scans, and schema probes through the same S3 reader lifecycle.
 class JsonReaderPrefetchTest : public testing::TestWithParam<int> {
 protected:
+    // Each copy out of the prefetch buffer pauses this long. A copy of this small fixture takes
+    // less than one tick of the clock on some platforms (1 us on macOS) and would count as 0.
+    static constexpr auto kCopyPause = std::chrono::milliseconds(2);
+    // At least half of it must show in CopyTime: the pause and the timer use different clocks.
+    static constexpr int64_t kMinCopyTimeNs =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(kCopyPause).count() / 2;
+
     static void read_rows(JsonReader& reader, RuntimeState& state) {
         ASSERT_TRUE(reader.init(&state).ok());
         std::vector<ColumnDefinition> schema;
@@ -599,6 +619,7 @@ protected:
             EXPECT_GT(counter->value(), 0) << name;
             snapshots.emplace_back(counter, counter->value());
         }
+        EXPECT_GE(profile.get_counter("CopyTime")->value(), kMinCopyTimeNs);
         ASSERT_TRUE(reader.close().ok());
         for (const auto& [counter, collected] : snapshots) {
             EXPECT_EQ(counter->value(), collected);
@@ -609,11 +630,17 @@ protected:
 TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
     auto* env = ExecEnv::GetInstance();
     auto saved_pool = std::move(env->_buffered_reader_prefetch_thread_pool);
-    const auto saved_in_memory_size = config::in_memory_file_size;
+    auto* sync_point = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard copy_guard;
+    sync_point->set_call_back(
+            "PrefetchBuffer::read_buffer:copy",
+            [](auto&&) { std::this_thread::sleep_for(kCopyPause); }, &copy_guard);
+    sync_point->enable_processing();
     Defer restore([&] {
+        sync_point->disable_processing();
+        sync_point->clear_all_call_backs();
         env->_buffered_reader_prefetch_thread_pool.reset();
         env->_buffered_reader_prefetch_thread_pool = std::move(saved_pool);
-        config::in_memory_file_size = saved_in_memory_size;
         ObjStorageClientFactory::instance().clear_client_creator_for_test();
     });
     ASSERT_TRUE(ThreadPoolBuilder("JsonPrefetchTest")
@@ -622,7 +649,7 @@ TEST_P(JsonReaderPrefetchTest, ClosePublishesReadStatisticsOnce) {
                         .build(&env->_buffered_reader_prefetch_thread_pool)
                         .ok());
     // A small fixture must still use prefetch rather than the in-memory S3 optimization.
-    config::in_memory_file_size = 0;
+    test::set_config(config::in_memory_file_size, 0);
     auto client = std::make_shared<JsonPrefetchS3Client>();
     ObjStorageClientFactory::instance().set_client_creator_for_test(
             [client](const ObjStorageClientConfig&) { return client; });
@@ -835,6 +862,173 @@ TEST(JsonReaderTest, ReadsPresentRequiredColumn) {
     ASSERT_EQ(result.rows, 1);
     EXPECT_EQ(nullable_int_at(*result.block.get_by_position(0).column, 0), 14);
     EXPECT_EQ(string_at(*result.block.get_by_position(1).column, 0), "mallory");
+}
+
+TEST(JsonReaderTest, StructPresencePreservesSiblingPositionAndEmptyEof) {
+    ObjectPool pool;
+    auto slots = build_complex_slots(&pool);
+    const auto file_path = write_json_file(
+            "profile_presence.jsonl", R"({"profile":{"name":"x","scores":[1]},"nickname":"first"})"
+                                      "\n"
+                                      R"({"profile":null,"nickname":"second"})"
+                                      "\n");
+    auto params = json_scan_params();
+    auto range = file_range(file_path);
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(file_path.string());
+    RuntimeProfile profile("json_struct_presence");
+    MockRuntimeState state;
+    JsonReader reader(properties, desc, nullptr, &profile, &params, range, slots);
+    ASSERT_TRUE(reader.init(&state).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    FileScanRequestBuilder builder(request.get());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnIndex::nullability_only(3)).ok());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnId(0)).ok());
+    ASSERT_TRUE(reader.open(request).ok());
+
+    Block block;
+    block.insert({make_nullable(std::make_shared<DataTypeUInt8>()), "profile"});
+    block.insert({make_nullable(std::make_shared<DataTypeString>()), "nickname"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 2);
+    const auto& projected = block.get_by_position(0);
+    EXPECT_EQ(remove_nullable(projected.type)->get_primitive_type(), TYPE_BOOLEAN);
+    EXPECT_FALSE(projected.column->is_null_at(0));
+    EXPECT_TRUE(projected.column->is_null_at(1));
+    EXPECT_EQ(nullable_string_at(*block.get_by_position(1).column, 1), "second");
+
+    auto empty = block.clone_empty();
+    ASSERT_TRUE(reader.get_block(&empty, &rows, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_EQ(rows, 0);
+    EXPECT_EQ(empty.rows(), 0);
+    EXPECT_TRUE(empty.get_by_position(0).type->equals(*projected.type));
+}
+
+void expect_whole_payload_children(const ColumnNullable& result) {
+    EXPECT_TRUE(result.is_null_at(1));
+    const auto& tuple = assert_cast<const ColumnStruct&>(result.get_nested_column());
+    ASSERT_EQ(tuple.tuple_size(), 3);
+    auto nested = [&](size_t index) -> const IColumn& {
+        return assert_cast<const ColumnNullable&>(tuple.get_column(index)).get_nested_column();
+    };
+    EXPECT_EQ(nullable_int_at(assert_cast<const ColumnStruct&>(nested(0)).get_column(0), 0), 5);
+    const auto& array = assert_cast<const ColumnArray&>(nested(1));
+    ASSERT_EQ(array.get_offsets()[0], 1);
+    EXPECT_EQ(nullable_int_at(array.get_data(), 0), 7);
+    const auto& map = assert_cast<const ColumnMap&>(nested(2));
+    ASSERT_EQ(map.get_offsets()[0], 1);
+    EXPECT_EQ(nullable_int_at(map.get_values(), 0), 9);
+}
+
+TEST(JsonReaderTest, ChildlessPartialPreservesWholeSubtrees) {
+    ObjectPool pool;
+    const auto number = make_nullable(std::make_shared<DataTypeInt32>());
+    const auto item =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {number}, Strings {"x"}));
+    const auto array = make_nullable(std::make_shared<DataTypeArray>(number));
+    const auto map = make_nullable(
+            std::make_shared<DataTypeMap>(std::make_shared<DataTypeString>(), number));
+    const auto payload = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {number, item, array, map}, Strings {"unused", "s", "a", "m"}));
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, item, "root"),
+                                        make_test_slot(&pool, 1, 1, payload, "payload")};
+    const auto path = write_json_file(
+            "whole_subtrees.jsonl",
+            R"({"root":{"x":3},"payload":{"unused":0,"s":{"x":5},"a":[7],"m":{"k":9}}})"
+            "\n"
+            R"({"root":null,"payload":null})"
+            "\n");
+    auto params = json_scan_params();
+    auto range = file_range(path);
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(path.string());
+    RuntimeProfile profile("whole_subtrees");
+    MockRuntimeState state;
+    JsonReader reader(properties, desc, nullptr, &profile, &params, range, slots);
+    ASSERT_TRUE(reader.init(&state).ok());
+    auto request = std::make_shared<FileScanRequest>();
+    FileScanRequestBuilder builder(request.get());
+    ASSERT_TRUE(builder.add_non_predicate_column(LocalColumnIndex::partial_local(0)).ok());
+    auto fields = LocalColumnIndex::partial_local(1);
+    fields.children = {LocalColumnIndex::partial_local(1), LocalColumnIndex::partial_local(2),
+                       LocalColumnIndex::partial_local(3)};
+    ASSERT_TRUE(builder.add_non_predicate_column(fields).ok());
+    ASSERT_TRUE(reader.open(request).ok());
+
+    Block block;
+    block.insert({item, "root"});
+    block.insert({make_nullable(std::make_shared<DataTypeStruct>(DataTypes {item, array, map},
+                                                                 Strings {"s", "a", "m"})),
+                  "payload"});
+    size_t rows = 0;
+    bool eof = false;
+    const auto status = reader.get_block(&block, &rows, &eof);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(rows, 2);
+    const auto& root = block.get_by_position(0).get_nullable_column();
+    EXPECT_TRUE(root.is_null_at(1));
+    EXPECT_EQ(nullable_int_at(
+                      assert_cast<const ColumnStruct&>(root.get_nested_column()).get_column(0), 0),
+              3);
+    expect_whole_payload_children(block.get_by_position(1).get_nullable_column());
+}
+
+TEST(JsonReaderTest, PartialStructProjectionFiltersByProjectedChildOrdinal) {
+    ObjectPool pool;
+    auto int_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto payload_type = make_nullable(std::make_shared<DataTypeStruct>(
+            DataTypes {int_type, int_type}, Strings {"hidden", "kept"}));
+    auto note_type = make_nullable(std::make_shared<DataTypeString>());
+    std::vector<SlotDescriptor*> slots {make_test_slot(&pool, 0, 0, payload_type, "payload"),
+                                        make_test_slot(&pool, 1, 1, note_type, "note")};
+    const auto file_path = write_json_file("partial_struct_projection.jsonl",
+                                           R"({"payload":{"hidden":100,"kept":1}})"
+                                           "\n"
+                                           R"({"payload":{"hidden":2,"kept":7},"note":null})"
+                                           "\n");
+    auto params = json_scan_params();
+    auto range = file_range(file_path);
+    auto properties = std::make_shared<io::FileSystemProperties>();
+    properties->system_type = TFileType::FILE_LOCAL;
+    auto desc = file_description(file_path.string());
+    RuntimeProfile profile("json_partial_struct_projection");
+    MockRuntimeState state;
+    JsonReader reader(properties, desc, nullptr, &profile, &params, range, slots);
+    ASSERT_TRUE(reader.init(&state).ok());
+
+    auto request = std::make_shared<FileScanRequest>();
+    auto payload = LocalColumnIndex::partial_local(0);
+    payload.children.push_back(LocalColumnIndex::local(1));
+    ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_predicate_column(payload).ok());
+    request->reject_invalid_rows = true;
+    ASSERT_TRUE(
+            FileScanRequestBuilder(request.get()).add_non_predicate_column(LocalColumnId(1)).ok());
+    request->conjuncts = {prepared_conjunct(
+            &state, std::make_shared<NullableIntGreaterThanExpr>(0, 5, /*child=*/0))};
+    ASSERT_TRUE(reader.open(request).ok());
+
+    const auto projected_type =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {int_type}, Strings {"kept"}));
+    Block block;
+    block.insert({projected_type->create_column(), projected_type, "payload"});
+    block.insert({note_type, "note"});
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(reader.get_block(&block, &rows, &eof).ok());
+    ASSERT_EQ(rows, 1);
+    ASSERT_EQ(block.rows(), 1);
+    const auto& root = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+    const auto& tuple = assert_cast<const ColumnStruct&>(root.get_nested_column());
+    ASSERT_EQ(tuple.tuple_size(), 1);
+    EXPECT_TRUE(block.get_by_position(0).type->equals(*projected_type));
+    EXPECT_EQ(nullable_int_at(tuple.get_column(0), 0), 7);
+    EXPECT_EQ(reader.missing_fields().at(LocalColumnId(1)), (std::vector<uint8_t> {0}));
+    EXPECT_FALSE(eof);
 }
 
 TEST(JsonReaderTest, SynthesizesComplexFileSchemaFromSlotTypes) {
@@ -1102,7 +1296,7 @@ TEST(JsonReaderTest, AppliesDeleteAndNormalConjunctsWithPredicateFilterAccountin
 }
 
 // Partition-only scans have no file-local output columns, but still need one logical row per
-// accepted JSON record so TableReader can materialize the partition constants.
+// accepted JSON record so NativeTableReader can materialize the partition constants.
 TEST(JsonReaderTest, EmptyFileProjectionPreservesRows) {
     ObjectPool pool;
     const auto slots = build_slots(&pool);
@@ -1233,7 +1427,7 @@ TEST(JsonReaderTest, EmptyFileProjectionMaterializesPartitionRows) {
     RuntimeProfile profile("json_partition_only");
     MockRuntimeState state;
     state._batch_size = 2;
-    TableReader reader;
+    NativeTableReader reader;
     ASSERT_TRUE(reader.init({.projected_columns = {partition},
                              .conjuncts = {},
                              .format = FileFormat::JSON,

@@ -28,11 +28,16 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.FileFormatConstants;
+import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
+import org.apache.doris.datasource.split.FileSplit;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.spi.Split;
+import org.apache.doris.system.Backend;
 import org.apache.doris.tablefunction.ExternalFileTableValuedFunction;
 import org.apache.doris.tablefunction.FileTableValuedFunction;
 import org.apache.doris.tablefunction.PluginDrivenQueryTableValueFunction;
@@ -43,16 +48,23 @@ import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TFileScanSlotInfo;
+import org.apache.doris.thrift.TFileType;
+import org.apache.doris.thrift.TNetworkAddress;
+import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
+import org.apache.thrift.TDeserializer;
+import org.apache.thrift.TSerializer;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
 import java.lang.reflect.Method;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -122,6 +134,108 @@ public class FileQueryScanNodeTest {
         }
     }
 
+    @Test
+    public void formatPropertiesSurviveRepeatedStoragePopulation() throws Exception {
+        Method method = FileQueryScanNode.class.getDeclaredMethod("setLocationPropertiesIfNecessary",
+                Backend.class, TFileType.class, Map.class);
+        method.setAccessible(true);
+        String literal = "{\"type\":\"record\",\"name\":\"r\",\"fields\":[]}";
+        Map<String, String> storageProperties = Map.of("fs.defaultFS", "hdfs://namenode");
+        for (TFileType storage : Arrays.asList(TFileType.FILE_HDFS, TFileType.FILE_S3,
+                TFileType.FILE_LOCAL, TFileType.FILE_BROKER)) {
+            TestFileQueryScanNode node = new TestFileQueryScanNode(new SessionVariable());
+            node.params = new TFileScanRangeParams();
+            node.params.setBrokerAddresses(List.of(new TNetworkAddress("broker", 8000)));
+            method.invoke(node, null, storage, storageProperties);
+            node.params.setProperties(new HashMap<>(node.params.isSetProperties()
+                    ? node.params.getProperties() : Map.of()));
+            node.params.putToProperties("avro.schema.literal", literal);
+            method.invoke(node, null, storage, storageProperties);
+            TFileScanRangeParams decoded = new TFileScanRangeParams();
+            new TDeserializer().deserialize(decoded, new TSerializer().serialize(node.params));
+            Assertions.assertEquals(literal, decoded.getProperties().get("avro.schema.literal"));
+            if (storage == TFileType.FILE_HDFS || storage == TFileType.FILE_BROKER) {
+                Assertions.assertTrue(decoded.getHdfsParams().getHdfsConf().stream()
+                        .noneMatch(conf -> "avro.schema.literal".equals(conf.getKey())));
+            } else {
+                Assertions.assertEquals("hdfs://namenode", decoded.getProperties().get("fs.defaultFS"));
+            }
+        }
+    }
+
+    @Test
+    public void scanParamsAreReadyBeforeSplitProduction() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        sv.setEnableFileCache(false);
+        ConnectContext previous = ConnectContext.get();
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        Mockito.when(context.getSessionVariable()).thenReturn(sv);
+        Mockito.when(context.getExecTimeoutS()).thenReturn(60);
+        Mockito.doCallRealMethod().when(context).setThreadLocalInfo();
+        context.setThreadLocalInfo();
+        try {
+            for (boolean batch : List.of(false, true)) {
+                Map<String, String> storage = new HashMap<>(Map.of("storage.setting", "value"));
+                boolean[] entered = {false};
+                TestFileQueryScanNode node = new TestFileQueryScanNode(sv) {
+                    @Override
+                    protected TFileFormatType getFileFormatType() {
+                        return TFileFormatType.FORMAT_AVRO;
+                    }
+
+                    @Override
+                    protected Map<String, String> getLocationProperties() {
+                        return storage;
+                    }
+
+                    @Override
+                    public boolean isBatchMode() {
+                        return batch;
+                    }
+
+                    @Override
+                    protected void prepareScanRangeParams(Map<String, String> locationProperties) {
+                        params.putToProperties("reader.setting", "schema");
+                    }
+
+                    private void inspectBeforeProduction() {
+                        entered[0] = true;
+                        Assertions.assertNotNull(params.getProperties());
+                        Assertions.assertEquals("value", params.getProperties().get("storage.setting"));
+                        Assertions.assertEquals("schema", params.getProperties().get("reader.setting"));
+                        Assertions.assertNotSame(storage, params.getProperties());
+                    }
+
+                    @Override
+                    public List<Split> getSplits(int numBackends) {
+                        inspectBeforeProduction();
+                        return List.of();
+                    }
+
+                    @Override
+                    public void startSplit(int numBackends) throws UserException {
+                        inspectBeforeProduction();
+                        throw new UserException("stop after checking producer initialization");
+                    }
+                };
+                node.params = new TFileScanRangeParams();
+                if (batch) {
+                    UserException stopped = Assertions.assertThrows(UserException.class, node::createScanRangeLocations);
+                    Assertions.assertTrue(stopped.getMessage().contains("stop after checking producer initialization"));
+                } else {
+                    node.createScanRangeLocations();
+                }
+                Assertions.assertTrue(entered[0]);
+            }
+        } finally {
+            if (previous == null) {
+                ConnectContext.remove();
+            } else {
+                previous.setThreadLocalInfo();
+            }
+        }
+    }
+
     @BeforeEach
     public void setUp() {
         table = Mockito.mock(TableIf.class);
@@ -175,6 +289,39 @@ public class FileQueryScanNodeTest {
     }
 
     @Test
+    public void avroKeepsFeFallbackWithoutAdvertisingBeRefinement() {
+        SessionVariable sv = new SessionVariable();
+        sv.setFileSplitSizeOnFe(512 * MB);
+        sv.setFileSplitSizeOnBe(96 * MB);
+        TestFileQueryScanNode node = new TestFileQueryScanNode(sv);
+        Assertions.assertEquals(16 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_AVRO, true));
+        TFileRangeDesc range = new TFileRangeDesc();
+        range.setFormatType(TFileFormatType.FORMAT_AVRO);
+        FileQueryScanNode.setTargetSplitSize(range, sv);
+        Assertions.assertFalse(range.isSetTargetSplitSize());
+        Assertions.assertEquals(16 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_AVRO, false));
+        sv.maxFileScannersConcurrency = 1;
+        Assertions.assertEquals(16 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_AVRO, true));
+        sv.maxFileScannersConcurrency = 16;
+        for (long value : new long[] {0, -1}) {
+            sv.setFileSplitSizeOnBe(value);
+            Assertions.assertEquals(16 * MB,
+                    node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_AVRO, true));
+            sv.setFileSplitSizeOnBe(96 * MB);
+            sv.setFileSplitSizeOnFe(value);
+            Assertions.assertEquals(16 * MB,
+                    node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_AVRO, true));
+            sv.setFileSplitSizeOnFe(512 * MB);
+        }
+        node.setLimit(100);
+        Assertions.assertEquals(16 * MB,
+                node.selectFeSplitSizeForBe(16 * MB, TFileFormatType.FORMAT_AVRO, true));
+    }
+
+    @Test
     public void testIneligibleFileKeepsLegacyFeSplitSize() {
         SessionVariable sv = new SessionVariable();
         sv.setFileSplitSizeOnFe(512 * MB);
@@ -210,6 +357,65 @@ public class FileQueryScanNodeTest {
         SessionVariable sv = new SessionVariable();
         Assertions.assertEquals(512 * MB, sv.getFileSplitSizeOnFe());
         Assertions.assertEquals(64 * MB, sv.getFileSplitSizeOnBe());
+    }
+
+    @Test
+    public void nativeByteRangesRetainMetadataAndNonzeroOffsetAcrossBackends() throws Exception {
+        TestFileQueryScanNode node = new TestFileQueryScanNode(new SessionVariable());
+        node.params = new TFileScanRangeParams();
+        node.params.setFormatType(TFileFormatType.FORMAT_PARQUET);
+        FileSplit original = new FileSplit(LocationPath.of("s3://bucket/native.parquet"),
+                100 * MB, 400 * MB, 800 * MB, 17, new String[] {"192.0.2.1"}, List.of("7"));
+        List<Split> splits = new ArrayList<>(node.splitForBackendParallelism(List.of(original), 3));
+        Assertions.assertEquals(3, splits.size());
+        splits.sort(Comparator.comparingLong(Split::getStart));
+        long next = 100 * MB;
+        for (Split split : splits) {
+            FileSplit file = (FileSplit) split;
+            Assertions.assertEquals(next, file.getStart());
+            Assertions.assertSame(original.getPath(), file.getPath());
+            Assertions.assertEquals(800 * MB, file.getFileLength());
+            Assertions.assertEquals(17, file.getModificationTime());
+            Assertions.assertArrayEquals(original.getHosts(), file.getHosts());
+            Assertions.assertEquals(List.of("7"), file.getPartitionValues());
+            next += file.getLength();
+        }
+        Assertions.assertEquals(500 * MB, next);
+        Assertions.assertEquals(100 * MB, original.getStart());
+        Assertions.assertEquals(400 * MB, original.getLength());
+    }
+
+    @Test
+    public void backendPlacementPreservesSerialDisabledCountAndCompressedRanges() throws Exception {
+        for (int mode = 0; mode < 5; mode++) {
+            SessionVariable variables = new SessionVariable();
+            TestFileQueryScanNode node = new TestFileQueryScanNode(variables);
+            node.params = new TFileScanRangeParams();
+            node.params.setFormatType(TFileFormatType.FORMAT_PARQUET);
+            switch (mode) {
+                case 0:
+                    variables.maxFileScannersConcurrency = 1;
+                    break;
+                case 1:
+                    variables.setFileSplitSizeOnFe(0);
+                    break;
+                case 2:
+                    variables.setFileSplitSizeOnBe(0);
+                    break;
+                case 3:
+                    node.setPushDownAggNoGrouping(TPushAggOp.COUNT);
+                    node.setPushDownCountSlotIds(Collections.emptyList());
+                    break;
+                default:
+                    break;
+            }
+            String path = mode == 4 ? "s3://bucket/file.parquet.gz" : "s3://bucket/file.parquet";
+            FileSplit original = new FileSplit(LocationPath.of(path),
+                    0, 400 * MB, 400 * MB, 17, null, Collections.emptyList());
+            List<Split> splits = node.splitForBackendParallelism(List.of(original), 2);
+            Assertions.assertEquals(1, splits.size());
+            Assertions.assertSame(original, splits.get(0));
+        }
     }
 
     @Test

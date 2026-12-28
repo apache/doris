@@ -41,6 +41,7 @@
 #include "storage/index/inverted/analysis/text_stream_contract.h"
 #include "storage/index/inverted/analysis/tokenizer/ik/ik_tokenizer_factory.h"
 #include "storage/index/inverted/clucene/lucene_analyzer_bridge.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 using namespace lucene::analysis;
 
@@ -141,7 +142,7 @@ TEST_F(IKTokenizerTest, TestDictionaryExceptionHandling) {
     // A named custom IK analyzer defers dictionary loading until its first token stream.
     // That public boundary must report the failure as a Doris analyzer exception.
     const std::string old_dict_path = config::inverted_index_dict_path;
-    config::inverted_index_dict_path = "/non_existent_path";
+    test::set_config(config::inverted_index_dict_path, "/non_existent_path");
     inverted_index::CustomAnalyzerConfig::Builder builder;
     builder.with_tokenizer_config("ik_smart", {});
     auto custom_analyzer = inverted_index::CustomAnalyzer::build_custom_analyzer(builder.build());
@@ -156,7 +157,7 @@ TEST_F(IKTokenizerTest, TestDictionaryExceptionHandling) {
     } catch (const std::exception& e) {
         ADD_FAILURE() << "A non-Doris exception escaped the custom analyzer: " << e.what();
     }
-    config::inverted_index_dict_path = old_dict_path;
+    test::set_config(config::inverted_index_dict_path, old_dict_path);
     EXPECT_TRUE(caught_doris_exception);
 
     // A failed load leaves no dictionary behind.
@@ -397,9 +398,7 @@ TEST_F(IKTokenizerTest, TestLegacyAndCustomArrayIndexWriterResetContracts) {
         _CLLDELETE(index_reader);
     };
 
-    const std::string old_dict_path = config::inverted_index_dict_path;
-    Defer restore_dict_path {[&] { config::inverted_index_dict_path = old_dict_path; }};
-    config::inverted_index_dict_path = "./be/dict";
+    test::set_config(config::inverted_index_dict_path, "./be/dict");
 
     inverted_index::LuceneAnalyzerBridge legacy_analyzer(
             inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(

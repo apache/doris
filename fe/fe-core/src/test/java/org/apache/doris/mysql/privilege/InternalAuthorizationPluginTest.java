@@ -17,18 +17,31 @@
 
 package org.apache.doris.mysql.privilege;
 
+import org.apache.doris.analysis.TablePattern;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.authorization.AccessContext;
 import org.apache.doris.authorization.AccessDeniedException;
 import org.apache.doris.authorization.AccessRequirement;
 import org.apache.doris.authorization.AuthorizedResource;
 import org.apache.doris.authorization.AuthorizedSubject;
+import org.apache.doris.catalog.Database;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.AuthorizationException;
+import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.GlobalVariable;
 
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.Mockito;
+
+import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * The built-in source answers "globally, then at this scope".
@@ -119,6 +132,71 @@ public class InternalAuthorizationPluginTest {
 
         Assertions.assertTrue(allows(AuthorizedResource.table("ctl", "db", "tbl")));
         Assertions.assertFalse(allows(AuthorizedResource.table("ctl", "db", "other_tbl")));
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {0, 1, 2})
+    @ResourceLock(Resources.LOCALE)
+    void testReplaceTableMatchesOnlyGrantEntriesForTheCatalogKey(int nameMode) throws Exception {
+        Locale previousLocale = Locale.getDefault();
+        Locale previousDisplayLocale = Locale.getDefault(Locale.Category.DISPLAY);
+        Locale previousFormatLocale = Locale.getDefault(Locale.Category.FORMAT);
+        int previousMode = GlobalVariable.lowerCaseTableNames;
+        try {
+            Locale.setDefault(Locale.forLanguageTag("tr"));
+            GlobalVariable.lowerCaseTableNames = nameMode;
+            String storedName = nameMode == 1 ? "ıtem" : "Item";
+            String equivalentName = nameMode == 0 ? storedName : "ıtem";
+            String otherName = "item";
+            Database database = new Database(1L, "db");
+            OlapTable table = Mockito.mock(OlapTable.class);
+            Mockito.when(table.getId()).thenReturn(2L);
+            Mockito.when(table.getName()).thenReturn(storedName);
+            Assertions.assertTrue(database.registerTable(table));
+            Assertions.assertSame(table, database.getTableNullable(equivalentName));
+            Assertions.assertNull(database.getTableNullable(otherName));
+
+            Role role = new Role("table_grants");
+            TablePrivTable grants = role.getTablePrivTable();
+            grants.addEntry(TablePrivEntry.create("internal", "db", otherName, PrivBitSet.of(Privilege.ALTER_PRIV)),
+                    false, false);
+            Auth nativeAuth = Mockito.spy(new Auth());
+            Mockito.doReturn(Set.of(role)).when(nativeAuth).getRolesByUserWithLdap(USER);
+            AccessControllerManager manager = new AccessControllerManager(nativeAuth, true);
+            ConnectContext ctx = Mockito.mock(ConnectContext.class);
+            Mockito.when(ctx.getCurrentUserIdentity()).thenReturn(USER);
+            Mockito.when(ctx.getAuthenticatedRoles()).thenReturn(Set.of());
+
+            Assertions.assertFalse(manager.checkReplaceTableAlterPriv(ctx, "db", storedName));
+            grants.addEntry(TablePrivEntry.create("internal", "db", storedName, PrivBitSet.of(Privilege.SELECT_PRIV)),
+                    false, false);
+            grants.addEntry(TablePrivEntry.create("internal", "db", equivalentName,
+                    PrivBitSet.of(Privilege.ALTER_PRIV)), false, false);
+            Assertions.assertTrue(manager.checkReplaceTableAlterPriv(ctx, "db", storedName));
+        } finally {
+            GlobalVariable.lowerCaseTableNames = previousMode;
+            Locale.setDefault(previousLocale);
+            Locale.setDefault(Locale.Category.DISPLAY, previousDisplayLocale);
+            Locale.setDefault(Locale.Category.FORMAT, previousFormatLocale);
+        }
+    }
+
+    @Test
+    void testReplaceTablePreservesHigherLevelGrants() throws Exception {
+        List<TablePattern> patterns = List.of(new TablePattern("*", "*", "*"),
+                new TablePattern("internal", "*", "*"), new TablePattern("internal", "db", "*"));
+        Auth nativeAuth = Mockito.spy(new Auth());
+        AccessControllerManager manager = new AccessControllerManager(nativeAuth, true);
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        Mockito.when(ctx.getCurrentUserIdentity()).thenReturn(USER);
+        Mockito.when(ctx.getAuthenticatedRoles()).thenReturn(Set.of());
+        for (TablePattern pattern : patterns) {
+            pattern.analyze();
+            Role role = new Role("higher_scope", pattern, PrivBitSet.of(Privilege.ALTER_PRIV));
+            Mockito.doReturn(Set.of(role)).when(nativeAuth).getRolesByUserWithLdap(USER);
+            Assertions.assertTrue(role.getTablePrivTable().isEmpty());
+            Assertions.assertTrue(manager.checkReplaceTableAlterPriv(ctx, "db", "item"));
+        }
     }
 
     @Test

@@ -165,7 +165,7 @@ suite("alias_conflict") {
        'type'='jdbc',
        'user'='${context.config.jdbcUser}',
        'password'='${context.config.jdbcPassword}',
-       'jdbc_url' = '${context.config.jdbcUrl}',
+       'jdbc_url' = '${context.config.catalogJdbcUrl}',
        'driver_url' = "${driver_url}",
        'driver_class' = 'com.mysql.cj.jdbc.Driver'
         );

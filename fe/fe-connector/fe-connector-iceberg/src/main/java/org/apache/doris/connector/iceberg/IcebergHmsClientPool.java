@@ -24,7 +24,7 @@ import org.apache.hadoop.hive.metastore.IMetaStoreClient;
 import org.apache.iceberg.ClientPool;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.hive.HiveCatalog;
-import org.apache.thrift.TException;
+import shade.doris.hive.org.apache.thrift.TException;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
@@ -56,18 +56,27 @@ final class IcebergHmsClientPool implements ClientPool<IMetaStoreClient, TExcept
             throw new DorisConnectorException("Expected an Iceberg HiveCatalog for HMS authentication");
         }
         try {
-            Field clients = HiveCatalog.class.getDeclaredField("clients");
-            clients.setAccessible(true);
-            @SuppressWarnings("unchecked")
-            ClientPool<IMetaStoreClient, TException> delegate =
-                    (ClientPool<IMetaStoreClient, TException>) clients.get(catalog);
-            // HiveCatalog has no public pool injection point; replacing only this field keeps FileIO under the
-            // storage UGI while every lazy HMS client creation and RPC runs under the metastore UGI.
-            clients.set(catalog, wrap(delegate, authenticator));
+            // Replace only the pool so FileIO keeps the storage identity and HMS RPCs use the metastore identity.
+            clientPoolField().set(catalog, wrap(clients((HiveCatalog) catalog), authenticator));
             return catalog;
         } catch (ReflectiveOperationException e) {
             throw new DorisConnectorException("Failed to install Iceberg HMS authentication boundary", e);
         }
+    }
+
+    @SuppressWarnings("unchecked")
+    static ClientPool<IMetaStoreClient, TException> clients(HiveCatalog catalog) {
+        try {
+            return (ClientPool<IMetaStoreClient, TException>) clientPoolField().get(catalog);
+        } catch (ReflectiveOperationException e) {
+            throw new DorisConnectorException("Failed to access Iceberg HMS clients", e);
+        }
+    }
+
+    private static Field clientPoolField() throws ReflectiveOperationException {
+        Field field = HiveCatalog.class.getDeclaredField("clients");
+        field.setAccessible(true);
+        return field;
     }
 
     @Override

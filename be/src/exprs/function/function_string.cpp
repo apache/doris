@@ -19,10 +19,10 @@
 #include <math.h>
 #include <re2/stringpiece.h>
 #include <unicode/locid.h>
-#include <unicode/schriter.h>
 #include <unicode/uchar.h>
 #include <unicode/unistr.h>
 #include <unicode/ustream.h>
+#include <unicode/utf16.h>
 
 #include <bitset>
 #include <compare>
@@ -769,8 +769,10 @@ struct InitcapImpl {
         unicode_str.toLower(icu::Locale::getRoot());
         icu::UnicodeString output_str;
         bool need_capitalize = true;
-        icu::StringCharacterIterator iter(unicode_str);
-        for (UChar32 ch = iter.first32(); ch != icu::CharacterIterator::DONE; ch = iter.next32()) {
+        // Iterate by index; icu::CharacterIterator::DONE is 0xFFFF and truncates inputs containing U+FFFF.
+        for (int32_t i = 0; i < unicode_str.length();) {
+            UChar32 ch = unicode_str.char32At(i);
+            i += U16_LENGTH(ch);
             if (!u_isalnum(ch)) {
                 need_capitalize = true;
             } else if (need_capitalize) {

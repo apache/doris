@@ -17,11 +17,15 @@
 
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
 
-#include "storage/index/index_common.h"
+#include <mutex>
+
+#include "common/config.h"
+#include "storage/index/index_common_impl.h"
 #include "storage/index/index_file_writer.h"
 #include "storage/index/index_fs_directory.h"
 #include "storage/index/inverted/analysis/analyzer/analyzer.h"
 #include "storage/index/inverted/clucene/lucene_analyzer_bridge.h"
+#include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/key_coder.h"
 #include "storage/tablet/tablet_schema.h"
 #include "util/faststring.h"
@@ -160,7 +164,7 @@ Status InvertedIndexColumnWriter<field_type>::create_field(lucene::document::Fie
     (*field)->setOmitTermFreqAndPositions(
             !(get_parser_phrase_support_string_from_properties(_index_meta->properties()) ==
               INVERTED_INDEX_PARSER_PHRASE_SUPPORT_YES));
-    if (_should_analyzer && should_write_index_norms(*_index_meta)) {
+    if (_write_norms) {
         (*field)->setOmitNorms(false);
     }
 
@@ -188,6 +192,10 @@ Status InvertedIndexColumnWriter<field_type>::create_field(lucene::document::Fie
         if (dict_compression == INVERTED_INDEX_PARSER_TRUE) {
             (*field)->updateFlag(FlagBits::DICT_COMPRESS);
         }
+        // Inside the V3 branch because the sparse norms flag is persisted only by kV3 and later.
+        if (!(*field)->getOmitNorms() && _sparse_norms) {
+            (*field)->updateFlag(FlagBits::SPARSE_NORMS);
+        }
     }
     return Status::OK();
 }
@@ -210,6 +218,19 @@ InvertedIndexColumnWriter<field_type>::create_analyzer(
 
 template <FieldType field_type>
 Status InvertedIndexColumnWriter<field_type>::init_fulltext_index() {
+    // ARRAY fields are created as rows arrive. Snapshot both settings under set_config's lock
+    // so a config change cannot switch the norms layout halfway through one writer.
+    bool skip_norms_for_variant;
+    bool sparse_norms_for_variant;
+    {
+        std::lock_guard lock(*config::get_mutable_string_config_lock());
+        skip_norms_for_variant = config::inverted_index_skip_norms_for_variant;
+        sparse_norms_for_variant = config::inverted_index_sparse_norms_for_variant;
+    }
+    _write_norms =
+            _should_analyzer && should_write_index_norms(*_index_meta, skip_norms_for_variant);
+    _sparse_norms = should_write_sparse_index_norms(*_index_meta, sparse_norms_for_variant);
+
     _analyzer_config.analyzer_name = get_analyzer_name_from_properties(_index_meta->properties());
     _analyzer_config.parser_type = get_inverted_index_parser_type_from_string(
             get_parser_string_from_properties(_index_meta->properties()));

@@ -64,6 +64,7 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet_info.h"
 #include "testutil/creators.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 
 namespace doris {
@@ -152,21 +153,15 @@ protected:
         _saved_engine = std::move(env->_storage_engine);
         _saved_limiter = std::move(env->_memtable_memory_limiter);
         _saved_fragment_mgr = env->_fragment_mgr;
-        _saved_cloud_id = config::cloud_unique_id;
-        _saved_deploy_mode = config::deploy_mode;
-        _saved_storage_root = config::storage_root_path;
-        _saved_sync_rowsets = config::cloud_mow_sync_rowsets_when_load_txn_begin;
-        _saved_file_cache = config::enable_file_cache;
-        _saved_between_segments = config::enable_calc_delete_bitmap_between_segments_concurrently;
-        config::cloud_unique_id = GetParam() ? "bitmap-cancel-ut" : "";
-        config::deploy_mode = GetParam() ? "cloud" : "local";
-        config::cloud_mow_sync_rowsets_when_load_txn_begin = false;
-        config::enable_file_cache = false;
-        config::enable_calc_delete_bitmap_between_segments_concurrently = true;
+        test::set_config(config::cloud_unique_id, GetParam() ? "bitmap-cancel-ut" : "");
+        test::set_config(config::deploy_mode, GetParam() ? "cloud" : "local");
+        test::set_config(config::cloud_mow_sync_rowsets_when_load_txn_begin, false);
+        test::set_config(config::enable_file_cache, false);
+        test::set_config(config::enable_calc_delete_bitmap_between_segments_concurrently, true);
         _root = (std::filesystem::current_path() / "ut_dir" /
                  (GetParam() ? "bitmap_cancel_cloud" : "bitmap_cancel_local"))
                         .string();
-        config::storage_root_path = _root;
+        test::set_config(config::storage_root_path, _root);
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(_root).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(_root).ok());
         _attach = std::make_unique<AttachTask>(MemTrackerLimiter::create_shared(
@@ -227,12 +222,6 @@ protected:
         }
         _attach.reset();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(_root).ok());
-        config::cloud_unique_id = _saved_cloud_id;
-        config::deploy_mode = _saved_deploy_mode;
-        config::storage_root_path = _saved_storage_root;
-        config::cloud_mow_sync_rowsets_when_load_txn_begin = _saved_sync_rowsets;
-        config::enable_file_cache = _saved_file_cache;
-        config::enable_calc_delete_bitmap_between_segments_concurrently = _saved_between_segments;
     }
 
     void create_tablet(int64_t id) {
@@ -450,12 +439,6 @@ protected:
     }
 
     std::string _root;
-    std::string _saved_cloud_id;
-    std::string _saved_deploy_mode;
-    std::string _saved_storage_root;
-    bool _saved_sync_rowsets = false;
-    bool _saved_file_cache = false;
-    bool _saved_between_segments = false;
     std::unique_ptr<BaseStorageEngine> _saved_engine;
     std::unique_ptr<MemTableMemoryLimiter> _saved_limiter;
     FragmentMgr* _saved_fragment_mgr = nullptr;
