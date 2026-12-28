@@ -133,6 +133,23 @@ public class PluginDrivenScanNodeBatchModeTest {
     private static final AtomicInteger NEXT_REFRESH_GENERATION_QUERY = new AtomicInteger();
 
     @Test
+    void onlyStandaloneScansStartTheirOwnFinalizeTimer() throws Exception {
+        FileQueryScanNode node = Mockito.mock(FileQueryScanNode.class, Mockito.CALLS_REAL_METHODS);
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        SummaryProfile profile = Mockito.mock(SummaryProfile.class);
+        Mockito.when(context.getExecutor()).thenReturn(executor);
+        Mockito.when(executor.getSummaryProfile()).thenReturn(profile);
+        try (MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            contexts.when(ConnectContext::get).thenReturn(context);
+            node.beginFinalize(true);
+            Mockito.verify(profile, Mockito.never()).setFinalizeScanNodeStartTime();
+            node.beginFinalize(false);
+            Mockito.verify(profile).setFinalizeScanNodeStartTime();
+        }
+    }
+
+    @Test
     void synchronousFallbackKeepsGroupStartTime() throws Exception {
         PluginDrivenScanNode node = streamingNode(Mockito.mock(ConnectorScanPlanProvider.class));
         Mockito.doNothing().when(node).beginFinalize(true);
