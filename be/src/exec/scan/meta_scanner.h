@@ -35,6 +35,7 @@ class RuntimeProfile;
 class RuntimeState;
 class TFetchSchemaTableDataRequest;
 class TMetaScanRange;
+class TMetadataTableRequestParams;
 class TScanRange;
 class TScanRangeParams;
 class TupleDescriptor;
