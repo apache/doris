@@ -148,6 +148,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     private final ConnectorContext context;
     private final IcebergCatalogResourceTracker resourceTracker;
     private final String catalogFlavor;
+    private final IcebergStatementScope.RewriteRead rewriteRead;
     private final List<TIcebergCommitData> commitDataList = new ArrayList<>();
     // The raw data locations the sinks of this write commit their files under, registered by planWrite for
     // every sink it builds (several for a rewrite_data_files whose groups each plan one). Guarded by this,
@@ -200,7 +201,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     // shared commitDataList channel (like INSERT) and are materialized into filesToAdd at commit time.
     private final List<DataFile> filesToDelete = new ArrayList<>();
     private final List<DataFile> filesToAdd = new ArrayList<>();
-    // OCC anchor: the snapshot read by every rewrite group, passed verbatim to
+    // OCC anchor: the snapshot of the shared read table, passed verbatim to
     // RewriteFiles.validateFromSnapshot (-1 when the table has no snapshot). REWRITE uses this, NOT
     // baseSnapshotId (which drives the RowDelta path). Ported from legacy IcebergTransaction.startingSnapshotId.
     private long startingSnapshotId = -1L;
@@ -223,11 +224,22 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
     IcebergConnectorTransaction(long transactionId, IcebergCatalogOps catalogOps,
             ConnectorContext context, IcebergCatalogResourceTracker resourceTracker, String catalogFlavor) {
+        this(transactionId, catalogOps, context, resourceTracker, catalogFlavor, null);
+    }
+
+    IcebergConnectorTransaction(long transactionId, IcebergCatalogOps catalogOps, ConnectorContext context,
+            IcebergCatalogResourceTracker resourceTracker, String catalogFlavor,
+            IcebergStatementScope.RewriteRead rewriteRead) {
+        this.rewriteRead = rewriteRead;
         this.transactionId = transactionId;
         this.catalogOps = catalogOps;
         this.context = context;
         this.resourceTracker = resourceTracker;
         this.catalogFlavor = catalogFlavor;
+    }
+
+    IcebergStatementScope.RewriteRead getRewriteRead() {
+        return rewriteRead;
     }
 
     /**
@@ -257,15 +269,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 throw new DorisConnectorException("Iceberg transaction is already closed");
             }
             if (writeStarted) {
-                if (writeOperation == WriteOperation.REWRITE) {
-                    long readSnapshotId = requireRewriteReadSnapshot(ctx, tableName);
-                    if (readSnapshotId != startingSnapshotId) {
-                        throw new DorisConnectorException("Rewrite read snapshot " + readSnapshotId
-                                + " does not match starting snapshot " + startingSnapshotId
-                                + " for iceberg table " + tableName + " in transaction " + transactionId);
-                    }
-                }
-                // Reuse the shared SDK transaction only after checking the group's read baseline.
+                // Already begun. A shared distributed-rewrite transaction is opened once by the first group's
+                // planWrite; subsequent concurrent group writes reuse the same loaded table + pinned OCC
+                // snapshot. Single-statement writes call beginWrite exactly once, so this is never reached
+                // for them (byte-identical to the pre-guard path).
                 return;
             }
             beginInProgress = true;
@@ -587,16 +594,18 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     private void applyBeginGuards(IcebergWriteContext ctx, String tableName) {
         WriteOperation op = ctx.getWriteOperation();
         if (op == WriteOperation.REWRITE) {
-            // Deletes committed after planning must remain in the validation range even when the SDK
-            // transaction opens against newer metadata. Every group must use this same read baseline.
-            long readSnapshotId = requireRewriteReadSnapshot(ctx, tableName);
-            if (readSnapshotId >= 0 && table.snapshot(readSnapshotId) == null) {
-                throw new DorisConnectorException("Rewrite read snapshot " + readSnapshotId
+            // Validate from the driver's read, including deletes committed before this first worker began.
+            if (rewriteRead == null) {
+                throw new DorisConnectorException("Cannot rewrite Iceberg table " + tableName
+                        + " without the shared read table");
+            }
+            Snapshot read = rewriteRead.table().currentSnapshot();
+            if (read != null && table.snapshot(read.snapshotId()) == null) {
+                throw new DorisConnectorException("Rewrite read snapshot " + read.snapshotId()
                         + " is no longer available for iceberg table " + tableName);
             }
-            this.branchName = null;
-            this.baseSnapshotId = null;
-            this.startingSnapshotId = resolveReadBaseSnapshot(ctx, getSnapshotIdIfPresent(table), tableName);
+            this.startingSnapshotId = validateReadSnapshot(read == null ? -1L : read.snapshotId(),
+                    getSnapshotIdIfPresent(table), tableName);
             return;
         }
         if (op == WriteOperation.DELETE || op == WriteOperation.UPDATE || op == WriteOperation.MERGE) {
@@ -633,28 +642,23 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                             + " is a tag, not a branch. Tags cannot be targets for producing snapshots");
                 }
                 this.baseSnapshotId = op == WriteOperation.OVERWRITE
-                        ? resolveReadBaseSnapshot(ctx, branchRef.snapshotId(), tableName) : null;
+                        ? resolveOverwriteBaseSnapshot(ctx, branchRef.snapshotId(), tableName) : null;
             } else {
                 this.branchName = null;
                 this.baseSnapshotId = op == WriteOperation.OVERWRITE
-                        ? resolveReadBaseSnapshot(ctx, getSnapshotIdIfPresent(table), tableName) : null;
+                        ? resolveOverwriteBaseSnapshot(ctx, getSnapshotIdIfPresent(table), tableName) : null;
             }
         }
     }
 
-    private long requireRewriteReadSnapshot(IcebergWriteContext ctx, String tableName) {
-        if (!ctx.isReadSnapshotResolved()) {
-            throw new DorisConnectorException("Cannot rewrite iceberg table " + tableName
-                    + " in transaction " + transactionId + " without a resolved read snapshot");
-        }
-        return ctx.getReadSnapshotId();
-    }
-
-    private Long resolveReadBaseSnapshot(IcebergWriteContext ctx, Long targetHead, String tableName) {
+    private Long resolveOverwriteBaseSnapshot(IcebergWriteContext ctx, Long targetHead, String tableName) {
         if (!ctx.isReadSnapshotResolved()) {
             return targetHead;
         }
-        long readSnapshotId = ctx.getReadSnapshotId();
+        return validateReadSnapshot(ctx.getReadSnapshotId(), targetHead, tableName);
+    }
+
+    private long validateReadSnapshot(long readSnapshotId, Long targetHead, String tableName) {
         if (readSnapshotId < 0) {
             // An explicit empty read must conflict with any snapshot created before beginWrite.
             if (targetHead != null) {
@@ -793,9 +797,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             return;
         }
         if (table == null) {
-            // The re-derive below scans the table at the pinned OCC snapshot, both of which beginWrite loads.
-            // The distributed rewrite driver must register the source files only after at least one group's
-            // write has begun the (shared) transaction. Fail loud rather than NPE on table.newScan().
+            // The driver registers files only after a worker has opened the write transaction.
             throw new DorisConnectorException("registerRewriteSourceFiles called before the rewrite "
                     + "transaction began (no group write has loaded the table yet)");
         }
@@ -805,11 +807,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             // The pinned-snapshot re-scan reads the manifest list + manifests (remote IO), so it must run
             // under the FE-injected auth context (Kerberos UGI), mirroring commit()'s manifest scan.
             context.executeAuthenticated(() -> {
-                TableScan scan = table.newScan();
-                if (startingSnapshotId >= 0) {
-                    scan = scan.useSnapshot(startingSnapshotId);
-                }
-                try (CloseableIterable<FileScanTask> tasks = scan.planFiles()) {
+                try (CloseableIterable<FileScanTask> tasks = rewriteRead.table().newScan().planFiles()) {
                     for (FileScanTask task : tasks) {
                         DataFile file = task.file();
                         String path = file.path().toString();
@@ -1722,7 +1720,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
     // ─────────────────── REWRITE accessors (P6.4-T06; consumed by the rewrite coordinator + tests) ───────────────────
 
-    /** REWRITE read snapshot (-1 when the read saw an empty table); the value passed to
+    /** REWRITE snapshot from the shared read table (-1 for an empty table); the value passed to
      *  {@code RewriteFiles.validateFromSnapshot} at commit. */
     long getStartingSnapshotId() {
         return startingSnapshotId;

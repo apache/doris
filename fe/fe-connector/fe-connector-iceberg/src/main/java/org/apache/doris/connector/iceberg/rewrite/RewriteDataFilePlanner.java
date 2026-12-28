@@ -105,13 +105,9 @@ public class RewriteDataFilePlanner {
      * Plan FileScanTask from Iceberg table
      */
     CloseableIterable<FileScanTask> planFileScanTasks(Table icebergTable) {
-        // Create table scan with optional filters
+        // The shared table already fixes the snapshot. useSnapshot() would rebind a renamed column
+        // to the schema of the last data commit.
         TableScan tableScan = icebergTable.newScan();
-
-        // Use current snapshot if available
-        if (icebergTable.currentSnapshot() != null) {
-            tableScan = tableScan.useSnapshot(icebergTable.currentSnapshot().snapshotId());
-        }
 
         // Apply WHERE condition if specified. The engine-neutral ConnectorPredicate is lowered to iceberg
         // expressions by IcebergPredicateConverter in REWRITE mode (P6.6-FIX-H9) -- master's rewrite matrix

@@ -1616,7 +1616,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 ? SchemaAwareDataTableScan.newScan(table) : table.newScan();
         // MVCC / time-travel pin: a tag/branch pins by REF (so a later commit to the ref is honored, legacy
         // parity), else by snapshot id (legacy createTableScan: useRef when info.getRef()!=null else useSnapshot).
-        if (handle.hasSnapshotPin() && supportsSnapshotSelection(handle)) {
+        // Workers already scan the frozen table. Re-selecting its snapshot can undo a schema-only rename.
+        boolean sharedRewrite = handle.getRewriteFileScope() != null
+                && IcebergStatementScope.workerRead(session, handle.getDbName(), handle.getTableName()) != null;
+        if (!sharedRewrite && handle.hasSnapshotPin() && supportsSnapshotSelection(handle)) {
             if (handle.getRef() != null) {
                 scan = scan.useRef(handle.getRef());
             } else {

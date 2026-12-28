@@ -187,9 +187,15 @@ public final class ConnectorSessionBuilder {
                 });
             }
         }
-        return new ConnectorSessionImpl(queryId, user, timeZone, locale,
+        ConnectorSession session = new ConnectorSessionImpl(queryId, user, timeZone, locale,
                 catalogId, catalogName, catalogProperties, sessionProperties, sid, cred,
                 scope, captureBeExecVersion());
+        // A rewrite worker needs the driver's read table before binding its scan and sink.
+        ConnectContext ctx = connectContext != null ? connectContext : ConnectContext.get();
+        if (scope != ConnectorStatementScope.NONE && ctx != null && ctx.getStatementContext() != null) {
+            session.setCurrentTransaction(ctx.getStatementContext().getRewriteSharedTransaction());
+        }
+        return session;
     }
 
     /**
