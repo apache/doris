@@ -199,6 +199,14 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         createTag(topTable, "top_cp_promote", topCpPromote)
 
         spark_paimon_multi """
+            DROP TABLE IF EXISTS paimon.${dbName}.stable_events;
+            CREATE TABLE paimon.${dbName}.stable_events (
+                id INT, events ARRAY<STRUCT<ignored: INT, detail: INT>>
+            ) USING paimon;
+            INSERT INTO paimon.${dbName}.stable_events VALUES
+                (1, array(named_struct('ignored', 0, 'detail', 7))),
+                (2, array(named_struct('ignored', 7, 'detail', 0)));
+
             DROP TABLE IF EXISTS paimon.${dbName}.shape_history;
             CREATE TABLE paimon.${dbName}.shape_history (
                 id INT, events ARRAY<STRUCT<keep: INT, detail: STRUCT<a: INT>>>
@@ -642,6 +650,11 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("select count(events[1]), count(size(events)) from shape_history", [[1,1]])
                 check("select count(map_size(m)) from pair_history", [[1]])
                 check("select array_enumerate(events)[2] from shape_history", [[2]])
+                check("""select size(array_zip(events,events)), size(array_split(events,[false,true])),
+                        size(map_from_arrays([10,20],events)) from shape_history""", [[2,2,2]])
+                check("""select id from stable_events inner join unnest(events) as x(e)
+                        on struct_element(e,'detail')=7""", [[1]])
+                check('select size(payload) from cardinality_history$binlog', [[1]])
                 check("""select size(reverse(events)), size(array_popback(events)), size(array_popfront(events)),
                         size(array_sortby(events,[2,1])), size(coalesce(events,array_slice(events,1,1))),
                         size(array_concat(events,events)), size(case when id=1 then events else reverse(events) end)

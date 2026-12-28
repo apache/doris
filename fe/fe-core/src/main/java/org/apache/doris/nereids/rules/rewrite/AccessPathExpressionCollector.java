@@ -55,6 +55,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySplit;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayZip;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
@@ -65,6 +66,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsEn
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsKey;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsValue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromArrays;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
@@ -163,6 +165,22 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visit(Expression expr, CollectorContext context) {
+        // Length and validity consume the shapes of these arrays. Split masks
+        // and map keys still affect the result and must keep their value paths.
+        if (logicalOnly && context.type == ColumnAccessPathType.META
+                && context.accessPathBuilder.getPathList().size() == 1
+                && (expr instanceof ArrayZip || expr instanceof ArraySplit || expr instanceof ArrayReverseSplit
+                        || expr instanceof MapFromArrays)) {
+            for (int i = 0; i < expr.arity(); i++) {
+                CollectorContext child = new CollectorContext(context.statementContext, context.bottomFilter);
+                if (expr instanceof ArrayZip || i == (expr instanceof MapFromArrays ? 1 : 0)) {
+                    collectOffsets(expr.child(i), child);
+                } else {
+                    expr.child(i).accept(this, child);
+                }
+            }
+            return null;
+        }
         // Indices depend only on the input offsets, even when their values are projected.
         if (logicalOnly && expr instanceof ArrayEnumerate) {
             collectOffsets(expr.child(0), new CollectorContext(context.statementContext, context.bottomFilter));

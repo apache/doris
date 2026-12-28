@@ -53,10 +53,13 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopBack;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopFront;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySplit;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayZip;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromArrays;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
@@ -152,6 +155,9 @@ public class LogicalFileScanTest {
                     new Alias(new Cardinality(new CaseWhen(List.of(
                             new WhenClause(new IsNull(mask), events)), new Reverse(events)))),
                     new Alias(new Cardinality(new ArrayConcat(events, events))),
+                    new Alias(new Cardinality(new ArrayZip(events, events))),
+                    new Alias(new Cardinality(new ArraySplit(events, mask))),
+                    new Alias(new MapSize(new MapFromArrays(mask, events))),
                     new Alias(new ArrayEnumerate(events)),
                     new Alias(new Count(new Cardinality(events))))) {
                 new NestedColumnPruning().rewriteRoot(new LogicalProject<>(List.of(expr),
@@ -202,8 +208,8 @@ public class LogicalFileScanTest {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
         Mockito.when(table.supportsNestedColumnPrune()).thenReturn(true);
-        StructType type = new StructType(List.of(new StructField("detail", IntegerType.INSTANCE, true, ""),
-                new StructField("ignored", IntegerType.INSTANCE, true, "")));
+        StructType type = new StructType(List.of(new StructField("ignored", IntegerType.INSTANCE, true, ""),
+                new StructField("detail", IntegerType.INSTANCE, true, "")));
         SlotReference items = new SlotReference("items", ArrayType.of(type), true)
                 .withColumn(new Column("items", ArrayType.of(type).toCatalogDataType(), true));
         SlotReference extras = new SlotReference("extras", ArrayType.of(type), true);
@@ -228,6 +234,11 @@ public class LogicalFileScanTest {
         Assertions.assertNotSame(filtered, pruned);
         Assertions.assertEquals(1, pruned.getConjuncts().size());
         Assertions.assertTrue(pruned.getConjuncts().get(0) instanceof IsNull);
+        Slot output = pruned.getGeneratorOutput().get(0);
+        Slot predicate = pruned.getConjuncts().get(0).getInputSlots().iterator().next();
+        Assertions.assertEquals(new StructType(List.of(type.getFields().get(1))), output.getDataType());
+        Assertions.assertEquals(output.getExprId(), predicate.getExprId());
+        Assertions.assertEquals(output.getDataType(), predicate.getDataType());
         context.getSessionVariable().enablePruneNestedColumns = false;
         statement.resetConnectorStatementScope();
         SlotReference pair = new SlotReference("pair", new StructType(List.of(

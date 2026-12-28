@@ -2262,6 +2262,14 @@ public class PaimonScanPlanProviderTest {
                     .withLogicalReadPaths(Map.of(List.of(), false));
             Assertions.assertFalse(provider.planScan(session,
                     ConnectorScanRequest.builder(handle, List.of(placeholder)).build()).isEmpty());
+            PaimonTableHandle binlog = PaimonTableHandle.forSystemTable("db", "events_table", "binlog", true);
+            binlog.setPaimonTable(SystemTableLoader.load("binlog", (FileStoreTable) ops.table));
+            binlog.setSysBaseTable((FileStoreTable) ops.table);
+            binlog.setSystemTableSource(ops.table);
+            ConnectorColumnHandle size = new PaimonColumnHandle("events", 2)
+                    .withLogicalReadPaths(Map.of(List.of("events"), false));
+            Assertions.assertFalse(provider.planScan(session,
+                    ConnectorScanRequest.builder(binlog, List.of(size)).build()).isEmpty());
             if (anchored) {
                 List<ConnectorScanRange> ranges = provider.planScan(session, nested);
                 Assertions.assertEquals(1, ranges.size());

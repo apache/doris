@@ -600,6 +600,41 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void groupedSumUsesJavaWhenRetractingFromNull() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.DOUBLE()).column("seq", DataTypes.INT()).primaryKey("id"),
+                Map.of("merge-engine", "partial-update", "fields.v.aggregate-function", "sum",
+                        "fields.seq.sequence-group", "v"));
+        for (int sequence = 1; sequence <= 4; sequence++) {
+            commit(table, GenericRow.of(1, null, sequence));
+        }
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 0.0, 5));
+        assertRead(table, false, row -> Double.doubleToRawLongBits(row.getDouble(1)), List.of(Long.MIN_VALUE));
+    }
+
+    @Test
+    public void javaOnlyOptionSpellingsFallBackBeforeOpen() throws Exception {
+        for (String remove : List.of("FALSE", "falſe")) {
+            FileStoreTable table = table(DataTypes.INT(), Map.of("merge-engine", "partial-update",
+                    "partial-update.remove-record-on-delete", remove));
+            for (int i = 1; i <= 5; i++) {
+                commit(table, GenericRow.of(1, i));
+            }
+            assertRead(table, remove.equals("FALSE"), row -> row.getInt(1), List.of(5));
+        }
+        DataType nested = DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT())));
+        for (String key : List.of("nested-sequence-field", "count-limit")) {
+            Map<String, String> options = new HashMap<>(aggregate("nested_update"));
+            options.put("fields.v." + key, key.equals("count-limit") ? "２" : ",");
+            FileStoreTable table = table(nested, options);
+            for (int i = 1; i <= 5; i++) {
+                commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(i)})));
+            }
+            assertRead(table, false, row -> row.getArray(1).size(), List.of(key.equals("count-limit") ? 2 : 5));
+        }
+    }
+
+    @Test
     public void testReorderedMapRetractions() throws Exception {
         Map<Integer, Integer> entries = new LinkedHashMap<>();
         entries.put(1, 11);

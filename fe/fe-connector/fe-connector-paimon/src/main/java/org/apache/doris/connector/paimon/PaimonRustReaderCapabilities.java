@@ -78,7 +78,8 @@ final class PaimonRustReaderCapabilities {
                         || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE);
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
-        incompatibleRetractions = schema != null && options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE
+        // Partial-update sequence groups run the same field reducers as aggregation.
+        incompatibleRetractions = schema != null && requiresReduction
                 && schema.fields().stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
@@ -297,7 +298,9 @@ final class PaimonRustReaderCapabilities {
         if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             // Removing records on DELETE also removes UPDATE_BEFORE in Rust, unlike Java.
             // File delete counts cannot distinguish those two row kinds.
-            if (Boolean.parseBoolean(options.get("partial-update.remove-record-on-delete"))
+            // Java folds Unicode booleans, while the Rust validator only accepts ASCII.
+            String remove = options.getOrDefault("partial-update.remove-record-on-delete", "false");
+            if (!"false".equalsIgnoreCase(remove) || remove.chars().anyMatch(c -> c > 127)
                     || !compatibleNames(options.get("partial-update.remove-record-on-sequence-group"))) {
                 return false;
             }
@@ -395,7 +398,11 @@ final class PaimonRustReaderCapabilities {
             case "nested_update":
                 // Keyed reductions enumerate different hash maps in Java and Rust. Array order
                 // is observable through subscripts, including when one nested key is null.
-                return !options.containsKey(prefix + ".nested-key") && type instanceof ArrayType
+                // Java drops trailing empty sequence names and accepts Unicode digits.
+                return !options.containsKey(prefix + ".nested-key")
+                        && !options.containsKey(prefix + ".nested-sequence-field")
+                        && options.getOrDefault(prefix + ".count-limit", "").chars().allMatch(c -> c < 128)
+                        && type instanceof ArrayType
                         && ((ArrayType) type).getElementType() instanceof RowType;
             case "nested_partial_update":
                 // The Java factory requires a nested key for this variant.

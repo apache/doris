@@ -2925,59 +2925,83 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
     // FormatReaderMapping prunes a struct recursively. Sharing a container ID alone
     // does not preserve its null bit or offsets if every physical leaf disappeared.
-    private static boolean hasPhysicalLeaf(DataType old, DataType current) {
-        if (old instanceof RowType source && current instanceof RowType target) {
-            for (DataField field : target.getFields()) {
-                if (source.containsField(field.id())
-                        && hasPhysicalLeaf(source.getField(field.id()).type(), field.type())) {
-                    return true;
-                }
-            }
-            return false;
-        }
-        if (old instanceof ArrayType source && current instanceof ArrayType target) {
-            return hasPhysicalLeaf(source.getElementType(), target.getElementType());
-        }
-        if (old instanceof MapType source && current instanceof MapType target) {
-            return hasPhysicalLeaf(source.getKeyType(), target.getKeyType())
-                    && hasPhysicalLeaf(source.getValueType(), target.getValueType());
-        }
-        return true;
-    }
-
     static boolean missingPhysicalChild(DataType old, DataType current, List<String> path, int depth,
             boolean needsValue) {
-        if (!hasPhysicalLeaf(old, current)) {
+        return new NestedProjection().missingPhysicalChild(old, current, path, depth, needsValue);
+    }
+
+    // Reuse the name index and validity checks across sibling paths. Structural hashes
+    // would traverse the same wide types again on every lookup.
+    private static final class NestedProjection {
+        private final Map<RowType, Map<String, List<DataField>>> fields = new java.util.IdentityHashMap<>();
+        private final Map<DataType, Map<DataType, Boolean>> leaves = new java.util.IdentityHashMap<>();
+
+        private boolean hasPhysicalLeaf(DataType old, DataType current) {
+            if (!current.is(DataTypeFamily.CONSTRUCTED)) {
+                return true;
+            }
+            return leaves.computeIfAbsent(old, ignored -> new java.util.IdentityHashMap<>())
+                    .computeIfAbsent(current, ignored -> findPhysicalLeaf(old, current));
+        }
+
+        private boolean findPhysicalLeaf(DataType old, DataType current) {
+            if (old instanceof RowType source && current instanceof RowType target) {
+                for (DataField field : target.getFields()) {
+                    if (source.containsField(field.id())
+                            && hasPhysicalLeaf(source.getField(field.id()).type(), field.type())) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            if (old instanceof ArrayType source && current instanceof ArrayType target) {
+                return hasPhysicalLeaf(source.getElementType(), target.getElementType());
+            }
+            if (old instanceof MapType source && current instanceof MapType target) {
+                return hasPhysicalLeaf(source.getKeyType(), target.getKeyType())
+                        && hasPhysicalLeaf(source.getValueType(), target.getValueType());
+            }
             return true;
         }
-        // A null test or length needs only the container. A whole value needs all its descendants.
-        String child = depth < path.size() ? path.get(depth) : null;
-        if (child == null && !needsValue) {
+
+        boolean missingPhysicalChild(DataType old, DataType current, List<String> path, int depth,
+                boolean needsValue) {
+            if (!hasPhysicalLeaf(old, current)) {
+                return true;
+            }
+            // A null test or length needs only the container. A whole value needs all its descendants.
+            String child = depth < path.size() ? path.get(depth) : null;
+            if (child == null && !needsValue) {
+                return false;
+            }
+            if (old instanceof RowType source && current instanceof RowType target) {
+                // Match the planner's normalized keys. Case-insensitive comparison also folds dotless i.
+                List<DataField> children = child == null ? target.getFields()
+                        : fields.computeIfAbsent(target, row -> row.getFields().stream()
+                                .collect(Collectors.groupingBy(field -> field.name().toLowerCase(Locale.ROOT))))
+                                .getOrDefault(child.toLowerCase(Locale.ROOT), List.of());
+                for (DataField field : children) {
+                    if (source.containsField(field.id())
+                            && missingPhysicalChild(source.getField(field.id()).type(), field.type(),
+                                    path, depth + 1, needsValue)) {
+                        return true;
+                    }
+                }
+            } else if (old instanceof ArrayType source && current instanceof ArrayType target) {
+                return missingPhysicalChild(source.getElementType(), target.getElementType(), path,
+                        depth + 1, needsValue);
+            } else if (old instanceof MapType source && current instanceof MapType target) {
+                // Element access (*) consumes keys for lookup and follows the remaining path on values.
+                boolean lookup = "*".equals(child);
+                return ((child == null || lookup || "KEYS".equals(child))
+                        && missingPhysicalChild(source.getKeyType(), target.getKeyType(), path,
+                                lookup ? path.size() : depth + 1, lookup || needsValue))
+                        || ((child == null || lookup || "VALUES".equals(child))
+                        && missingPhysicalChild(source.getValueType(), target.getValueType(), path,
+                                depth + 1, needsValue));
+            }
             return false;
         }
-        if (old instanceof RowType source && current instanceof RowType target) {
-            // Match the planner's normalized keys. Case-insensitive comparison also folds dotless i.
-            String key = child == null ? null : child.toLowerCase(Locale.ROOT);
-            for (DataField field : target.getFields()) {
-                if ((key == null || field.name().toLowerCase(Locale.ROOT).equals(key))
-                        && source.containsField(field.id())
-                        && missingPhysicalChild(source.getField(field.id()).type(), field.type(),
-                                path, depth + 1, needsValue)) {
-                    return true;
-                }
-            }
-        } else if (old instanceof ArrayType source && current instanceof ArrayType target) {
-            return missingPhysicalChild(source.getElementType(), target.getElementType(), path, depth + 1, needsValue);
-        } else if (old instanceof MapType source && current instanceof MapType target) {
-            // Element access (*) consumes keys for lookup and follows the remaining path on values.
-            boolean lookup = "*".equals(child);
-            return ((child == null || lookup || "KEYS".equals(child))
-                    && missingPhysicalChild(source.getKeyType(), target.getKeyType(), path,
-                            lookup ? path.size() : depth + 1, lookup || needsValue))
-                    || ((child == null || lookup || "VALUES".equals(child))
-                    && missingPhysicalChild(source.getValueType(), target.getValueType(), path, depth + 1, needsValue));
-        }
-        return false;
     }
 
     // One instance per branch per scan. Building a RowType validates every field name, so
@@ -3069,12 +3093,15 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 // Dropping all original children loses parent validity and offsets in both SDKs.
                 Map<List<String>, Boolean> paths = logicalPaths.getOrDefault(
                         field.name().toLowerCase(Locale.ROOT), Map.of(List.of(), true));
+                NestedProjection nested = new NestedProjection();
                 for (Map.Entry<List<String>, Boolean> path : paths.entrySet()) {
-                    // A synthetic slot supplies rows even when its own null flag cannot be reconstructed.
-                    if (path.getKey().isEmpty() && !path.getValue()) {
+                    // A synthetic slot or the outer binlog array provides cardinality
+                    // independently of the underlying field and its null flag.
+                    if (path.getKey().size() < pathDepth && !path.getValue()) {
                         continue;
                     }
-                    if (missingPhysicalChild(source.type(), field.type(), path.getKey(), pathDepth, path.getValue())) {
+                    if (nested.missingPhysicalChild(source.type(), field.type(), path.getKey(), pathDepth,
+                            path.getValue())) {
                         throw new DorisConnectorException("Cannot read Paimon column " + field.name()
                                 + " because a nested struct has no common child with file schema " + id);
                     }
