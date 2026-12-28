@@ -28,6 +28,7 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.iceberg.source.IcebergScanNode;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.properties.DataTrait;
 import org.apache.doris.nereids.properties.LogicalProperties;
@@ -96,6 +97,64 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
                 + "distributed by hash(k1) buckets 3\n"
                 + "properties('replication_num' = '1');");
         connectContext.getSessionVariable().setDisableNereidsRules("prune_empty_partition");
+    }
+
+    @Test
+    public void testSingleIcebergScanKeepsSynchronousPlanning() throws Exception {
+        IcebergScanNode only = Mockito.mock(IcebergScanNode.class);
+        PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(only));
+        Mockito.verify(only).finalizeForNereids();
+        Mockito.verifyNoMoreInteractions(only);
+    }
+
+    @Test
+    public void testIcebergCleanupAfterOverlappingFailures() throws Exception {
+        IcebergScanNode first = Mockito.mock(IcebergScanNode.class);
+        IcebergScanNode second = Mockito.mock(IcebergScanNode.class);
+        IcebergScanNode untouched = Mockito.mock(IcebergScanNode.class);
+        UserException failure = new UserException("first scan");
+        Mockito.when(first.canOverlapSplitPlanning()).thenReturn(true);
+        Mockito.when(second.canOverlapSplitPlanning()).thenReturn(true);
+        Mockito.when(first.hasBatchSplitSource()).thenReturn(true);
+        Mockito.when(first.startFinalizeForNereids()).thenReturn(() -> {
+            throw failure;
+        });
+        Mockito.when(second.startFinalizeForNereids()).thenThrow(new UserException("second scan"));
+        Mockito.doThrow(new IllegalStateException("cleanup")).when(first).stop();
+        RuntimeException err = Assertions.assertThrows(RuntimeException.class, () ->
+                PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, untouched)));
+        Assertions.assertSame(failure, err.getCause());
+        Assertions.assertEquals(1, failure.getSuppressed().length);
+        Mockito.verify(first).stop();
+        Mockito.verify(second).stop();
+        Mockito.verifyNoInteractions(untouched);
+    }
+
+    @Test
+    public void testIcebergStartsBeforeWaitAndFinishesInOrder() throws Exception {
+        IcebergScanNode first = Mockito.mock(IcebergScanNode.class);
+        IcebergScanNode second = Mockito.mock(IcebergScanNode.class);
+        ScanNode other = Mockito.mock(ScanNode.class);
+        List<String> events = new ArrayList<>();
+        Mockito.when(first.canOverlapSplitPlanning()).thenReturn(true);
+        Mockito.when(first.hasBatchSplitSource()).thenReturn(true);
+        // A compatibility fallback must drain the preceding batch before its own finalization.
+        Mockito.when(second.hasBatchSplitSource()).thenReturn(false);
+        Mockito.when(second.canOverlapSplitPlanning()).thenReturn(true);
+        Mockito.when(first.startFinalizeForNereids()).thenAnswer(call -> {
+            events.add("start1");
+            return (org.apache.doris.datasource.FileQueryScanNode.ScanFinalizer) () -> events.add("finish1");
+        });
+        Mockito.when(second.startFinalizeForNereids()).thenAnswer(call -> {
+            events.add("start2");
+            return (org.apache.doris.datasource.FileQueryScanNode.ScanFinalizer) () -> events.add("finish2");
+        });
+        Mockito.doAnswer(call -> {
+            events.add("other");
+            return null;
+        }).when(other).finalizeForNereids();
+        PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, other));
+        Assertions.assertEquals(ImmutableList.of("start1", "start2", "finish1", "finish2", "other"), events);
     }
 
     @Test

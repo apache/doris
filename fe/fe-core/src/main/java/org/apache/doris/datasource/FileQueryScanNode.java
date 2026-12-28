@@ -339,11 +339,19 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     // Create scan range locations and the statistics.
     protected void doFinalize() throws UserException {
+        beginFinalize();
+        createScanRangeLocations();
+        finishFinalize();
+    }
+
+    protected void beginFinalize() {
         if (ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setFinalizeScanNodeStartTime();
         }
         convertPredicate();
-        createScanRangeLocations();
+    }
+
+    protected void finishFinalize() throws UserException {
         updateRequiredSlots();
         if (ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setFinalizeScanNodeFinishTime();
@@ -443,11 +451,22 @@ public abstract class FileQueryScanNode extends FileScanNode {
         return Optional.empty();
     }
 
+    @FunctionalInterface
+    public interface ScanFinalizer {
+        void finish() throws UserException;
+    }
+
     @Override
     public void createScanRangeLocations() throws UserException {
+        startScanRangeLocations(false).finish();
+    }
+
+    // Only the existing split producer runs in the background. Always call finish on the
+    // planning thread before reading scan parameters or handing the node to the coordinator.
+    protected ScanFinalizer startScanRangeLocations(boolean overlap) throws UserException {
         long start = System.currentTimeMillis();
         StmtExecutor executor = ConnectContext.get().getExecutor();
-        if (executor != null) {
+        if (!overlap && executor != null) {
             executor.getSummaryProfile().setGetSplitsStartTime();
         }
         TFileFormatType fileFormatType = getFileFormatType();
@@ -482,7 +501,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 curLocations.addToLocations(location);
                 scanRangeLocations.add(curLocations);
                 scanBackendIds.add(backendId);
-                return;
+                return () -> { };
             }
         }
 
@@ -492,7 +511,6 @@ public abstract class FileQueryScanNode extends FileScanNode {
             params.setProperties(locationProperties);
         }
 
-        int numBackends = backendPolicy.numBackends();
         List<String> pathPartitionKeys = getPathPartitionKeys();
 
         boolean admissionResult = true;
@@ -501,8 +519,9 @@ public abstract class FileQueryScanNode extends FileScanNode {
             admissionResult = fileCacheAdmissionCheck();
         }
 
-        if (sessionVariable.getEnableExternalTableBatchMode() && isBatchMode()) {
-            long maxWaitTime = sessionVariable.getFetchSplitsMaxWaitTime();
+        boolean batch = sessionVariable.getEnableExternalTableBatchMode() && isBatchMode();
+        long maxWaitTime = sessionVariable.getFetchSplitsMaxWaitTime();
+        if (batch) {
             Preconditions.checkArgument(maxWaitTime > 0, "fetch_splits_max_wait_time_ms must be positive");
             // File splits are generated lazily, and fetched by backends while scanning.
             // Only provide the unique ID of split source to backend.
@@ -512,8 +531,33 @@ public abstract class FileQueryScanNode extends FileScanNode {
             if (executor != null) {
                 executor.registerSplitAssignment(assignment, this::stop);
             }
-            splitAssignment.init(Math.min(sessionVariable.getFirstSplitWaitTimeoutMs(),
-                    Math.max(1L, ConnectContext.get().getExecTimeoutS() * 1000L)));
+            long timeoutMillis = Math.min(sessionVariable.getFirstSplitWaitTimeoutMs(),
+                    Math.max(1L, ConnectContext.get().getExecTimeoutS() * 1000L));
+            if (overlap) {
+                assignment.start();
+                boolean admitted = admissionResult;
+                return () -> {
+                    if (executor != null) {
+                        // Measure this scan's wait, excluding the work to finish earlier scans.
+                        executor.getSummaryProfile().setGetSplitsStartTime();
+                    }
+                    assignment.awaitFirstSplit(timeoutMillis);
+                    finishScanRangeLocations(executor, start, locationProperties, pathPartitionKeys,
+                            admitted, true, maxWaitTime);
+                };
+            }
+            assignment.init(timeoutMillis);
+        }
+        finishScanRangeLocations(executor, start, locationProperties, pathPartitionKeys,
+                admissionResult, batch, maxWaitTime);
+        return () -> { };
+    }
+
+    private void finishScanRangeLocations(StmtExecutor executor, long start, Map<String, String> locationProperties,
+            List<String> pathPartitionKeys, boolean admissionResult, boolean batch, long maxWaitTime)
+            throws UserException {
+        int numBackends = backendPolicy.numBackends();
+        if (batch) {
             if (executor != null) {
                 executor.getSummaryProfile().setGetSplitsFinishTime();
             }
@@ -536,7 +580,7 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 SplitSource splitSource = new SplitSource(backend, splitAssignment, maxWaitTime,
                         sessionVariable.splitInitialBatchSize);
                 splitSources.add(splitSource);
-                assignment.publishSource(splitSource, Env.getCurrentEnv().getSplitSourceManager());
+                splitAssignment.publishSource(splitSource, Env.getCurrentEnv().getSplitSourceManager());
                 TScanRangeLocations curLocations = newLocations();
                 TSplitSource tSource = new TSplitSource();
                 tSource.setSplitSourceId(splitSource.getUniqueId());

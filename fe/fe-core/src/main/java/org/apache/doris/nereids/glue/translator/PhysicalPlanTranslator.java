@@ -47,6 +47,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.FileQueryScanNode;
@@ -336,13 +337,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
         IcebergScanNode.prepareStatementScanTaskReuse(context.getScanNodes());
-        for (ScanNode scanNode : context.getScanNodes()) {
-            try {
-                scanNode.finalizeForNereids();
-            } catch (Exception e) {
-                throw new RuntimeException(e.getMessage(), e);
-            }
-        }
+        finalizeScanNodes(context.getScanNodes());
 
         if (isSimpleQuery(physicalPlan)) {
             // the simple query maybe has two fragments or one fragment
@@ -352,6 +347,59 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
         return rootFragment;
+    }
+
+    // Let independent Iceberg producers fetch the first batch concurrently. Keep all
+    // planner state on this thread and register split sources in their original order.
+    static void finalizeScanNodes(List<ScanNode> scans) {
+        int limit = Math.min(scans.size(), Config.external_scan_split_threads);
+        List<FileQueryScanNode.ScanFinalizer> pending = new ArrayList<>();
+        int started = 0;
+        try {
+            for (ScanNode scan : scans) {
+                started++;
+                boolean overlap;
+                try {
+                    overlap = limit > 1 && scan instanceof IcebergScanNode
+                            && ((IcebergScanNode) scan).canOverlapSplitPlanning();
+                    if (overlap) {
+                        pending.add(((IcebergScanNode) scan).startFinalizeForNereids());
+                    }
+                } catch (Exception startFailure) {
+                    // Preserve planning errors in scan order.
+                    finishScans(pending);
+                    throw startFailure;
+                }
+                // A rewrite or upgrade check may have selected synchronous planning.
+                if (!overlap || !scan.hasBatchSplitSource() || pending.size() >= limit) {
+                    finishScans(pending);
+                }
+                if (!overlap) {
+                    scan.finalizeForNereids();
+                }
+            }
+            finishScans(pending);
+        } catch (Exception e) {
+            // There is no coordinator for a failed translation. Do not leave producers or
+            // registered sources alive across retry, even if Flight later defers cleanup.
+            for (ScanNode scan : scans.subList(0, started)) {
+                if (scan instanceof IcebergScanNode) {
+                    try {
+                        ((IcebergScanNode) scan).stop();
+                    } catch (Exception cleanupFailure) {
+                        e.addSuppressed(cleanupFailure);
+                    }
+                }
+            }
+            throw new RuntimeException(e.getMessage(), e);
+        }
+    }
+
+    private static void finishScans(List<FileQueryScanNode.ScanFinalizer> pending) throws UserException {
+        for (FileQueryScanNode.ScanFinalizer finalizer : pending) {
+            finalizer.finish();
+        }
+        pending.clear();
     }
 
     /* ********************************************************************************************

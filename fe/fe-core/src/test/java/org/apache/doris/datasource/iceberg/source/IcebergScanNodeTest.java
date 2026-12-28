@@ -821,6 +821,51 @@ public class IcebergScanNodeTest {
         }
     }
 
+    @Test
+    public void testOverlapKeepsManifestModeThroughPlanning() throws Exception {
+        TestIcebergScanNode node = new TestIcebergScanNode(new SessionVariable(), false, true) {
+            @Override
+            protected boolean isBatchModeEnabled() {
+                return true;
+            }
+        };
+        setBackendPolicy(node, Collections.emptyList());
+        IcebergSource source = mockIcebergSource(10L, 20L);
+        setIcebergSource(node, source);
+        IcebergExternalCatalog catalog = (IcebergExternalCatalog) source.getCatalog();
+        TableScan scan = Mockito.mock(TableScan.class);
+        Mockito.when(scan.planFiles()).thenReturn(CloseableIterable.empty());
+        try (MockedStatic<IcebergUtils> utils = Mockito.mockStatic(IcebergUtils.class)) {
+            utils.when(() -> IcebergUtils.isManifestCacheEnabled(catalog)).thenReturn(false, true);
+            Assert.assertTrue(node.canOverlapSplitPlanning());
+            try (CloseableIterable<FileScanTask> tasks = node.planFileScanTaskWithoutReuse(scan)) {
+                Assert.assertFalse(tasks.iterator().hasNext());
+            }
+            utils.verify(() -> IcebergUtils.isManifestCacheEnabled(catalog), Mockito.times(1));
+        }
+    }
+
+    @Test
+    public void testSingleDataManifestForOverlap() {
+        TableScan scan = Mockito.mock(TableScan.class);
+        Table table = Mockito.mock(Table.class);
+        Snapshot snapshot = Mockito.mock(Snapshot.class);
+        FileIO io = Mockito.mock(FileIO.class);
+        ManifestFile manifest = Mockito.mock(ManifestFile.class);
+        Mockito.when(scan.table()).thenReturn(table);
+        Mockito.when(table.io()).thenReturn(io);
+        Assert.assertFalse(IcebergScanNode.hasSingleDataManifest(scan));
+        Mockito.when(scan.snapshot()).thenReturn(snapshot);
+        Mockito.when(snapshot.dataManifests(io)).thenReturn(ImmutableList.of(manifest));
+        Mockito.when(snapshot.deleteManifests(io)).thenReturn(ImmutableList.of());
+        Assert.assertTrue(IcebergScanNode.hasSingleDataManifest(scan));
+        Mockito.when(snapshot.deleteManifests(io)).thenReturn(ImmutableList.of(manifest));
+        Assert.assertFalse(IcebergScanNode.hasSingleDataManifest(scan));
+        Mockito.when(snapshot.deleteManifests(io)).thenReturn(ImmutableList.of());
+        Mockito.when(snapshot.dataManifests(io)).thenReturn(ImmutableList.of(manifest, manifest));
+        Assert.assertFalse(IcebergScanNode.hasSingleDataManifest(scan));
+    }
+
     private static class ExactFallbackIcebergScanNode extends IcebergScanNode {
         private final TableScan tableScan;
         private int exactPlanFileScanCalls;
@@ -2987,9 +3032,23 @@ public class IcebergScanNodeTest {
     @Test
     public void testCreateScanRangeLocationsRejectsSmoothUpgradeSourceForRecursiveDefault()
             throws Exception {
+        checkRecursiveDefaultUpgrade(false);
+    }
+
+    @Test
+    public void testUpgradeAfterOverlapAdmissionDoesNotEnumerateDeleteFreeTasks() throws Exception {
+        checkRecursiveDefaultUpgrade(true);
+    }
+
+    private void checkRecursiveDefaultUpgrade(boolean overlap) throws Exception {
         SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.enableFileScannerV2 = true;
-        TestIcebergScanNode node = new TestIcebergScanNode(sessionVariable);
+        TestIcebergScanNode node = new TestIcebergScanNode(sessionVariable, false, overlap) {
+            @Override
+            protected boolean isBatchModeEnabled() {
+                return true;
+            }
+        };
 
         Types.NestedField existing = Types.NestedField.optional(
                 3, "existing", Types.IntegerType.get());
@@ -3020,8 +3079,31 @@ public class IcebergScanNodeTest {
         context.setStatementContext(new StatementContext());
         context.setThreadLocalInfo();
         try {
-            UserException exception = Assert.assertThrows(
-                    UserException.class, node::createScanRangeLocations);
+            UserException exception;
+            if (overlap) {
+                IcebergSource source = mockIcebergSource(10L, 20L);
+                Mockito.when(source.getTargetTable()).thenReturn(Mockito.mock(TableIf.class));
+                setIcebergSource(node, source);
+                setPreExecutionAuthenticator(node, new ExecutionAuthenticator() {
+                });
+                FileIO io = Mockito.mock(FileIO.class);
+                Snapshot snapshot = Mockito.mock(Snapshot.class);
+                Mockito.when(snapshot.summary()).thenReturn(Collections.emptyMap());
+                ManifestFile manifest = Mockito.mock(ManifestFile.class);
+                Mockito.when(snapshot.dataManifests(io)).thenReturn(ImmutableList.of(manifest));
+                Mockito.when(snapshot.deleteManifests(io)).thenReturn(ImmutableList.of());
+                Mockito.when(table.io()).thenReturn(io);
+                Mockito.when(tableScan.table()).thenReturn(table);
+                Mockito.when(tableScan.snapshot()).thenReturn(snapshot);
+                Mockito.when(tableScan.planFiles()).thenReturn(CloseableIterable.empty());
+                Mockito.when(smoothUpgradeSource.isSmoothUpgradeSrc()).thenReturn(false);
+                Assert.assertTrue(node.canOverlapSplitPlanning());
+                Mockito.when(smoothUpgradeSource.isSmoothUpgradeSrc()).thenReturn(true);
+                exception = Assert.assertThrows(UserException.class, node::startFinalizeForNereids);
+                Mockito.verify(tableScan, Mockito.never()).planFiles();
+            } else {
+                exception = Assert.assertThrows(UserException.class, node::createScanRangeLocations);
+            }
             Assert.assertEquals(
                     "Current Iceberg scan semantics are unavailable while backend 10006"
                             + " is a smooth upgrade source",
@@ -3034,6 +3116,11 @@ public class IcebergScanNodeTest {
     @Test
     public void testCreateScanRangeLocationsFallsBackToExactTasksForSmoothUpgradeSource()
             throws Exception {
+        checkExactPlanningForUpgrade(false);
+        checkExactPlanningForUpgrade(true);
+    }
+
+    private void checkExactPlanningForUpgrade(boolean overlap) throws Exception {
         Schema schema = new Schema(
                 Types.NestedField.optional(7, "delete_key", Types.IntegerType.get()));
         DeleteFile equalityDelete = equalityDeleteFile(
@@ -3059,7 +3146,7 @@ public class IcebergScanNodeTest {
         setPreExecutionAuthenticator(node, new ExecutionAuthenticator() {
         });
         node.addSlot(1, IcebergUtils.parseSchema(schema, false, false).get(0));
-        setPrivateField(node, "isBatchMode", true);
+        setPrivateField(node, "isBatchMode", !overlap);
 
         Backend smoothUpgradeSource = Mockito.mock(Backend.class);
         Mockito.when(smoothUpgradeSource.isSmoothUpgradeSrc()).thenReturn(true);
@@ -3071,8 +3158,15 @@ public class IcebergScanNodeTest {
         context.setStatementContext(new StatementContext());
         context.setThreadLocalInfo();
         try {
-            UserException exception = Assert.assertThrows(
-                    UserException.class, node::createScanRangeLocations);
+            UserException exception;
+            if (overlap) {
+                org.apache.doris.datasource.FileQueryScanNode.ScanFinalizer finish = node.startFinalizeForNereids();
+                Assert.assertFalse(node.hasBatchSplitSource());
+                Assert.assertEquals(0, node.getExactPlanFileScanCalls());
+                exception = Assert.assertThrows(UserException.class, finish::finish);
+            } else {
+                exception = Assert.assertThrows(UserException.class, node::createScanRangeLocations);
+            }
             Assert.assertEquals(
                     "Current Iceberg scan semantics are unavailable while backend 10007"
                             + " is a smooth upgrade source",

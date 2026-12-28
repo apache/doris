@@ -72,6 +72,9 @@ public class SplitAssignment {
     private final Set<SplitProducer> producers = ConcurrentHashMap.newKeySet();
     private volatile long totalPartitions = -1;
     private volatile Split sampleSplit;
+    // Guarded by assignLock. A speculative scan can be ready before the planner reaches it.
+    private long firstReadNanos;
+    private long firstReadyNanos;
     private final AtomicBoolean isStopped = new AtomicBoolean(false);
     private final AtomicBoolean scheduleFinished = new AtomicBoolean(false);
 
@@ -115,24 +118,52 @@ public class SplitAssignment {
 
     public void init(long timeoutMillis) throws UserException {
         Preconditions.checkArgument(timeoutMillis > 0, "First split wait must be positive");
-        long start = System.nanoTime();
-        long budget = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        long startNanos = System.nanoTime();
+        start();
+        awaitFirstSplit(timeoutMillis, startNanos);
+    }
+
+    void start() throws UserException {
         try {
             if (needMoreSplit()) {
                 splitGenerator.startSplit(backendPolicy.numBackends());
             }
+        } catch (UserException | RuntimeException | Error e) {
+            stop();
+            throw e;
+        }
+    }
+
+    // Called by the Iceberg producer immediately before reading its first batch.
+    public void markFirstSplitStart() {
+        synchronized (assignLock) {
+            firstReadNanos = System.nanoTime();
+        }
+    }
+
+    void awaitFirstSplit(long timeoutMillis) throws UserException {
+        // Time spent queued behind an earlier scan does not consume the read budget.
+        awaitFirstSplit(timeoutMillis, 0);
+    }
+
+    private void awaitFirstSplit(long timeoutMillis, long start) throws UserException {
+        boolean deferred = start == 0;
+        long budget = TimeUnit.MILLISECONDS.toNanos(timeoutMillis);
+        try {
             synchronized (assignLock) {
+                if (deferred) {
+                    start = firstReadNanos == 0 ? System.nanoTime() : firstReadNanos;
+                }
                 while (sampleSplit == null && needMoreSplit()) {
                     long remaining = budget - (System.nanoTime() - start);
                     if (remaining <= 0) {
-                        throw new UserException("Failed to get first split after waiting for " + timeoutMillis
-                                + " ms (processed/total partitions: " + processedPartitions.get() + "/"
-                                + (totalPartitions < 0 ? "unknown" : totalPartitions)
-                                + ", enumerated files: " + enumeratedFiles.get()
-                                + ", generated splits: " + generatedSplits.get()
-                                + ", active producers: " + producers.size() + ")");
+                        throw firstSplitTimeout(timeoutMillis);
                     }
                     TimeUnit.NANOSECONDS.timedWait(assignLock, remaining);
+                }
+                // Only charge a deferred read until its first result, even if the preceding scan was slow.
+                if (deferred && !isStop() && firstReadyNanos != 0 && firstReadyNanos - start >= budget) {
+                    throw firstSplitTimeout(timeoutMillis);
                 }
             }
             if (exception != null) {
@@ -146,6 +177,15 @@ public class SplitAssignment {
             stop();
             throw e;
         }
+    }
+
+    private UserException firstSplitTimeout(long timeoutMillis) {
+        return new UserException("Failed to get first split after waiting for " + timeoutMillis
+                + " ms (processed/total partitions: " + processedPartitions.get() + "/"
+                + (totalPartitions < 0 ? "unknown" : totalPartitions)
+                + ", enumerated files: " + enumeratedFiles.get()
+                + ", generated splits: " + generatedSplits.get()
+                + ", active producers: " + producers.size() + ")");
     }
 
     public void setTotalPartitions(long count) {
@@ -208,7 +248,7 @@ public class SplitAssignment {
         synchronized (assignLock) {
             if (sampleSplit == null) {
                 sampleSplit = splits.iterator().next();
-                assignLock.notifyAll();
+                signalReady();
             }
         }
         return locations;
@@ -314,10 +354,15 @@ public class SplitAssignment {
         return splitBatchSize;
     }
 
-    private void notifyAssignment() {
-        synchronized (assignLock) {
-            assignLock.notifyAll();
+    // Called under assignLock on the first split or successful EOF.
+    private void signalReady() {
+        if (firstReadyNanos == 0) {
+            firstReadyNanos = System.nanoTime();
         }
+        assignLock.notifyAll();
+    }
+
+    private void notifyConsumers() {
         for (BlockingQueue<TScanRangeLocations> queue : assignment.values()) {
             synchronized (queue) {
                 queue.notifyAll();
@@ -357,8 +402,12 @@ public class SplitAssignment {
     }
 
     public void finishSchedule() {
-        scheduleFinished.set(true);
-        notifyAssignment();
+        // Publish EOF and its timestamp together, just like the first non-empty batch.
+        synchronized (assignLock) {
+            signalReady();
+            scheduleFinished.set(true);
+        }
+        notifyConsumers();
     }
 
     public void stop() {
@@ -367,7 +416,10 @@ public class SplitAssignment {
                 return;
             }
         }
-        notifyAssignment();
+        synchronized (assignLock) {
+            assignLock.notifyAll();
+        }
+        notifyConsumers();
         synchronized (queueSpaceListeners) {
             queueSpaceListeners.clear();
             assignment.values().forEach(BlockingQueue::clear);
