@@ -4464,6 +4464,40 @@ TEST_F(ScoringDeletePredicatesTest, FlagsOfDictionaryWordsAreTracked) {
     EXPECT_LT(tracker.consumption(), kDeletes * kWords / 10);
 }
 
+// A range condition needs every word of the dictionary, its new code and the order of the words.
+TEST_F(ScoringDeletePredicatesTest, DictionariesOfRangeConditionsAreTracked) {
+    constexpr int kWords = 16000;
+    constexpr int kColumns = 8;
+    const auto name = [](int i) { return "word" + std::to_string(i); };
+    std::vector<TabletColumn> columns {column(10, "id", FieldType::OLAP_FIELD_TYPE_INT, 4)};
+    for (int i = 0; i < kColumns; ++i) {
+        columns.push_back(column(20 + i, name(i), FieldType::OLAP_FIELD_TYPE_STRING, 65535));
+    }
+    _schema = create_schema(columns);
+    _schema->set_storage_dict_page_size(1024 * 1024);
+    ASSERT_NO_FATAL_FAILURE(write_segment(kWords, [](int id, RowCursor& row) {
+        row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
+        for (int i = 0; i < kColumns; ++i) {
+            row.mutable_field(1 + i) =
+                    Field::create_field<TYPE_STRING>(std::to_string(100000 + 2 * id));
+        }
+    }));
+    std::vector<RowsetMetaSharedPtr> deletes;
+    for (int i = 0; i < kColumns; ++i) {
+        // No row has a word between these two, but the zone maps cannot tell.
+        deletes.push_back(
+                delete_rows(5 + i, {{name(i), ">>", {"100000"}}, {name(i), "<<", {"100001"}}}));
+    }
+
+    MemTracker tracker("UT-ScoringDeletePredicates");
+    {
+        SCOPED_CONSUME_MEM_TRACKER(&tracker);
+        EXPECT_TRUE(hidden_rows(deletes).empty());
+    }
+    constexpr int kBytesPerWord = 2 * sizeof(StringRef) + sizeof(int32_t) + sizeof(size_t);
+    EXPECT_GE(tracker.peak_consumption(), kColumns * kWords * kBytesPerWord);
+}
+
 // Rows must not be hidden because a broken index gives a page the rows of another one.
 TEST_F(ScoringDeletePredicatesTest, RejectsPagesThatDoNotFormTheSegment) {
     // The zone maps alone tell that these are the rows of the first page.
