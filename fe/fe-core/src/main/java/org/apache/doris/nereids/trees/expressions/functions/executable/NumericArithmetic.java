@@ -383,9 +383,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "round")
     public static Expression round(DoubleLiteral first) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.round(0).getDouble());
+        return roundDouble(first.getValue(), 0, RoundingMode.HALF_UP);
     }
 
     /**
@@ -393,9 +391,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "round")
     public static Expression round(DoubleLiteral first, IntegerLiteral second) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.round(second.getValue()).getDouble());
+        return roundDouble(first.getValue(), second.getValue(), RoundingMode.HALF_UP);
     }
 
     /**
@@ -420,9 +416,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "ceil")
     public static Expression ceil(DoubleLiteral first) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.roundCeiling(0).getDouble());
+        return roundDouble(first.getValue(), 0, RoundingMode.CEILING);
     }
 
     /**
@@ -430,9 +424,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "ceil")
     public static Expression ceil(DoubleLiteral first, IntegerLiteral second) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.roundCeiling(second.getValue()).getDouble());
+        return roundDouble(first.getValue(), second.getValue(), RoundingMode.CEILING);
     }
 
     /**
@@ -457,9 +449,7 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "floor")
     public static Expression floor(DoubleLiteral first) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.roundFloor(0).getDouble());
+        return roundDouble(first.getValue(), 0, RoundingMode.FLOOR);
     }
 
     /**
@@ -467,9 +457,31 @@ public class NumericArithmetic {
      */
     @ExecFunction(name = "floor")
     public static Expression floor(DoubleLiteral first, IntegerLiteral second) {
-        DecimalV3Literal middleResult = DecimalV3Literal.createWithoutCheck256(
-                new BigDecimal(Double.toString(first.getValue())));
-        return new DoubleLiteral(middleResult.roundFloor(second.getValue()).getDouble());
+        return roundDouble(first.getValue(), second.getValue(), RoundingMode.FLOOR);
+    }
+
+    private static DoubleLiteral roundDouble(double value, int scale, RoundingMode mode) {
+        // Match BE's binary64 scale and its uint64 pow10 saturation.
+        long magnitude = Math.abs((long) scale);
+        double factor = magnitude > 19 ? 0x1p64 : Math.pow(10, magnitude);
+        double scaled = scale < 0 ? value / factor : value * factor;
+        double rounded = scaled;
+        switch (mode) {
+            case CEILING:
+                rounded = Math.ceil(scaled);
+                break;
+            case FLOOR:
+                rounded = Math.floor(scaled);
+                break;
+            case HALF_UP:
+                double absolute = Math.abs(scaled);
+                double whole = Math.floor(absolute);
+                rounded = Math.copySign(absolute - whole >= 0.5 ? whole + 1 : whole, scaled);
+                break;
+            default:
+                throw new IllegalArgumentException("Unsupported floating rounding mode: " + mode);
+        }
+        return new DoubleLiteral(scale < 0 ? rounded * factor : rounded / factor);
     }
 
     /**

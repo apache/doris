@@ -1372,10 +1372,8 @@ suite("doc_date_functions_test") {
     qt_monthname_ca_es """SELECT MONTHNAME('2023-07-13')"""
     
     sql """SET lc_time_names='eu_ES'"""
-    // The Basque July name changed between the JDK locale data versions.
-    quickRunTest('monthname_eu_es', "SELECT MONTHNAME('2023-07-13')", false, { row ->
-        row == ['uztaila'] ? ['uztailak'] : row
-    })
+    qt_monthname_eu_es """SELECT MONTHNAME('2023-07-13')"""
+    testFoldConst("SELECT MONTHNAME(CAST('2023-07-13' AS DATE))")
     
     sql """SET lc_time_names='gl_ES'"""
     qt_monthname_gl_es """SELECT MONTHNAME('2023-07-13')"""

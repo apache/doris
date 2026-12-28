@@ -55,7 +55,8 @@ class JdbcQueryBuilderTest {
 
     private static final String DB = "testdb";
     private static final String TABLE = "testtbl";
-    private static final Pattern POSTGRESQL_DOUBLE_CAST = Pattern.compile("CAST\\('([^']+)' AS DOUBLE PRECISION\\)");
+    private static final Pattern POSTGRESQL_DOUBLE_CAST = Pattern.compile(
+            "CAST\\('([+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?)' AS DOUBLE PRECISION\\)");
     private static final String DOUBLE_CAST_PLACEHOLDER = "CAST('<double>' AS DOUBLE PRECISION)";
 
     private JdbcQueryBuilder mysqlBuilder() {
@@ -310,6 +311,13 @@ class JdbcQueryBuilderTest {
                         + typed + " AND " + typed + ")",
                 builder.buildQuery(DB, TABLE, Collections.emptyList(), Optional.of(
                         new ConnectorBetween(id, literal, literal)), -1), value);
+    }
+
+    @Test
+    void testPostgresqlDoubleAssertionRejectsJavaSuffix() {
+        Assertions.assertThrows(AssertionError.class, () -> assertPostgresqlDoubleQuery(
+                "SELECT " + DOUBLE_CAST_PLACEHOLDER, "SELECT CAST('9.2233720368547748E18D' AS DOUBLE PRECISION)",
+                9223372036854774784.0));
     }
 
     private static void assertPostgresqlDoubleQuery(String expected, String actual, double value) {

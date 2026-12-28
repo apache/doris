@@ -91,12 +91,30 @@ function start_doris_recycler() {
     cd - || return 1
 }
 
+# shellcheck source=build-support/jdk-utils.sh
+source "$(dirname "${BASH_SOURCE[0]}")/../../../build-support/jdk-utils.sh"
+
+select_packaged_doris_java() {
+    local major
+    major="$(doris_packaged_fe_java_major "${DORIS_HOME}/fe/lib/doris-fe.jar")" || return 1
+    select_doris_java "${major}"
+}
+
+select_doris_java() {
+    local major=$1
+    if ! JAVA_HOME="$(doris_find_jdk "${major}")"; then
+        sudo apt-get update && sudo apt-get install -y "openjdk-${major}-jdk" || return 1
+        JAVA_HOME="$(doris_find_jdk "${major}")" || return 1
+    fi
+    export JAVA_HOME
+}
+
 function install_java() {
     if ! java -version >/dev/null ||
         [[ -z "$(find /usr/lib/jvm -maxdepth 1 -type d -name 'java-8-*')" ]]; then
         sudo apt update && sudo apt install openjdk-8-jdk -y >/dev/null
     fi
-    # doris master branch use java-17
+    # Keep JDK 17 available for legacy packages.
     if ! java -version >/dev/null ||
         [[ -z "$(find /usr/lib/jvm -maxdepth 1 -type d -name 'java-17-*')" ]]; then
         sudo apt update && sudo apt install openjdk-17-jdk -y >/dev/null
