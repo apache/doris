@@ -133,6 +133,62 @@
 7	70	v7	keep
 8	80	v8	keep
 
+-- !cte_scalar --
+1
+
+-- !cte_shadow --
+1
+
+-- !cte_scalar_rows --
+1	7
+2	7
+3	30
+
+-- !cte_inline --
+2
+
+-- !cte_inline_rows --
+1	18
+2	22
+3	30
+
+-- !cte_before_explain --
+4
+
+-- !cte_after_explain --
+4
+
+-- !cte_materialized --
+3
+
+-- !cte_materialized_rows --
+1	24
+2	28
+3	34
+
+-- !cte_chain --
+1
+
+-- !cte_nested --
+1
+
+-- !cte_self --
+1
+
+-- !cte_before_empty --
+8
+
+-- !cte_empty --
+0
+
+-- !cte_after_empty --
+8
+
+-- !cte_final_rows --
+1	8
+2	10
+3	15
+
 -- !complex_update --
 1
 

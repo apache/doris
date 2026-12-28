@@ -20,14 +20,20 @@ package org.apache.doris.nereids.rules.analysis;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.PrimitiveType;
 import org.apache.doris.common.NereidsException;
+import org.apache.doris.datasource.ExternalDatabase;
+import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.CTEContext;
+import org.apache.doris.nereids.analyzer.UnboundSlot;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.pattern.GeneratedPlanPatterns;
 import org.apache.doris.nereids.rules.RulePromise;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.ScalarSubquery;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.DayHourAdd;
@@ -43,10 +49,17 @@ import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.commands.PositionDeleteRowLevelDmlTransform;
+import org.apache.doris.nereids.trees.plans.commands.RowLevelDmlArgs;
+import org.apache.doris.nereids.trees.plans.commands.RowLevelDmlOp;
 import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCTE;
+import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalSort;
+import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
+import org.apache.doris.nereids.types.BigIntType;
 import org.apache.doris.nereids.types.ConnectorComputeVariantType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.SmallIntType;
@@ -57,8 +70,12 @@ import org.apache.doris.utframe.TestWithFeService;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.Optional;
 
 class BindExpressionTest extends TestWithFeService implements GeneratedPlanPatterns {
 
@@ -271,6 +288,54 @@ class BindExpressionTest extends TestWithFeService implements GeneratedPlanPatte
     @Override
     public RulePromise defaultPromise() {
         return RulePromise.REWRITE;
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = PrimitiveType.class, names = {"INT", "BIGINT"})
+    void updateBindsCteAssignmentsBeforeBuildingSinkOutput(PrimitiveType targetType) {
+        // Model the target locator and Iceberg's reserved lineage column in the input.
+        NereidsParser parser = new NereidsParser();
+        LogicalCTE<?> cte = (LogicalCTE<?>) parser.parseQuery(
+                "with src as (select cast(7 as int) v) "
+                        + "select named_struct('file_path', 'part', 'row_position', 0) as `"
+                        + Column.ICEBERG_ROWID_COL + "`, cast(42 as bigint) as _row_id from src");
+        LogicalSubQueryAlias<?> input = new LogicalSubQueryAlias<>("dest", cte.child());
+        EqualTo assignment = new EqualTo(new UnboundSlot("n"), parser.parseExpression("(select max(v) from src)"));
+        Column data = new Column("n", targetType);
+        Column lineage = new Column("_row_id", PrimitiveType.BIGINT);
+        lineage.setUniqueId(2);
+        lineage.setIsVisible(false);
+        lineage.setReservedPassthrough(true);
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.getName()).thenReturn("target");
+        Mockito.doReturn(Mockito.mock(ExternalDatabase.class)).when(table).getDatabase();
+        Mockito.doReturn(ImmutableList.of(data, lineage)).when(table).getBaseSchema(true);
+        Mockito.doReturn(Optional.of(ImmutableList.of(data))).when(table).resolveWriteColumns(Optional.empty());
+        PluginDrivenExternalTable.WriteSchemaSnapshot snapshot =
+                Mockito.mock(PluginDrivenExternalTable.WriteSchemaSnapshot.class);
+        Mockito.when(snapshot.getWriteMetadataIdentity()).thenReturn("schema-1");
+        Mockito.when(table.getWriteSchemaSnapshot()).thenReturn(snapshot);
+
+        RowLevelDmlArgs args = RowLevelDmlArgs.forUpdate(table, ImmutableList.of("target"), "dest",
+                ImmutableList.of(assignment), input, Optional.of(cte));
+        LogicalExternalRowLevelMergeSink<?> sink = (LogicalExternalRowLevelMergeSink<?>)
+                new PositionDeleteRowLevelDmlTransform().synthesize(connectContext, args, RowLevelDmlOp.UPDATE);
+        Assertions.assertTrue(sink.getOutputExprs().isEmpty());
+        LogicalCTE<?> scope = Assertions.assertInstanceOf(LogicalCTE.class, sink.child());
+        LogicalProject<?> project = Assertions.assertInstanceOf(LogicalProject.class, scope.child());
+        Assertions.assertSame(input, project.child());
+        Assertions.assertTrue(project.getProjects().get(2).anyMatch(ScalarSubquery.class::isInstance));
+
+        LogicalExternalRowLevelMergeSink<?> bound = Assertions.assertInstanceOf(LogicalExternalRowLevelMergeSink.class,
+                PlanChecker.from(connectContext).analyze(sink).getPlan());
+        Assertions.assertEquals(bound.child().getOutput(), bound.getOutputExprs());
+        Assertions.assertEquals(ImmutableList.of(MergeOperation.OPERATION_COLUMN, Column.ICEBERG_ROWID_COL,
+                "n", "_row_id"), bound.getOutput().stream().map(Slot::getName).toList());
+        Assertions.assertEquals(targetType == PrimitiveType.INT ? IntegerType.INSTANCE : BigIntType.INSTANCE,
+                bound.getOutput().get(2).getDataType());
+        Assertions.assertTrue(bound.isWritesDataFiles());
+        Assertions.assertFalse(bound.isRequireMergeCardinalityCheck());
+        Assertions.assertEquals("schema-1", bound.getBoundWriteMetadataIdentity());
     }
 
     @Test

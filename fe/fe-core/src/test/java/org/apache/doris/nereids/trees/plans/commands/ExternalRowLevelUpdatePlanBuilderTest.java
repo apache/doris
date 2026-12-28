@@ -158,9 +158,10 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         Mockito.doReturn(Optional.of(ImmutableList.of(data)))
                 .when(table).resolveWriteColumns(Optional.empty());
 
-        LogicalPlan plan = builder.buildMergePlan(ctx, basePlan, ImmutableList.of(), table);
+        LogicalPlan plan = builder.buildMergePlan(ctx, table, Optional.empty());
 
         Assertions.assertTrue(plan instanceof LogicalExternalRowLevelMergeSink);
+        Assertions.assertInstanceOf(LogicalProject.class, plan.child(0));
         Assertions.assertFalse(((LogicalExternalRowLevelMergeSink<?>) plan).isRequireMergeCardinalityCheck(),
                 "UPDATE must not request the SQL MERGE cardinality validation");
         // Projection, sink metadata, and the conflict fence must share one schema generation.
@@ -182,7 +183,8 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         LogicalPlan basePlan = new LogicalOneRowRelation(new RelationId(0),
                 ImmutableList.of(new UnboundAlias(new IntegerLiteral(1), "dummy")));
         ExternalRowLevelUpdatePlanBuilder builder = new ExternalRowLevelUpdatePlanBuilder(
-                ImmutableList.of("test_catalog", "test_db", "test_table"), null, ImmutableList.of(), basePlan);
+                ImmutableList.of("test_catalog", "test_db", "test_table"), null,
+                ImmutableList.of(new EqualTo(new UnboundSlot("c1"), new IntegerLiteral(1))), basePlan);
         Column assigned = new Column("c1", ScalarType.createType(PrimitiveType.INT));
         assigned.setConnectorDefaultValueSql("4141");
         Column unassigned = new Column("c2", ScalarType.createType(PrimitiveType.INT));
@@ -196,8 +198,7 @@ public class ExternalRowLevelUpdatePlanBuilderTest {
         Mockito.doReturn(Optional.of(ImmutableList.of(assigned, unassigned)))
                 .when(table).resolveWriteColumns(Optional.empty());
 
-        LogicalPlan plan = builder.buildMergePlan(ctx, basePlan,
-                ImmutableList.of(new EqualTo(new UnboundSlot("c1"), new IntegerLiteral(1))), table);
+        LogicalPlan plan = builder.buildMergePlan(ctx, table, Optional.empty());
 
         List<NamedExpression> outputs = ((LogicalProject<?>) plan.child(0)).getProjects();
         Assertions.assertFalse(outputs.get(2).anyMatch(e -> e instanceof Cast));

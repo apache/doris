@@ -153,10 +153,9 @@ public class PositionDeleteRowLevelDmlTransform implements RowLevelDmlTransform 
                         args.getPartitions(), args.getLogicalQuery())
                         .completeQueryPlan(ctx, args.getLogicalQuery(), externalTable);
             case UPDATE:
-                LogicalPlan query = args.getCte().orElse(args.getLogicalQuery());
                 return new ExternalRowLevelUpdatePlanBuilder(
-                        args.getNameParts(), args.getTableAlias(), args.getAssignments(), query)
-                        .buildMergePlan(ctx, query, args.getAssignments(), externalTable);
+                        args.getNameParts(), args.getTableAlias(), args.getAssignments(), args.getLogicalQuery())
+                        .buildMergePlan(ctx, externalTable, args.getCte());
             default:
                 return new ExternalRowLevelMergePlanBuilder(
                         args.getTargetNameParts(), args.getTargetAlias(), args.getCte(),

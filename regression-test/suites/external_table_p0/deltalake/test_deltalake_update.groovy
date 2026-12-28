@@ -108,6 +108,72 @@ suite("test_deltalake_update", "p0,external,deltalake,external_docker") {
         }
     }
 
+    // The SET subquery must resolve src in the WITH scope, even when a physical src exists.
+    sql "drop table if exists src"
+    sql "drop table if exists cte_input"
+    sql "drop table if exists cte_target"
+    sql "create table cte_target (id int, n bigint)"
+    sql "insert into cte_target values (1,10), (2,20), (3,30)"
+    qt_cte_scalar """with src as (select 7 v)
+            update cte_target set n=(select max(v) from src) where id=1"""
+    sql "create table src (v int)"
+    sql "insert into src values (99)"
+    qt_cte_shadow """with src as (select 7 v)
+            update cte_target set n=(select max(v) from src) where id=2"""
+    qt_cte_scalar_rows "select * from cte_target order by id"
+
+    sql "create table cte_input (id int, v int)"
+    sql "insert into cte_input values (1,7), (2,11)"
+    def oldMaterialize = sql("show variables like 'enable_cte_materialize'")[0][1]
+    def oldThreshold = sql("show variables like 'inline_cte_referenced_threshold'")[0][1]
+    def oldInlineMode = sql("show variables like 'cte_inline_mode'")[0][1]
+    def updateFrom = """with src as (select id,v from cte_input)
+            update cte_target t set n=s.v+(select max(v) from src)
+            from src s where t.id=s.id"""
+    try {
+        sql "set enable_cte_materialize=false"
+        explain {
+            sql updateFrom
+            contains "DELTA LAKE UPDATE"
+            notContains "MultiCastDataSinks"
+        }
+        qt_cte_inline updateFrom
+        qt_cte_inline_rows "select * from cte_target order by id"
+
+        // Change the inputs so a no-op cannot pass the materialized readback.
+        sql "insert into cte_input values (3,17)"
+        sql "set enable_cte_materialize=true"
+        sql "set inline_cte_referenced_threshold=1"
+        sql "set cte_inline_mode=-1"
+        qt_cte_before_explain 'select max(version) from `cte_target$history`'
+        explain {
+            sql updateFrom
+            contains "DELTA LAKE UPDATE"
+            contains "MultiCastDataSinks"
+        }
+        qt_cte_after_explain 'select max(version) from `cte_target$history`'
+        qt_cte_materialized updateFrom
+        qt_cte_materialized_rows "select * from cte_target order by id"
+    } finally {
+        sql "set cte_inline_mode=${oldInlineMode}"
+        sql "set inline_cte_referenced_threshold=${oldThreshold}"
+        sql "set enable_cte_materialize=${oldMaterialize}"
+    }
+
+    qt_cte_chain """with a as (select 7 v), b as (select v+1 v from a)
+            update cte_target set n=(select max(v) from b) where id=1"""
+    qt_cte_nested """with src as (select 7 v)
+            update cte_target set n=(select max(v) from src)
+                + (with src as (select 3 v) select max(v) from src) where id=2"""
+    qt_cte_self """with src as (select 7 v)
+            update cte_target t set n=b.n+(select max(v) from src)
+            from cte_target b where t.id=3 and b.id=1"""
+    qt_cte_before_empty 'select max(version) from `cte_target$history`'
+    qt_cte_empty """with src as (select 7 v)
+            update cte_target set n=(select max(v) from src) where id=999"""
+    qt_cte_after_empty 'select max(version) from `cte_target$history`'
+    qt_cte_final_rows "select * from cte_target order by id"
+
     // A user column called operation must remain data, independent of the routing column.
     sql "drop table if exists complex_values"
     sql """create table complex_values (id int, `operation` int, amount decimal(12,2), b varbinary,

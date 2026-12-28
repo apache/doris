@@ -112,25 +112,28 @@ public class ExternalRowLevelUpdatePlanBuilder {
     }
 
     // package-visible: the generic RowLevelDmlCommand shell delegates synthesis here.
-    LogicalPlan buildMergePlan(ConnectContext ctx, LogicalPlan logicalQuery,
-                                       List<EqualTo> assignments, ExternalTable icebergTable) {
+    LogicalPlan buildMergePlan(ConnectContext ctx, ExternalTable target, Optional<LogicalPlan> cte) {
         String tableName = tableAlias != null
                 ? tableAlias
-                : Util.getTempTableDisplayName(icebergTable.getName());
-        List<Column> writeColumns = ConnectorWriteSchemaUtils.pinAndGet(ctx, icebergTable);
+                : Util.getTempTableDisplayName(target.getName());
+        List<Column> writeColumns = ConnectorWriteSchemaUtils.pinAndGet(ctx, target);
         // pinAndGet records the identity paired with these request-scoped columns. Capture the sink snapshot
         // afterwards so a cached identity can never fence output bound from a newer connector generation.
-        PluginDrivenExternalTable table = (PluginDrivenExternalTable) icebergTable;
+        PluginDrivenExternalTable table = (PluginDrivenExternalTable) target;
         PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema = table.getWriteSchemaSnapshot();
         List<EqualTo> resolvedAssignments = assignments.stream()
                 .map(assignment -> (EqualTo) assignment.withChildren(ImmutableList.of(
                         assignment.left(),
                         ConnectorWriteSchemaUtils.resolveDefaultReferences(
-                                assignment.right(), writeColumns, icebergTable,
+                                assignment.right(), writeColumns, target,
                                 ctx, nameParts, tableAlias))))
                 .collect(Collectors.toList());
         LogicalPlan queryPlan = buildMergeProjectPlan(
                 ctx, logicalQuery, resolvedAssignments, writeColumns, tableName);
+        if (cte.isPresent()) {
+            // SET subqueries must see the same WITH definitions as FROM and WHERE.
+            queryPlan = (LogicalPlan) cte.get().withChildren(queryPlan);
+        }
 
         List<NamedExpression> outputExprs;
         if (!RowLevelDmlRowIdUtils.hasUnboundPlan(queryPlan)) {
@@ -144,8 +147,8 @@ public class ExternalRowLevelUpdatePlanBuilder {
         }
 
         return new LogicalExternalRowLevelMergeSink<>(
-                (ExternalDatabase) icebergTable.getDatabase(),
-                icebergTable,
+                (ExternalDatabase) target.getDatabase(),
+                target,
                 writeSchema.getWriteMetadataIdentity(),
                 writeColumns,
                 outputExprs,
