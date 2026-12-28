@@ -23,6 +23,7 @@
 
 #include "core/column/column.h"
 #include "core/column/column_string.h"
+#include "core/custom_allocator.h"
 #include "core/pod_array.h"
 #include "core/string_ref.h"
 #include "core/types.h"
@@ -237,7 +238,7 @@ public:
     uint32_t get_hash_value(uint32_t idx) const { return _dict.get_hash_value(_codes[idx]); }
 
     template <typename HybridSetType>
-    void find_codes(const HybridSetType* values, std::vector<UInt8>& selected) const {
+    void find_codes(const HybridSetType* values, DorisVector<UInt8>& selected) const {
         return _dict.find_codes(values, selected);
     }
 
@@ -351,7 +352,7 @@ public:
         }
 
         template <typename HybridSetType>
-        void find_codes(const HybridSetType* values, std::vector<UInt8>& selected) const {
+        void find_codes(const HybridSetType* values, DorisVector<UInt8>& selected) const {
             size_t dict_word_num = _dict_data->size();
             selected.resize(dict_word_num);
             selected.assign(dict_word_num, false);

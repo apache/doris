@@ -4437,6 +4437,30 @@ TEST_F(ScoringDeletePredicatesTest, LongStringsTakeLittleMemory) {
     expect_little_memory({delete_shared}, is_odd, 4 * 1024 * 1024);
 }
 
+// Each IN condition keeps a flag per word of the dictionary while the segment is read.
+TEST_F(ScoringDeletePredicatesTest, FlagsOfDictionaryWordsAreTracked) {
+    constexpr int kWords = 4000;
+    constexpr int kDeletes = 1000;
+    _schema = create_schema({column(10, "id", FieldType::OLAP_FIELD_TYPE_INT, 4),
+                             column(20, "word", FieldType::OLAP_FIELD_TYPE_STRING, 65535)});
+    _schema->set_storage_dict_page_size(65536);
+    write_segment(kWords, [](int id, RowCursor& row) {
+        row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
+        row.mutable_field(1) = Field::create_field<TYPE_STRING>(std::to_string(10000 + 2 * id));
+    });
+    // No row has these words, but the zone maps cannot tell.
+    const std::vector<RowsetMetaSharedPtr> deletes(
+            kDeletes, delete_rows(5, {{"word", "in", {"10001", "10003"}}}));
+
+    MemTracker tracker("UT-ScoringDeletePredicates");
+    {
+        SCOPED_CONSUME_MEM_TRACKER(&tracker);
+        EXPECT_TRUE(hidden_rows(deletes).empty());
+    }
+    EXPECT_GE(tracker.peak_consumption(), kDeletes * kWords);
+    EXPECT_LT(tracker.consumption(), kDeletes * kWords / 10);
+}
+
 // Rows must not be hidden because a broken index gives a page the rows of another one.
 TEST_F(ScoringDeletePredicatesTest, RejectsPagesThatDoNotFormTheSegment) {
     // The zone maps alone tell that these are the rows of the first page.
