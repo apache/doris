@@ -19,6 +19,7 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorMetadata;
@@ -360,18 +361,14 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
             if (latest.isPresent()) {
                 PaimonCatalogOps.PaimonSchemaSnapshot schema = latest.get();
                 return buildTableSchema(
-                        paimonHandle.getTableName(),
-                        table,
-                        schema.fields(),
+                        paimonHandle, table, schema.schemaId(), schema.fields(),
                         schema.partitionKeys(),
                         schema.primaryKeys(),
                         true);
             }
         }
         return buildTableSchema(
-                paimonHandle.getTableName(),
-                table,
-                table.rowType().getFields(),
+                paimonHandle, table, -1L, table.rowType().getFields(),
                 paimonHandle.getPartitionKeys(),
                 table.primaryKeys(),
                 !paimonHandle.isSystemTable());
@@ -415,9 +412,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
         // Branch identity must be applied before consulting either statement or historical schemas.
         PaimonCatalogOps.PaimonSchemaSnapshot schema = schemaForPin(pinned, table, schemaId);
         return buildTableSchema(
-                paimonHandle.getTableName(),
-                table,
-                schema.fields(),
+                pinned, table, schemaId, schema.fields(),
                 schema.partitionKeys(),
                 schema.primaryKeys(),
                 true);
@@ -445,9 +440,7 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
             PaimonTableHandle paimonHandle, ConnectorMvccSnapshot snapshot) {
         Table table = resolveSystemTableAt(session, paimonHandle, snapshot);
         return buildTableSchema(
-                paimonHandle.getTableName(),
-                table,
-                table.rowType().getFields(),
+                paimonHandle, table, -1L, table.rowType().getFields(),
                 paimonHandle.getPartitionKeys(),
                 table.primaryKeys(),
                 false);
@@ -478,8 +471,9 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
      * out so the latest path and the at-snapshot path ({@link #getTableSchema(ConnectorSession,
      * ConnectorTableHandle, ConnectorMvccSnapshot)}) share ONE mapping and cannot drift.
      */
-    private ConnectorTableSchema buildTableSchema(String tableName, Table table, List<DataField> fields,
-            List<String> partitionKeys, List<String> primaryKeys, boolean appendDataFileMetadataColumns) {
+    private ConnectorTableSchema buildTableSchema(PaimonTableHandle handle, Table table, long schemaId,
+            List<DataField> fields, List<String> partitionKeys, List<String> primaryKeys,
+            boolean appendDataFileMetadataColumns) {
         rejectMetadataColumnCollisions(fields);
         List<ConnectorColumn> columns = mapFields(fields, primaryKeys);
         if (appendDataFileMetadataColumns) {
@@ -517,7 +511,39 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
             // treated as non-partitioned).
             schemaProps.put(ConnectorTableSchema.PARTITION_COLUMNS_KEY, String.join(",", partitionKeys));
         }
-        return new ConnectorTableSchema(tableName, columns, "PAIMON", schemaProps);
+        Set<ConnectorCapability> capabilities = supportsNestedPruning(handle, table, schemaId, fields)
+                ? Set.of(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE) : Collections.emptySet();
+        return new ConnectorTableSchema(handle.getTableName(), columns, "PAIMON", schemaProps, capabilities);
+    }
+
+    private boolean supportsNestedPruning(PaimonTableHandle handle, Table table, long schemaId,
+            List<DataField> fields) {
+        if (schemaId == 0 || handle.isSystemTable()) {
+            return true;
+        }
+        // When every projected child is absent from an old file, both SDKs return a NULL
+        // parent, losing even array offsets and map keys. Renames preserve the original IDs.
+        try {
+            Set<Integer> nestedIds = new HashSet<>();
+            fields.forEach(field -> field.type().collectFieldIds(nestedIds));
+            if (nestedIds.isEmpty()) {
+                return true;
+            }
+            if (schemaId < 0) {
+                return false;
+            }
+            PaimonCatalogOps.PaimonSchemaSnapshot initial = schemaAtMemo.getOrLoad(handle, 0L,
+                    () -> readMetadataAuthenticated(() -> catalogOps.schemaAt(table, 0L)));
+            if (initial == null || initial.schemaId() != 0) {
+                return false;
+            }
+            Set<Integer> originalIds = new HashSet<>();
+            initial.fields().forEach(field -> field.type().collectFieldIds(originalIds));
+            return originalIds.containsAll(nestedIds);
+        } catch (RuntimeException e) {
+            LOG.debug("Cannot verify nested field IDs for Paimon table {}", handle.getTableName(), e);
+            return false;
+        }
     }
 
     // ==================== E7: System Tables ====================

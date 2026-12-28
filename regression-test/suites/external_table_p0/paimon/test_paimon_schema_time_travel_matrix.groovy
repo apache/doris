@@ -22,6 +22,7 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         return
     }
 
+    def originalPrune = sql("select @@enable_prune_nested_column")[0][0]
     String minioPort = context.config.otherConfigs.get("iceberg_minio_port")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String catalogName = "test_paimon_schema_time_travel_matrix"
@@ -567,27 +568,52 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         """, "old_name")
 
         // Scenario T14: incremental reads crossing a rename checkpoint bind the end schema.
-        List<List<Object>> incrementalJni
-        List<List<Object>> incrementalAutomatic
+        String incrementalQuery = """
+            select id, full_name, score
+            from ${pkTable}@incr(
+                'startSnapshotId'='${pkCp0}',
+                'endSnapshotId'='${pkCpRenameDelete}'
+            )
+            order by id, full_name, score
+        """
         sql """set force_jni_scanner=true"""
-        incrementalJni = sql("""
-            select id, full_name, score
-            from ${pkTable}@incr(
-                'startSnapshotId'='${pkCp0}',
-                'endSnapshotId'='${pkCpRenameDelete}'
-            )
-            order by id
-        """)
+        def incrementalJni = sql(incrementalQuery)
         sql """set force_jni_scanner=false"""
-        incrementalAutomatic = sql("""
-            select id, full_name, score
-            from ${pkTable}@incr(
-                'startSnapshotId'='${pkCp0}',
-                'endSnapshotId'='${pkCpRenameDelete}'
-            )
-            order by id
-        """)
-        assertEquals(incrementalJni, incrementalAutomatic)
+        assertFalse(incrementalJni.isEmpty())
+        sql "set enable_prune_nested_column=true"
+        checkPaimonReaders { check ->
+            // Reading only new children must preserve the parent's null flag and collection sizes.
+            check("""select id, if(payload is null,1,0), payload.added_child,
+                            size(events), events[1].added_child,
+                            map_size(attributes), element_at(attributes,'a').added_child
+                    from ${nestedTable} for version as of ${nestedCpAdd} order by id""",
+                    [[1,0,null,1,null,1,null],[2,0,112,1,132,1,122]])
+            check("""select id, size(array_map(x -> struct_element(x,'renamed_child'), events)),
+                            map_size(attributes), element_at(attributes,'a').renamed_child
+                    from ${nestedTable} for version as of ${nestedCpReadd} order by id""",
+                    [[1,1,1,null],[2,1,1,null],[3,1,1,null],[4,1,1,3200]])
+            check(incrementalQuery, incrementalJni)
+            check("select id, old_name, victim, metric from ${topTable}@branch(top_cp0_branch)", topCp0Rows)
+            check("select id, old_name, victim, metric from ${topTable}@tag(top_cp0)", topCp0Rows)
+            check("""select id, payload.renamed_child, events[1].renamed_child
+                    from ${nestedTable} for version as of 'nested_cp_rename'
+                    where element_at(attributes, 'a').renamed_child >= 120 order by id""",
+                    [[2,110,130],[3,210,230]])
+            check("""select id from ${nestedTable} for version as of ${nestedCpReadd}
+                    where payload.renamed_child is null order by id""", [[1],[2],[3]])
+            check("""select id, old_name, note from ${pkTable} for version as of 'pk_cp0' order by id""",
+                    [[1,"alpha","old-note-1"],[2,"beta","old-note-2"]])
+            check("select id from ${pkTable} for version as of ${pkCpRenameDelete} where score>=10", [[1]])
+            // Compaction must preserve the delete and must not resurrect the dropped note field.
+            for (String ref : ["for version as of ${pkCpReadd}", ""]) {
+                check("select id,score,note from ${pkTable} ${ref} order by id",
+                        [[1,11,null],[3,3000000000L,3000]])
+                check("select id from ${pkTable} ${ref} where note is null", [[1]])
+                check("select count(*),sum(score) from ${pkTable} ${ref}", [[2,3000000011L]])
+            }
+        }
+
+        sql "set enable_prune_nested_column=${originalPrune}"
 
         // Scenario TC03/S16: partition pruning and renamed payloads bind to their own snapshots.
         assertEquals([[1, "p1", "old"], [2, "p2", "old"]],
@@ -734,6 +760,7 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
             exception "tag"
         }
     } finally {
+        sql "set enable_prune_nested_column=${originalPrune}"
         sql """set force_jni_scanner=false"""
         sql """drop database if exists internal.${viewDb} force"""
         sql """drop catalog if exists ${catalogName}"""

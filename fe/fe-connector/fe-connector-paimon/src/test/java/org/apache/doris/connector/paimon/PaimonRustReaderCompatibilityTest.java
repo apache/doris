@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import com.google.common.collect.ImmutableMap;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
@@ -30,6 +31,7 @@ import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.io.DataInputDeserializer;
@@ -605,7 +607,8 @@ public class PaimonRustReaderCompatibilityTest {
     @CsvSource({"parquet,deduplicate,false", "orc,deduplicate,false", "avro,deduplicate,false",
             "parquet,partial-update,false", "orc,partial-update,false", "avro,partial-update,false",
             "parquet,aggregation,false", "orc,aggregation,false", "avro,aggregation,false",
-            "parquet,deduplicate,true", "parquet,partial-update,true", "parquet,aggregation,true"})
+            "parquet,deduplicate,true", "parquet,partial-update,true", "parquet,aggregation,true",
+            "orc,deduplicate,true", "orc,partial-update,true", "orc,aggregation,true"})
     public void testManyRunsAcrossSchemaChange(String format, String engine, boolean dv) throws Exception {
         Map<String, String> options = new HashMap<>();
         options.put("file.format", format);
@@ -705,6 +708,124 @@ public class PaimonRustReaderCompatibilityTest {
         }
         assertPersistedEvolution(DataTypes.BYTES(), DataTypes.STRING(), new byte[] {(byte) 0xff, 66}, false,
                 row -> row.getString(1).toBytes()[0], (byte) 0xff);
+    }
+
+    @ParameterizedTest(name = "{0} with merge-on-read = {1}")
+    @CsvSource({"parquet,false", "orc,false", "avro,false", "parquet,true", "orc,true"})
+    public void testAggregateHistoryAcrossWidthsAndFormats(String format, boolean mergeOnRead) throws Exception {
+        Map<String, String> options = Map.of("file.format", format, "merge-engine", "aggregation",
+                "fields.total.aggregate-function", "sum", "fields.lo.aggregate-function", "min",
+                "fields.hi.aggregate-function", "max", "fields.factor.aggregate-function", "product",
+                "deletion-vectors.enabled", Boolean.toString(mergeOnRead),
+                "deletion-vectors.merge-on-read", Boolean.toString(mergeOnRead), "read.batch-size", "1");
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("total", DataTypes.SMALLINT()).column("lo", DataTypes.SMALLINT())
+                .column("hi", DataTypes.SMALLINT()).column("factor", DataTypes.SMALLINT())
+                .primaryKey("id"), options);
+        commit(table, GenericRow.of(1, (short) 10, (short) 10, (short) 10, (short) 2),
+                GenericRow.of(2, (short) 7, (short) 7, (short) 7, (short) 1));
+        for (DataType next : List.of(DataTypes.INT(), DataTypes.BIGINT())) {
+            List<SchemaChange> changes = new ArrayList<>();
+            for (String name : List.of("total", "lo", "hi", "factor")) {
+                changes.add(SchemaChange.updateColumnType(name, next));
+            }
+            if (!mergeOnRead) {
+                changes.add(SchemaChange.setOption("file.format", next.equals(DataTypes.INT()) ? "orc" : "avro"));
+            }
+            table.schemaManager().commitChanges(changes);
+            table = FileStoreTableFactory.create(table.fileIO(), table.location());
+            if (next.equals(DataTypes.INT())) {
+                commit(table, GenericRow.of(1, -3, -3, -3, 3), GenericRow.of(2, null, null, null, null));
+                commit(table, GenericRow.of(1, 4, 4, 4, -1));
+            } else {
+                commit(table, GenericRow.of(1, 4294967297L, 4294967297L, 4294967297L, 5L));
+                commit(table, GenericRow.of(1, null, null, null, null));
+                commit(table, GenericRow.of(1, 1L, 1L, 1L, 2L), GenericRow.of(3, 0L, 0L, 0L, 0L));
+            }
+        }
+        assertRead(table, true, row -> List.of((long) row.getInt(0), row.getLong(1), row.getLong(2),
+                row.getLong(3), row.getLong(4)), List.of(List.of(1L, 4294967309L, -3L, 4294967297L, -60L),
+                        List.of(2L, 7L, 7L, 7L, 1L), List.of(3L, 0L, 0L, 0L, 0L)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro"})
+    public void testSequenceGroupsAcrossEvolution(String format) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("a", DataTypes.INT()).column("b", DataTypes.INT())
+                .column("sa", DataTypes.INT()).column("sb", DataTypes.INT()).primaryKey("id"),
+                Map.of("file.format", format, "merge-engine", "partial-update", "read.batch-size", "1",
+                        "fields.sa.sequence-group", "a", "fields.sb.sequence-group", "b"));
+        commit(table, GenericRow.of(1, 10, 20, 10, 20), GenericRow.of(2, 30, 40, 30, 40));
+        commit(table, GenericRow.of(1, 99, 21, 9, 21), GenericRow.of(2, 31, 99, 31, 39));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("a", DataTypes.BIGINT()),
+                SchemaChange.addColumn("added", DataTypes.INT())));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(table, GenericRow.of(1, 4294967297L, 88, 11, 18, 1), GenericRow.of(2, null, null, null, null, 2));
+        commit(table, GenericRow.of(1, null, 22, null, 22, null));
+        commit(table, GenericRow.of(1, -1L, -2, 1, 2, 3));
+        // No single input row contains the winning values of both independent sequence groups.
+        assertRead(table, true, row -> List.of(row.getInt(0), row.getLong(1), row.getInt(2),
+                row.getInt(3), row.getInt(4), row.getInt(5)),
+                List.of(List.of(1, 4294967297L, 22, 11, 22, 3), List.of(2, 31L, 40, 31, 40, 2)));
+    }
+
+    @ParameterizedTest(name = "{0} {1}")
+    @CsvSource({"parquet,deduplicate", "orc,deduplicate", "avro,deduplicate",
+            "parquet,partial-update", "orc,partial-update", "avro,partial-update"})
+    public void testNestedHistoryWithReusedNames(String format, String engine) throws Exception {
+        DataType nested = DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()),
+                DataTypes.FIELD(3, "b", DataTypes.ARRAY(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()))));
+        FileStoreTable table = table(nested,
+                Map.of("file.format", format, "merge-engine", engine, "read.batch-size", "1"));
+        GenericArray array = new GenericArray(new Object[] {new GenericMap(Map.of(1, 7)), null});
+        commit(table, GenericRow.of(1, GenericRow.of(10, array)), GenericRow.of(2, GenericRow.of(20, array)),
+                GenericRow.of(3, null));
+        table.schemaManager().commitChanges(List.of(SchemaChange.renameColumn(new String[] {"v", "a"}, "renamed"),
+                SchemaChange.updateColumnType(new String[] {"v", "renamed"}, DataTypes.BIGINT(), true)));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(table, GenericRow.of(2, null), GenericRow.of(4, GenericRow.of(4294967297L, null)));
+        table.schemaManager().commitChanges(List.of(
+                SchemaChange.addColumn(new String[] {"v", "a"}, DataTypes.INT(), null, null)));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(table, GenericRow.of(4, GenericRow.of(44L, null, 4)), GenericRow.of(5, GenericRow.of(null, array, 5)));
+        assertRead(table, true, row -> {
+            if (row.isNullAt(1)) {
+                return null;
+            }
+            InternalRow v = row.getRow(1, 3);
+            Integer value = null;
+            if (!v.isNullAt(1)) {
+                Assertions.assertTrue(v.getArray(1).isNullAt(1));
+                value = v.getArray(1).getMap(0).valueArray().getInt(0);
+            }
+            return Arrays.asList(v.isNullAt(0) ? null : v.getLong(0), value, v.isNullAt(2) ? null : v.getInt(2));
+        }, Arrays.asList(Arrays.asList(10L, 7, null),
+                "deduplicate".equals(engine) ? null : Arrays.asList(20L, 7, null),
+                null, Arrays.asList(44L, null, 4), Arrays.asList(null, 7, 5)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro"})
+    public void testFirstRowCompactionAcrossEvolution(String format) throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Map.of("file.format", format, "merge-engine", "first-row"));
+        commit(table, GenericRow.of(1, 10), GenericRow.of(2, null));
+        commit(table, GenericRow.of(1, 11), GenericRow.of(2, 20));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.BIGINT()),
+                SchemaChange.addColumn("added", DataTypes.INT())));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(table, GenericRow.of(1, 12L, 1), GenericRow.of(3, 4294967297L, 3));
+        // First-row snapshots expose winners only after compaction, including a first NULL.
+        BatchWriteBuilder builder = table.copy(Map.of("write-only", "false")).newBatchWriteBuilder();
+        try (IOManager io = IOManager.create(temporaryFolder.resolve("spill").toString());
+                BatchTableWrite write = builder.newWrite().withIOManager(io);
+                BatchTableCommit commit = builder.newCommit()) {
+            write.compact(BinaryRow.EMPTY_ROW, 0, true);
+            commit.commit(write.prepareCommit());
+        }
+        assertRead(table, true, row -> Arrays.asList(row.getInt(0), row.isNullAt(1) ? null : row.getLong(1),
+                row.isNullAt(2) ? null : row.getInt(2)), List.of(Arrays.asList(1, 10L, null),
+                        Arrays.asList(2, null, null), Arrays.asList(3, 4294967297L, 3)));
     }
 
     @Test

@@ -303,14 +303,15 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertSame(planned, PaimonScanPlanProvider.normalizePrimaryKeySplit(planned));
     }
 
-    @Test
-    public void deduplicateMergeOnReadRespectsSdkStreamLimit() throws Exception {
-        Path location = new Path(fileLocation("deduplicate-mor"));
+    @ParameterizedTest
+    @ValueSource(strings = {"deduplicate", "aggregation", "partial-update"})
+    public void mergeOnReadRespectsSdkStreamLimit(String engine) throws Exception {
+        Path location = new Path(fileLocation(engine + "-mor"));
         LocalFileIO fileIO = LocalFileIO.create();
         new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
                 .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
                 .primaryKey("id").option("bucket", "1").option("write-only", "true")
-                .option("file.format", "parquet").option("merge-engine", "deduplicate")
+                .option("file.format", "parquet").option("merge-engine", engine)
                 .option("deletion-vectors.enabled", "true")
                 .option("deletion-vectors.merge-on-read", "true").build());
         FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
@@ -321,7 +322,9 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertTrue(selector.canRead(split(data)));
         DataFileMeta[] files = new DataFileMeta[257];
         Arrays.setAll(files, i -> keyedFile("run-" + i + ".parquet", table.schema().id(), 0L));
-        Assertions.assertTrue(selector.canRead(split(Arrays.copyOf(files, 256))));
+        Assertions.assertTrue(selector.canRead(split(false, false, Arrays.copyOf(files, 255))));
+        Assertions.assertTrue(selector.canRead(split(false, false, Arrays.copyOf(files, 256))));
+        Assertions.assertFalse(selector.canRead(split(false, false, files)));
         Assertions.assertFalse(selector.canRead(split(files)));
         Assertions.assertTrue(selector.canRead(split(true, files)));
     }

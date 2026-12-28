@@ -71,7 +71,7 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
         // instead cover compacted inputs with row positions to skip.
         def histories = [:]
         for (String fmt : ["parquet", "orc"]) {
-            for (String engine : ["partial-update", "aggregation"]) {
+            for (String engine : ["deduplicate", "partial-update", "aggregation"]) {
                 String name = "${fixtureDatabase}.mor_${fmt}_${engine.replace('-', '_')}"
                 String sum = engine == "aggregation" ? ", 'fields.v.aggregate-function'='sum'" : ""
                 sql """CREATE TABLE ${name} (id INT NOT NULL, v INT NULL) ENGINE=paimon PROPERTIES (
@@ -82,20 +82,25 @@ suite("test_paimon_rust_reader_v2", "p0,external") {
                 sql "ALTER TABLE ${name} MODIFY COLUMN v BIGINT NULL"
                 sql "ALTER TABLE ${name} ADD COLUMN flag INT NULL"
                 sql "INSERT INTO ${name} VALUES (1,3,5),(2,NULL,6),(4,4294967297,NULL)"
-                histories[name] = engine == "aggregation" ? 13 : 3
+                histories[name] = engine
             }
         }
         checkPaimonReaders { check ->
-            histories.each { table, updated ->
+            histories.each { table, engine ->
+                def updated = engine == "aggregation" ? 13 : 3
+                def retainsValue = engine != "deduplicate"
+                check("select id,v from ${table} for version as of 1 order by id", [[1,10],[2,20],[3,null]])
                 check("select id,v,flag from ${table} order by id",
-                        [[1,updated,5],[2,20,6],[3,null,null],[4,4294967297L,null]], ["jni"], ["rust"])
-                check("select id from ${table} where v=${updated} and flag=5", [[1]])
+                        [[1,updated,5],[2,retainsValue ? 20 : null,6],[3,null,null],[4,4294967297L,null]], ["jni"], ["rust"])
+                check("select id from ${table} where v=${updated} and flag=5", [[1]], ["jni"], ["rust"])
                 check("select id from ${table} where v=10", [])
-                check("select id from ${table} where v=20 and flag=6", [[2]])
+                check("select id from ${table} where v=20 and flag=6", retainsValue ? [[2]] : [])
+                check("select id from ${table} where v is null order by id", retainsValue ? [[3]] : [[2],[3]])
+                check("select v from ${table} order by id limit 1 offset 1", [[retainsValue ? 20 : null]])
                 check("select id from ${table} where flag in (4294967301,6)", [[2]])
                 check("select id from ${table} where flag < 2147483648 order by id", [[1],[2]])
                 check("select id from ${table} where flag is null order by id", [[3],[4]])
-                check("select count(*),count(v),max(v) from ${table}", [[4,3,4294967297L]])
+                check("select count(*),count(v),max(v) from ${table}", [[4,retainsValue ? 3 : 2,4294967297L]])
             }
         }
         sql """use db1"""

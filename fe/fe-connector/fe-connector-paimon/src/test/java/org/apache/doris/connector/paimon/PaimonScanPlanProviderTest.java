@@ -60,6 +60,7 @@ import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
@@ -4546,6 +4547,70 @@ public class PaimonScanPlanProviderTest {
                 Assertions.assertFalse(ranges.isEmpty());
                 for (ConnectorScanRange range : ranges) {
                     Assertions.assertTrue(range.getProperties().containsKey("paimon.split"));
+                }
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro"})
+    public void incompatibleHistoryOnlyAffectsItsOwnPartition(String format, @TempDir Path warehouse)
+            throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("v", DataTypes.BOOLEAN()).column("pt", DataTypes.INT().notNull())
+                    .primaryKey("pt", "id").partitionKeys("pt").option("bucket", "2")
+                    .option("file.format", format).option("write-only", "true")
+                    .option("deletion-vectors.enabled", "false").build(), false);
+            Table table = catalog.getTable(id);
+            commitRows(table, GenericRow.of(1, false, 1), GenericRow.of(1, true, 3));
+            commitRows(table, GenericRow.of(1, true, 1));
+            catalog.alterTable(id, SchemaChange.updateColumnType("v", DataTypes.DECIMAL(10, 2), true), false);
+            Table current = catalog.getTable(id);
+            commitRows(current, GenericRow.of(1, Decimal.fromUnscaledLong(111, 10, 2), 2),
+                    GenericRow.of(1, null, 3));
+            commitRows(current, GenericRow.of(1, Decimal.fromUnscaledLong(222, 10, 2), 2));
+
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = current;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
+                    List.of(new PaimonColumnHandle("v", 1), new PaimonColumnHandle("pt", 2)))
+                    .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
+            for (boolean enabled : new boolean[] {false, true}) {
+                for (boolean force : new boolean[] {false, true}) {
+                    ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader",
+                            Boolean.toString(enabled), "force_jni_scanner", Boolean.toString(force)));
+                    List<ConnectorScanRange> ranges = provider.planScan(session, request);
+                    Assertions.assertEquals(3, ranges.size());
+                    Map<Integer, String> values = new HashMap<>();
+                    for (ConnectorScanRange range : ranges) {
+                        Map<String, String> props = range.getProperties();
+                        boolean rust = "PAIMON_RUST".equals(props.get("paimon.reader_type"));
+                        byte[] bytes = Base64.getDecoder().decode(props.get("paimon.split"));
+                        DataSplit split = rust
+                                ? DataSplit.deserialize(new DataInputViewStreamWrapper(new ByteArrayInputStream(bytes)))
+                                : InstantiationUtil.deserializeObject(bytes, getClass().getClassLoader());
+                        int pt = split.partition().getInt(0);
+                        // Even a losing BOOLEAN row still needs the Java cast in the mixed split.
+                        boolean compatible = enabled && !force && pt == 2;
+                        Assertions.assertEquals(compatible ? "PAIMON_RUST" : "PAIMON_JNI",
+                                props.get("paimon.reader_type"), format + " partition " + pt);
+                        Assertions.assertEquals(2, split.dataFiles().size());
+                        try (RecordReader<InternalRow> reader = current.newReadBuilder().newRead().createReader(split)) {
+                            reader.forEachRemaining(row -> {
+                                Assertions.assertEquals(pt, row.getInt(2));
+                                Assertions.assertNull(values.put(pt, row.isNullAt(1) ? "NULL"
+                                        : row.getDecimal(1, 10, 2).toBigDecimal().toPlainString()));
+                            });
+                        }
+                    }
+                    Assertions.assertEquals(Map.of(1, "1.00", 2, "2.22", 3, "NULL"), values);
                 }
             }
         }

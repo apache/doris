@@ -366,6 +366,23 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             check("select id,v from ${name} order by id", [[1,11]], true)
         }
 
+        for (String fmt : ["parquet", "orc", "avro"]) {
+            String name = "first_history_${fmt}"
+            spark_paimon_multi """
+                CREATE TABLE paimon.${database}.${name} (id INT, v INT)
+                    USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'file.format'='${fmt}',
+                        'merge-engine'='first-row', 'deletion-vectors.enabled'='false');
+                INSERT INTO paimon.${database}.${name} VALUES (1,10),(2,NULL);
+                INSERT INTO paimon.${database}.${name} VALUES (1,11),(2,20);
+                ALTER TABLE paimon.${database}.${name} ALTER COLUMN v TYPE BIGINT;
+                ALTER TABLE paimon.${database}.${name} ADD COLUMN added INT;
+                INSERT INTO paimon.${database}.${name} VALUES (1,12,1),(3,4294967297,3);
+                CALL paimon.sys.compact(table => '${database}.${name}', compact_strategy => 'full');
+            """
+            check("select id,v,added from ${name} order by id", [[1,10,null],[2,null,null],[3,4294967297L,3]], true)
+            check("select id from ${name} where v is null or added=3 order by id", [[2],[3]], true)
+        }
+
         createPk("supported_sum", "v DOUBLE", ", 'merge-engine'='aggregation', "
                 + "'fields.v.aggregate-function'='sum'")
         sql "INSERT INTO supported_sum VALUES (1,10.0)"
