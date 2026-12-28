@@ -598,6 +598,11 @@ int64_t estimate_batch_size(int group_index, BaseTabletSPtr tablet, int64_t way_
         block_mem_limit /= 4;
     }
 
+    const int64_t max_batch_size =
+            info.max_batch_size > 0
+                    ? std::clamp(info.max_batch_size, int64_t(32), int64_t(4096 - 32))
+                    : int64_t(4096 - 32);
+
     int64_t group_data_size = 0;
     if (info.group_data_size > 0 && info.bytes > 0 && info.rows > 0) {
         double smoothing_factor = 0.5;
@@ -615,7 +620,7 @@ int64_t estimate_batch_size(int group_index, BaseTabletSPtr tablet, int64_t way_
         // Try to use raw_data_bytes from segment footer for a better estimate.
         if (!footer_fallback && group_per_row_from_footer > 0) {
             int64_t batch_size = block_mem_limit / group_per_row_from_footer;
-            int64_t res = std::max(std::min(batch_size, int64_t(4096 - 32)), int64_t(32L));
+            int64_t res = std::max(std::min(batch_size, max_batch_size), int64_t(32L));
             LOG(INFO) << "estimate batch size from footer for vertical compaction, tablet id: "
                       << tablet->tablet_id()
                       << " group_per_row_from_footer: " << group_per_row_from_footer
@@ -626,20 +631,20 @@ int64_t estimate_batch_size(int group_index, BaseTabletSPtr tablet, int64_t way_
                   << tablet->tablet_id() << " group data size: " << info.group_data_size
                   << " row num: " << info.rows << " consume bytes: " << info.bytes
                   << " footer_fallback: " << footer_fallback;
-        return 1024 - 32;
+        return std::min(max_batch_size, int64_t(1024 - 32));
     }
 
     if (group_data_size <= 0) {
         LOG(WARNING) << "estimate batch size for vertical compaction, tablet id: "
                      << tablet->tablet_id() << " unexpected group data size: " << group_data_size;
-        return 4096 - 32;
+        return max_batch_size;
     }
 
     sample_infos[group_index].bytes = 0;
     sample_infos[group_index].rows = 0;
 
     int64_t batch_size = block_mem_limit / group_data_size;
-    int64_t res = std::max(std::min(batch_size, int64_t(4096 - 32)), int64_t(32L));
+    int64_t res = std::max(std::min(batch_size, max_batch_size), int64_t(32L));
     LOG(INFO) << "estimate batch size for vertical compaction, tablet id: " << tablet->tablet_id()
               << " group data size: " << info.group_data_size << " row num: " << info.rows
               << " consume bytes: " << info.bytes << " way cnt: " << way_cnt
@@ -889,6 +894,10 @@ Status Merger::vertical_merge_rowsets(
                 enable_sparse_optimization, segment_range, key_range, runtime_state);
         {
             std::unique_lock<std::mutex> lock(sample_info_lock);
+            if (st.ok()) {
+                // The sample is complete, so the next compaction can rely on it.
+                sample_info.max_batch_size = 0;
+            }
             sample_infos[i] = sample_info;
         }
         RETURN_IF_ERROR(st);

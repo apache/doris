@@ -246,16 +246,14 @@ public:
 
 private:
     // Rows to sample at least when the first block is small because the row width is unknown. A small
-    // block is not enough to size the batches of the tablet's next compaction.
+    // block is not enough to size the batches of the tablet's next compaction. This is also the batch
+    // size of a compaction without a sample.
     static constexpr size_t MIN_SAMPLE_ROWS = 992;
 
     // Load next block into _block
     Status _load_next_block();
-    // Add _block to the sample of this way until the sample has enough rows.
+    // Add _block to the sample unless the sample already has enough rows of this way.
     void _sample_block();
-    // Add the sample of this way to the sample of the group. A way that fails before its sample is
-    // complete adds nothing, because a few rows are not enough to size the batches of a retry.
-    void _publish_sample();
     void _mark_active();
     void _mark_inactive();
 
@@ -271,9 +269,7 @@ private:
     mutable bool _is_same = false;
     int32_t _index_in_block = -1;
     size_t _block_row_max = 0;
-    // Set until this way has published its sample.
     CompactionSampleInfo* _sample_info = nullptr;
-    size_t _sampled_bytes = 0;
     size_t _sampled_rows = 0;
     int64_t _num_key_columns;
     const bool _use_insert_order_when_same = false;

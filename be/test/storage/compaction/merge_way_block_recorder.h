@@ -20,8 +20,10 @@
 #include <algorithm>
 #include <any>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include "common/status.h"
 #include "core/block/block.h"
 #include "cpp/sync_point.h"
 
@@ -35,7 +37,9 @@ public:
         auto* sync_point = SyncPoint::get_instance();
         sync_point->set_call_back(
                 "VerticalMergeIteratorContext::_load_next_block",
-                [this](std::vector<std::any>&& args) { _record(*try_any_cast<Block*>(args[0])); },
+                [this](std::vector<std::any>&& args) {
+                    _record(*try_any_cast<Block*>(args[0]), *try_any_cast<Status*>(args[1]));
+                },
                 &_guard);
         sync_point->enable_processing();
     }
@@ -48,6 +52,12 @@ public:
     MergeWayBlockRecorder(const MergeWayBlockRecorder&) = delete;
     MergeWayBlockRecorder& operator=(const MergeWayBlockRecorder&) = delete;
 
+    // Lets the given load of a group fail, counted from 1 over all merge ways.
+    void fail_load(std::string group, size_t load) {
+        _failing_group = std::move(group);
+        _failing_load = load;
+    }
+
     // The first column of the recorded group.
     const std::string& group() const { return _group; }
     // All loaded blocks, also those whose rows were all deleted.
@@ -58,7 +68,10 @@ public:
     size_t max_bytes() const { return _max_bytes; }
 
 private:
-    void _record(const Block& block) {
+    void _record(const Block& block, Status& status) {
+        if (!status.ok()) {
+            return;
+        }
         if (block.get_by_position(0).name != _group) {
             _group = block.get_by_position(0).name;
             _loads = 0;
@@ -67,6 +80,10 @@ private:
             _max_bytes = 0;
         }
         ++_loads;
+        if (_group == _failing_group && _loads == _failing_load) {
+            status = Status::IOError("injected");
+            return;
+        }
         if (_first_rows == 0) {
             _first_rows = block.rows();
         }
@@ -76,6 +93,8 @@ private:
 
     const bool _was_enabled;
     SyncPoint::CallbackGuard _guard;
+    std::string _failing_group;
+    size_t _failing_load = 0;
     std::string _group;
     size_t _loads = 0;
     size_t _first_rows = 0;

@@ -325,13 +325,10 @@ Status RowSourcesBuffer::_deserialize() {
 
 // ----------  vertical merge iterator context ----------//
 VerticalMergeIteratorContext::~VerticalMergeIteratorContext() {
-    // The merge may have failed before this way was sampled.
-    _sample_info = nullptr;
     release_resources();
 }
 
 void VerticalMergeIteratorContext::release_resources() {
-    _publish_sample();
     _valid = false;
     _iter.reset();
     _block.reset();
@@ -516,24 +513,21 @@ Status VerticalMergeIteratorContext::advance_by(size_t n) {
 }
 
 void VerticalMergeIteratorContext::_sample_block() {
-    if (_sample_info == nullptr) {
+    const bool probed = _iter->probes_row_width();
+    const size_t enough_rows = probed ? std::max(MIN_SAMPLE_ROWS, _block_row_max) : 1;
+    if (_sample_info == nullptr || _sampled_rows >= enough_rows) {
         return;
     }
-    const bool probed = _iter->probes_row_width();
+    if (probed) {
+        // If the compaction fails now, a few narrow rows must not allow the retry larger batches
+        // than this compaction or one without a sample.
+        _sample_info->max_batch_size =
+                static_cast<int64_t>(std::min(MIN_SAMPLE_ROWS, _block_row_max));
+    }
     // A small block does not need all the memory it reserved.
-    _sampled_bytes += probed ? _block->bytes() : bytes();
+    _sample_info->bytes += probed ? _block->bytes() : bytes();
+    _sample_info->rows += rows();
     _sampled_rows += rows();
-    if (!probed || _sampled_rows >= MIN_SAMPLE_ROWS) {
-        _publish_sample();
-    }
-}
-
-void VerticalMergeIteratorContext::_publish_sample() {
-    if (_sample_info != nullptr) {
-        _sample_info->bytes += _sampled_bytes;
-        _sample_info->rows += _sampled_rows;
-        _sample_info = nullptr;
-    }
 }
 
 Status VerticalMergeIteratorContext::_load_next_block() {
@@ -555,10 +549,11 @@ Status VerticalMergeIteratorContext::_load_next_block() {
             RETURN_IF_ERROR(block_reset(_block));
         }
         Status st = _iter->next_batch(_block.get());
+        TEST_SYNC_POINT_CALLBACK("VerticalMergeIteratorContext::_load_next_block", _block.get(),
+                                 &st);
         if (!st.ok()) {
             _valid = false;
             if (st.is<END_OF_FILE>()) {
-                _publish_sample();
                 // When reading to the end of the segment file, clearing the block did not release the memory.
                 // Directly releasing the block to free up memory.
                 _block.reset();
@@ -574,7 +569,6 @@ Status VerticalMergeIteratorContext::_load_next_block() {
                 return st;
             }
         }
-        TEST_SYNC_POINT_CALLBACK("VerticalMergeIteratorContext::_load_next_block", _block.get());
     } while (_block->rows() == 0);
     _index_in_block = -1;
     _valid = true;
