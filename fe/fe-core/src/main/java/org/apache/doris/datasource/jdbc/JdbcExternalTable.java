@@ -152,7 +152,9 @@ public class JdbcExternalTable extends ExternalTable {
         }
 
         // 1. Retrieve remote column information
-        List<Column> columns = ((JdbcExternalCatalog) catalog).listColumns(remoteDbName, remoteTableName);
+        JdbcExternalCatalog jdbcCatalog = (JdbcExternalCatalog) catalog;
+        long generation = jdbcCatalog.getSchemaGeneration();
+        List<Column> columns = jdbcCatalog.listColumns(remoteDbName, remoteTableName);
         if (columns == null || columns.isEmpty()) {
             return Optional.empty();
         }
@@ -204,24 +206,26 @@ public class JdbcExternalTable extends ExternalTable {
         }
 
         // 7. Return the SchemaCacheValue
-        return Optional.of(new JdbcSchemaCacheValue(columns, remoteColumnNamesMap));
+        return Optional.of(new JdbcSchemaCacheValue(columns, remoteColumnNamesMap, generation));
     }
 
     private JdbcTable toJdbcTable() {
-        List<Column> schema = getFullSchema();
+        // Read the columns, their remote names and the generation from one cache entry.
+        Optional<JdbcSchemaCacheValue> schemaCacheValue = getSchemaCacheValue().map(JdbcSchemaCacheValue.class::cast);
+        List<Column> schema = schemaCacheValue.map(SchemaCacheValue::getSchema).orElse(null);
         JdbcExternalCatalog jdbcCatalog = (JdbcExternalCatalog) catalog;
         String fullTableName = this.dbName + "." + this.name;
         JdbcTable jdbcTable = new JdbcTable(this.id, fullTableName, schema, TableType.JDBC_EXTERNAL_TABLE);
+        jdbcTable.setJdbcSchemaGeneration(schemaCacheValue.map(JdbcSchemaCacheValue::getGeneration).orElse(-1L));
         jdbcCatalog.configureJdbcTable(jdbcTable, fullTableName);
 
         // Set remote properties
         jdbcTable.setRemoteDatabaseName(((ExternalDatabase<?>) this.getDatabase()).getRemoteName());
         jdbcTable.setRemoteTableName(this.getRemoteName());
         Map<String, String> remoteColumnNames = Maps.newHashMap();
-        Optional<SchemaCacheValue> schemaCacheValue = getSchemaCacheValue();
         for (Column column : schema) {
-            String remoteColumnName = schemaCacheValue.map(value -> ((JdbcSchemaCacheValue) value)
-                    .getremoteColumnName(column.getName())).orElse(column.getName());
+            String remoteColumnName = schemaCacheValue.map(value -> value.getremoteColumnName(column.getName()))
+                    .orElse(column.getName());
             remoteColumnNames.put(column.getName(), remoteColumnName);
         }
         jdbcTable.setRemoteColumnNames(remoteColumnNames);
