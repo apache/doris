@@ -154,9 +154,9 @@ TEST_F(KerberosTicketCacheTest, Initialize) {
     SetupBasicInitExpectations();
     ASSERT_TRUE(_cache->initialize().ok());
 
-    // Verify that the cache file is created in the test directory
-    std::string cache_path = _cache->get_ticket_cache_path();
-    ASSERT_TRUE(cache_path.find(_test_dir.string()) == 0);
+    // The cache resolves symlinks, including a worker's TMPDIR.
+    const std::filesystem::path cache_path = _cache->get_ticket_cache_path();
+    EXPECT_EQ(cache_path.parent_path(), std::filesystem::weakly_canonical(_test_dir));
 }
 
 TEST_F(KerberosTicketCacheTest, LoginSuccess) {

@@ -69,6 +69,7 @@
 #include "storage/tablet_info.h"
 #include "storage/task/engine_publish_version_task.h"
 #include "storage/txn/txn_manager.h"
+#include "testutil/scoped_file_cache.h"
 
 namespace doris {
 
@@ -266,6 +267,9 @@ public:
     static void SetUpTestSuite() { set_up(); }
 
     static void TearDownTestSuite() { tear_down(); }
+
+private:
+    test::ScopedDisableFileCache _disable_file_cache;
 };
 
 TEST_F(SnapshotLoaderTest, NormalCase) {

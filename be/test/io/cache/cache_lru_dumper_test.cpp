@@ -18,6 +18,7 @@
 #include "io/cache/cache_lru_dumper.h"
 
 #include <filesystem>
+#include <unordered_set>
 
 #include "common/config.h"
 #include "gmock/gmock.h"
@@ -47,16 +48,14 @@ public:
     FileBlockCell* add_cell(const UInt128Wrapper& hash, const CacheContext& ctx, size_t offset,
                             size_t size, FileBlock::State state,
                             std::lock_guard<std::mutex>& lock) {
-        static std::unordered_set<std::string> added_entries;
         std::string key = hash.to_string() + ":" + std::to_string(offset);
 
-        if (added_entries.find(key) != added_entries.end()) {
+        if (!_added_entries.insert(key).second) {
             std::cerr << "Error: Duplicate entry detected for hash: " << key << std::endl;
             EXPECT_TRUE(false);
             return nullptr;
         }
 
-        added_entries.insert(key);
         dst_queue->add(hash, offset, size, lock);
         return nullptr;
     }
@@ -64,6 +63,7 @@ public:
     std::mutex& mutex() { return _mutex; }
 
 private:
+    std::unordered_set<std::string> _added_entries;
     std::mutex _mutex;
     struct {
         std::string _cache_base_path;

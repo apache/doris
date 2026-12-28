@@ -670,7 +670,6 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_not_reach_min
 }
 
 TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete_in_cumu_compaction) {
-    config::enable_delete_when_cumu_compaction = true;
     std::vector<RowsetMetaSharedPtr> rs_metas;
     init_all_rs_meta_delete(&rs_metas);
 
@@ -692,7 +691,7 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete_in_cum
 
     _tablet->_cumulative_compaction_policy->pick_input_rowsets(
             _tablet.get(), candidate_rowsets, 10, 5, &input_rowsets, &last_delete_version,
-            &compaction_score, config::enable_delete_when_cumu_compaction);
+            &compaction_score, /*allow_delete=*/true);
 
     // now cumulative compaction support delete
     EXPECT_EQ(4, input_rowsets.size());
@@ -702,7 +701,6 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete_in_cum
 }
 
 TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete) {
-    config::enable_delete_when_cumu_compaction = false;
     std::vector<RowsetMetaSharedPtr> rs_metas;
     init_all_rs_meta_delete(&rs_metas);
 
@@ -724,7 +722,7 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_delete) {
 
     _tablet->_cumulative_compaction_policy->pick_input_rowsets(
             _tablet.get(), candidate_rowsets, 10, 5, &input_rowsets, &last_delete_version,
-            &compaction_score, config::enable_delete_when_cumu_compaction);
+            &compaction_score, /*allow_delete=*/false);
 
     EXPECT_EQ(2, input_rowsets.size());
     EXPECT_EQ(4, compaction_score);
@@ -1431,7 +1429,6 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_trim_high_sco
 
 // Test case: Trim after delete version early return
 TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_trim_after_delete_version) {
-    config::enable_delete_when_cumu_compaction = false;
     std::vector<RowsetMetaSharedPtr> rs_metas;
 
     // Base rowset
@@ -1490,7 +1487,7 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_trim_after_de
     // Should stop at delete version and trim to max
     _tablet->_cumulative_compaction_policy->pick_input_rowsets(
             _tablet.get(), candidate_rowsets, 100, 5, &input_rowsets, &last_delete_version,
-            &compaction_score, config::enable_delete_when_cumu_compaction);
+            &compaction_score, /*allow_delete=*/false);
 
     // Should trim to max=100
     EXPECT_LE(compaction_score, 100);
@@ -2488,7 +2485,7 @@ TEST_F(TestSizeBasedCumulativeCompactionPolicy, pick_input_rowsets_multiple_dele
     // Should only select rowsets before first delete version
     _tablet->_cumulative_compaction_policy->pick_input_rowsets(
             _tablet.get(), candidate_rowsets, 100, 3, &input_rowsets, &last_delete_version,
-            &compaction_score, config::enable_delete_when_cumu_compaction);
+            &compaction_score, /*allow_delete=*/false);
 
     // Only first 5 rowsets before delete version 7
     EXPECT_EQ(5, input_rowsets.size());

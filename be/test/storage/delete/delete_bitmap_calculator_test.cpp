@@ -144,6 +144,8 @@ public:
     }
 
     void TearDown() override {
+        // Release the engine while the metrics it deregisters are still alive.
+        ExecEnv::GetInstance()->set_storage_engine(nullptr);
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kSegmentDir).ok());
     }
 

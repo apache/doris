@@ -64,6 +64,8 @@
 #include "io/fs/path.h"
 #include "runtime/exec_env.h"
 #include "storage/options.h"
+#include "testutil/scoped_file_cache.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/slice.h"
 #include "util/time.h"
 
@@ -106,46 +108,52 @@ inline void wait_until_cache_ready(io::BlockFileCache& cache) {
 
 class BlockFileCacheTest : public testing::Test {
 public:
-    static void SetUpTestSuite() {
-        _old_enable_async_file_cache_write = config::enable_async_file_cache_write;
+    BlockFileCacheTest() {
         // Reader tests assert cache state and write statistics on read return.
         config::enable_async_file_cache_write = false;
         config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-        config::file_cache_background_ttl_gc_interval_ms = 2000;
-        config::file_cache_background_ttl_info_update_interval_ms = 2000;
-        config::enable_evict_file_cache_in_advance = false; // disable evict in
-                                                            // advance for most
-                                                            // cases for simple
-                                                            // verification
-        bool exists {false};
-        ASSERT_TRUE(global_local_filesystem()->exists(caches_dir, &exists).ok());
-        if (!exists) {
-            ASSERT_TRUE(global_local_filesystem()->create_directory(caches_dir).ok());
-        }
-        ASSERT_TRUE(global_local_filesystem()->exists(tmp_file, &exists).ok());
-        if (!exists) {
-            FileWriterPtr writer;
-            ASSERT_TRUE(global_local_filesystem()->create_file(tmp_file, &writer).ok());
-            for (int i = 0; i < 10; i++) {
-                std::string data(1_mb, '0' + i);
-                ASSERT_TRUE(writer->append(Slice(data.data(), data.size())).ok());
-            }
-            std::string data(1, '0');
-            ASSERT_TRUE(writer->append(Slice(data.data(), data.size())).ok());
-            ASSERT_TRUE(writer->close().ok());
-        }
-        ExecEnv::GetInstance()->_file_cache_factory = factory.get();
-        ExecEnv::GetInstance()->_file_cache_open_fd_cache = std::make_unique<io::FDCache>();
-    }
-    static void TearDownTestSuite() {
-        config::enable_async_file_cache_write = _old_enable_async_file_cache_write;
-        config::file_cache_enter_disk_resource_limit_mode_percent = 99;
-        ExecEnv::GetInstance()->_file_cache_open_fd_cache.reset(nullptr);
+        config::enable_evict_file_cache_in_advance = false;
     }
 
+    ~BlockFileCacheTest() override {
+        _file_cache.reset();
+        config::file_cache_max_file_reader_cache_size = _old_fd_limit;
+        config::enable_file_cache_query_limit = _old_query_limit;
+        config::enable_evict_file_cache_in_advance = _old_evict;
+        config::file_cache_enter_disk_resource_limit_mode_percent = _old_disk_limit;
+        config::file_cache_exit_disk_resource_limit_mode_percent = _old_disk_exit;
+        config::enable_read_cache_file_directly = _old_direct_read;
+        config::enable_async_file_cache_write = _old_async_write;
+    }
+
+    static void SetUpTestSuite() {
+        caches_dir = _cache_dir.emplace("lru_cache_test").path();
+        cache_base_path = caches_dir / "cache1" / "";
+        tmp_file = caches_dir / "tmp_file";
+
+        FileWriterPtr writer;
+        ASSERT_TRUE(global_local_filesystem()->create_file(tmp_file, &writer).ok());
+        for (int i = 0; i < 10; i++) {
+            std::string data(1_mb, '0' + i);
+            ASSERT_TRUE(writer->append(Slice(data.data(), data.size())).ok());
+        }
+        std::string data(1, '0');
+        ASSERT_TRUE(writer->append(Slice(data.data(), data.size())).ok());
+        ASSERT_TRUE(writer->close().ok());
+    }
+
+    static void TearDownTestSuite() { _cache_dir.reset(); }
+
 private:
-    inline static bool _old_enable_async_file_cache_write = false;
-    inline static std::unique_ptr<FileCacheFactory> factory = std::make_unique<FileCacheFactory>();
+    inline static std::optional<test::ScopedTempDirectory> _cache_dir;
+    std::optional<test::ScopedFileCache> _file_cache {std::in_place};
+    const int64_t _old_fd_limit = config::file_cache_max_file_reader_cache_size;
+    const bool _old_query_limit = config::enable_file_cache_query_limit;
+    const bool _old_evict = config::enable_evict_file_cache_in_advance;
+    const int32_t _old_disk_limit = config::file_cache_enter_disk_resource_limit_mode_percent;
+    const int32_t _old_disk_exit = config::file_cache_exit_disk_resource_limit_mode_percent;
+    const bool _old_direct_read = config::enable_read_cache_file_directly;
+    const bool _old_async_write = config::enable_async_file_cache_write;
 };
 
 } // end of namespace doris::io

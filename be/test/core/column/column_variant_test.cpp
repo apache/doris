@@ -1519,8 +1519,9 @@ TEST_F(ColumnVariantTest, resize) {
             EXPECT_EQ(source_column->size(), add_count);
         }
     };
-    test_func(column_variant, 0);
-    test_func(column_variant, 10);
+    auto column = column_variant->clone();
+    test_func(column, 0);
+    test_func(column, 10);
 }
 
 // ================= variant specific interface =================
@@ -1766,23 +1767,24 @@ TEST_F(ColumnVariantTest, create_root) {
             EXPECT_TRUE(root->data.get_least_common_type()->equals(*type));
         }
 
-        // Test case 3: Create root on existing column
+        // Test case 3: An empty root does not match a column with one default row.
         {
-            auto col = source_column->clone();
-            auto obj = assert_cast<ColumnVariant*>(col.get());
-            auto original_root = obj->get_subcolumns().get_root();
-            EXPECT_TRUE(original_root != nullptr);
+            auto obj = ColumnVariant::create(0, false);
+            obj->insert_default();
+            const auto* original_root = obj->get_subcolumns().get_root();
+            ASSERT_NE(original_root, nullptr);
 
-            // Create root with new type
             auto type = DataTypeFactory::instance().create_data_type(
                     FieldType::OLAP_FIELD_TYPE_STRING, 0, 0);
             auto column = type->create_column();
-            EXPECT_ANY_THROW(obj->create_root(type, std::move(column)));
-
-            // Verify root is replaced with new type
-            const auto& new_root = obj->get_subcolumns().get_root();
-            EXPECT_TRUE(new_root != nullptr);
-            EXPECT_EQ(new_root, original_root);
+#ifdef NDEBUG
+            // Release builds omit the consistency check inside create_root().
+            obj->create_root(type, std::move(column));
+            EXPECT_THROW(obj->check_consistency(), Exception);
+#else
+            EXPECT_THROW(obj->create_root(type, std::move(column)), Exception);
+#endif
+            EXPECT_EQ(obj->get_subcolumns().get_root(), original_root);
         }
 
         // Test case 4: Create root and verify data operations

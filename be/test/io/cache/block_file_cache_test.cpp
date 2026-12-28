@@ -223,9 +223,9 @@ private:
 
 } // namespace
 
-fs::path caches_dir = fs::current_path() / "lru_cache_test";
-std::string cache_base_path = caches_dir / "cache1" / "";
-std::string tmp_file = caches_dir / "tmp_file";
+fs::path caches_dir;
+std::string cache_base_path;
+std::string tmp_file;
 
 io::FileCacheSettings cached_remote_reader_cache_settings() {
     io::FileCacheSettings settings;
@@ -468,6 +468,7 @@ TEST_F(BlockFileCacheTest, get_downloaded_blocks_if_fully_covered_is_read_only) 
 
     io::BlockFileCache mgr(local_cache_path, cached_remote_reader_cache_settings());
     ASSERT_TRUE(mgr.initialize().ok());
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(mgr));
 
     ReadStatistics read_stats;
     io::CacheContext context;
@@ -981,6 +982,7 @@ TEST_F(BlockFileCacheTest, cached_remote_file_reader_remote_scan_cache_write_lim
             [key] { io::FDCache::instance()->remove_file_reader(std::make_pair(key, 0)); }};
     auto* cache = FileCacheFactory::instance()->get_by_path(key);
     ASSERT_NE(cache, nullptr);
+    ASSERT_NO_FATAL_FAILURE(wait_until_cache_ready(*cache));
     cache->remove_if_cached(key);
 
     TUniqueId query_id;
@@ -2937,6 +2939,8 @@ TEST_F(BlockFileCacheTest, test_async_load) {
             },
             &guard1);
     io::BlockFileCache cache(cache_base_path, settings);
+    // Unblock the scan before the cache joins it, even on a fatal assertion.
+    Defer release_scan {[&] { flag1 = true; }};
     ASSERT_TRUE(cache.initialize());
     std::this_thread::sleep_for(std::chrono::milliseconds(10)); // wait to load disk
     auto holder = cache.get_or_set(key, 100, 1, context);       /// Add range [9, 9]
@@ -3001,6 +3005,8 @@ TEST_F(BlockFileCacheTest, test_async_load_with_limit) {
             },
             &guard1);
     io::BlockFileCache cache(cache_base_path, settings);
+    // Unblock the scan before the cache joins it, even on a fatal assertion.
+    Defer release_scan {[&] { flag1 = true; }};
     ASSERT_TRUE(cache.initialize());
     std::this_thread::sleep_for(std::chrono::milliseconds(10)); // wait to load disk
     cache._disk_resource_limit_mode = true;
@@ -8961,7 +8967,7 @@ TEST_F(BlockFileCacheTest, evict_in_advance_skip_warmup_blocks) {
 }
 
 TEST_F(BlockFileCacheTest, test_check_need_evict_cache_in_advance) {
-    std::string cache_base_path = "./ut_file_cache_dir";
+    std::string cache_base_path = caches_dir / "ut_file_cache_dir";
     fs::create_directories(cache_base_path);
 
     io::FileCacheSettings settings;
@@ -9078,7 +9084,6 @@ TEST_F(BlockFileCacheTest, test_check_need_evict_cache_in_advance) {
 }
 
 TEST_F(BlockFileCacheTest, test_evict_cache_in_advance_skip) {
-    // std::string cache_base_path = "./ut_file_cache_dir";
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
     }
@@ -9222,16 +9227,13 @@ TEST_F(BlockFileCacheTest, validate_get_or_set_crash) {
         sp->set_call_back(
                 "BlockFileCache::BeforeScan",
                 [&](auto&&) {
-                    // create a tmp file in hash "key1"   lru_cache_test/cache1/f36/f36131fb4ba563c17e727cd0cdd63689_0/0_tmp
-                    ASSERT_TRUE(global_local_filesystem()->create_directory(
-                            fs::current_path() / "lru_cache_test" / "cache1" / "f36" /
-                            "f36131fb4ba563c17e727cd0cdd63689_0"));
+                    // Create a temporary file for the hash of "key1".
+                    const auto dir = fs::path(cache_base_path) / "f36" /
+                                     "f36131fb4ba563c17e727cd0cdd63689_0";
+                    ASSERT_TRUE(global_local_filesystem()->create_directory(dir).ok());
                     FileWriterPtr writer;
-                    ASSERT_TRUE(global_local_filesystem()
-                                        ->create_file("lru_cache_test/cache1/f36/"
-                                                      "f36131fb4ba563c17e727cd0cdd63689_0/0_tmp",
-                                                      &writer)
-                                        .ok());
+                    ASSERT_TRUE(
+                            global_local_filesystem()->create_file(dir / "0_tmp", &writer).ok());
                     ASSERT_TRUE(writer->append(Slice("333", 3)).ok());
                     ASSERT_TRUE(writer->close().ok());
                     while (!flag1) {
@@ -9303,7 +9305,8 @@ extern bvar::Adder<uint64_t> g_skip_local_cache_io_sum_bytes;
 
 TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
     std::string cache_base_path = caches_dir / "reader_dryrun_when_download_file_cache" / "";
-    bool org = config::enable_reader_dryrun_when_download_file_cache;
+    const bool org = config::enable_reader_dryrun_when_download_file_cache;
+    Defer restore_dryrun {[&] { config::enable_reader_dryrun_when_download_file_cache = org; }};
     config::enable_reader_dryrun_when_download_file_cache = true;
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -9347,6 +9350,7 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
     EXPECT_EQ(local_reader->size(), reader.size());
     EXPECT_FALSE(reader.closed());
     EXPECT_EQ(local_reader->path().native(), reader.get_remote_reader()->path().native());
+    const auto skipped_bytes_before = g_skip_local_cache_io_sum_bytes.get_value();
     {
         std::string buffer;
         buffer.resize(64_kb);
@@ -9378,7 +9382,7 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
         EXPECT_TRUE(std::all_of(buffer.begin(), buffer.end(), [](char c) { return c == '\0'; }));
         reporter.update(&stats);
     }
-    EXPECT_EQ(g_skip_local_cache_io_sum_bytes.get_value(), 65536);
+    EXPECT_EQ(g_skip_local_cache_io_sum_bytes.get_value() - skipped_bytes_before, 64_kb);
 
     EXPECT_TRUE(reader.close().ok());
     EXPECT_TRUE(reader.closed());
@@ -9389,7 +9393,6 @@ TEST_F(BlockFileCacheTest, reader_dryrun_when_download_file_cache) {
     FileCacheFactory::instance()->_caches.clear();
     FileCacheFactory::instance()->_path_to_cache.clear();
     FileCacheFactory::instance()->_capacity = 0;
-    config::enable_reader_dryrun_when_download_file_cache = org;
 }
 
 TEST_F(BlockFileCacheTest, cached_remote_file_reader_tablet_id_guard) {
