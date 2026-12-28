@@ -31,6 +31,7 @@ import org.apache.paimon.table.PrimaryKeyFileStoreTable;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
@@ -204,6 +205,17 @@ public final class PaimonRustWriteSupport {
         if (sequence != null || options.containsKey("rowkind.field")
                 || options.containsKey("partial-update.remove-record-on-delete")) {
             return false;
+        }
+        for (DataField field : table.schema().fields()) {
+            // Splitting a sum can overflow a decimal or checked subtotal, or change
+            // floating-point rounding. Only wrapping integer addition is associative.
+            if (!table.primaryKeys().contains(field.name())
+                    && "sum".equals(options.getOrDefault("fields." + field.name() + ".aggregate-function",
+                            options.get("fields.default-aggregate-function")))
+                    && (!field.type().is(DataTypeFamily.INTEGER_NUMERIC)
+                            || core.fieldSumAggFailOnOverflow(field.name()))) {
+                return false;
+            }
         }
         for (Map.Entry<String, String> entry : options.entrySet()) {
             String key = entry.getKey();

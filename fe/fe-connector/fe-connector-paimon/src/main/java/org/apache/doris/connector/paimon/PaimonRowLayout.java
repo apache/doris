@@ -46,7 +46,6 @@ import java.io.StreamCorruptedException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.HashSet;
 import java.util.Set;
 
 /** Distinguish the two positional layouts of a primary-key Row file before picking a reader. */
@@ -72,8 +71,9 @@ final class PaimonRowLayout {
             int offsets = block.limit() - 4 - rows * 4;
             RowType values = schema.logicalRowType();
             RowType keys = PrimaryKeyTableUtils.addKeyNamePrefix(schema.logicalTrimmedPrimaryKeysType());
-            Set<String> requiredOnDelete = new HashSet<>(schema.primaryKeys());
-            requiredOnDelete.addAll(new CoreOptions(schema.options()).sequenceField());
+            // A writer may override sequence.field without changing the schema ID.
+            // Only the primary key is invariant across all physical deletes.
+            Set<String> requiredOnDelete = Set.copyOf(schema.primaryKeys());
             RowType full = KeyValue.schema(keys, values);
             RowType thin = KeyValue.schema(RowType.of(), values);
             // A nullable value preceding a required key can make the first record

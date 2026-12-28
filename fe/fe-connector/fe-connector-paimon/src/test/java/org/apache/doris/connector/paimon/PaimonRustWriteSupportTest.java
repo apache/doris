@@ -97,6 +97,28 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
+    public void stagedSumMustPreserveIntermediateResults() {
+        for (String format : List.of("avro", "row", "parquet")) {
+            for (DataType value : List.of(DataTypes.INT(), DataTypes.DECIMAL(19, 0), DataTypes.DOUBLE())) {
+                List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                        DataTypes.FIELD(1, "v", value));
+                Map<String, String> options = new HashMap<>(Map.of("bucket", "1", "file.format", format,
+                        "write-only", "true", "metadata.stats-mode", "none", "merge-engine", "aggregation",
+                        "fields.default-aggregate-function", "sum"));
+                options.put("fields.v.sum.fail-on-overflow", "true");
+                Assertions.assertEquals(Optional.of("merge_semantics"),
+                        reason(writeTable(fields, List.of(), List.of("id"), options)));
+                options.remove("fields.v.sum.fail-on-overflow");
+                options.put("fields.v.aggregate-function", "sum");
+                Assertions.assertEquals(value.equals(DataTypes.INT()),
+                        reason(writeTable(fields, List.of(), List.of("id"), options)).isEmpty());
+                options.put("fields.v.aggregate-function", "last_value");
+                Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of(), List.of("id"), options)));
+            }
+        }
+    }
+
+    @Test
     public void sequenceRestoreCountsDecodedKeyBounds(@TempDir java.nio.file.Path warehouse) throws Exception {
         Path path = new Path(warehouse.toUri());
         LocalFileIO io = LocalFileIO.create();

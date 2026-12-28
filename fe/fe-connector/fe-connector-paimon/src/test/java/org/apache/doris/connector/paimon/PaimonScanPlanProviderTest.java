@@ -120,6 +120,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -2168,26 +2169,30 @@ public class PaimonScanPlanProviderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    public void primaryKeyRowDeleteMayOmitRequiredValues(boolean thin, @TempDir Path warehouse) throws Exception {
+    @CsvSource({"false,false", "true,false", "false,true", "true,true"})
+    public void primaryKeyRowDeleteMayOmitRequiredValues(boolean thin, boolean override, @TempDir Path warehouse)
+            throws Exception {
         LocalFileIO io = LocalFileIO.create();
         org.apache.paimon.fs.Path path = new org.apache.paimon.fs.Path(warehouse.toUri());
         Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull());
-        if (thin) {
+        if (thin || override) {
             schema.column("x", DataTypes.BIGINT());
+        }
+        if (override) {
+            schema.option("sequence.field", "v");
         }
         new FileSystemSchemaManager(io, path).createTable(schema.column("v", DataTypes.INT().notNull())
                 .primaryKey("id").option("bucket", "1").option("file.format", "row")
                 .option("write-only", "true").option("data-file.thin-mode", String.valueOf(thin)).build());
         FileStoreTable table = FileStoreTableFactory.create(io, path);
-        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        FileStoreTable writer = override ? table.copy(Map.of("sequence.field", "x")) : table;
+        BatchWriteBuilder builder = writer.newBatchWriteBuilder();
         try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
-            if (thin) {
-                // A full positional decode would emit 101 as an inserted primary key.
-                write.write(GenericRow.ofKind(RowKind.DELETE, 1, 101L, null));
-            } else {
-                write.write(GenericRow.ofKind(RowKind.DELETE, 1, null));
-                write.write(GenericRow.of(2, 202));
+            // A full positional decode of the thin row would emit 101 as an inserted primary key.
+            write.write(thin || override ? GenericRow.ofKind(RowKind.DELETE, 1, 101L, null)
+                    : GenericRow.ofKind(RowKind.DELETE, 1, null));
+            if (!thin) {
+                write.write(override ? GenericRow.of(2, 102L, 202) : GenericRow.of(2, 202));
             }
             commit.commit(write.prepareCommit());
         }
