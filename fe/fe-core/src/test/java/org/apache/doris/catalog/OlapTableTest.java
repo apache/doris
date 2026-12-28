@@ -86,6 +86,48 @@ public class OlapTableTest {
     }
 
     @Test
+    public void testMatchIndexPrefersTokenizedIndex() {
+        Index raw = invertedIndex(1, Map.of("parser", "none"));
+        Index english = invertedIndex(2, Map.of("parser", "english"));
+        Index custom = invertedIndex(3, Map.of("analyzer", "my_analyzer"));
+        Index normalized = invertedIndex(4, Map.of("normalizer", "lowercase"));
+        Index plain = invertedIndex(5, Map.of());
+        Column column = new Column("s", Type.STRING);
+        for (Index tokenized : List.of(english, custom, normalized)) {
+            for (List<Index> indexes : List.of(List.of(raw, tokenized), List.of(tokenized, raw))) {
+                OlapTable table = new OlapTable();
+                table.setIndexes(indexes);
+                Assertions.assertSame(tokenized, table.getMatchIndex(column, List.of(), null));
+                // Other callers keep the first index with a parser or an analyzer.
+                Assertions.assertSame(indexes.get(0), table.getInvertedIndex(column, List.of()));
+            }
+        }
+
+        OlapTable table = new OlapTable();
+        table.setIndexes(List.of(raw, english));
+        Assertions.assertSame(raw, table.getMatchIndex(column, List.of(), "none"));
+        table.setIndexes(List.of(plain, raw));
+        Assertions.assertSame(raw, table.getMatchIndex(column, List.of(), null));
+        table.setIndexes(List.of(raw));
+        Assertions.assertSame(raw, table.getMatchIndex(column, List.of(), null));
+    }
+
+    @Test
+    public void testMatchIndexOfVariantKeepsTheFirstIndex() {
+        Index raw = invertedIndex(1, Map.of("parser", "none"));
+        Index english = invertedIndex(2, Map.of("parser", "english"));
+        Column column = new Column("s", Type.VARIANT);
+        OlapTable table = new OlapTable();
+        table.setIndexes(List.of(raw, english));
+        Assertions.assertSame(raw, table.getMatchIndex(column, List.of(), null));
+        Assertions.assertSame(raw, table.getMatchIndex(column, List.of("a"), null));
+    }
+
+    private static Index invertedIndex(long id, Map<String, String> properties) {
+        return new Index(id, "idx_" + id, List.of("s"), IndexType.INVERTED, properties, "");
+    }
+
+    @Test
     public void testVariantInvertedIndexLookupEncodesLogicalKeys() {
         List<List<String>> paths = List.of(List.of("a.b"), List.of("a", "b"),
                 List.of("a%2Eb"), List.of("50%"));

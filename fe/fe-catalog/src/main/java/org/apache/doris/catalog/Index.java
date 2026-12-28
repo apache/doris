@@ -335,6 +335,13 @@ public class Index implements Writable {
                 || properties.containsKey(InvertedIndexProperties.INVERTED_INDEX_NORMALIZER_NAME_KEY));
     }
 
+    /** Whether this index splits a value into terms. An index with parser "none" keeps the value whole. */
+    public boolean isTokenizedInvertedIndex() {
+        return indexType == IndexType.INVERTED
+                && (!InvertedIndexProperties.INVERTED_INDEX_PARSER_NONE.equalsIgnoreCase(getInvertedIndexParser())
+                || !InvertedIndexProperties.getPreferredAnalyzer(properties).isEmpty());
+    }
+
     /** A VARIANT values index: whole-column tokens from scalar leaves. */
     public boolean isVariantValuesIndex() {
         return indexType == IndexType.INVERTED

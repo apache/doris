@@ -197,7 +197,7 @@ public class ExpressionTranslatorTest {
             context.addExprIdSlotRefPair(slot.getExprId(), new SlotRef(Type.STRING, true));
             Assertions.assertNotNull(ExpressionTranslator.INSTANCE.visitMatch(
                     new MatchAny(slot, new VarcharLiteral("abc")), context));
-            Mockito.verify(table).getInvertedIndex(column, logical, null);
+            Mockito.verify(table).getMatchIndex(column, logical, null);
             SearchExpression search = new SearchExpression("v.a%2Eb:abc",
                     SearchDslParser.parseDsl("v.a%2Eb:abc"), ImmutableList.of(slot));
             Assertions.assertNotNull(ExpressionTranslator.INSTANCE.visitSearchExpression(search, context));
