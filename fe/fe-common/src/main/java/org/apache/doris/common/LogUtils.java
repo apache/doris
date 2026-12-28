@@ -31,7 +31,6 @@ import java.io.PrintWriter;
 import java.nio.charset.Charset;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
-import java.util.regex.Pattern;
 
 public class LogUtils {
 
@@ -40,11 +39,6 @@ public class LogUtils {
     public static final String CLOUD_UNIQUE_ID_MASK = "******";
 
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss,SSS");
-    private static final Pattern PROTO_CLOUD_UNIQUE_ID_PATTERN = Pattern.compile(
-            "((?:previous_)?cloud_unique_ids?\\s*:\\s*\")(?:\\\\.|[^\"\\\\])+(\")");
-    private static final Pattern PROTO_PROPERTY_CLOUD_UNIQUE_ID_PATTERN = Pattern.compile(
-            "(key\\s*:\\s*\"(?:cloud_unique_id|cloud_unique_ids|cloudUniqueId|cloudUniqueIds)\""
-                    + "\\s+value\\s*:\\s*\")(?:\\\\.|[^\"\\\\])+(\")");
 
     public static String maskCloudUniqueId(String cloudUniqueId) {
         return (cloudUniqueId == null || cloudUniqueId.isEmpty()) ? cloudUniqueId : CLOUD_UNIQUE_ID_MASK;
@@ -55,11 +49,91 @@ public class LogUtils {
             return null;
         }
         String text = obj.toString();
-        if (!text.contains("cloud_unique_id") && !text.contains("cloudUniqueId")) {
+        int pos = findNextCloudUniqueIdKey(text, 0);
+        if (pos < 0) {
             return text;
         }
-        text = PROTO_CLOUD_UNIQUE_ID_PATTERN.matcher(text).replaceAll("$1" + CLOUD_UNIQUE_ID_MASK + "$2");
-        return PROTO_PROPERTY_CLOUD_UNIQUE_ID_PATTERN.matcher(text).replaceAll("$1" + CLOUD_UNIQUE_ID_MASK + "$2");
+
+        int len = text.length();
+        StringBuilder sb = null;
+        int copied = 0;
+        while (pos >= 0) {
+            int keyEnd = pos + (text.startsWith("cloud_unique_id", pos) ? 15 : 13);
+            if (keyEnd < len && text.charAt(keyEnd) == 's') {
+                keyEnd++;
+            }
+
+            int valueQuoteStart = -1;
+            int p = skipWhitespace(text, keyEnd);
+            if (p < len && text.charAt(p) == ':') {
+                p = skipWhitespace(text, p + 1);
+                if (p < len && text.charAt(p) == '"') {
+                    valueQuoteStart = p;
+                }
+            } else if (pos > 0 && text.charAt(pos - 1) == '"'
+                    && keyEnd < len && text.charAt(keyEnd) == '"') {
+                p = skipWhitespace(text, keyEnd + 1);
+                if (text.startsWith("value", p)) {
+                    p = skipWhitespace(text, p + 5);
+                    if (p < len && text.charAt(p) == ':') {
+                        p = skipWhitespace(text, p + 1);
+                        if (p < len && text.charAt(p) == '"') {
+                            valueQuoteStart = p;
+                        }
+                    }
+                }
+            }
+
+            if (valueQuoteStart >= 0) {
+                int endQuote = findClosingQuote(text, valueQuoteStart + 1);
+                if (endQuote > valueQuoteStart + 1) {
+                    if (sb == null) {
+                        sb = new StringBuilder(len);
+                    }
+                    sb.append(text, copied, valueQuoteStart + 1).append(CLOUD_UNIQUE_ID_MASK);
+                    copied = endQuote;
+                }
+                pos = findNextCloudUniqueIdKey(text, endQuote >= 0 ? endQuote + 1 : len);
+            } else {
+                pos = findNextCloudUniqueIdKey(text, keyEnd);
+            }
+        }
+
+        if (sb == null) {
+            return text;
+        }
+        sb.append(text, copied, len);
+        return sb.toString();
+    }
+
+    private static int findNextCloudUniqueIdKey(String text, int from) {
+        int snake = text.indexOf("cloud_unique_id", from);
+        int camel = text.indexOf("cloudUniqueId", from);
+        if (snake < 0) {
+            return camel;
+        }
+        return (camel < 0 || snake < camel) ? snake : camel;
+    }
+
+    private static int skipWhitespace(String text, int index) {
+        int len = text.length();
+        while (index < len && Character.isWhitespace(text.charAt(index))) {
+            index++;
+        }
+        return index;
+    }
+
+    private static int findClosingQuote(String text, int from) {
+        int len = text.length();
+        for (int i = from; i < len; i++) {
+            char c = text.charAt(i);
+            if (c == '\\') {
+                i++;
+            } else if (c == '"') {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static String formattedTime() {

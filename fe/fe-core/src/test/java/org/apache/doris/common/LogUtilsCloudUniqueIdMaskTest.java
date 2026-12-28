@@ -72,9 +72,26 @@ public class LogUtilsCloudUniqueIdMaskTest {
         Assertions.assertFalse(maskedNode.contains(PREV_SECRET_UID));
         Assertions.assertTrue(maskedNode.contains("cloud_unique_id: \"******\""));
         Assertions.assertTrue(maskedNode.contains("previous_cloud_unique_id: \"******\""));
+        Assertions.assertTrue(maskedNode.contains("previous_cloud_unique_id_expire_at_ms: 123456789"));
         Assertions.assertTrue(maskedNode.contains("10.0.0.1"));
         // Original protobuf remains unchanged.
         Assertions.assertEquals(SECRET_UID, node.getCloudUniqueId());
+
+        // Empty cloud_unique_id stays empty; unrelated text returns same instance without copying.
+        Cloud.NodeInfoPB emptyUidNode = Cloud.NodeInfoPB.newBuilder()
+                .setCloudUniqueId("")
+                .setIp("10.0.0.9")
+                .build();
+        String maskedEmptyNode = LogUtils.maskCloudUniqueIdInLog(emptyUidNode);
+        Assertions.assertTrue(maskedEmptyNode.contains("cloud_unique_id: \"\""));
+        Assertions.assertFalse(maskedEmptyNode.contains("******"));
+
+        String plain = "cluster_id: \"cid-1\"";
+        Assertions.assertSame(plain, LogUtils.maskCloudUniqueIdInLog(plain));
+
+        String escaped = "cloud_unique_id: \"1:inst:\\\"quoted\\\"\\end\" ip: \"1.2.3.4\"";
+        Assertions.assertEquals("cloud_unique_id: \"******\" ip: \"1.2.3.4\"",
+                LogUtils.maskCloudUniqueIdInLog(escaped));
 
         Cloud.ClusterPB cluster = buildCluster();
         String maskedCluster = LogUtils.maskCloudUniqueIdInLog(cluster);

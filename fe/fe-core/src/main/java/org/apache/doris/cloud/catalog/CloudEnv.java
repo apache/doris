@@ -176,8 +176,7 @@ public class CloudEnv extends Env {
 
         if (Strings.isNullOrEmpty(Config.cloud_unique_id) && !Strings.isNullOrEmpty(cloudInstanceId)) {
             Config.cloud_unique_id = "1:" + cloudInstanceId + ":fe";
-            LOG.info("cloud_unique_id is empty, setting it to: {}",
-                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id));
+            LOG.info("cloud_unique_id is empty, setting it to: ******");
         }
 
         LOG.info("Initializing CloudEnv with cloud_unique_id: {}, cluster_id: {}, cloudInstanceId: {}",
