@@ -774,6 +774,22 @@ Status LogicalIndexWriter::reserve_required_bytes(MemoryReporter::Reservation* r
     return memory_reporter_ == nullptr ? Status::OK() : reservation->set_bytes(bytes);
 }
 
+// Moving the DICT to disk comes before giving up optional memory, which comes before failing.
+Status LogicalIndexWriter::reserve_section_bytes(MemoryReporter::Reservation* reservation,
+                                                 uint64_t bytes) {
+    if (memory_reporter_ == nullptr) {
+        return Status::OK();
+    }
+    const Status status = reservation->try_set_bytes(bytes);
+    if (!status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) {
+        return status;
+    }
+    if (dict_buf_.size() != 0) {
+        RETURN_IF_ERROR(dict_buf_.spill());
+    }
+    return reservation->set_bytes(bytes);
+}
+
 size_t LogicalIndexWriter::block_gram_bytes() const {
     return block_gram_set_.resident_bytes() + block_gram_codes_.capacity() * sizeof(uint32_t);
 }
@@ -1167,8 +1183,8 @@ Status LogicalIndexWriter::build_norms_section() {
     MemoryReporter::Reservation build_reservation = memory_reporter_ == nullptr
                                                             ? MemoryReporter::Reservation()
                                                             : memory_reporter_->make_reservation();
-    RETURN_IF_ERROR(reserve_required_bytes(&build_reservation, payload_size));
-    RETURN_IF_ERROR(reserve_required_bytes(&norms_section_reservation_, section_size));
+    RETURN_IF_ERROR(reserve_section_bytes(&build_reservation, payload_size));
+    RETURN_IF_ERROR(reserve_section_bytes(&norms_section_reservation_, section_size));
     ByteSink nsink;
     if (sparse_norms_) {
         format::NormsPodWriter::finish_sparse(encoded_norms_, null_docids, constant, &nsink);
@@ -1190,10 +1206,6 @@ Status LogicalIndexWriter::finalize_build() {
         return Status::Error<ErrorCode::INVALID_ARGUMENT, false>(
                 "logical_index: norms length must equal doc_count");
     }
-    // Seal the dict buffer so a spilled temp is flushed before
-    // stream_dict_region_into reads it back. A no-op for a RAM-resident dict.
-    RETURN_IF_ERROR(dict_buf_.seal());
-
     stats_.doc_count = doc_count_;
     stats_.indexed_doc_count = doc_count_ - static_cast<uint32_t>(null_docids_.size());
     stats_.term_count = term_count_;
@@ -1207,7 +1219,7 @@ Status LogicalIndexWriter::finalize_build() {
         MemoryReporter::Reservation bitmap_build_reservation =
                 memory_reporter_ == nullptr ? MemoryReporter::Reservation()
                                             : memory_reporter_->make_reservation();
-        RETURN_IF_ERROR(reserve_required_bytes(
+        RETURN_IF_ERROR(reserve_section_bytes(
                 &bitmap_build_reservation,
                 format::NullBitmapWriter::build_memory_upper_bound(
                         std::span<const uint32_t>(null_docids_.data(), null_docids_.size()))));
@@ -1224,10 +1236,10 @@ Status LogicalIndexWriter::finalize_build() {
         MemoryReporter::Reservation scratch_reservation =
                 memory_reporter_ == nullptr ? MemoryReporter::Reservation()
                                             : memory_reporter_->make_reservation();
-        RETURN_IF_ERROR(reserve_required_bytes(&scratch_reservation,
-                                               sizes.roaring_bytes + sizes.payload_bytes));
+        RETURN_IF_ERROR(reserve_section_bytes(&scratch_reservation,
+                                              sizes.roaring_bytes + sizes.payload_bytes));
         RETURN_IF_ERROR(
-                reserve_required_bytes(&null_bitmap_section_reservation_, sizes.framed_bytes));
+                reserve_section_bytes(&null_bitmap_section_reservation_, sizes.framed_bytes));
         ByteSink null_sink;
         RETURN_IF_ERROR(null_writer.finish(doc_count_, &null_sink));
         null_bitmap_section_ = null_sink.take();
@@ -1252,8 +1264,8 @@ Status LogicalIndexWriter::finalize_build() {
         MemoryReporter::Reservation builder_reservation =
                 memory_reporter_ == nullptr ? MemoryReporter::Reservation()
                                             : memory_reporter_->make_reservation();
-        RETURN_IF_ERROR(reserve_required_bytes(&builder_reservation, bitset_bytes));
-        RETURN_IF_ERROR(reserve_required_bytes(&bsbf_bytes_reservation_, serialized_bytes));
+        RETURN_IF_ERROR(reserve_section_bytes(&builder_reservation, bitset_bytes));
+        RETURN_IF_ERROR(reserve_section_bytes(&bsbf_bytes_reservation_, serialized_bytes));
         format::BsbfBuilder bf;
         RETURN_IF_ERROR(format::BsbfBuilder::create(static_cast<uint32_t>(term_hashes_.size()),
                                                     kBsbfFpp, &bf));
@@ -1278,7 +1290,9 @@ Status LogicalIndexWriter::finalize_build() {
     gram_summary_ = format::DictGramSummaryBuilder {};
     gram_summary_reservation_.reset();
 
-    return Status::OK();
+    // Seal the dict buffer, which a section above may have spilled, so that the temp is flushed
+    // before stream_dict_region_into reads it back. A no-op for a RAM-resident dict.
+    return dict_buf_.seal();
 }
 
 // Serializes the gram summary unless it would outweigh the dictionary. Its section and the scratch

@@ -255,15 +255,24 @@ std::vector<MergedPostingCopy> merge_posting_oracle(
     return output;
 }
 
-// The terms of `index` that hold `literal`, found by walking its dictionary.
+// The terms of `index` that hold `literal`, found by walking its dictionary. *blocks_visited is the
+// number of dictionary blocks the walk opened.
 std::vector<std::string> terms_containing(const reader::LogicalIndexReader& index,
-                                          std::string_view literal) {
+                                          std::string_view literal, uint64_t* blocks_visited) {
     reader::SniiIndexSource source(index);
-    index_query::TermPattern pattern;
     std::vector<std::string> terms;
-    assert_ok(index_query::TermPattern::create(index_query::TermPatternKind::kContains, literal,
-                                               &pattern));
-    assert_ok(source.expand_terms(pattern, /*max_expansions=*/0, &terms));
+    const auto walk = [&](std::string_view text) {
+        index_query::TermPattern pattern;
+        assert_ok(index_query::TermPattern::create(index_query::TermPatternKind::kContains, text,
+                                                   &pattern));
+        assert_ok(source.expand_terms(pattern, /*max_expansions=*/0, &terms));
+    };
+    // The first walk of a source also opens a block to look for internal terms.
+    walk("zqzqz");
+    EXPECT_TRUE(terms.empty());
+    const uint64_t before = reader::prefix_walk_block_count();
+    walk(literal);
+    *blocks_visited = reader::prefix_walk_block_count() - before;
     return terms;
 }
 
@@ -951,11 +960,12 @@ TEST(SniiIndexCompactionTest, GramSummaryFailsNoMergeThatFitsWithoutIt) {
              {std::pair("memory", &short_docs), std::pair("zzzz", &long_docs)}) {
             SCOPED_TRACE(term);
             MergedRunHarness harness;
-            assert_ok(make_merged_run_harness({output}, term, unchanged.get(), &harness));
+            ASSERT_NO_FATAL_FAILURE(
+                    assert_ok(make_merged_run_harness({output}, term, unchanged.get(), &harness)));
             compaction::MergedPostingRuns runs(std::move(harness.cursors),
                                                /*retain_positions=*/true, rows,
                                                /*destination_doc_lengths=*/ {});
-            assert_ok(runs.init());
+            ASSERT_NO_FATAL_FAILURE(assert_ok(runs.init()));
             std::vector<MergedPostingCopy> decoded;
             assert_ok(drain_merged_runs(&runs, /*max_run_docs=*/512, &decoded));
             std::vector<MergedPostingCopy> wanted =
@@ -977,11 +987,16 @@ TEST(SniiIndexCompactionTest, GramSummaryFailsNoMergeThatFitsWithoutIt) {
                         .second) {
                 expect_postings(&output, i);
             }
-            EXPECT_EQ(terms_containing(output.index, "cache"),
+            uint64_t visited = 0;
+            EXPECT_EQ(terms_containing(output.index, "cache", &visited),
                       (std::vector<std::string> {"cache", "mcached"}));
+            // A summary skips the blocks of the other terms.
+            EXPECT_EQ(visited,
+                      refs.dict_gram_summary.length > 0 ? 2 : output.index.n_dict_blocks());
         }
     };
 
+    uint32_t fit_without = 0;
     std::array<uint32_t, 2> kept = {0, 0};
     std::array<uint32_t, 2> dropped = {0, 0};
     for (uint64_t left = 4096; left <= 768 * 1024; left += 4096) {
@@ -991,6 +1006,7 @@ TEST(SniiIndexCompactionTest, GramSummaryFailsNoMergeThatFitsWithoutIt) {
         std::array<OpenedIndex, 2> summarized;
         const Status with = merge(left, /*with_summary=*/true, &summarized);
         if (without.ok()) {
+            ++fit_without;
             EXPECT_TRUE(with.ok()) << with;
             expect_content(&plain);
             for (const OpenedIndex& output : plain) {
@@ -1009,6 +1025,7 @@ TEST(SniiIndexCompactionTest, GramSummaryFailsNoMergeThatFitsWithoutIt) {
                                                                                : dropped[i]);
         }
     }
+    EXPECT_GT(fit_without, 0U);
     for (size_t i = 0; i < kept.size(); ++i) {
         EXPECT_GT(kept[i], 0U) << i;
         EXPECT_GT(dropped[i], 0U) << i;

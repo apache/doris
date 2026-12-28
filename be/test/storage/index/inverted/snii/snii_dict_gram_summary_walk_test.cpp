@@ -21,6 +21,7 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -538,14 +539,31 @@ TEST(SniiDictGramSummaryWalk, LongRepetitiveTermReservesOnlyDistinctGrams) {
 }
 
 // When remaining headroom under a hard cap at finish/finalize cannot satisfy mandatory dictionary,
-// null-bitmap, or BSBF reservations while optional gram_summary_ holds enough bytes, the writer
-// must reclaim gram_summary_ and succeed rather than failing the session.
+// null-bitmap, or BSBF reservations, the writer must make room rather than fail the session: first
+// by moving a resident dictionary to disk, then by giving up the optional gram_summary_.
 TEST(SniiDictGramSummaryWalk, MandatoryFinalizeReclaimsOptionalSummaryUnderTightCap) {
+    struct TightFinish {
+        uint32_t term_count;
+        uint64_t headroom;
+        uint64_t dict_resident_cap;
+        bool keeps_summary;
+    };
     constexpr uint64_t kCap = uint64_t {1} << 30;
-    for (const auto& [term_count, headroom] :
-         {std::pair<uint32_t, uint64_t> {3003, 0},
-          std::pair<uint32_t, uint64_t> {60000, 32ULL * 1024}}) {
-        SCOPED_TRACE(term_count);
+    constexpr uint64_t kResident = std::numeric_limits<uint64_t>::max();
+    for (const auto& [term_count, headroom, dict_resident_cap, keeps_summary] :
+         {TightFinish {.term_count = 3003,
+                      .headroom = 0,
+                      .dict_resident_cap = kResident,
+                      .keeps_summary = false},
+          TightFinish {.term_count = 60000,
+                      .headroom = 32ULL * 1024,
+                      .dict_resident_cap = 1,
+                      .keeps_summary = false},
+          TightFinish {.term_count = 60000,
+                      .headroom = 32ULL * 1024,
+                      .dict_resident_cap = kResident,
+                      .keeps_summary = true}}) {
+        SCOPED_TRACE(::testing::Message() << term_count << " " << dict_resident_cap);
         writer::MemoryReporter reporter(nullptr, kCap,
                                         writer::MemoryReporter::CapPolicy::kHardLimit);
         writer::MemoryReporter::Reservation taken = reporter.make_reservation();
@@ -559,6 +577,7 @@ TEST(SniiDictGramSummaryWalk, MandatoryFinalizeReclaimsOptionalSummaryUnderTight
         }
         writer::SniiIndexInput input = index_input(vocab, /*with_summary=*/true);
         input.null_docids = {0, 2, 4};
+        input.dict_resident_cap_bytes = dict_resident_cap;
         std::vector<writer::TermPostings> terms = std::move(input.terms);
         input.terms.clear();
         input.mem_reporter = &reporter;
@@ -576,7 +595,7 @@ TEST(SniiDictGramSummaryWalk, MandatoryFinalizeReclaimsOptionalSummaryUnderTight
         }
         // 3003 terms + 0 B headroom leaves a trailing open DICT block and forces reclaim during
         // trailing-block flush; 60000 terms + 32 KiB headroom lets trailing-block flush pass and
-        // forces reclaim inside finalize_build() when reserving the 256 KiB BSBF section.
+        // runs out inside finalize_build() when reserving the BSBF section.
         assert_ok(
                 taken.set_bytes(kCap - static_cast<uint64_t>(reporter.current_bytes()) - headroom));
         assert_ok(session->finish());
@@ -586,7 +605,7 @@ TEST(SniiDictGramSummaryWalk, MandatoryFinalizeReclaimsOptionalSummaryUnderTight
         LogicalIndexReader index_reader;
         assert_ok(SniiSegmentReader::open(&file, &segment_reader));
         assert_ok(segment_reader.open_index(kIndexId, kIndexSuffix, &index_reader));
-        EXPECT_EQ(index_reader.section_refs().dict_gram_summary.length, 0U);
+        EXPECT_EQ(index_reader.section_refs().dict_gram_summary.length > 0, keeps_summary);
         EXPECT_GT(index_reader.section_refs().bsbf.length, 0U);
         EXPECT_GT(index_reader.section_refs().null_bitmap.length, 0U);
     }
@@ -649,7 +668,7 @@ bool has_summary(MemoryFile* file) {
 // Streams `terms` into an index while a hard limit leaves `left` bytes for it.
 Status build_with_memory_left(const std::vector<writer::TermPostings>& terms,
                               uint32_t dict_block_bytes, uint64_t left, bool with_summary,
-                              MemoryFile* file) {
+                              MemoryFile* file, std::vector<uint32_t> null_docids = {}) {
     constexpr uint64_t kCap = uint64_t {1} << 40;
     writer::MemoryReporter reporter(nullptr, kCap, writer::MemoryReporter::CapPolicy::kHardLimit);
     writer::MemoryReporter::Reservation taken = reporter.make_reservation();
@@ -657,8 +676,9 @@ Status build_with_memory_left(const std::vector<writer::TermPostings>& terms,
 
     writer::SniiCompoundWriter compound(file);
     writer::SniiStreamedIndexSession* session = nullptr;
-    RETURN_IF_ERROR(compound.begin_streamed_index(
-            streamed_input(dict_block_bytes, with_summary, &reporter), &session));
+    writer::SniiIndexInput input = streamed_input(dict_block_bytes, with_summary, &reporter);
+    input.null_docids = std::move(null_docids);
+    RETURN_IF_ERROR(compound.begin_streamed_index(std::move(input), &session));
     RETURN_IF_ERROR(push_all(terms, session));
     RETURN_IF_ERROR(session->finish());
     return compound.finish();
@@ -696,6 +716,7 @@ TEST(SniiDictGramSummaryWalk, SummaryFailsNoBuildThatFitsWithoutIt) {
          {std::pair<uint32_t, uint32_t> {3, 64}, std::pair<uint32_t, uint32_t> {40, 256}}) {
         SCOPED_TRACE(term_count);
         const std::vector<writer::TermPostings> terms = short_terms_then_a_long_one(term_count);
+        uint32_t fit_without = 0;
         uint32_t kept = 0;
         uint32_t dropped = 0;
         for (uint64_t left = 2048; left <= 512 * 1024; left += 2048) {
@@ -708,13 +729,75 @@ TEST(SniiDictGramSummaryWalk, SummaryFailsNoBuildThatFitsWithoutIt) {
                                                           /*with_summary=*/true, &summarized));
             EXPECT_TRUE(with || !without);
             EXPECT_FALSE(without && has_summary(&plain));
+            fit_without += without ? 1 : 0;
             if (with) {
                 ++(has_summary(&summarized) ? kept : dropped);
             }
         }
+        EXPECT_GT(fit_without, 0U);
         EXPECT_GT(kept, 0U);
         EXPECT_GT(dropped, 0U);
     }
+}
+
+// A dictionary that is still in memory moves to disk when a section written after it needs the room.
+// So once a limit is enough, every larger one is, although fewer dictionaries spill while they grow.
+TEST(SniiDictGramSummaryWalk, FinalSectionsMoveTheDictionaryToDisk) {
+    // The block of the long key keeps a large buffer, and the NULL bitmap needs another.
+    std::vector<PostingDoc> docs;
+    for (uint32_t i = 0; i < 512; ++i) {
+        docs.push_back({.docid = 2 * i + 1, .positions = {i % 7}});
+    }
+    const std::vector<writer::TermPostings> terms = {
+            make_term(std::string(256 << 10, 'a'), std::move(docs))};
+    std::vector<uint32_t> null_docids;
+    for (uint32_t i = 0; i < 8192; ++i) {
+        null_docids.push_back(2 * i);
+    }
+    MemoryFile roomy;
+    assert_ok(build_with_memory_left(terms, 1 << 20, uint64_t {1} << 30, /*with_summary=*/false,
+                                     &roomy, null_docids));
+
+    uint32_t fit = 0;
+    for (uint64_t left = 200 * 1024; left <= 400 * 1024; left += 2048) {
+        SCOPED_TRACE(left);
+        MemoryFile tight;
+        if (fits(build_with_memory_left(terms, 1 << 20, left, /*with_summary=*/false, &tight,
+                                        null_docids))) {
+            ++fit;
+            EXPECT_EQ(tight.data(), roomy.data());
+        } else {
+            EXPECT_EQ(fit, 0U);
+        }
+    }
+    EXPECT_GT(fit, 0U);
+}
+
+// Moving an empty dictionary to disk frees nothing, so optional memory gives way at once.
+TEST(SniiDictGramSummaryWalk, AnEmptyDictionaryIsNotMovedToDisk) {
+    constexpr uint64_t kCap = uint64_t {1} << 40;
+    writer::MemoryReporter reporter(nullptr, kCap);
+    writer::MemoryReporter::Reservation optional = reporter.make_optional_reservation();
+    const auto holder = reporter.add_optional_holder([&optional] { optional.reset(); });
+    MemoryFile file;
+    writer::SniiCompoundWriter compound(&file);
+    writer::SniiStreamedIndexSession* session = nullptr;
+    // Every row is NULL.
+    writer::SniiIndexInput input = streamed_input(256, /*with_summary=*/false, &reporter);
+    input.doc_count = 8192;
+    for (uint32_t docid = 0; docid < input.doc_count; ++docid) {
+        input.null_docids.push_back(docid);
+    }
+    ASSERT_NO_FATAL_FAILURE(assert_ok(compound.begin_streamed_index(std::move(input), &session)));
+    assert_ok(optional.set_bytes(1 << 20));
+    writer::MemoryReporter::Reservation taken = reporter.make_reservation();
+    assert_ok(taken.try_set_bytes(kCap - reporter.current_bytes()));
+    assert_ok(session->finish());
+    EXPECT_EQ(optional.bytes(), 0U);
+    ASSERT_EQ(compound.indexes_.size(), 1U);
+    EXPECT_FALSE(compound.indexes_.front()->dict_buf_.spilled());
+    assert_ok(compound.finish());
+    reporter.remove_optional_holder(holder);
 }
 
 // A merge opens all its destinations before it routes the first term. One that is still empty when

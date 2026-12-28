@@ -356,6 +356,8 @@ private:
     void remove_optional_holder();
     // Reserves mandatory build/finalize memory; a null reporter charges nothing.
     Status reserve_required_bytes(MemoryReporter::Reservation* reservation, uint64_t bytes);
+    // The same for the sections built after the last DICT block (see the definition).
+    Status reserve_section_bytes(MemoryReporter::Reservation* reservation, uint64_t bytes);
     // Serializes the summary at finalize, or leaves it out (see the definition).
     Status build_dict_gram_summary_section();
     Status build_streamed_dictionary(BlockState* state, PostingByteBuffer* plain);
