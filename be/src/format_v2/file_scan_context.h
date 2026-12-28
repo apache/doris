@@ -42,6 +42,7 @@ public:
     // A descriptor copy owns its nested strings independently of the original.
     static Status duplicate(const std::shared_ptr<SplitPayloadCharge>& source,
                             std::shared_ptr<SplitPayloadCharge>* charge);
+    const std::shared_ptr<MemTrackerLimiter>& tracker() const { return _tracker; }
     ~SplitPayloadCharge();
     SplitPayloadCharge(const SplitPayloadCharge&) = delete;
     SplitPayloadCharge& operator=(const SplitPayloadCharge&) = delete;

@@ -42,6 +42,7 @@
 
 namespace doris {
 
+class IdFileMap;
 class RuntimeState;
 class SlotDescriptor;
 class TFileRangeDesc;
@@ -132,7 +133,8 @@ public:
     }
 
     Status read_by_rows(const TFileRangeDesc& range, const std::list<int64_t>& row_ids,
-                        Block* result_block, int64_t* init_reader_ms, int64_t* get_block_ms);
+                        Block* result_block, int64_t* init_reader_ms, int64_t* get_block_ms,
+                        const std::shared_ptr<SplitPayloadCharge>& payload_charge = nullptr);
 
     Status init(RuntimeState* state);
     Status _open_impl(RuntimeState* state) override;
@@ -183,8 +185,10 @@ private:
             const io::FileReaderStats& stats, int64_t* reported_bytes, int64_t* reported_calls,
             int64_t* reported_time);
     bool _should_enable_file_meta_cache() const;
-    std::optional<format::GlobalRowIdContext> _create_global_rowid_context(
-            const TFileRangeDesc& range) const;
+    static Status _register_external_range(IdFileMap& mappings, int plan_node_id,
+                                           const FileScanSplit& split, bool enable_file_meta_cache,
+                                           uint32_t* file_id);
+    Status _create_global_rowid_context(std::optional<format::GlobalRowIdContext>* context) const;
     Status _generate_partition_values(const TFileRangeDesc& range,
                                       std::map<std::string, Field>* partition_values) const;
     Status _parse_partition_value(const SlotDescriptor* slot_desc, const std::string& value,

@@ -127,7 +127,9 @@ TEST_F(RowIdStorageReaderTest, ExternalFetchPreservesIcebergFileMetadata) {
     EXPECT_EQ(fetch_iceberg.format_version, 3);
     EXPECT_EQ(fetch_iceberg.first_row_id, 128);
     EXPECT_EQ(fetch_iceberg.last_updated_sequence_number, 7);
+    EXPECT_TRUE(fetch_iceberg.__isset.delete_files);
     EXPECT_TRUE(fetch_iceberg.delete_files.empty());
+    EXPECT_EQ(fetch_iceberg.delete_files.capacity(), 0);
     EXPECT_EQ(range.table_format_params.iceberg_params, iceberg);
 }
 

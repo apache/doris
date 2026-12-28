@@ -525,7 +525,11 @@ TFileRangeDesc RowIdStorageReader::build_external_fetch_range(const TFileRangeDe
     // Rows were selected after delete filtering. Preserve the original path and row lineage
     // needed by virtual columns, and do not mutate the FileMapping shared by other fetches.
     auto range = source_range;
-    range.table_format_params.iceberg_params.__set_delete_files({});
+    // The generated setter assigns an empty vector but can retain the entire backing array.
+    // Drop the capacity before the fetch scanner estimates its private copies.
+    auto& iceberg = range.table_format_params.iceberg_params;
+    std::vector<TIcebergDeleteFileDesc>().swap(iceberg.delete_files);
+    iceberg.__isset.delete_files = true;
     return range;
 }
 
@@ -617,6 +621,9 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
     scan_blocks[idx] = Block(scan_slots, read_ids.size());
 
     auto& external_info = file_mapping->get_external_file_info();
+    // The fetch range is a private copy so concurrent readers keep the original mapping intact.
+    std::shared_ptr<SplitPayloadCharge> fetch_charge;
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(external_info.payload_charge, &fetch_charge));
     auto scan_range_desc = build_external_fetch_range(external_info.scan_range_desc);
 
     std::unique_ptr<RuntimeProfile> sub_runtime_profile =
@@ -641,9 +648,10 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
         auto file_scanner =
                 FileScannerV2::create_unique(runtime_state.get(), sub_runtime_profile.get(),
                                              &rpc_scan_params, &colname_to_slot_id, &tuple_desc);
-        RETURN_IF_ERROR(file_scanner->read_by_rows(
-                scan_range_desc, legacy_read_ids, &scan_blocks[idx],
-                &fetch_statistics[idx].init_reader_ms, &fetch_statistics[idx].get_block_ms));
+        RETURN_IF_ERROR(
+                file_scanner->read_by_rows(scan_range_desc, legacy_read_ids, &scan_blocks[idx],
+                                           &fetch_statistics[idx].init_reader_ms,
+                                           &fetch_statistics[idx].get_block_ms, fetch_charge));
     }
 
     if (scan_blocks[idx].rows() != read_ids.size()) {

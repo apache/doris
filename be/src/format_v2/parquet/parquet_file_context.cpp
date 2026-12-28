@@ -81,8 +81,9 @@ Status NativeParquetMetadata::charge_encrypted_footer(const TFileEncryptionInfo&
     // Standalone footer inspection can run on a worker without an attached task.
     SCOPED_INIT_THREAD_CONTEXT();
     auto tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
-    // Without a query limiter retain the normal process metadata accounting.
-    if (!tracker || tracker->type() != MemTrackerLimiter::Type::QUERY) {
+    // INSERT SELECT scans use the load limiter even when reading the same encrypted source.
+    if (!tracker || (tracker->type() != MemTrackerLimiter::Type::QUERY &&
+                     tracker->type() != MemTrackerLimiter::Type::LOAD)) {
         return Status::OK();
     }
     // Thrift vectors and key buffers use ordinary allocators. Crypto map nodes already

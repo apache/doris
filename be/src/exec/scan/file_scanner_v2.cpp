@@ -631,7 +631,14 @@ Status FileScannerV2::_init_table_reader(const TFileRangeDesc& range) {
 
 Status FileScannerV2::read_by_rows(const TFileRangeDesc& range, const std::list<int64_t>& row_ids,
                                    Block* result_block, int64_t* init_reader_ms,
-                                   int64_t* get_block_ms) {
+                                   int64_t* get_block_ms,
+                                   const std::shared_ptr<SplitPayloadCharge>& payload_charge) {
+    if (payload_charge) {
+        // The fetch range has shed its delete files. Weigh the remaining fields on the
+        // original query, even though the second-phase worker has a separate tracker.
+        RETURN_IF_ERROR(SplitPayloadCharge::acquire(range, payload_charge->tracker(),
+                                                    &_current_split.payload_charge));
+    }
     auto status = _read_by_rows_wrapped(range, row_ids, result_block, init_reader_ms, get_block_ms);
     // Phase-two materialization must return every requested row or fail, even when ordinary
     // scans may skip missing files. Observe once at this boundary, without requiring an IOContext
@@ -687,6 +694,9 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
         RETURN_IF_ERROR(_to_file_format(format_type, &current_split_format));
         std::vector<int64_t> requested_rows(row_ids.begin(), row_ids.end());
         _table_reader->set_batch_size(std::max<size_t>(requested_rows.size(), 1));
+        std::shared_ptr<SplitPayloadCharge> options_charge;
+        RETURN_IF_ERROR(
+                SplitPayloadCharge::duplicate(_current_split.payload_charge, &options_charge));
         RETURN_IF_ERROR(_table_reader->prepare_split({
                 .partition_values = std::move(partition_values),
                 .conjuncts = std::nullopt,
@@ -694,6 +704,7 @@ Status FileScannerV2::_read_by_rows_wrapped(const TFileRangeDesc& range,
                 .all_runtime_filters_applied = true,
                 .condition_cache_digest = 0,
                 .cache = nullptr,
+                .payload_charge = std::move(options_charge),
                 .current_range = range,
                 .current_split_format = current_split_format,
                 .global_rowid_context = std::nullopt,
@@ -794,6 +805,8 @@ Status FileScannerV2::_prepare_table_reader_split(const TFileRangeDesc& range,
         // keeps safe partition pruning enabled independently of the legacy session gate.
         RETURN_IF_ERROR(_build_table_conjuncts(&partition_prune_conjuncts));
     }
+    std::optional<format::GlobalRowIdContext> rowid_context;
+    RETURN_IF_ERROR(_create_global_rowid_context(&rowid_context));
     const auto& source_identity = _current_split.source_identity_range();
     const auto source_start =
             source_identity.__isset.start_offset ? source_identity.start_offset : 0;
@@ -817,8 +830,7 @@ Status FileScannerV2::_prepare_table_reader_split(const TFileRangeDesc& range,
             .condition_cache_split_context = _current_split.condition_cache_split_context,
             .format_split_id = _current_split.format_split_id,
             .format_split_id_end = _current_split.format_split_id_end,
-            .global_rowid_context =
-                    _create_global_rowid_context(_current_split.source_identity_range()),
+            .global_rowid_context = rowid_context,
             .row_ids = std::nullopt,
             .predicate_snapshot = _predicate_snapshot,
     }));
@@ -884,21 +896,43 @@ bool FileScannerV2::_should_enable_file_meta_cache() const {
            _split_source->num_scan_ranges() < config::max_external_file_meta_cache_num / 3;
 }
 
-std::optional<format::GlobalRowIdContext> FileScannerV2::_create_global_rowid_context(
-        const TFileRangeDesc& range) const {
+Status FileScannerV2::_register_external_range(IdFileMap& mappings, int plan_node_id,
+                                               const FileScanSplit& split,
+                                               bool enable_file_meta_cache, uint32_t* file_id) {
+    const auto& range = split.source_identity_range();
+    // Siblings reuse the parent's mapping. Avoid reserving another full descriptor just to
+    // find out it is already registered. Concurrent first publishers still deduplicate under lock.
+    if (split.payload_charge) {
+        if (auto existing = mappings.find_external_file_mapping_id(plan_node_id, range)) {
+            *file_id = *existing;
+            return Status::OK();
+        }
+    }
+    std::shared_ptr<SplitPayloadCharge> charge;
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(split.payload_charge, &charge));
+    auto mapping = std::make_shared<FileMapping>(plan_node_id, range, enable_file_meta_cache);
+    mapping->get_external_file_info().payload_charge = std::move(charge);
+    *file_id = mappings.get_file_mapping_id(mapping);
+    return Status::OK();
+}
+
+Status FileScannerV2::_create_global_rowid_context(
+        std::optional<format::GlobalRowIdContext>* context) const {
     if (!_need_global_rowid_column) {
-        return std::nullopt;
+        return Status::OK();
     }
     auto& id_file_map = _state->get_id_file_map();
     DORIS_CHECK(id_file_map != nullptr);
-    const auto file_id = id_file_map->get_file_mapping_id(
-            std::make_shared<FileMapping>(_local_state->cast<FileScanLocalState>().parent_id(),
-                                          range, _should_enable_file_meta_cache()));
-    return format::GlobalRowIdContext {
+    uint32_t file_id;
+    RETURN_IF_ERROR(_register_external_range(
+            *id_file_map, _local_state->cast<FileScanLocalState>().parent_id(), _current_split,
+            _should_enable_file_meta_cache(), &file_id));
+    *context = format::GlobalRowIdContext {
             .version = IdManager::ID_VERSION,
             .backend_id = BackendOptions::get_backend_id(),
             .file_id = file_id,
     };
+    return Status::OK();
 }
 
 Status FileScannerV2::_generate_partition_values(

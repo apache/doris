@@ -1532,33 +1532,22 @@ Status IcebergTableReader::_init_delete_predicates(const TTableFormatFileDesc& t
         return Status::OK();
     }
 
-    std::vector<TIcebergDeleteFileDesc> position_delete_files;
-    std::vector<TIcebergDeleteFileDesc> equality_delete_files;
-    for (const auto& delete_file : iceberg_params.delete_files) {
-        if (!delete_file.__isset.content) {
-            continue;
-        }
-        if (delete_file.content == POSITION_DELETE) {
-            position_delete_files.push_back(delete_file);
-        } else if (delete_file.content == EQUALITY_DELETE) {
-            equality_delete_files.push_back(delete_file);
+    // Keep a single descriptor list. Copying paths and encryption maps into per-kind
+    // vectors can double the memory of a large merge-on-read split during preparation.
+    bool has_position = false;
+    bool has_equality = false;
+    for (const auto& file : iceberg_params.delete_files) {
+        if (file.__isset.content) {
+            has_position = has_position || file.content == POSITION_DELETE;
+            has_equality = has_equality || file.content == EQUALITY_DELETE;
         }
     }
-    // Per Iceberg scan planning, position delete files apply only when there is no deletion vector
-    // for the data file. DVs and position deletes now intentionally use different in-memory
-    // representations, so use the Roaring pointer as the DV sentinel.
-    if (_deletion_vector != nullptr) {
-        position_delete_files.clear();
+    // A deletion vector supersedes position deletes but not equality deletes.
+    if (has_position && _deletion_vector == nullptr) {
+        RETURN_IF_ERROR(_init_position_delete_rows(iceberg_params.delete_files));
     }
-    // Initialize position and equality delete predicates. Position delete files contain row
-    // positions of deleted rows, which can be directly added to `_delete_rows`. Equality delete
-    // files contain values of deleted rows, which require reading the files and building
-    // predicates for later filtering.
-    if (!position_delete_files.empty()) {
-        RETURN_IF_ERROR(_init_position_delete_rows(position_delete_files));
-    }
-    if (!equality_delete_files.empty()) {
-        RETURN_IF_ERROR(_init_equality_delete_predicates(equality_delete_files));
+    if (has_equality) {
+        RETURN_IF_ERROR(_init_equality_delete_predicates(iceberg_params.delete_files));
     }
 
     _delete_predicates_initialized = true;
@@ -2219,6 +2208,9 @@ Status IcebergTableReader::_init_position_delete_rows(
     format::DeleteRows position_delete_rows;
     IcebergDeleteFileIOContext delete_io_ctx(_runtime_state);
     for (const auto& delete_file : delete_files) {
+        if (!delete_file.__isset.content || delete_file.content != POSITION_DELETE) {
+            continue;
+        }
         Status read_status = Status::OK();
         auto load_rows = [&]() -> std::shared_ptr<PositionDeleteRowsCollector::PositionDeleteFile> {
             auto result = std::make_shared<PositionDeleteRowsCollector::PositionDeleteFile>();
@@ -2287,6 +2279,9 @@ Status IcebergTableReader::_init_equality_delete_predicates(
             _scan_params == nullptr ? TFileScanRangeParams() : *_scan_params;
     IcebergDeleteFileIOContext delete_io_ctx(_runtime_state);
     for (const auto& delete_file : delete_files) {
+        if (!delete_file.__isset.content || delete_file.content != EQUALITY_DELETE) {
+            continue;
+        }
         RETURN_IF_ERROR(
                 _read_equality_delete_file(delete_file, delete_scan_params, &delete_io_ctx));
     }

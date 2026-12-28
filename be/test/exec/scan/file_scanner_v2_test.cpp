@@ -2812,6 +2812,24 @@ TEST(FileScannerV2Test, PredicateSnapshotSurvivesSplitsAndChangesOnLateRuntimeFi
     EXPECT_EQ(first->digest(), digest);
 }
 
+TEST(FileScannerV2Test, ShortDeletePathsStillChargeNativeDescriptorStorage) {
+    constexpr size_t count = 1024;
+    TIcebergDeleteFileDesc file;
+    file.__set_path("d");
+    file.__set_content(1);
+    TIcebergFileDesc iceberg;
+    iceberg.__set_delete_files(std::vector<TIcebergDeleteFileDesc>(count, file));
+    TTableFormatFileDesc table;
+    table.__set_iceberg_params(iceberg);
+    FileScanSplit split;
+    split.range.__set_table_format_params(table);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "short-paths",
+                                                    count * sizeof(TIcebergDeleteFileDesc) - 1);
+    EXPECT_TRUE(SplitPayloadCharge::acquire(split.range, tracker, &split.payload_charge)
+                        .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
 TEST(FileScannerV2Test, RemotePayloadChargeIncludesNestedStringsAndSurvivesRefinement) {
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "split-payload",
                                                     128 * 1024);
@@ -3812,6 +3830,63 @@ TEST(FileScannerV2Test, PhysicalChildrenDoNotChangeFileNumber) {
     FileScannerV2::TEST_update_file_counter(file_counter, child);
 
     EXPECT_EQ(file_counter->value(), 1);
+}
+
+TEST(FileScannerV2Test, TopNMappingOwnsRemotePayloadUntilLastFetch) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "remote-topn",
+                                                    128 * 1024);
+    std::shared_ptr<FileMapping> fetch;
+    {
+        IdFileMap mappings(0);
+        FileScanSplit source;
+        source.range.__set_path("data.parquet");
+        TIcebergFileDesc iceberg;
+        iceberg.__set_partition_data_json(std::string(96 * 1024, 'a'));
+        TTableFormatFileDesc table;
+        table.__set_iceberg_params(iceberg);
+        source.range.__set_table_format_params(table);
+        ASSERT_TRUE(
+                SplitPayloadCharge::acquire(source.range, tracker, &source.payload_charge).ok());
+        const auto bytes = tracker->consumption();
+        uint32_t id = 0;
+        EXPECT_TRUE(FileScannerV2::_register_external_range(mappings, 7, source, false, &id)
+                            .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        EXPECT_EQ(mappings.get_file_mapping(id), nullptr);
+        tracker->set_limit(2 * bytes);
+        ASSERT_TRUE(FileScannerV2::_register_external_range(mappings, 7, source, false, &id).ok());
+        FileScanSplit child;
+        child.source_range = std::make_shared<TFileRangeDesc>(std::move(source.range));
+        child.payload_charge = std::move(source.payload_charge);
+        child.start_offset = 1024;
+        uint32_t child_id = 0;
+        ASSERT_TRUE(
+                FileScannerV2::_register_external_range(mappings, 7, child, false, &child_id).ok());
+        EXPECT_EQ(child_id, id);
+        EXPECT_EQ(tracker->consumption(), 2 * bytes);
+        fetch = mappings.get_file_mapping(id);
+        ASSERT_NE(fetch, nullptr);
+    }
+    EXPECT_GE(tracker->consumption(), 96 * 1024);
+    tracker->set_limit(tracker->consumption());
+    {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("remote_topn_fetch");
+        TFileScanRangeParams params;
+        params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+        FileScannerV2 scanner(&state, &profile, nullptr);
+        scanner._params = &params;
+        Block block;
+        int64_t init_ms = 0;
+        int64_t read_ms = 0;
+        const auto& info = fetch->get_external_file_info();
+        ASSERT_NE(info.payload_charge, nullptr);
+        EXPECT_TRUE(scanner.read_by_rows(info.scan_range_desc, {0}, &block, &init_ms, &read_ms,
+                                         info.payload_charge)
+                            .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        EXPECT_TRUE(scanner._current_range.path.empty());
+    }
+    fetch.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
 }
 
 TEST(FileScannerV2Test, GeneratedChildrenKeepOneGlobalRowIdSourceMapping) {

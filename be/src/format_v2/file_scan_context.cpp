@@ -19,6 +19,7 @@
 
 #include <thrift/protocol/TBinaryProtocol.h>
 
+#include "common/cast_set.h"
 #include "common/status.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 
@@ -39,7 +40,26 @@ Status SplitPayloadCharge::acquire(const TFileRangeDesc& range,
     auto sink = std::make_shared<SplitSizeSink>();
     apache::thrift::protocol::TBinaryProtocol protocol(sink);
     range.write(&protocol);
-    return reserve(sink->bytes, tracker, charge);
+    // Wire bytes cover variable-length values but omit the native objects in repeated
+    // fields. Short delete paths can otherwise hide most of a large descriptor vector.
+    const auto& iceberg = range.table_format_params.iceberg_params;
+    auto key_nodes = [](const TFileEncryptionInfo& info) {
+        // Estimate each ordered-map node including its links and color/alignment.
+        return info.column_keys.size() *
+               (sizeof(decltype(info.column_keys)::value_type) + 4 * sizeof(void*));
+    };
+    size_t storage =
+            sizeof(TFileRangeDesc) +
+            (range.columns_from_path.capacity() + range.columns_from_path_keys.capacity()) *
+                    sizeof(std::string) +
+            iceberg.delete_files.capacity() * sizeof(TIcebergDeleteFileDesc) +
+            key_nodes(iceberg.encryption_info);
+    for (const auto& file : iceberg.delete_files) {
+        // Serialized field IDs already include one int32 per element.
+        storage += (file.field_ids.capacity() - file.field_ids.size()) * sizeof(int32_t) +
+                   key_nodes(file.encryption_info);
+    }
+    return reserve(sink->bytes + cast_set<int64_t>(storage), tracker, charge);
 }
 
 Status SplitPayloadCharge::duplicate(const std::shared_ptr<SplitPayloadCharge>& source,
