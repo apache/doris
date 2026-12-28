@@ -31,6 +31,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
+import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
@@ -62,6 +63,7 @@ import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
 import org.apache.paimon.deletionvectors.BitmapDeletionVector;
 import org.apache.paimon.deletionvectors.DeletionVector;
@@ -2180,6 +2182,50 @@ public class PaimonScanPlanProviderTest {
                     PaimonScanPlanProviderTest.class.getClassLoader()));
         }
         return splits;
+    }
+
+    @Test
+    public void nanosecondResidualPreservesPartitionPruning(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "ns_filter");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("ts", DataTypes.TIMESTAMP(9)).column("pt", DataTypes.INT())
+                    .partitionKeys("pt").option("bucket", "-1").build(), false);
+            Table table = catalog.getTable(id);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(Timestamp.fromEpochMillis(0, 1), 0));
+                write.write(GenericRow.of(Timestamp.fromEpochMillis(0, 2), 1));
+                commit.commit(write.prepareCommit());
+            }
+
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle(
+                    "db", "ns_filter", Collections.emptyList(), Collections.emptyList());
+            ConnectorType type = ConnectorType.of("TIMESTAMP_NS");
+            ConnectorExpression nanosecond = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("ts", type), new ConnectorLiteral(type, "1970-01-01 00:00:00.000000001"));
+            ConnectorExpression partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("pt", ConnectorType.of("INT")), ConnectorLiteral.ofInt(1));
+            List<ConnectorExpression> terms = Arrays.asList(partition, nanosecond);
+            for (ConnectorExpression filter : Arrays.asList(new ConnectorAnd(terms), new ConnectorOr(terms))) {
+                List<ConnectorScanRange> ranges = provider.planScan(
+                        sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")),
+                        ConnectorScanRequest.builder(handle, Collections.emptyList())
+                                .filter(Optional.of(filter)).build());
+                Set<Integer> partitions = new HashSet<>();
+                for (Split split : deserializeJniSplits(ranges)) {
+                    partitions.add(((DataSplit) split).partition().getInt(0));
+                }
+                // The conjunction can prune pt=0, but the residual disjunct matches its only row.
+                Assertions.assertEquals(filter instanceof ConnectorAnd ? Set.of(1) : Set.of(0, 1), partitions);
+            }
+        }
     }
 
     @Test

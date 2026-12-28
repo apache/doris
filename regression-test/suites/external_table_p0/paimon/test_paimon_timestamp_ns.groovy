@@ -83,14 +83,18 @@ suite("test_paimon_timestamp_ns", "p0,external,paimon") {
                     sql "INSERT INTO ${table}_part SELECT id, ts, id % 2 FROM ${table}"
                     String first = "CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP_NS)"
                     String below = "CAST('2024-01-02 03:04:05.123456788' AS TIMESTAMP_NS)"
-                    def ids = { String predicate ->
-                        sql("SELECT id FROM ${table}_part WHERE ${predicate} ORDER BY id")
+                    def checkFilter = { String predicate ->
+                        // Evaluate the reference as a projection so pruning cannot hide a matching row.
+                        def expected = sql("""SELECT IF(${predicate}, id, NULL)
+                            FROM (SELECT id, ts, id % 2 AS part FROM ${table}) src ORDER BY id""").findAll { it[0] != null }
+                        def actual = sql("SELECT id FROM ${table}_part WHERE ${predicate} ORDER BY id")
+                        assertEquals(expected, actual)
                     }
-                    assertEquals([[1]], ids("part = 1 AND ts IN (${first}, ${below})"))
-                    assertEquals([[1], [2], [4], [6]], ids("part = 0 OR ts = ${first}"))
-                    assertEquals([[2]], ids("part = 0 AND ts >= ${below} AND ts < ${first}"))
-                    assertEquals([[3], [4], [6], [7]], ids("ts NOT IN (${first}, ${below})"))
-                    assertEquals([[5]], ids("part = 1 AND ts IS NULL"))
+                    checkFilter("part = 1 AND ts IN (${first}, ${below})")
+                    checkFilter("part = 0 OR ts = ${first}")
+                    checkFilter("part = 0 AND ts >= ${below} AND ts < ${first}")
+                    checkFilter("ts NOT IN (${first}, ${below})")
+                    checkFilter("part = 1 AND ts IS NULL")
                     // Automatic lossless JNI reads must retain physical metadata, including after filtering.
                     def metadata = sql("""SELECT id, CAST(ts AS STRING), __paimon_file_path, __paimon_row_index
                         FROM ${table} ORDER BY id""")

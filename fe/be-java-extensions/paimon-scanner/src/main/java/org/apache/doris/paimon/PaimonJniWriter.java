@@ -185,11 +185,13 @@ public class PaimonJniWriter extends JniWriter {
 
                     CoreOptions coreOptions = CoreOptions.fromMap(table.options());
                     PaimonWriteSchema.OrcFiles orcFiles = PaimonWriteSchema.orcFiles(table.options());
+                    boolean writesOrc = PaimonTimestampWriteGuard.writesOrc(
+                            coreOptions, !table.primaryKeys().isEmpty());
                     this.writeSchema = PaimonWriteSchema.create(table.rowType(), columnNames, changelogWrite,
                             PaimonWriteSchema.charPadding(table.options()), coreOptions.rowkindField().orElse(null),
-                            table.primaryKeys(), table.partitionKeys(), orcFiles, overwrite);
+                            table.primaryKeys(), table.partitionKeys(), orcFiles, overwrite, writesOrc);
                     this.arrowAdapter = new PaimonArrowBatchAdapter(
-                            writeSchema.inputType(), ZoneId.of(timeZone), allocator, orcFiles);
+                            writeSchema.inputType(), ZoneId.of(timeZone), allocator, writesOrc);
                     validateWriteColumnsForMergeEngine(
                             columnNames.length - (changelogWrite ? 1 : 0), coreOptions);
                     this.fullCompactionChangelog =

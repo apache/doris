@@ -315,9 +315,10 @@ public class PaimonArrowBatchAdapterTest {
     private static void checkOrcTimestamp(long nanos, boolean unsafe) throws Exception {
         RowType input = DataTypes.ROW(DataTypes.FIELD(0, "ts", DataTypes.TIMESTAMP(9)),
                 DataTypes.FIELD(1, "nested", DataTypes.ROW(DataTypes.FIELD(0, "ts", DataTypes.TIMESTAMP(9)))));
-        for (PaimonWriteSchema.OrcFiles files : PaimonWriteSchema.OrcFiles.values()) {
+        for (boolean writesOrc : new boolean[] {false, true}) {
             try (RootAllocator allocator = new RootAllocator()) {
-                PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(input, ZoneOffset.UTC, allocator, files);
+                PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(
+                        input, ZoneOffset.UTC, allocator, writesOrc);
                 try (ArrowStreamReader reader = schemaReader(adapter, allocator)) {
                     VectorSchemaRoot root = reader.getVectorSchemaRoot();
                     root.allocateNew();
@@ -327,7 +328,7 @@ public class PaimonArrowBatchAdapterTest {
                     nested.setIndexDefined(0);
                     root.setRowCount(1);
                     InternalRow row = adapter.rows(root).row(0);
-                    if (unsafe && files != PaimonWriteSchema.OrcFiles.NONE) {
+                    if (unsafe && writesOrc) {
                         Assertions.assertThrows(IllegalArgumentException.class, () -> row.getTimestamp(0, 9));
                         Assertions.assertThrows(IllegalArgumentException.class,
                                 () -> row.getRow(1, 1).getTimestamp(0, 9));
@@ -362,7 +363,7 @@ public class PaimonArrowBatchAdapterTest {
                         BatchTableWrite write = builder.newWrite();
                         BatchTableCommit commit = builder.newCommit()) {
                     PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(
-                            table.rowType(), ZoneId.of("UTC"), allocator, PaimonWriteSchema.orcFiles(table.options()));
+                            table.rowType(), ZoneId.of("UTC"), allocator, "orc".equals(format));
                     try (ArrowStreamReader reader = schemaReader(adapter, allocator)) {
                         VectorSchemaRoot root = reader.getVectorSchemaRoot();
                         root.allocateNew();

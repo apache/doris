@@ -22,6 +22,7 @@ import org.apache.doris.paimon.PaimonWriteSchema.OrcFiles;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowStreamReader;
+import org.apache.paimon.CoreOptions;
 import org.apache.paimon.arrow.writer.ArrowFieldWriterFactoryVisitor;
 import org.apache.paimon.casting.DefaultValueRow;
 import org.apache.paimon.catalog.Catalog;
@@ -35,6 +36,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
+import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
@@ -238,6 +240,89 @@ public class PaimonWriteSchemaTest {
         InternalRow writerRow = defaultValueRow.replaceRow(tableRow);
         Assertions.assertEquals(1, writerRow.getInt(0));
         Assertions.assertEquals("default-partition", writerRow.getString(1).toString());
+    }
+
+    @Test
+    public void testTimestampWriterFormats() {
+        Map<String, String> options = formatOptions("orc", "0:parquet,1:parquet");
+        options.put("num-levels", "2");
+        Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), false));
+        // A retained higher run can use the base format or an explicit override above the reduced count.
+        Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+        options.put("file.format", "parquet");
+        options.put("file.format.per.level", "2:orc");
+        Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+        options.put("file.format.per.level", "0:orc");
+        Assertions.assertFalse(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), false));
+        Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+        options.remove("file.format.per.level");
+        options.put("changelog-file.format", "orc");
+        Assertions.assertFalse(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+        for (String producer : Arrays.asList("input", "lookup", "full-compaction")) {
+            options.put("changelog-producer", producer);
+            Assertions.assertTrue(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+            Assertions.assertFalse(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), false));
+        }
+        options.put("changelog-file.format", "parquet");
+        Assertions.assertFalse(PaimonTimestampWriteGuard.writesOrc(CoreOptions.fromMap(options), true));
+    }
+
+    @Test
+    public void testTimestampDefaultsBypassArrow() {
+        // A SQL default is stored as a local timestamp. Use the writer JVM's last half second before the epoch.
+        String shifted = new java.sql.Timestamp(-500).toLocalDateTime().toString().replace('T', ' ');
+        DataType ts = DataTypes.TIMESTAMP(9);
+        assertInvalidDefault(ts, shifted, OrcFiles.SOME, "Paimon ORC");
+        assertInvalidDefault(DataTypes.ARRAY(ts), "[" + shifted + "]", OrcFiles.SOME, "Paimon ORC");
+        assertInvalidDefault(DataTypes.MAP(DataTypes.STRING(), ts), "{a -> " + shifted + "}",
+                OrcFiles.SOME, "Paimon ORC");
+        assertInvalidDefault(DataTypes.MAP(ts, DataTypes.INT()), "{" + shifted + " -> 1}",
+                OrcFiles.SOME, "Paimon ORC");
+        assertInvalidDefault(RowType.of(ts), "{" + shifted + "}", OrcFiles.SOME, "Paimon ORC");
+        RowType schema = timestampDefault(DataTypes.TIMESTAMP(9), shifted);
+        Assertions.assertNotNull(tableRow(PaimonWriteSchema.create(schema, new String[] {"id"}), 1)
+                .getTimestamp(1, 9));
+        PaimonWriteSchema specified = timestampSchema(schema, new String[] {"id", "ts"}, OrcFiles.ALL);
+        Timestamp supplied = Timestamp.fromEpochMillis(1234567890);
+        Assertions.assertEquals(supplied, tableRow(specified, 1, supplied).getTimestamp(1, 9));
+        PaimonWriteSchema required = timestampSchema(timestampDefault(DataTypes.TIMESTAMP(9).notNull(), shifted),
+                new String[] {"id", "ts"}, OrcFiles.ALL);
+        Assertions.assertTrue(tableRow(required, 1, null).isNullAt(1));
+    }
+
+    @Test
+    public void testTimestampDefaultsOutsideReadableRange() {
+        for (int precision : new int[] {7, 8}) {
+            assertInvalidDefault(DataTypes.TIMESTAMP(precision), "1677-09-21 00:12:43.145224192",
+                    OrcFiles.NONE, "TIMESTAMP_NS range");
+        }
+        assertInvalidDefault(DataTypes.TIMESTAMP(9), "2262-04-11 23:47:16.854775808",
+                OrcFiles.NONE, "TIMESTAMP_NS range");
+        for (String value : Arrays.asList("1677-09-21 00:12:43.145224192", "2262-04-11 23:47:16.854775807")) {
+            RowType schema = timestampDefault(DataTypes.TIMESTAMP(9), value);
+            Assertions.assertNotNull(tableRow(PaimonWriteSchema.create(schema, new String[] {"id"}), 1)
+                    .getTimestamp(1, 9));
+        }
+    }
+
+    private static RowType timestampDefault(DataType type, String value) {
+        return new RowType(Arrays.asList(new DataField(0, "id", DataTypes.INT()),
+                new DataField(1, "ts", type, null, value)));
+    }
+
+    private static PaimonWriteSchema timestampSchema(RowType type, String[] columns, OrcFiles files) {
+        return PaimonWriteSchema.create(type, columns, false, false, null, Collections.emptyList(),
+                Collections.emptyList(), files, false);
+    }
+
+    private static void assertInvalidDefault(DataType type, String value, OrcFiles files, String message) {
+        RowType schema = timestampDefault(type, value);
+        PaimonWriteSchema omitted = timestampSchema(schema, new String[] {"id"}, files);
+        PaimonWriteSchema specified = timestampSchema(schema, new String[] {"ts", "id"}, files);
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> tableRow(omitted, 1)).getMessage().contains(message));
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> tableRow(specified, null, 1)).getMessage().contains(message));
     }
 
     @Test

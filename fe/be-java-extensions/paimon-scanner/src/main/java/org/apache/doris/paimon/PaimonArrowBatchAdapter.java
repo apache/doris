@@ -54,13 +54,13 @@ final class PaimonArrowBatchAdapter {
 
     PaimonArrowBatchAdapter(RowType inputType, ZoneId sessionTimeZone, BufferAllocator allocator)
             throws Exception {
-        this(inputType, sessionTimeZone, allocator, PaimonWriteSchema.OrcFiles.NONE);
+        this(inputType, sessionTimeZone, allocator, false);
     }
 
     PaimonArrowBatchAdapter(RowType inputType, ZoneId sessionTimeZone, BufferAllocator allocator,
-            PaimonWriteSchema.OrcFiles files) throws Exception {
+            boolean writesOrc) throws Exception {
         this.inputType = inputType;
-        WriteVectorVisitor visitor = new WriteVectorVisitor(files != PaimonWriteSchema.OrcFiles.NONE);
+        WriteVectorVisitor visitor = new WriteVectorVisitor(writesOrc);
         this.vectorAdapters = new Arrow2PaimonVectorConverter[inputType.getFieldCount()];
         for (int i = 0; i < vectorAdapters.length; i++) {
             vectorAdapters[i] = Arrow2PaimonVectorConverter.construct(
@@ -188,7 +188,7 @@ final class PaimonArrowBatchAdapter {
                                 Timestamp result = Timestamp.fromEpochMillis(Math.floorDiv(value, 1_000_000L),
                                         nanos - discarded);
                                 if (writesOrc) {
-                                    checkOrcTimestamp(result);
+                                    PaimonTimestampWriteGuard.checkOrc(result);
                                 }
                                 return result;
                             default:
@@ -198,17 +198,6 @@ final class PaimonArrowBatchAdapter {
                     }
                 };
             };
-        }
-
-        private static void checkOrcTimestamp(Timestamp value) {
-            // Paimon's ORC writer converts NTZ through java.sql.Timestamp in the JVM default zone.
-            // Gaps normalize to another civil time and ORC-645 aliases negative sub-second millis.
-            java.sql.Timestamp encoded = value.toSQLTimestamp();
-            if ((encoded.getTime() < 0 && encoded.getTime() > -1000)
-                    || !encoded.toLocalDateTime().equals(value.toLocalDateTime())) {
-                throw new IllegalArgumentException("Paimon ORC cannot preserve TIMESTAMP_NS " + value
-                        + " in JVM time zone " + ZoneId.systemDefault() + ". Use Parquet for this value.");
-            }
         }
     }
 
