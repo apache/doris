@@ -2324,16 +2324,6 @@ struct JsonbContainsAndPathImpl {
 
 class FunctionJsonSearch : public IFunction {
 private:
-    using OneFun = std::function<Status(size_t, bool*)>;
-    static Status always_one(size_t i, bool* res) {
-        *res = true;
-        return Status::OK();
-    }
-    static Status always_all(size_t i, bool* res) {
-        *res = false;
-        return Status::OK();
-    }
-
     using CheckNullFun = std::function<bool(size_t)>;
     static bool always_not_null(size_t) { return false; }
 
@@ -2431,10 +2421,10 @@ private:
 
     template <bool search_is_const>
     Status execute_vector(Block& block, size_t input_rows_count, CheckNullFun json_null_check,
-                          GetJsonStringRefFun col_json_string, CheckNullFun one_null_check,
-                          OneFun one_check, CheckNullFun search_null_check,
-                          const ColumnString* col_search_string, FunctionContext* context,
-                          size_t result) const {
+                          GetJsonStringRefFun col_json_string, const IColumn& mode,
+                          const ColumnString& mode_values, bool mode_is_const,
+                          const IColumn& search, const ColumnString* col_search_string,
+                          FunctionContext* context, size_t result) const {
         auto result_col = ColumnString::create();
         auto null_map = ColumnUInt8::create(input_rows_count, 0);
 
@@ -2446,6 +2436,7 @@ private:
         }
 
         bool is_one = false;
+        bool constant_mode_parsed = false;
 
         JsonbWriter writer;
         for (size_t i = 0; i < input_rows_count; ++i) {
@@ -2465,11 +2456,25 @@ private:
                         st.to_string());
             }
 
-            if (!one_null_check(i)) {
-                RETURN_IF_ERROR(one_check(i, &is_one));
+            // A NULL document skips mode validation even in a one-row block. Parse a
+            // constant mode only once, on the first non-NULL document.
+            const auto mode_idx = index_check_const(i, mode_is_const);
+            const bool mode_is_null = mode.is_null_at(mode_idx);
+            if (!mode_is_null && !constant_mode_parsed) {
+                const auto value = mode_values.get_data_at(mode_idx).to_string();
+                if (strcasecmp(value.c_str(), all) == 0) {
+                    is_one = false;
+                } else if (strcasecmp(value.c_str(), one) == 0) {
+                    is_one = true;
+                } else {
+                    return Status::InvalidArgument(
+                            "the one_or_all argument {} is not 'one' not 'all'", value);
+                }
+                constant_mode_parsed = mode_is_const;
             }
 
-            if (one_null_check(i) || search_null_check(i)) {
+            // A NULL search string must not hide an invalid mode on a non-NULL document.
+            if (mode_is_null || search.is_null_at(index_check_const(i, search_is_const))) {
                 null_map->get_data()[i] = 1;
                 result_col->insert_data("", 0);
                 continue;
@@ -2602,11 +2607,8 @@ public:
         }
 
         // one_or_all
-        CheckNullFun one_null_check = always_not_null;
-        OneFun one_check = always_one;
         auto&& [col_one, one_is_const] =
                 unpack_if_const(block.get_by_position(arguments[1]).column);
-        one_is_const |= input_rows_count == 1;
         const auto* col_one_string = check_and_get_column<ColumnString>(col_one.get());
         if (const auto* nullable = check_and_get_column<ColumnNullable>(col_one.get())) {
             col_one_string = check_and_get_column<ColumnString>(*nullable->get_nested_column_ptr());
@@ -2615,38 +2617,8 @@ public:
             return Status::RuntimeError("Illegal arg one {} should be ColumnString",
                                         col_one->get_name());
         }
-        if (one_is_const) {
-            if (col_one->is_null_at(0)) {
-                return create_all_null_result();
-            } else {
-                const auto& one_or_all = col_one_string->get_data_at(0);
-                std::string one_or_all_str = one_or_all.to_string();
-                if (strcasecmp(one_or_all_str.c_str(), all) == 0) {
-                    one_check = always_all;
-                } else if (strcasecmp(one_or_all_str.c_str(), one) == 0) {
-                    // nothing
-                } else {
-                    // an error occurs if the one_or_all argument is not 'one' nor 'all'.
-                    return Status::InvalidArgument(
-                            "the one_or_all argument {} is not 'one' not 'all'", one_or_all_str);
-                }
-            }
-        } else {
-            one_null_check = [col_one](size_t i) { return col_one->is_null_at(i); };
-            one_check = [col_one_string](size_t i, bool* is_one) {
-                const auto& one_or_all = col_one_string->get_data_at(i);
-                std::string one_or_all_str = one_or_all.to_string();
-                if (strcasecmp(one_or_all_str.c_str(), all) == 0) {
-                    *is_one = false;
-                } else if (strcasecmp(one_or_all_str.c_str(), one) == 0) {
-                    *is_one = true;
-                } else {
-                    // an error occurs if the one_or_all argument is not 'one' nor 'all'.
-                    return Status::InvalidArgument(
-                            "the one_or_all argument {} is not 'one' not 'all'", one_or_all_str);
-                }
-                return Status::OK();
-            };
+        if (one_is_const && col_one->is_null_at(0)) {
+            return create_all_null_result();
         }
 
         // search_str
@@ -2663,22 +2635,13 @@ public:
                                         col_search->get_name());
         }
         if (search_is_const) {
-            CheckNullFun search_null_check = always_not_null;
-            if (col_search->is_null_at(0)) {
-                return create_all_null_result();
-            }
-            RETURN_IF_ERROR(execute_vector<true>(
-                    block, input_rows_count, json_null_check, get_json_fun, one_null_check,
-                    one_check, search_null_check, col_search_string, context, result));
-        } else {
-            CheckNullFun search_null_check = [col_search](size_t i) {
-                return col_search->is_null_at(i);
-            };
-            RETURN_IF_ERROR(execute_vector<false>(
-                    block, input_rows_count, json_null_check, get_json_fun, one_null_check,
-                    one_check, search_null_check, col_search_string, context, result));
+            return execute_vector<true>(block, input_rows_count, json_null_check, get_json_fun,
+                                        *col_one, *col_one_string, one_is_const, *col_search,
+                                        col_search_string, context, result);
         }
-        return Status::OK();
+        return execute_vector<false>(block, input_rows_count, json_null_check, get_json_fun,
+                                     *col_one, *col_one_string, one_is_const, *col_search,
+                                     col_search_string, context, result);
     }
 };
 

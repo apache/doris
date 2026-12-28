@@ -909,6 +909,44 @@ TEST(FunctionJsonbTEST, JsonArray) {
     static_cast<void>(check_function<DataTypeJsonb>(func_name, input_types, data_set));
 }
 
+TEST(FunctionJsonbTEST, JsonSearchNullDocument) {
+    const InputTypeSet types = {Nullable {PrimitiveType::TYPE_JSONB},
+                                Notnull {PrimitiveType::TYPE_VARCHAR},
+                                Notnull {PrimitiveType::TYPE_VARCHAR}};
+    DataSet rows = {{{Null(), STRING("bad"), STRING("x")}, Null()}};
+    ASSERT_TRUE((check_function<DataTypeJsonb, true>("json_search", types, rows).ok()));
+
+    auto constant_pattern = types;
+    constant_pattern[2] = ConstedNotnull {PrimitiveType::TYPE_VARCHAR};
+    ASSERT_TRUE((check_function<DataTypeJsonb, true>("json_search", constant_pattern, rows).ok()));
+
+    auto constant_mode = types;
+    constant_mode[1] = ConstedNotnull {PrimitiveType::TYPE_VARCHAR};
+    ASSERT_TRUE((check_function<DataTypeJsonb, true>("json_search", constant_mode, rows).ok()));
+
+    rows.push_back({{STRING(R"(["x"])"), STRING("one"), STRING("x")}, STRING(R"("$[0]")")});
+    ASSERT_TRUE((check_function<DataTypeJsonb, true>("json_search", types, rows).ok()));
+}
+
+TEST(FunctionJsonbTEST, JsonSearchInvalidMode) {
+    const InputTypeSet types = {Nullable {PrimitiveType::TYPE_JSONB},
+                                Notnull {PrimitiveType::TYPE_VARCHAR},
+                                Notnull {PrimitiveType::TYPE_VARCHAR}};
+    auto check_invalid_mode = [](const InputTypeSet& inputs, const DataSet& rows) {
+        auto st = check_function<DataTypeJsonb, true>("json_search", inputs, rows, -1, -1, true);
+        EXPECT_EQ(st.code(), ErrorCode::INVALID_ARGUMENT) << st.to_string();
+        EXPECT_NE(st.to_string().find("one_or_all argument bad"), std::string::npos);
+    };
+    DataSet rows = {{{STRING("[]"), STRING("bad"), STRING("x")}, Null()}};
+    check_invalid_mode(types, rows);
+    rows.insert(rows.begin(), Row {{Null(), STRING("one"), STRING("x")}, Null()});
+    check_invalid_mode(types, rows);
+
+    auto null_pattern = types;
+    null_pattern[2] = Consted {PrimitiveType::TYPE_VARCHAR};
+    check_invalid_mode(null_pattern, {{{STRING("[]"), STRING("bad"), Null()}, Null()}});
+}
+
 TEST(FunctionJsonbTEST, JsonLength) {
     std::string func_name = "json_length";
 
