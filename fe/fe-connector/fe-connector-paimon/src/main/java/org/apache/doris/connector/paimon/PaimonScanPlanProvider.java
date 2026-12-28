@@ -1111,10 +1111,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         String defaultFileFormat = table.options().getOrDefault(
                 CoreOptions.FILE_FORMAT.key(), "parquet");
 
-        // Separate DataSplit vs non-DataSplit
+        boolean audit = "audit_log".equals(paimonHandle.getSysTableName());
+        boolean primaryKeySnapshot = !audit && !table.primaryKeys().isEmpty();
         List<DataSplit> dataSplits = new ArrayList<>();
         List<Split> nonDataSplits = new ArrayList<>();
-        for (Split split : paimonSplits) {
+        for (Split planned : paimonSplits) {
+            Split split = primaryKeySnapshot ? normalizePrimaryKeySplit(planned) : planned;
             if (split instanceof DataSplit) {
                 dataSplits.add((DataSplit) split);
             } else {
@@ -1124,7 +1126,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
         boolean incrementalRead = pinnedOptions.containsKey("incremental-between")
                 || pinnedOptions.containsKey("incremental-between-timestamp");
-        boolean audit = "audit_log".equals(paimonHandle.getSysTableName());
         FileStoreTable source = backendsSupportRust && !requiresMetadataColumns && !hasBlobProjection
                 ? rustSource(session, table, paimonHandle) : null;
         PaimonRustReaderSelector rustReaderSelector = source != null
@@ -1373,6 +1374,30 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // Companion-file planning bypasses convertToRawFiles, but the anchor has the same casts.
         return anchor.schemaId() == table.schema().id() || !schemaCasts.computeIfAbsent(anchor.schemaId(),
                 id -> needsSdkCast(historicalType(handle, table, id), readType));
+    }
+
+    static Split normalizePrimaryKeySplit(Split split) {
+        if (split instanceof IndexedSplit indexed) {
+            DataSplit data = normalizePrimaryKeySplit(indexed.dataSplit());
+            return data == indexed.dataSplit() ? indexed
+                    : new IndexedSplit(data, indexed.rowRanges(), indexed.scores());
+        }
+        return split instanceof DataSplit data ? normalizePrimaryKeySplit(data) : split;
+    }
+
+    // Both SDKs trust the raw flag when delete counts are present, even if positive.
+    // Require proof of zero deletes before COUNT, native file splitting or SDK dispatch.
+    static DataSplit normalizePrimaryKeySplit(DataSplit split) {
+        if (split.isStreaming() || !split.rawConvertible()
+                || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().orElse(-1L) == 0L)) {
+            return split;
+        }
+        DataSplit.Builder builder = DataSplit.builder()
+                .withSnapshot(split.snapshotId()).withPartition(split.partition())
+                .withBucket(split.bucket()).withBucketPath(split.bucketPath()).withTotalBuckets(split.totalBuckets())
+                .withDataFiles(split.dataFiles()).rawConvertible(false);
+        split.deletionFiles().ifPresent(builder::withDataDeletionFiles);
+        return builder.build();
     }
 
     private static boolean supportsJniPhysicalMetadata(Table table, DataSplit split) {

@@ -39,6 +39,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.List;
 
 public class PaimonRustReaderEvolutionTest {
     @TempDir
@@ -90,6 +91,24 @@ public class PaimonRustReaderEvolutionTest {
                 DataTypes.ARRAY(DataTypes.INT()), DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()))) {
             assertNestedEvolution(source, DataTypes.STRING(), true);
         }
+    }
+
+    @Test
+    public void testJavaOnlyConversionsAlsoRequireFallbackInsideCollections() throws Exception {
+        assertNestedEvolution(DataTypes.BOOLEAN(), DataTypes.DECIMAL(10, 2), false);
+        for (DataType ts : List.of(DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
+            assertNestedEvolution(ts, DataTypes.INT(), false);
+            assertNestedEvolution(ts, DataTypes.BIGINT(), true);
+        }
+        for (DataType text : List.of(DataTypes.CHAR(8), DataTypes.VARCHAR(12), DataTypes.STRING())) {
+            assertNestedEvolution(text, DataTypes.TIME(3), false);
+            assertNestedEvolution(DataTypes.BINARY(8), text, false);
+            assertNestedEvolution(DataTypes.BYTES(), text, false);
+            assertNestedEvolution(text, DataTypes.BYTES(), true);
+        }
+        // String parsers exist in Java, but these are not supported schema changes.
+        assertNestedEvolution(DataTypes.STRING(), DataTypes.ARRAY(DataTypes.INT()), false);
+        assertNestedEvolution(DataTypes.STRING(), DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), false);
     }
 
     @Test

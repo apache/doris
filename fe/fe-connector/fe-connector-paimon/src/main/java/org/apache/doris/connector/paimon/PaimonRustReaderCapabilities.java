@@ -19,6 +19,7 @@ package org.apache.doris.connector.paimon;
 
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
@@ -26,7 +27,9 @@ import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeCasts;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.MapType;
@@ -49,8 +52,6 @@ final class PaimonRustReaderCapabilities {
             "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect",
             "merge_map", "merge_map_with_keytime", "nested_update", "nested_partial_update",
             "rbm32", "rbm64", "hll_sketch", "theta_sketch", "primary-key");
-    private final boolean requiresReduction;
-    private final boolean deletionVectors;
     private final FileStoreTable table;
     private final TableSchema schema;
     private final boolean tableCompatible;
@@ -59,10 +60,6 @@ final class PaimonRustReaderCapabilities {
     PaimonRustReaderCapabilities(FileStoreTable table) {
         this.table = table;
         this.schema = table.schema();
-        CoreOptions.MergeEngine engine = table.coreOptions().mergeEngine();
-        deletionVectors = table.coreOptions().deletionVectorsEnabled();
-        requiresReduction = engine == CoreOptions.MergeEngine.PARTIAL_UPDATE
-                || engine == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema);
@@ -72,15 +69,7 @@ final class PaimonRustReaderCapabilities {
         if (!tableCompatible) {
             return false;
         }
-        boolean primaryKey = !schema.primaryKeys().isEmpty();
-        // Only a raw snapshot bypasses key reconciliation. A streaming split must expose
-        // retracts, while the SDK merges legacy PK files whose delete count is absent.
-        boolean rawSnapshot = primaryKey && !split.isStreaming() && !deletionVectors
-                && !requiresReduction && split.rawConvertible();
         for (DataFileMeta file : split.dataFiles()) {
-            if (rawSnapshot && file.deleteRowCount().orElse(0L) != 0L) {
-                return false;
-            }
             if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
                     file.schemaId(), this::hasCompatibleFileSchema)) {
                 return false;
@@ -111,9 +100,7 @@ final class PaimonRustReaderCapabilities {
     }
 
     private static boolean hasRustCompatibleTimestamps(DataType type) {
-        DataTypeRoot root = type.getTypeRoot();
-        if (root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE) {
+        if (type.is(DataTypeFamily.TIMESTAMP)) {
             // Arrow's nanosecond representation cannot cover the date range that Java Paimon
             // supports. Keep precision 7-9 on JNI even when the file uses the current schema.
             return DataTypeChecks.getPrecision(type) <= 6;
@@ -166,60 +153,21 @@ final class PaimonRustReaderCapabilities {
             return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType())
                     || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType());
         }
-        DataTypeRoot oldRoot = oldType.getTypeRoot();
-        DataTypeRoot newRoot = newType.getTypeRoot();
-        if (!hasRustCompatibleTimestamps(oldType)) {
+        // Start with executable Java schema changes, then exclude the pinned Rust SDK's
+        // missing casts and binary strings that Arrow would reject as invalid UTF-8.
+        if (!hasRustCompatibleTimestamps(oldType) || !DataTypeCasts.supportsCast(oldType, newType, true)
+                || CastExecutors.resolve(oldType, newType) == null) {
             return true;
         }
-        // Match the pinned SDK's nested_evolution::evolve_column and CastExecutor.
-        // Java permits additional changes (e.g. TIME to TIMESTAMP) that would fail
-        // after BE opens the split, when switching readers is no longer possible.
-        if (isCharacter(newRoot)) {
-            return !(isCharacter(oldRoot) || isNumeric(oldRoot) || isTimestamp(oldRoot)
-                    || oldRoot == DataTypeRoot.BOOLEAN || oldRoot == DataTypeRoot.DATE
-                    || oldRoot == DataTypeRoot.TIME_WITHOUT_TIME_ZONE
-                    || oldRoot == DataTypeRoot.ROW || oldRoot == DataTypeRoot.ARRAY || oldRoot == DataTypeRoot.MAP);
-        }
-        if (isNumeric(newRoot)) {
-            return !(isNumeric(oldRoot) || isCharacter(oldRoot)
-                    || (oldRoot == DataTypeRoot.BOOLEAN && newRoot != DataTypeRoot.DECIMAL)
-                    || (isTimestamp(oldRoot) && newRoot == DataTypeRoot.BIGINT));
-        }
-        if (isTimestamp(newRoot)) {
-            return !(isTimestamp(oldRoot) || isCharacter(oldRoot) || oldRoot == DataTypeRoot.DATE
-                    || oldRoot == DataTypeRoot.INTEGER || oldRoot == DataTypeRoot.BIGINT);
-        }
-        switch (newRoot) {
-            case DATE:
-                return !isTimestamp(oldRoot) && !isCharacter(oldRoot);
-            case TIME_WITHOUT_TIME_ZONE:
-                return !isTimestamp(oldRoot);
-            case BOOLEAN:
-                return !isCharacter(oldRoot) && !isInteger(oldRoot);
-            case BINARY:
-            case VARBINARY:
-                return !isCharacter(oldRoot) && oldRoot != DataTypeRoot.BINARY && oldRoot != DataTypeRoot.VARBINARY;
-            default:
-                return true;
-        }
-    }
-
-    private static boolean isCharacter(DataTypeRoot root) {
-        return root == DataTypeRoot.CHAR || root == DataTypeRoot.VARCHAR;
-    }
-
-    private static boolean isTimestamp(DataTypeRoot root) {
-        return root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
-    }
-
-    private static boolean isNumeric(DataTypeRoot root) {
-        return isInteger(root) || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
-                || root == DataTypeRoot.DECIMAL;
-    }
-
-    private static boolean isInteger(DataTypeRoot root) {
-        return root == DataTypeRoot.TINYINT || root == DataTypeRoot.SMALLINT
-                || root == DataTypeRoot.INTEGER || root == DataTypeRoot.BIGINT;
+        return switch (newType.getTypeRoot()) {
+            case DECIMAL -> oldType.is(DataTypeRoot.BOOLEAN);
+            case INTEGER -> oldType.is(DataTypeFamily.TIMESTAMP);
+            case TIME_WITHOUT_TIME_ZONE -> oldType.is(DataTypeFamily.CHARACTER_STRING);
+            case TIMESTAMP_WITHOUT_TIME_ZONE, TIMESTAMP_WITH_LOCAL_TIME_ZONE ->
+                    oldType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE);
+            case CHAR, VARCHAR -> oldType.is(DataTypeFamily.BINARY_STRING);
+            default -> false;
+        };
     }
 
     static boolean hasCompatibleAggregates(TableSchema schema) {
@@ -276,10 +224,10 @@ final class PaimonRustReaderCapabilities {
             case "sum":
                 // Integer overflow follows Java in 0.6. Compact decimals still differ when an
                 // intermediate sum exceeds declared precision and a later value brings it back.
-                return isInteger(root) || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
+                return type.isAnyOf(DataTypeFamily.INTEGER_NUMERIC, DataTypeFamily.APPROXIMATE_NUMERIC)
                         || (type instanceof DecimalType && ((DecimalType) type).getPrecision() > 18);
             case "product":
-                return isInteger(root) || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE;
+                return type.isAnyOf(DataTypeFamily.INTEGER_NUMERIC, DataTypeFamily.APPROXIMATE_NUMERIC);
             case "collect":
                 return type instanceof ArrayType;
             case "merge_map":
@@ -305,13 +253,8 @@ final class PaimonRustReaderCapabilities {
                 return false;
             case "min":
             case "max":
-                return isInteger(root) || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
-                        || root == DataTypeRoot.DECIMAL || root == DataTypeRoot.DATE
-                        || root == DataTypeRoot.TIME_WITHOUT_TIME_ZONE
-                        || root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                        || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE
-                        || root == DataTypeRoot.BOOLEAN || root == DataTypeRoot.BINARY
-                        || root == DataTypeRoot.VARBINARY || root == DataTypeRoot.CHAR || root == DataTypeRoot.VARCHAR;
+                return root == DataTypeRoot.BOOLEAN || type.isAnyOf(DataTypeFamily.NUMERIC, DataTypeFamily.DATETIME,
+                        DataTypeFamily.BINARY_STRING, DataTypeFamily.CHARACTER_STRING);
             case "bool_and":
             case "bool_or":
                 return root == DataTypeRoot.BOOLEAN;

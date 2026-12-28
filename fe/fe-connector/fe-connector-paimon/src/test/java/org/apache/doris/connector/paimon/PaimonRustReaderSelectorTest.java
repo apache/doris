@@ -25,6 +25,7 @@ import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.schema.FileSystemSchemaManager;
@@ -35,13 +36,18 @@ import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.source.DataSplit;
+import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.Range;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.NullSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.time.LocalDateTime;
@@ -256,22 +262,45 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("unknown.parquet", id, null))));
     }
 
+    @ParameterizedTest
+    @NullSource
+    @ValueSource(longs = {1, 5})
+    public void onlySnapshotFilesWithKnownZeroDeletesCanStayRaw(Long deletes) {
+        DataFileMeta clean = keyedFile("clean.parquet", 0, 0L);
+        DataFileMeta other = keyedFile("other.parquet", 0, deletes);
+        for (DataSplit unchanged : List.of(split(clean), split(true, other), split(false, false, other))) {
+            Assertions.assertSame(unchanged, PaimonScanPlanProvider.normalizePrimaryKeySplit(unchanged));
+        }
+        for (DataSplit raw : List.of(split(other), split(clean, other), split(other, clean))) {
+            DataSplit planned = PaimonScanPlanProvider.normalizePrimaryKeySplit(raw);
+            Assertions.assertTrue(raw.rawConvertible());
+            Assertions.assertFalse(planned.rawConvertible());
+            Assertions.assertEquals(raw.dataFiles(), planned.dataFiles());
+            Assertions.assertSame(planned, PaimonScanPlanProvider.normalizePrimaryKeySplit(planned));
+        }
+    }
+
     @Test
-    public void legacyDeleteCountsRequireMergeWhileRawSnapshotsMustBeClean() throws Exception {
-        Path location = new Path(fileLocation("legacy-deletes"));
-        LocalFileIO fileIO = LocalFileIO.create();
-        new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
-                .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
-                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false").build());
-        FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
-        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
-                false, false, false);
-        long id = table.schema().id();
-        DataFileMeta deleted = keyedFile("deleted.parquet", id, 1L);
-        Assertions.assertTrue(reader.canRead(split(keyedFile("unknown.parquet", id, null))));
-        Assertions.assertFalse(reader.canRead(split(deleted)));
-        Assertions.assertTrue(reader.canRead(split(false, false, deleted)));
-        Assertions.assertTrue(reader.canRead(split(true, deleted)));
+    public void indexedMergePreservesRangesScoresAndDeletionFiles() {
+        DataSplit raw = DataSplit.builder().withSnapshot(42).withPartition(BinaryRow.EMPTY_ROW)
+                .withBucket(3).withTotalBuckets(8).withBucketPath("bucket-3")
+                .withDataFiles(List.of(keyedFile("a.parquet", 0, 0L), keyedFile("b.parquet", 1, null)))
+                .withDataDeletionFiles(Arrays.asList(null, new DeletionFile("deletes.bin", 10L, 16L, 1L)))
+                .rawConvertible(true).build();
+        IndexedSplit indexed = new IndexedSplit(raw, List.of(new Range(3, 4)), new float[] {0.5f, 0.25f});
+        IndexedSplit planned = (IndexedSplit) PaimonScanPlanProvider.normalizePrimaryKeySplit(indexed);
+        Assertions.assertEquals(indexed.rowRanges(), planned.rowRanges());
+        Assertions.assertArrayEquals(indexed.scores(), planned.scores());
+        DataSplit data = planned.dataSplit();
+        Assertions.assertFalse(data.rawConvertible());
+        Assertions.assertEquals(raw.snapshotId(), data.snapshotId());
+        Assertions.assertEquals(raw.partition(), data.partition());
+        Assertions.assertEquals(raw.bucket(), data.bucket());
+        Assertions.assertEquals(raw.bucketPath(), data.bucketPath());
+        Assertions.assertEquals(raw.totalBuckets(), data.totalBuckets());
+        Assertions.assertEquals(raw.dataFiles(), data.dataFiles());
+        Assertions.assertEquals(raw.deletionFiles(), data.deletionFiles());
+        Assertions.assertSame(planned, PaimonScanPlanProvider.normalizePrimaryKeySplit(planned));
     }
 
     @Test

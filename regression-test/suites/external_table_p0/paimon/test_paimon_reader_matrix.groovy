@@ -60,6 +60,27 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                     (1,'old',1,'+I'), (2,'keep',3,'+I'), (3,'removed',2,'+I'), (4,'old',1,'+I');
                 INSERT INTO paimon.${database}.versions_${fmt} VALUES
                     (1,'new',2,'+I'), (2,'stale',2,'+I'), (3,'removed',3,'-D'), (4,NULL,2,'+I');
+                CREATE TABLE paimon.${database}.key_history_${fmt} (k INT, sub_id INT, v INT, seq INT, rk STRING)
+                    USING paimon TBLPROPERTIES ('file.format'='${fmt}', 'primary-key'='k,sub_id', 'bucket'='1',
+                        'write-only'='true', 'deletion-vectors.enabled'='false', 'read.batch-size'='1',
+                        'sequence.field'='seq', 'rowkind.field'='rk');
+                INSERT INTO paimon.${database}.key_history_${fmt} VALUES
+                    (1,1,10,10,'+I'), (1,2,20,20,'+I'), (2,1,30,30,'+I');
+                INSERT INTO paimon.${database}.key_history_${fmt} VALUES (1,1,10,11,'-D'), (1,2,20,19,'-D');
+                INSERT INTO paimon.${database}.key_history_${fmt} VALUES (1,1,9,9,'+I'), (2,1,NULL,31,'+I');
+                INSERT INTO paimon.${database}.key_history_${fmt} VALUES (1,1,12,12,'+I');
+                INSERT INTO paimon.${database}.key_history_${fmt} VALUES (2,1,30,32,'-D');
+                INSERT INTO paimon.${database}.key_history_${fmt} VALUES (1,2,21,21,'+I'), (2,1,1,1,'+I');
+                CREATE TABLE paimon.${database}.gone_${fmt} (id INT, v INT, rk STRING)
+                    USING paimon TBLPROPERTIES ('file.format'='${fmt}', 'primary-key'='id', 'bucket'='1',
+                        'write-only'='true', 'deletion-vectors.enabled'='false', 'rowkind.field'='rk');
+                INSERT INTO paimon.${database}.gone_${fmt} VALUES (1,10,'-D'), (2,20,'+I');
+                INSERT INTO paimon.${database}.gone_${fmt} VALUES (2,NULL,'-D'), (3,30,'-D');
+                ALTER TABLE paimon.${database}.gone_${fmt} ALTER COLUMN v TYPE BIGINT;
+                INSERT INTO paimon.${database}.gone_${fmt} VALUES (1,4294967297,'+I'), (2,NULL,'+I');
+                INSERT INTO paimon.${database}.gone_${fmt} VALUES (1,4294967297,'-D');
+                INSERT INTO paimon.${database}.gone_${fmt} VALUES (1,NULL,'-D');
+                INSERT INTO paimon.${database}.gone_${fmt} VALUES (3,33,'+I');
             """
         }
         spark_paimon_multi """
@@ -146,6 +167,27 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
         checkPaimonReaders { check ->
             formats.each { fmt ->
                 def raw = fmt == "avro" ? ["jni"] : [fmt]
+                // A newer delete wins for (1,1), while the stale delete of (1,2) must lose.
+                String keys = "key_history_${fmt}"
+                check("select k,sub_id,v from ${keys} order by k,sub_id", [[1,1,12],[1,2,21]], ["jni"], ["rust"])
+                check("select k,sub_id,v from ${keys} for version as of 2 order by k,sub_id", [[1,2,20],[2,1,30]])
+                check("select k,sub_id,v from ${keys} for version as of 3 order by k,sub_id", [[1,2,20],[2,1,null]])
+                check("select v from ${keys} for version as of 4 where k=1 order by sub_id", [[12],[20]])
+                check("select sub_id from ${keys} where k=1 and v=21", [[2]])
+                check("select k from ${keys} where seq in (1,9,10,19,20,30,31)", [])
+                check("select k from ${keys} where sub_id=1 order by k", [[1]])
+                check("select v from ${keys} order by k,sub_id limit 1 offset 1", [[21]])
+
+                // Start with a delete in a single file, empty the table, then reinsert after widening v.
+                String gone = "gone_${fmt}"
+                check("select id,v from ${gone} for version as of 1", [[2,20]])
+                check("select id from ${gone} for version as of 2", [])
+                check("select id,v from ${gone} for version as of 3 order by id", [[1,4294967297L],[2,null]])
+                check("select id from ${gone} for version as of 5 where v is null", [[2]])
+                check("select id,v from ${gone} order by id", [[2,null],[3,33]], ["jni"], ["rust"])
+                check("select id from ${gone} where v > 2147483647 or v in (10,20,30)", [])
+                check("select id from ${gone} where v <=> null", [[2]])
+                check("select id from ${gone} where v is not null", [[3]])
                 String zeros = "zeros_${fmt}"
                 check("select id from ${zeros} order by id", [[1],[2],[3],[4],[5]], raw, ["rust"])
                 ["cast('0.0' as double)", "cast('-0.0' as double)"].each { z ->
@@ -208,6 +250,12 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             for (boolean pushDown : [false, true]) {
                 sql "set enable_push_down_no_group_agg=${pushDown}"
                 formats.each { fmt ->
+                    check("select count(*) from gone_${fmt} for version as of 1", [[1]])
+                    check("select count(*) from gone_${fmt} for version as of 2", [[0]])
+                    check("select count(*) from gone_${fmt}", [[2]])
+                    check("select count(v),sum(v),min(id),max(id) from gone_${fmt}", [[1,33,2,3]])
+                    check("select count(*) from key_history_${fmt} for version as of 4", [[3]])
+                    check("select count(*) from key_history_${fmt} where k=2", [[0]])
                     check("select count(*) from versions_${fmt}", [[3]])
                     check("select count(v) from versions_${fmt}", [[2]])
                     check("select count(*) from zeros_${fmt} where d=0", [[2]])

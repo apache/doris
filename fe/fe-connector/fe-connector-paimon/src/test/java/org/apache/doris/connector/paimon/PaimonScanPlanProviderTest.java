@@ -103,6 +103,7 @@ import org.apache.paimon.table.system.SystemTableLoader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
@@ -114,6 +115,7 @@ import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
@@ -4549,6 +4551,89 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
+    private static void writeLegacyRows(Table table, GenericRow... rows) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite()) {
+            for (GenericRow row : rows) {
+                write.write(row);
+            }
+            List<CommitMessage> messages = new ArrayList<>();
+            for (CommitMessage message : write.prepareCommit()) {
+                CommitMessageImpl original = (CommitMessageImpl) message;
+                List<DataFileMeta> files = new ArrayList<>();
+                for (DataFileMeta file : original.newFilesIncrement().newFiles()) {
+                    // Older manifests omit deleteRowCount even when the split is raw-convertible.
+                    files.add(DataFileMeta.create(file.fileName(), file.fileSize(), file.rowCount(),
+                            file.minKey(), file.maxKey(), file.keyStats(), file.valueStats(),
+                            file.minSequenceNumber(), file.maxSequenceNumber(), file.schemaId(), file.level(),
+                            file.extraFiles(), null, file.embeddedIndex(), file.fileSource().orElse(null),
+                            file.valueStatsCols(), file.externalPath().orElse(null), file.firstRowId(),
+                            file.writeCols()));
+                }
+                messages.add(new CommitMessageImpl(original.partition(),
+                        original.bucket(), original.totalBuckets(),
+                        new DataIncrement(files,
+                                original.newFilesIncrement().deletedFiles(),
+                                original.newFilesIncrement().changelogFiles()), original.compactIncrement()));
+            }
+            try (BatchTableCommit commit = builder.newCommit()) {
+                commit.commit(messages);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro"})
+    public void legacyDeleteStatsCannotBypassMerge(String format, @TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "events");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .primaryKey("id").option("bucket", "1").option("file.format", format)
+                    .option("write-only", "true").option("deletion-vectors.enabled", "false").build(), false);
+            Table table = catalog.getTable(id);
+            writeLegacyRows(table, GenericRow.ofKind(RowKind.DELETE, 1), GenericRow.of(2));
+            DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            Assertions.assertTrue(original.rawConvertible());
+            Assertions.assertEquals(2, original.rowCount());
+            Assertions.assertTrue(original.dataFiles().get(0).deleteRowCount().isEmpty());
+
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
+                    PaimonCatalogProperties.of(Collections.emptyMap()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of());
+            for (boolean enabled : new boolean[] {false, true}) {
+                for (boolean forceJni : new boolean[] {false, true}) {
+                    ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader",
+                            Boolean.toString(enabled), "force_jni_scanner", Boolean.toString(forceJni)));
+                    for (boolean count : new boolean[] {false, true}) {
+                        ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
+                                List.of(new PaimonColumnHandle("id", 0))).countPushdown(count)
+                                .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
+                        List<ConnectorScanRange> ranges = provider.planScan(session, request);
+                        Assertions.assertEquals(1, ranges.size());
+                        Map<String, String> props = ranges.get(0).getProperties();
+                        boolean rust = enabled && !forceJni;
+                        Assertions.assertEquals(rust ? "PAIMON_RUST" : "PAIMON_JNI", props.get("paimon.reader_type"));
+                        byte[] bytes = Base64.getDecoder().decode(props.get("paimon.split"));
+                        DataSplit planned = rust
+                                ? DataSplit.deserialize(new DataInputViewStreamWrapper(new ByteArrayInputStream(bytes)))
+                                : InstantiationUtil.deserializeObject(bytes, getClass().getClassLoader());
+                        Assertions.assertFalse(planned.rawConvertible());
+                        Assertions.assertFalse(planned.mergedRowCount().isPresent());
+                        List<Integer> ids = new ArrayList<>();
+                        try (RecordReader<InternalRow> reader = table.newReadBuilder().newRead().createReader(planned)) {
+                            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+                        }
+                        Assertions.assertEquals(List.of(2), ids);
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     public void legacyPrimaryKeyFilesCannotExposePhysicalMetadata(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
@@ -4562,33 +4647,7 @@ public class PaimonScanPlanProviderTest {
                     .option("file.format", "orc").option("orc.timestamp-ltz.legacy.type", "true")
                     .build(), false);
             Table table = catalog.getTable(id);
-            BatchWriteBuilder builder = table.newBatchWriteBuilder();
-            try (BatchTableWrite write = builder.newWrite()) {
-                write.write(GenericRow.of(1, org.apache.paimon.data.Timestamp.fromEpochMillis(1000)));
-                List<CommitMessage> messages = new ArrayList<>();
-                for (CommitMessage message : write.prepareCommit()) {
-                    org.apache.paimon.table.sink.CommitMessageImpl original =
-                            (org.apache.paimon.table.sink.CommitMessageImpl) message;
-                    List<DataFileMeta> files = new ArrayList<>();
-                    for (DataFileMeta file : original.newFilesIncrement().newFiles()) {
-                        // Older manifests omit deleteRowCount even when the split is raw-convertible.
-                        files.add(DataFileMeta.create(file.fileName(), file.fileSize(), file.rowCount(),
-                                file.minKey(), file.maxKey(), file.keyStats(), file.valueStats(),
-                                file.minSequenceNumber(), file.maxSequenceNumber(), file.schemaId(), file.level(),
-                                file.extraFiles(), null, file.embeddedIndex(), file.fileSource().orElse(null),
-                                file.valueStatsCols(), file.externalPath().orElse(null), file.firstRowId(),
-                                file.writeCols()));
-                    }
-                    messages.add(new org.apache.paimon.table.sink.CommitMessageImpl(original.partition(),
-                            original.bucket(), original.totalBuckets(),
-                            new org.apache.paimon.io.DataIncrement(files,
-                                    original.newFilesIncrement().deletedFiles(),
-                                    original.newFilesIncrement().changelogFiles()), original.compactIncrement()));
-                }
-                try (BatchTableCommit commit = builder.newCommit()) {
-                    commit.commit(messages);
-                }
-            }
+            writeLegacyRows(table, GenericRow.of(1, org.apache.paimon.data.Timestamp.fromEpochMillis(1000)));
             DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
             Assertions.assertTrue(split.convertToRawFiles().isPresent());
             Assertions.assertFalse(split.dataFiles().get(0).deleteRowCount().isPresent());
@@ -4616,8 +4675,10 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
-    @Test
-    public void addedLtzColumnKeepsHistoricalOrcFilesOnNativeReader(@TempDir Path warehouse) throws Exception {
+    @ParameterizedTest
+    @ValueSource(booleans = {true, false})
+    public void physicalMetadataAfterAddingLtzRequiresKnownZeroDeletes(boolean legacy, @TempDir Path warehouse)
+            throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
             catalog.createDatabase("db", false);
@@ -4628,31 +4689,13 @@ public class PaimonScanPlanProviderTest {
                     .option("file.format", "orc").option("orc.timestamp-ltz.legacy.type", "true")
                     .build(), false);
             Table table = catalog.getTable(id);
-            BatchWriteBuilder builder = table.newBatchWriteBuilder();
-            try (BatchTableWrite write = builder.newWrite()) {
-                write.write(GenericRow.of(1));
-                List<CommitMessage> messages = new ArrayList<>();
-                for (CommitMessage message : write.prepareCommit()) {
-                    org.apache.paimon.table.sink.CommitMessageImpl original =
-                            (org.apache.paimon.table.sink.CommitMessageImpl) message;
-                    List<DataFileMeta> files = new ArrayList<>();
-                    for (DataFileMeta file : original.newFilesIncrement().newFiles()) {
-                        // Older manifests omit deleteRowCount even when the split is raw-convertible.
-                        files.add(DataFileMeta.create(file.fileName(), file.fileSize(), file.rowCount(),
-                                file.minKey(), file.maxKey(), file.keyStats(), file.valueStats(),
-                                file.minSequenceNumber(), file.maxSequenceNumber(), file.schemaId(), file.level(),
-                                file.extraFiles(), null, file.embeddedIndex(), file.fileSource().orElse(null),
-                                file.valueStatsCols(), file.externalPath().orElse(null), file.firstRowId(),
-                                file.writeCols()));
-                    }
-                    messages.add(new org.apache.paimon.table.sink.CommitMessageImpl(original.partition(),
-                            original.bucket(), original.totalBuckets(),
-                            new org.apache.paimon.io.DataIncrement(files,
-                                    original.newFilesIncrement().deletedFiles(),
-                                    original.newFilesIncrement().changelogFiles()), original.compactIncrement()));
-                }
-                try (BatchTableCommit commit = builder.newCommit()) {
-                    commit.commit(messages);
+            if (legacy) {
+                writeLegacyRows(table, GenericRow.of(1));
+            } else {
+                BatchWriteBuilder builder = table.newBatchWriteBuilder();
+                try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                    write.write(GenericRow.of(1));
+                    commit.commit(write.prepareCommit());
                 }
             }
             catalog.alterTable(id, Collections.singletonList(SchemaChange.addColumn("event_time",
@@ -4660,7 +4703,8 @@ public class PaimonScanPlanProviderTest {
             Table evolved = catalog.getTable(id);
             DataSplit split = (DataSplit) evolved.newReadBuilder().newScan().plan().splits().get(0);
             Assertions.assertTrue(split.convertToRawFiles().isPresent());
-            Assertions.assertFalse(split.dataFiles().get(0).deleteRowCount().isPresent());
+            Assertions.assertEquals(legacy ? Optional.empty() : Optional.of(0L),
+                    split.dataFiles().get(0).deleteRowCount());
             RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
             ops.table = evolved;
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
@@ -4668,10 +4712,15 @@ public class PaimonScanPlanProviderTest {
             for (String metadata : Arrays.asList(PAIMON_FILE_PATH_COL, PAIMON_ROW_POSITION_COL)) {
                 PaimonTableHandle handle = new PaimonTableHandle(
                         "db", "events", Collections.emptyList(), Collections.emptyList());
-                List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Collections.emptyMap()),
-                        ConnectorScanRequest.builder(handle, Arrays.asList(
-                                new PaimonColumnHandle("event_time", 1),
-                                new PaimonColumnHandle(metadata, -1))).build());
+                ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Arrays.asList(
+                        new PaimonColumnHandle("event_time", 1),
+                        new PaimonColumnHandle(metadata, -1))).build();
+                ConnectorSession session = sessionWithProps(Collections.emptyMap());
+                if (legacy) {
+                    Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(session, request));
+                    continue;
+                }
+                List<ConnectorScanRange> ranges = provider.planScan(session, request);
                 Assertions.assertFalse(ranges.isEmpty());
                 Assertions.assertTrue(ranges.stream().allMatch(range -> range.getPath().isPresent()),
                         "An added nullable LTZ column has no legacy timestamp bytes in historical files");

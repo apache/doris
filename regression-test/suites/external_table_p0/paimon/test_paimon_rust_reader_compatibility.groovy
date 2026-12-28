@@ -465,6 +465,32 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         sql "INSERT INTO sparse_prefix VALUES (-1,'live','+I')"
         check("select id from sparse_prefix order by id", [[-1],[4096]], true)
 
+        // Each key spans seven files. The sixth version survives a NULL only for partial update,
+        // while aggregation must include values from both sides of the schema change.
+        sql "set enable_push_down_no_group_agg=false"
+        ["deduplicate", "partial-update", "aggregation"].each { engine ->
+            String name = "evolved_${engine.replace('-', '_')}"
+            String sum = engine == "aggregation" ? ", 'fields.v.aggregate-function'='sum'" : ""
+            createPk(name, "v INT NULL", ", 'merge-engine'='${engine}', 'read.batch-size'='7' ${sum}")
+            (1..7).each { run ->
+                if (run == 5) {
+                    sql "ALTER TABLE ${name} MODIFY COLUMN v BIGINT NULL"
+                }
+                String value = run == 7 ? "if(number % 2 = 0, null, 7)" : "${run}"
+                sql """INSERT INTO ${name} SELECT number,${value} FROM numbers('number'='257')"""
+            }
+            def even = engine == "aggregation" ? 21 : (engine == "partial-update" ? 6 : null)
+            def odd = engine == "aggregation" ? 28 : 7
+            check("select id,v from ${name} where id in (0,1,255,256) order by id",
+                    [[0,even],[1,odd],[255,odd],[256,even]], true)
+            check("select min(id),max(id),count(*) from ${name} where v=${odd}", [[1,255,128]], true)
+            check("select id from ${name} where v in (1,2,3,4,5)", [], true)
+            check("select count(*),count(v),sum(v) from ${name}",
+                    [[257,even == null ? 128 : 257,128 * odd + 129 * (even ?: 0)]], true)
+            check("select v,count(*) from ${name} group by v order by v nulls first",
+                    [[even,129],[odd,128]], true)
+        }
+
         createPk("merge_history", "v VARCHAR(10), kind STRING", ", 'rowkind.field'='kind', 'read.batch-size'='7'")
         ["aaa", "bbb", "ccc"].each { prefix ->
             sql """INSERT INTO merge_history SELECT number, concat('${prefix}', cast(number as string)), '+I'

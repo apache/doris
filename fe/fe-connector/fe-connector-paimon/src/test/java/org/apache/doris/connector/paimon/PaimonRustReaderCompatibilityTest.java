@@ -32,6 +32,7 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
@@ -49,17 +50,22 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.HllSketchUtil;
+import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.RoaringBitmap32;
 import org.apache.paimon.utils.RoaringBitmap64;
 import org.apache.paimon.utils.ThetaSketch;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -552,6 +558,153 @@ public class PaimonRustReaderCompatibilityTest {
             commit(table, GenericRow.ofKind(kind, 1, 3.0));
             assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(10.0));
         }
+    }
+
+    @ParameterizedTest(name = "{0}, overlapping files = {1}")
+    @CsvSource({"parquet,false", "parquet,true", "orc,false", "orc,true", "avro,false", "avro,true"})
+    public void rawFlagCannotExposeDeletedKeys(String format, boolean overlap) throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Map.of("file.format", format, "read.batch-size", "1"));
+        GenericRow delete = GenericRow.ofKind(RowKind.DELETE, 1, 11);
+        if (overlap) {
+            commit(table, GenericRow.of(1, 11), GenericRow.of(2, 22));
+            commit(table, delete);
+        } else {
+            commit(table, delete, GenericRow.of(2, 22));
+        }
+        DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertFalse(original.rawConvertible());
+        Assertions.assertEquals(1, original.dataFiles().stream().mapToLong(f -> f.deleteRowCount().get()).sum());
+
+        // A stale raw flag makes both SDKs emit a tombstone as a live row.
+        DataSplit raw = DataSplit.builder().withSnapshot(original.snapshotId()).withPartition(original.partition())
+                .withBucket(original.bucket()).withBucketPath(original.bucketPath())
+                .withTotalBuckets(original.totalBuckets()).withDataFiles(original.dataFiles())
+                .rawConvertible(true).build();
+        DataSplit corrected = PaimonScanPlanProvider.normalizePrimaryKeySplit(raw);
+        Assertions.assertTrue(raw.rawConvertible(), "do not mutate a cached plan");
+        Assertions.assertFalse(corrected.rawConvertible());
+        Assertions.assertFalse(PaimonScanPlanProvider.isCountPushdownSplit(true, corrected));
+        Assertions.assertTrue(corrected.convertToRawFiles().isEmpty());
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead(corrected));
+
+        DataSplit rust = DataSplit.deserialize(new DataInputDeserializer(
+                Base64.getDecoder().decode(PaimonScanPlanProvider.encodeDataSplit(corrected))));
+        DataSplit jni = InstantiationUtil.deserializeObject(
+                Base64.getDecoder().decode(PaimonScanPlanProvider.encodeSplit(corrected)), getClass().getClassLoader());
+        for (DataSplit split : Arrays.asList(rust, jni)) {
+            Assertions.assertEquals(original, split);
+            List<Integer> values = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = table.newReadBuilder().newRead().createReader(split)) {
+                reader.forEachRemaining(row -> values.add(row.getInt(1)));
+            }
+            Assertions.assertEquals(List.of(22), values);
+        }
+    }
+
+    @ParameterizedTest(name = "{0} {1}, deletion vectors = {2}")
+    @CsvSource({"parquet,deduplicate,false", "orc,deduplicate,false", "avro,deduplicate,false",
+            "parquet,partial-update,false", "orc,partial-update,false", "avro,partial-update,false",
+            "parquet,aggregation,false", "orc,aggregation,false", "avro,aggregation,false",
+            "parquet,deduplicate,true", "parquet,partial-update,true", "parquet,aggregation,true"})
+    public void testManyRunsAcrossSchemaChange(String format, String engine, boolean dv) throws Exception {
+        Map<String, String> options = new HashMap<>();
+        options.put("file.format", format);
+        options.put("merge-engine", engine);
+        options.put("read.batch-size", "7");
+        if (dv) {
+            options.put("deletion-vectors.enabled", "true");
+            options.put("deletion-vectors.merge-on-read", "true");
+        }
+        if ("aggregation".equals(engine)) {
+            options.put("fields.v.aggregate-function", "sum");
+        }
+        FileStoreTable table = table(DataTypes.INT(), options);
+        // The same keys span both schema versions and many non-aligned input batches.
+        for (int run = 1; run <= 7; run++) {
+            if (run == 5) {
+                table.schemaManager().commitChanges(Arrays.asList(
+                        SchemaChange.updateColumnType("v", DataTypes.BIGINT()),
+                        SchemaChange.addColumn("extra", DataTypes.INT())));
+                table = FileStoreTableFactory.create(table.fileIO(), table.location());
+            }
+            GenericRow[] rows = new GenericRow[257];
+            for (int id = 0; id < rows.length; id++) {
+                if (run < 5) {
+                    rows[id] = GenericRow.of(id, run);
+                } else {
+                    rows[id] = GenericRow.of(id, run == 7 && id % 2 == 0 ? null : Long.valueOf(run),
+                            run == 5 ? id : null);
+                }
+            }
+            commit(table, rows);
+        }
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        Assertions.assertEquals(7, ((DataSplit) splits.get(0)).dataFiles().size());
+        List<List<Long>> expected = new ArrayList<>();
+        for (long id = 0; id < 257; id++) {
+            boolean even = id % 2 == 0;
+            Long value = switch (engine) {
+                case "deduplicate" -> even ? null : 7L;
+                case "aggregation" -> even ? 21L : 28L;
+                default -> even ? 6L : 7L;
+            };
+            expected.add(Arrays.asList(id, value, "deduplicate".equals(engine) ? null : id));
+        }
+        assertRead(table, true, row -> Arrays.asList((long) row.getInt(0),
+                row.isNullAt(1) ? null : row.getLong(1), row.isNullAt(2) ? null : (long) row.getInt(2)), expected);
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro"})
+    public void testCompositeKeyDeletesAndOutOfOrderSequences(String format) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("k", DataTypes.INT().notNull())
+                .column("sub", DataTypes.INT().notNull()).column("v", DataTypes.INT())
+                .column("seq", DataTypes.INT()).primaryKey("k", "sub"),
+                Map.of("file.format", format, "sequence.field", "seq", "read.batch-size", "1"));
+        commit(table, GenericRow.of(1, 1, 10, 10), GenericRow.of(1, 2, 20, 20), GenericRow.of(2, 1, 30, 30));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 1, 10, 11),
+                GenericRow.ofKind(RowKind.DELETE, 1, 2, 20, 19));
+        commit(table, GenericRow.of(1, 1, 9, 9), GenericRow.of(2, 1, null, 31));
+        assertRead(table, true, row -> row.isNullAt(2) ? null : row.getInt(2), Arrays.asList(20, null));
+        commit(table, GenericRow.of(1, 1, 12, 12));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 2, 1, 30, 32));
+        commit(table, GenericRow.of(1, 2, 21, 21), GenericRow.of(2, 1, 1, 1));
+        assertRead(table, true, row -> Arrays.asList(row.getInt(0), row.getInt(1), row.getInt(2)),
+                Arrays.asList(Arrays.asList(1, 1, 12), Arrays.asList(1, 2, 21)));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro"})
+    public void testAllDeletedThenReinsertedAcrossSchemaVersions(String format) throws Exception {
+        FileStoreTable table = table(DataTypes.STRING(), Map.of("file.format", format, "read.batch-size", "2"));
+        commit(table, GenericRow.of(1, BinaryString.fromString("abcdef")), GenericRow.of(2, null));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 1, null), GenericRow.ofKind(RowKind.DELETE, 2, null));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(table, true, row -> row.getInt(0), Collections.emptyList());
+        commit(table, GenericRow.of(1, BinaryString.fromString("xyz")), GenericRow.of(3, null));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 1, null));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 1, null));
+        commit(table, GenericRow.of(2, BinaryString.fromString("new")));
+        assertRead(table, true, row -> row.isNullAt(1) ? null : row.getString(1).toString(),
+                Arrays.asList("new", null));
+    }
+
+    @Test
+    public void testJavaOnlyHistoricalCasts() throws Exception {
+        assertPersistedEvolution(DataTypes.BOOLEAN(), DataTypes.DECIMAL(10, 2), true, false,
+                row -> row.getDecimal(1, 10, 2).toBigDecimal().toPlainString(), "1.00");
+        for (DataType source : List.of(DataTypes.CHAR(8), DataTypes.VARCHAR(8), DataTypes.STRING())) {
+            assertPersistedEvolution(source, DataTypes.TIME(3), BinaryString.fromString("12:34:56"), false,
+                    row -> row.getInt(1), 45296000);
+        }
+        for (DataType source : List.of(DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
+            assertPersistedEvolution(source, DataTypes.INT(), Timestamp.fromEpochMillis(1700000000123L), false,
+                    row -> row.getInt(1), 1700000000);
+        }
+        assertPersistedEvolution(DataTypes.BYTES(), DataTypes.STRING(), new byte[] {(byte) 0xff, 66}, false,
+                row -> row.getString(1).toBytes()[0], (byte) 0xff);
     }
 
     @Test
