@@ -128,7 +128,12 @@ public:
 
     int64_t limit() const { return _limit; }
 
-    int64_t batch_limit() const { return _target > 0 ? _target : _limit; }
+    size_t batch_limit() const {
+        // Only staged encoders need smaller batches. Splitting Parquet input at the SDK
+        // budget would make admission depend on when earlier asynchronous closes finish.
+        return _target > 0 ? std::min(MAX_INPUT_BATCH_BYTES, static_cast<size_t>(_target))
+                           : MAX_INPUT_BATCH_BYTES;
+    }
 
     void start_batch() {
         if (_target > 0 && !_retains_config) {
@@ -417,8 +422,7 @@ public:
     Status write(Block& block) {
         RETURN_IF_CANCELLED(_state);
         DORIS_CHECK(_writer && !_prepared && !_closed);
-        const auto batch_limit =
-                std::min(MAX_INPUT_BATCH_BYTES, static_cast<size_t>(_encoder_credit.batch_limit()));
+        const auto batch_limit = _encoder_credit.batch_limit();
         size_t begin = 0;
         while (begin < block.rows()) {
             _encoder_credit.start_batch();

@@ -1068,7 +1068,7 @@ TEST_F(FfiPaimonWriteBackendTest, ResourceExhaustionReleasesBudgetAndAllowsRetry
     ASSERT_TRUE(open().ok());
     auto block = input();
     ASSERT_TRUE(write(block).ok());
-    // A second batch exceeds the native budget while the first file may still be closing.
+    // The values alone exceed 128 KiB in one Arrow batch, even after the first file closes.
     auto values = ColumnInt32::create();
     for (int row = 0; row < 40000; ++row) {
         values->insert_value(row);
@@ -1076,6 +1076,7 @@ TEST_F(FfiPaimonWriteBackendTest, ResourceExhaustionReleasesBudgetAndAllowsRetry
     Block over_budget({{std::move(values), std::make_shared<DataTypeInt32>(), "id"}});
     auto status = write(over_budget);
     EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status;
+    EXPECT_EQ(counter("InputBatches"), 1);
     EXPECT_EQ(counter("FailedOperations"), 1);
     ASSERT_TRUE(_writer->abort().ok());
     _writer.reset();
