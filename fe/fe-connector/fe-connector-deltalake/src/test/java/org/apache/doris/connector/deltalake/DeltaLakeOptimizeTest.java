@@ -37,6 +37,8 @@ import io.delta.kernel.transaction.DataLayoutSpec;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.types.TimestampNTZType;
+import io.delta.kernel.types.TimestampType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
@@ -329,5 +331,32 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         var groups = ops.planRewrite(session, h2, "optimize", Map.of(), null, List.of());
         Assertions.assertEquals(1, groups.size());
         Assertions.assertEquals(3, groups.get(0).getDataFilePaths().size());
+    }
+
+    @Test
+    void preservesInstantTypesForLegacyCatalogProperties() throws Exception {
+        StructType schema = DATA.add("ts", TimestampType.TIMESTAMP)
+                .add("nested", new StructType().add("t", TimestampType.TIMESTAMP))
+                .add("wall", TimestampNTZType.TIMESTAMP_NTZ);
+        setupOptimizeTable(schema, DataLayoutSpec.noDataLayout(), Map.of());
+        log(1, Map.of("add", addFileEntry("first.parquet", 1024, Map.of(), 2, null, null)),
+                Map.of("add", addFileEntry("second.parquet", 1024, Map.of(), 1, null, null)));
+        var instant = ConnectorType.of("TIMESTAMPTZ", 6, 0);
+        for (var raw : List.of(Map.of("warehouse", warehouse.toString()),
+                Map.of("warehouse", warehouse.toString(), "enable.mapping.timestamp_tz", "false"))) {
+            var session = new TestingConnectorSession("aa-bb", "America/Los_Angeles");
+            try (var connector = new DeltaLakeConnectorProvider().create(raw, new RecordingConnectorContext());
+                    var metadata = connector.getMetadata(session)) {
+                var handle = metadata.getTableHandle(session, "db", "t").orElseThrow();
+                var columns = metadata.getTableSchema(session, handle).getColumns();
+                Assertions.assertEquals(instant, columns.get(1).getType());
+                Assertions.assertEquals(instant, columns.get(2).getType().getChildren().get(0));
+                Assertions.assertEquals(ConnectorType.of("DATETIMEV2", 6, 0), columns.get(3).getType());
+
+                var groups = connector.getProcedureOps(handle).planRewrite(
+                        session, handle, "optimize", Map.of(), null, List.of());
+                Assertions.assertEquals(Set.of("first.parquet", "second.parquet"), groups.get(0).getDataFilePaths());
+            }
+        }
     }
 }

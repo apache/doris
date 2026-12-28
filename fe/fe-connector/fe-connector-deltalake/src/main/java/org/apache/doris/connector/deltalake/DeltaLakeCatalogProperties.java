@@ -34,10 +34,6 @@ final class DeltaLakeCatalogProperties {
             description = "Delta catalog backend (defaults to filesystem).")
     private String catalogType = DeltaLakeCatalogType.FILESYSTEM.token();
 
-    @ConnectorProperty(names = {"enable.mapping.timestamp_tz"}, required = false,
-            description = "Map Delta timestamps representing instants to TIMESTAMPTZ.")
-    private boolean mapTimestampTz;
-
     @ConnectorProperty(names = {"enable.mapping.varbinary"}, required = false,
             description = "Map Delta binary columns to VARBINARY instead of STRING.")
     private boolean mapVarbinary;
@@ -82,7 +78,10 @@ final class DeltaLakeCatalogProperties {
     }
 
     boolean isMapTimestampTz() {
-        return mapTimestampTz;
+        // Match the FE's effective policy even for a connector built from missing or legacy
+        // enable.mapping.timestamp_tz markers. OPTIMIZE uses the read schema for its rewrite:
+        // converting an instant to a local DATETIMEV2 would lose the offset during a DST overlap.
+        return true;
     }
 
     boolean isMapVarbinary() {
