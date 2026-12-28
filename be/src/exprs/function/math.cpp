@@ -29,9 +29,13 @@
 #include <type_traits>
 
 #include "common/status.h"
+#include "core/block/column_with_type_and_name.h"
 #include "core/column/column.h"
+#include "core/column/column_execute_util.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/define_primitive_type.h"
@@ -40,6 +44,7 @@
 #include "core/types.h"
 #include "exec/common/stringop_substring.h"
 #include "exprs/aggregate/aggregate_function.h"
+#include "exprs/function/function.h"
 #include "exprs/function/function_const.h"
 #include "exprs/function/function_math_log.h"
 #include "exprs/function/function_math_unary.h"
@@ -77,87 +82,6 @@ struct AsinhName {
     static constexpr auto name = "asinh";
 };
 using FunctionAsinh = FunctionMathUnary<UnaryFunctionPlain<AsinhName, std::asinh>>;
-
-class FunctionAtan : public IFunction {
-public:
-    static constexpr auto name = "atan";
-    static FunctionPtr create() { return std::make_shared<FunctionAtan>(); }
-
-    String get_name() const override { return name; }
-    bool is_variadic() const override { return true; }
-    size_t get_number_of_arguments() const override { return 0; }
-
-    DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        return std::make_shared<DataTypeFloat64>();
-    }
-
-    Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
-                        uint32_t result, size_t input_rows_count) const override {
-        if (arguments.size() == 1) {
-            return execute_unary(block, arguments, result, input_rows_count);
-        } else if (arguments.size() == 2) {
-            return execute_binary(block, arguments, result, input_rows_count);
-        } else {
-            return Status::InvalidArgument("atan function expects 1 or 2 arguments, but got {}",
-                                           arguments.size());
-        }
-    }
-
-private:
-    Status execute_unary(Block& block, const ColumnNumbers& arguments, uint32_t result,
-                         size_t input_rows_count) const {
-        auto res_col = ColumnFloat64::create(input_rows_count);
-        auto& res_data = res_col->get_data();
-
-        const auto& col_data =
-                assert_cast<const ColumnFloat64*>(block.get_by_position(arguments[0]).column.get())
-                        ->get_data();
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            res_data[i] = std::atan(col_data[i]);
-        }
-
-        block.replace_by_position(result, std::move(res_col));
-        return Status::OK();
-    }
-
-    Status execute_binary(Block& block, const ColumnNumbers& arguments, uint32_t result,
-                          size_t input_rows_count) const {
-        auto [col_y, is_const_y] = unpack_if_const(block.get_by_position(arguments[0]).column);
-        auto [col_x, is_const_x] = unpack_if_const(block.get_by_position(arguments[1]).column);
-
-        auto result_column = ColumnFloat64::create(input_rows_count);
-        auto& result_data = result_column->get_data();
-
-        if (is_const_y) {
-            auto y_val = assert_cast<const ColumnFloat64*>(col_y.get())->get_element(0);
-
-            const auto* x_col = assert_cast<const ColumnFloat64*>(col_x.get());
-            const auto& x_data = x_col->get_data();
-            for (size_t i = 0; i < input_rows_count; ++i) {
-                result_data[i] = std::atan2(y_val, x_data[i]);
-            }
-        } else if (is_const_x) {
-            auto x_val = assert_cast<const ColumnFloat64*>(col_x.get())->get_element(0);
-
-            const auto* y_col = assert_cast<const ColumnFloat64*>(col_y.get());
-            const auto& y_data = y_col->get_data();
-            for (size_t i = 0; i < input_rows_count; ++i) {
-                result_data[i] = std::atan2(y_data[i], x_val);
-            }
-        } else {
-            const auto* y_col = assert_cast<const ColumnFloat64*>(col_y.get());
-            const auto* x_col = assert_cast<const ColumnFloat64*>(col_x.get());
-            const auto& y_data = y_col->get_data();
-            const auto& x_data = x_col->get_data();
-            for (size_t i = 0; i < input_rows_count; ++i) {
-                result_data[i] = std::atan2(y_data[i], x_data[i]);
-            }
-        }
-
-        block.replace_by_position(result, std::move(result_column));
-        return Status::OK();
-    }
-};
 
 struct AtanhName {
     static constexpr auto name = "atanh";
@@ -548,25 +472,13 @@ struct PowImpl {
     static constexpr PrimitiveType type = TYPE_DOUBLE;
     static constexpr auto name = "pow";
     static constexpr bool need_replace_null_data_to_default = true;
-    static constexpr bool is_nullable = false;
     static inline double apply(double a, double b) { return std::pow(a, b); }
-};
-struct LogImpl {
-    static constexpr PrimitiveType type = TYPE_DOUBLE;
-    static constexpr auto name = "log";
-    static constexpr bool need_replace_null_data_to_default = false;
-    static constexpr bool is_nullable = true;
-    static constexpr double EPSILON = 1e-9;
-    static inline double apply(double a, double b, UInt8& is_null) {
-        is_null = a <= 0 || b <= 0 || std::fabs(a - 1.0) < EPSILON;
-        return std::log(b) / std::log(a);
-    }
 };
 struct Atan2Impl {
     static constexpr PrimitiveType type = TYPE_DOUBLE;
     static constexpr auto name = "atan2";
+    static constexpr bool use_default_implementation_for_nulls = false;
     static constexpr bool need_replace_null_data_to_default = false;
-    static constexpr bool is_nullable = false;
     static inline double apply(double a, double b) { return std::atan2(a, b); }
 };
 
@@ -579,6 +491,12 @@ public:
     static constexpr auto name = Impl::name;
     static constexpr bool has_variadic_argument =
             !std::is_void_v<decltype(has_variadic_argument_types(std::declval<Impl>()))>;
+    static constexpr bool use_default_nulls = []() {
+        if constexpr (requires { Impl::use_default_implementation_for_nulls; }) {
+            return Impl::use_default_implementation_for_nulls;
+        }
+        return true;
+    }();
 
     String get_name() const override { return name; }
 
@@ -595,8 +513,16 @@ public:
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
         auto res = std::make_shared<DataTypeNumber<Impl::type>>();
-        return Impl::is_nullable ? make_nullable(res) : res;
+        if constexpr (!use_default_nulls) {
+            for (const auto& arg : arguments) {
+                if (arg->is_nullable()) {
+                    return make_nullable(std::move(res));
+                }
+            }
+        }
+        return res;
     }
+    bool use_default_implementation_for_nulls() const override { return use_default_nulls; }
     bool need_replace_null_data_to_default() const override {
         return Impl::need_replace_null_data_to_default;
     }
@@ -605,6 +531,9 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
+        if constexpr (!use_default_nulls) {
+            return execute_skip_nulls(block, arguments, result, input_rows_count);
+        }
         auto& column_left = block.get_by_position(arguments[0]).column;
         auto& column_right = block.get_by_position(arguments[1]).column;
         bool is_const_left = is_column_const(*column_left);
@@ -626,51 +555,103 @@ public:
     }
 
 private:
+    static Status execute_skip_nulls(Block& block, const ColumnNumbers& arguments, uint32_t result,
+                                     size_t input_rows_count) {
+        const auto& result_col = block.get_by_position(result);
+        if (input_rows_count == 0) {
+            block.replace_by_position(result, result_col.type->create_column());
+            return Status::OK();
+        }
+        // Collect the map state once for both loop selection and wrap_in_nullable.
+        const bool result_nullable = result_col.type->is_nullable();
+        NullableColumnInfos nullable_column_infos;
+        bool has_null = false;
+        if (result_nullable) {
+            nullable_column_infos.resize(block.columns());
+            for (auto arg : arguments) {
+                const auto& input = block.get_by_position(arg);
+                if (!input.type->is_nullable()) {
+                    continue;
+                }
+                auto& info = nullable_column_infos[arg];
+                info = input.get_nullable_column_info();
+                // An all-NULL operand makes every pair NULL, even (NULL, INT_MIN).
+                if (info.only_null) {
+                    block.replace_by_position(result, result_col.type->create_column_const(
+                                                              input_rows_count, Field()));
+                    return Status::OK();
+                }
+                has_null |= info.has_null;
+            }
+        }
+
+        const auto left_view =
+                ColumnView<Impl::type>::create(block.get_by_position(arguments[0]).column);
+        const auto right_view =
+                ColumnView<Impl::type>::create(block.get_by_position(arguments[1]).column);
+
+        auto res_column = column_type::create(input_rows_count);
+        auto& res_data = res_column->get_data();
+
+        // Nullable columns with all-zero maps need no per-row NULL checks.
+        if (!has_null) {
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                res_data[i] = Impl::apply(left_view.value_at(i), right_view.value_at(i));
+            }
+        } else {
+            for (size_t i = 0; i < input_rows_count; ++i) {
+                // Skip masked pairs before calling libm or checking gcd/lcm overflow.
+                if (left_view.is_null_at(i) || right_view.is_null_at(i)) {
+                    res_data[i] = cpp_type {};
+                    continue;
+                }
+                res_data[i] = Impl::apply(left_view.value_at(i), right_view.value_at(i));
+            }
+        }
+
+        if (result_nullable) {
+            block.replace_by_position(
+                    result, wrap_in_nullable(ColumnPtr(std::move(res_column)), block, arguments,
+                                             nullable_column_infos, input_rows_count));
+        } else {
+            block.replace_by_position(result, std::move(res_column));
+        }
+        return Status::OK();
+    }
+
     ColumnPtr vector_constant(ColumnPtr column_left, ColumnPtr column_right) const {
         const auto* column_right_ptr = assert_cast<const ColumnConst*>(column_right.get());
         const auto* column_left_ptr = assert_cast<const column_type*>(column_left.get());
         auto column_result = column_type::create(column_left->size());
 
-        if constexpr (Impl::is_nullable) {
-            auto null_map = ColumnUInt8::create(column_left->size(), 0);
-            auto& a = column_left_ptr->get_data();
-            auto& c = column_result->get_data();
-            auto& n = null_map->get_data();
-            size_t size = a.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(a[i], column_right_ptr->template get_value<Impl::type>(), n[i]);
-            }
-            return ColumnNullable::create(std::move(column_result), std::move(null_map));
-        } else {
-            auto& a = column_left_ptr->get_data();
-            auto& c = column_result->get_data();
-            size_t size = a.size();
-            if constexpr (std::is_same_v<Impl, PowImpl>) {
-                if (column_right_ptr->template get_value<Impl::type>() == 2.0 &&
-                    std::fegetround() == FE_TONEAREST) {
-                    // Integer bases up to 2^26 have exact binary64 squares (at most 2^52).
-                    // Other bases can differ by one ULP between multiplication and libm.
-                    // Stop checking at the first unsafe value rather than checking the whole block.
-                    const auto exact_end = std::ranges::find_if_not(a, [](double value) {
-                        return std::abs(value) <= 0x1p26 && value == std::trunc(value);
-                    });
-                    const auto exact_rows = static_cast<size_t>(exact_end - a.begin());
-                    for (size_t i = 0; i < exact_rows; ++i) {
-                        c[i] = a[i] * a[i];
-                    }
-                    // Keep the remaining rows on libm, not compiler-folded pow(x, 2).
-                    volatile double exponent = 2.0;
-                    for (size_t i = exact_rows; i < size; ++i) {
-                        c[i] = Impl::apply(a[i], exponent);
-                    }
-                    return column_result;
+        auto& a = column_left_ptr->get_data();
+        auto& c = column_result->get_data();
+        size_t size = a.size();
+        if constexpr (std::is_same_v<Impl, PowImpl>) {
+            if (column_right_ptr->template get_value<Impl::type>() == 2.0 &&
+                std::fegetround() == FE_TONEAREST) {
+                // Integer bases up to 2^26 have exact binary64 squares (at most 2^52).
+                // Other bases can differ by one ULP between multiplication and libm.
+                // Stop checking at the first unsafe value rather than checking the whole block.
+                const auto exact_end = std::ranges::find_if_not(a, [](double value) {
+                    return std::abs(value) <= 0x1p26 && value == std::trunc(value);
+                });
+                const auto exact_rows = static_cast<size_t>(exact_end - a.begin());
+                for (size_t i = 0; i < exact_rows; ++i) {
+                    c[i] = a[i] * a[i];
                 }
+                // Keep the remaining rows on libm, not compiler-folded pow(x, 2).
+                volatile double exponent = 2.0;
+                for (size_t i = exact_rows; i < size; ++i) {
+                    c[i] = Impl::apply(a[i], exponent);
+                }
+                return column_result;
             }
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(a[i], column_right_ptr->template get_value<Impl::type>());
-            }
-            return column_result;
         }
+        for (size_t i = 0; i < size; ++i) {
+            c[i] = Impl::apply(a[i], column_right_ptr->template get_value<Impl::type>());
+        }
+        return column_result;
     }
 
     ColumnPtr constant_vector(ColumnPtr column_left, ColumnPtr column_right) const {
@@ -679,25 +660,13 @@ private:
         const auto* column_right_ptr = assert_cast<const column_type*>(column_right.get());
         auto column_result = column_type::create(column_right->size());
 
-        if constexpr (Impl::is_nullable) {
-            auto null_map = ColumnUInt8::create(column_right->size(), 0);
-            auto& b = column_right_ptr->get_data();
-            auto& c = column_result->get_data();
-            auto& n = null_map->get_data();
-            size_t size = b.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(column_left_ptr->template get_value<Impl::type>(), b[i], n[i]);
-            }
-            return ColumnNullable::create(std::move(column_result), std::move(null_map));
-        } else {
-            auto& b = column_right_ptr->get_data();
-            auto& c = column_result->get_data();
-            size_t size = b.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(column_left_ptr->template get_value<Impl::type>(), b[i]);
-            }
-            return column_result;
+        auto& b = column_right_ptr->get_data();
+        auto& c = column_result->get_data();
+        size_t size = b.size();
+        for (size_t i = 0; i < size; ++i) {
+            c[i] = Impl::apply(column_left_ptr->template get_value<Impl::type>(), b[i]);
         }
+        return column_result;
     }
 
     ColumnPtr vector_vector(ColumnPtr column_left, ColumnPtr column_right) const {
@@ -706,27 +675,65 @@ private:
 
         auto column_result = column_type::create(column_left->size());
 
-        if constexpr (Impl::is_nullable) {
-            auto null_map = ColumnUInt8::create(column_result->size(), 0);
-            auto& a = column_left_ptr->get_data();
-            auto& b = column_right_ptr->get_data();
-            auto& c = column_result->get_data();
-            auto& n = null_map->get_data();
-            size_t size = a.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(a[i], b[i], n[i]);
-            }
-            return ColumnNullable::create(std::move(column_result), std::move(null_map));
-        } else {
-            auto& a = column_left_ptr->get_data();
-            auto& b = column_right_ptr->get_data();
-            auto& c = column_result->get_data();
-            size_t size = a.size();
-            for (size_t i = 0; i < size; ++i) {
-                c[i] = Impl::apply(a[i], b[i]);
-            }
-            return column_result;
+        auto& a = column_left_ptr->get_data();
+        auto& b = column_right_ptr->get_data();
+        auto& c = column_result->get_data();
+        size_t size = a.size();
+        for (size_t i = 0; i < size; ++i) {
+            c[i] = Impl::apply(a[i], b[i]);
         }
+        return column_result;
+    }
+};
+
+class FunctionAtan : public FunctionMathBinary<Atan2Impl> {
+public:
+    static constexpr auto name = "atan";
+    static FunctionPtr create() { return std::make_shared<FunctionAtan>(); }
+
+    String get_name() const override { return name; }
+    bool is_variadic() const override { return true; }
+    size_t get_number_of_arguments() const override { return 0; }
+
+    Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
+                        uint32_t result, size_t input_rows_count) const override {
+        if (arguments.size() == 2) {
+            // atan(y, x) and atan2(y, x) have identical argument order and NULL semantics.
+            return FunctionMathBinary<Atan2Impl>::execute_impl(context, block, arguments, result,
+                                                               input_rows_count);
+        }
+        if (arguments.size() != 1) {
+            return Status::InvalidArgument("atan function expects 1 or 2 arguments, but got {}",
+                                           arguments.size());
+        }
+
+        const auto& input = block.get_by_position(arguments[0]);
+        const auto info = input.type->is_nullable() ? input.get_nullable_column_info()
+                                                    : NullableColumnInfo {};
+        if (info.only_null) {
+            block.replace_by_position(result,
+                                      block.get_by_position(result).type->create_column_const(
+                                              input_rows_count, Field()));
+            return Status::OK();
+        }
+
+        // The default constant wrapper unpacks a single constant argument.
+        const auto x = ColumnView<TYPE_DOUBLE>::create(input.column);
+        DCHECK(!x.is_const);
+        const auto* mask = info.has_null ? x.null_map->data() : nullptr;
+        auto res = ColumnFloat64::create(input_rows_count);
+        auto& out = res->get_data();
+        for (size_t i = 0; i < input_rows_count; ++i) {
+            out[i] = mask && mask[i] ? 0.0 : std::atan(x.data[i]);
+        }
+        if (info.is_nullable) {
+            block.replace_by_position(
+                    result,
+                    ColumnNullable::create(std::move(res), input.get_nullable_null_map_column()));
+        } else {
+            block.replace_by_position(result, std::move(res));
+        }
+        return Status::OK();
     }
 };
 
@@ -833,8 +840,10 @@ struct GcdImpl {
 
     static constexpr PrimitiveType type = A;
     static constexpr auto name = "gcd";
+    // Skip NULL rows directly: replacing NULL with 0 still invokes std::gcd(0, INT_MIN) (SIGABRT)
+    // when the non-NULL operand is INT_MIN.
+    static constexpr bool use_default_implementation_for_nulls = false;
     static constexpr bool need_replace_null_data_to_default = false;
-    static constexpr bool is_nullable = false;
 
     static DataTypes get_variadic_argument_types() {
         using datatype = typename PrimitiveTypeTraits<A>::DataType;
@@ -852,8 +861,10 @@ struct LcmImpl {
 
     static constexpr PrimitiveType type = A;
     static constexpr auto name = "lcm";
+    // Skip NULL rows directly: replacing NULL with 0 still invokes std::lcm(0, INT_MIN) (SIGABRT)
+    // when the non-NULL operand is INT_MIN.
+    static constexpr bool use_default_implementation_for_nulls = false;
     static constexpr bool need_replace_null_data_to_default = false;
-    static constexpr bool is_nullable = false;
 
     static DataTypes get_variadic_argument_types() {
         using datatype = typename PrimitiveTypeTraits<A>::DataType;
@@ -937,7 +948,7 @@ void register_function_math(SimpleFunctionFactory& factory) {
     factory.register_function<FunctionAsinh>();
     factory.register_function<FunctionAtan>();
     factory.register_function<FunctionAtanh>();
-    factory.register_function<FunctionMathBinary<LogImpl>>();
+    factory.register_function<FunctionMathLog<ImplLog>>();
     factory.register_function<FunctionMathBinary<PowImpl>>();
     factory.register_function<FunctionMathBinary<Atan2Impl>>();
     factory.register_function<FunctionCos>();

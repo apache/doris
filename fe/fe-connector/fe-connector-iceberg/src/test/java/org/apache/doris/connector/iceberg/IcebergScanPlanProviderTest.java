@@ -5002,6 +5002,24 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void partitionKeyListPreservesCommasInSourceNames() throws Exception {
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "left,right", Types.IntegerType.get()),
+                Types.NestedField.required(2, "left", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("left,right").build();
+        Table table = createTable("comma_key", schema, spec,
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "2"));
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "comma_key");
+        Assertions.assertFalse(provider.getPathPartitionKeys(null, handle).isPresent());
+        Map<String, String> props = provider.getScanNodeProperties(null, handle,
+                Collections.singletonList(new IcebergColumnHandle("left,right", 1)), Optional.empty());
+        Assertions.assertEquals("left,right", props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS));
+        Assertions.assertEquals("[\"left,right\"]", props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS + ".json"));
+    }
+
+    @Test
     public void pinnedMixedCasePartitionUsesOneNameAcrossAllCarriers() throws Exception {
         Schema schema = new Schema(
                 Types.NestedField.required(1, "id", Types.IntegerType.get()),

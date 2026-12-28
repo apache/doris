@@ -273,14 +273,27 @@ final class PaimonWriteSchema {
     static OrcFiles orcFiles(Map<String, String> tableOptions) {
         CoreOptions options = CoreOptions.fromMap(tableOptions);
         Map<Integer, String> formatPerLevel = options.fileFormatPerLevel();
+        // num-levels can be very large even when compaction is disabled. Inspect
+        // only in-range overrides and account for all inherited levels once.
+        int levels = options.numLevels();
+        int overrides = 0;
         boolean orc = false;
         boolean other = false;
-        for (int level = 0; level < options.numLevels(); level++) {
-            if (CoreOptions.FILE_FORMAT_ORC.equals(formatPerLevel.getOrDefault(level, options.formatType()))) {
+        for (Map.Entry<Integer, String> entry : formatPerLevel.entrySet()) {
+            if (entry.getKey() < 0 || entry.getKey() >= levels) {
+                continue;
+            }
+            overrides++;
+            if (CoreOptions.FILE_FORMAT_ORC.equals(entry.getValue())) {
                 orc = true;
             } else {
                 other = true;
             }
+        }
+        if (overrides < levels) {
+            boolean defaultOrc = CoreOptions.FILE_FORMAT_ORC.equals(options.formatType());
+            orc |= defaultOrc;
+            other |= !defaultOrc;
         }
         return !orc ? OrcFiles.NONE : other ? OrcFiles.SOME : OrcFiles.ALL;
     }

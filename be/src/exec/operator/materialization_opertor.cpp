@@ -231,6 +231,16 @@ void MaterializationSharedState::_update_topn_lazy_materialization_profile(
         }
         stats.rows_read += rows_read;
         stats.segments_read += segments_read;
+        // Sum worker times across RPCs. Concurrent backends can overlap, so these
+        // totals can exceed MaxRpcTime. Older backends omit both fields.
+        if (rpc_struct.response.has_rowid_fetch_queue_time_ns()) {
+            update_counter(profile, "RowIdFetchQueueTime", TUnit::TIME_NS,
+                           rpc_struct.response.rowid_fetch_queue_time_ns());
+        }
+        if (rpc_struct.response.has_rowid_fetch_execution_time_ns()) {
+            update_counter(profile, "RowIdFetchExecutionTime", TUnit::TIME_NS,
+                           rpc_struct.response.rowid_fetch_execution_time_ns());
+        }
         if (!rpc_struct.response.has_topn_lazy_materialization_file_cache_stats()) {
             continue;
         }

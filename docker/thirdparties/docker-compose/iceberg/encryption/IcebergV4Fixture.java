@@ -45,7 +45,7 @@ import org.apache.iceberg.types.Types;
 
 /** Real data and delete payloads for format v4 read compatibility with SDK 1.12. */
 public final class IcebergV4Fixture {
-    private static final String DB = "iceberg_v4_db";
+    static final String DB = "iceberg_v4_db";
     private static final String WAREHOUSE = "s3://iceberg-encryption/v4";
     private static final Schema SCHEMA = new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get()));
 
@@ -54,7 +54,7 @@ public final class IcebergV4Fixture {
         if (!catalog.namespaceExists(namespace)) {
             catalog.createNamespace(namespace, Map.of("location", "file:/tmp/" + DB));
         }
-        for (String name : new String[] {"fresh_v4", "relative_v4", "upgraded_v2", "upgraded_v3"}) {
+        for (String name : new String[] {"fresh_v4", "relative_v4", "upgraded_v2", "upgraded_v3", "upgraded_mixed"}) {
             TableIdentifier identifier = TableIdentifier.of(DB, name);
             catalog.dropTable(identifier, false);
             String location = WAREHOUSE + "/" + name;
@@ -71,22 +71,17 @@ public final class IcebergV4Fixture {
                     table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
                 }
                 table.updateProperties().set(TableProperties.FORMAT_VERSION, "4").commit();
-                table.newFastAppend().appendFile(writeData(table, "second", 9, 10, false)).commit();
+                boolean mixed = name.endsWith("mixed");
+                DataFile second = writeData(table, "second", 9, 10, mixed);
+                table.newFastAppend().appendFile(second).commit();
+                if (mixed) {
+                    // Legacy absolute paths still own the old deletes. Only the new relative file gets a DV.
+                    addVectors(table, second, null, true);
+                }
             } else {
                 DataFile second = writeData(table, "second", 101, 104, relative);
                 table.newFastAppend().appendFile(second).commit();
-                String dvPath = table.location() + "/data/deletes-" + UUID.randomUUID() + ".puffin";
-                BaseDVFileWriter writer = new BaseDVFileWriter(() -> table.io().newOutputFile(dvPath), path -> null);
-                try (BaseDVFileWriter closeable = writer) {
-                    closeable.delete(first.location(), 1, table.spec(), first.partition());
-                    closeable.delete(second.location(), 0, table.spec(), second.partition());
-                }
-                RowDelta delta = table.newRowDelta();
-                for (DeleteFile file : writer.result().deleteFiles()) {
-                    delta.addDeletes(relative ? FileMetadata.deleteFileBuilder(table.spec()).copy(file)
-                            .withPath(file.location().substring(table.location().length() + 1)).build() : file);
-                }
-                delta.commit();
+                addVectors(table, first, second, relative);
             }
             if (((BaseTable) table).operations().current().formatVersion() != 4
                     || table.currentSnapshot().dataManifests(table.io()).stream()
@@ -94,6 +89,23 @@ public final class IcebergV4Fixture {
                 throw new IllegalStateException("Fixture must contain a real v4 Parquet manifest");
             }
         }
+    }
+
+    private static void addVectors(Table table, DataFile first, DataFile second, boolean relative) throws Exception {
+        String dvPath = table.location() + "/data/deletes-" + UUID.randomUUID() + ".puffin";
+        BaseDVFileWriter writer = new BaseDVFileWriter(() -> table.io().newOutputFile(dvPath), path -> null);
+        try (BaseDVFileWriter closeable = writer) {
+            closeable.delete(first.location(), 1, table.spec(), first.partition());
+            if (second != null) {
+                closeable.delete(second.location(), 0, table.spec(), second.partition());
+            }
+        }
+        RowDelta delta = table.newRowDelta();
+        for (DeleteFile file : writer.result().deleteFiles()) {
+            delta.addDeletes(relative ? FileMetadata.deleteFileBuilder(table.spec()).copy(file)
+                    .withPath(file.location().substring(table.location().length() + 1)).build() : file);
+        }
+        delta.commit();
     }
 
     private static DataFile writeData(Table table, String name, int first, int last, boolean relative)

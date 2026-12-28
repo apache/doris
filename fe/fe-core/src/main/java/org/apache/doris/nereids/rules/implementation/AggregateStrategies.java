@@ -255,6 +255,11 @@ public class AggregateStrategies implements ImplementationRuleFactory {
                     .thenApply(ctx -> {
                         LogicalAggregate<LogicalProject<LogicalFileScan>> agg = ctx.root;
                         LogicalProject<LogicalFileScan> project = agg.child();
+                        // Column pruning retains assertions even under COUNT(*). Synthetic rows
+                        // from a file aggregate cannot supply the values those expressions need.
+                        if (project.containsNoneMovableFunction()) {
+                            return agg;
+                        }
                         LogicalFileScan fileScan = project.child();
                         return storageLayerAggregate(agg, project, fileScan, ctx.cascadesContext);
                     })

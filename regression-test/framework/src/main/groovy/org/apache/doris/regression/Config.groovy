@@ -344,6 +344,22 @@ class Config {
     }
 
     static Config fromCommandLine(CommandLine cmd) {
+        Config config = parseCommandLine(cmd)
+        // mainly auth_xxx cases use defaultDb, these suites better not use defaultDb
+        config.createDefaultDb()
+
+        try {
+            config.fetchCloudMode()
+        } catch (Exception e) {
+            // docker suite no need external cluster.
+            // so can ignore error here.
+        }
+        config.excludeUnsupportedCase()
+        return config
+    }
+
+    // Configuration tests need the same merge and validation without opening JDBC connections.
+    static Config parseCommandLine(CommandLine cmd) {
         String confFilePath = cmd.getOptionValue(confFileOpt, "")
         File confFile = new File(confFilePath)
         Config config = new Config()
@@ -362,7 +378,15 @@ class Config {
             config = Config.fromConfigObject(configObj)
         }
         config.otherConfigs.putAll(cmd.getOptionProperties("conf"))
+        config.isSmokeTest = config.isSmokeTest || cmd.hasOption(isSmokeTestOpt)
+        config.feCloudHttpAddress = cmd.getOptionValue(feCloudHttpAddressOpt, config.feCloudHttpAddress)
+        String smokeAddress = config.feCloudHttpAddress
         fillDefaultConfig(config)
+        if (config.isSmokeTest) {
+            // Smoke tests require an explicit address, even when other profiles can use localhost.
+            checkCloudSmokeEnv(config.otherConfigs, smokeAddress)
+            config.otherConfigs.put("feCloudHttpAddress", smokeAddress)
+        }
 
         config.suitePath = FileUtils.getCanonicalPath(cmd.getOptionValue(pathOpt, config.suitePath))
         config.dataPath = FileUtils.getCanonicalPath(cmd.getOptionValue(dataOpt, config.dataPath))
@@ -463,7 +487,6 @@ class Config {
             throw new IllegalStateException("Can not parse stream load address: ${config.feHttpAddress}", t)
         }
 
-        config.feCloudHttpAddress = cmd.getOptionValue(feCloudHttpAddressOpt, config.feCloudHttpAddress)
         try {
             Inet4Address host = Inet4Address.getByName(config.feCloudHttpAddress.split(":")[0]) as Inet4Address
             int port = Integer.valueOf(config.feCloudHttpAddress.split(":")[1])
@@ -590,7 +613,6 @@ class Config {
         config.caseNamePrefix = cmd.getOptionValue(caseNamePrefixOpt, config.caseNamePrefix)
         config.validateBackupPrefix = cmd.getOptionValue(validateBackupPrefixOpt, config.validateBackupPrefix)
         config.dryRun = cmd.hasOption(dryRunOpt)
-        config.isSmokeTest = cmd.hasOption(isSmokeTestOpt)
 
         log.info("randomOrder is ${config.randomOrder}".toString())
         log.info("stopWhenFail is ${config.stopWhenFail}".toString())
@@ -609,16 +631,6 @@ class Config {
         log.info("s3Region is ${config.otherConfigs.get('s3Region')}".toString())
         log.info("s3Endpoint is ${config.otherConfigs.get('s3Endpoint')}".toString())
 
-        // mainly auth_xxx cases use defaultDb, these suites better not use defaultDb
-        config.createDefaultDb()
-
-        try {
-            config.fetchCloudMode()
-        } catch (Exception e) {
-            // docker suite no need external cluster.
-            // so can ignore error here.
-        }
-        config.excludeUnsupportedCase()
         return config
     }
 
@@ -733,23 +745,13 @@ class Config {
             }
         }
 
-        // check smoke config
-        if (obj.isSmokeTest) {
-            config.isSmokeTest = true
-            String env = config.otherConfigs.getOrDefault("smokeEnv", "UNKNOWN")
-            log.info("Start to check $env config")
-            def c = config.otherConfigs
-            c.put("feCloudHttpAddress", obj.feCloudHttpAddress)
-            checkCloudSmokeEnv(c)
-        }
-
+        config.isSmokeTest = configToBoolean(obj.isSmokeTest) ?: false
         return config
     }
 
-    static void checkCloudSmokeEnv(Properties properties) {
+    static void checkCloudSmokeEnv(Properties properties, String feCloudHttpAddress) {
         // external stage obj info
         String s3Endpoint = properties.getOrDefault("s3Endpoint", "")
-        String feCloudHttpAddress = properties.getOrDefault("feCloudHttpAddress", "")
         String s3Region = properties.getOrDefault("s3Region", "")
         String s3BucketName = properties.getOrDefault("s3BucketName", "")
         String s3AK = properties.getOrDefault("ak", "")
@@ -771,6 +773,7 @@ class Config {
     }
 
     static void fillDefaultConfig(Config config) {
+        StorageConfig.normalizeCosEndpoint(config.otherConfigs)
         String fixtureSource = StorageConfig.selectFixtureProvider(config.otherConfigs)
         if (fixtureSource != null) {
             config.s3Source = fixtureSource
@@ -802,6 +805,8 @@ class Config {
                 }
             }
         }
+
+        StorageConfig.normalizeAzureEndpoint(config.otherConfigs)
 
         if (config.caseNamePrefix == null) {
             config.caseNamePrefix = ""

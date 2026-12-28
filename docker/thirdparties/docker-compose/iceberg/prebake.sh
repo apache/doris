@@ -41,7 +41,7 @@ fetch_snapshot() {
 # Export and restore use the same pinned Postgres binaries for all physical checks.
 postgres_info() {
     local identity
-    identity=$(docker run --rm --network none --entrypoint sh "$ICEBERG_POSTGRES_IMAGE" -ec '
+    identity=$(docker_run_ephemeral --network none --entrypoint sh "$ICEBERG_POSTGRES_IMAGE" -ec '
         printf "%s:%s " "$(id -u postgres)" "$(id -g postgres)"
         postgres -V | cut -d" " -f3 | cut -d. -f1')
     read -r pg_owner pg_major <<<"$identity"
@@ -98,7 +98,7 @@ export_snapshot() {
     stop_services spark-iceberg
     stop_services rest
     stop_services postgres minio
-    docker run --rm --network none --entrypoint pg_controldata -e LC_ALL=C \
+    docker_run_ephemeral --network none --entrypoint pg_controldata -e LC_ALL=C \
         --mount "type=bind,source=$dir/data/input/pgdata,target=/pg,readonly" \
         "$ICEBERG_POSTGRES_IMAGE" /pg | grep -E '^Database cluster state: +shut down$'
     compose down --volumes --remove-orphans

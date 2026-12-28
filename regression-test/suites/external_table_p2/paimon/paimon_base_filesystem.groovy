@@ -52,13 +52,15 @@ suite("paimon_base_filesystem", "p2,external") {
         """
     }
 
-    // The two COS URI forms point at the same warehouse. Seed it through s3:// once.
-    for (String provider : ["oss", "obs", "cos"]) {
-        String writer = "paimon_fs_${provider}_writer_${runId}"
-        Map storage = providers[provider]
-        createCatalog(writer, storage)
-        try {
+    withPaimonFixtures { onCleanup ->
+        // The two COS URI forms point at the same warehouse. Seed it through s3:// once.
+        for (String provider : ["oss", "obs", "cos"]) {
+            String writer = "paimon_fs_${provider}_writer_${runId}"
+            Map storage = providers[provider]
+            createCatalog(writer, storage)
+            onCleanup "DROP CATALOG ${writer}"
             sql "CREATE DATABASE ${writer}.filesystem_db"
+            onCleanup "DROP DATABASE IF EXISTS ${writer}.filesystem_db"
             sql """
                 CREATE TABLE ${writer}.filesystem_db.all_table (
                     c1 TINYINT, c2 TINYINT, c3 SMALLINT, c4 SMALLINT,
@@ -68,6 +70,7 @@ suite("paimon_base_filesystem", "p2,external") {
                     c18 DATETIME(6)
                 ) ENGINE=paimon PROPERTIES ("bucket" = "-1")
             """
+            onCleanup "DROP TABLE IF EXISTS ${writer}.filesystem_db.all_table"
             // On older builds, ADD COLUMN permits VARBINARY in external tables.
             sql "ALTER TABLE ${writer}.filesystem_db.all_table ADD COLUMN c17 VARBINARY AFTER c16"
             sql """
@@ -81,16 +84,14 @@ suite("paimon_base_filesystem", "p2,external") {
                 (2, 3, 4, 5, 6, 7, 8, 9, 10.1, 11.1, 12.10, '2020-02-03',
                  'next', 'next', 'b', false, CAST('bbbb' AS VARBINARY), '2023-08-14 09:32:38.530')
             """
-        } finally {
-            sql "DROP CATALOG ${writer}"
         }
-    }
 
-    def readers = [:]
-    try {
+        def readers = [:]
+        onCleanup "SET force_jni_scanner=false"
         providers.each { provider, properties ->
             String reader = "paimon_fs_${provider}_reader_${runId}"
             createCatalog(reader, properties)
+            onCleanup "DROP CATALOG ${reader}"
             readers[provider] = reader
             def checkSnapshots = {
                 sql "SHOW DATABASES FROM ${reader}"
@@ -118,8 +119,5 @@ suite("paimon_base_filesystem", "p2,external") {
                 }
             }
         }
-    } finally {
-        sql "SET force_jni_scanner=false"
-        readers.values().each { reader -> sql "DROP CATALOG ${reader}" }
     }
 }

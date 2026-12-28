@@ -2866,7 +2866,26 @@ TEST(NativeTableReaderTest, PrepareSplitReplacesInitialConjunctSnapshot) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
+void check_refreshed_count_request(const FakeFileReaderState& state, FileFormat format,
+                                   RuntimeProfile& profile) {
+    EXPECT_EQ(state.scan_request_count, 2);
+    ASSERT_EQ(state.refresh_count, 1);
+    ASSERT_NE(state.pending_request, nullptr);
+    EXPECT_FALSE(state.pending_request->is_count_star_placeholder(LocalColumnId(0)));
+    EXPECT_EQ(state.pending_request->is_count_star_placeholder(LocalColumnId(1)),
+              format == FileFormat::AVRO);
+    EXPECT_EQ(state.pending_request->local_positions, state.last_request->local_positions);
+    EXPECT_EQ(native_reader_projection_ids(state.pending_request->predicate_columns),
+              std::vector<int32_t>({0}));
+    EXPECT_EQ(native_reader_projection_ids(state.pending_request->non_predicate_columns),
+              std::vector<int32_t>({1}));
+    ASSERT_EQ(state.pending_request->conjuncts.size(), 1);
+    EXPECT_TRUE(state.pending_request->conjuncts.front()->root()->is_rf_wrapper());
+    EXPECT_NE(profile.get_counter("RefreshConjunctsTime"), nullptr);
+    EXPECT_NE(profile.get_counter("FileReaderRefreshScanRequestTime"), nullptr);
+}
+
+void check_active_count_filter_refresh(FileFormat format) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     file_schema.push_back(make_file_column(1, "value", std::make_shared<DataTypeString>()));
@@ -2884,7 +2903,7 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
-                                    .format = FileFormat::PARQUET,
+                                    .format = format,
                                     .scan_params = nullptr,
                                     .io_ctx = nullptr,
                                     .runtime_state = &state,
@@ -2897,6 +2916,7 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
 
     SplitReadOptions split_options;
     split_options.current_range.__set_path("fake-table-reader-input");
+    split_options.current_split_format = format;
     split_options.all_runtime_filters_applied = false;
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
     Block block = build_table_block(projected_columns);
@@ -2921,22 +2941,15 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     ASSERT_TRUE(reader.refresh_conjuncts(std::move(refreshed), std::nullopt,
                                          /*all_runtime_filters_applied=*/true)
                         .ok());
-    EXPECT_EQ(fake_state->scan_request_count, 2);
-    ASSERT_EQ(fake_state->refresh_count, 1);
-    ASSERT_NE(fake_state->pending_request, nullptr);
-    EXPECT_FALSE(fake_state->pending_request->is_count_star_placeholder(LocalColumnId(0)));
-    EXPECT_TRUE(fake_state->pending_request->is_count_star_placeholder(LocalColumnId(1)));
-    EXPECT_EQ(fake_state->pending_request->local_positions,
-              fake_state->last_request->local_positions);
-    EXPECT_EQ(native_reader_projection_ids(fake_state->pending_request->predicate_columns),
-              std::vector<int32_t>({0}));
-    EXPECT_EQ(native_reader_projection_ids(fake_state->pending_request->non_predicate_columns),
-              std::vector<int32_t>({1}));
-    ASSERT_EQ(fake_state->pending_request->conjuncts.size(), 1);
-    EXPECT_TRUE(fake_state->pending_request->conjuncts.front()->root()->is_rf_wrapper());
-    EXPECT_NE(profile.get_counter("RefreshConjunctsTime"), nullptr);
-    EXPECT_NE(profile.get_counter("FileReaderRefreshScanRequestTime"), nullptr);
+    check_refreshed_count_request(*fake_state, format, profile);
     ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
+    for (auto format : {FileFormat::AVRO, FileFormat::PARQUET, FileFormat::ORC}) {
+        SCOPED_TRACE(static_cast<int>(format));
+        ASSERT_NO_FATAL_FAILURE(check_active_count_filter_refresh(format));
+    }
 }
 
 TEST(NativeTableReaderTest, RefreshKeepsActiveMappingProjectionSnapshot) {

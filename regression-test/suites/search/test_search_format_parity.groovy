@@ -24,18 +24,7 @@ suite("test_search_format_parity") {
         CREATE INVERTED INDEX ANALYZER IF NOT EXISTS ${analyzer}
         PROPERTIES ("tokenizer" = "standard", "token_filter" = "asciifolding, lowercase")
     """
-    // A new analyzer reaches the backends asynchronously.
-    boolean analyzerReady = false
-    for (int i = 0; i < 60 && !analyzerReady; i++) {
-        try {
-            sql """ select tokenize("probe", '"analyzer"="${analyzer}"') """
-            analyzerReady = true
-        } catch (Exception e) {
-            logger.info("analyzer ${analyzer} not ready yet: ${e.message}")
-            sleep(1000)
-        }
-    }
-    assertTrue(analyzerReady, "analyzer ${analyzer} did not reach the backends")
+    waitAnalyzerReady(analyzer)
 
     def formats = ["V2", "SNII"]
     def tables = [:]
