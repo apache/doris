@@ -36,8 +36,7 @@ suite("test_connectivity", "p2,external,hive,iceberg,external_docker,external_do
                     'test_connection' = 'true'
                 );
             """
-            exception "connectivity test failed"
-            exception "HMS"
+            exception "Hive HMS connectivity test failed"
         }
 
         // Test 1.2: Successful Hive HMS connectivity (S3 is not tested for Hive HMS without warehouse)
@@ -88,8 +87,7 @@ suite("test_connectivity", "p2,external,hive,iceberg,external_docker,external_do
                     'test_connection' = 'true'
                 );
             """
-            exception "connectivity test failed"
-            exception "HMS"
+            exception "Iceberg HMS connectivity test failed"
         }
 
         // Test 2.2: S3 storage connectivity failure (invalid S3 credentials)
@@ -110,8 +108,7 @@ suite("test_connectivity", "p2,external,hive,iceberg,external_docker,external_do
                     'test_connection' = 'true'
                 );
             """
-            exception "connectivity test failed"
-            exception "S3"
+            exception "S3 connectivity test failed"
         }
 
         // Test 2.3: Successful Iceberg HMS + S3 connectivity
@@ -149,8 +146,7 @@ suite("test_connectivity", "p2,external,hive,iceberg,external_docker,external_do
                     'test_connection' = 'true'
                 );
             """
-            exception "connectivity test failed"
-            exception "Iceberg REST"
+            exception "Iceberg REST connectivity test failed"
         }
 
         // Test 3.2: S3 storage connectivity failure (invalid S3 credentials)
@@ -171,8 +167,7 @@ suite("test_connectivity", "p2,external,hive,iceberg,external_docker,external_do
                     'test_connection' = 'true'
                 );
             """
-            exception "connectivity test failed"
-            exception "S3"
+            exception "S3 connectivity test failed"
         }
 
         // Test 3.3: Successful Iceberg REST + S3 connectivity
