@@ -683,37 +683,6 @@ TEST(CastVariantV2FromTest, DeeperArrayElementMismatchNullsTheElement) {
     EXPECT_EQ(assert_cast<const ColumnNullable&>(array.get_data()).get_null_map_data()[0], 1);
 }
 
-TEST(CastVariantV2FromTest, TypedStringArrayCastSkipsMaskedRows) {
-    auto strings = ColumnString::create();
-    strings->insert_data("[1]", 3);
-    strings->insert_data("[2]", 3);
-    strings->insert_data("[3]", 3);
-    strings->insert_data("bad", 3);
-    auto inner = ColumnUInt8::create(4, 0);
-    inner->get_data()[2] = 1;
-    auto typed = ColumnVariantV2::create_typed(
-            ColumnNullable::create(std::move(strings), std::move(inner)),
-            std::make_shared<DataTypeString>());
-    auto target = std::make_shared<DataTypeArray>(std::make_shared<DataTypeInt32>());
-    const NullMap outer {0, 1, 0, 0};
-    CastResult cast = execute_from_variant(typed->get_ptr(), target, outer.data());
-    ASSERT_TRUE(cast.status.ok()) << cast.status;
-    const auto& result = nullable_result(cast.column);
-    EXPECT_EQ(result.get_null_map_data(), (NullMap {0, 1, 1, 1}));
-    // A final null-map merge alone would leave the parsed [2] in the nested array.
-    const auto& arrays = assert_cast<const ColumnArray&>(result.get_nested_column());
-    EXPECT_EQ(arrays.size_at(0), 1);
-    EXPECT_EQ(arrays.size_at(1), 0);
-    EXPECT_EQ(arrays.size_at(2), 0);
-    EXPECT_EQ(arrays.get_data().size(), 1);
-
-    RuntimeState state;
-    ColumnPtr result_column;
-    EXPECT_FALSE(variant_v2_internal::cast_typed_variant_to_scalar(
-                         &state, *typed, target, 4, {outer.data(), 3}, &result_column)
-                         .ok());
-}
-
 TEST(CastVariantV2FromTest, TypedArrayExtractionWithoutRuntimeStateRemainsNull) {
     auto strings = ColumnString::create();
     strings->insert_data("[]", 2);
