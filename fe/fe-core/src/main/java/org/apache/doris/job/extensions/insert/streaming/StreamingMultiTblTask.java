@@ -32,7 +32,6 @@ import org.apache.doris.job.cdc.request.WriteRecordRequest;
 import org.apache.doris.job.cdc.split.BinlogSplit;
 import org.apache.doris.job.cdc.split.SnapshotSplit;
 import org.apache.doris.job.common.DataSourceType;
-import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.offset.SourceOffsetProvider;
 import org.apache.doris.job.offset.jdbc.JdbcOffset;
@@ -87,7 +86,7 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
     private volatile long runningBackendId;
     private Backend runningBackend;
     long lastScannedRows = -1;
-    long lastProgressMs = 0;
+    volatile long lastProgressMs = 0;
 
     public StreamingMultiTblTask(Long jobId,
             long taskId,
@@ -116,9 +115,8 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
             log.info("streaming multi task has been canceled, task id is {}", getTaskId());
             return;
         }
-        this.startTimeMs = System.currentTimeMillis();
-        this.lastProgressMs = this.startTimeMs;
-        this.status = TaskStatus.RUNNING;
+        this.lastProgressMs = System.currentTimeMillis();
+        this.startTimeMs = this.lastProgressMs;
         boolean snapshotPhase = offsetProvider.isSnapshotPhase();
         this.runningBackend = resolveBackend(snapshotPhase);
         this.runningBackendId = runningBackend.getId();
@@ -302,11 +300,10 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
      * Callback function for offset commit success.
      */
     public void successCallback(CommitOffsetRequest offsetRequest) throws JobException {
-        if (getIsCanceled().get()) {
+        // commitOffset holds the job lock. Publish success before a late dispatch error can release the reader.
+        if (!tryMarkSuccess()) {
             return;
         }
-        this.status = TaskStatus.SUCCESS;
-        this.finishTimeMs = System.currentTimeMillis();
         JdbcOffset runOffset = (JdbcOffset) this.runningOffset;
         if (!isCallable()) {
             return;
@@ -363,13 +360,6 @@ public class StreamingMultiTblTask extends AbstractStreamingTask {
         // Stop a possibly still-running reader now, so the PG slot frees before auto-resume re-acquires it.
         releaseRemoteReader();
         super.onFail(errMsg);
-    }
-
-    @Override
-    public void cancel(boolean needWaitCancelComplete) {
-        // No release here: drop/stop free via /api/close and manual pause via /api/releaseReader;
-        // releasing in cancel would orphan the reused engine.
-        super.cancel(needWaitCancelComplete);
     }
 
     @Override

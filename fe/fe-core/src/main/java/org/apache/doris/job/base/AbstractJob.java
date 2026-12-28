@@ -26,6 +26,7 @@ import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.LogBuilder;
 import org.apache.doris.common.util.LogKey;
 import org.apache.doris.common.util.TimeUtils;
+import org.apache.doris.job.common.FailureReason;
 import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.common.TaskStatus;
 import org.apache.doris.job.common.TaskType;
@@ -305,6 +306,10 @@ public abstract class AbstractJob<T extends AbstractTask, C> implements Job<T, C
      * any status can change to STOPPED.
      */
     public void updateJobStatus(JobStatus newJobStatus) throws JobException {
+        updateJobStatus(newJobStatus, null);
+    }
+
+    protected void updateJobStatus(JobStatus newJobStatus, FailureReason taskFailure) throws JobException {
         if (null == newJobStatus) {
             throw new IllegalArgumentException("jobStatus cannot be null");
         }
@@ -327,11 +332,15 @@ public abstract class AbstractJob<T extends AbstractTask, C> implements Job<T, C
             this.finishTimeMs = System.currentTimeMillis();
         }
         if (JobStatus.PAUSED.equals(newJobStatus) || JobStatus.STOPPED.equals(newJobStatus)) {
-            cancelAllTasks(JobStatus.STOPPED.equals(newJobStatus) ? false : true);
+            cancelAllTasks(newJobStatus == JobStatus.PAUSED, taskFailure);
         }
         jobStatus = newJobStatus;
     }
 
+    // Keep existing cancellation hooks for jobs that do not distinguish an error pause.
+    protected void cancelAllTasks(boolean needWaitCancelComplete, FailureReason taskFailure) throws JobException {
+        cancelAllTasks(needWaitCancelComplete);
+    }
 
     protected abstract void checkJobParamsInternal();
 

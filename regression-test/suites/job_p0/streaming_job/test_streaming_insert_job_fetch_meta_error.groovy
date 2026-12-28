@@ -66,11 +66,18 @@ suite("test_streaming_insert_job_fetch_meta_error", "nonConcurrent") {
             Awaitility.await().atMost(120, SECONDS)
                     .pollInterval(2, SECONDS).until(
                     {
-                        def jobRes = sql """ select Status, ErrorMsg from jobs("type"="insert") where Name = '${jobName}' and ExecuteType='STREAMING' """
+                        def jobRes = sql """select Status, ErrorMsg, FailedTaskCount, CanceledTaskCount
+                                from jobs("type"="insert") where Name = '${jobName}' and ExecuteType='STREAMING'"""
                         log.info("jobRes: " + jobRes)
-                        jobRes.size() == 1 && 'PAUSED'.equals(jobRes.get(0).get(0))
-                                && jobRes.get(0).get(1) != null
-                                && jobRes.get(0).get(1).toString().contains("simulated S3 auth error")
+                        if (jobRes.size() != 1 || jobRes[0][0] != 'PAUSED') {
+                            return false
+                        }
+                        def failedTasks = sql """select ErrorMsg from tasks("type"="insert")
+                                where JobName = '${jobName}' and Status = 'FAILED'"""
+                        def expectedError = "simulated S3 auth error"
+                        jobRes[0][1]?.contains(expectedError)
+                                && (jobRes[0][2] as long) >= 1 && (jobRes[0][3] as long) == 0
+                                && failedTasks.any { it[0]?.contains(expectedError) }
                     }
             )
         } catch (Exception ex) {

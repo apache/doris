@@ -22,8 +22,6 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.CustomThreadFactory;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.MasterDaemon;
-import org.apache.doris.job.common.FailureReason;
-import org.apache.doris.job.common.JobStatus;
 import org.apache.doris.job.exception.JobException;
 import org.apache.doris.job.extensions.insert.streaming.AbstractStreamingTask;
 import org.apache.doris.job.extensions.insert.streaming.StreamingInsertJob;
@@ -92,9 +90,10 @@ public class StreamingTaskScheduler extends MasterDaemon {
                             task.getTaskId(), task.getJobId(), e);
                     StreamingInsertJob job =
                             (StreamingInsertJob) Env.getCurrentEnv().getJobManager().getJob(task.getJobId());
-                    job.setFailureReason(new FailureReason(e.getMessage()));
                     try {
-                        job.updateJobStatus(JobStatus.PAUSED);
+                        if (job != null) {
+                            job.onStreamTaskFail(task, e.getMessage());
+                        }
                     } catch (JobException ex) {
                         log.warn("Failed to pause job {} after task {} scheduling failed",
                                 task.getJobId(), task.getTaskId(), ex);
