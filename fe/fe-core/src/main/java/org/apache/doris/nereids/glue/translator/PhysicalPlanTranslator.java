@@ -850,7 +850,8 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             // (mirrors the legacy MaxCompute / Hive branches below).
             pluginScanNode.setSelectedPartitions(fileScan.getSelectedPartitions());
             for (Slot slot : slots) {
-                List<List<String>> paths = context.getStatementContext().getConnectorReadPaths(slot.getExprId());
+                Map<List<String>, Boolean> paths = context.getStatementContext()
+                        .getConnectorReadPaths(slot.getExprId());
                 if (!paths.isEmpty()) {
                     String name = slot instanceof SlotReference ref
                             ? ref.getOriginalColumn().map(Column::getName).orElse(slot.getName()) : slot.getName();

@@ -292,6 +292,14 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertTrue(reader.canRead(split(false, false, Arrays.copyOf(runs, 256))));
         Assertions.assertFalse(reader.canRead(split(false, false, runs)));
         Assertions.assertTrue(reader.canRead(split(runs)));
+        long half = 32L * 1024 * 1024;
+        DataFileMeta first = keyedFile("first.parquet", 0, 0L, 32768, half);
+        Assertions.assertTrue(reader.canRead(split(false, false, first,
+                keyedFile("last.parquet", 0, 0L, 32768, half))));
+        Assertions.assertFalse(reader.canRead(split(false, false, first,
+                keyedFile("extra-row.parquet", 0, 0L, 32769, half))));
+        Assertions.assertFalse(reader.canRead(split(false, false, first,
+                keyedFile("extra-byte.parquet", 0, 0L, 32768, half + 1))));
         for (DataFileMeta file : List.of(keyedFile("large.parquet", 0, 0L, 65537, 1),
                 keyedFile("wide.parquet", 0, 0L, 1, 64L * 1024 * 1024 + 1))) {
             Assertions.assertFalse(reader.canRead(split(false, false, file)));

@@ -137,6 +137,21 @@ public class PaimonRustReaderCapabilitiesTest {
     }
 
     @Test
+    public void sequenceListsMustResolveTheSameFieldsInBothReaders() {
+        for (String names : List.of("v,", ",v", "v,,id", " v", "v\001", "v ", "v\u0085", "\u00a0v", "v\u3000")) {
+            Assertions.assertFalse(compatible(DataTypes.INT(), Map.of("sequence.field", names)));
+            for (String key : List.of("fields.v.sequence-group", "partial-update.remove-record-on-sequence-group")) {
+                Map<String, String> options = options("partial-update");
+                options.put(key, names);
+                Assertions.assertFalse(compatible(DataTypes.INT(), options));
+            }
+            Map<String, String> options = options("partial-update");
+            options.put("fields." + names + ".sequence-group", "v");
+            Assertions.assertFalse(compatible(DataTypes.INT(), options));
+        }
+    }
+
+    @Test
     public void deduplicateDoesNotInterpretAggregationOnlyOptions() {
         Map<String, String> options = options("deduplicate");
         options.put("fields.v.aggregate-function", "collect");

@@ -323,6 +323,7 @@ org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest$Builder#sortOrder
 org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest$Builder#tableName(java.lang.String):org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest$Builder
 org.apache.doris.connector.spi.handle.ConnectorColumnHandle#equals(java.lang.Object):boolean
 org.apache.doris.connector.spi.handle.ConnectorColumnHandle#hashCode():int
+org.apache.doris.connector.spi.handle.ConnectorColumnHandle#withLogicalReadPaths(java.util.Map):org.apache.doris.connector.spi.handle.ConnectorColumnHandle
 org.apache.doris.connector.spi.handle.ConnectorColumnHandle#withProjectedFieldIds(java.util.Set):org.apache.doris.connector.spi.handle.ConnectorColumnHandle
 org.apache.doris.connector.spi.handle.ConnectorTransaction#addCommitData(byte[]):void
 org.apache.doris.connector.spi.handle.ConnectorTransaction#applyWriteConstraint(org.apache.doris.connector.spi.pushdown.ConnectorPredicate):void

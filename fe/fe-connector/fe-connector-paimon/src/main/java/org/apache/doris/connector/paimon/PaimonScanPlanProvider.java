@@ -98,6 +98,7 @@ import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
 import org.apache.paimon.table.source.Split;
+import org.apache.paimon.table.source.Splits;
 import org.apache.paimon.table.source.TableScan;
 import org.apache.paimon.table.source.VectorSearchSplit;
 import org.apache.paimon.table.source.snapshot.SnapshotReader;
@@ -1185,7 +1186,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
         RowType scanReadType = new RowType(rowType.getFields().stream()
                 .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
-        Map<String, List<List<String>>> logicalPaths = logicalReadPaths(columns);
+        Map<String, Map<List<String>, Boolean>> logicalPaths = logicalReadPaths(columns);
+        // BinlogTable wraps each physical value in a synthetic array of change records.
+        int pathDepth = PAIMON_BINLOG_SYSTEM_TABLE.equalsIgnoreCase(paimonHandle.getSysTableName()) ? 2 : 1;
         Set<Integer> nestedIds = new HashSet<>();
         scanReadType.getFields().forEach(field -> field.type().collectFieldIds(nestedIds));
         boolean readsTimestamp = containsTimestampType(scanReadType);
@@ -1225,12 +1228,15 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             if (requiresMetadataColumns) {
                 validateMetadataColumnReader(true, false);
             }
+            // Check the files even for deferred index queries. Keep the original wrapper
+            // for execution so its index predicate and authorization cannot be lost.
+            if (!nestedIds.isEmpty() && Splits.underlying(split) instanceof DataSplit underlying
+                    && physicalSource.get() instanceof FileStoreTable schemaSource) {
+                checksFor.apply(legacyOrcSplitTable(schemaSource, underlying))
+                        .validateNestedProjection(underlying, logicalPaths, pathDepth);
+            }
             if (split instanceof IndexedSplit indexed) {
                 DataSplit data = indexed.dataSplit();
-                if (!nestedIds.isEmpty() && physicalSource.get() instanceof FileStoreTable schemaSource) {
-                    checksFor.apply(legacyOrcSplitTable(schemaSource, data))
-                            .validateNestedProjection(data, logicalPaths);
-                }
                 if (!audit && rustReaderSelector != null && rustReaderSelector.canRead(data)) {
                     // Serializing just the underlying files would discard the index's row selection.
                     ranges.add(buildRustScanRange(data, defaultFileFormat,
@@ -1300,7 +1306,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && physicalSource.get() instanceof FileStoreTable schemaSource) {
                 NativeCastChecks checks = checksFor.apply(legacyOrcSplitTable(schemaSource, dataSplit));
                 if (!nestedIds.isEmpty()) {
-                    checks.validateNestedProjection(dataSplit, logicalPaths);
+                    checks.validateNestedProjection(dataSplit, logicalPaths, pathDepth);
                 }
                 needsSdkCast = checkCasts && checks.requiresSdkCast(optRawFiles.get(), readsTimestamp);
             }
@@ -2765,7 +2771,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         List<DataField> fields = new ArrayList<>();
         for (int i = 0; i < scanType.getFieldCount(); i++) {
             if (readFieldIds.contains(scanType.getFields().get(i).id())) {
-                fields.add(branchType.getFields().get(i));
+                // Keep the query name for logical paths, but match files by the branch's own ID.
+                fields.add(branchType.getFields().get(i).newName(scanType.getFields().get(i).name()));
             }
         }
         return new RowType(fields);
@@ -2890,8 +2897,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }));
     }
 
-    private static Map<String, List<List<String>>> logicalReadPaths(List<ConnectorColumnHandle> columns) {
-        Map<String, List<List<String>>> paths = new HashMap<>();
+    private static Map<String, Map<List<String>, Boolean>> logicalReadPaths(
+            List<ConnectorColumnHandle> columns) {
+        Map<String, Map<List<String>, Boolean>> paths = new HashMap<>();
         for (ConnectorColumnHandle handle : columns) {
             if (handle instanceof PaimonColumnHandle column && !column.logicalReadPaths().isEmpty()) {
                 paths.put(column.getName().toLowerCase(Locale.ROOT), column.logicalReadPaths());
@@ -2900,31 +2908,56 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return paths;
     }
 
-    private static boolean missingPhysicalChild(DataType old, DataType current, List<String> path, int depth) {
-        // Physical reads can be wider than the SQL projection. An unused sibling may have
-        // lost every child, but a whole-column request must validate all its descendants.
-        String child = depth < path.size() ? path.get(depth) : null;
+    // FormatReaderMapping prunes a struct recursively. Sharing a container ID alone
+    // does not preserve its null bit or offsets if every physical leaf disappeared.
+    private static boolean hasPhysicalLeaf(DataType old, DataType current) {
         if (old instanceof RowType source && current instanceof RowType target) {
-            boolean shared = false;
             for (DataField field : target.getFields()) {
-                if (source.containsField(field.id())) {
-                    shared = true;
-                    if ((child == null || field.name().equalsIgnoreCase(child))
-                            && missingPhysicalChild(source.getField(field.id()).type(), field.type(),
-                                    path, depth + 1)) {
-                        return true;
-                    }
+                if (source.containsField(field.id())
+                        && hasPhysicalLeaf(source.getField(field.id()).type(), field.type())) {
+                    return true;
                 }
             }
-            return !shared;
+            return false;
         }
         if (old instanceof ArrayType source && current instanceof ArrayType target) {
-            return missingPhysicalChild(source.getElementType(), target.getElementType(), path, depth + 1);
+            return hasPhysicalLeaf(source.getElementType(), target.getElementType());
         }
         if (old instanceof MapType source && current instanceof MapType target) {
-            // Missing either physical side can erase the entire map, including its offsets.
-            return missingPhysicalChild(source.getKeyType(), target.getKeyType(), path, depth + 1)
-                    || missingPhysicalChild(source.getValueType(), target.getValueType(), path, depth + 1);
+            return hasPhysicalLeaf(source.getKeyType(), target.getKeyType())
+                    && hasPhysicalLeaf(source.getValueType(), target.getValueType());
+        }
+        return true;
+    }
+
+    static boolean missingPhysicalChild(DataType old, DataType current, List<String> path, int depth,
+            boolean needsValue) {
+        if (!hasPhysicalLeaf(old, current)) {
+            return true;
+        }
+        // A null test or length needs only the container. A whole value needs all its descendants.
+        String child = depth < path.size() ? path.get(depth) : null;
+        if (child == null && !needsValue) {
+            return false;
+        }
+        if (old instanceof RowType source && current instanceof RowType target) {
+            for (DataField field : target.getFields()) {
+                if ((child == null || field.name().equalsIgnoreCase(child)) && source.containsField(field.id())
+                        && missingPhysicalChild(source.getField(field.id()).type(), field.type(),
+                                path, depth + 1, needsValue)) {
+                    return true;
+                }
+            }
+        } else if (old instanceof ArrayType source && current instanceof ArrayType target) {
+            return missingPhysicalChild(source.getElementType(), target.getElementType(), path, depth + 1, needsValue);
+        } else if (old instanceof MapType source && current instanceof MapType target) {
+            // Element access (*) consumes keys for lookup and follows the remaining path on values.
+            boolean lookup = "*".equals(child);
+            return ((child == null || lookup || "KEYS".equals(child))
+                    && missingPhysicalChild(source.getKeyType(), target.getKeyType(), path,
+                            lookup ? path.size() : depth + 1, lookup || needsValue))
+                    || ((child == null || lookup || "VALUES".equals(child))
+                    && missingPhysicalChild(source.getValueType(), target.getValueType(), path, depth + 1, needsValue));
         }
         return false;
     }
@@ -2952,7 +2985,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     .map(DataField::id).collect(Collectors.toSet()));
         }
 
-        void validateNestedProjection(DataSplit split, Map<String, List<List<String>>> logicalPaths) {
+        void validateNestedProjection(DataSplit split,
+                Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
             // These tables already read a hidden physical child to anchor the parent.
             if (branch.coreOptions().dataEvolutionNestedFieldEnabled()) {
                 return;
@@ -2969,10 +3003,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     if (!old.containsField(field.id()) || !field.type().is(DataTypeFamily.CONSTRUCTED)) {
                         continue;
                     }
-                    List<List<String>> paths = logicalPaths.getOrDefault(
-                            field.name().toLowerCase(Locale.ROOT), List.of(List.of()));
-                    for (List<String> path : paths) {
-                        if (missingPhysicalChild(old.getField(field.id()).type(), field.type(), path, 1)) {
+                    Map<List<String>, Boolean> paths = logicalPaths.getOrDefault(
+                            field.name().toLowerCase(Locale.ROOT), Map.of(List.of(), true));
+                    for (Map.Entry<List<String>, Boolean> path : paths.entrySet()) {
+                        if (missingPhysicalChild(old.getField(field.id()).type(), field.type(),
+                                path.getKey(), pathDepth, path.getValue())) {
                             throw new DorisConnectorException("Cannot read Paimon column " + field.name()
                                     + " because a nested struct has no common child with file schema " + id);
                         }
@@ -3943,7 +3978,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final long generation;
         private final List<String> columnNames;
         private final List<Boolean> nestedProjections;
-        private final Map<String, List<List<String>>> logicalPaths;
+        private final Map<String, Map<List<String>, Boolean>> logicalPaths;
         private final boolean rustBackendCapable;
         private final Optional<ConnectorExpression> filter;
         private final long limit;

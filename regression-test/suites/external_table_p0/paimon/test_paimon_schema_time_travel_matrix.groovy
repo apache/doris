@@ -595,8 +595,16 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         [true, false].each { prune ->
             sql "set enable_prune_nested_column=${prune}"
             checkPaimonReaders { check ->
+                check("""select struct_element(u.payload,'keep') from
+                        (select payload from sibling_history union all select payload from sibling_history) u
+                        order by 1""", [[7],[7],[8],[8]])
+                test {
+                    sql 'select payload[1].detail is null from sibling_history$binlog'
+                    exception "no common child"
+                }
                 ['sibling_history', 'sibling_history$audit_log'].each { source ->
                     check("select payload.keep from ${source} order by id", [[7],[8]])
+                    check("select if(payload is null,1,0) from ${source} order by id", [[0],[0]])
                     test {
                         sql "select payload.detail from ${source}"
                         exception "no common child"

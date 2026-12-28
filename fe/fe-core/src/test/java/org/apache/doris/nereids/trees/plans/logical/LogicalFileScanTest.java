@@ -38,12 +38,14 @@ import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.RelationId;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.types.FloatType;
@@ -71,9 +73,10 @@ public class LogicalFileScanTest {
     public void testConnectorLogicalPathsSurvivePhysicalProjectionSettings() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
-        SlotReference payload = new SlotReference("payload", new StructType(List.of(
-                new StructField("keep", IntegerType.INSTANCE, true, ""),
-                new StructField("detail", IntegerType.INSTANCE, true, ""))));
+        StructType type = new StructType(List.of(new StructField("keep", IntegerType.INSTANCE, true, ""),
+                new StructField("detail", IntegerType.INSTANCE, true, "")));
+        SlotReference payload = new SlotReference("payload", type, true)
+                .withColumn(new Column("payload", type.toCatalogDataType(), true));
         LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, List.of("db"), List.of(),
                 Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty())
                 .withCachedOutput(List.of(payload));
@@ -87,10 +90,48 @@ public class LogicalFileScanTest {
         for (boolean prune : List.of(false, true)) {
             context.getSessionVariable().enablePruneNestedColumns = prune;
             new NestedColumnPruning().rewriteRoot(project, job);
-            Assertions.assertEquals(List.of(List.of("payload", "keep")),
+            Assertions.assertEquals(ImmutableMap.of(List.of("payload", "keep"), true),
+                    statement.getConnectorReadPaths(payload.getExprId()));
+            statement.resetConnectorStatementScope();
+            LogicalProject<?> nullTest = new LogicalProject<>(List.of(new Alias(new IsNull(payload))), scan);
+            new NestedColumnPruning().rewriteRoot(nullTest, job);
+            Assertions.assertEquals(ImmutableMap.of(List.of("payload"), false),
                     statement.getConnectorReadPaths(payload.getExprId()));
             statement.resetConnectorStatementScope();
             Assertions.assertTrue(statement.getConnectorReadPaths(payload.getExprId()).isEmpty());
+        }
+    }
+
+    @Test
+    public void unionAllForwardsLogicalPathsWithoutPruningItsChildren() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
+        StructType type = new StructType(List.of(new StructField("keep", IntegerType.INSTANCE, true, ""),
+                new StructField("detail", IntegerType.INSTANCE, true, "")));
+        SlotReference left = new SlotReference("payload", type);
+        SlotReference right = new SlotReference("other", type);
+        SlotReference output = new SlotReference("payload", type);
+        LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, List.of("db"), List.of(),
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().enablePruneNestedColumns = false;
+        StatementContext statement = new StatementContext(context, null);
+        statement.setHasNestedColumns(true);
+        JobContext job = Mockito.mock(JobContext.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(job.getCascadesContext().getStatementContext()).thenReturn(statement);
+        for (Qualifier qualifier : List.of(Qualifier.ALL, Qualifier.DISTINCT)) {
+            LogicalUnion union = new LogicalUnion(qualifier, List.of(output), List.of(List.of(left), List.of(right)),
+                    List.of(), false,
+                    List.of(scan.withCachedOutput(List.of(left)), scan.withCachedOutput(List.of(right))));
+            LogicalProject<?> project = new LogicalProject<>(
+                    List.of(new Alias(new ElementAt(output, new StringLiteral("keep")))), union);
+            Assertions.assertSame(project, new NestedColumnPruning().rewriteRoot(project, job));
+            for (SlotReference input : List.of(left, right)) {
+                Assertions.assertEquals(qualifier == Qualifier.ALL
+                                ? ImmutableMap.of(List.of("payload", "keep"), true) : ImmutableMap.of(),
+                        statement.getConnectorReadPaths(input.getExprId()));
+            }
+            statement.resetConnectorStatementScope();
         }
     }
 

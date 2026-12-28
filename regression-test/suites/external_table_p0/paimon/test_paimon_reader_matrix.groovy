@@ -274,7 +274,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                         struct_element(v[1],'y') from agg_${fn}""",
                         [[1,1,fn == "nested_update" ? null : 10,30]], ["jni"], ["jni"])
             }
-            check("select id,a,b from reinsert order by id", [[1,11,13],[2,21,23]], ["jni"], ["rust"])
+            check("select id,a,b from reinsert order by id", [[1,11,13],[2,21,23]], ["jni"], ["jni"])
             check("select id from reinsert for version as of 2", [[2]])
             check("select id from reinsert where a=11 and b=13", [[1]])
             check("select id from reinsert where b in (12,22)", [])

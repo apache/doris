@@ -42,6 +42,7 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
@@ -74,6 +75,13 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
     private Multimap<Integer, CollectAccessPathResult> allSlotToAccessPaths = LinkedHashMultimap.create();
     private Map<Slot, List<CollectAccessPathResult>> scanSlotToAccessPaths = new LinkedHashMap<>();
     private boolean skipMetaPath;
+    private boolean logicalOnly;
+
+    // Validation must see metadata-only accesses before physical pruning normalizes them.
+    Map<Slot, List<CollectAccessPathResult>> collectLogicalPaths(Plan root, StatementContext context) {
+        logicalOnly = true;
+        return collect(root, context);
+    }
 
     public void setSkipMetaPath(boolean skipMetaPath) {
         this.skipMetaPath = skipMetaPath;
@@ -359,17 +367,20 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     @Override
     public Void visitLogicalUnion(LogicalUnion union, StatementContext context) {
-        // now we will not prune complex type through union, because we can not prune the complex type's literal,
-        // for example, we can not prune the literal now: array(map(1, named_struct('a', 100, 'b', 100))),
-        // so we can not prune this sql:
-        // select element_at(map_values(s[0]), 'a')
-        // from (
-        //     select s from tbl
-        //     union all
-        //     select array(map(1, named_struct('a', 100, 'b', 100)))
-        // ) tbl;
-        //
-        // so we will not propagate access paths through the union
+        // UNION ALL forwards values positionally. DISTINCT consumes entire values for equality.
+        // Keep these paths out of physical pruning, which must also handle complex literals.
+        if (logicalOnly && union.getQualifier() == Qualifier.ALL) {
+            List<Slot> output = union.getOutput();
+            for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
+                for (int i = 0; i < inputs.size(); i++) {
+                    Slot input = inputs.get(i);
+                    if (input.getDataType() instanceof NestedColumnPrunable) {
+                        allSlotToAccessPaths.putAll(input.getExprId().asInt(),
+                                List.copyOf(allSlotToAccessPaths.get(output.get(i).getExprId().asInt())));
+                    }
+                }
+            }
+        }
         for (Plan child : union.children()) {
             child.accept(this, context);
         }
@@ -431,7 +442,8 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(slot.getExprId().asInt());
             if (!accessPaths.isEmpty()) {
                 scanSlotToAccessPaths.put(
-                        slot, normalizeDataSkippingOnlyAccessPaths(accessPaths));
+                        slot, logicalOnly ? List.copyOf(accessPaths)
+                                : normalizeDataSkippingOnlyAccessPaths(accessPaths));
             }
         }
         return null;

@@ -96,7 +96,22 @@ public class NestedColumnPruning implements CustomRewriter {
             boolean validatePaths = statementContext.hasNestedColumns() && plan.anyMatch(
                     node -> node instanceof LogicalFileScan
                             && ((LogicalFileScan) node).getTable() instanceof PluginDrivenExternalTable);
-            if ((!sessionVariable.enablePruneNestedColumns && !validatePaths)
+            if (validatePaths) {
+                new AccessPathPlanCollector().collectLogicalPaths(plan, statementContext).forEach((slot, accesses) -> {
+                    if (slot.getDataType() instanceof NestedColumnPrunable) {
+                        Map<List<String>, Boolean> paths = Maps.newHashMap();
+                        for (CollectAccessPathResult access : accesses) {
+                            boolean data = access.getType() != ColumnAccessPathType.META;
+                            List<String> path = access.getPath();
+                            // Strip the synthetic NULL/OFFSET only. A real field can have the same name.
+                            int end = data ? path.size() : path.size() - 1;
+                            paths.merge(List.copyOf(path.subList(0, end)), data, Boolean::logicalOr);
+                        }
+                        statementContext.setConnectorReadPaths(slot.getExprId(), Map.copyOf(paths));
+                    }
+                });
+            }
+            if (!sessionVariable.enablePruneNestedColumns
                     || (!statementContext.hasNestedColumns()
                         && !containsVariant(plan)
                         && !containsStringLength(plan)
@@ -110,17 +125,6 @@ public class NestedColumnPruning implements CustomRewriter {
             collector.setSkipMetaPath(
                     jobContext.getCascadesContext().isMaterializedViewRewritePlanFragment());
             Map<Slot, List<CollectAccessPathResult>> slotToAccessPaths = collector.collect(plan, statementContext);
-            if (validatePaths) {
-                slotToAccessPaths.forEach((slot, accesses) -> {
-                    if (slot.getDataType() instanceof NestedColumnPrunable) {
-                        statementContext.setConnectorReadPaths(slot.getExprId(), accesses.stream()
-                                .map(access -> List.copyOf(access.getPath())).distinct().toList());
-                    }
-                });
-            }
-            if (!sessionVariable.enablePruneNestedColumns) {
-                return plan;
-            }
             Map<Integer, AccessPathInfo> slotToResult = pruneDataType(slotToAccessPaths);
 
             if (!slotToResult.isEmpty()) {

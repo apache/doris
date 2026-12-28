@@ -2106,31 +2106,75 @@ public class PaimonScanPlanProviderTest {
         List<String> detail = List.of("payload", "detail", "b");
         for (String force : List.of("true", "false")) {
             ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", force,
-                    "enable_paimon_rust_reader", "true"), new TestStatementScope());
+                    "enable_paimon_rust_reader", "true", "enable_external_scan_task_reuse", "true"),
+                    new TestStatementScope());
             // A successful read of one sibling cannot satisfy the next alias from the range cache.
             ConnectorScanRequest good = ConnectorScanRequest.builder(handle,
-                    List.of(root.withLogicalReadPaths(List.of(keep)))).build();
+                    List.of(root.withLogicalReadPaths(Map.of(keep, true)))).build();
             Assertions.assertFalse(provider.planScan(session, good).isEmpty());
-            for (ConnectorColumnHandle bad : List.of(root, root.withLogicalReadPaths(List.of(detail)),
-                    root.withLogicalReadPaths(List.of(keep, detail)))) {
+            ConnectorColumnHandle nullTest = root.withLogicalReadPaths(Map.of(List.of("payload"), false));
+            Assertions.assertFalse(provider.planScan(session,
+                    ConnectorScanRequest.builder(handle, List.of(nullTest)).build()).isEmpty());
+            for (ConnectorColumnHandle bad : List.of(root,
+                    root.withLogicalReadPaths(Map.of(List.of("payload", "detail"), false)),
+                    root.withLogicalReadPaths(Map.of(detail, true)),
+                    root.withLogicalReadPaths(Map.of(keep, true, detail, true)))) {
                 ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(bad)).build();
                 Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
                         () -> provider.planScan(session, request)).getMessage().contains("no common child"));
             }
+            PaimonTableHandle binlog = PaimonTableHandle.forSystemTable("db", "siblings", "binlog", true);
+            binlog.setPaimonTable(SystemTableLoader.load("binlog", (FileStoreTable) ops.table));
+            binlog.setSysBaseTable((FileStoreTable) ops.table);
+            binlog.setSystemTableSource(ops.table);
+            ConnectorColumnHandle wrapped = new PaimonColumnHandle("payload", 1)
+                    .withLogicalReadPaths(Map.of(List.of("payload", "*", "detail"), false));
+            ConnectorScanRequest request = ConnectorScanRequest.builder(binlog, List.of(wrapped)).build();
+            Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(session, request)).getMessage().contains("no common child"));
         }
     }
 
+    @Test
+    public void validateContainerShapeAndMapSidesIndependently() {
+        RowType oldDetail = DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT()));
+        RowType newDetail = DataTypes.ROW(DataTypes.FIELD(4, "b", DataTypes.INT()));
+        DataField keep = DataTypes.FIELD(1, "keep", DataTypes.INT());
+        RowType old = DataTypes.ROW(keep, DataTypes.FIELD(2, "detail", oldDetail));
+        RowType current = DataTypes.ROW(keep, DataTypes.FIELD(2, "detail", newDetail));
+        Assertions.assertFalse(PaimonScanPlanProvider.missingPhysicalChild(
+                DataTypes.ARRAY(old), DataTypes.ARRAY(current), List.of("events"), 1, false));
+        Assertions.assertTrue(PaimonScanPlanProvider.missingPhysicalChild(
+                DataTypes.ARRAY(old), DataTypes.ARRAY(current), List.of("events"), 1, true));
+        DataType source = DataTypes.MAP(DataTypes.STRING(), old);
+        DataType target = DataTypes.MAP(DataTypes.STRING(), current);
+        Assertions.assertFalse(PaimonScanPlanProvider.missingPhysicalChild(
+                source, target, List.of("m", "KEYS"), 1, true));
+        Assertions.assertTrue(PaimonScanPlanProvider.missingPhysicalChild(
+                source, target, List.of("m", "VALUES"), 1, true));
+        Assertions.assertFalse(PaimonScanPlanProvider.missingPhysicalChild(
+                source, target, List.of("m", "*", "keep"), 1, true));
+        // A shared intermediate ID cannot preserve offsets when no leaf survives.
+        Assertions.assertTrue(PaimonScanPlanProvider.missingPhysicalChild(
+                DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "detail", oldDetail))),
+                DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "detail", newDetail),
+                        DataTypes.FIELD(5, "extra", DataTypes.INT()))),
+                List.of("events", "*", "extra"), 1, true));
+    }
+
     @ParameterizedTest
-    @CsvSource({"parquet,false", "orc,false", "avro,false", "parquet,true", "orc,true", "avro,true"})
-    public void rejectMissingPhysicalChildrenOnlyWhenReferenced(String format, boolean anchored, @TempDir Path warehouse)
+    @CsvSource({"parquet,false,false", "orc,false,false", "avro,false,false", "parquet,true,false",
+            "orc,true,false", "avro,true,false", "parquet,true,true", "orc,true,true", "avro,true,true"})
+    public void rejectMissingPhysicalChildrenOnlyWhenReferenced(String format, boolean evolution,
+            boolean anchored, @TempDir Path warehouse)
             throws Exception {
         org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
         LocalFileIO io = LocalFileIO.create();
         FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
         manager.createTable(Schema.newBuilder().column("id", DataTypes.INT())
                 .column("events", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()))))
-                .option("row-tracking.enabled", String.valueOf(anchored))
-                .option("data-evolution.enabled", String.valueOf(anchored))
+                .option("row-tracking.enabled", String.valueOf(evolution))
+                .option("data-evolution.enabled", String.valueOf(evolution))
                 .option("data-evolution.nested-field.enabled", String.valueOf(anchored))
                 .option("file.format", format).option("bucket", "-1").build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
@@ -2150,13 +2194,17 @@ public class PaimonScanPlanProviderTest {
         ConnectorScanRequest scalar = ConnectorScanRequest.builder(handle, List.of(new PaimonColumnHandle("id", 0)))
                 .build();
         ConnectorScanRequest nested = ConnectorScanRequest.builder(handle,
-                List.of(new PaimonColumnHandle("events", 1))).build();
+                List.of(new PaimonColumnHandle("events", 1)))
+                .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
         for (String force : List.of("true", "false")) {
             ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", force,
-                    "enable_paimon_rust_reader", "true"));
+                    "enable_paimon_rust_reader", "true", "enable_file_scanner_v2", "true"));
             Assertions.assertFalse(provider.planScan(session, scalar).isEmpty());
             if (anchored) {
-                Assertions.assertFalse(provider.planScan(session, nested).isEmpty());
+                List<ConnectorScanRange> ranges = provider.planScan(session, nested);
+                Assertions.assertEquals(1, ranges.size());
+                Assertions.assertEquals(Boolean.parseBoolean(force) ? "PAIMON_JNI" : "PAIMON_RUST",
+                        ranges.get(0).getProperties().get("paimon.reader_type"));
                 continue;
             }
             DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
@@ -4916,6 +4964,48 @@ public class PaimonScanPlanProviderTest {
                 Assertions.assertTrue(ranges.stream().allMatch(range -> range.getPath().isPresent()),
                         "An added nullable LTZ column has no legacy timestamp bytes in historical files");
             }
+        }
+    }
+
+    @Test
+    public void fallbackMatchesLogicalPathsAcrossTopLevelRename(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier main = Identifier.create("db", "main");
+            Identifier other = Identifier.create("db", "other");
+            for (Identifier id : List.of(main, other)) {
+                catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
+                        .column("old_payload", DataTypes.ROW(DataTypes.FIELD(2, "keep", DataTypes.INT()),
+                                DataTypes.FIELD(3, "detail", DataTypes.ROW(DataTypes.FIELD(4, "a", DataTypes.INT())))))
+                        .partitionKeys("id").build(), false);
+            }
+            BatchWriteBuilder writer = catalog.getTable(other).newBatchWriteBuilder();
+            try (BatchTableWrite write = writer.newWrite(); BatchTableCommit commit = writer.newCommit()) {
+                write.write(GenericRow.of(1, GenericRow.of(7, GenericRow.of(11))));
+                commit.commit(write.prepareCommit());
+            }
+            for (Identifier id : List.of(main, other)) {
+                catalog.alterTable(id, SchemaChange.addColumn(
+                        new String[] {"old_payload", "detail", "b"}, DataTypes.INT(), null, null), false);
+                catalog.alterTable(id, SchemaChange.dropColumn(new String[] {"old_payload", "detail", "a"}), false);
+            }
+            catalog.alterTable(main, SchemaChange.renameColumn("old_payload", "payload"), false);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = new FallbackReadFileStoreTable((FileStoreTable) catalog.getTable(main),
+                    (FileStoreTable) catalog.getTable(other), true);
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "main", List.of("id"), List.of());
+            ConnectorColumnHandle keep = new PaimonColumnHandle("payload", 1)
+                    .withLogicalReadPaths(Map.of(List.of("payload", "keep"), true));
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")),
+                    ConnectorScanRequest.builder(handle, List.of(keep)).build());
+            List<Integer> values = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = ops.table.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> values.add(row.getRow(1, 2).getInt(0)));
+            }
+            Assertions.assertEquals(List.of(7), values);
         }
     }
 

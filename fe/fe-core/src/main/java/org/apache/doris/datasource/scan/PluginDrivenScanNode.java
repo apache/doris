@@ -231,9 +231,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     // The columns Top-N lazy materialization fetches after this scan; see setTopnLazyMaterializedColumns.
     private List<String> topnLazyMaterializedColumns = Collections.emptyList();
-    private final Map<String, List<List<String>>> logicalReadPaths = new HashMap<>();
+    private final Map<String, Map<List<String>, Boolean>> logicalReadPaths = new HashMap<>();
 
-    public void setLogicalReadPaths(String column, List<List<String>> paths) {
+    public void setLogicalReadPaths(String column, Map<List<String>, Boolean> paths) {
         logicalReadPaths.put(column, paths);
     }
 
@@ -3090,7 +3090,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 ConnectorColumnHandle ch = allHandles.get(name);
                 if (ch != null) {
                     ConnectorColumnHandle projected = withProjectedFieldIds(ch, slot);
-                    List<List<String>> paths = logicalReadPaths.get(name);
+                    Map<List<String>, Boolean> paths = logicalReadPaths.get(name);
                     selected.add(paths == null ? projected : projected.withLogicalReadPaths(paths));
                 } else if (requiresPinnedColumnHandle(slot.getColumn(), pinnedNames)) {
                     throw new UserException("Column '" + name + "' of table "

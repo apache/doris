@@ -100,7 +100,7 @@ public class ConnectorPluginSurfaceTest {
             version.load(in);
         }
         // Major 55 carries the target file size on connector rewrite groups.
-        Assertions.assertEquals("55.0", version.getProperty("api.version"));
+        Assertions.assertEquals("56.0", version.getProperty("api.version"));
     }
 
     @Test

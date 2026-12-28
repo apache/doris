@@ -468,7 +468,7 @@ public class StatementContext implements Closeable {
     private ConnectorTransaction rewriteSharedTransaction = null;
     // Logical consumers of a slot can be narrower than its storage projection. Keep them
     // statement-local and keyed by ExprId so self-joins do not share a column's paths.
-    private final Map<ExprId, List<List<String>>> connectorReadPaths = new HashMap<>();
+    private final Map<ExprId, Map<List<String>, Boolean>> connectorReadPaths = new HashMap<>();
     private boolean hasNestedColumns;
     private boolean queryStatsRecorded = false;
 
@@ -2670,12 +2670,12 @@ public class StatementContext implements Closeable {
         return this.rewriteSharedTransaction;
     }
 
-    public void setConnectorReadPaths(ExprId slot, List<List<String>> paths) {
+    public void setConnectorReadPaths(ExprId slot, Map<List<String>, Boolean> paths) {
         connectorReadPaths.put(slot, paths);
     }
 
-    public List<List<String>> getConnectorReadPaths(ExprId slot) {
-        return connectorReadPaths.getOrDefault(slot, Collections.emptyList());
+    public Map<List<String>, Boolean> getConnectorReadPaths(ExprId slot) {
+        return connectorReadPaths.getOrDefault(slot, Collections.emptyMap());
     }
 
     public boolean hasNestedColumns() {

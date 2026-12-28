@@ -1025,17 +1025,55 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void testPartialUpdateBeforeIsNotDelete() throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Map.of("merge-engine", "partial-update",
+                "partial-update.remove-record-on-delete", "true"));
+        for (int i = 1; i <= 4; i++) {
+            commit(table, GenericRow.of(1, i));
+        }
+        commit(table, GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 4));
+        assertRead(table, false, row -> row.getInt(1), List.of(4));
+    }
+
+    @Test
+    public void testOverwrittenInvalidTextDoesNotFailMerge() throws Exception {
+        FileStoreTable table = table(DataTypes.STRING(), Map.of());
+        commit(table, GenericRow.of(1, BinaryString.fromString("bad")));
+        commit(table, GenericRow.of(1, BinaryString.fromString("42")));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.INT(), true)));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(table, false, row -> row.getInt(1), List.of(42));
+    }
+
+    @Test
+    public void testSequenceNamesMustResolveExactly() throws Exception {
+        for (boolean partial : List.of(true, false)) {
+            String name = partial ? " seq" : "\u00a0seq";
+            Map<String, String> options = partial
+                    ? Map.of("merge-engine", "partial-update", "fields." + name + ".sequence-group", "v")
+                    : Map.of("sequence.field", name);
+            FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("v", DataTypes.INT()).column(name, DataTypes.INT())
+                    .column("seq", DataTypes.INT()).primaryKey("id"), options);
+            for (int i = 1; i <= 5; i++) {
+                commit(table, GenericRow.of(1, 10 * i, i, 6 - i));
+            }
+            assertRead(table, false, row -> row.getInt(1), List.of(50));
+        }
+    }
+
+    @Test
     public void partialUpdateMatchesSdkAcrossDeleteAndReinsert() throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
                 .column("a", DataTypes.INT()).column("b", DataTypes.INT()).primaryKey("id"),
                 Map.of("merge-engine", "partial-update", "partial-update.remove-record-on-delete", "true"));
         commit(table, GenericRow.of(1, 11, 12), GenericRow.of(2, 21, 22));
         commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 11, 12), GenericRow.of(2, null, 23));
-        assertRead(table, true, row -> row.getInt(0), Collections.singletonList(2));
+        assertRead(table, false, row -> row.getInt(0), Collections.singletonList(2));
         // In an uncompacted partial-update merge, the delete hides the row but the next
         // non-null update to b still inherits a from the earlier value in the same merge.
         commit(table, GenericRow.of(1, null, 13));
-        assertRead(table, true, row -> Arrays.asList(row.getInt(0), row.getInt(1),
+        assertRead(table, false, row -> Arrays.asList(row.getInt(0), row.getInt(1),
                 row.getInt(2)), Arrays.asList(Arrays.asList(1, 11, 13), Arrays.asList(2, 21, 23)));
     }
 

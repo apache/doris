@@ -63,7 +63,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean deletionVectors;
     private final boolean requiresReduction;
     private final boolean snapshotOrdering;
-    private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
+    private final Map<FileRead, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
         this.table = table;
@@ -112,19 +112,22 @@ final class PaimonRustReaderCapabilities {
                 }
             }
             if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
-                    file.schemaId(), this::hasCompatibleFileSchema)) {
+                    new FileRead(file.schemaId(), merge), this::hasCompatibleFileSchema)) {
                 return false;
             }
         }
         return true;
     }
 
-    private boolean hasCompatibleFileSchema(long id) {
+    private record FileRead(long schemaId, boolean merge) {
+    }
+
+    private boolean hasCompatibleFileSchema(FileRead read) {
         try {
-            TableSchema fileSchema = table.schemaManager().schema(id);
+            TableSchema fileSchema = table.schemaManager().schema(read.schemaId());
             // Match historical types by ID: renames and added fields do not require value casts.
             return fileSchema != null && hasCompatibleSchemaVersion(fileSchema)
-                    && !hasIncompatibleEvolution(fileSchema.fields(), schema.fields());
+                    && !hasIncompatibleEvolution(fileSchema.fields(), schema.fields(), read.merge());
         } catch (RuntimeException e) {
             // Failure to establish compatibility must not opt a historical file into Rust.
             return false;
@@ -158,36 +161,44 @@ final class PaimonRustReaderCapabilities {
                         .anyMatch(PaimonRustReaderCapabilities::unsafeStringSource));
     }
 
-    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
+    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields,
+            boolean merge) {
         Map<Integer, DataType> oldTypes = new HashMap<>();
         for (DataField field : oldFields) {
             oldTypes.put(field.id(), field.type());
         }
         for (DataField field : newFields) {
             DataType oldType = oldTypes.get(field.id());
-            if (oldType != null && hasIncompatibleEvolution(oldType, field.type())) {
+            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), merge)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType) {
+    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType, boolean merge) {
         if (oldType.equalsIgnoreNullable(newType)) {
             return false;
         }
         if (oldType instanceof RowType && newType instanceof RowType) {
-            return hasIncompatibleEvolution(((RowType) oldType).getFields(), ((RowType) newType).getFields());
+            return hasIncompatibleEvolution(((RowType) oldType).getFields(),
+                    ((RowType) newType).getFields(), merge);
         }
         if (oldType instanceof ArrayType && newType instanceof ArrayType) {
             return hasIncompatibleEvolution(((ArrayType) oldType).getElementType(),
-                    ((ArrayType) newType).getElementType());
+                    ((ArrayType) newType).getElementType(), merge);
         }
         if (oldType instanceof MapType && newType instanceof MapType) {
             MapType oldMap = (MapType) oldType;
             MapType newMap = (MapType) newType;
-            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType())
-                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType());
+            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), merge)
+                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), merge);
+        }
+        // Rust parses every input batch before merging. Java can discard an overwritten
+        // malformed value without ever parsing it, so the same query can succeed there.
+        if (merge && oldType.is(DataTypeFamily.CHARACTER_STRING)
+                && !newType.isAnyOf(DataTypeFamily.CHARACTER_STRING, DataTypeFamily.BINARY_STRING)) {
+            return true;
         }
         // Start with executable Java schema changes, then exclude the pinned Rust SDK's
         // missing casts and binary strings that Arrow would reject as invalid UTF-8.
@@ -212,9 +223,31 @@ final class PaimonRustReaderCapabilities {
         };
     }
 
+    // Java drops trailing empty items. Rust retains them and trims Unicode whitespace,
+    // which can silently resolve a different field. Partial updates use exact names in Java.
+    private static boolean compatibleNames(String names) {
+        if (names == null) {
+            return true;
+        }
+        for (String name : names.split(",", -1)) {
+            if (name.isEmpty() || whitespace(name.charAt(0))
+                    || whitespace(name.charAt(name.length() - 1))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static boolean whitespace(char c) {
+        return c <= ' ' || Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85;
+    }
+
     static boolean hasCompatibleAggregates(TableSchema schema) {
         Map<String, String> options = schema.options();
         CoreOptions.MergeEngine engine = new CoreOptions(options).mergeEngine();
+        if (!compatibleNames(options.get("sequence.field"))) {
+            return false;
+        }
         if (engine != CoreOptions.MergeEngine.AGGREGATE && engine != CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             return true;
         }
@@ -234,6 +267,12 @@ final class PaimonRustReaderCapabilities {
             sequenceFields.addAll(new CoreOptions(options).sequenceField());
         }
         if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+            // Removing records on DELETE also removes UPDATE_BEFORE in Rust, unlike Java.
+            // File delete counts cannot distinguish those two row kinds.
+            if (Boolean.parseBoolean(options.get("partial-update.remove-record-on-delete"))
+                    || !compatibleNames(options.get("partial-update.remove-record-on-sequence-group"))) {
+                return false;
+            }
             for (String key : options.keySet()) {
                 if (!key.startsWith("fields.")) {
                     continue;
@@ -244,9 +283,12 @@ final class PaimonRustReaderCapabilities {
                     return false;
                 }
                 if (key.endsWith(".sequence-group")) {
-                    for (String name : key.substring("fields.".length(),
-                            key.length() - ".sequence-group".length()).split(",")) {
-                        if (!sequenceFields.add(name.trim())) {
+                    String names = key.substring("fields.".length(), key.length() - ".sequence-group".length());
+                    if (!compatibleNames(names) || !compatibleNames(options.get(key))) {
+                        return false;
+                    }
+                    for (String name : names.split(",")) {
+                        if (!sequenceFields.add(name)) {
                             return false;
                         }
                     }

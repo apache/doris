@@ -204,7 +204,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             sql "ALTER TABLE ${name} MODIFY COLUMN v ${target} NULL"
             // The historical string is an epoch count in Java, not an Arrow calendar literal.
             check("select id,cast(v as string) from ${name} order by id",
-                    [[1,index == 0 ? "1970-02-12" : "1970-01-01 00:00:00.042"],[2,null]], true)
+                    [[1,index == 0 ? "1970-02-12" : "1970-01-01 00:00:00.042"],[2,null]], false)
         }
         ["INT", "BIGINT"].each { sourceType ->
             [0, 3, 6].each { precision ->
@@ -355,6 +355,19 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
 
         // Use Java to produce distinct writer sequences and keep every commit as a separate run.
         sql "set enable_paimon_rust_writer=false"
+        // A losing value must not be parsed before resolving the primary key.
+        createPk("overwritten_text", "v STRING", "")
+        sql "INSERT INTO overwritten_text VALUES (1,'bad')"
+        sql "INSERT INTO overwritten_text VALUES (1,'42')"
+        sql "ALTER TABLE overwritten_text MODIFY COLUMN v INT NULL"
+        check("select id,v from overwritten_text", [[1,42]], false)
+
+        createPk("partial_before", "v INT, rk STRING", ", 'merge-engine'='partial-update', "
+                + "'partial-update.remove-record-on-delete'='true', 'rowkind.field'='rk'")
+        (1..4).each { n -> sql "INSERT INTO partial_before VALUES (1,${n},'+I')" }
+        sql "INSERT INTO partial_before VALUES (1,4,'-U')"
+        check("select id,v from partial_before", [[1,4]], false)
+
         createPk("snapshot_ordered", "v INT", ", 'sequence.snapshot-ordering'='true'")
         sql """INSERT INTO snapshot_ordered SELECT CAST(number AS INT), 1 FROM numbers("number"="1024")"""
         sql "INSERT INTO snapshot_ordered VALUES (1023,2)"

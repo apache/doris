@@ -19,6 +19,7 @@ package org.apache.doris.connector.spi.handle;
 
 import java.io.Serializable;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 /**
@@ -38,10 +39,12 @@ public interface ConnectorColumnHandle extends Serializable {
     }
 
     /**
-     * Logical paths including the root name, for validation only. They include predicate
-     * accesses and do not authorize the connector to narrow a physical projection.
+     * Logical paths including the root name and predicate accesses, for validation only.
+     * True requires the value, false only the null flag or collection size. Array elements
+     * use "*", map sides use "KEYS" and "VALUES". An empty map means no information.
+     * These paths do not authorize narrowing the physical projection.
      */
-    default ConnectorColumnHandle withLogicalReadPaths(List<List<String>> paths) {
+    default ConnectorColumnHandle withLogicalReadPaths(Map<List<String>, Boolean> paths) {
         return this;
     }
 

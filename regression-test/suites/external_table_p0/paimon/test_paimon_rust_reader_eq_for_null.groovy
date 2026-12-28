@@ -423,9 +423,10 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         // Ignore-delete is safe for Rust when every file reports zero persisted deletes.
         assertTrue(profileTextOf(testQueries[9]).contains("PaimonRustReader"),
                 "deduplicate without persisted deletes must use Rust")
-        // Keep both partial-update files uncompacted to exercise Rust's delete handling.
-        assertTrue(profileTextOf(testQueries[10]).contains("PaimonRustReader"),
-                "partial-update.remove-record-on-delete must use Rust for this merge")
+        // File statistics do not distinguish DELETE from UPDATE_BEFORE. Java treats them differently.
+        def partialProfile = profileTextOf(testQueries[10], false)
+        assertTrue(partialProfile.contains("PaimonJniReadBatchCalls"))
+        assertFalse(partialProfile.contains("PaimonRustReader"))
         // Append-only files isolate nested reconciliation from primary-key merging.
         def rustNestedEvoProfile = profileTextOf(testQueries[11])
         assertTrue(rustNestedEvoProfile.contains("PaimonRustReader"),
