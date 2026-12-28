@@ -313,6 +313,10 @@ final class PaimonWriteSchema {
         return inputType;
     }
 
+    void checkTimestamps(InternalRow row) {
+        timestampGuard.check(row, defaultValueRow, rowKindGenerator);
+    }
+
     /** Expand one input row to the full Paimon table-schema layout. */
     GenericRow tableRow(InternalRow columnValues) {
         if (columnValues.getFieldCount() != tableFieldIndexes.length) {
@@ -333,7 +337,6 @@ final class PaimonWriteSchema {
             // from an omitted field and retains Paimon's writer-side semantics.
             row.setField(tableFieldIndexes[i], value);
         }
-        timestampGuard.check(row, defaultValueRow, rowKindGenerator);
         if (padsRow(row)) {
             padRow(row);
         }

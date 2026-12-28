@@ -37,6 +37,7 @@ import org.apache.paimon.data.InternalArray;
 import org.apache.paimon.data.InternalMap;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
+import org.apache.paimon.data.columnar.ColumnarArray;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
@@ -289,6 +290,84 @@ public class PaimonWriteSchemaTest {
         PaimonWriteSchema required = timestampSchema(timestampDefault(DataTypes.TIMESTAMP(9).notNull(), shifted),
                 new String[] {"id", "ts"}, OrcFiles.ALL);
         Assertions.assertTrue(tableRow(required, 1, null).isNullAt(1));
+    }
+
+    @Test
+    public void testTimestampValidationAfterGlobalIndexAssignment(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            for (String engine : Arrays.asList("deduplicate", "first-row")) {
+                Identifier id = Identifier.create("db", engine.replace('-', '_'));
+                catalog.createTable(id, Schema.newBuilder()
+                        .column("id", DataTypes.INT().notNull())
+                        .column("ts", DataTypes.TIMESTAMP(9))
+                        .column("op", DataTypes.STRING().notNull())
+                        .partitionKeys("op").primaryKey("id")
+                        .option("bucket", "-1").option("file.format", "orc")
+                        .option("merge-engine", engine).option("rowkind.field", "op")
+                        .option("ignore-delete", "true").build(), false);
+                FileStoreTable table = (FileStoreTable) catalog.getTable(id);
+                PaimonWriteSchema schema = PaimonWriteSchema.create(table.rowType(),
+                        new String[] {"id", "ts", "op"}, false, false, "op", table.primaryKeys(),
+                        table.partitionKeys(), OrcFiles.ALL, false, new PaimonTimestampWriteGuard(
+                                table.rowType(), true, RowKindFilter.of(table.coreOptions())));
+                Timestamp unsafe = Timestamp.fromLocalDateTime(new java.sql.Timestamp(-500).toLocalDateTime());
+                List<Integer> checked = new ArrayList<>();
+                try (GlobalIndexAssigner assigner = new GlobalIndexAssigner(table, 1 << 20)) {
+                    assigner.open(1, 0, (row, bucket) -> {
+                        schema.checkTimestamps(row);
+                        checked.add(row.getInt(0));
+                    });
+                    assigner.finishBootstrap();
+                    assigner.processInput(schema.tableRow(GenericRow.of(1, null, string("+I"))));
+                    if ("deduplicate".equals(engine)) {
+                        // The old partition restores +I even though the input operation is ignored.
+                        GenericRow move = schema.tableRow(GenericRow.of(1, unsafe, string("-D")));
+                        Assertions.assertThrows(IllegalArgumentException.class, () -> assigner.processInput(move));
+                    } else {
+                        // A FIRST_ROW move emits no row. Its timestamp must not fail the next valid insert.
+                        assigner.processInput(schema.tableRow(GenericRow.of(1, unsafe, string("+U"))));
+                        assigner.processInput(schema.tableRow(GenericRow.of(2, null, string("+I"))));
+                        Assertions.assertEquals(Arrays.asList(1, 2), checked);
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testTimestampGuardSkipsUnrelatedNestedData() {
+        // Inspecting even the null bitmap here would add a scan of the whole sibling array.
+        InternalArray samples = new ColumnarArray(i -> {
+            throw new AssertionError("Unrelated array element read");
+        }, 0, 100_000);
+        Timestamp valid = Timestamp.fromEpochMillis(0, 1);
+        InternalMap map = new InternalMap() {
+            @Override
+            public int size() {
+                return 1;
+            }
+
+            @Override
+            public InternalArray keyArray() {
+                return new GenericArray(new Object[] {valid});
+            }
+
+            @Override
+            public InternalArray valueArray() {
+                throw new AssertionError("Unrelated map values materialized");
+            }
+        };
+        DataType ts = DataTypes.TIMESTAMP(9);
+        RowType nested = RowType.of(ts, DataTypes.ARRAY(DataTypes.INT()), DataTypes.MAP(ts, DataTypes.INT()));
+        RowType type = RowType.of(DataTypes.ARRAY(nested));
+        PaimonTimestampWriteGuard guard = new PaimonTimestampWriteGuard(type, false, null);
+        GenericRow row = GenericRow.of(new GenericArray(new Object[] {null, GenericRow.of(valid, samples, map)}));
+        Assertions.assertDoesNotThrow(() -> guard.check(row, null, null));
+        Timestamp overflow = Timestamp.fromEpochMillis(Long.MAX_VALUE);
+        GenericRow bad = GenericRow.of(new GenericArray(new Object[] {GenericRow.of(overflow, samples, map)}));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> guard.check(bad, null, null));
     }
 
     @Test
@@ -1256,6 +1335,8 @@ public class PaimonWriteSchemaTest {
     }
 
     private static InternalRow tableRow(PaimonWriteSchema schema, Object... values) {
-        return schema.tableRow(GenericRow.of(values));
+        InternalRow row = schema.tableRow(GenericRow.of(values));
+        schema.checkTimestamps(row);
+        return row;
     }
 }

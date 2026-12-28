@@ -536,6 +536,7 @@ public class PaimonJniWriter extends JniWriter {
     }
 
     private void writeRow(InternalRow row) throws Exception {
+        writeSchema.checkTimestamps(row);
         if (!fullCompactionChangelog) {
             writer.write(row);
             return;
@@ -545,6 +546,9 @@ public class PaimonJniWriter extends JniWriter {
     }
 
     private void writeRow(InternalRow row, int bucket) throws Exception {
+        // Global index assignment can discard a move or restore the previous partition,
+        // changing even rowkind.field. Validate only what reaches the SDK.
+        writeSchema.checkTimestamps(row);
         if (!fullCompactionChangelog) {
             writer.write(row, bucket);
             return;

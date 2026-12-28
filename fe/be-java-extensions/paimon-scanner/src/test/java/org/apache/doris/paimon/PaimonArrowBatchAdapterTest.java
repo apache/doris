@@ -264,6 +264,12 @@ public class PaimonArrowBatchAdapterTest {
         }
     }
 
+    private static InternalRow checkedRow(PaimonWriteSchema schema, InternalRow input) {
+        InternalRow row = schema.tableRow(input);
+        schema.checkTimestamps(row);
+        return row;
+    }
+
     @Test
     public void testNarrowingAtSignedLowerBound() throws Exception {
         for (int precision : new int[] {7, 8}) {
@@ -283,12 +289,12 @@ public class PaimonArrowBatchAdapterTest {
                     root.setRowCount(4);
                     PaimonArrowBatchAdapter.Rows rows = adapter.rows(root);
                     PaimonWriteSchema schema = PaimonWriteSchema.create(input, new String[] {"ts"});
-                    Assertions.assertThrows(IllegalArgumentException.class, () -> schema.tableRow(rows.row(0)));
-                    Assertions.assertThrows(IllegalArgumentException.class, () -> schema.tableRow(rows.row(1)));
+                    Assertions.assertThrows(IllegalArgumentException.class, () -> checkedRow(schema, rows.row(0)));
+                    Assertions.assertThrows(IllegalArgumentException.class, () -> checkedRow(schema, rows.row(1)));
                     Assertions.assertEquals(224200,
-                            schema.tableRow(rows.row(2)).getTimestamp(0, precision).getNanoOfMillisecond());
+                            checkedRow(schema, rows.row(2)).getTimestamp(0, precision).getNanoOfMillisecond());
                     Assertions.assertEquals(775800,
-                            schema.tableRow(rows.row(3)).getTimestamp(0, precision).getNanoOfMillisecond());
+                            checkedRow(schema, rows.row(3)).getTimestamp(0, precision).getNanoOfMillisecond());
                 }
             }
         }
@@ -335,11 +341,11 @@ public class PaimonArrowBatchAdapterTest {
                     root.setRowCount(1);
                     InternalRow row = adapter.rows(root).row(0);
                     if (unsafe && writesOrc) {
-                        Assertions.assertThrows(IllegalArgumentException.class, () -> schema.tableRow(row));
+                        Assertions.assertThrows(IllegalArgumentException.class, () -> checkedRow(schema, row));
                         ((TimeStampVector) root.getVector(0)).setNull(0);
-                        Assertions.assertThrows(IllegalArgumentException.class, () -> schema.tableRow(row));
+                        Assertions.assertThrows(IllegalArgumentException.class, () -> checkedRow(schema, row));
                     } else {
-                        InternalRow checked = schema.tableRow(row);
+                        InternalRow checked = checkedRow(schema, row);
                         LocalDateTime expected = LocalDateTime.ofEpochSecond(Math.floorDiv(nanos, 1_000_000_000L),
                                 (int) Math.floorMod(nanos, 1_000_000_000L), ZoneOffset.UTC);
                         Assertions.assertEquals(expected, checked.getTimestamp(0, 9).toLocalDateTime());
@@ -382,7 +388,7 @@ public class PaimonArrowBatchAdapterTest {
                             ((TimeStampVector) nested.getChild("t")).setSafe(0, nanos);
                             nested.setIndexDefined(0);
                             root.setRowCount(1);
-                            write.write(writeSchema.tableRow(adapter.rows(root).row(0)));
+                            write.write(checkedRow(writeSchema, adapter.rows(root).row(0)));
                         }
                     }
                     commit.commit(write.prepareCommit());
