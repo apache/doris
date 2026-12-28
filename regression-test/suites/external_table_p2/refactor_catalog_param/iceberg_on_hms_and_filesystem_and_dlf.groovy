@@ -410,7 +410,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external,new_catalog_property
     /****************OSS*******************/
     String oss_ak = context.config.otherConfigs.get("ossAccessKey")
     String oss_sk = context.config.otherConfigs.get("ossSecretKey")
-    String oss_endpoint = context.config.otherConfigs.get("ossEndpoint")
+    String oss_endpoint = requireConf("ossEndpoint")
     String oss_bucket = context.config.otherConfigs.get("ossBucket")
     String oss_parent_path = "${oss_bucket}/refactor-test"
     String oss_bucket_endpoint_parent_path="${oss_bucket}.${oss_endpoint}/refactor-test"
@@ -484,8 +484,15 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external,new_catalog_property
     String hdfs_properties = """
                 "hadoop.username" = "doris"
     """
+    // Both HMS and filesystem catalogs must resolve the fixture principals without the host's default realm.
+    String kerberos_auth_to_local = '''
+                "hadoop.security.auth_to_local" = "RULE:[2:$1@$0](.*@LABS[.]TERADATA[.]COM)s/@.*//
+                                   RULE:[2:$1@$0](.*@OTHERLABS[.]TERADATA[.]COM)s/@.*//
+                                   RULE:[2:$1@$0](.*@OTHERREALM[.]COM)s/@.*//
+                                   DEFAULT",
+    '''
     // Both Kerberos property forms must match the DataNode SASL protection to allow writes.
-    String hdfs_kerberos_properties = """
+    String hdfs_kerberos_properties = kerberos_auth_to_local + """
                 "fs.defaultFS" = "hdfs://${externalEnvIp}:${kerberosHdfsPort}",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
@@ -497,7 +504,7 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external,new_catalog_property
                 "hadoop.kerberos.keytab" = "${keytabDir}/hive-presto-master.keytab"
     """
 
-    String hdfs_new_kerberos_properties = """
+    String hdfs_new_kerberos_properties = kerberos_auth_to_local + """
                 "fs.defaultFS" = "hdfs://${externalEnvIp}:${kerberosHdfsPort}",
                 "dfs.namenode.kerberos.principal" = "hdfs/hadoop-master@LABS.TERADATA.COM",
                 "dfs.client.use.datanode.hostname" = "true",
@@ -514,15 +521,11 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external,new_catalog_property
               'hive.metastore.uris' = 'thrift://${externalEnvIp}:${hive3HmsPort}',
     """
 
-    String hms_kerberos_old_prop = """
+    String hms_kerberos_old_prop = kerberos_auth_to_local + """
                 "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
                 "hadoop.security.authentication" = "kerberos",
                 "hadoop.kerberos.principal"="hive/presto-master.docker.cluster@LABS.TERADATA.COM",
                 "hadoop.kerberos.keytab" = "${keytabDir}/hive-presto-master.keytab",
-                "hadoop.security.auth_to_local" = "RULE:[2:\\\$1@\\\$0](.*@LABS.TERADATA.COM)s/@.*//
-                                   RULE:[2:\\\$1@\\\$0](.*@OTHERLABS.TERADATA.COM)s/@.*//
-                                   RULE:[2:\\\$1@\\\$0](.*@OTHERREALM.COM)s/@.*//
-                                   DEFAULT",
                 "hive.metastore.sasl.enabled " = "true",
                 "hive.metastore.kerberos.principal" = "hive/hadoop-master@LABS.TERADATA.COM",
      """
@@ -540,10 +543,6 @@ suite("iceberg_on_hms_and_filesystem_and_dlf", "p2,external,new_catalog_property
                 "hive.metastore.service.principal" = "hive/hadoop-master@LABS.TERADATA.COM",
                 "hive.metastore.sasl.enabled " = "true",
                 "hive.metastore.authentication.type"="kerberos",
-                "hadoop.security.auth_to_local" = "RULE:[2:\\\$1@\\\$0](.*@LABS.TERADATA.COM)s/@.*//
-                                   RULE:[2:\\\$1@\\\$0](.*@OTHERLABS.TERADATA.COM)s/@.*//
-                                   RULE:[2:\\\$1@\\\$0](.*@OTHERREALM.COM)s/@.*//
-                                   DEFAULT",
      """
     //**************** HMS START*******************/
 

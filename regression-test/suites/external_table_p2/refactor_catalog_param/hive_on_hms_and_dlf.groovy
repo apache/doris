@@ -349,7 +349,7 @@ suite("hive_on_hms_and_dlf", "p2,external,new_catalog_property") {
     /****************OSS*******************/
     String oss_ak = context.config.otherConfigs.get("ossAccessKey")
     String oss_sk = context.config.otherConfigs.get("ossSecretKey")
-    String oss_endpoint = context.config.otherConfigs.get("ossEndpoint")
+    String oss_endpoint = requireConf("ossEndpoint")
     String bucket = context.config.otherConfigs.get("ossBucket")
     String oss_parent_path = "${bucket}/refactor-test"
     String oss_bucket_endpoint_parent_path="${bucket}.${oss_endpoint}/refactor-test"
@@ -432,16 +432,14 @@ suite("hive_on_hms_and_dlf", "p2,external,new_catalog_property") {
                 "hdfs.authentication.kerberos.keytab" = "${keytabDir}/hive-presto-master.keytab"
     """
     
-    String dlf_access_key = context.config.otherConfigs.get("dlf_access_key")
-    String dlf_secret_key = context.config.otherConfigs.get("dlf_secret_key")
     /**************** DLF *******************/
-
-    String dlf_oss_properties = """
-               "oss.endpoint" = "${oss_endpoint}",
-               "oss.access_key" = "${dlf_access_key}",
-               "oss.secret_key" = "${dlf_secret_key}",
-    """
-
+    String dlf_warehouse = requireConf("dlfWarehouse").replaceFirst('/+$', '')
+    String dlf_uid = requireConf("dlf_uid")
+    String dlf_catalog_id = requireConf("dlf_catalog_id")
+    String dlf_region = requireConf("dlf_region")
+    String dlf_endpoint = requireConf("dlf_endpoint")
+    String dlf_access_key = requireConf("dlf_access_key")
+    String dlf_secret_key = requireConf("dlf_secret_key")
 
     String hms_kerberos_old_prop = """
                 "hive.metastore.uris" = "thrift://${externalEnvIp}:${kerberosHmsPort}",
@@ -579,20 +577,22 @@ suite("hive_on_hms_and_dlf", "p2,external,new_catalog_property") {
     testQueryAndInsert(hms_type_properties + hms_kerberos_new_prop + hdfs_new_kerberos_properties, "hive_hms_hdfs_new_kerberos_test", db_location)
 
     /**************** DLF *******************/
-    String dlf_warehouse = "oss://selectdb-qa-datalake-test/hive-dlf-oss-warehouse"
+    String dlf_oss_properties = """
+               "oss.endpoint" = "${oss_endpoint}",
+               "oss.access_key" = "${dlf_access_key}",
+               "oss.secret_key" = "${dlf_secret_key}",
+    """
     String hive_dlf_catalog_base_properties = """
             'type'='hms',
             'hive.metastore.type'='dlf',
-            "dlf.uid" = "203225413946383283",
-            "dlf.catalog.id" = "p2_regression_case",
+            "dlf.uid" = "${dlf_uid}",
+            "dlf.catalog.id" = "${dlf_catalog_id}",
             "dlf.access_key" = "${dlf_access_key}",
             "dlf.secret_key" = "${dlf_secret_key}"
    """
-    String dlf_region = "cn-beijing"
     String dlf_region_param = """
             "dlf.region" = "${dlf_region}",
     """
-    String dlf_endpoint = context.config.otherConfigs.get("dlf_endpoint")
     String dlf_endpoint_properties = """
              "dlf.endpoint" = "${dlf_endpoint}",
     """

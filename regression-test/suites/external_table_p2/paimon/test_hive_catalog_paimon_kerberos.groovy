@@ -40,12 +40,14 @@ suite("test_hive_catalog_paimon_kerberos", "p2,external,paimon,kerberos") {
     def checkRows = { query ->
         assertEquals([["11111111", "hdfs_db_test"]], sql(query).collect { row -> row.collect { it.toString() } })
     }
+    def rules = 'RULE:[2:$1@$0](.*@' + realm.replace('.', '[.]') + ')s/@.*//\nDEFAULT'
     def connection = """
             'hive.metastore.uris'='thrift://${host}:${hmsPort}',
             'hive.metastore.authentication.type'='kerberos',
             'hive.metastore.client.principal'='${hive}',
             'hive.metastore.client.keytab'='${keytabs}/hive-presto-master.keytab',
             'hive.metastore.service.principal'='hive/hadoop-master@${realm}',
+            'hadoop.security.auth_to_local'='${rules}',
             'fs.defaultFS'='${hdfs}',
             'dfs.namenode.kerberos.principal'='hdfs/hadoop-master@${realm}',
             'dfs.client.use.datanode.hostname'='true',
