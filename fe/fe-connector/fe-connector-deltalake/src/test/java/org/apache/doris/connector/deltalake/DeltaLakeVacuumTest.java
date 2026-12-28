@@ -338,6 +338,62 @@ class DeltaLakeVacuumTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void fullMatchesAbsoluteLogUrisToListedNamesWithoutDecodingLiteralEscapesTwice() throws Exception {
+        long oldTs = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(14);
+        setupTable(DATA, DataLayoutSpec.noDataLayout(), Map.of("delta.enableDeletionVectors", "true"), oldTs);
+        String root = table.toUri().toASCIIString();
+        Path active = touch("p=west/a+b.parquet", "keep", oldTs);
+        Path literal = touch("p=a%2Fb/part.parquet", "keep", oldTs);
+        Path unicode = touch("p=雪/part.parquet", "keep", oldTs);
+        Path vector = touch("dv%2Fpart.bin", "keep-vector", oldTs);
+        Path orphan = touch("p=a/b/part.parquet", "orphan", oldTs);
+        var add = addEntry(root + "p%3Dwest/a%2Bb.parquet", Files.size(active), oldTs);
+        add.put("deletionVector", Map.of("storageType", "p", "pathOrInlineDv", vector.toUri().toASCIIString(),
+                "offset", 1, "sizeInBytes", 8, "cardinality", 1));
+        log(1, Map.of("add", add),
+                Map.of("add", addEntry(root + "p=a%252Fb/part.parquet", Files.size(literal), oldTs)),
+                Map.of("add", addEntry(unicode.toUri().toASCIIString(), Files.size(unicode), oldTs)));
+        Files.setLastModifiedTime(version(1), FileTime.fromMillis(oldTs));
+
+        var preview = vacuum(Map.of("mode", "FULL", "dry_run", "true"));
+        Assertions.assertEquals(1, preview.getRows().size());
+        Assertions.assertTrue(preview.getRows().get(0).get(0).endsWith("/p=a/b/part.parquet"));
+        Assertions.assertTrue(Files.exists(orphan));
+        Assertions.assertEquals("1", vacuum(Map.of("mode", "FULL")).getRows().get(0).get(1));
+        Assertions.assertFalse(Files.exists(orphan));
+        Assertions.assertTrue(Files.exists(active));
+        Assertions.assertTrue(Files.exists(literal));
+        Assertions.assertTrue(Files.exists(unicode));
+        Assertions.assertTrue(Files.exists(vector));
+    }
+
+    @Test
+    void liteProtectsReaddedFileAcrossUriSpellingsAndCleansEncodedDirectory() throws Exception {
+        long oldTs = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(14);
+        setupTable(DATA, DataLayoutSpec.noDataLayout(), Map.of(), oldTs);
+        Path restored = touch("p=west/a.parquet", "restored", oldTs);
+        Path expired = touch("p=a%2Fb dir/b.parquet", "expired", oldTs);
+        String oldUri = table.toUri().toASCIIString() + "p%3Dwest/a.parquet";
+        String expiredUri = expired.toUri().toASCIIString();
+        log(1, Map.of("add", addEntry(oldUri, Files.size(restored), oldTs)),
+                Map.of("add", addEntry(expiredUri, Files.size(expired), oldTs)));
+        log(2, Map.of("remove", removeEntry(oldUri, Files.size(restored), oldTs)),
+                Map.of("remove", removeEntry(expiredUri, Files.size(expired), oldTs)));
+        log(3, Map.of("add", addEntry("p=west/a.parquet", Files.size(restored), oldTs)));
+        for (int v = 1; v <= 3; v++) {
+            Files.setLastModifiedTime(version(v), FileTime.fromMillis(oldTs + v));
+        }
+
+        var preview = vacuum(Map.of("mode", "LITE", "dry_run", "true"));
+        Assertions.assertEquals(1, preview.getRows().size());
+        Assertions.assertTrue(preview.getRows().get(0).get(0).endsWith("/p=a%2Fb dir/b.parquet"));
+        Assertions.assertEquals("1", vacuum(Map.of("mode", "LITE")).getRows().get(0).get(1));
+        Assertions.assertTrue(Files.exists(restored));
+        Assertions.assertFalse(Files.exists(expired));
+        Assertions.assertFalse(Files.exists(expired.getParent()));
+    }
+
+    @Test
     void handlesTableRootDirectoryWithSpaces() throws Exception {
         long oldTs = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(14);
         table = warehouse.resolve("db with spaces/table with spaces");

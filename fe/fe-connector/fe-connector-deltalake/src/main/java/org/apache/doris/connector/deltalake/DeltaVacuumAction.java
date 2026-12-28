@@ -200,12 +200,7 @@ final class DeltaVacuumAction {
                 addAncestorDirs(relKey, dirs);
             }
         };
-        for (String actionPath : refs.actionPaths()) {
-            fence.registerActionPath(actionPath, record);
-        }
-        for (String dvPath : refs.diskVectorPaths()) {
-            fence.registerActionPath(dvPath, record);
-        }
+        fence.forEachInsideRoot(refs.actionPaths(), refs.diskVectorPaths(), record);
         return new ProtectedPaths(files, dirs);
     }
 
@@ -337,8 +332,7 @@ final class DeltaVacuumAction {
                 runtime, table, engine, tablePath, startVersion, endOpt.getAsLong(), rawActions, rawVectors);
 
         Map<String, Path> candidatePaths = new LinkedHashMap<>();
-        Consumer<ResolvedCandidate> collect = resolved -> {
-            String relKey = resolved.relKey();
+        fence.forEachInsideRoot(rawActions, rawVectors, relKey -> {
             if ("_delta_log".equals(relKey) || relKey.startsWith("_delta_log/")) {
                 return;
             }
@@ -350,15 +344,9 @@ final class DeltaVacuumAction {
                     throw new DorisConnectorException("Delta VACUUM LITE exceeded maximum candidate file limit ("
                             + MAX_TRACKED_PATHS + ")");
                 }
-                candidatePaths.putIfAbsent(relKey, resolved.path());
+                candidatePaths.computeIfAbsent(relKey, key -> resolveRelativeSegments(fence.rootPath(), key));
             }
-        };
-        for (String actionPath : rawActions) {
-            fence.resolveActionInsideRoot(actionPath).ifPresent(collect);
-        }
-        for (String dvPath : rawVectors) {
-            fence.resolveActionInsideRoot(dvPath).ifPresent(collect);
-        }
+        });
         if (candidatePaths.isEmpty()) {
             return new Discovery(List.of(), List.of(), Set.of());
         }
@@ -439,12 +427,9 @@ final class DeltaVacuumAction {
         }
     }
 
-    private static Path resolveRelativeSegments(Path rootPath, String encodedRelKey) {
-        try {
-            return new Path(rootPath, new Path(new URI(null, null, encodedRelKey, null)));
-        } catch (URISyntaxException e) {
-            return new Path(rootPath, encodedRelKey);
-        }
+    private static Path resolveRelativeSegments(Path rootPath, String relativePath) {
+        // The key is a filesystem name. Keep literal percent signs and colons in the first segment.
+        return new Path(rootPath, new Path(null, null, relativePath));
     }
 
     private static void markDirAndAncestors(String relDir, Set<String> dirs) {
@@ -604,9 +589,6 @@ final class DeltaVacuumAction {
     private record CandidateDir(String relKey, Path path, int depth) {
     }
 
-    private record ResolvedCandidate(String relKey, Path path) {
-    }
-
     private record Discovery(List<CandidateFile> files, List<CandidateDir> candidateDirs, Set<String> nonEmptyDirs) {
     }
 
@@ -621,22 +603,22 @@ final class DeltaVacuumAction {
         private final FileSystem fs;
         private final Path rootPath;
         private final URI rootUri;
-        private final String rootRawPrefix;
+        private final String rootPrefix;
 
-        private RootFence(FileSystem fs, Path rootPath, URI rootUri, String rootRawPrefix) {
+        private RootFence(FileSystem fs, Path rootPath, URI rootUri, String rootPrefix) {
             this.fs = fs;
             this.rootPath = rootPath;
             this.rootUri = rootUri;
-            this.rootRawPrefix = rootRawPrefix;
+            this.rootPrefix = rootPrefix;
         }
 
         static RootFence of(FileSystem fs, Path qualifiedRoot) {
             URI normalized = normalizeScheme(qualifiedRoot.toUri());
-            String rawPath = normalized.getRawPath();
-            if (rawPath == null || rawPath.isEmpty()) {
+            String path = normalized.getPath();
+            if (path == null || path.isEmpty()) {
                 throw new DorisConnectorException("Invalid Delta table root path for VACUUM: " + qualifiedRoot);
             }
-            String prefix = rawPath.endsWith("/") ? rawPath : rawPath + "/";
+            String prefix = path.endsWith("/") ? path : path + "/";
             return new RootFence(fs, qualifiedRoot, normalized, prefix);
         }
 
@@ -656,11 +638,13 @@ final class DeltaVacuumAction {
                     || !Objects.equals(rootUri.getAuthority(), uri.getAuthority())) {
                 return Optional.empty();
             }
-            String raw = uri.getRawPath();
-            if (raw == null || !raw.startsWith(rootRawPrefix)) {
+            // Compare physical names: an absolute log URI may escape '=' or Unicode that
+            // listStatus returns literally. A Hive directory named "%2F" stays "%2F".
+            String path = uri.getPath();
+            if (path == null || !path.startsWith(rootPrefix)) {
                 return Optional.empty();
             }
-            String rel = raw.substring(rootRawPrefix.length());
+            String rel = path.substring(rootPrefix.length());
             while (rel.endsWith("/")) {
                 rel = rel.substring(0, rel.length() - 1);
             }
@@ -671,50 +655,23 @@ final class DeltaVacuumAction {
             return Optional.of(rel);
         }
 
-        void registerActionPath(String actionPath, Consumer<String> consumer) {
-            try {
-                URI parsed = new URI(actionPath);
-                Path resolved = parsed.isAbsolute()
-                        ? new Path(parsed)
-                        : new Path(rootPath, new Path(parsed));
-                relativize(resolved).ifPresent(consumer);
-            } catch (URISyntaxException | IllegalArgumentException ignored) {
-                // Legacy unencoded relative path (e.g. raw space). Handled below.
-            }
-            try {
-                Path rawPath = new Path(actionPath);
-                Path resolved = rawPath.isAbsolute() && rawPath.toUri().getScheme() != null
-                        ? rawPath
-                        : new Path(rootPath, actionPath);
-                relativize(resolved).ifPresent(consumer);
-            } catch (IllegalArgumentException ignored) {
-                // Foreign or malformed path outside Hadoop Path syntax.
-            }
-        }
-
-        Optional<ResolvedCandidate> resolveActionInsideRoot(String actionPath) {
-            try {
-                URI parsed = new URI(actionPath);
-                Path resolved = parsed.isAbsolute()
-                        ? new Path(parsed)
-                        : new Path(rootPath, new Path(parsed));
-                Optional<String> rel = relativize(resolved);
-                if (rel.isPresent()) {
-                    return Optional.of(new ResolvedCandidate(rel.get(),
-                            resolved.makeQualified(fs.getUri(), fs.getWorkingDirectory())));
+        void forEachInsideRoot(Set<String> actionPaths, Set<String> diskVectorPaths, Consumer<String> consumer) {
+            for (String actionPath : actionPaths) {
+                Path child;
+                try {
+                    URI uri = new URI(actionPath);
+                    // An unescaped '?' or '#' in a legacy filename must not truncate the path.
+                    child = uri.getRawQuery() == null && uri.getRawFragment() == null
+                            ? new Path(uri) : new Path(actionPath);
+                } catch (URISyntaxException e) {
+                    // Legacy writers may have stored an unescaped name containing spaces.
+                    child = new Path(actionPath);
                 }
-            } catch (URISyntaxException | IllegalArgumentException ignored) {
-                // Fall back to raw Hadoop Path resolution.
+                relativize(new Path(rootPath, child)).ifPresent(consumer);
             }
-            try {
-                Path rawPath = new Path(actionPath);
-                Path resolved = rawPath.isAbsolute() && rawPath.toUri().getScheme() != null
-                        ? rawPath
-                        : new Path(rootPath, actionPath);
-                return relativize(resolved).map(rel -> new ResolvedCandidate(
-                        rel, resolved.makeQualified(fs.getUri(), fs.getWorkingDirectory())));
-            } catch (IllegalArgumentException ignored) {
-                return Optional.empty();
+            // Kernel's DeletionVectorDescriptor.getAbsolutePath already returns a filesystem name.
+            for (String path : diskVectorPaths) {
+                relativize(new Path(path)).ifPresent(consumer);
             }
         }
 
