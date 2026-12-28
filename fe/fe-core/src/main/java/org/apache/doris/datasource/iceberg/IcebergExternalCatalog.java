@@ -132,6 +132,14 @@ public abstract class IcebergExternalCatalog extends ExternalCatalog {
         super.checkProperties(property);
         if (ICEBERG_REST.equalsIgnoreCase(property.getOrDefault(ICEBERG_CATALOG_TYPE, ""))) {
             // Validate statements only; replay binding must keep accepting persisted properties.
+            String maxAge = property.getOrDefault(IcebergRestProperties.VENDED_CREDENTIALS_MAX_AGE, null);
+            if (maxAge != null) {
+                try {
+                    IcebergRestProperties.parseVendedCredentialsMaxAge(maxAge);
+                } catch (IllegalArgumentException e) {
+                    throw new DdlException(e.getMessage(), e);
+                }
+            }
             String purge = property.getOrDefault(IcebergRestProperties.DROP_WITH_PURGE_ENABLED, null);
             if (purge != null && !"true".equalsIgnoreCase(purge) && !"false".equalsIgnoreCase(purge)) {
                 throw new DdlException(IcebergRestProperties.DROP_WITH_PURGE_ENABLED + " must be true or false");

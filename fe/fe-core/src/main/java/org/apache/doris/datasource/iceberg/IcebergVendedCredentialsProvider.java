@@ -55,12 +55,14 @@ public class IcebergVendedCredentialsProvider extends AbstractVendedCredentialsP
         }
 
         Table table = (Table) tableObject;
-        if (table.io() == null) {
+        FileIO fileIO = table.io();
+        if (fileIO == null) {
             return Maps.newHashMap();
         }
 
-        // Return table.io().properties() directly, and let StorageProperties.createAll() to convert the format
-        FileIO fileIO = table.io();
+        if (fileIO instanceof VendedS3FileIO) {
+            return ((VendedS3FileIO) fileIO).propertiesFor(IcebergUtils.storageLocation(table));
+        }
         Map<String, String> ioProps = Maps.newHashMap(fileIO.properties());
         if (fileIO instanceof SupportsStorageCredentials) {
             SupportsStorageCredentials ssc = (SupportsStorageCredentials) fileIO;
@@ -69,6 +71,11 @@ public class IcebergVendedCredentialsProvider extends AbstractVendedCredentialsP
             }
         }
         return ioProps;
+    }
+
+    @Override
+    protected boolean requiresVendedCredentials(Object table) {
+        return table instanceof Table && ((Table) table).io() instanceof VendedS3FileIO;
     }
 
     @Override
