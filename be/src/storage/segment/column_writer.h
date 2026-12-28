@@ -72,6 +72,7 @@ struct ColumnWriterOptions {
     ColumnMetaPB* meta = nullptr;
     size_t data_page_size = STORAGE_PAGE_SIZE_DEFAULT_VALUE;
     size_t dict_page_size = STORAGE_DICT_PAGE_SIZE_DEFAULT_VALUE;
+    bool enable_narrow_dictionary_ids = false;
     // store compressed page only when space saving is above the threshold.
     // space saving = 1 - compressed_size / uncompressed_size
     double compression_min_space_saving = 0.1;

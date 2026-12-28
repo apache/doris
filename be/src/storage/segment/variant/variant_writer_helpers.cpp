@@ -416,6 +416,7 @@ Status prepare_subcolumn_writer_target(
     opts.rowset_ctx = base_opts.rowset_ctx;
     opts.file_writer = base_opts.file_writer;
     opts.storage_format = base_opts.storage_format;
+    opts.enable_narrow_dictionary_ids = base_opts.enable_narrow_dictionary_ids;
     variant_util::inherit_column_attributes(parent_column, tablet_column);
     if (!resolved_from_schema) {
         variant_util::inherit_index(

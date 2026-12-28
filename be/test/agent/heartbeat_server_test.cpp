@@ -25,6 +25,7 @@
 
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "storage/rowset/rowset_writer_context.h"
 #include "storage/storage_engine.h"
 #include "util/defer_op.h"
 
@@ -86,6 +87,63 @@ TEST(HeartbeatServerTest, DoesNotExposeTokens) {
         EXPECT_EQ(std::string::npos, log_sink.messages.find(secret));
         EXPECT_EQ(std::string::npos, result.status.error_msgs.front().find(secret));
     }
+}
+
+TEST(HeartbeatServerTest, AdaptiveDictionaryIdsFollowCurrentMaster) {
+    auto* env = ExecEnv::GetInstance();
+    env->set_storage_engine(std::make_unique<StorageEngine>(EngineOptions {}));
+    Defer reset_engine([&] { env->set_storage_engine(nullptr); });
+    ClusterInfo cluster;
+    cluster.cluster_id = 7;
+    auto* previous_cluster = env->cluster_info();
+    env->set_cluster_info(&cluster);
+    Defer restore_cluster([&] { env->set_cluster_info(previous_cluster); });
+
+    HeartbeatServer server(&cluster);
+    TMasterInfo master;
+    master.__set_cluster_id(7);
+    master.__set_epoch(10);
+    TNetworkAddress address;
+    address.__set_hostname("master-a");
+    address.__set_port(9020);
+    master.__set_network_address(address);
+
+    THeartbeatResult result;
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    const RowsetWriterContext before_upgrade;
+    EXPECT_FALSE(before_upgrade.enable_narrow_dictionary_ids);
+
+    master.__set_enable_adaptive_dictionary_ids(true);
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    const RowsetWriterContext after_upgrade;
+    EXPECT_TRUE(after_upgrade.enable_narrow_dictionary_ids);
+    EXPECT_FALSE(before_upgrade.enable_narrow_dictionary_ids);
+
+    master.__set_epoch(9);
+    master.__set_enable_adaptive_dictionary_ids(false);
+    server.heartbeat(result, master);
+    EXPECT_TRUE(RowsetWriterContext().enable_narrow_dictionary_ids);
+
+    master.__set_epoch(10);
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_FALSE(RowsetWriterContext().enable_narrow_dictionary_ids);
+
+    master.__set_enable_adaptive_dictionary_ids(true);
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    ASSERT_TRUE(RowsetWriterContext().enable_narrow_dictionary_ids);
+
+    master.__set_epoch(11);
+    address.__set_hostname("master-b");
+    master.__set_network_address(address);
+    master.__isset.enable_adaptive_dictionary_ids = false;
+    server.heartbeat(result, master);
+    ASSERT_EQ(TStatusCode::OK, result.status.status_code);
+    EXPECT_FALSE(RowsetWriterContext().enable_narrow_dictionary_ids);
+    EXPECT_TRUE(after_upgrade.enable_narrow_dictionary_ids);
 }
 
 } // namespace doris

@@ -295,6 +295,7 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
     opts.compression_type = _opts.compression_type;
     opts.footer = &_footer;
     if (_opts.rowset_ctx != nullptr) {
+        opts.enable_narrow_dictionary_ids = _opts.rowset_ctx->enable_narrow_dictionary_ids;
         opts.input_rs_readers = _opts.rowset_ctx->input_rs_readers;
     }
 

@@ -149,6 +149,8 @@ public:
     ~BinaryDictPageDecoder() override;
 
 private:
+    int32_t _dictionary_id_at(size_t index) const;
+
     Slice _data;
     PageDecoderOptions _options;
     std::unique_ptr<PageDecoder> _data_page_decoder;

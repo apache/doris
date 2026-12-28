@@ -72,6 +72,8 @@ struct RowsetWriterContext {
     int64_t index_id {0};
     int64_t partition_id {0};
     RowsetTypePB rowset_type {BETA_ROWSET};
+    // Keep the write policy fixed for the lifetime of this rowset.
+    bool enable_narrow_dictionary_ids = ExecEnv::GetInstance()->adaptive_dictionary_ids_enabled();
 
     TabletSchemaSPtr tablet_schema;
     // Set only by compaction, alongside its extended tablet_schema.
