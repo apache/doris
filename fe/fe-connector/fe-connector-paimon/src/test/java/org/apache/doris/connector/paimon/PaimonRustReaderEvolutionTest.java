@@ -57,15 +57,15 @@ public class PaimonRustReaderEvolutionTest {
     }
 
     @Test
-    public void testTimestampToDateFallback() throws Exception {
-        assertNestedEvolution(DataTypes.TIMESTAMP(3), DataTypes.DATE(), false);
-        assertNestedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.DATE(), false);
+    public void testTimestampToDate() throws Exception {
+        assertNestedEvolution(DataTypes.TIMESTAMP(3), DataTypes.DATE(), true);
+        assertNestedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.DATE(), true);
     }
 
     @Test
-    public void testTimestampZoneChangeFallback() throws Exception {
-        assertNestedEvolution(DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), false);
-        assertNestedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.TIMESTAMP(3), false);
+    public void testTimestampZoneChange() throws Exception {
+        assertNestedEvolution(DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), true);
+        assertNestedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.TIMESTAMP(3), true);
     }
 
     @Test
@@ -75,30 +75,36 @@ public class PaimonRustReaderEvolutionTest {
     }
 
     @Test
-    public void testFormattedStringFallback() throws Exception {
+    public void testFormattedString() throws Exception {
         for (DataType source : Arrays.asList(DataTypes.FLOAT(), DataTypes.DOUBLE(), DataTypes.TIME(3),
                 DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
             for (DataType target : Arrays.asList(DataTypes.STRING(), DataTypes.VARCHAR(30), DataTypes.CHAR(30))) {
-                assertNestedEvolution(source, target, false);
+                assertNestedEvolution(source, target, true);
             }
         }
     }
 
     @Test
-    public void testConstructedStringFallback() throws Exception {
+    public void testConstructedString() throws Exception {
         for (DataType source : Arrays.asList(DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT())),
                 DataTypes.ARRAY(DataTypes.INT()), DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()))) {
-            assertNestedEvolution(source, DataTypes.STRING(), false);
+            assertNestedEvolution(source, DataTypes.STRING(), true);
         }
     }
 
     @Test
-    public void testUnprovenScalarCastsFallback() throws Exception {
+    public void testScalarCastCompatibility() throws Exception {
         assertNestedEvolution(DataTypes.STRING(), DataTypes.TIME(3), false);
-        assertNestedEvolution(DataTypes.DATE(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), false);
-        assertNestedEvolution(DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP(3), false);
-        assertNestedEvolution(DataTypes.VARCHAR(10), DataTypes.VARCHAR(3), false);
-        assertNestedEvolution(DataTypes.CHAR(3), DataTypes.CHAR(10), false);
+        assertNestedEvolution(DataTypes.TIMESTAMP(9), DataTypes.TIMESTAMP(3), false);
+        Assertions.assertFalse(canRead(DataTypes.ARRAY(DataTypes.TIMESTAMP(9)), DataTypes.STRING()));
+        assertNestedEvolution(DataTypes.BYTES(), DataTypes.TIMESTAMP(3), false);
+        assertNestedEvolution(DataTypes.STRING(), DataTypes.BOOLEAN(), true);
+        assertNestedEvolution(DataTypes.BOOLEAN(), DataTypes.INT(), true);
+        assertNestedEvolution(DataTypes.BIGINT(), DataTypes.BOOLEAN(), true);
+        assertNestedEvolution(DataTypes.DATE(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), true);
+        assertNestedEvolution(DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP(3), true);
+        assertNestedEvolution(DataTypes.VARCHAR(10), DataTypes.VARCHAR(3), true);
+        assertNestedEvolution(DataTypes.CHAR(3), DataTypes.CHAR(10), true);
     }
 
     @Test
@@ -142,15 +148,15 @@ public class PaimonRustReaderEvolutionTest {
         for (DataType source : Arrays.asList(DataTypes.STRING(), DataTypes.VARCHAR(20), DataTypes.CHAR(20))) {
             for (DataType target : Arrays.asList(DataTypes.DATE(), DataTypes.TIMESTAMP(0), DataTypes.TIMESTAMP(3),
                     DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
-                assertNestedEvolution(source, target, false);
+                assertNestedEvolution(source, target, true);
             }
         }
     }
 
     @Test
     public void testHistoricalFloatingToDecimal() throws Exception {
-        assertNestedEvolution(DataTypes.FLOAT(), DataTypes.DECIMAL(10, 2), false);
-        assertNestedEvolution(DataTypes.DOUBLE(), DataTypes.DECIMAL(10, 2), false);
+        assertNestedEvolution(DataTypes.FLOAT(), DataTypes.DECIMAL(10, 2), true);
+        assertNestedEvolution(DataTypes.DOUBLE(), DataTypes.DECIMAL(10, 2), true);
         assertNestedEvolution(DataTypes.INT(), DataTypes.DECIMAL(10, 2), true);
         assertNestedEvolution(DataTypes.DECIMAL(3, 2), DataTypes.DECIMAL(10, 2), true);
     }
@@ -161,7 +167,7 @@ public class PaimonRustReaderEvolutionTest {
                 DataTypes.DECIMAL(10, 2), DataTypes.STRING())) {
             for (DataType target : Arrays.asList(DataTypes.TINYINT(), DataTypes.SMALLINT(),
                     DataTypes.INT(), DataTypes.BIGINT())) {
-                assertNestedEvolution(source, target, false);
+                assertNestedEvolution(source, target, true);
             }
         }
     }

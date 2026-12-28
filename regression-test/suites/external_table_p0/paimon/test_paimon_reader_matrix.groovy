@@ -195,10 +195,10 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             check("select id from reinsert where b in (12,22)", [])
             def oldRows = [[1,"abc"],[2,null],[3,"xyz"]]
             def newRows = [[4,"abc"],[5,"def"],[6,null]]
-            check("select id,v from mixed_history where pt=1 order by id", oldRows, ["jni"], ["jni"])
+            check("select id,v from mixed_history where pt=1 order by id", oldRows, ["jni"], ["rust"])
             check("select id,v from mixed_history where pt=2 order by id", newRows, ["parquet"], ["rust"])
             check("select id,v from mixed_history order by id", oldRows + newRows,
-                    ["jni","parquet"], ["jni","rust"])
+                    ["jni","parquet"], ["rust"])
             check("select id from mixed_history where v='abc' order by id", [[1],[4]])
             check("select id from mixed_history where v is null order by id", [[2],[6]])
             check("select v,count(*) from mixed_history group by v order by v nulls first",

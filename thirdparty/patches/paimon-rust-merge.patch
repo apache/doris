@@ -1,0 +1,72 @@
+--- a/crates/paimon/src/table/sort_merge.rs
++++ b/crates/paimon/src/table/sort_merge.rs
+@@ -1927,4 +1927,5 @@
+         let mut winner_key: Vec<u8> = Vec::new();
+         let mut same_key_rows: Vec<MergeRow> = Vec::new();
++        let mut retired_rows = 0usize;
+
+         loop {
+@@ -1972,4 +1973,5 @@
+                     cursor.advance();
+                     if cursor.is_finished() {
++                        retired_rows = retired_rows.saturating_add(cursor.batch.num_rows());
+                         // Try to get next non-empty batch from this stream.
+                         // Loop to skip empty batches.
+@@ -2104,6 +2106,10 @@
+             }
+
+-            // Yield a batch when we've accumulated enough rows.
+-            if output_indices.len() >= batch_size {
++            // Pending output indices pin retired batches, including losing versions
++            // and tombstones. Flush at a key boundary before they accumulate.
++            if output_indices.is_empty() {
++                retired_rows = 0;
++            } else if output_indices.len() >= batch_size || retired_rows >= batch_size {
++                retired_rows = 0;
+                 let batch = build_output(
+                     &output_schema,
+@@ -2856,4 +2862,44 @@
+     }
+
++    #[tokio::test]
++    async fn sparse_merge_releases_retired_batches_before_eof() {
++        let schema = make_schema();
++        // A live key followed by many tombstones must not pin every
++        // intervening input batch while waiting for the next live key.
++        let batches = (0..64)
++            .map(|key| {
++                let kind = if key == 0 || key == 63 { 0 } else { 3 };
++                make_batch_with_kind(&schema, vec![key], vec![1], vec![kind], vec![Some("v")])
++            })
++            .collect();
++        let output = SortMergeReaderBuilder::new(
++            vec![stream_from_batches(batches)],
++            schema,
++            vec![0],
++            1,
++            2,
++            vec![],
++            vec![3],
++            make_output_schema(),
++            Box::new(DeduplicateMergeFunction),
++        )
++        .with_batch_size(16)
++        .build()
++        .unwrap()
++        .try_collect::<Vec<_>>()
++        .await
++        .unwrap();
++        assert_eq!(output.len(), 2);
++        for (batch, key) in output.iter().zip([0, 63]) {
++            assert_eq!(batch.num_rows(), 1);
++            let keys = batch
++                .column(0)
++                .as_any()
++                .downcast_ref::<Int32Array>()
++                .unwrap();
++            assert_eq!(keys.value(0), key);
++        }
++    }
++
+     #[tokio::test]
+     async fn test_batch_size_boundary() {

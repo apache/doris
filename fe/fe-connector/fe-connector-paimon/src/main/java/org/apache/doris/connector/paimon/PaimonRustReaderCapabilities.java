@@ -17,7 +17,6 @@
 
 package org.apache.doris.connector.paimon;
 
-
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.io.DataFileMeta;
@@ -50,11 +49,6 @@ final class PaimonRustReaderCapabilities {
             "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect",
             "merge_map", "merge_map_with_keytime", "nested_update", "nested_partial_update",
             "rbm32", "rbm64", "hll_sketch", "theta_sketch", "primary-key");
-    // Sort-merge holds input batches while an output batch is incomplete. Bound the entire
-    // merge, including a repeated key spanning batches, independently of read.batch-size.
-    private static final int MAX_MERGE_FILES = 4;
-    private static final int MAX_MERGE_ROWS = 1024;
-    private static final long MAX_MERGE_BYTES = 1024 * 1024;
     private final boolean requiresReduction;
     private final boolean deletionVectors;
     private final FileStoreTable table;
@@ -79,28 +73,12 @@ final class PaimonRustReaderCapabilities {
             return false;
         }
         boolean primaryKey = !schema.primaryKeys().isEmpty();
-        // Mirror TableRead::read_pk. Streaming files and materialized DV splits bypass
-        // sort-merge entirely. Even a single non-raw file can retain batches during reduction.
-        boolean merge = primaryKey && !split.isStreaming() && (deletionVectors
-                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
-                : requiresReduction || !split.rawConvertible());
-        if (merge && split.dataFiles().size() > MAX_MERGE_FILES) {
-            return false;
-        }
-        long remainingRows = MAX_MERGE_ROWS;
-        long remainingBytes = MAX_MERGE_BYTES;
+        // Only a raw snapshot bypasses key reconciliation. A streaming split must expose
+        // retracts, while the SDK merges legacy PK files whose delete count is absent.
+        boolean rawSnapshot = primaryKey && !split.isStreaming() && !deletionVectors
+                && !requiresReduction && split.rawConvertible();
         for (DataFileMeta file : split.dataFiles()) {
-            if (merge) {
-                if (file.rowCount() <= 0 || file.rowCount() > remainingRows
-                        || file.fileSize() <= 0 || file.fileSize() > remainingBytes) {
-                    return false;
-                }
-                remainingRows -= file.rowCount();
-                remainingBytes -= file.fileSize();
-            }
-            // A raw snapshot cannot discard tombstones. A streaming read must return
-            // the events themselves, and a bounded KV merge reconciles them by key.
-            if (primaryKey && !merge && !split.isStreaming() && file.deleteRowCount().orElse(-1L) != 0L) {
+            if (rawSnapshot && file.deleteRowCount().orElse(0L) != 0L) {
                 return false;
             }
             if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
@@ -190,51 +168,58 @@ final class PaimonRustReaderCapabilities {
         }
         DataTypeRoot oldRoot = oldType.getTypeRoot();
         DataTypeRoot newRoot = newType.getTypeRoot();
-        int oldWidth = integerWidth(oldRoot);
-        int newWidth = integerWidth(newRoot);
-        if (oldWidth > 0) {
-            // 0.6 narrows signed integers using Java low-bit truncation at nested leaves too.
-            return !(newWidth > 0 || newRoot == DataTypeRoot.FLOAT
-                    || newRoot == DataTypeRoot.DOUBLE || newRoot == DataTypeRoot.DECIMAL);
+        if (!hasRustCompatibleTimestamps(oldType)) {
+            return true;
         }
-        if (oldRoot == DataTypeRoot.FLOAT && newRoot == DataTypeRoot.DOUBLE) {
-            return false;
+        // Match the pinned SDK's nested_evolution::evolve_column and CastExecutor.
+        // Java permits additional changes (e.g. TIME to TIMESTAMP) that would fail
+        // after BE opens the split, when switching readers is no longer possible.
+        if (isCharacter(newRoot)) {
+            return !(isCharacter(oldRoot) || isNumeric(oldRoot) || isTimestamp(oldRoot)
+                    || oldRoot == DataTypeRoot.BOOLEAN || oldRoot == DataTypeRoot.DATE
+                    || oldRoot == DataTypeRoot.TIME_WITHOUT_TIME_ZONE
+                    || oldRoot == DataTypeRoot.ROW || oldRoot == DataTypeRoot.ARRAY || oldRoot == DataTypeRoot.MAP);
         }
-        if (oldRoot == DataTypeRoot.DECIMAL && newRoot == DataTypeRoot.DECIMAL) {
-            return false;
+        if (isNumeric(newRoot)) {
+            return !(isNumeric(oldRoot) || isCharacter(oldRoot)
+                    || (oldRoot == DataTypeRoot.BOOLEAN && newRoot != DataTypeRoot.DECIMAL)
+                    || (isTimestamp(oldRoot) && newRoot == DataTypeRoot.BIGINT));
         }
-        if ((oldRoot == DataTypeRoot.CHAR || oldRoot == DataTypeRoot.VARCHAR)
-                && newRoot == DataTypeRoot.VARCHAR) {
-            return DataTypeChecks.getLength(oldType) > DataTypeChecks.getLength(newType);
+        if (isTimestamp(newRoot)) {
+            return !(isTimestamp(oldRoot) || isCharacter(oldRoot) || oldRoot == DataTypeRoot.DATE
+                    || oldRoot == DataTypeRoot.INTEGER || oldRoot == DataTypeRoot.BIGINT);
         }
-        if (oldRoot == newRoot && (newRoot == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE
-                || newRoot == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)) {
-            int oldPrecision = DataTypeChecks.getPrecision(oldType);
-            int newPrecision = DataTypeChecks.getPrecision(newType);
-            // Arrow's nanosecond range is narrower than historical millis/micros; Java
-            // preserves out-of-range dates while Rust's checked cast turns them into NULL.
-            return oldPrecision > newPrecision || (oldPrecision <= 6 && newPrecision > 6);
+        switch (newRoot) {
+            case DATE:
+                return !isTimestamp(oldRoot) && !isCharacter(oldRoot);
+            case TIME_WITHOUT_TIME_ZONE:
+                return !isTimestamp(oldRoot);
+            case BOOLEAN:
+                return !isCharacter(oldRoot) && !isInteger(oldRoot);
+            case BINARY:
+            case VARBINARY:
+                return !isCharacter(oldRoot) && oldRoot != DataTypeRoot.BINARY && oldRoot != DataTypeRoot.VARBINARY;
+            default:
+                return true;
         }
-        // Only established cast equivalence may use Rust. Java's temporal casts use the
-        // default zone; its string casts format/pad values.
-        // Arrow differs there, in decimal rounding, and in supported
-        // constructed casts. This allowlist applies at every nested leaf and map key.
-        return true;
     }
 
-    private static int integerWidth(DataTypeRoot type) {
-        switch (type) {
-            case TINYINT:
-                return 8;
-            case SMALLINT:
-                return 16;
-            case INTEGER:
-                return 32;
-            case BIGINT:
-                return 64;
-            default:
-                return 0;
-        }
+    private static boolean isCharacter(DataTypeRoot root) {
+        return root == DataTypeRoot.CHAR || root == DataTypeRoot.VARCHAR;
+    }
+
+    private static boolean isTimestamp(DataTypeRoot root) {
+        return root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE || root == DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE;
+    }
+
+    private static boolean isNumeric(DataTypeRoot root) {
+        return isInteger(root) || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
+                || root == DataTypeRoot.DECIMAL;
+    }
+
+    private static boolean isInteger(DataTypeRoot root) {
+        return root == DataTypeRoot.TINYINT || root == DataTypeRoot.SMALLINT
+                || root == DataTypeRoot.INTEGER || root == DataTypeRoot.BIGINT;
     }
 
     static boolean hasCompatibleAggregates(TableSchema schema) {
@@ -291,10 +276,10 @@ final class PaimonRustReaderCapabilities {
             case "sum":
                 // Integer overflow follows Java in 0.6. Compact decimals still differ when an
                 // intermediate sum exceeds declared precision and a later value brings it back.
-                return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
+                return isInteger(root) || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
                         || (type instanceof DecimalType && ((DecimalType) type).getPrecision() > 18);
             case "product":
-                return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE;
+                return isInteger(root) || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE;
             case "collect":
                 return type instanceof ArrayType;
             case "merge_map":
@@ -320,7 +305,7 @@ final class PaimonRustReaderCapabilities {
                 return false;
             case "min":
             case "max":
-                return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
+                return isInteger(root) || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE
                         || root == DataTypeRoot.DECIMAL || root == DataTypeRoot.DATE
                         || root == DataTypeRoot.TIME_WITHOUT_TIME_ZONE
                         || root == DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE

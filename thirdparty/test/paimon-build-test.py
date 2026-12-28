@@ -67,13 +67,20 @@ class PaimonBuildTest(unittest.TestCase):
             sentinel = "libbrotlienc.a"
         files = ["lib/" + sentinel, "lib64/liblance_c.a", "lib64/libpaimon_c.a",
                  "lib/libavrocpp_s.a", "include/avro/Generic.hh",
-                 "include/paimon_rust/paimon.h"]
+                 "include/paimon_rust/paimon.h", "lib64/.paimon-merge-v1"]
         for name in files:
             if name != missing:
                 self.write("installed/" + name, "" if name == empty else "complete")
+        patch_missing = missing == "lib64/.paimon-merge-v1"
+        if patch_missing and not installed_only:
+            self.write("patches/paimon-rust-merge.patch")
         # Execute the real installation gate, replacing only the expensive build.
         if not installed_only:
-            self.executable("build-thirdparty.sh", 'printf "%s\\n" "$*" > "$BUILD_LOG"\n')
+            self.executable("build-thirdparty.sh", 'echo "$*" > "$BUILD_LOG"\n'
+                            'mkdir -p "$DORIS_THIRDPARTY/installed/lib64"\n'
+                            'touch "$DORIS_THIRDPARTY/installed/lib64/.paimon-merge-v1"\n')
+        else:
+            (self.work / "build-thirdparty.sh").unlink(missing_ok=True)
         self.env.update(DORIS_THIRDPARTY=str(self.work), TARGET_SYSTEM=system,
                         CLEAN=str(clean), PARALLEL="2", BUILD_LOG=str(self.work / "build.log"),
                         BUILD_BE=str(build_be), COMPILE_BENCH=str(compile_bench))
@@ -88,11 +95,20 @@ class PaimonBuildTest(unittest.TestCase):
         self.assertEqual((self.work / "build.log").exists(), rebuild)
         if rebuild:
             args = (self.work / "build.log").read_text().strip()
+            if patch_missing:
+                self.assertEqual(args, "-j 2 paimon_rust")
+                self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
+                return
             self.assertEqual(args, "-j 2" + (" --clean" if clean else ""))
             # A full rebuild also replaces Lance built with the previous Rust version.
             self.assertFalse((self.work / "installed/lib64/liblance_c.a").exists())
         else:
             self.assertEqual((self.work / "installed/lib64/liblance_c.a").read_text(), "complete")
+
+    def test_unpatched_merge_reader(self):
+        self.check_install("Linux", "lib64/.paimon-merge-v1", build_be=0, expect_reuse=True)
+        self.check_install("Linux", "lib64/.paimon-merge-v1", installed_only=True)
+        self.check_install("Linux", "lib64/.paimon-merge-v1")
 
     def test_old_linux_install_rebuilds(self):
         self.check_install("Linux", "lib64/libpaimon_c.a")
@@ -300,6 +316,7 @@ printf '/* Generated test header */\n' > "$2"
         self.assertEqual((self.work / "metadata.log").read_text(), expected)
         self.assertTrue((self.work / "installed/include/paimon_rust/paimon.h").exists())
         self.assertTrue((self.work / "installed/lib64/libpaimon_c.a").exists())
+        self.assertTrue((self.work / "installed/lib64/.paimon-merge-v1").exists())
 
     def test_header_uses_selected_cargo(self):
         self.check_header("OFF")

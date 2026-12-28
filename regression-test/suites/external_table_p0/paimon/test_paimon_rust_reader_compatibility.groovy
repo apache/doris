@@ -204,7 +204,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             sql "ALTER TABLE ${name} MODIFY COLUMN v ${target} NULL"
             // The historical string is an epoch count in Java, not an Arrow calendar literal.
             check("select id,cast(v as string) from ${name} order by id",
-                    [[1,index == 0 ? "1970-02-12" : "1970-01-01 00:00:00.042"],[2,null]], false)
+                    [[1,index == 0 ? "1970-02-12" : "1970-01-01 00:00:00.042"],[2,null]], true)
         }
         ["INT", "BIGINT"].each { sourceType ->
             [0, 3, 6].each { precision ->
@@ -215,7 +215,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 sql "ALTER TABLE ${name} MODIFY COLUMN v DATETIME(${precision}) NULL"
                 // All target precisions must interpret the source number as epoch seconds.
                 check("select id,date_format(v,'%Y-%m-%d %H:%i:%s') from ${name} order by id",
-                        [[1,"2023-11-14 22:13:20"],[2,null]], false)
+                        [[1,"2023-11-14 22:13:20"],[2,null]], true)
             }
         }
 
@@ -416,32 +416,32 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 + "'fields.v.aggregate-function'='sum', 'read.batch-size'='1'")
         (1..5).each { n ->
             sql "INSERT INTO merge_limit VALUES (1,1)"
-            check("select v from merge_limit", [[n]], n <= 4)
+            check("select v from merge_limit", [[n]], true)
         }
 
-        // The budget counts input rows across files, including overwritten keys.
+        // Cross the old 1,024-row threshold with overlapping keys.
         [512, 513].each { second ->
             def name = "merge_rows_${second}"
             createPk(name, "v INT", "")
             sql "INSERT INTO ${name} SELECT number, 1 FROM numbers('number'='512')"
             sql "INSERT INTO ${name} SELECT number, 2 FROM numbers('number'='${second}')"
-            check("select count(*),sum(v) from ${name} where v>0", [[second,2*second]], second == 512)
+            check("select count(*),sum(v) from ${name} where v>0", [[second,2*second]], true)
         }
-        // Two uncompressed values cross the stored-byte budget while the row count stays small.
+        // Cross 1 MiB with only two versions of one key.
         createPk("merge_bytes", "v STRING", ", 'file.compression'='uncompressed'")
         ["x","y"].each { value ->
             sql "INSERT INTO merge_bytes SELECT 1, repeat('${value}',600000)"
         }
-        check("select length(v),left(v,1) from merge_bytes", [[600000,"y"]], false)
+        check("select length(v),left(v,1) from merge_bytes", [[600000,"y"]], true)
 
         createPk("insert_only_runs", "v STRING", ", 'read.batch-size'='1'")
         3.times { run ->
             sql """INSERT INTO insert_only_runs
                 SELECT number, concat('${run}', repeat('x',4096)) FROM numbers('number'='1025')"""
         }
-        // Overlapping INSERT-only files have no tombstones, but Rust retains losing batches.
+        // Filter only after the three overlapping runs have been reconciled.
         check("select count(*), min(length(v)), max(length(v)) from insert_only_runs "
-                + "where substring(v,1,1)='2'", [[1025,4097,4097]], false)
+                + "where substring(v,1,1)='2'", [[1025,4097,4097]], true)
 
         createPk("retract_sum", "v DOUBLE, kind STRING", ", 'merge-engine'='aggregation', "
                 + "'fields.v.aggregate-function'='sum', 'rowkind.field'='kind'")
@@ -455,13 +455,30 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         sql """INSERT INTO deleted_prefix SELECT number, repeat('x',128), '-D'
             FROM numbers('number'='4096')"""
         // A scan-producing predicate avoids metadata COUNT shortcuts for an empty result.
-        check("select id from deleted_prefix where v is not null", [], false)
+        check("select id from deleted_prefix where v is not null", [], true)
         createPk("sparse_prefix", "v STRING, kind STRING", ", 'rowkind.field'='kind'")
         sql """INSERT INTO sparse_prefix SELECT number, repeat('x',128), '+I'
             FROM numbers('number'='4097')"""
         sql """INSERT INTO sparse_prefix SELECT number, repeat('x',128), '-D'
             FROM numbers('number'='4096')"""
-        check("select id from sparse_prefix order by id", [[4096]], false)
+        check("select id from sparse_prefix order by id", [[4096]], true)
+        sql "INSERT INTO sparse_prefix VALUES (-1,'live','+I')"
+        check("select id from sparse_prefix order by id", [[-1],[4096]], true)
+
+        createPk("merge_history", "v VARCHAR(10), kind STRING", ", 'rowkind.field'='kind', 'read.batch-size'='7'")
+        ["aaa", "bbb", "ccc"].each { prefix ->
+            sql """INSERT INTO merge_history SELECT number, concat('${prefix}', cast(number as string)), '+I'
+                FROM numbers('number'='513')"""
+        }
+        sql "ALTER TABLE merge_history MODIFY COLUMN v VARCHAR(3) NULL"
+        sql "INSERT INTO merge_history VALUES (0,NULL,'-D'), (1,NULL,'+I')"
+        sql "INSERT INTO merge_history VALUES (0,'new','+I')"
+        sql "INSERT INTO merge_history VALUES (512,NULL,'-D')"
+        2.times {
+            check("select v,count(*) from merge_history group by v order by v nulls first",
+                    [[null,1],["ccc",510],["new",1]], true)
+            check("select min(id),max(id),count(*) from merge_history where v='ccc'", [[2,511,510]], true)
+        }
     } finally {
         saved.each { name, value -> sql "set ${name}='${value}'" }
         sql "DROP DATABASE IF EXISTS ${database} FORCE"

@@ -257,7 +257,25 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
-    public void deduplicateMergeOnReadDoesNotRejectAnOtherwiseCompatibleSplit() throws Exception {
+    public void legacyDeleteCountsRequireMergeWhileRawSnapshotsMustBeClean() throws Exception {
+        Path location = new Path(fileLocation("legacy-deletes"));
+        LocalFileIO fileIO = LocalFileIO.create();
+        new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false").build());
+        FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
+                false, false, false);
+        long id = table.schema().id();
+        DataFileMeta deleted = keyedFile("deleted.parquet", id, 1L);
+        Assertions.assertTrue(reader.canRead(split(keyedFile("unknown.parquet", id, null))));
+        Assertions.assertFalse(reader.canRead(split(deleted)));
+        Assertions.assertTrue(reader.canRead(split(false, false, deleted)));
+        Assertions.assertTrue(reader.canRead(split(true, deleted)));
+    }
+
+    @Test
+    public void deduplicateMergeOnReadRespectsSdkStreamLimit() throws Exception {
         Path location = new Path(fileLocation("deduplicate-mor"));
         LocalFileIO fileIO = LocalFileIO.create();
         new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
@@ -272,7 +290,9 @@ public class PaimonRustReaderSelectorTest {
                 false, false, false);
         DataFileMeta data = file("data.parquet", table.schema().id(), null);
         Assertions.assertTrue(selector.canRead(split(data)));
-        DataFileMeta[] files = {data, data, data, data, data};
+        DataFileMeta[] files = new DataFileMeta[257];
+        Arrays.setAll(files, i -> keyedFile("run-" + i + ".parquet", table.schema().id(), 0L));
+        Assertions.assertTrue(selector.canRead(split(Arrays.copyOf(files, 256))));
         Assertions.assertFalse(selector.canRead(split(files)));
         Assertions.assertTrue(selector.canRead(split(true, files)));
     }

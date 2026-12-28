@@ -769,6 +769,19 @@ if [[ " ${TP_ARCHIVES[*]} " =~ " AZURE " ]]; then
     echo "Finished patching ${AZURE_SOURCE}"
 fi
 
+# Release retired source batches even when a PK merge produces sparse output.
+if [[ " ${TP_ARCHIVES[*]} " =~ " PAIMON_RUST " ]]; then
+    (
+        cd "${TP_SOURCE_DIR}/${PAIMON_RUST_SOURCE}"
+        merge_patch="${TP_PATCH_DIR}/paimon-rust-merge.patch"
+        merge_marker="${PATCHED_MARK}_merge"
+        if [[ ! -f "${merge_marker}" ]]; then
+            patch --batch --forward --reject-file=- --fuzz=0 --no-backup-if-mismatch -s -p1 <"${merge_patch}"
+            touch "${merge_marker}"
+        fi
+    )
+fi
+
 # Foyer remains a local patch until its cache interface is accepted upstream.
 # All search fixes are supplied by the immutable lance-c dependency revision.
 if [[ " ${TP_ARCHIVES[*]} " =~ " LANCE_C " ]]; then

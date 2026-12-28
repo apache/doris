@@ -844,8 +844,8 @@ public class PaimonScanPlanProviderTest {
                     Assertions.assertEquals(2, mixed.size());
                     List<String> routes = mixed.stream().map(range -> range.getProperties()
                             .getOrDefault("paimon.reader_type", "PAIMON_NATIVE")).sorted().toList();
-                    Assertions.assertEquals(Arrays.asList("PAIMON_JNI", rust ? "PAIMON_RUST" : "PAIMON_NATIVE"),
-                            routes, format);
+                    Assertions.assertEquals(rust ? Arrays.asList("PAIMON_RUST", "PAIMON_RUST")
+                            : Arrays.asList("PAIMON_JNI", "PAIMON_NATIVE"), routes, format);
                 }
             }
         }

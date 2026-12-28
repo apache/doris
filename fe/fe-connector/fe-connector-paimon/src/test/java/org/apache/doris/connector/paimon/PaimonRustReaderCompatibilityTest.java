@@ -66,6 +66,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.TimeZone;
 import java.util.function.Function;
+import java.util.stream.IntStream;
 
 /** Real persisted files verify the Java result contract and the split metadata used by the gate. */
 public class PaimonRustReaderCompatibilityTest {
@@ -100,8 +101,8 @@ public class PaimonRustReaderCompatibilityTest {
                 table.schemaManager().commitChanges(Collections.singletonList(SchemaChange.updateColumnType(
                         nested ? new String[] {"v", "value"} : new String[] {"v"}, target, true)));
                 table = FileStoreTableFactory.create(table.fileIO(), table.location());
-                // Java accepts epoch-day/epoch-millisecond strings that Arrow's date parser rejects.
-                assertRead(table, false, row -> {
+                // Numeric text represents epoch days or milliseconds in Paimon.
+                assertRead(table, true, row -> {
                     InternalRow valueRow = nested ? row.getRow(1, 1) : row;
                     int pos = nested ? 0 : 1;
                     if (valueRow.isNullAt(pos)) {
@@ -132,7 +133,7 @@ public class PaimonRustReaderCompatibilityTest {
                             DataTypes.TIMESTAMP(precision), true)));
                     table = FileStoreTableFactory.create(table.fileIO(), table.location());
                     // Paimon numeric timestamps use seconds independently of the target precision.
-                    assertRead(table, false, row -> {
+                    assertRead(table, true, row -> {
                         InternalRow valueRow = nested ? row.getRow(1, 1) : row;
                         int pos = nested ? 0 : 1;
                         return valueRow.isNullAt(pos) ? null : valueRow.getTimestamp(pos, precision).toString();
@@ -146,7 +147,7 @@ public class PaimonRustReaderCompatibilityTest {
     public void testPersistedTimestampToDateBeforeEpoch() throws Exception {
         // Paimon 2.1 uses the preceding calendar date for timestamps before the epoch.
         assertPersistedEvolution(DataTypes.TIMESTAMP(3), DataTypes.DATE(), Timestamp.fromEpochMillis(-1),
-                false, row -> row.getInt(1), -1);
+                true, row -> row.getInt(1), -1);
     }
 
     @Test
@@ -154,12 +155,12 @@ public class PaimonRustReaderCompatibilityTest {
         TimeZone previous = TimeZone.getDefault();
         try {
             TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
-            // Paimon interprets NTZ/LTZ changes in the JVM zone, unlike an Arrow timezone cast.
+            // The BE system zone must agree with the JVM when interpreting local timestamps.
             assertPersistedEvolution(DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3),
-                    Timestamp.fromEpochMillis(0), false, row -> row.getTimestamp(1, 3).getMillisecond(),
+                    Timestamp.fromEpochMillis(0), true, row -> row.getTimestamp(1, 3).getMillisecond(),
                     -8L * 60 * 60 * 1000);
             assertPersistedEvolution(DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), DataTypes.TIMESTAMP(3),
-                    Timestamp.fromEpochMillis(0), false, row -> row.getTimestamp(1, 3).getMillisecond(),
+                    Timestamp.fromEpochMillis(0), true, row -> row.getTimestamp(1, 3).getMillisecond(),
                     8L * 60 * 60 * 1000);
         } finally {
             TimeZone.setDefault(previous);
@@ -174,30 +175,30 @@ public class PaimonRustReaderCompatibilityTest {
 
     @Test
     public void testPersistedFormattedStrings() throws Exception {
-        assertPersistedEvolution(DataTypes.BOOLEAN(), DataTypes.STRING(), true, false,
+        assertPersistedEvolution(DataTypes.BOOLEAN(), DataTypes.STRING(), true, true,
                 row -> row.getString(1).toString(), "true");
-        assertPersistedEvolution(DataTypes.FLOAT(), DataTypes.STRING(), 0.0001f, false,
+        assertPersistedEvolution(DataTypes.FLOAT(), DataTypes.STRING(), 0.0001f, true,
                 row -> row.getString(1).toString(), "1.0E-4");
-        assertPersistedEvolution(DataTypes.DOUBLE(), DataTypes.STRING(), 1.0e20, false,
+        assertPersistedEvolution(DataTypes.DOUBLE(), DataTypes.STRING(), 1.0e20, true,
                 row -> row.getString(1).toString(), "1.0E20");
         assertPersistedEvolution(DataTypes.TIMESTAMP(3), DataTypes.STRING(), Timestamp.fromEpochMillis(1230),
-                false, row -> row.getString(1).toString(), "1970-01-01 00:00:01.230");
-        assertPersistedEvolution(DataTypes.TIME(3), DataTypes.STRING(), 1230, false,
+                true, row -> row.getString(1).toString(), "1970-01-01 00:00:01.230");
+        assertPersistedEvolution(DataTypes.TIME(3), DataTypes.STRING(), 1230, true,
                 row -> row.getString(1).toString(), "00:00:01.23");
     }
 
     @Test
     public void testPersistedStringBounds() throws Exception {
         assertPersistedEvolution(DataTypes.INT(), DataTypes.CHAR(3), 7,
-                false, row -> row.getString(1).toString(), "7  ");
+                true, row -> row.getString(1).toString(), "7  ");
         assertPersistedEvolution(DataTypes.INT(), DataTypes.VARCHAR(3), 12345,
-                false, row -> row.getString(1).toString(), "123");
+                true, row -> row.getString(1).toString(), "123");
         assertPersistedEvolution(DataTypes.VARCHAR(10), DataTypes.VARCHAR(3), BinaryString.fromString("abcdef"),
-                false, row -> row.getString(1).toString(), "abc");
+                true, row -> row.getString(1).toString(), "abc");
         assertPersistedEvolution(DataTypes.CHAR(3), DataTypes.CHAR(10), BinaryString.fromString("x"),
-                false, row -> row.getString(1).toString(), "x         ");
+                true, row -> row.getString(1).toString(), "x         ");
         assertPersistedEvolution(DataTypes.VARCHAR(3), DataTypes.CHAR(3), BinaryString.fromString("x"),
-                false, row -> row.getString(1).toString(), "x  ");
+                true, row -> row.getString(1).toString(), "x  ");
         assertPersistedEvolution(DataTypes.VARCHAR(3), DataTypes.VARCHAR(10), BinaryString.fromString("abc"),
                 true, row -> row.getString(1).toString(), "abc");
     }
@@ -207,7 +208,7 @@ public class PaimonRustReaderCompatibilityTest {
         DataType rowType = DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()),
                 DataTypes.FIELD(3, "b", DataTypes.STRING()));
         assertPersistedEvolution(rowType, DataTypes.STRING(), GenericRow.of(11, BinaryString.fromString("x")),
-                false, row -> row.getString(1).toString(), "{11, x}");
+                true, row -> row.getString(1).toString(), "{11, x}");
     }
 
     @Test
@@ -271,7 +272,7 @@ public class PaimonRustReaderCompatibilityTest {
         table.schemaManager().commitChanges(Collections.singletonList(
                 SchemaChange.updateColumnType("v", DataTypes.DECIMAL(3, 2), true)));
         table = FileStoreTableFactory.create(table.fileIO(), table.location());
-        assertRead(table, false, row -> row.isNullAt(1) ? null
+        assertRead(table, true, row -> row.isNullAt(1) ? null
                 : row.getDecimal(1, 3, 2).toBigDecimal().toPlainString(), Arrays.asList("1.01", "-1.01", "1.25", null));
     }
 
@@ -310,7 +311,7 @@ public class PaimonRustReaderCompatibilityTest {
             table.schemaManager().commitChanges(Collections.singletonList(
                     SchemaChange.updateColumnType("v", DataTypes.TINYINT(), true)));
             table = FileStoreTableFactory.create(table.fileIO(), table.location());
-            assertRead(table, false, row -> row.isNullAt(1) ? null : row.getByte(1),
+            assertRead(table, true, row -> row.isNullAt(1) ? null : row.getByte(1),
                     Arrays.asList((byte) 127, (byte) 127, (byte) 12, null));
         }
     }
@@ -354,13 +355,13 @@ public class PaimonRustReaderCompatibilityTest {
             Assertions.assertEquals(1, splits.size());
             DataSplit split = (DataSplit) splits.get(0);
             Assertions.assertEquals(version, split.dataFiles().size());
-            assertRead(table, version <= 4, row -> row.getInt(1), Collections.singletonList(version));
+            assertRead(table, true, row -> row.getInt(1), Collections.singletonList(version));
         }
     }
 
     @Test
-    public void testSingleFileReductionRowLimit() throws Exception {
-        // Aggregation and partial update can retain a whole run even with one small file.
+    public void testSingleFileReductionAcrossBatchBoundaries() throws Exception {
+        // Even one file can require key reduction for aggregation and partial update.
         for (String engine : Arrays.asList("aggregation", "partial-update")) {
             for (int count : new int[] {1024, 1025}) {
                 FileStoreTable table = table(DataTypes.INT(), "aggregation".equals(engine)
@@ -377,14 +378,13 @@ public class PaimonRustReaderCompatibilityTest {
                 Assertions.assertEquals(count, split.dataFiles().get(0).rowCount());
                 Assertions.assertTrue(split.dataFiles().get(0).fileSize() < 1024 * 1024);
                 Assertions.assertEquals(Long.valueOf(0), split.dataFiles().get(0).deleteRowCount().get());
-                Assertions.assertEquals(count == 1024, new PaimonRustReaderCapabilities(table).canRead(split),
-                        engine + " rows=" + count);
+                assertRead(table, true, row -> row.getInt(1), IntStream.range(0, count).boxed().toList());
             }
         }
     }
 
     @Test
-    public void testMergeLimitsApplyAcrossFiles() throws Exception {
+    public void testMergeAcrossFilesIgnoresTotalInputRows() throws Exception {
         FileStoreTable table = table(DataTypes.INT(), Collections.emptyMap());
         GenericRow[] rows = new GenericRow[512];
         for (int i = 0; i < rows.length; ++i) {
@@ -398,15 +398,18 @@ public class PaimonRustReaderCompatibilityTest {
             Assertions.assertEquals(1, splits.size());
             DataSplit split = (DataSplit) splits.get(0);
             Assertions.assertEquals(count, split.dataFiles().stream().mapToLong(file -> file.rowCount()).sum());
-            Assertions.assertEquals(count == 1024, reader.canRead(split));
-            if (count == 1024) {
+            Assertions.assertTrue(reader.canRead(split));
+            boolean updated = count > 1024;
+            assertRead(table, true, row -> row.getInt(1),
+                    IntStream.range(0, 512).map(i -> updated && i == 1 ? 7 : i).boxed().toList());
+            if (!updated) {
                 commit(table, GenericRow.of(1, 7));
             }
         }
     }
 
     @Test
-    public void testStoredBytesAccumulateAcrossSmallRowCounts() throws Exception {
+    public void testMergeWithWideValues() throws Exception {
         FileStoreTable table = table(DataTypes.STRING(), ImmutableMap.of("file.compression", "uncompressed"));
         for (String value : Arrays.asList("x", "y")) {
             String payload = String.join("", Collections.nCopies(600000, value));
@@ -418,11 +421,39 @@ public class PaimonRustReaderCompatibilityTest {
         Assertions.assertEquals(2, split.dataFiles().size());
         split.dataFiles().forEach(file -> Assertions.assertTrue(file.fileSize() < 1024 * 1024));
         Assertions.assertTrue(split.dataFiles().stream().mapToLong(file -> file.fileSize()).sum() > 1024 * 1024);
-        Assertions.assertFalse(new PaimonRustReaderCapabilities(table).canRead(split));
+        assertRead(table, true, row -> row.getString(1).toString(), Collections.singletonList("y".repeat(600000)));
     }
 
     @Test
-    public void testPersistedInsertOnlyOverlappingRunsFallback() throws Exception {
+    public void testMergeAcrossSchemaVersionsAndFormats() throws Exception {
+        FileStoreTable table = table(DataTypes.STRING(), Map.of("read.batch-size", "7"));
+        for (String format : Arrays.asList("parquet", "orc", "avro")) {
+            table.schemaManager().commitChanges(Collections.singletonList(
+                    SchemaChange.setOption("file.format", format)));
+            table = FileStoreTableFactory.create(table.fileIO(), table.location());
+            GenericRow[] rows = new GenericRow[513];
+            for (int i = 0; i < rows.length; i++) {
+                rows[i] = GenericRow.of(i, BinaryString.fromString(format + i));
+            }
+            commit(table, rows);
+        }
+        table.schemaManager().commitChanges(Collections.singletonList(
+                SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 0, null), GenericRow.of(1, null));
+        commit(table, GenericRow.of(0, BinaryString.fromString("new")));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 512, null));
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        Assertions.assertEquals(6, ((DataSplit) splits.get(0)).dataFiles().size());
+        List<String> expected = new ArrayList<>(Collections.nCopies(512, "avr"));
+        expected.set(0, "new");
+        expected.set(1, null);
+        assertRead(table, true, row -> row.isNullAt(1) ? null : row.getString(1).toString(), expected);
+    }
+
+    @Test
+    public void testPersistedInsertOnlyOverlappingRuns() throws Exception {
         FileStoreTable table = table(DataTypes.STRING(), ImmutableMap.of("read.batch-size", "1"));
         for (int run = 0; run < 3; run++) {
             List<GenericRow> rows = new ArrayList<>();
@@ -440,7 +471,7 @@ public class PaimonRustReaderCompatibilityTest {
             Assertions.assertEquals(1025L, file.rowCount());
             Assertions.assertEquals(Long.valueOf(0), file.deleteRowCount().get());
         });
-        assertRead(table, false, row -> {
+        assertRead(table, true, row -> {
             String payload = row.getString(1).toString();
             Assertions.assertEquals(4097, payload.length());
             return payload.substring(0, 1);
@@ -637,9 +668,9 @@ public class PaimonRustReaderCompatibilityTest {
         Assertions.assertEquals(4, split.dataFiles().size());
         Assertions.assertEquals(Arrays.asList("avro", "orc", "parquet", "parquet"),
                 split.dataFiles().stream().map(file -> file.fileFormat()).sorted().toList());
-        // An extra run exceeds the four-file Rust merge budget but must preserve the same rows.
+        // A fifth run must preserve the same rows on the Rust path.
         commit(table, GenericRow.of(1, 11));
-        assertRead(table, false, row -> row.getInt(1), Arrays.asList(11, 22, 33));
+        assertRead(table, true, row -> row.getInt(1), Arrays.asList(11, 22, 33));
     }
 
     @Test
@@ -803,12 +834,14 @@ public class PaimonRustReaderCompatibilityTest {
                 deletes.add(GenericRow.ofKind(RowKind.DELETE, i, i));
             }
             if (survivor) {
+                // A pending live row pins the input batches until the reader flushes it.
+                inserts.add(GenericRow.of(-1, -1));
                 inserts.add(GenericRow.of(2048, 2048));
             }
             commit(table, inserts.toArray(new GenericRow[0]));
             commit(table, deletes.toArray(new GenericRow[0]));
-            assertRead(table, false, row -> row.getInt(1), survivor
-                    ? Collections.singletonList(2048) : Collections.emptyList());
+            assertRead(table, true, row -> row.getInt(1), survivor
+                    ? Arrays.asList(-1, 2048) : Collections.emptyList());
         }
     }
 

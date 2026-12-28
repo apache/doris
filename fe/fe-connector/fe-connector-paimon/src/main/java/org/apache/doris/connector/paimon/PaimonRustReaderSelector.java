@@ -51,6 +51,8 @@ final class PaimonRustReaderSelector {
     private static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
     private static final String FORCE_JNI_SCANNER = "force_jni_scanner";
     private static final String DELETION_VECTORS_MERGE_ON_READ = "deletion-vectors.merge-on-read";
+    // TableRead caps concurrent input streams only for deletion-vector merge-on-read.
+    private static final int MAX_DV_MERGE_INPUT_STREAMS = 256;
     private static final Set<String> VERIFIED_LOCATION_SCHEMES =
             new HashSet<>(Arrays.asList("s3", "s3a", "oss", "hdfs", "file"));
     private static final Set<String> VERIFIED_HDFS_OPTION_KEYS = new HashSet<>(Arrays.asList(
@@ -84,7 +86,7 @@ final class PaimonRustReaderSelector {
                         || mergeEngine == CoreOptions.MergeEngine.AGGREGATE);
         TableSchema schema = table.schema();
         String mergeOnRead = schema.options().get(DELETION_VECTORS_MERGE_ON_READ);
-        deletionVectorsMergeOnRead = "true".equalsIgnoreCase(mergeOnRead);
+        deletionVectorsMergeOnRead = options.deletionVectorsEnabled() && "true".equalsIgnoreCase(mergeOnRead);
 
         String location = table.location().toString();
         boolean enabled = session != null && "true".equalsIgnoreCase(
@@ -134,8 +136,11 @@ final class PaimonRustReaderSelector {
                 .anyMatch(field -> containsTimestampLtz(field.type())))) {
             return false;
         }
-        if (!split.isStreaming() && partialUpdateOrAggregateWithDeletionVectors && !deletionVectorsMergeOnRead
-                && !isFullyMaterializedPkDvSplit(split)) {
+        // Each file can be a separate run. A materialized snapshot needs no merge streams.
+        boolean unsupportedDvMerge = deletionVectorsMergeOnRead
+                ? split.dataFiles().size() > MAX_DV_MERGE_INPUT_STREAMS
+                : partialUpdateOrAggregateWithDeletionVectors;
+        if (!split.isStreaming() && unsupportedDvMerge && !isFullyMaterializedPkDvSplit(split)) {
             return false;
         }
         return capabilities.canRead(split);

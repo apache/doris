@@ -2536,6 +2536,7 @@ install_paimon_rust() {
         touch "${incomplete}"
         install_rust_archive "${archive}"
         mv -f "${staged}" "${destination}"
+        touch "${TP_INSTALL_DIR}/lib64/.paimon-merge-v1"
         rm -f "${incomplete}"
     )
 }
