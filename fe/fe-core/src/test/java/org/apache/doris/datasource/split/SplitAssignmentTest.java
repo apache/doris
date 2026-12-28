@@ -99,6 +99,43 @@ public class SplitAssignmentTest {
     }
 
     @Test
+    void deferredEmptyScanCannotHideLateEof() throws Exception {
+        splitAssignment.start(10);
+        splitAssignment.startEnumeration();
+        Thread.sleep(40);
+        splitAssignment.finishSchedule();
+        Assertions.assertThrows(UserException.class, () -> splitAssignment.awaitFirstSplit(10));
+        Assertions.assertTrue(splitAssignment.isStop());
+    }
+
+    @Test
+    void deferredEmptyScanReadyBeforeDeadlineCanBeConsumedLater() throws Exception {
+        splitAssignment.start(200);
+        splitAssignment.startEnumeration();
+        splitAssignment.finishSchedule();
+        Thread.sleep(250);
+        splitAssignment.awaitFirstSplit(200);
+        Assertions.assertNull(splitAssignment.getSampleSplit());
+        Assertions.assertFalse(splitAssignment.isStop());
+    }
+
+    @Test
+    void deferredWaitUsesReadinessTime() throws Exception {
+        Multimap<Backend, Split> batch = ArrayListMultimap.create();
+        batch.put(mockBackend, mockSplit);
+        Mockito.when(mockBackendPolicy.computeScanRangeAssignment(Mockito.any())).thenReturn(batch);
+        Mockito.when(mockSplitToScanRange.getScanRange(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
+                Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
+        splitAssignment.start(200);
+        splitAssignment.startEnumeration();
+        splitAssignment.addToQueue(List.of(mockSplit));
+        splitAssignment.finishSchedule();
+        Thread.sleep(250);
+        splitAssignment.awaitFirstSplit(200);
+        Assertions.assertSame(mockSplit, splitAssignment.getSampleSplit());
+    }
+
+    @Test
     void lateFirstSplitDoesNotHideTheTimeout() throws Exception {
         Multimap<Backend, Split> batch = ArrayListMultimap.create();
         batch.put(mockBackend, mockSplit);

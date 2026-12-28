@@ -71,7 +71,7 @@ public class SplitAssignment {
     private int liveProducers;
     private boolean starting;
     private long enumerationStartNanos;
-    private long sampleReadyNanos;
+    private long firstReadyNanos;
     private final AtomicBoolean isStopped = new AtomicBoolean(false);
     private final AtomicBoolean scheduleFinished = new AtomicBoolean(false);
 
@@ -279,6 +279,11 @@ public class SplitAssignment {
     }
 
     public void init(long timeoutMillis) throws UserException {
+        start(timeoutMillis);
+        awaitFirstSplit(timeoutMillis, false);
+    }
+
+    public void start(long timeoutMillis) throws UserException {
         Preconditions.checkArgument(timeoutMillis > 0, "First split wait timeout must be positive");
         try {
             synchronized (readinessLock) {
@@ -294,6 +299,22 @@ public class SplitAssignment {
                 }
                 completeTerminationIfReady();
             }
+        } catch (UserException e) {
+            setException(e);
+        } catch (RuntimeException e) {
+            setException(new UserException(e.getMessage(), e));
+        }
+        if (exception != null) {
+            throw exception;
+        }
+    }
+
+    public void awaitFirstSplit(long timeoutMillis) throws UserException {
+        awaitFirstSplit(timeoutMillis, true);
+    }
+
+    private void awaitFirstSplit(long timeoutMillis, boolean deferred) throws UserException {
+        try {
             synchronized (readinessLock) {
                 if (enumerationStartNanos == 0) {
                     enumerationStartNanos = System.nanoTime();
@@ -309,7 +330,9 @@ public class SplitAssignment {
                 if (exception != null) {
                     throw exception;
                 }
-                if (sampleSplit != null && sampleReadyNanos - enumerationStartNanos > timeoutNanos) {
+                // An overlapping scan may already have returned an empty result when its turn comes.
+                boolean ready = sampleSplit != null || (deferred && scheduleFinished.get() && !isStop());
+                if (ready && firstReadyNanos - enumerationStartNanos > timeoutNanos) {
                     throw firstSplitTimeout(timeoutMillis);
                 }
             }
@@ -424,7 +447,7 @@ public class SplitAssignment {
         synchronized (readinessLock) {
             if (sampleSplit == null && needMoreSplit()) {
                 sampleSplit = splits.iterator().next();
-                sampleReadyNanos = System.nanoTime();
+                firstReadyNanos = System.nanoTime();
                 readinessLock.notifyAll();
             }
         }
@@ -583,6 +606,9 @@ public class SplitAssignment {
 
     public void finishSchedule() {
         synchronized (readinessLock) {
+            if (sampleSplit == null && !scheduleFinished.get()) {
+                firstReadyNanos = System.nanoTime();
+            }
             scheduleFinished.set(true);
             readinessLock.notifyAll();
         }

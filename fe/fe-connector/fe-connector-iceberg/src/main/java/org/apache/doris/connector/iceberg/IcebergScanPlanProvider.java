@@ -509,6 +509,26 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
     }
 
+    @Override
+    public boolean supportsConcurrentSplitPlanning(ConnectorSession session, ConnectorTableHandle handle,
+            List<ConnectorColumnHandle> columns) {
+        IcebergTableHandle iceHandle = (IcebergTableHandle) handle;
+        if (iceHandle.isSystemTable() || iceHandle.getSnapshotId() < 0
+                || iceHandle.getRef() != null || iceHandle.getRewriteFileScope() != null
+                || requiresRowId(columns) || isManifestCacheEnabled()) {
+            return false;
+        }
+        Table table = resolveTable(session, iceHandle);
+        // Partition estimates depend on enumeration progress. Multiple manifests may
+        // also require nested tasks on the metadata pool before a first batch is ready.
+        if (IcebergPartitionUtils.hasPartitionedSpec(table) || IcebergEncryptionRead.isEncrypted(table)) {
+            return false;
+        }
+        Snapshot snapshot = table.snapshot(iceHandle.getSnapshotId());
+        return snapshot != null && snapshot.dataManifests(table.io()).size() == 1
+                && snapshot.deleteManifests(table.io()).isEmpty();
+    }
+
     /**
      * Streaming-split decision + estimate (FIX-M3), a faithful port of legacy {@code IcebergScanNode.isBatchMode}:
      * stream when the matched-manifest file count reaches {@code num_files_in_batch_mode} with

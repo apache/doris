@@ -474,6 +474,15 @@ class SplitProducerTest {
 
     @Test
     void twoScansInitializeOnOneWorkerBeforeAnyConsumerStarts() throws Exception {
+        checkTwoScansOnOneWorker(false);
+    }
+
+    @Test
+    void twoScansCanStartBeforeEitherWaitsOnOneWorker() throws Exception {
+        checkTwoScansOnOneWorker(true);
+    }
+
+    private void checkTwoScansOnOneWorker(boolean overlap) throws Exception {
         Fixture first = new Fixture(1, 1);
         Fixture second = new Fixture(1, 1);
         ExecutorService worker = Executors.newSingleThreadExecutor();
@@ -490,8 +499,15 @@ class SplitProducerTest {
         }).when(second.generator).startSplit(Mockito.anyInt());
         try {
             Future<?> initialized = planner.submit(() -> {
-                first.assignment.init(1000);
-                second.assignment.init(1000);
+                if (overlap) {
+                    first.assignment.start(1000);
+                    second.assignment.start(1000);
+                    first.assignment.awaitFirstSplit(1000);
+                    second.assignment.awaitFirstSplit(1000);
+                } else {
+                    first.assignment.init(1000);
+                    second.assignment.init(1000);
+                }
                 return null;
             });
             initialized.get(5, TimeUnit.SECONDS);

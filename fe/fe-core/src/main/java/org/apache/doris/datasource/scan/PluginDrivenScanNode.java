@@ -1312,14 +1312,14 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * query for e.g. {@code select count(*) from tbl} while the scan itself read one column.</p>
      */
     @Override
-    protected void doFinalize() throws UserException {
+    protected void beginFinalize() throws UserException {
         scanNodeProperties = null;
         cachedPropertiesResult = null;
         materializeDeferredSelectedPartitions();
         // Nereids prunes scan slots between init and finalize; fencing the init-time table-wide
         // tuple would reject old backends even when the executable scan no longer carries Variant.
         checkVariantBackendCompatibilityForCurrentScan(backendPolicy.getBackends());
-        super.doFinalize();
+        super.beginFinalize();
     }
 
     private void materializeDeferredSelectedPartitions() throws UserException {
@@ -2800,6 +2800,12 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     @Override
     public void createScanRangeLocations() throws UserException {
+        checkRequiredBackendSemantics();
+        super.createScanRangeLocations();
+        pruneConjunctsFromNodeProperties();
+    }
+
+    private void checkRequiredBackendSemantics() throws UserException {
         String requiredSemantics =
                 getOrLoadScanNodeProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS);
         if (requiredSemantics != null) {
@@ -2810,8 +2816,38 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 }
             }
         }
-        super.createScanRangeLocations();
-        pruneConjunctsFromNodeProperties();
+    }
+
+    // Only the existing producers run off-thread. Drain earlier scans before starting
+    // synchronous planning or publishing ranges to the coordinator.
+    public ScanFinalizer startFinalizeForNereids(ScanFinalizer drain) throws UserException {
+        beginFinalize();
+        checkRequiredBackendSemantics();
+        if (!canOverlapSplitPlanning()) {
+            drain.finish();
+            createScanRangeLocations();
+            finishFinalize();
+            return null;
+        }
+        ScanFinalizer ranges = startScanRangeLocations(true);
+        return () -> {
+            checkRequiredBackendSemantics();
+            ranges.finish();
+            pruneConjunctsFromNodeProperties();
+            finishFinalize();
+        };
+    }
+
+    private boolean canOverlapSplitPlanning() throws UserException {
+        if (!isBatchMode() || !streamingBatch || isTableLevelCountStarPushdown()
+                || hasTopnLazyMaterializeSlot(desc.getSlots())
+                || backendPolicy.getBackends().stream().anyMatch(Backend::isSmoothUpgradeSrc)) {
+            return false;
+        }
+        ConnectorScanPlanProvider provider = resolveScanProvider();
+        List<ConnectorColumnHandle> columns = buildColumnHandles();
+        return readMetadata(() -> onPluginClassLoader(provider,
+                () -> provider.supportsConcurrentSplitPlanning(connectorSession, currentHandle, columns)));
     }
 
     @Override

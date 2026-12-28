@@ -40,7 +40,9 @@ import org.apache.doris.catalog.OlapChangelogTableWrapper;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -315,13 +317,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 throw new AnalysisException("tables with unknown column stats: " + builder);
             }
         }
-        for (ScanNode scanNode : context.getScanNodes()) {
-            try {
-                scanNode.finalizeForNereids();
-            } catch (Exception e) {
-                throw new RuntimeException(e.getMessage(), e);
-            }
-        }
+        finalizeScanNodes(context.getScanNodes());
 
         if (isSimpleQuery(physicalPlan)) {
             // the simple query maybe has two fragments or one fragment
@@ -331,6 +327,59 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             }
         }
         return rootFragment;
+    }
+
+    static void finalizeScanNodes(List<ScanNode> scans) {
+        int limit = Math.min(scans.size(), Config.external_scan_split_threads);
+        List<FileQueryScanNode.ScanFinalizer> pending = new ArrayList<>();
+        int started = 0;
+        try {
+            for (ScanNode scan : scans) {
+                started++;
+                if (limit <= 1 || !(scan instanceof PluginDrivenScanNode)) {
+                    finishScans(pending);
+                    scan.finalizeForNereids();
+                    continue;
+                }
+                FileQueryScanNode.ScanFinalizer finish;
+                try {
+                    finish = ((PluginDrivenScanNode) scan).startFinalizeForNereids(() -> finishScans(pending));
+                } catch (Exception startFailure) {
+                    // Report failures in scan order even when a later producer fails to start.
+                    finishScans(pending);
+                    throw startFailure;
+                }
+                if (finish != null) {
+                    pending.add(finish);
+                    if (pending.size() >= limit) {
+                        finishScans(pending);
+                    }
+                }
+            }
+            finishScans(pending);
+        } catch (Exception e) {
+            // A failed translation has no coordinator to release producers and published sources.
+            for (ScanNode scan : scans.subList(0, started)) {
+                if (scan instanceof PluginDrivenScanNode) {
+                    try {
+                        ((PluginDrivenScanNode) scan).stop();
+                    } catch (Exception cleanupFailure) {
+                        e.addSuppressed(cleanupFailure);
+                    }
+                }
+            }
+            throw new RuntimeException(e.getMessage(), e);
+        }
+    }
+
+    private static void finishScans(List<FileQueryScanNode.ScanFinalizer> pending) throws UserException {
+        try {
+            for (FileQueryScanNode.ScanFinalizer finalizer : pending) {
+                finalizer.finish();
+            }
+        } finally {
+            pending.clear();
+        }
     }
 
     /* ********************************************************************************************
