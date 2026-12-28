@@ -18,16 +18,19 @@
 package org.apache.doris.datasource.trinoconnector.source;
 
 import org.apache.doris.analysis.BinaryPredicate;
+import org.apache.doris.analysis.BoolLiteral;
 import org.apache.doris.analysis.CastExpr;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.DateLiteral;
 import org.apache.doris.analysis.DecimalLiteral;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.InPredicate;
+import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.LiteralExpr;
 import org.apache.doris.analysis.NullLiteral;
 import org.apache.doris.analysis.SlotRef;
+import org.apache.doris.analysis.StringLiteral;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.thrift.TExprOpcode;
@@ -37,28 +40,36 @@ import com.google.common.collect.Lists;
 import io.airlift.slice.Slices;
 import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
+import io.trino.spi.connector.Constraint;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.Range;
 import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
+import io.trino.spi.type.BigintType;
+import io.trino.spi.type.BooleanType;
+import io.trino.spi.type.CharType;
+import io.trino.spi.type.DateType;
+import io.trino.spi.type.DecimalType;
 import io.trino.spi.type.Int128;
-import io.trino.spi.type.LongTimestamp;
+import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.LongTimestampWithTimeZone;
+import io.trino.spi.type.SmallintType;
 import io.trino.spi.type.TimeZoneKey;
+import io.trino.spi.type.TimestampWithTimeZoneType;
+import io.trino.spi.type.TinyintType;
 import io.trino.spi.type.Type;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
+import io.trino.spi.type.VarcharType;
 
 import java.math.BigDecimal;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.TimeZone;
 
 
 public class TrinoConnectorPredicateConverter {
-    private static final Logger LOG = LogManager.getLogger(TrinoConnectorPredicateConverter.class);
-    private static final String EPOCH_DATE = "1970-01-01";
     private static final String GMT = "GMT";
     private final Map<String, ColumnHandle> trinoConnectorColumnHandleMap;
 
@@ -89,31 +100,87 @@ public class TrinoConnectorPredicateConverter {
         }
     }
 
+    // Only independent equalities can be used to recover Hive partition pruning after fallback.
+    // getConjuncts splits AND only. Never extract an arm of OR or remove a cast.
+    Constraint hivePartitionConstraint(List<Expr> conjuncts, List<?> partitionColumns,
+            Map<?, ?> projection, boolean glue, boolean assumeCanonicalKeys) {
+        Set<ColumnHandle> predicateOnly = new HashSet<>();
+        TupleDomain<ColumnHandle> partitions = TupleDomain.all();
+        for (Expr conjunct : conjuncts) {
+            for (Expr term : conjunct.getConjuncts()) {
+                if (!(term instanceof BinaryPredicate) || term.getOpcode() != TExprOpcode.EQ
+                        || !(term.getChild(0) instanceof SlotRef) || !(term.getChild(1) instanceof LiteralExpr)) {
+                    continue;
+                }
+                String name = ((SlotRef) term.getChild(0)).getColumnName();
+                ColumnHandle column = trinoConnectorColumnHandleMap.get(name);
+                if (!partitionColumns.contains(column)) {
+                    continue;
+                }
+                Type type = trinoConnectorColumnMetadataMap.get(name).getType();
+                LiteralExpr literal = (LiteralExpr) term.getChild(1);
+                if (!isExactPartitionLiteral(type, literal)) {
+                    continue;
+                }
+                try {
+                    partitions = partitions.intersect(binaryPredicateConverter((BinaryPredicate) term));
+                    // DateProjection compares instants before formatting. Hive parses the formatted
+                    // partition names as ISO dates, so compare those values only after projection.
+                    boolean projectedDate = literal instanceof DateLiteral && projection.entrySet().stream()
+                            .anyMatch(e -> ("projection." + name + ".type").equalsIgnoreCase((String) e.getKey())
+                                    && "date".equalsIgnoreCase((String) e.getValue()));
+                    if (projectedDate || (glue && !canUseGlueExpression(name, literal, assumeCanonicalKeys))) {
+                        predicateOnly.add(column);
+                    }
+                } catch (AnalysisException e) {
+                    // An inexact decimal must stay local even if another partition key is usable.
+                    continue;
+                }
+            }
+        }
+        if (predicateOnly.isEmpty() || partitions.isNone()) {
+            return new Constraint(partitions);
+        }
+        // Hive can still prune materialized partitions after projection or Glue lookup.
+        // The SPI requires the predicate to check at least the entire summary.
+        TupleDomain<ColumnHandle> summary = partitions.filter((column, domain) -> !predicateOnly.contains(column));
+        return new Constraint(summary, partitions.asPredicate(), partitions.getDomains().get().keySet());
+    }
+
+    private static boolean canUseGlueExpression(String name, LiteralExpr literal, boolean assumeCanonicalKeys) {
+        // GlueExpressionUtil in Trino 435 skips dates, and non-strings unless canonical keys are enabled.
+        if (literal instanceof DateLiteral || (!assumeCanonicalKeys && !(literal instanceof StringLiteral))) {
+            return true;
+        }
+        if (literal instanceof BoolLiteral || !name.matches("[a-zA-Z_][a-zA-Z_0-9]*")) {
+            return false;
+        }
+        // Glue GetPartitions limits the character set. Trino wraps strings without escaping them.
+        return !(literal instanceof StringLiteral) || literal.getStringValue().codePoints().allMatch(c ->
+                c == '\r' || c == '\n' || c == '\t' || (c >= 0x20 && c != '\'' && c != '\\'
+                        && (c < 0xD800 || c > 0xDFFF) && c != 0xFFFE && c != 0xFFFF));
+    }
+
+    private static boolean isExactPartitionLiteral(Type type, LiteralExpr literal) {
+        // Do not coerce strings to numbers or recover floating-point, padded CHAR or timestamp bounds.
+        if (type instanceof TinyintType || type instanceof SmallintType
+                || type instanceof IntegerType || type instanceof BigintType) {
+            return literal instanceof IntLiteral;
+        }
+        return (type instanceof VarcharType && literal instanceof StringLiteral)
+                || (type instanceof BooleanType && literal instanceof BoolLiteral)
+                || (type instanceof DecimalType && literal instanceof DecimalLiteral)
+                || (type instanceof DateType && literal instanceof DateLiteral
+                        && (literal.getType().isDate() || literal.getType().isDateV2()));
+    }
+
     private TupleDomain<ColumnHandle> compoundPredicateConverter(CompoundPredicate compoundPredicate)
             throws AnalysisException {
         switch (compoundPredicate.getOp()) {
             case AND: {
-                TupleDomain<ColumnHandle> left = null;
-                TupleDomain<ColumnHandle> right = null;
-                try {
-                    left = convertExprToTrinoTupleDomain(compoundPredicate.getChild(0));
-                } catch (AnalysisException e) {
-                    LOG.debug("Left Trino AND predicate is not eligible for pushdown: {}", e.getMessage());
-                }
-                try {
-                    right = convertExprToTrinoTupleDomain(compoundPredicate.getChild(1));
-                } catch (AnalysisException e) {
-                    LOG.debug("Right Trino AND predicate is not eligible for pushdown: {}", e.getMessage());
-                }
-                if (left != null && right != null) {
-                    return left.intersect(right);
-                } else if (left != null) {
-                    return left;
-                } else if (right != null) {
-                    return right;
-                }
-                throw new AnalysisException("Can not convert both sides of compound predicate ["
-                        + compoundPredicate.getOp() + "] to TupleDomain.");
+                // Propagate a failed child so the scan can discard the whole constraint.
+                return convertExprToTrinoTupleDomain(compoundPredicate.getChild(0))
+                        .intersect(convertExprToTrinoTupleDomain(compoundPredicate.getChild(1)));
             }
             case OR: {
                 TupleDomain<ColumnHandle> left = convertExprToTrinoTupleDomain(compoundPredicate.getChild(0));
@@ -141,7 +208,7 @@ public class TrinoConnectorPredicateConverter {
             if (literalExpr == null) {
                 throw new AnalysisException("literalExpr of InPredicate's children is null in inPredicateConverter.");
             }
-            ranges.add(Range.equal(type, convertLiteralToDomainValues(type.getClass(), literalExpr)));
+            ranges.add(Range.equal(type, convertLiteralToDomainValues(type, literalExpr)));
         }
 
         Domain domain = predicate.isNotIn()
@@ -167,39 +234,44 @@ public class TrinoConnectorPredicateConverter {
         Type type = trinoConnectorColumnMetadataMap.get(colName).getType();
         Domain domain = null;
         TExprOpcode opcode = predicate.getOpcode();
+        // Trino pads CHAR with spaces for ordering. Doris compares the materialized bytes.
+        if (type instanceof CharType && (opcode == TExprOpcode.LT || opcode == TExprOpcode.LE
+                || opcode == TExprOpcode.GT || opcode == TExprOpcode.GE)) {
+            throw new AnalysisException("CHAR ordering differs from Doris");
+        }
         switch (opcode) {
             case EQ:
                 domain = Domain.create(ValueSet.ofRanges(Range.equal(type,
-                        convertLiteralToDomainValues(type.getClass(), literalExpr))), false);
+                        convertLiteralToDomainValues(type, literalExpr))), false);
                 break;
             case EQ_FOR_NULL: {
                 if (literalExpr instanceof NullLiteral) {
                     domain = Domain.onlyNull(type);
                 } else {
                     domain = Domain.create(ValueSet.ofRanges(Range.equal(type,
-                            convertLiteralToDomainValues(type.getClass(), literalExpr))), false);
+                            convertLiteralToDomainValues(type, literalExpr))), false);
                 }
                 break;
             }
             case NE:
                 domain = Domain.create(ValueSet.all(type).subtract(ValueSet.ofRanges(Range.equal(type,
-                        convertLiteralToDomainValues(type.getClass(), literalExpr)))), false);
+                        convertLiteralToDomainValues(type, literalExpr)))), false);
                 break;
             case LT:
                 domain = Domain.create(ValueSet.ofRanges(Range.lessThan(type,
-                        convertLiteralToDomainValues(type.getClass(), literalExpr))), false);
+                        convertLiteralToDomainValues(type, literalExpr))), false);
                 break;
             case LE:
                 domain = Domain.create(ValueSet.ofRanges(Range.lessThanOrEqual(type,
-                        convertLiteralToDomainValues(type.getClass(), literalExpr))), false);
+                        convertLiteralToDomainValues(type, literalExpr))), false);
                 break;
             case GT:
                 domain = Domain.create(ValueSet.ofRanges(Range.greaterThan(type,
-                        convertLiteralToDomainValues(type.getClass(), literalExpr))), false);
+                        convertLiteralToDomainValues(type, literalExpr))), false);
                 break;
             case GE:
                 domain = Domain.create(ValueSet.ofRanges(Range.greaterThanOrEqual(type,
-                        convertLiteralToDomainValues(type.getClass(), literalExpr))), false);
+                        convertLiteralToDomainValues(type, literalExpr))), false);
                 break;
             case INVALID_OPCODE:
             default:
@@ -252,9 +324,9 @@ public class TrinoConnectorPredicateConverter {
         ArrayType                                io.trino.spi.block.Block
         MapType                                  io.trino.spi.block.SqlMap
         RowType                                  io.trino.spi.block.SqlRow*/
-    private Object convertLiteralToDomainValues(Class<? extends Type> type, LiteralExpr literalExpr)
+    private Object convertLiteralToDomainValues(Type type, LiteralExpr literalExpr)
             throws AnalysisException {
-        switch (type.getSimpleName()) {
+        switch (type.getClass().getSimpleName()) {
             case "BooleanType":
                 return literalExpr.getRealValue();
             case "TinyintType":
@@ -266,17 +338,17 @@ public class TrinoConnectorPredicateConverter {
                 return (long) Float.floatToIntBits((float) literalExpr.getDoubleValue());
             case "DoubleType":
                 return literalExpr.getDoubleValue();
-            case "ShortDecimalType": {
-                BigDecimal value = (BigDecimal) literalExpr.getRealValue();
-                BigDecimal tmpValue = new BigDecimal(Math.pow(10, DecimalLiteral.getBigDecimalScale(value)));
-                value = value.multiply(tmpValue);
-                return value.longValue();
-            }
+            case "ShortDecimalType":
             case "LongDecimalType": {
+                DecimalType decimal = (DecimalType) type;
                 BigDecimal value = (BigDecimal) literalExpr.getRealValue();
-                BigDecimal tmpValue = new BigDecimal(Math.pow(10, DecimalLiteral.getBigDecimalScale(value)));
-                value = value.multiply(tmpValue);
-                return Int128.valueOf(value.toBigIntegerExact());
+                // Trino stores an integer in units of the column scale. Never round the bound.
+                BigDecimal scaled = value.movePointRight(decimal.getScale());
+                try {
+                    return decimal.isShort() ? scaled.longValueExact() : Int128.valueOf(scaled.toBigIntegerExact());
+                } catch (ArithmeticException e) {
+                    throw new AnalysisException("Inexact Trino decimal bound", e);
+                }
             }
             case "CharType":
             case "VarbinaryType":
@@ -287,18 +359,20 @@ public class TrinoConnectorPredicateConverter {
                 }
                 return Slices.utf8Slice(literalExpr.getStringValue());
             case "DateType":
-                return ((DateLiteral) literalExpr).daynr() - new DateLiteral(EPOCH_DATE).daynr();
+                // Match TrinoConnectorColumnValue.getDate(). Doris daynr differs in January and February of year 0.
+                return ((DateLiteral) literalExpr).getTimeFormatter().toLocalDate().toEpochDay();
             case "ShortTimestampType": {
                 DateLiteral dateLiteral = (DateLiteral) literalExpr;
                 // unixTimestamp already includes milliseconds; only add the sub-millisecond remainder.
                 return dateLiteral.getUnixTimestampWithMicroseconds(TimeZone.getTimeZone(GMT));
             }
-            case "LongTimestampType": {
-                DateLiteral dateLiteral = (DateLiteral) literalExpr;
-                long epochMicros = dateLiteral.getUnixTimestampWithMicroseconds(TimeZone.getTimeZone(GMT));
-                return new LongTimestamp(epochMicros, 0);
-            }
+            case "LongTimestampType":
+                // All long timestamps without a time zone are finer than Doris microseconds.
+                throw new AnalysisException("Timestamp precision exceeds Doris precision");
             case "LongTimestampWithTimeZoneType": {
+                if (((TimestampWithTimeZoneType) type).getPrecision() > 6) {
+                    throw new AnalysisException("Timestamp precision exceeds Doris precision");
+                }
                 DateLiteral dateLiteral = (DateLiteral) literalExpr;
                 // TIMESTAMPTZ literals store UTC components, independent of the session timezone.
                 TimeZone zone = dateLiteral.getType().isTimeStampTz()
@@ -325,7 +399,7 @@ public class TrinoConnectorPredicateConverter {
             case "MapType":
             case "RowType":
             default:
-                throw new AnalysisException("Do not support convert trino type [" + type.getSimpleName()
+                throw new AnalysisException("Do not support convert trino type [" + type.getClass().getSimpleName()
                         + "] to domain values.");
         }
     }

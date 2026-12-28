@@ -17,6 +17,7 @@
 
 package org.apache.doris.datasource.trinoconnector.source;
 
+import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.TableIf;
@@ -51,6 +52,7 @@ import io.airlift.json.ObjectMapperProvider;
 import io.trino.Session;
 import io.trino.SystemSessionProperties;
 import io.trino.block.BlockJsonSerde;
+import io.trino.connector.ConnectorName;
 import io.trino.metadata.BlockEncodingManager;
 import io.trino.metadata.HandleJsonModule;
 import io.trino.metadata.HandleResolver;
@@ -81,6 +83,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -92,6 +95,7 @@ import java.util.stream.Collectors;
 
 public class TrinoConnectorScanNode extends FileQueryScanNode {
     private static final Logger LOG = LogManager.getLogger(TrinoConnectorScanNode.class);
+    private static final ConnectorName HIVE = new ConnectorName("hive");
     private static final int minScheduleSplitBatchSize = 10;
     private TrinoConnectorSource source = null;
     private ObjectMapperProvider objectMapperProvider;
@@ -118,24 +122,65 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
             return;
         }
         TupleDomain<ColumnHandle> summary = TupleDomain.all();
-        TrinoConnectorPredicateConverter trinoConnectorPredicateConverter = new TrinoConnectorPredicateConverter(
-                source.getTargetTable().getColumnHandleMap(),
-                source.getTargetTable().getColumnMetadataMap());
-        for (int i = 0; i < conjuncts.size(); ++i) {
-            try {
-                summary = summary.intersect(
-                        trinoConnectorPredicateConverter.convertExprToTrinoTupleDomain(conjuncts.get(i)));
-            } catch (AnalysisException e) {
-                LOG.debug("Trino predicate is not eligible for pushdown: {}", e.getMessage());
-            } catch (RuntimeException e) {
-                LOG.warn("Failed to convert a predicate to a Trino tuple domain", e);
+        TrinoConnectorPredicateConverter converter = new TrinoConnectorPredicateConverter(
+                source.getTargetTable().getColumnHandleMap(), source.getTargetTable().getColumnMetadataMap());
+        try {
+            for (Expr conjunct : conjuncts) {
+                summary = summary.intersect(converter.convertExprToTrinoTupleDomain(conjunct));
+            }
+            constraint = new Constraint(summary);
+            return;
+        } catch (AnalysisException e) {
+            LOG.debug("Trino predicate is not eligible for pushdown: {}", e.getMessage());
+        } catch (RuntimeException e) {
+            LOG.warn("Failed to convert predicates to a Trino tuple domain", e);
+        }
+        constraint = HIVE.equals(source.getConnectorName()) ? hivePartitionConstraint(converter)
+                : Constraint.alwaysTrue();
+    }
+
+    // Hive may require a partition constraint even when another predicate must stay local.
+    private Constraint hivePartitionConstraint(TrinoConnectorPredicateConverter converter) {
+        try {
+            // The Hive plugin has its own class loader. Use the resolved HiveTableHandle directly:
+            // the SPI getTableMetadata also parses unrelated SerDe properties and can fail on them.
+            ConnectorTableHandle table = source.getTrinoConnectorTableHandle();
+            List<?> keys = (List<?>) table.getClass().getMethod("getPartitionColumns").invoke(table);
+            Map<String, String> options = source.getCatalog().getTrinoConnectorPropertiesWithCreateTime();
+            Map<?, ?> projection = partitionProjection(table, options);
+            boolean glue = projection.isEmpty() && "glue".equalsIgnoreCase(options.get("hive.metastore"));
+            boolean canonical = Boolean.parseBoolean(
+                    options.get("hive.metastore.glue.assume-canonical-partition-keys"));
+            return converter.hivePartitionConstraint(conjuncts, keys, projection, glue, canonical);
+        } catch (ReflectiveOperationException | RuntimeException e) {
+            LOG.warn("Failed to recover Hive partition pruning for a local Trino filter", e);
+            return Constraint.alwaysTrue();
+        }
+    }
+
+    // HiveMetastoreClosure projects partitions before consulting Glue. An injected partition
+    // column needs its exact value in the summary even when Glue could not render that literal.
+    private static Map<?, ?> partitionProjection(ConnectorTableHandle table, Map<String, String> options)
+            throws ReflectiveOperationException {
+        if (Boolean.parseBoolean(options.get("hive.partition-projection-enabled"))) {
+            Optional<?> parameters = (Optional<?>) table.getClass().getMethod("getTableParameters").invoke(table);
+            if (parameters.isPresent()) {
+                Map<?, ?> properties = (Map<?, ?>) parameters.get();
+                if ("true".equalsIgnoreCase((String) properties.get("projection.enabled"))
+                        && !"true".equalsIgnoreCase((String) properties.get("trino.partition_projection.ignore"))) {
+                    return properties;
+                }
             }
         }
-        constraint = new Constraint(summary);
+        return Collections.emptyMap();
     }
 
     @Override
     public List<Split> getSplits(int numBackends) throws UserException {
+        // Trino applyFilter does not accept an unsatisfiable constraint.
+        if (constraint.getSummary().isNone()) {
+            return Collections.emptyList();
+        }
         // 1. Get necessary objects
         Connector connector = source.getConnector();
         connectorMetadata = source.getConnectorMetadata();
