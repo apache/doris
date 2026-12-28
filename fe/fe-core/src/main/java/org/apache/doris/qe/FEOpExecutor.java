@@ -215,7 +215,7 @@ public class FEOpExecutor {
             params.setCurrentRoles(new HashSet<>(sessionRoleOverride));
             if (ctx.getAuthenticatedIdentity() != null) {
                 // the master's audit row names the account that authenticated the connection
-                params.setAuthenticatedUserIdent(ctx.getAuthenticatedIdentity().toThrift());
+                params.setAuditLoginUser(ctx.getAuthenticatedIdentity().getQualifiedUser());
             }
         }
         params.setSessionId(ctx.getSessionId());

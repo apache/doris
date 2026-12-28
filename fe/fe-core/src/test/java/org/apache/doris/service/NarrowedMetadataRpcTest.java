@@ -23,15 +23,22 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.datasource.test.TestExternalCatalog;
+import org.apache.doris.job.common.JobType;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectPoolMgr;
+import org.apache.doris.tablefunction.JobsTableValuedFunction;
+import org.apache.doris.tablefunction.MetadataTableValuedFunction;
+import org.apache.doris.tablefunction.MvInfosTableValuedFunction;
+import org.apache.doris.tablefunction.TasksTableValuedFunction;
 import org.apache.doris.thrift.TDescribeTablesParams;
 import org.apache.doris.thrift.TFetchSchemaTableDataRequest;
 import org.apache.doris.thrift.TFetchSchemaTableDataResult;
 import org.apache.doris.thrift.TGetDbsParams;
 import org.apache.doris.thrift.TGetTablesParams;
+import org.apache.doris.thrift.TJobsMetadataParams;
 import org.apache.doris.thrift.TListPrivilegesResult;
+import org.apache.doris.thrift.TMaterializedViewsMetadataParams;
 import org.apache.doris.thrift.TMetadataTableRequestParams;
 import org.apache.doris.thrift.TMetadataType;
 import org.apache.doris.thrift.TSchemaScanNode;
@@ -39,8 +46,10 @@ import org.apache.doris.thrift.TSchemaTableName;
 import org.apache.doris.thrift.TSchemaTableRequestParams;
 import org.apache.doris.thrift.TShowProcessListRequest;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TTasksMetadataParams;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Sets;
 import org.junit.jupiter.api.Assertions;
@@ -293,6 +302,85 @@ public class NarrowedMetadataRpcTest extends TestWithFeService {
                 .contains("meta_fn_ctl"));
     }
 
+    /**
+     * mv_infos(), jobs() and tasks() name the caller and its role subset in parameters of their own as well.
+     * The plan of a narrowed session fills them, that of any other session does not.
+     */
+    @Test
+    public void testMvJobAndTaskFunctionsNameTheRoleSubset() throws Exception {
+        MetadataTableValuedFunction mvInfos = new MvInfosTableValuedFunction(ImmutableMap.of("database", "test"));
+        MetadataTableValuedFunction jobs = new JobsTableValuedFunction(ImmutableMap.of("type", "mv"));
+        MetadataTableValuedFunction tasks = new TasksTableValuedFunction(ImmutableMap.of("type", "mv"));
+        List<String> columns = Collections.emptyList();
+        connectContext.setThreadLocalInfo();
+        Assertions.assertFalse(mvInfos.getMetaScanRange(columns).getMaterializedViewsParams().isSetCurrentRoles());
+        Assertions.assertFalse(jobs.getMetaScanRange(columns).getJobsParams().isSetCurrentRoles());
+        Assertions.assertFalse(tasks.getMetaScanRange(columns).getTasksParams().isSetCurrentRoles());
+
+        connectContext.applySessionNarrowing(CAROL, NARROWED);
+        try {
+            Assertions.assertEquals(NARROWED,
+                    mvInfos.getMetaScanRange(columns).getMaterializedViewsParams().getCurrentRoles());
+            Assertions.assertEquals(NARROWED, jobs.getMetaScanRange(columns).getJobsParams().getCurrentRoles());
+            Assertions.assertEquals(NARROWED, tasks.getMetaScanRange(columns).getTasksParams().getCurrentRoles());
+        } finally {
+            connectContext.revertSessionNarrowing();
+        }
+    }
+
+    /**
+     * A request that names the role subset in the parameters of mv_infos() or jobs() alone, as a BE that does
+     * not stamp the request itself sends it, is answered under that subset.
+     */
+    @Test
+    public void testRoleSubsetInTheFunctionParametersNarrows() throws Exception {
+        createDatabase("mv_perso");
+        createTable("create table mv_perso.base (k int) distributed by hash(k) buckets 1"
+                + " properties('replication_num' = '1')");
+        createMvByNereids("create materialized view mv_perso.mv_carol BUILD DEFERRED REFRESH COMPLETE ON MANUAL"
+                + " DISTRIBUTED BY RANDOM BUCKETS 1 PROPERTIES ('replication_num' = '1')"
+                + " as select * from mv_perso.base");
+        grantPriv("GRANT SELECT_PRIV ON internal.mv_perso.* TO 'carol'@'%';");
+        FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
+
+        Assertions.assertEquals(1, rows(impl.fetchSchemaTableData(mvInfosOfCarol(null))));
+        Assertions.assertEquals(0, rows(impl.fetchSchemaTableData(mvInfosOfCarol(NARROWED))));
+        Assertions.assertEquals(1, rows(impl.fetchSchemaTableData(mvJobsOfCarol(null))));
+        Assertions.assertEquals(0, rows(impl.fetchSchemaTableData(mvJobsOfCarol(NARROWED))));
+        // the narrowing did not stick to the handler thread
+        Assertions.assertEquals(1, rows(impl.fetchSchemaTableData(mvInfosOfCarol(null))));
+    }
+
+    private static TFetchSchemaTableDataRequest mvInfosOfCarol(Set<String> currentRoles) {
+        TMaterializedViewsMetadataParams mvParams = new TMaterializedViewsMetadataParams();
+        mvParams.setDatabase("mv_perso");
+        mvParams.setCurrentUserIdent(CAROL.toThrift());
+        mvParams.setCurrentRoles(currentRoles);
+        TMetadataTableRequestParams params = new TMetadataTableRequestParams();
+        params.setMetadataType(TMetadataType.MATERIALIZED_VIEWS);
+        params.setMaterializedViewsMetadataParams(mvParams);
+        return metadataTable(params);
+    }
+
+    private static TFetchSchemaTableDataRequest mvJobsOfCarol(Set<String> currentRoles) {
+        TJobsMetadataParams jobParams = new TJobsMetadataParams();
+        jobParams.setType(JobType.MV.name());
+        jobParams.setCurrentUserIdent(CAROL.toThrift());
+        jobParams.setCurrentRoles(currentRoles);
+        TMetadataTableRequestParams params = new TMetadataTableRequestParams();
+        params.setMetadataType(TMetadataType.JOBS);
+        params.setJobsMetadataParams(jobParams);
+        return metadataTable(params);
+    }
+
+    private static TFetchSchemaTableDataRequest metadataTable(TMetadataTableRequestParams params) {
+        params.setColumnsName(Lists.newArrayList("Name"));
+        TFetchSchemaTableDataRequest request = new TFetchSchemaTableDataRequest();
+        request.setSchemaTableName(TSchemaTableName.METADATA_TABLE);
+        request.setMetadaTableParams(params);
+        return request;
+    }
+
     @Test
     public void testNarrowedRequestWithoutIdentityFailsClosed() throws Exception {
         FrontendServiceImpl impl = new FrontendServiceImpl(exeEnv);
@@ -300,6 +388,17 @@ public class NarrowedMetadataRpcTest extends TestWithFeService {
         request.getSchemaTableParams().unsetCurrentUserIdent();
         TFetchSchemaTableDataResult result = impl.fetchSchemaTableData(request);
         Assertions.assertNotEquals(TStatusCode.OK, result.getStatus().getStatusCode());
+
+        // the same for a role subset named in the parameters of the function alone
+        TTasksMetadataParams taskParams = new TTasksMetadataParams();
+        taskParams.setType(JobType.MV.name());
+        taskParams.setCurrentRoles(NARROWED);
+        TMetadataTableRequestParams params = new TMetadataTableRequestParams();
+        params.setMetadataType(TMetadataType.TASKS);
+        params.setTasksMetadataParams(taskParams);
+        result = impl.fetchSchemaTableData(metadataTable(params));
+        Assertions.assertEquals(Collections.singletonList("current user ident is not set for a narrowed request"),
+                result.getStatus().getErrorMsgs());
     }
 
     /**

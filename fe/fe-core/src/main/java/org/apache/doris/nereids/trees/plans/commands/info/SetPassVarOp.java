@@ -84,7 +84,7 @@ public class SetPassVarOp extends SetVarOp {
         // invisible credential. Never through a session-narrowed (SU) session
         // either: the switcher is not the person, so a credential change needs
         // the GRANT privilege of the narrowed set.
-        if (isSelf && !retainCurrentPassword && ctx.getAuthenticatedIdentity() == null) {
+        if (isSelf && !retainCurrentPassword && !ctx.isSessionRoleNarrowed()) {
             return;
         }
 

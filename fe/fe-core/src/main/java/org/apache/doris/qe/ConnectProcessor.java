@@ -608,9 +608,11 @@ public abstract class ConnectProcessor {
         ctx.setSessionRoleOverride(roles);
         // the narrowing replaces every role source: no session role restored from the request counts
         ctx.setAuthenticatedRoles(Collections.emptySet());
-        if (request.isSetAuthenticatedUserIdent()) {
-            // audit only: the master's row names the account that authenticated the connection
-            ctx.setAuthenticatedIdentity(UserIdentity.fromThrift(request.getAuthenticatedUserIdent()));
+        if (request.isSetAuditLoginUser()) {
+            // audit only: the master's row names the account that authenticated the connection. The request
+            // carries its name without the host pattern, and nothing on this side reads more than the name
+            ctx.setAuthenticatedIdentity(
+                    UserIdentity.createAnalyzedUserIdentWithIp(request.getAuditLoginUser(), "%"));
         }
     }
 

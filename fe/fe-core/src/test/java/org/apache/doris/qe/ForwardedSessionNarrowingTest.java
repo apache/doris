@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.PassVar;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.AnalysisException;
@@ -32,6 +33,8 @@ import org.apache.doris.ha.FrontendNodeType;
 import org.apache.doris.mysql.MysqlCapability;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.commands.ShowProcessListCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.SetPassVarOp;
+import org.apache.doris.nereids.trees.plans.commands.info.SetUserPropertyVarOp;
 import org.apache.doris.persist.HbPackage;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.system.Frontend;
@@ -103,7 +106,7 @@ public class ForwardedSessionNarrowingTest extends TestWithFeService {
         TMasterOpRequest plain = forwardRequestOf(ctx);
         Assertions.assertFalse(plain.isSetIsSuUser());
         Assertions.assertFalse(plain.isSetCurrentRoles());
-        Assertions.assertFalse(plain.isSetAuthenticatedUserIdent());
+        Assertions.assertFalse(plain.isSetAuditLoginUser());
 
         ctx.setAuthenticatedIdentity(ident("svc"));
         ctx.setSessionRoleOverride(Sets.newHashSet("tenant_a", "tenant_a_scoped"));
@@ -112,8 +115,8 @@ public class ForwardedSessionNarrowingTest extends TestWithFeService {
         Assertions.assertEquals(Sets.newHashSet("tenant_a", "tenant_a_scoped"), narrowed.getCurrentRoles());
         // the identity the master rebuilds is still the session's (switched-to) identity ...
         Assertions.assertEquals(ctx.getQualifiedUser(), narrowed.getUser());
-        // ... and the account that authenticated the connection rides along for the master's audit row
-        Assertions.assertEquals(ident("svc").toThrift(), narrowed.getAuthenticatedUserIdent());
+        // ... and the name of the account that authenticated the connection rides along for the master's audit row
+        Assertions.assertEquals("svc", narrowed.getAuditLoginUser());
     }
 
     /**
@@ -237,14 +240,14 @@ public class ForwardedSessionNarrowingTest extends TestWithFeService {
         TMasterOpRequest request = new TMasterOpRequest();
         request.setIsSuUser(true);
         request.setCurrentRoles(Sets.newHashSet("tenant_b"));
-        request.setAuthenticatedUserIdent(ident("svc").toThrift());
+        request.setAuditLoginUser("svc");
 
         ConnectContext proxy = new ConnectContext();
         proxy.setCurrentUserIdentity(bob);
         ConnectProcessor.applyForwardedSessionNarrowing(proxy, request);
         Assertions.assertEquals(Collections.singleton("tenant_b"), proxy.getSessionRoleOverride());
         // the master's audit row names the switcher, the effective identity stays the target
-        Assertions.assertEquals("svc", proxy.getAuthenticatedIdentity().getQualifiedUser());
+        Assertions.assertEquals("svc", AuditLogHelper.authenticatedUser(proxy));
         Assertions.assertEquals("bob", proxy.getCurrentUserIdentity().getQualifiedUser());
 
         proxy.setThreadLocalInfo();
@@ -256,6 +259,36 @@ public class ForwardedSessionNarrowingTest extends TestWithFeService {
         }
         // the same identity checked outside the proxy session sees its full union
         Assertions.assertTrue(canSelectDb(bob, "perso"));
+    }
+
+    /**
+     * The login name a switched request carries serves the audit row only: the master closes the "own account"
+     * branch of a credential or property change on the narrowing itself, with the login name or without it.
+     */
+    @Test
+    public void testMasterClosesTheSelfBranchesWithoutTheLoginName() throws Exception {
+        addUser("fwd_self", true);
+        createRole("fwd_self_role");
+        grantRole("GRANT 'fwd_self_role' TO 'fwd_self'@'%'");
+        for (String login : new String[] {"svc", null}) {
+            TMasterOpRequest request = new TMasterOpRequest();
+            request.setIsSuUser(true);
+            request.setCurrentRoles(Collections.singleton("fwd_self_role"));
+            request.setAuditLoginUser(login);
+            ConnectContext proxy = new ConnectContext();
+            proxy.setCurrentUserIdentity(ident("fwd_self"));
+            ConnectProcessor.applyForwardedSessionNarrowing(proxy, request);
+            proxy.setThreadLocalInfo();
+            try {
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> new SetPassVarOp(null, new PassVar("", true)).validate(proxy));
+                Assertions.assertThrows(AnalysisException.class,
+                        () -> new SetUserPropertyVarOp("fwd_self", "default_init_catalog", "internal")
+                                .validate(proxy));
+            } finally {
+                connectContext.setThreadLocalInfo();
+            }
+        }
     }
 
     /**

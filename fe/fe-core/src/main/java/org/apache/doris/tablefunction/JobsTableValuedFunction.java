@@ -31,6 +31,7 @@ import org.apache.doris.thrift.TMetadataType;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Maps;
 
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 
@@ -97,6 +98,9 @@ public class JobsTableValuedFunction extends MetadataTableValuedFunction {
         TJobsMetadataParams jobParam = new TJobsMetadataParams();
         jobParam.setType(jobType.name());
         jobParam.setCurrentUserIdent(ConnectContext.get().getCurrentUserIdentityForRpc());
+        if (ConnectContext.get().isSessionRoleNarrowed()) {
+            jobParam.setCurrentRoles(new HashSet<>(ConnectContext.get().getSessionRoleOverride()));
+        }
         metaScanRange.setJobsParams(jobParam);
         return metaScanRange;
     }

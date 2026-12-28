@@ -265,6 +265,7 @@ import org.apache.doris.thrift.TMasterOpResult;
 import org.apache.doris.thrift.TMasterResult;
 import org.apache.doris.thrift.TMaxComputeBlockIdRequest;
 import org.apache.doris.thrift.TMaxComputeBlockIdResult;
+import org.apache.doris.thrift.TMetadataTableRequestParams;
 import org.apache.doris.thrift.TMySqlLoadAcquireTokenResult;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TNodeInfo;
@@ -3564,8 +3565,21 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             currentUserIdent = request.getSchemaTableParams().current_user_ident;
             currentRoles = request.getSchemaTableParams().current_roles;
         } else if (request.isSetMetadaTableParams()) {
-            currentUserIdent = request.getMetadaTableParams().current_user_ident;
-            currentRoles = request.getMetadaTableParams().current_roles;
+            TMetadataTableRequestParams params = request.getMetadaTableParams();
+            currentUserIdent = params.current_user_ident;
+            currentRoles = params.current_roles;
+            // mv_infos(), jobs() and tasks() also name the caller and its role subset in parameters of their
+            // own, which a BE that does not stamp the request itself returns as the plan gave them
+            if (currentRoles == null && params.isSetMaterializedViewsMetadataParams()) {
+                currentUserIdent = params.getMaterializedViewsMetadataParams().current_user_ident;
+                currentRoles = params.getMaterializedViewsMetadataParams().current_roles;
+            } else if (currentRoles == null && params.isSetJobsMetadataParams()) {
+                currentUserIdent = params.getJobsMetadataParams().current_user_ident;
+                currentRoles = params.getJobsMetadataParams().current_roles;
+            } else if (currentRoles == null && params.isSetTasksMetadataParams()) {
+                currentUserIdent = params.getTasksMetadataParams().current_user_ident;
+                currentRoles = params.getTasksMetadataParams().current_roles;
+            }
         }
         if (currentRoles != null && currentUserIdent == null) {
             // a narrowed request must say whom it narrows; never fall back to the full role union
