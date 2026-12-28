@@ -109,6 +109,36 @@ static void create_table_desc(TDescriptorTable& t_desc_table, TTableDescriptor& 
     }
 };
 
+TEST_F(ParquetReaderTest, mapped_column_absent_from_footer) {
+    io::FileReaderSPtr file;
+    auto st = io::global_local_filesystem()->open_file(
+            "./be/test/exec/test_data/parquet_scanner/type-decoder.parquet", &file);
+    ASSERT_TRUE(st.ok()) << st;
+    cctz::time_zone ctz;
+    TimezoneUtils::find_cctz_time_zone(TimezoneUtils::default_time_zone, ctz);
+    TFileScanRangeParams params;
+    TFileRangeDesc range;
+    range.start_offset = 0;
+    range.size = file->size();
+    RuntimeState state;
+    std::vector<std::string> columns = {"int_col", "absent_col"};
+    ParquetReader reader(nullptr, params, range, 4064, &ctz, nullptr, &state, &cache);
+    reader.set_file_reader(file);
+    // The identity mapping claims both columns exist, but only int_col is in the footer.
+    std::unordered_map<std::string, uint32_t> positions = {{"int_col", 0}, {"absent_col", 1}};
+    phmap::flat_hash_map<int, std::vector<std::shared_ptr<ColumnPredicate>>> predicates;
+    st = reader.init_reader(columns, &positions, {}, predicates, nullptr, nullptr, nullptr, nullptr,
+                            nullptr);
+    ASSERT_TRUE(st.ok()) << st;
+    st = reader.set_fill_columns({}, {});
+    ASSERT_TRUE(st.is<ErrorCode::CORRUPTION>()) << st;
+    EXPECT_NE(st.to_string().find("absent_col"), std::string::npos) << st;
+
+    // An explicit NULL default can supply a column outside the physical file.
+    st = reader.set_fill_columns({}, {{"absent_col", nullptr}});
+    EXPECT_TRUE(st.ok()) << st;
+}
+
 TEST_F(ParquetReaderTest, normal) {
     TDescriptorTable t_desc_table;
     TTableDescriptor t_table_desc;
