@@ -642,19 +642,23 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
         }
 
         // ------------------------------------------- non-movable project expression
-        // assert_true in the projection must keep evaluating below the TopN: the
-        // ordinary path raises for the rejected far rows (the fixture has id%7=0
-        // tags), while a bounded fetch that truncates before the Project would
-        // silently succeed. The rewrite declines, so both legs raise the same error.
+        // The nearest row (id=7) already has tag=0, so even an incorrect bounded
+        // ANN fetch could raise "bad tag". Check the plan as well as both errors.
         def queryWithAssertTrue = """select id, assert_true(tag > 0, 'bad tag') from ann_l2
                 order by l2_distance_approximate(embedding, ${probe}) limit 5"""
-        sql "set enable_paimon_rust_reader=0"
-        def bruteAssertError = expectValidationError(queryWithAssertTrue)
-        sql "set enable_paimon_rust_reader=1"
-        def annAssertError = expectValidationError(queryWithAssertTrue)
-        assertNotNull("the ordinary path must reject a failing assert_true", bruteAssertError)
-        assertEquals(bruteAssertError, annAssertError,
-                "a non-movable projection must not be truncated by a bounded fetch")
+        for (int rustReader : [0, 1]) {
+            sql "set enable_paimon_rust_reader=${rustReader}"
+            if (rustReader == 1) {
+                explain {
+                    sql queryWithAssertTrue
+                    notContains "annSortColumnName="
+                }
+            }
+            test {
+                sql queryWithAssertTrue
+                exception "[INVALID_ARGUMENT]bad tag"
+            }
+        }
 
         // ------------------------------------------- IN predicate with a NULL option
         // tag IN (0, 1, NULL) passes the shape whitelist (every option is a

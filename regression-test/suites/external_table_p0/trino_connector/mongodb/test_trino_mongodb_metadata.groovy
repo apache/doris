@@ -37,8 +37,9 @@ suite("test_trino_mongodb_metadata", "p0,external") {
     sql "SWITCH mongodb_metadata_test"
     sql "USE doris_mongodb_test"
 
-    // The native and M1 fixtures share this server with the Trino fixture.
-    def databases = sql("SHOW DATABASES").collect { it[0] } - ["doris_mongodb_m1", "doris_mongodb_native"]
+    // Ignore only databases created by the other MongoDB Docker fixtures.
+    def otherFixtures = ["doris_mongodb_m1", "doris_mongodb_native", "doris_mongodb_pagination", "uuid_transport"]
+    def databases = sql("SHOW DATABASES").collect { it[0] } - otherFixtures
     assertEquals(["doris_mongodb_test", "information_schema", "mysql"], databases.sort())
 
     order_qt_tables """SHOW TABLES"""
