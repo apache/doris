@@ -62,6 +62,7 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 
@@ -184,18 +185,16 @@ public class TrinoConnectorScanNodeTest {
     }
 
     @Test
-    public void testProjectedDateUsesPhysicalNameAndPreservesIsoPruning() throws Exception {
+    public void testProjectedDateUsesPhysicalNameAndChecksHistoricalDate() throws Exception {
         hivePartitionedBy(dateKey);
         Mockito.when(dateKey.getName()).thenReturn("D");
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(catalog.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "true"));
         Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
                 "projection.enabled", "true", "projection.D.type", "injected", "projection.d.type", "date")));
         assertDatePartition("1970-01-01", 0L);
         Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
                 "projection.enabled", "true", "projection.D.type", "date", "projection.D.format", "yyyy-MM-dd")));
-        assertDatePartition("2024-01-01", java.time.LocalDate.of(2024, 1, 1).toEpochDay());
-        assertDatePartition("1969-12-31", -1L);
         Expr historical = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "d"),
                 new DateLiteral("1582-10-04", Type.DATEV2));
         Constraint mixed = scan(historical, local);
@@ -205,9 +204,50 @@ public class TrinoConnectorScanNodeTest {
     }
 
     @Test
+    public void testIsoProjectionUsesFormatCalendar() throws Exception {
+        TrinoConnectorPredicateConverter converter = new TrinoConnectorPredicateConverter(
+                source.getTargetTable().getColumnHandleMap(), source.getTargetTable().getColumnMetadataMap());
+        Map<String, String> projection = ImmutableMap.of("projection.d.type", "date",
+                "projection.d.format", "yyyy-MM-dd");
+        for (String date : ImmutableList.of("1969-12-31", "2024-01-01", "2567-01-01")) {
+            Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "d"),
+                    new DateLiteral(date, Type.DATEV2));
+            List<Expr> filters = ImmutableList.of(key, local);
+            long day = java.time.LocalDate.parse(date).toEpochDay();
+            Constraint ordinary = converter.hivePartitionConstraint(filters, ImmutableList.of(dateKey),
+                    projection, false, false, Locale.US);
+            Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(dateKey,
+                    Domain.singleValue(DateType.DATE, day))), ordinary.getSummary());
+            Constraint buddhist = converter.hivePartitionConstraint(filters, ImmutableList.of(dateKey),
+                    projection, false, false, Locale.forLanguageTag("th-TH-u-ca-buddhist"));
+            Assert.assertTrue(buddhist.getSummary().isAll());
+            Assert.assertTrue(buddhist.predicate().get().test(ImmutableMap.of(dateKey,
+                    NullableValue.of(DateType.DATE, day))));
+            Assert.assertFalse(buddhist.predicate().get().test(ImmutableMap.of(dateKey,
+                    NullableValue.of(DateType.DATE, java.time.LocalDate.parse(date).minusYears(543).toEpochDay()))));
+        }
+    }
+
+    @Test
+    public void testNegativeSubDayProjectionFiltersParsedDates() throws Exception {
+        hivePartitionedBy(dateKey);
+        Mockito.when(catalog.getHivePartitionOptions())
+                .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "true"));
+        Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
+                "projection.enabled", "true", "projection.d.type", "date", "projection.d.format", "yyyy-MM-dd",
+                "projection.d.interval.unit", "hours")));
+        Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "d"),
+                new DateLiteral("1969-12-31", Type.DATEV2));
+        Constraint mixed = scan(key, local);
+        Assert.assertTrue(mixed.getSummary().isAll());
+        Assert.assertTrue(mixed.predicate().get().test(ImmutableMap.of(dateKey, NullableValue.of(DateType.DATE, -1L))));
+        Assert.assertFalse(mixed.predicate().get().test(ImmutableMap.of(dateKey, NullableValue.of(DateType.DATE, 0L))));
+    }
+
+    @Test
     public void testHiveDateProjectionChecksParsedPartitionValues() throws Exception {
         hivePartitionedBy(dateKey, partition);
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(catalog.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "true"));
         Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
                 "projection.enabled", "true", "projection.d.type", "date", "projection.d.format", "yyyy-dd-MM",
@@ -230,7 +270,7 @@ public class TrinoConnectorScanNodeTest {
     public void testHiveGlueProjectionBypassesGlueExpressions() throws Exception {
         hivePartitionedBy(partition);
         Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("O'Brien"));
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(catalog.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.metastore", "Glue", "hive.partition-projection-enabled", "true"));
         Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
                 "projection.enabled", "true", "projection.p.type", "injected")));
@@ -247,11 +287,11 @@ public class TrinoConnectorScanNodeTest {
         hivePartitionedBy(flag);
         Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "flag"),
                 new BoolLiteral(true));
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(catalog.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.metastore", "glue"));
         Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(flag,
                 Domain.singleValue(BooleanType.BOOLEAN, true))), scan(key, local).getSummary());
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime()).thenReturn(ImmutableMap.of(
+        Mockito.when(catalog.getHivePartitionOptions()).thenReturn(ImmutableMap.of(
                 "hive.metastore", "glue", "hive.metastore.glue.assume-canonical-partition-keys", "true"));
         Assert.assertTrue(scan(key, local).getSummary().isAll());
     }
@@ -264,7 +304,7 @@ public class TrinoConnectorScanNodeTest {
         Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(partition,
                 Domain.singleValue(VarcharType.VARCHAR, Slices.utf8Slice("O'Brien")))),
                 scan(quoted, local).getSummary());
-        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+        Mockito.when(catalog.getHivePartitionOptions())
                 .thenReturn(ImmutableMap.of("hive.metastore", "glue"));
         Assert.assertTrue(scan(quoted, local).getSummary().isAll());
         for (String value : ImmutableList.of("a\0", "a\b", "a\032", "a\\b", "a\uffff")) {
