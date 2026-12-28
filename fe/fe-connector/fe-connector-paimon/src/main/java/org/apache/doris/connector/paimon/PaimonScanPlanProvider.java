@@ -37,6 +37,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.properties.StorageProperties;
+import org.apache.doris.foundation.format.AvroFileSplitSize;
 import org.apache.doris.rpc.HdfsParams;
 import org.apache.doris.thrift.TBlobReadProvider;
 import org.apache.doris.thrift.TBlobReadResource;
@@ -154,7 +155,7 @@ import java.util.stream.Collectors;
  *   <li><b>JNI reader</b> (default): Serializes the entire Paimon {@code Split} object.
  *       BE calls back into Paimon Java code via JNI.</li>
  *   <li><b>Native reader</b>: When {@code DataSplit.convertToRawFiles()} succeeds and
- *       all files are ORC/Parquet. BE reads files natively.</li>
+ *       all files are eligible ORC/Parquet/Avro files. BE reads files natively.</li>
  *   <li><b>COUNT pushdown</b>: When the query is COUNT(*) and the split has
  *       pre-computed merged row count.</li>
  * </ol>
@@ -196,7 +197,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     // Session variable name (byte-identical to SessionVariable.FORCE_JNI_SCANNER) surfaced through
     // ConnectorSession.getSessionProperties() (VariableMgr.toMap). When true it is the user/session JNI
     // escape hatch: every native-eligible DataSplit is routed to the JNI reader (legacy
-    // PaimonScanNode.getSplits gate, sessionVariable.isForceJniScanner()), bypassing the native ORC/Parquet
+    // PaimonScanNode.getSplits gate, sessionVariable.isForceJniScanner()), bypassing the native
     // readers to dodge native-reader bugs. Default false (legacy default).
     //
     private static final String FORCE_JNI_SCANNER = "force_jni_scanner";
@@ -300,7 +301,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
      * Reads the {@code force_jni_scanner} session flag from the SPI session properties (forwarded by the
      * engine via {@code VariableMgr.toMap}). When true the JNI escape
      * hatch is engaged: native-eligible DataSplits are routed to JNI (see
-     * {@link #shouldUseNativeReader}), bypassing the native ORC/Parquet readers to dodge native-reader
+     * {@link #shouldUseNativeReader}), bypassing the native readers to dodge native-reader
      * bugs. Default false (legacy default), so normal reads are unaffected. Package-private static for
      * offline unit testing.
      */
@@ -454,7 +455,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
     @Override
     public boolean supportsFileCache() {
-        // paimon reads native parquet/orc sub-splits where it can (see isNativeReadRange), so the BE file cache
+        // Paimon reads native sub-splits where it can (see isNativeReadRange), so the BE file cache
         // applies; this preserves the governance paimon catalogs already had.
         return true;
     }
@@ -952,7 +953,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }
         if (handle.isForceJni() || isForceJniScannerEnabled(session)) {
             throw new DorisConnectorException(
-                    "Paimon metadata columns are only supported by FileScannerV2 native Parquet/ORC "
+                    "Paimon metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro "
                             + "reader; actual reader is JNI");
         }
     }
@@ -961,7 +962,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             boolean nativeReader) {
         if (requiresMetadataColumns && !nativeReader) {
             throw new DorisConnectorException(
-                    "Paimon metadata columns are only supported by FileScannerV2 native Parquet/ORC "
+                    "Paimon metadata columns are only supported by FileScannerV2 native Parquet/ORC/Avro "
                             + "reader; actual reader is JNI");
         }
     }
@@ -1187,7 +1188,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         long countSum = 0;
         DataSplit countRepresentative = null;
 
-        // FIX-NATIVE-SUBSPLIT: target file split size for native ORC/Parquet sub-splitting, computed
+        // FIX-NATIVE-SUBSPLIT: target file split size for native sub-splitting, computed
         // lazily ONCE on the first native split (legacy hasDeterminedTargetFileSplitSize parity).
         long targetSplitSize = -1;
         long coarseTargetSplitSize = -1;
@@ -1266,6 +1267,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             boolean nativeEligible = (!hasBlobProjection || !blobDescriptorFieldIds.isEmpty())
                     && shouldUseNativeReader(paimonHandle.isForceJni() || needsNanosecondReader,
                     isForceJniScannerEnabled(session), hasVariantProjection, physicalVariantSchemaIds, optRawFiles);
+            if (nativeEligible && optRawFiles.get().stream().anyMatch(PaimonScanPlanProvider::isAvro)) {
+                // A fallback branch can reuse schema IDs, and raw primary-key files can still need merging.
+                nativeEligible = !usesFallbackRead(table, paimonHandle)
+                        && supportsJniPhysicalMetadata(table, dataSplit);
+            }
             if (hasBlobProjection && nativeEligible) {
                 nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
             }
@@ -1296,12 +1302,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 if (ignoreNative) {
                     if (requiresMetadataColumns) {
                         throw new DorisConnectorException(
-                                "Paimon metadata columns require FileScannerV2 native Parquet/ORC reader");
+                                "Paimon metadata columns require FileScannerV2 native Parquet/ORC/Avro reader");
                     }
                     // FIX-L14: ignore_split_type=IGNORE_NATIVE drops native splits (legacy getSplits:443).
                     continue;
                 }
-                // Native reader path: sub-split large ORC/Parquet files for read parallelism
+                // Native reader path: sub-split large native files for read parallelism
                 // (FIX-NATIVE-SUBSPLIT), mirroring legacy fileSplitter.splitFile. Under COUNT(*) pushdown
                 // legacy passes splittable=!applyCountPushdown, so a native split that reaches this arm
                 // (i.e. NOT siphoned to the count arm because its merged count is not precomputed — e.g. a
@@ -1423,7 +1429,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     /**
-     * Builds the native-reader {@link PaimonScanRange} for one raw ORC/Parquet file plus its optional
+     * Builds the native-reader {@link PaimonScanRange} for one raw file plus its optional
      * deletion vector. BOTH the data-file path and the deletion-vector path are routed through
      * {@link #normalizeUri} so BE's scheme-dispatched S3 factory receives canonical {@code s3://}
      * URIs on OSS/COS/OBS/s3a warehouses (FIX-URI-NORMALIZE; legacy {@code PaimonScanNode} normalizes
@@ -1472,7 +1478,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     /**
-     * Builds the native sub-range(s) for one raw ORC/Parquet file (FIX-NATIVE-SUBSPLIT): slices it at
+     * Builds the native sub-range(s) for one raw file (FIX-NATIVE-SUBSPLIT): slices it at
      * {@code targetSplitSize} via {@link #computeFileSplitOffsets} and emits one {@link PaimonScanRange}
      * per {@code [start, length)} sub-range. The SAME per-file deletion vector is attached to EVERY
      * sub-range — BE indexes the DV by GLOBAL file row position, so disjoint sub-ranges share the
@@ -1495,6 +1501,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             Map<String, String> vendedToken, long targetSplitSize, long weightDenominator,
             int bucket, List<Integer> blobDescriptorFieldIds) {
         List<PaimonScanRange> result = new ArrayList<>();
+        // Each OCF range walks the prefix to prove block ownership and absolute row ids.
+        // Keep zero as the whole-file sentinel used for aggregate reads.
+        if (isAvro(file) && targetSplitSize > 0) {
+            targetSplitSize = AvroFileSplitSize.bounded(file.length(), targetSplitSize);
+        }
         for (long[] offset : computeFileSplitOffsets(file.length(), targetSplitSize)) {
             result.add(buildNativeRange(file, deletionFile, defaultFileFormat,
                     partitionValues, vendedToken, offset[0], offset[1], weightDenominator, bucket,
@@ -2551,12 +2562,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     /**
-     * Decides whether a {@link DataSplit} may take the native (ORC/Parquet) reader path.
-     *
-     * <p>The split is native-eligible iff (a) it is NOT name-forced to JNI by the handle, AND (b) it is
-     * NOT session-forced to JNI via {@code force_jni_scanner}, AND (c) its raw files all support the
-     * native reader (see {@link #supportNativeReader}). Mirrors legacy's three-boolean gate
-     * {@code !forceJniScanner && !forceJniForSystemTable && supportNativeReader} (PaimonScanNode.getSplits).
+     * Screens a {@link DataSplit} for JNI overrides and native file-format support.
+     * The planner also checks that Avro splits have a single schema history and need no merging.
      *
      * <p>{@code forceJni} is the T19 name-force: {@code binlog} / {@code audit_log} system tables are
      * paimon {@code DataTable}s whose {@code DataSplit.convertToRawFiles()} may succeed, but the native
@@ -2941,13 +2948,17 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 && ((RowType) type).getFieldTypes().stream().anyMatch(PaimonScanPlanProvider::containsTimestampLtz);
     }
 
+    private static boolean isAvro(RawFile file) {
+        return file.path().toLowerCase(Locale.ROOT).endsWith(".avro");
+    }
+
     private static boolean supportNativeReader(Optional<List<RawFile>> optRawFiles) {
         if (!optRawFiles.isPresent() || optRawFiles.get().isEmpty()) {
             return false;
         }
         for (RawFile file : optRawFiles.get()) {
-            String path = file.path().toLowerCase();
-            if (!path.endsWith(".orc") && !path.endsWith(".parquet")) {
+            String path = file.path().toLowerCase(Locale.ROOT);
+            if (!path.endsWith(".orc") && !path.endsWith(".parquet") && !path.endsWith(".avro")) {
                 return false;
             }
         }
@@ -2999,7 +3010,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
      * Zoned timestamps carry an explicit UTC offset and binary keys carry lossless hex, independent
      * of the session time zone.
      *
-     * <p>For native ORC/Parquet reads, partition columns are NOT stored in the data files — BE
+     * <p>For native reads, partition columns can be absent from the files. BE
      * materializes them from this string. A raw {@code Object.toString()} corrupts several types:
      * DATE renders as epoch-days ("19723"), LTZ keeps the un-shifted UTC wall clock, BINARY becomes
      * a JVM-identity {@code [B@hash}. This per-type switch restores legacy correctness.
@@ -3282,7 +3293,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
     /**
      * FIX-E (explain gap): re-emits the legacy {@code PaimonScanNode} EXPLAIN line
-     * {@code paimonNativeReadSplits=<raw>/<total>} (native ORC/Parquet sub-splits over all splits).
+     * {@code paimonNativeReadSplits=<raw>/<total>} (native ranges over all splits).
      * The generic {@code PluginDrivenScanNode} accumulates the counts from
      * {@link ConnectorScanRange#isNativeReadRange()} in {@code getSplits} and injects them into the
      * props map via the {@link ScanNodePropertyKeys#SYNTHETIC_NATIVE_READ_SPLITS} /

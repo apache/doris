@@ -23,6 +23,9 @@
 #include <parquet/api/reader.h>
 #include <parquet/arrow/writer.h>
 
+#include <avro/Compiler.hh>
+#include <avro/DataFile.hh>
+#include <avro/Generic.hh>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -381,13 +384,18 @@ TTableFormatFileDesc make_paimon_schema_table_format_desc(int64_t schema_id) {
 
 TFileRangeDesc make_paimon_native_range(TFileFormatType::type format_type) {
     TFileRangeDesc range;
-    range.__set_path(format_type == TFileFormatType::FORMAT_ORC ? "s3://bucket/native.orc"
-                                                                : "s3://bucket/native.parquet");
+    std::string format = "parquet";
+    if (format_type == TFileFormatType::FORMAT_AVRO) {
+        format = "avro";
+    } else if (format_type == TFileFormatType::FORMAT_ORC) {
+        format = "orc";
+    }
+    range.__set_path("s3://bucket/native." + format);
     range.__set_format_type(format_type);
     TTableFormatFileDesc table_format_params;
     table_format_params.__set_table_format_type("paimon");
     TPaimonFileDesc paimon_params;
-    paimon_params.__set_file_format(format_type == TFileFormatType::FORMAT_ORC ? "orc" : "parquet");
+    paimon_params.__set_file_format(format);
     paimon_params.__set_reader_type(TPaimonReaderType::PAIMON_NATIVE);
     table_format_params.__set_paimon_params(paimon_params);
     range.__set_table_format_params(table_format_params);
@@ -1069,6 +1077,84 @@ void check_paimon_split_ids(paimon::PaimonReader& reader, const SplitReadOptions
     EXPECT_EQ(ids, expected);
 }
 
+uint32_t write_paimon_avro_with_deletions(const std::string& path, const std::string& dv) {
+    const auto schema = ::avro::compileJsonSchemaFromString(
+            R"({"type":"record","name":"r","fields":[{"name":"id","type":"int"}]})");
+    {
+        ::avro::DataFileWriter<::avro::GenericDatum> writer(path.c_str(), schema);
+        ::avro::GenericDatum row(schema);
+        for (int32_t id = 1; id <= 5; ++id) {
+            row.value<::avro::GenericRecord>().fieldAt(0).value<int32_t>() = id;
+            writer.write(row);
+            writer.flush();
+        }
+        writer.close();
+    }
+    const auto bitmap = build_paimon_deletion_vector_buffer({1, 4});
+    const auto length = static_cast<uint32_t>(bitmap.size() - 4);
+    char crc[4];
+    BigEndian::Store32(crc, HashUtil::zlib_crc_hash(bitmap.data() + 4, length, 0));
+    {
+        std::ofstream output(dv, std::ios::binary);
+        output.put(1);
+        output.write(bitmap.data(), static_cast<std::streamsize>(bitmap.size()));
+        output.write(crc, sizeof(crc));
+        output.close();
+        EXPECT_TRUE(output.good());
+    }
+    return length;
+}
+
+TEST(PaimonReaderTest, AvroByteRangesUseAbsoluteDeletionPositions) {
+    const doris::test::ScopedTempDirectory dir("paimon_avro_dv");
+    const auto path = (dir.path() / "data.avro").string();
+    const auto dv = (dir.path() / "delete.index").string();
+    const auto length = write_paimon_avro_with_deletions(path, dv);
+    const std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+    RuntimeProfile profile("avro");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto params = make_local_parquet_scan_params();
+    params.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    io::FileReaderStats stats;
+    io::FileCacheStatistics cache_stats;
+    ShardedKVCache cache(1);
+    paimon::PaimonReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = columns,
+                             .conjuncts = {},
+                             .format = FileFormat::AVRO,
+                             .scan_params = &params,
+                             .io_ctx = make_io_context(&stats, &cache_stats),
+                             .runtime_state = &state,
+                             .scanner_profile = &profile})
+                        .ok());
+    auto split = build_split_options(path);
+    split.current_split_format = FileFormat::AVRO;
+    split.cache = &cache;
+    auto desc = make_paimon_table_format_desc(dv, 1, length);
+    desc.paimon_params.__set_file_format("avro");
+    split.current_range.__set_table_format_params(desc);
+    split.current_range.__set_format_type(TFileFormatType::FORMAT_AVRO);
+    const auto size = split.current_range.file_size;
+    // One-byte int, count and block size plus the 16-byte sync marker per block.
+    // Start inside the third sync marker. The second range must delete row 4, not row 1.
+    // Derive the first block from the header. close() may flush a final empty block.
+    ::avro::DataFileReaderBase header(path.c_str());
+    const auto cut = header.previousSync() + 3 * 19 - 1;
+    header.close();
+    ASSERT_GT(cut, 0);
+    split.current_range.__set_start_offset(0);
+    split.current_range.__set_size(cut);
+    ASSERT_NO_FATAL_FAILURE(check_paimon_split_ids(reader, split, columns, {1, 3}));
+    split.current_range.__set_start_offset(cut);
+    split.current_range.__set_size(size - cut);
+    ASSERT_NO_FATAL_FAILURE(check_paimon_split_ids(reader, split, columns, {4}));
+    split.current_range.__set_start_offset(0);
+    split.current_range.__set_size(size);
+    ASSERT_NO_FATAL_FAILURE(check_paimon_split_ids(reader, split, columns, {1, 3, 4}));
+    EXPECT_TRUE(reader.close().ok());
+}
+
 // Paimon can write both bitmap versions into the same index file. The last entry ends at EOF.
 TEST(PaimonReaderTest, AppliesMixedBitmapDeletionVectorFile) {
     const doris::test::ScopedTempDirectory scoped_test_dir("paimon_reader_test");
@@ -1279,6 +1365,10 @@ TEST(PaimonHybridReaderTest, ClassifiesRustSplitByReaderType) {
 TEST(PaimonHybridReaderTest, ConvertsNativeSplitFileFormat) {
     FileFormat file_format;
     ASSERT_TRUE(paimon::PaimonHybridReader::TEST_to_file_format(
+                        make_paimon_native_range(TFileFormatType::FORMAT_AVRO), &file_format)
+                        .ok());
+    EXPECT_EQ(file_format, FileFormat::AVRO);
+    ASSERT_TRUE(paimon::PaimonHybridReader::TEST_to_file_format(
                         make_paimon_native_range(TFileFormatType::FORMAT_PARQUET), &file_format)
                         .ok());
     EXPECT_EQ(file_format, FileFormat::PARQUET);
@@ -1335,6 +1425,9 @@ TEST(PaimonHybridReaderTest, NormalizesLegacyNativeSplitFormatBeforeChildPrepare
     ASSERT_TRUE(reader.prepare_split(options).ok());
     ASSERT_NE(tracking_reader, nullptr);
     EXPECT_EQ(tracking_reader->prepared_format, FileFormat::PARQUET);
+    options.current_range = make_legacy_paimon_native_range(TFileFormatType::FORMAT_AVRO);
+    ASSERT_TRUE(reader.prepare_split(options).ok());
+    EXPECT_EQ(tracking_reader->prepared_format, FileFormat::AVRO);
 }
 
 TEST(PaimonHybridReaderTest, AdaptiveBatchSizeReachesAllChildReaders) {
