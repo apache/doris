@@ -316,7 +316,7 @@ public class ExternalMetaCacheMgr {
         }
     }
 
-    private void invalidateTableMetadataCache(long catalogId, String dbName, String tableName) {
+    private void invalidateTableMetadataCache(long catalogId, String dbName, String tableName, long resolvedTableId) {
         try {
             routeCatalogEngines(catalogId, cache -> safeInvalidate(
                     cache, catalogId, "invalidateTableMetadataCache",
@@ -324,15 +324,25 @@ public class ExternalMetaCacheMgr {
         } finally {
             CatalogIf<?> catalog = getCatalog(catalogId);
             if (catalog != null) {
-                Env.getCurrentEnv().onTableChanged(catalog.getName(), dbName, tableName);
+                if (resolvedTableId != -1L) {
+                    Env.getCurrentEnv().onResolvedExternalTableChanged(
+                            catalog.getName(), dbName, tableName, resolvedTableId);
+                } else {
+                    Env.getCurrentEnv().onTableChanged(catalog.getName(), dbName, tableName);
+                }
             }
         }
     }
 
     public void invalidateTable(long catalogId, long dbId, String dbName,
             long tableId, String tableName) {
+        invalidateTable(catalogId, dbId, dbName, tableId, tableName, false);
+    }
+
+    private void invalidateTable(long catalogId, long dbId, String dbName,
+            long tableId, String tableName, boolean resolvedCanonical) {
         try {
-            invalidateTableMetadataCache(catalogId, dbName, tableName);
+            invalidateTableMetadataCache(catalogId, dbName, tableName, resolvedCanonical ? tableId : -1L);
         } finally {
             // Keep row-count invalidation last: it fences loads published before the metadata invalidation.
             rowCountCache.invalidateTable(catalogId, dbId, tableId);
@@ -352,7 +362,7 @@ public class ExternalMetaCacheMgr {
 
     public void invalidateTable(ExternalTable table) {
         invalidateTable(table.getCatalog().getId(), table.getDb().getId(), table.getDbName(),
-                table.getId(), table.getName());
+                table.getId(), table.getName(), true);
         if (LOG.isDebugEnabled()) {
             LOG.debug("invalidated table caches for {}.{} in catalog {}", table.getRemoteDbName(),
                     table.getRemoteName(), table.getCatalog().getName());

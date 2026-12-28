@@ -99,8 +99,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 55 carries the target file size on connector rewrite groups.
-        Assertions.assertEquals("56.0", version.getProperty("api.version"));
+        // Major 57 exposes logical read paths independently of physical column pruning.
+        Assertions.assertEquals("57.0", version.getProperty("api.version"));
     }
 
     @Test

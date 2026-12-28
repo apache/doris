@@ -1751,8 +1751,10 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     private boolean supportsUserSession() {
         // Deliberately the raw field, NOT hasConnectorCapability(): this runs while building a session and on
         // the cache-bypass path, where forcing initialization would be an init-order inversion.
-        return connector != null
-                && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_USER_SESSION);
+        // Snapshot the volatile field into a local so a concurrent catalog reset cannot cause an NPE.
+        Connector currentConnector = connector;
+        return currentConnector != null
+                && currentConnector.getCapabilities().contains(ConnectorCapability.SUPPORTS_USER_SESSION);
     }
 
     /**
@@ -1775,6 +1777,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     protected boolean shouldBypassDbNameCache(SessionContext ctx) {
         return supportsUserSession() && ctx != null && ctx.hasDelegatedCredential();
+    }
+
+    @Override
+    public boolean usesLiveCaseInsensitiveLookup() {
+        return supportsUserSession();
     }
 
     /**
