@@ -135,7 +135,7 @@ public class PluginDrivenScanNodeBatchModeTest {
     @Test
     void synchronousFallbackKeepsGroupStartTime() throws Exception {
         PluginDrivenScanNode node = streamingNode(Mockito.mock(ConnectorScanPlanProvider.class));
-        Mockito.doNothing().when(node).beginFinalize();
+        Mockito.doNothing().when(node).beginFinalize(true);
         Deencapsulation.setField(node, "scanNodeProperties", Collections.emptyMap());
         Mockito.doReturn(false).when(node).isBatchMode();
         IllegalStateException reachedRanges = new IllegalStateException("range preparation");

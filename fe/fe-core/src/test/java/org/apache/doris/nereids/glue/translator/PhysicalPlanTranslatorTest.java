@@ -934,6 +934,10 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
         }).when(other).finalizeForNereids();
         SummaryProfile profile = Mockito.mock(SummaryProfile.class);
         Mockito.doAnswer(call -> {
+            events.add("finalize");
+            return null;
+        }).when(profile).setFinalizeScanNodeStartTime();
+        Mockito.doAnswer(call -> {
             events.add("timer");
             return null;
         }).when(profile).setGetSplitsStartTime();
@@ -941,6 +945,7 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
             profiles.when(() -> SummaryProfile.getSummaryProfile(Mockito.any())).thenReturn(profile);
             PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, other));
         }
-        Assertions.assertEquals(ImmutableList.of("timer", "start1", "start2", "finish1", "finish2", "other"), events);
+        Assertions.assertEquals(ImmutableList.of("finalize", "timer", "start1", "start2", "finish1", "finish2", "other"),
+                events);
     }
 }

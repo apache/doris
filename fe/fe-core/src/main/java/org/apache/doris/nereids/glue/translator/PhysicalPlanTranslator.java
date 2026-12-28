@@ -346,6 +346,7 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                 if (pending.isEmpty()) {
                     SummaryProfile profile = SummaryProfile.getSummaryProfile(ConnectContext.get());
                     if (profile != null) {
+                        profile.setFinalizeScanNodeStartTime();
                         profile.setGetSplitsStartTime();
                     }
                 }

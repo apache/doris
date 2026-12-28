@@ -1313,7 +1313,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
      * query for e.g. {@code select count(*) from tbl} while the scan itself read one column.</p>
      */
     @Override
-    protected void beginFinalize() throws UserException {
+    protected void beginFinalize(boolean grouped) throws UserException {
         scanNodeProperties = null;
         cachedPropertiesResult = null;
         propertyColumns = null;
@@ -1321,7 +1321,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // Nereids prunes scan slots between init and finalize; fencing the init-time table-wide
         // tuple would reject old backends even when the executable scan no longer carries Variant.
         checkVariantBackendCompatibilityForCurrentScan(backendPolicy.getBackends());
-        super.beginFinalize();
+        super.beginFinalize(grouped);
     }
 
     private void materializeDeferredSelectedPartitions() throws UserException {
@@ -2824,7 +2824,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // Only the existing producers run off-thread. Drain earlier scans before starting
     // synchronous planning or publishing ranges to the coordinator.
     public ScanFinalizer startFinalizeForNereids(ScanFinalizer drain) throws UserException {
-        beginFinalize();
+        beginFinalize(true);
         checkRequiredBackendSemantics();
         if (!canOverlapSplitPlanning()) {
             drain.finish();

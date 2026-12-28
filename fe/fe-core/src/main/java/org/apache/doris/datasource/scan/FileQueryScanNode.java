@@ -279,13 +279,13 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     // Create scan range locations and the statistics.
     protected void doFinalize() throws UserException {
-        beginFinalize();
+        beginFinalize(false);
         createScanRangeLocations();
         finishFinalize();
     }
 
-    protected void beginFinalize() throws UserException {
-        if (ConnectContext.get().getExecutor() != null) {
+    protected void beginFinalize(boolean grouped) throws UserException {
+        if (!grouped && ConnectContext.get().getExecutor() != null) {
             ConnectContext.get().getExecutor().getSummaryProfile().setFinalizeScanNodeStartTime();
         }
         convertPredicate();
