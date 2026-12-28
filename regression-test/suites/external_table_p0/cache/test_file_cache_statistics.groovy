@@ -15,9 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import java.util.concurrent.TimeUnit;
-import org.awaitility.Awaitility;
-
 // Constants for backend configuration check
 final String BACKEND_CONFIG_CHECK_FAILED_PREFIX = "Backend configuration check failed: "
 final String ENABLE_FILE_CACHE_CHECK_FAILED_MSG = BACKEND_CONFIG_CHECK_FAILED_PREFIX + "enable_file_cache is not set to true"
@@ -101,15 +98,12 @@ suite("test_file_cache_statistics", "external_docker,hive,external_docker_hive,p
         // interval after the query races the refresh. Awaitility polling waits only as long as needed
         // and avoids reading too soon. On timeout we swallow the exception so the caller's own
         // metric-specific assert below can surface the precise failure message.
-        def pollMetric = { String metricName, Closure predicate, long timeoutSeconds ->
+        def pollMetric = { String metricName, Closure predicate, int timeoutSeconds ->
             try {
-                Awaitility.await()
-                        .atMost(timeoutSeconds, TimeUnit.SECONDS)
-                        .pollInterval(1, TimeUnit.SECONDS)
-                        .until {
-                            def v = cacheMetricSum(metricName)
-                            return v != null && predicate(v)
-                        }
+                awaitUntil(timeoutSeconds, 1) {
+                    def v = cacheMetricSum(metricName)
+                    return v != null && predicate(v)
+                }
             } catch (org.awaitility.core.ConditionTimeoutException ignored) {
                 // fall through; the caller's assert will surface the precise failure
             }
@@ -143,7 +137,7 @@ suite("test_file_cache_statistics", "external_docker,hive,external_docker_hive,p
         // hits_ratio* and queue-curr metrics are published by the background monitor at most once per
         // monitor interval, so allow polling for a couple of intervals before giving up.
         def monitorIntervalSeconds = Math.max(1, (fileCacheBackgroundMonitorIntervalMsResult[0][3].toInteger() / 1000) as int)
-        def metricPollTimeoutSeconds = (monitorIntervalSeconds * 2 + 5) as long
+        int metricPollTimeoutSeconds = monitorIntervalSeconds * 2 + 5
 
         // ===== Hit Ratio Metrics Check =====
         // hits_ratio / hits_ratio_1h / hits_ratio_5m are monitor-published: poll until each is > 0.
@@ -279,18 +273,15 @@ suite("test_file_cache_statistics", "external_docker,hive,external_docker_hive,p
         double updatedHitCounts = initialHitCounts
         double updatedReadCounts = initialReadCounts
         try {
-            Awaitility.await()
-                    .atMost(metricPollTimeoutSeconds, TimeUnit.SECONDS)
-                    .pollInterval(1, TimeUnit.SECONDS)
-                    .until {
-                        // re-run the query each poll so a read+hit is regenerated even if the block was evicted
-                        sql querySql
-                        Double h = cacheMetricSum('total_hit_counts')
-                        Double r = cacheMetricSum('total_read_counts')
-                        if (h != null) { updatedHitCounts = h }
-                        if (r != null) { updatedReadCounts = r }
-                        return h != null && r != null && h > initialHitCounts && r > initialReadCounts
-                    }
+            // The JDBC connection is thread-local. Reuse the session configured by withStableFileCache.
+            awaitUntil(metricPollTimeoutSeconds, 1) {
+                sql querySql
+                Double h = cacheMetricSum('total_hit_counts')
+                Double r = cacheMetricSum('total_read_counts')
+                if (h != null) { updatedHitCounts = h }
+                if (r != null) { updatedReadCounts = r }
+                return h != null && r != null && h > initialHitCounts && r > initialReadCounts
+            }
         } catch (org.awaitility.core.ConditionTimeoutException ignored) {
             // fall through; the asserts below surface the precise failure message
         }
