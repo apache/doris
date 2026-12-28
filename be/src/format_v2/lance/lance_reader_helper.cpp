@@ -20,10 +20,9 @@
 #include <arrow/array.h>
 #include <arrow/builder.h>
 #include <arrow/c/bridge.h>
-#include <arrow/compute/cast.h>
-#include <arrow/compute/exec.h>
 #include <arrow/extension_type.h>
 #include <arrow/type.h>
+#include <arrow/util/decimal.h>
 #include <arrow/util/key_value_metadata.h>
 #include <fmt/format.h>
 #include <lance/lance.h>
@@ -346,6 +345,49 @@ Status convert_bfloat16_array(const std::shared_ptr<arrow::Array>& array,
     return Status::OK();
 }
 
+Status narrow_decimal256_array(const arrow::Decimal256Array& array, std::string_view field_name,
+                               arrow::MemoryPool* memory_pool,
+                               std::shared_ptr<arrow::Array>* normalized) {
+    const auto validation = array.Validate();
+    if (!validation.ok()) {
+        return Status::InvalidArgument("invalid Lance decimal array for field '{}': {}", field_name,
+                                       validation.message());
+    }
+    const auto& decimal = static_cast<const arrow::Decimal256Type&>(*array.type());
+    const auto target_type = arrow::decimal128(decimal.precision(), decimal.scale());
+    const auto max_value = arrow::Decimal256::GetMaxValue(decimal.precision());
+    const auto min_value = -max_value;
+    arrow::Decimal128Builder builder(target_type, memory_pool);
+    const auto reserved = builder.Reserve(array.length());
+    if (!reserved.ok()) {
+        return Status::InternalError("reserve Lance decimal field '{}' failed: {}", field_name,
+                                     reserved.message());
+    }
+    for (int64_t row = 0; row < array.length(); ++row) {
+        if (array.IsNull(row)) {
+            builder.UnsafeAppendNull();
+            continue;
+        }
+        const arrow::Decimal256 value(array.GetValue(row));
+        // Compare signed bounds directly. Taking the absolute value of -2^255 wraps around.
+        if (value < min_value || value > max_value) {
+            return Status::InvalidArgument(
+                    "Lance decimal field '{}' value at row {} is out of "
+                    "range for {}",
+                    field_name, row, target_type->ToString());
+        }
+        const auto words = value.little_endian_array();
+        builder.UnsafeAppend(
+                arrow::Decimal128(arrow::Decimal128::LittleEndianArray, {words[0], words[1]}));
+    }
+    const auto finished = builder.Finish(normalized);
+    if (!finished.ok()) {
+        return Status::InternalError("finish Lance decimal field '{}' failed: {}", field_name,
+                                     finished.message());
+    }
+    return Status::OK();
+}
+
 // Rebuild a nested Arrow type after one or more child arrays changed physical type.
 Status set_lance_nested_type(std::string_view field_name,
                              const std::shared_ptr<arrow::DataType>& source_type,
@@ -563,22 +605,8 @@ Status LanceArrowArrayNormalizer::normalize_for_doris(
     if (needs_decimal128(*_storage_type)) {
         // Doris chooses decimal storage width from precision. Its narrow decimal SerDes
         // consume Arrow Decimal128 even when Lance stores the value in Decimal256.
-        const auto& decimal = static_cast<const arrow::Decimal256Type&>(*_storage_type);
-        const auto target_type = arrow::decimal128(decimal.precision(), decimal.scale());
-        const auto validation = storage_array->Validate();
-        if (!validation.ok()) {
-            return Status::InvalidArgument("invalid Lance decimal array for field '{}': {}",
-                                           _field_name, validation.message());
-        }
-        arrow::compute::ExecContext context(memory_pool);
-        auto casted = arrow::compute::Cast(*storage_array, target_type,
-                                           arrow::compute::CastOptions::Safe(), &context);
-        if (!casted.ok()) {
-            return Status::InvalidArgument("normalize Lance decimal field '{}' to {} failed: {}",
-                                           _field_name, target_type->ToString(),
-                                           casted.status().message());
-        }
-        return compact_lance_array_if_needed(*casted, memory_pool, normalized);
+        return narrow_decimal256_array(static_cast<const arrow::Decimal256Array&>(*storage_array),
+                                       _field_name, memory_pool, normalized);
     }
 
     // Normalize special children before compacting the parent. Arrow cannot create a builder

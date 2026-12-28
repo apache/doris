@@ -4110,6 +4110,19 @@ TEST(LanceTableReaderTypeTest, RejectsDecimal256ValuesOutsideDeclaredPrecision) 
     }
 }
 
+TEST(LanceTableReaderTypeTest, RejectsDecimal256MinimumBeforeNarrowing) {
+    const auto type = arrow::decimal256(7, 3);
+    arrow::Decimal256Builder builder(type);
+    ASSERT_TRUE(builder.Append(arrow::Decimal256::GetMinSentinel()).ok());
+    auto array = builder.Finish();
+    ASSERT_TRUE(array.ok()) << array.status().ToString();
+    std::shared_ptr<arrow::Array> normalized;
+    const auto status =
+            normalize_lance_arrow_array_for_test(arrow::field("value", type), *array, &normalized);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(std::string::npos, status.to_string().find("out of range for decimal128(7, 3)"));
+}
+
 TEST(LanceTableReaderTypeTest, ReadsDecimalTypesFromAllTypesFixture) {
     // The committed fixture contains four rows covering values, nulls, and boundary cases.
     const std::filesystem::path dataset_uri =
