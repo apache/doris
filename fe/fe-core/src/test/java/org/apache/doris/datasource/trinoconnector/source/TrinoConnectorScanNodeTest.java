@@ -35,6 +35,7 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalCatalog;
 import org.apache.doris.datasource.trinoconnector.TrinoConnectorExternalTable;
+import org.apache.doris.datasource.trinoconnector.TrinoSchemaCacheValue;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -45,7 +46,9 @@ import io.trino.spi.connector.ColumnHandle;
 import io.trino.spi.connector.ColumnMetadata;
 import io.trino.spi.connector.Connector;
 import io.trino.spi.connector.ConnectorMetadata;
+import io.trino.spi.connector.ConnectorSplitManager;
 import io.trino.spi.connector.ConnectorTableHandle;
+import io.trino.spi.connector.ConnectorTransactionHandle;
 import io.trino.spi.connector.Constraint;
 import io.trino.spi.predicate.Domain;
 import io.trino.spi.predicate.NullableValue;
@@ -113,9 +116,11 @@ public class TrinoConnectorScanNodeTest {
         Mockito.when(source.getTrinoSession()).thenReturn(TestingSession.testSession());
         Mockito.when(source.getCatalogHandle()).thenReturn(CatalogHandle.createRootCatalogHandle(
                 "test", new CatalogHandle.CatalogVersion("default")));
-        Mockito.when(table.getColumnHandleMap())
+        TrinoSchemaCacheValue schema = Mockito.mock(TrinoSchemaCacheValue.class);
+        Mockito.when(source.getSchema()).thenReturn(schema);
+        Mockito.when(schema.getColumnHandleMap())
                 .thenReturn(ImmutableMap.of("k", k, "p", partition, "d", dateKey, "flag", flag));
-        Mockito.when(table.getColumnMetadataMap())
+        Mockito.when(schema.getColumnMetadataMap())
                 .thenReturn(ImmutableMap.of("k", new ColumnMetadata("k", IntegerType.INTEGER),
                         "p", new ColumnMetadata("p", VarcharType.VARCHAR),
                         "d", new ColumnMetadata("d", DateType.DATE),
@@ -141,6 +146,53 @@ public class TrinoConnectorScanNodeTest {
             Mockito.verify(metadata, Mockito.never()).applyLimit(Mockito.any(), Mockito.any(), Mockito.anyLong());
         }
         return filter.getValue();
+    }
+
+    @Test
+    public void testScanKeepsOneSchemaAcrossRefresh() throws Exception {
+        TupleDescriptor desc = Mockito.mock(TupleDescriptor.class);
+        TrinoConnectorExternalTable table = Mockito.mock(TrinoConnectorExternalTable.class);
+        Mockito.doReturn(table).when(desc).getTable();
+        Mockito.doReturn(catalog).when(table).getCatalog();
+        Connector connector = Mockito.mock(Connector.class);
+        ConnectorSplitManager splits = Mockito.mock(ConnectorSplitManager.class);
+        ConnectorTransactionHandle transaction = Mockito.mock(ConnectorTransactionHandle.class);
+        CatalogHandle catalogHandle = source.getCatalogHandle();
+        Mockito.when(catalog.getTrinoCatalogHandle()).thenReturn(catalogHandle);
+        Mockito.when(catalog.getTrinoSession()).thenReturn(TestingSession.testSession());
+        Mockito.when(catalog.getConnector()).thenReturn(connector);
+        Mockito.when(catalog.getConnectorName()).thenReturn(new ConnectorName("hive"));
+        Mockito.when(connector.getSplitManager()).thenReturn(splits);
+        Mockito.when(splits.getSplits(Mockito.eq(transaction), Mockito.any(), Mockito.eq(handle),
+                Mockito.any(), Mockito.any())).thenThrow(stop);
+        Mockito.when(handle.getPartitionColumns()).thenReturn(ImmutableList.of(partition));
+        TrinoSchemaCacheValue first = new TrinoSchemaCacheValue(ImmutableList.of(), metadata, Optional.of(handle),
+                transaction, ImmutableMap.of("p", partition),
+                ImmutableMap.of("p", new ColumnMetadata("p", VarcharType.VARCHAR)));
+        // A refresh replaces the cache entry immediately after the first lookup.
+        TrinoSchemaCacheValue refreshed = new TrinoSchemaCacheValue(ImmutableList.of(),
+                Mockito.mock(ConnectorMetadata.class), Optional.of(Mockito.mock(HiveHandle.class)),
+                Mockito.mock(ConnectorTransactionHandle.class), first.getColumnHandleMap(),
+                first.getColumnMetadataMap());
+        Mockito.when(table.getSchemaCacheValue()).thenReturn(Optional.of(first)).thenReturn(Optional.of(refreshed));
+        Mockito.when(table.getSchemaForScan()).thenCallRealMethod();
+        Mockito.when(table.getConnectorTableHandle()).thenCallRealMethod();
+        Mockito.when(table.getConnectorMetadata()).thenCallRealMethod();
+        Mockito.when(table.getConnectorTransactionHandle()).thenCallRealMethod();
+        TrinoSchemaCacheValue schema = Mockito.mock(TrinoSchemaCacheValue.class);
+        Mockito.when(source.getSchema()).thenReturn(schema);
+        Mockito.when(schema.getColumnHandleMap()).thenCallRealMethod();
+        Mockito.when(schema.getColumnMetadataMap()).thenCallRealMethod();
+        TrinoConnectorSource pinned = new TrinoConnectorSource(desc);
+        Deencapsulation.setField(node, "source", pinned);
+        Deencapsulation.setField(node, "desc", desc);
+        Expr key = new BinaryPredicate(BinaryPredicate.Operator.EQ, p, new StringLiteral("x"));
+        Assert.assertEquals(TupleDomain.withColumnDomains(ImmutableMap.of(partition,
+                Domain.singleValue(VarcharType.VARCHAR, Slices.utf8Slice("x")))), scan(key, local).getSummary());
+        Mockito.verify(table).getSchemaCacheValue();
+        Mockito.verifyNoInteractions(refreshed.getConnectorMetadata());
+        Mockito.verify(splits).getSplits(Mockito.eq(transaction), Mockito.any(), Mockito.eq(handle),
+                Mockito.any(), Mockito.any());
     }
 
     @Test
@@ -206,7 +258,7 @@ public class TrinoConnectorScanNodeTest {
     @Test
     public void testIsoProjectionUsesFormatCalendar() throws Exception {
         TrinoConnectorPredicateConverter converter = new TrinoConnectorPredicateConverter(
-                source.getTargetTable().getColumnHandleMap(), source.getTargetTable().getColumnMetadataMap());
+                source.getSchema().getColumnHandleMap(), source.getSchema().getColumnMetadataMap());
         Map<String, String> projection = ImmutableMap.of("projection.d.type", "date",
                 "projection.d.format", "yyyy-MM-dd");
         for (String date : ImmutableList.of("1969-12-31", "2024-01-01", "2567-01-01")) {
