@@ -39,9 +39,10 @@ services:
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
+      start_period: 60s
       interval: 10s
-      timeout: 5s
-      retries: 5
+      timeout: 15s
+      retries: 20
     networks:
       - ${CONTAINER_UID}iceberg-rest
 
@@ -66,9 +67,10 @@ services:
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
+      start_period: 60s
       interval: 10s
-      timeout: 5s
-      retries: 5
+      timeout: 15s
+      retries: 20
     networks:
       - ${CONTAINER_UID}iceberg-rest
 
@@ -93,9 +95,10 @@ services:
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
+      start_period: 60s
       interval: 10s
-      timeout: 5s
-      retries: 5
+      timeout: 15s
+      retries: 20
     networks:
       - ${CONTAINER_UID}iceberg-rest
 
@@ -120,9 +123,10 @@ services:
       - CATALOG_S3_PATH__STYLE__ACCESS=false
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
+      start_period: 60s
       interval: 10s
-      timeout: 5s
-      retries: 5
+      timeout: 15s
+      retries: 20
     networks:
       - ${CONTAINER_UID}iceberg-rest
 
@@ -147,9 +151,10 @@ services:
       - CATALOG_S3_PATH__STYLE__ACCESS=true
     healthcheck:
       test: ["CMD", "curl", "-f", "http://localhost:8181/v1/config"]
+      start_period: 60s
       interval: 10s
-      timeout: 5s
-      retries: 5
+      timeout: 15s
+      retries: 20
     networks:
       - ${CONTAINER_UID}iceberg-rest
 
@@ -229,9 +234,10 @@ services:
     healthcheck:
       # This image has bash but does not include curl or wget.
       test: ["CMD", "bash", "-ec", "exec 3<>/dev/tcp/127.0.0.1/8181; printf 'GET /v1/config HTTP/1.0\\r\\nHost: localhost\\r\\n\\r\\n' >&3; head -n 1 <&3 | grep -q '^HTTP/1.[01] 200 '"]
+      start_period: 60s
       interval: 10s
-      timeout: 5s
-      retries: 5
+      timeout: 15s
+      retries: 20
 
 networks:
   ${CONTAINER_UID}iceberg-rest:
