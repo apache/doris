@@ -50,10 +50,11 @@ suite("test_hive_compress_type_large_data", "p2,external") {
         // When needSplit=true and file_split_size=8MB: splits by 8MB = 82 splits.
         def needSplit = (backendNum > 1) && (16 < parallelExecInstanceNum * backendNum)
 
+        // Batch-mode EXPLAIN estimates splits before all files have been enumerated.
         sql """set file_split_size=0"""
         def expectedSplitNum1 = needSplit ? 28 : 16
         explain {
-            sql("select count(*) from test_compress_partitioned")
+            sql("select /*+ SET_VAR(enable_external_table_batch_mode=false) */ count(*) from test_compress_partitioned")
             contains "inputSplitNum=${expectedSplitNum1}, totalFileSize=734675596, scanRanges=${expectedSplitNum1}"
             contains "partition=8/8"
         }
@@ -68,7 +69,7 @@ suite("test_hive_compress_type_large_data", "p2,external") {
         sql """set file_split_size=8388608"""
         def expectedSplitNum2 = needSplit ? 82 : 16
         explain {
-            sql("select count(*) from test_compress_partitioned")
+            sql("select /*+ SET_VAR(enable_external_table_batch_mode=false) */ count(*) from test_compress_partitioned")
             contains "inputSplitNum=${expectedSplitNum2}, totalFileSize=734675596, scanRanges=${expectedSplitNum2}"
             contains "partition=8/8"
         }

@@ -214,11 +214,9 @@ suite("refactor_storage_param_s3_load", "p2,external,external_docker") {
 
     outfile_path = outfile_to_S3(bucket, endpoint, region, ak, sk);
     filePath = outfile_path.replace("s3://${bucket}", "")
-    s3Load("s3://${bucket}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "true")
+    // New COS buckets use virtual-hosted requests. AWS covers successful path-style LOAD.
     s3Load("s3://${bucket}${filePath}", bucket, "s3.endpoint", endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "false")
-    s3Load("s3://${bucket}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "true")
     s3Load("s3://${bucket}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "false")
-    s3Load("cos://${bucket}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "true")
     s3Load("cos://${bucket}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "false")
     s3Load("cos://${bucket}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "")
     s3Load("s3://${bucket}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "")
@@ -235,9 +233,6 @@ suite("refactor_storage_param_s3_load", "p2,external,external_docker") {
     // Moving the endpoint into the object key must fail during file discovery, after credential validation.
     s3Load("https://${bucket}/${authority}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region,
             "cos.access_key", ak, "cos.secret_key", sk, "", "No source files found in the specified paths")
-    shouldFail {
-        s3Load("https://${bucket}/${authority}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "true")
-    }
     shouldFail {
         s3Load("s3://${authority}/${bucket}${filePath}", bucket, "cos.endpoint", endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "false")
     }
