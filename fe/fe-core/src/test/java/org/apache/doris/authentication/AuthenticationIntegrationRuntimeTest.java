@@ -289,7 +289,7 @@ class AuthenticationIntegrationRuntimeTest {
         runtime.activatePreparedAuthenticationIntegration(runtime.prepareAuthenticationIntegration(meta));
         runtime.clearAuthenticationIntegrations();
 
-        Assertions.assertEquals(List.of("rebuild"), initializedMarkers);
+        Assertions.assertEquals(Collections.singletonList("rebuild"), initializedMarkers);
         Assertions.assertNull(runtime.getRuntimeState("broken"));
         Assertions.assertNull(runtime.getBrokenReason("broken"));
     }
@@ -368,8 +368,8 @@ class AuthenticationIntegrationRuntimeTest {
             Mockito.when(factory.name()).thenReturn("recording");
             Mockito.when(factory.create()).thenReturn(first, second);
             plugins.registerFactory(factory);
-            v1 = meta("corp", "recording", Map.of("marker", "v1"));
-            v2 = v1.withAlterProperties(Map.of("marker", "v2"), CREATE_USER);
+            v1 = meta("corp", "recording", Collections.singletonMap("marker", "v1"));
+            v2 = v1.withAlterProperties(Collections.singletonMap("marker", "v2"), CREATE_USER);
             replay(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, v1);
         }
 
@@ -387,7 +387,7 @@ class AuthenticationIntegrationRuntimeTest {
         }
 
         private AuthenticationOutcome login() throws Exception {
-            return runtime.authenticate(List.of(v1), request());
+            return runtime.authenticate(Collections.singletonList(v1), request());
         }
 
         private Future<AuthenticationOutcome> startLogin() throws Exception {
@@ -419,18 +419,18 @@ class AuthenticationIntegrationRuntimeTest {
     @Test
     void testWarmCacheReplay() throws Exception {
         try (ReplayFixture fixture = new ReplayFixture()) {
-            Assertions.assertEquals("v1", fixture.login().getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals("v1", fixture.login().getPrincipal().get().getAuthenticator());
             fixture.replay(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, fixture.v1);
             fixture.replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION,
                     fixture.v1.withComment("updated", CREATE_USER));
-            Assertions.assertEquals("updated", fixture.login().getIntegration().getComment().orElseThrow());
+            Assertions.assertEquals("updated", fixture.login().getIntegration().getComment().get());
             Mockito.verify(fixture.factory).create();
             Mockito.verify(fixture.first, Mockito.never()).close();
 
             Mockito.doThrow(new IllegalStateException("close failed")).when(fixture.first).close();
             fixture.replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, fixture.v2);
             Assertions.assertNull(fixture.runtime.getRuntimeState("corp"));
-            Assertions.assertEquals("v2", fixture.login().getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals("v2", fixture.login().getPrincipal().get().getAuthenticator());
             Mockito.verify(fixture.first, Mockito.timeout(5000)).close();
             fixture.replay(OperationType.OP_DROP_AUTHENTICATION_INTEGRATION,
                     new DropAuthenticationIntegrationOperationLog("corp"));
@@ -448,10 +448,10 @@ class AuthenticationIntegrationRuntimeTest {
             fixture.executor.submit(() -> fixture.replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, comment))
                     .get(5, TimeUnit.SECONDS);
             fixture.replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, fixture.v2);
-            Assertions.assertEquals("v2", fixture.login().getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals("v2", fixture.login().getPrincipal().get().getAuthenticator());
             fixture.resume.countDown();
             Assertions.assertEquals("v2",
-                    pending.get(10, TimeUnit.SECONDS).getPrincipal().orElseThrow().getAuthenticator());
+                    pending.get(10, TimeUnit.SECONDS).getPrincipal().get().getAuthenticator());
             Mockito.verify(fixture.first, Mockito.timeout(5000)).close();
             Mockito.verify(fixture.factory, Mockito.times(2)).create();
         }
@@ -470,7 +470,7 @@ class AuthenticationIntegrationRuntimeTest {
             Assertions.assertNull(fixture.runtime.getRuntimeState("corp"));
             Assertions.assertNull(fixture.runtime.getBrokenReason("corp"));
             fixture.replay(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, fixture.v2);
-            Assertions.assertEquals("v2", fixture.login().getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals("v2", fixture.login().getPrincipal().get().getAuthenticator());
         }
     }
 
@@ -488,11 +488,11 @@ class AuthenticationIntegrationRuntimeTest {
             // Reinstalling the same instance must preserve the active login's reference.
             fixture.runtime.activatePreparedAuthenticationIntegration(prepared);
             fixture.replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION, fixture.v2);
-            Assertions.assertEquals("v2", fixture.login().getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals("v2", fixture.login().getPrincipal().get().getAuthenticator());
             Mockito.verify(fixture.first, Mockito.never()).close();
             fixture.resume.countDown();
             Assertions.assertEquals("v1",
-                    pending.get(10, TimeUnit.SECONDS).getPrincipal().orElseThrow().getAuthenticator());
+                    pending.get(10, TimeUnit.SECONDS).getPrincipal().get().getAuthenticator());
             Mockito.verify(fixture.first, Mockito.timeout(5000)).close();
         }
     }
@@ -511,12 +511,12 @@ class AuthenticationIntegrationRuntimeTest {
             for (int i = 0; i < 8; i++) {
                 fixture.runtime.requiresClearPassword(fixture.v1);
                 fixture.replay(OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION,
-                        fixture.v1.withAlterProperties(Map.of("marker", "next" + i), CREATE_USER));
+                        fixture.v1.withAlterProperties(Collections.singletonMap("marker", "next" + i), CREATE_USER));
             }
             Assertions.assertTrue(fixture.started.await(5, TimeUnit.SECONDS));
             Assertions.assertEquals(AuthenticationFailureType.SOURCE_UNAVAILABLE,
                     fixture.login().getAuthResult().getException().getFailureType());
-            AuthenticationIntegrationMeta other = meta("other", "recording", Map.of());
+            AuthenticationIntegrationMeta other = meta("other", "recording", Collections.emptyMap());
             fixture.replay(OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION, other);
             fixture.runtime.requiresClearPassword(other);
             Mockito.verify(fixture.factory, Mockito.times(9)).create();
@@ -527,7 +527,7 @@ class AuthenticationIntegrationRuntimeTest {
     @Test
     void testImageClearsWarmRuntime() throws Exception {
         try (ReplayFixture fixture = new ReplayFixture()) {
-            Assertions.assertEquals("v1", fixture.login().getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals("v1", fixture.login().getPrincipal().get().getAuthenticator());
             AuthenticationIntegrationMgr image = new AuthenticationIntegrationMgr();
             image.replayUpsertAuthenticationIntegration(fixture.v2, new AuthenticationIntegrationRuntime());
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
@@ -539,7 +539,7 @@ class AuthenticationIntegrationRuntimeTest {
             }
             Mockito.verify(fixture.first, Mockito.timeout(5000)).close();
             Assertions.assertNull(fixture.runtime.getRuntimeState("corp"));
-            Assertions.assertEquals("v2", fixture.login().getPrincipal().orElseThrow().getAuthenticator());
+            Assertions.assertEquals("v2", fixture.login().getPrincipal().get().getAuthenticator());
         }
     }
 

@@ -117,8 +117,15 @@ public class AuthenticationIntegrationRuntime {
         }
     }
 
-    private record ResolvedAuthenticationPlugin(AuthenticationIntegration integration, PluginEntry entry)
-            implements AutoCloseable {
+    private static final class ResolvedAuthenticationPlugin implements AutoCloseable {
+        private final AuthenticationIntegration integration;
+        private final PluginEntry entry;
+
+        private ResolvedAuthenticationPlugin(AuthenticationIntegration integration, PluginEntry entry) {
+            this.integration = integration;
+            this.entry = entry;
+        }
+
         @Override
         public void close() {
             entry.release();
