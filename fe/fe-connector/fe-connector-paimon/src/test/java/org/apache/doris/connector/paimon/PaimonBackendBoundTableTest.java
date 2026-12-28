@@ -456,6 +456,31 @@ public class PaimonBackendBoundTableTest {
     }
 
     @Test
+    public void reserveEncoderMemoryOnlyForEffectiveOutputs(@TempDir Path warehouse) {
+        for (boolean append : List.of(false, true)) {
+            for (boolean overwrite : List.of(false, true)) {
+                for (String producer : append ? List.of("none") : List.of("none", "input")) {
+                    Map<String, String> options = Map.of("bucket", append ? "-1" : "1", "write-only", "true",
+                            "file.format", "PARQUET", "changelog-producer", producer, "changelog-file.format", "Row");
+                    FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                            new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
+                                    List.of(new DataField(0, "id", DataTypes.INT().notNull())),
+                                    0, List.of(), append ? List.of() : List.of("id"), options, null));
+                    PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                            writeHandle(overwrite, Map.of(), Set.of()), false);
+                    TableSchema rust = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
+                            binding.getTableDescriptor(Map.of(), true).getSchemaJson(), TableSchema.class);
+                    boolean log = !append && !overwrite && producer.equals("input");
+                    Assertions.assertEquals("parquet", rust.options().get("file.format"));
+                    Assertions.assertEquals(log ? "row" : null, rust.options().get("changelog-file.format"));
+                    Assertions.assertEquals(log ? "1 mb" : "8 mb", rust.options().get("write.parquet-buffer-size"));
+                    Assertions.assertEquals("Row", table.options().get("changelog-file.format"));
+                }
+            }
+        }
+    }
+
+    @Test
     public void rustOrcOverridePreservesIndependentChangelogCodec(@TempDir Path warehouse) {
         for (String format : List.of("orc", "parquet")) {
             for (String log : List.of("orc", "avro")) {

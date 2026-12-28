@@ -163,13 +163,53 @@ public class PaimonRustWriteSupportTest {
     }
 
     @Test
+    public void checkMixedParquetSettingsAndEncoderWorkspace() {
+        List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "p", DataTypes.INT()));
+        for (boolean log : List.of(false, true)) {
+            FileStoreTable table = writeTable(fields, List.of(), List.of("id"), Map.of("bucket", "1",
+                    "write-only", "true", "metadata.stats-mode", "none", "changelog-producer", "input",
+                    "file.format", log ? "avro" : "parquet", "changelog-file.format", log ? "parquet" : "avro",
+                    "avro.codec", "snappy"));
+            Map<String, String> options = table.options();
+            Assertions.assertEquals(Optional.empty(), reason(table));
+            for (String option : List.of("parquet.bloom.filter.enabled", "parquet.bloom.filter.enabled#id",
+                    "parquet.enable.dictionary", "parquet.enable.bytestreamsplit")) {
+                options.put(option, "true");
+                Assertions.assertEquals(Optional.of("table_option:" + option), reason(table));
+                options.remove(option);
+            }
+            String compression = log ? "changelog-file.compression" : "file.compression";
+            String reason = log ? "table_option:changelog-producer" : "file_format";
+            options.put(compression, "lz4");
+            Assertions.assertEquals(Optional.of(reason), reason(table));
+            options.put(compression, "zstd");
+            options.put("file.compression.zstd-level", "-5");
+            Assertions.assertEquals(Optional.of(reason), reason(table));
+            options.remove("file.compression.zstd-level");
+            options.put("file.block-size", "128 mb");
+            Assertions.assertEquals(Optional.of(log ? "file_format" : "table_option:changelog-producer"), reason(table));
+        }
+        FileStoreTable append = writeTable(fields, List.of("p"), List.of(), Map.of("bucket", "-1",
+                "metadata.stats-mode", "none", "file.format", "AVRO", "avro.codec", "null",
+                "file-index.bloom-filter.columns", "id"));
+        Assertions.assertEquals(Optional.of("table_option:file-index.bloom-filter.columns"), reason(append));
+        append.options().remove("file-index.bloom-filter.columns");
+        append.options().put("file.block-size", "16 b");
+        Assertions.assertEquals(Optional.of("file_format"), reason(append));
+        append.options().putAll(Map.of("row-tracking.enabled", "true", "data-evolution.enabled", "true",
+                "data-evolution.row-sidecar.enabled", "true", "file.block-size", "4 kb"));
+        Assertions.assertEquals(Optional.of("table_option:data-evolution.row-sidecar.enabled"), reason(append));
+    }
+
+    @Test
     public void testAvroAndOrcCompression() {
         FileStoreTable table = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
                 List.of(), List.of("id"), Map.of("bucket", "1", "write-only", "true"));
         Map<String, String> options = table.options();
         options.put("file.format", "avro");
         options.put("metadata.stats-mode", "none");
-        for (String level : List.of("-5", "23")) {
+        for (String level : List.of("-5", "0", "22", "23")) {
             options.put("file.compression.zstd-level", level);
             Assertions.assertEquals(Optional.of("file_format"), reason(table));
         }

@@ -719,7 +719,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return Collections.emptyList();
         }
         FileStoreTable table = (FileStoreTable) resolveScanTableConsistent(session, handle);
-        return readVectorRanges(session, handle, table, search);
+        boolean useIndex = !search.getRequest().isSetVectorSearchOptions()
+                || !search.getRequest().getVectorSearchOptions().isSetUseIndex()
+                || search.getRequest().getVectorSearchOptions().isUseIndex();
+        return readVectorRanges(session, handle, table, vectorBuckets(session, handle, table, search), useIndex);
     }
 
     private List<BucketVectorSearchSplit> vectorBuckets(ConnectorSession session, PaimonTableHandle handle,
@@ -761,14 +764,13 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             String column, Optional<ConnectorExpression> filter) {
     }
 
-    private List<ConnectorScanRange> readVectorRanges(ConnectorSession session, PaimonTableHandle handle,
-            FileStoreTable table, ConnectorVectorSearch search) {
+    List<ConnectorScanRange> readVectorRanges(ConnectorSession session, PaimonTableHandle handle,
+            FileStoreTable table, List<BucketVectorSearchSplit> buckets, boolean useIndex) {
         return withSchemaHistoryAuthentication(() -> {
             List<ConnectorScanRange> ranges = new ArrayList<>();
-            boolean useIndex = !search.getRequest().isSetVectorSearchOptions()
-                    || !search.getRequest().getVectorSearchOptions().isSetUseIndex()
-                    || search.getRequest().getVectorSearchOptions().isUseIndex();
-            for (BucketVectorSearchSplit planned : vectorBuckets(session, handle, table, search)) {
+            // Exact search still decodes keys from the same positional files.
+            validateRowLayouts(table, handle, buckets.stream().map(BucketVectorSearchSplit::dataSplit).toList());
+            for (BucketVectorSearchSplit planned : buckets) {
                 BucketVectorSearchSplit bucket = planned;
                 if (!useIndex) {
                     bucket = new BucketVectorSearchSplit(bucket.dataSplit(), Collections.emptyList(),
@@ -1423,13 +1425,15 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return handle.isSystemTable() ? SystemTableLoader.load(handle.getSysTableName(), plain) : plain;
     }
 
-    private void validateRowLayouts(Table table, PaimonTableHandle handle, List<Split> splits) {
+    private void validateRowLayouts(Table table, PaimonTableHandle handle, List<? extends Split> splits) {
         if (table.primaryKeys().isEmpty() && !handle.isSystemTable()) {
             return;
         }
         // A thin file omits the key prefix. Both SDKs can interpret a value as a key.
         // Check the writing branch's historical option even after the table is altered.
-        Map<FileStoreTable, Set<Long>> checked = new java.util.IdentityHashMap<>();
+        Map<FileStoreTable, Map<Long, TableSchema>> schemas = new java.util.IdentityHashMap<>();
+        Set<Path> checked = new HashSet<>();
+        Supplier<PaimonRowLayout> layout = com.google.common.base.Suppliers.memoize(PaimonRowLayout::new);
         Supplier<Table> source = com.google.common.base.Suppliers.memoize(
                 () -> withSchemaHistoryAuthentication(() -> resolveTimestampHistoryTable(table, handle)));
         for (Split split : splits) {
@@ -1449,16 +1453,27 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     continue;
                 }
                 FileStoreTable branch = legacyOrcSplitTable(base, split);
-                if (!checked.computeIfAbsent(branch, ignored -> new HashSet<>()).add(file.schemaId())) {
-                    continue;
-                }
-                CoreOptions options = file.schemaId() == branch.schema().id() ? branch.coreOptions()
-                        : withSchemaHistoryAuthentication(() -> new CoreOptions(
-                                branch.schemaManager().schema(file.schemaId()).options()));
-                if (options.dataFileThinMode()) {
-                    throw new DorisConnectorException("Cannot safely read primary-key Paimon Row files written "
-                            + "with data-file.thin-mode=true. Rewrite these files with a supported layout.");
-                }
+                withSchemaHistoryAuthentication(() -> {
+                    TableSchema schema = schemas.computeIfAbsent(branch, ignored -> new HashMap<>())
+                            .computeIfAbsent(file.schemaId(), id -> id == branch.schema().id()
+                                    ? branch.schema() : branch.schemaManager().schema(id));
+                    if (new CoreOptions(schema.options()).dataFileThinMode()) {
+                        throw new DorisConnectorException("Cannot safely read primary-key Paimon Row files written "
+                                + "with data-file.thin-mode=true. Rewrite these files with a supported layout.");
+                    }
+                    Path path = file.externalPath().map(Path::new).orElseGet(() -> {
+                        if (underlying instanceof DataSplit data) {
+                            return new Path(data.bucketPath(), file.fileName());
+                        }
+                        IncrementalSplit diff = (IncrementalSplit) underlying;
+                        return new Path(branch.store().pathFactory().bucketPath(diff.partition(), diff.bucket()),
+                                file.fileName());
+                    });
+                    if (checked.add(path)) {
+                        layout.get().validate(branch.fileIO(), path, schema);
+                    }
+                    return null;
+                });
             }
         }
     }

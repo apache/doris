@@ -300,7 +300,19 @@ final class PaimonWriteBinding {
             CoreOptions core = CoreOptions.fromMap(options);
             // BE reserves encoder scratch for these formats, including mixed INPUT
             // logs. Keep buffers below the reduced SDK limit so a writer can flush.
-            boolean scratch = needsEncoderScratch(core.formatType()) || needsEncoderScratch(core.changelogFileFormat());
+            // Only keyed, non-postponed inserts can open an INPUT log. Keep inactive
+            // log options out of the writer descriptor so they cannot shrink its budget.
+            boolean input = !overwrite && !backendTable.primaryKeys().isEmpty()
+                    && core.bucket() != BucketMode.POSTPONE_BUCKET
+                    && core.changelogProducer() == CoreOptions.ChangelogProducer.INPUT;
+            options.put("file.format", core.formatType());
+            if (input && core.changelogFileFormat() != null) {
+                options.put("changelog-file.format", core.changelogFileFormat());
+            } else {
+                options.remove("changelog-file.format");
+            }
+            boolean scratch = needsEncoderScratch(core.formatType())
+                    || (input && needsEncoderScratch(core.changelogFileFormat()));
             int bufferMb = scratch ? 1 : 8;
             options.put("write.parquet-buffer-size", bufferMb + " mb");
             applyRustOrcCompression(options, core);

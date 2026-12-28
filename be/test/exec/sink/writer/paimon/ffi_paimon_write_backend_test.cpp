@@ -687,6 +687,8 @@ TEST_F(FfiPaimonWriteBackendTest, IndexedNestedOverwriteReleasesFilesAfterReject
 
 TEST_F(FfiPaimonWriteBackendTest, WideRowsUseIndividualBatches) {
     auto json = _sink.table_desc.schema_json;
+    // An unused log option must not lower a Parquet append writer's input limit.
+    json.insert(json.find("\"bucket\""), R"("changelog-file.format":"row",)");
     json.replace(json.find("\"INT\""), 5, "\"STRING\"");
     json.replace(json.find("\"1 b\""), 5, "\"128 mb\"");
     _sink.table_desc.__set_schema_json(json);
@@ -718,7 +720,7 @@ DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, EncoderScratchIsPartOfWriterCredit)
 }
 
 TEST_F(FfiPaimonWriteBackendTest, EncoderScratchIsPartOfWriterCredit) {
-    for (const auto& format : {"avro", "row"}) {
+    for (const auto& format : {"AVRO", "Row"}) {
         auto sink = _sink;
         auto& json = sink.table_desc.schema_json;
         json.replace(json.find("\"INT\""), 5, "\"STRING\"");
@@ -751,6 +753,47 @@ TEST_F(FfiPaimonWriteBackendTest, EncoderScratchIsPartOfWriterCredit) {
         EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
         EXPECT_EQ(file_count(), 0);
     }
+}
+
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, SkewedRowPartitionTailsStayWithinCredit) {
+    config::paimon_rust_writer_memory_limit_bytes = 8 * 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, SkewedRowPartitionTailsStayWithinCredit) {
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,
+        "fields":[{"id":0,"name":"s","type":"STRING"},
+                  {"id":1,"name":"p","type":"INT"}],
+        "highestFieldId":1,"partitionKeys":["p"],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"row","metadata.stats-mode":"none"},
+        "timeMillis":0
+    })");
+    _sink.__set_column_names({"s", "p"});
+    ASSERT_TRUE(open().ok());
+    // Small rows fill a block. The last row keeps most of the bytes in each partition.
+    for (int i = 0; i <= 8; ++i) {
+        auto values = ColumnString::create();
+        auto partitions = ColumnInt32::create();
+        for (int row = 0; row < 128; ++row) {
+            std::string value(row == 127 ? 60 * 1024 : 507, 'x');
+            values->insert_data(value.data(), value.size());
+            partitions->insert_value(i);
+        }
+        Block block({{std::move(values), std::make_shared<DataTypeString>(), "s"},
+                     {std::move(partitions), std::make_shared<DataTypeInt32>(), "p"}});
+        auto status = write(block);
+        if (i < 8) {
+            ASSERT_TRUE(status.ok()) << status;
+        } else {
+            EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status;
+            EXPECT_NE(status.to_string().find("encoder allocation"), std::string::npos);
+        }
+    }
+    ASSERT_TRUE(_writer->abort().ok());
+    _writer.reset();
+    ASSERT_TRUE(_backend.close().ok());
+    EXPECT_EQ(file_count(), 0);
+    EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
 }
 
 DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, RowAboveBudgetFailsBeforeArrowAllocationAndCanRetry) {

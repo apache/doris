@@ -26,7 +26,10 @@
 #include <rapidjson/document.h>
 
 #include <algorithm>
+#include <boost/algorithm/string/predicate.hpp>
+#include <charconv>
 #include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -54,25 +57,109 @@ constexpr size_t MAX_COMMIT_PAYLOAD = 8 * 1024 * 1024;
 constexpr size_t DPCM_HEADER_BYTES = 12;
 constexpr size_t MAX_COMMIT_TOTAL = 64 * 1024 * 1024;
 constexpr size_t MAX_INPUT_BATCH_BYTES = 8 * 1024 * 1024;
-// The SDK charges Arrow input across partitions, but Avro and Row also hold
-// owned values, uncompressed bytes and compressed output. Leave room for these
-// copies and buffer growth inside the admitted credit, including during commit.
-int64_t sdk_memory_limit(const std::string& schema, int64_t budget) {
-    rapidjson::Document document;
-    document.Parse(schema.data(), schema.size());
-    if (document.IsObject() && document.HasMember("options") && document["options"].IsObject()) {
-        const auto& options = document["options"];
-        for (const char* key : {"file.format", "changelog-file.format"}) {
+// Arrow reservations miss partial blocks. A Row flush releases credit by row count
+// even if the last remaining row contains nearly all of the bytes.
+class EncoderCredit {
+public:
+    Status init(const TPaimonTableSink& sink, int64_t budget) {
+        _limit = budget;
+        rapidjson::Document doc;
+        const auto& schema = sink.table_desc.schema_json;
+        doc.Parse(schema.data(), schema.size());
+        if (!doc.IsObject() || !doc.HasMember("options") || !doc["options"].IsObject()) {
+            return Status::OK();
+        }
+        const auto& options = doc["options"];
+        auto option = [&](const char* key) -> std::string_view {
             if (options.HasMember(key) && options[key].IsString()) {
-                std::string_view format(options[key].GetString(), options[key].GetStringLength());
-                if (format == "avro" || format == "row") {
-                    return std::max<int64_t>(1, budget / 8);
-                }
+                return {options[key].GetString(), options[key].GetStringLength()};
+            }
+            return {};
+        };
+        auto scratch = [](std::string_view format) {
+            return boost::iequals(format, "avro") || boost::iequals(format, "row");
+        };
+        bool input = sink.write_mode != TPaimonWriteMode::OVERWRITE &&
+                     doc.HasMember("primaryKeys") && doc["primaryKeys"].IsArray() &&
+                     !doc["primaryKeys"].Empty() && option("bucket") != "-2" &&
+                     boost::iequals(option("changelog-producer"), "input");
+        if (!scratch(option("file.format")) &&
+            !(input && scratch(option("changelog-file.format")))) {
+            return Status::OK();
+        }
+        // Bound the input and its temporary copies separately from retained buffers.
+        _limit = std::max<int64_t>(1, budget / 8);
+        int buckets = 1;
+        auto count = option("bucket");
+        if (!count.empty()) {
+            auto parsed = std::from_chars(count.data(), count.data() + count.size(), buckets);
+            if (parsed.ec != std::errc {} || parsed.ptr != count.data() + count.size()) {
+                return Status::InvalidArgument("Invalid Paimon bucket count");
             }
         }
+        // Reserve a quarter of the credit for 64 KiB blocks, capacity growth and
+        // offsets, across all possible buckets of each partition and both outputs.
+        constexpr int64_t encoder_bytes = 256 * 1024;
+        _remaining = budget / 4 / encoder_bytes / std::max(1, buckets) / (input ? 2 : 1);
+        if (budget < 8 * 1024 * 1024) {
+            // Even a tiny row requires a streaming compressor workspace.
+            _remaining = 0;
+        }
+        // Avro drains each batch completely. Only Row retains a partial block between calls.
+        if (_remaining > 0 && !boost::iequals(option("file.format"), "row") &&
+            !(input && boost::iequals(option("changelog-file.format"), "row"))) {
+            _remaining = -1;
+            return Status::OK();
+        }
+        if (doc.HasMember("partitionKeys") && doc["partitionKeys"].IsArray()) {
+            for (const auto& key : doc["partitionKeys"].GetArray()) {
+                const auto& names = sink.column_names;
+                if (!key.IsString()) {
+                    return Status::InvalidArgument("Invalid Paimon partition key");
+                }
+                auto it = std::find(names.begin(), names.end(), key.GetString());
+                if (it == names.end()) {
+                    return Status::InvalidArgument("Missing Paimon partition key");
+                }
+                _columns.push_back(it - names.begin());
+            }
+        }
+        return Status::OK();
     }
-    return budget;
-}
+
+    int64_t limit() const { return _limit; }
+
+    Status admit_partition(Block& block, size_t row) {
+        if (_remaining < 0 || (_columns.empty() && _remaining > 0)) {
+            return Status::OK();
+        }
+        std::string key;
+        for (auto index : _columns) {
+            const auto& column = block.get_by_position(index).column;
+            auto offset = key.size();
+            key.resize(offset + column->serialize_size_at(row));
+            column->serialize_impl(key.data() + offset, row);
+        }
+        if (_partitions.contains(key)) {
+            return Status::OK();
+        }
+        if (_remaining == 0 || key.size() > 64 * 1024) {
+            return Status::Error<ErrorCode::QUERY_MEMORY_EXCEEDED>(
+                    "Paimon Rust encoder allocation exceeds writer budget {}. "
+                    "Raise paimon_rust_writer_memory_limit_bytes or use the Java writer",
+                    _limit);
+        }
+        _partitions.emplace(std::move(key));
+        --_remaining;
+        return Status::OK();
+    }
+
+private:
+    int64_t _limit = 0;
+    int64_t _remaining = -1;
+    std::vector<size_t> _columns;
+    std::set<std::string> _partitions;
+};
 
 std::mutex rust_writer_admission_mutex;
 int rust_active_writers = 0;
@@ -245,8 +332,8 @@ public:
         RustWriterMetrics::instance().paimon_rust_active_writers->increment(1);
         RustWriterMetrics::instance().paimon_rust_fixed_memory_bytes->increment(_budget);
 
-        _sdk_limit = sdk_memory_limit(desc.schema_json, _budget);
-        auto resources = paimon_resource_context_create(_sdk_limit);
+        RETURN_IF_ERROR(_encoder_credit.init(sink, _budget));
+        auto resources = paimon_resource_context_create(_encoder_credit.limit());
         RETURN_IF_ERROR(rust_status(resources.error, "create resource context"));
         _resources.reset(resources.context);
 
@@ -288,7 +375,8 @@ public:
     Status write(Block& block) {
         RETURN_IF_CANCELLED(_state);
         DORIS_CHECK(_writer && !_prepared && !_closed);
-        const auto batch_limit = std::min(MAX_INPUT_BATCH_BYTES, static_cast<size_t>(_sdk_limit));
+        const auto batch_limit =
+                std::min(MAX_INPUT_BATCH_BYTES, static_cast<size_t>(_encoder_credit.limit()));
         size_t begin = 0;
         while (begin < block.rows()) {
             size_t end = begin;
@@ -307,17 +395,18 @@ public:
                 }
                 // Reject a row that cannot fit the admitted writer budget before copying it
                 // into Arrow. Unlike a fixed row limit, this can be raised for a retry.
-                if (std::cmp_greater(row_bytes, _sdk_limit)) {
+                if (std::cmp_greater(row_bytes, _encoder_credit.limit())) {
                     return Status::Error<ErrorCode::QUERY_MEMORY_EXCEEDED>(
                             "Paimon Rust estimated input row size {} exceeds writer budget {}; "
                             "raise paimon_rust_writer_memory_limit_bytes or the query memory limit",
-                            row_bytes, _sdk_limit);
+                            row_bytes, _encoder_credit.limit());
                 }
                 // A row wider than the batch target must still advance the input. Import it
                 // alone; for example, a 9 MiB string forms one batch instead of an empty one.
                 if (end > begin && row_bytes > batch_limit - bytes) {
                     break;
                 }
+                RETURN_IF_ERROR(_encoder_credit.admit_partition(block, end));
                 bytes += row_bytes;
                 ++end;
                 if (bytes >= batch_limit) {
@@ -501,6 +590,7 @@ public:
         _builder.reset();
         _table.reset();
         _resources.reset();
+        _encoder_credit = {};
         DORIS_CHECK(_arrow_pool.bytes_allocated() == 0);
         if (_admitted) {
             _tracker->release(_budget);
@@ -658,7 +748,7 @@ private:
     RustHandle<paimon_commit_messages, paimon_commit_messages_free> _messages;
     std::vector<std::pair<size_t, size_t>> _vector_null_bytes;
     int64_t _budget = 0;
-    int64_t _sdk_limit = 0;
+    EncoderCredit _encoder_credit;
     int64_t _prepared_payload_bytes = 0;
     RuntimeProfile::Counter* _reserved_counter = nullptr;
     RuntimeProfile::Counter* _peak_counter = nullptr;

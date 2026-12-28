@@ -151,20 +151,25 @@ public final class PaimonRustWriteSupport {
     }
 
     private boolean supportsFormat(String name, String compression) {
-        // Row ignores file.block-size. Postponed writers get no format options at all.
-        if ("row".equals(name) || (postpone && "avro".equals(name))) {
+        // Row ignores block size. Avro allocates a whole block before writing the first record.
+        if ("row".equals(name) || "avro".equals(name)) {
             MemorySize size = core.toConfiguration().get(CoreOptions.FILE_BLOCK_SIZE);
-            if (size != null && size.getBytes() != 64 * 1024) {
+            if (size != null && (size.getBytes() < 32 || size.getBytes() > 64 * 1024
+                    || ((postpone || "row".equals(name)) && size.getBytes() != 64 * 1024))) {
                 return false;
             }
         }
         switch (name) {
             case "parquet":
-                return true;
+                // A mixed writer must preserve the Parquet side too. Hadoop LZ4 and
+                // LZ4_RAW differ, and parquet-rs silently substitutes invalid levels.
+                return !input || format.equals(logFormat) || isUncompressed(compression)
+                        || "snappy".equalsIgnoreCase(compression)
+                        || ((compression == null || "zstd".equalsIgnoreCase(compression)) && boundedZstd());
             case "row":
                 // Pending files omit the key prefix that Java compaction decodes by position.
                 // Thin Java files omit the key prefix, but the Rust writer always emits it.
-                return !postpone && (append || !core.dataFileThinMode());
+                return !postpone && (append || !core.dataFileThinMode()) && boundedZstd();
             case "orc":
                 // PaimonWriteBinding supplies the missing generic codec for an explicit ORC override.
                 String orc = options.get("orc.compress");
@@ -177,11 +182,9 @@ public final class PaimonRustWriteSupport {
                     // The postponed writer creates its format writer without table options.
                     return !postpone && AVRO_CODECS.contains(codec);
                 }
-                // Java's zstandard alias uses the registered codec default, not the
-                // generic level. Rust also clamps levels outside [0, 22].
+                // The zstandard alias ignores the generic level in Java.
                 if (compression == null || "zstd".equalsIgnoreCase(compression)) {
-                    int level = core.toConfiguration().get(CoreOptions.FILE_COMPRESSION_ZSTD_LEVEL);
-                    return level >= 0 && level <= 22;
+                    return boundedZstd();
                 }
                 return AVRO_CODECS.contains(compression);
             default:
@@ -189,7 +192,18 @@ public final class PaimonRustWriteSupport {
         }
     }
 
+    private boolean boundedZstd() {
+        // Streaming Zstd reserves its window before it knows the input size.
+        // Higher levels can exceed an entire writer credit even for tiny inputs.
+        int level = core.toConfiguration().get(CoreOptions.FILE_COMPRESSION_ZSTD_LEVEL);
+        return level >= 1 && level <= 5;
+    }
+
     private Optional<String> checkOptions() {
+        // The SDK creates a second Row writer without the configured block size or a memory charge.
+        if (append && core.dataEvolutionEnabled() && core.dataEvolutionRowSidecarEnabled()) {
+            return Optional.of("table_option:data-evolution.row-sidecar.enabled");
+        }
         if (core.commitForceCompact()) {
             return Optional.of("table_option:commit.force-compact");
         }
@@ -212,12 +226,17 @@ public final class PaimonRustWriteSupport {
             }
             // Java uses '#' for column-specific Parquet codecs. Rust applies a table codec.
             if (key.equals("parquet.compression") || key.startsWith("parquet.compression.")
-                    || key.startsWith("parquet.compression#")) {
+                    || key.startsWith("parquet.compression#")
+                    // Other Java Parquet options (including Bloom filters) are ignored on mixed writes.
+                    || (input && !format.equals(logFormat) && key.startsWith("parquet.")
+                            && ("parquet".equals(format) || "parquet".equals(logFormat)))) {
                 return Optional.of("table_option:" + key);
             }
             if ((mergeOnRead && key.equals("deletion-vectors.enabled") && Boolean.parseBoolean(option.getValue()))
                     || (!append && key.equals("rowkind.field") && supportsRowKind(table, option.getValue()))
-                    || supportedIndex(table, key, option.getValue())
+                    // File indexes allocate a filter per open file outside the SDK credit.
+                    || ("parquet".equals(format) && (!input || "parquet".equals(logFormat))
+                            && supportedIndex(table, key, option.getValue()))
                     || (input && key.equals("changelog-producer"))) {
                 continue;
             }
