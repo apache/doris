@@ -911,15 +911,19 @@ TEST_F(ScannerContextTest, thread_pool_adaptive_shares_idle_instance_bytes) {
     }
     auto ctx = ScannerContext::create_shared(state.get(), local.get(), output_tuple_desc, false,
                                              scanners, -1, scan_dependency, &shared_limit, query,
-                                             node, 1, true, 5);
+                                             node, 1, true, 1);
     MockSimplifiedScanScheduler scheduler(cgroup_cpu_ctl);
     ctx->_scanner_scheduler = &scheduler;
     std::unique_lock lock(ctx->transfer_lock());
+    // Keep the fixed limit at one. Adaptive admission must use all four block estimates
+    // without relying on init() to raise the per-instance scanner count.
+    ASSERT_EQ(ctx->_max_scan_concurrency, 1);
     std::vector<std::shared_ptr<ScanTask>> admitted;
     while (auto task = ctx->try_get_next_scan_task(lock)) {
         admitted.push_back(std::move(task));
     }
     ASSERT_EQ(admitted.size(), 4);
+    EXPECT_FALSE(ctx->can_admit_scan_task(lock));
     EXPECT_EQ(query->charged_bytes.load(), query->mem_limit);
     EXPECT_EQ(node->charged_bytes.load(), query->mem_limit);
 
@@ -953,6 +957,49 @@ TEST_F(ScannerContextTest, thread_pool_adaptive_shares_idle_instance_bytes) {
     ctx.reset();
     EXPECT_EQ(node->charged_bytes.load(), 0);
     EXPECT_EQ(query->charged_bytes.load(), 0);
+}
+
+TEST_F(ScannerContextTest, adaptive_admission_preserves_serial_and_column_reader_limits) {
+    auto op = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs, 1,
+                                                  TQueryCacheParam {});
+    auto local = OlapScanLocalState::create_unique(state.get(), op.get());
+    local->_parent = op.get();
+    local->_max_scan_concurrency = max_concurrency_counter.get();
+    local->_min_scan_concurrency = min_concurrency_counter.get();
+    const auto id = state->get_query_ctx()->query_id();
+    MockSimplifiedScanScheduler scheduler(cgroup_cpu_ctl);
+    EXPECT_CALL(scheduler, schedule_scan_task(testing::_, testing::_, testing::_))
+            .WillRepeatedly(testing::Return(Status::OK()));
+    const int32_t columns = cast_set<int32_t>(output_tuple_desc->slots().size());
+    ASSERT_GT(columns, 0);
+
+    auto check = [&](bool serial, int32_t max_readers, int expected) {
+        op->_should_run_serial = serial;
+        TQueryOptions options;
+        options.__set_max_column_reader_num(max_readers);
+        state->set_query_options(options);
+        auto query = MemShareArbitrator::create_shared(id, 4 * DEFAULT_SCANNER_MEM_BYTES, 1.0);
+        auto node = MemLimiter::create_shared(id, 1, serial, query->mem_limit);
+        query->register_scan_node();
+        // No scanner needs to execute: the mocked scheduler only bootstraps admission.
+        std::list<std::shared_ptr<ScannerDelegate>> scanners(3);
+        auto ctx = ScannerContext::create_shared(state.get(), local.get(), output_tuple_desc, false,
+                                                 scanners, -1, scan_dependency, &shared_limit,
+                                                 query, node, 0, true, 1);
+        ctx->_scanner_scheduler = &scheduler;
+        ASSERT_TRUE(ctx->init().ok());
+        ASSERT_EQ(ctx->_max_scan_concurrency, 1);
+        EXPECT_EQ(max_concurrency_counter->value(), expected);
+        std::unique_lock lock(ctx->transfer_lock());
+        for (int i = 0; i < expected; ++i) {
+            ASSERT_NE(ctx->try_get_next_scan_task(lock), nullptr);
+        }
+        EXPECT_FALSE(ctx->can_admit_scan_task(lock));
+    };
+
+    check(false, 0, 3);
+    check(true, 0, 1);
+    check(false, 2 * columns, 2);
 }
 
 TEST_F(ScannerContextTest, adaptive_scan_query_budget_is_shared_across_nodes) {

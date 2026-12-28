@@ -400,8 +400,12 @@ protected:
 
     ScannerScheduler* _scanner_scheduler = nullptr;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency_of_scan_scheduler = 0;
-    // For adaptive ThreadPool scans this is the physical limit (available scanners,
-    // serial execution and column readers). The shared byte budget controls growth below it.
+    // Adaptive ThreadPool workers use the shared byte budget. Cache the serial flag at
+    // init because workers cannot consult the parent operator after it closes.
+    bool _should_run_serial = false;
+    bool _exceeds_column_reader_limit(int32_t scanners) const;
+
+    // Fixed limit for non-adaptive scans and the TaskExecutor path.
     int32_t _max_scan_concurrency = 0;
     MOCK_REMOVE(const) int32_t _min_scan_concurrency = 1;
 

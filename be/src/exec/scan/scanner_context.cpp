@@ -237,36 +237,30 @@ Status ScannerContext::init() {
         }
     }
 
-    if (_enable_adaptive_scanners &&
-        dynamic_cast<ThreadPoolSimplifiedScanScheduler*>(_scanner_scheduler) != nullptr) {
-        // Spare bytes can serve any instance. Keep the physical scanner count and the wide
-        // table guard below. A file scan may have created fewer scanners in the first place.
-        _max_scan_concurrency =
-                _local_state->should_run_serial() ? 1 : cast_set<int32_t>(_all_scanners.size());
+    const bool adaptive_thread_pool =
+            _enable_adaptive_scanners &&
+            dynamic_cast<ThreadPoolSimplifiedScanScheduler*>(_scanner_scheduler) != nullptr;
+    int32_t max_concurrency = _max_scan_concurrency;
+    if (adaptive_thread_pool) {
+        // The profile reports how many scanners exist after serial and column-reader
+        // restrictions. This value is not an admission limit for adaptive workers.
+        _should_run_serial = _local_state->should_run_serial();
+        max_concurrency = _should_run_serial ? 1 : cast_set<int32_t>(_all_scanners.size());
+    }
+    if (max_concurrency > 1 && _exceeds_column_reader_limit(max_concurrency)) {
+        const auto columns = cast_set<int32_t>(_output_tuple_desc->slots().size());
+        const int32_t reduced = std::max(1, _state->max_column_reader_num() / columns);
+        LOG(INFO) << "downgrade query:" << print_id(_state->query_id())
+                  << " scan's max_thread_num from " << max_concurrency << " to " << reduced
+                  << ",column num: " << columns
+                  << ", max_column_reader_num: " << _state->max_column_reader_num();
+        max_concurrency = reduced;
+    }
+    if (!adaptive_thread_pool) {
+        _max_scan_concurrency = max_concurrency;
     }
 
-    // A wide table can consume substantial memory in column readers independently of the
-    // size of its output blocks (https://github.com/apache/doris/issues/35340).
-    const int32_t max_column_reader_num = _state->max_column_reader_num();
-
-    if (_max_scan_concurrency != 1 && max_column_reader_num > 0) {
-        int32_t scan_column_num = cast_set<int32_t>(_output_tuple_desc->slots().size());
-        int64_t current_column_num = int64_t {scan_column_num} * _max_scan_concurrency;
-        if (current_column_num > max_column_reader_num) {
-            int32_t new_max_thread_num = max_column_reader_num / scan_column_num;
-            new_max_thread_num = new_max_thread_num <= 0 ? 1 : new_max_thread_num;
-            if (new_max_thread_num < _max_scan_concurrency) {
-                int32_t origin_max_thread_num = _max_scan_concurrency;
-                _max_scan_concurrency = new_max_thread_num;
-                LOG(INFO) << "downgrade query:" << print_id(_state->query_id())
-                          << " scan's max_thread_num from " << origin_max_thread_num << " to "
-                          << _max_scan_concurrency << ",column num: " << scan_column_num
-                          << ", max_column_reader_num: " << max_column_reader_num;
-            }
-        }
-    }
-
-    COUNTER_SET(_local_state->_max_scan_concurrency, (int64_t)_max_scan_concurrency);
+    COUNTER_SET(_local_state->_max_scan_concurrency, (int64_t)max_concurrency);
     COUNTER_SET(_local_state->_min_scan_concurrency, (int64_t)_min_scan_concurrency);
 
     std::unique_lock<std::mutex> l(_transfer_lock);
@@ -654,6 +648,14 @@ void ScannerContext::push_pending_scan_task(std::shared_ptr<ScanTask> scan_task,
     }
 }
 
+bool ScannerContext::_exceeds_column_reader_limit(int32_t scanners) const {
+    // Wide scans can use substantial memory in column readers independently of the size of
+    // their output blocks (https://github.com/apache/doris/issues/35340).
+    const int32_t max_readers = _state->max_column_reader_num();
+    return max_readers > 0 &&
+           int64_t {scanners} * cast_set<int32_t>(_output_tuple_desc->slots().size()) > max_readers;
+}
+
 bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& transfer_lock) const {
     DORIS_CHECK(transfer_lock.owns_lock());
     if (done() || !_process_status.ok() || _pending_tasks.empty()) {
@@ -666,16 +668,21 @@ bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& tra
     if (occupied == 0) {
         return true;
     }
-    if (occupied >= _max_scan_concurrency ||
-        (low_memory_mode() && occupied >= low_memory_mode_scanners())) {
+    if (low_memory_mode() && occupied >= low_memory_mode_scanners()) {
         return false;
     }
     if (_enable_adaptive_scanners) {
+        if (_should_run_serial || _exceeds_column_reader_limit(occupied + 1)) {
+            return false;
+        }
         return _scanner_mem_limiter->can_charge(*_mem_share_arb,
                                                 _scanner_mem_limiter->reservation_size());
     }
 
-    // Keep the existing pool threshold for non-adaptive scans.
+    // Only fixed-count admission observes the per-context and scheduler thresholds.
+    if (occupied >= _max_scan_concurrency) {
+        return false;
+    }
     return occupied < _min_scan_concurrency ||
            _scanner_scheduler->get_active_threads() + _scanner_scheduler->get_queue_size() <
                    _min_scan_concurrency_of_scan_scheduler;
