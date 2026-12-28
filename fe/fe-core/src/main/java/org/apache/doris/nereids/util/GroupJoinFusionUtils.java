@@ -325,9 +325,19 @@ public final class GroupJoinFusionUtils {
                 return null;
             }
         }
-        List<NamedExpression> outputs = aggregate.getOutputExpressions().stream()
-                .map(output -> (NamedExpression) ExpressionUtils.replace(output, replacements))
-                .collect(Collectors.toList());
+        // Each GroupJoin evaluator computes its own arguments. Keep the Project when
+        // inlining would duplicate a computation shared by multiple aggregate outputs.
+        Set<Slot> usedComputedSlots = Sets.newHashSet();
+        List<NamedExpression> outputs = new ArrayList<>();
+        for (NamedExpression output : aggregate.getOutputExpressions()) {
+            for (Slot slot : output.getInputSlots()) {
+                Expression input = replacements.getOrDefault(slot, slot);
+                if (!input.isSlot() && !input.isLiteral() && !usedComputedSlots.add(slot)) {
+                    return null;
+                }
+            }
+            outputs.add((NamedExpression) ExpressionUtils.replace(output, replacements));
+        }
         return aggregate.withAggOutput(outputs);
     }
 

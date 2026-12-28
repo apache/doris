@@ -17,6 +17,8 @@
 
 package org.apache.doris.nereids.glue.translator;
 
+import org.apache.doris.analysis.ExplainOptions;
+import org.apache.doris.analysis.FunctionCallExpr;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.AggregateExpression;
@@ -33,7 +35,9 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalProject;
 import org.apache.doris.nereids.util.GroupJoinFusionUtils;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.GroupJoinNode;
+import org.apache.doris.planner.HashJoinNode;
 import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.planner.Planner;
 import org.apache.doris.thrift.TGroupJoinAggSide;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -83,6 +87,32 @@ class GroupJoinTranslatorTest extends TestWithFeService {
         Assertions.assertEquals(1, joins.size());
         Assertions.assertEquals(List.of(TGroupJoinAggSide.JOINED, TGroupJoinAggSide.BUILD,
                 TGroupJoinAggSide.PROBE), joins.get(0).getAggSides());
+    }
+
+    @Test
+    void testSharedComputedInputKeepsProjection() throws Exception {
+        String query = "EXPLAIN SELECT /*+ SET_VAR(experimental_enable_group_join_fusion=true, "
+                + "enable_spill=false, enable_force_spill=false, enable_aggregate_cse=true) */ l.k, "
+                + "MAX(%s) AS hi, MIN(%s) AS lo "
+                + "FROM group_join_translator_test.t l "
+                + "JOIN [shuffle] group_join_translator_test.t r ON l.k = r.k GROUP BY l.k";
+        String expr = "regexp_replace(concat(l.s, r.s), '[0-9]+', 'x')";
+        Planner planner = getSQLPlanner(String.format(query, expr, expr));
+        String explain = planner.getExplainString(new ExplainOptions(false, false, false));
+        List<HashJoinNode> joins = planner.getFragments().stream()
+                .flatMap(fragment -> fragment.getPlanRoot()
+                        .<HashJoinNode>collectInCurrentFragment(HashJoinNode.class::isInstance).stream())
+                .collect(Collectors.toList());
+        Assertions.assertEquals(1, joins.size(), explain);
+        Assertions.assertEquals(1, joins.get(0).getProjectList().stream()
+                .filter(e -> e instanceof FunctionCallExpr
+                        && ((FunctionCallExpr) e).getFnName().getFunction().equalsIgnoreCase("regexp_replace"))
+                .count(), explain);
+
+        String singleUse = getSQLPlanOrErrorMsg(String.format(query, expr, "l.s"));
+        Assertions.assertTrue(singleUse.contains("VGROUP JOIN"), singleUse);
+        String sharedSlot = getSQLPlanOrErrorMsg(String.format(query, "r.s", "r.s"));
+        Assertions.assertTrue(sharedSlot.contains("VGROUP JOIN"), sharedSlot);
     }
 
     @Test
