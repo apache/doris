@@ -631,6 +631,10 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                                 if(events[2] is null,1,0), events[2].b from anchored_history""",
                         [[2,0,null,0,null]], ["parquet"], ["rust"])
                 check("select count(events[1]) from shape_history", [[1]])
+                check("""select count(map_values(m)), count(map_keys(m)), count(map_entries(m))
+                        from pair_history""", [[1,1,1]])
+                check("""select size(a), if(a is null,1,0) from
+                        (select map_values(m) as a from pair_history) t""", [[1,0]])
                 check("""select id from shape_history inner join unnest(events) as x(e)
                         on struct_element(e,'keep')=7""", [[1]])
                 check("""select if(pair is null,1,0) from shape_history

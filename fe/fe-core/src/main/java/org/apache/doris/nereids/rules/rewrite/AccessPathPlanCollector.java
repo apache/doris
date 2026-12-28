@@ -323,15 +323,11 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             )
                     );
                 }
-            } else if (logicalOnly && output instanceof Alias && output.child(0) instanceof ElementAt
+            } else if (logicalOnly && output instanceof Alias
                     && allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
-                // A projected subscript still needs only the path requested by its consumer.
-                // ElementAt collects the index expression separately as data.
+                // A projection introduced below an aggregate must preserve the consumer's requirements.
                 for (CollectAccessPathResult access : allSlotToAccessPaths.get(output.getExprId().asInt())) {
-                    CollectorContext argument = new CollectorContext(context, access.isPredicate());
-                    argument.setType(access.getType());
-                    argument.getAccessPathBuilder().addSuffix(access.getPath().subList(1, access.getPath().size()));
-                    output.child(0).accept(exprCollector, argument);
+                    exprCollector.collectProjected(output.child(0), access);
                 }
             } else {
                 exprCollector.collect(output);

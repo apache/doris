@@ -44,7 +44,11 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -54,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.qe.ConnectContext;
@@ -120,6 +125,20 @@ public class LogicalFileScanTest {
                 Assertions.assertEquals(ImmutableMap.of(List.of("events", "*"), false),
                         statement.getConnectorReadPaths(events.getExprId()));
                 statement.resetConnectorStatementScope();
+            }
+            MapType mapType = MapType.of(IntegerType.INSTANCE, type);
+            SlotReference map = new SlotReference("m", mapType, true)
+                    .withColumn(new Column("m", mapType.toCatalogDataType(), true));
+            for (Alias alias : List.of(new Alias(new MapValues(map)), new Alias(new MapKeys(map)),
+                    new Alias(new MapEntries(map)))) {
+                LogicalProject<?> arrays = new LogicalProject<>(List.of(alias), scan.withCachedOutput(List.of(map)));
+                for (Alias consumer : List.of(new Alias(new Count(alias.toSlot())),
+                        new Alias(new Cardinality(alias.toSlot())))) {
+                    new NestedColumnPruning().rewriteRoot(new LogicalProject<>(List.of(consumer), arrays), job);
+                    Assertions.assertEquals(ImmutableMap.of(List.of("m"), false),
+                            statement.getConnectorReadPaths(map.getExprId()));
+                    statement.resetConnectorStatementScope();
+                }
             }
             LogicalGenerate<?> generate = new LogicalGenerate<>(List.of(new Explode(events)), List.of(payload),
                     scan.withCachedOutput(List.of(events)));

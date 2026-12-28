@@ -116,6 +116,19 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         expression.accept(this, new CollectorContext(statementContext, bottomPredicate));
     }
 
+    void collectProjected(Expression input, CollectAccessPathResult access) {
+        CollectorContext context = new CollectorContext(statementContext, access.isPredicate());
+        context.setType(access.getType());
+        List<String> path = access.getPath();
+        context.accessPathBuilder.addSuffix(path.subList(1, path.size()));
+        // A projected map array shares its parent's offsets and nullness. Its elements
+        // still need the original expression to translate a key or value access.
+        if (path.size() == 2 && access.getType() == ColumnAccessPathType.META) {
+            input = normalizeMapArrayProducer(input);
+        }
+        input.accept(this, context);
+    }
+
     void collectGeneratorCardinality(Expression input) {
         // Unused explode outputs (including position-only projections) need offsets.
         // Physical pruning still requires a readable element type.
