@@ -24,9 +24,11 @@ import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.source.JdbcScanNode;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.SessionVariable;
 
 import org.apache.logging.log4j.LogManager;
@@ -45,7 +47,9 @@ public class JdbcQueryTableValueFunction extends QueryTableValueFunction {
     @Override
     public List<Column> getTableColumns() throws AnalysisException {
         JdbcExternalCatalog catalog = (JdbcExternalCatalog) catalogIf;
-        return catalog.getColumnsFromQuery(query);
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        return statement == null ? catalog.getColumnsFromQuery(query) : statement.getQueryTableColumns(catalog, query);
     }
 
     @Override
