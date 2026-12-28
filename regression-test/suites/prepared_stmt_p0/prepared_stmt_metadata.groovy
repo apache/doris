@@ -72,6 +72,7 @@ suite("test_prepared_stmt_metadata", "nonConcurrent") {
             assertEquals(columnNames[i-1], columnName)
             assertEquals(columnTypeNames[i-1], columnTypeName)
         }
+        assertEquals(30, md.getColumnDisplaySize(6))
         stmt_read.setByte(1, (byte) 1)
         stmt_read.setByte(2, (byte) 2)
         stmt_read.setByte(3, (byte) 3)
@@ -125,7 +126,7 @@ suite("test_prepared_stmt_metadata", "nonConcurrent") {
         //        qe_stmt_read1_3 stmt_read
 
         columnNames = ["job_id", "catalog_name", "db_name", "tbl_name", "col_name", "job_type", "analysis_type", "message", "last_exec_time_in_ms", "state", "progress", "schedule_type", "start_time", "end_time", "priority", "enable_partition"]
-        columnTypeNames = ["CHAR", "TINYTEXT", "TINYTEXT", "TINYTEXT", "TINYTEXT", "CHAR", "CHAR", "TINYTEXT", "TINYTEXT", "CHAR", "TINYTEXT", "TINYTEXT", "TINYTEXT", "TINYTEXT", "TINYTEXT", "CHAR"]
+        columnTypeNames = ["CHAR", "LONGTEXT", "LONGTEXT", "LONGTEXT", "LONGTEXT", "CHAR", "CHAR", "LONGTEXT", "LONGTEXT", "CHAR", "LONGTEXT", "LONGTEXT", "LONGTEXT", "LONGTEXT", "LONGTEXT", "CHAR"]
         stmt_read = prepareStatement "show analyze"
         md = stmt_read.getMetaData()
         columnCount = md.getColumnCount()
@@ -137,5 +138,16 @@ suite("test_prepared_stmt_metadata", "nonConcurrent") {
             assertEquals(columnNames[i-1], columnName)
             assertEquals(columnTypeNames[i-1], columnTypeName)
         }
+
+        // Verify string column display sizes cover actual values instead of being capped at 255 / 3 = 85.
+        def stmt_str = prepareStatement "select repeat('A', 100), repeat('中', 100), cast(repeat('A', 500) as varchar(4000)), cast(repeat('A', 500) as string)"
+        def strMd = stmt_str.getMetaData()
+        assertEquals(4, strMd.getColumnCount())
+        assertTrue(strMd.getColumnDisplaySize(1) >= 100)
+        assertTrue(strMd.getColumnDisplaySize(2) >= 100)
+        assertTrue(strMd.getColumnDisplaySize(3) >= 500)
+        assertTrue(strMd.getColumnDisplaySize(4) >= 500)
+        assertEquals("LONGTEXT", strMd.getColumnTypeName(4))
+        stmt_str.close()
     }
 }

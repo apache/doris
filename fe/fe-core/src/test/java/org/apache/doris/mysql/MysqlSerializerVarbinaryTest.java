@@ -125,12 +125,48 @@ public class MysqlSerializerVarbinaryTest {
         Assertions.assertEquals(33, charset); // utf8_general_ci
         off += 2;
         long displayLen = leUInt4(out, off);
-        // current implementation defaults to 255 for non numeric/time types if not special-cased
-        Assertions.assertEquals(255L, displayLen);
+        // VARCHAR(10) with utf8_general_ci (mbmaxlen = 3) => 10 * 3 = 30 bytes
+        Assertions.assertEquals(30L, displayLen);
         off += 4; // type
         off += 1;
         int flags = leUInt2(out, off);
         Assertions.assertEquals(0, flags); // not BINARY
+    }
+
+    @Test
+    public void testStringTypeDisplayLengths() {
+        MysqlSerializer ser = MysqlSerializer.newInstance();
+
+        Assertions.assertEquals(0, ser.getMysqlTypeLength(ScalarType.createChar(0)));
+        Assertions.assertEquals(30, ser.getMysqlTypeLength(ScalarType.createChar(10)));
+        Assertions.assertEquals(ScalarType.MAX_CHAR_LENGTH * 3,
+                ser.getMysqlTypeLength(ScalarType.createChar(-1)));
+
+        Assertions.assertEquals(0, ser.getMysqlTypeLength(ScalarType.createVarchar(0)));
+        Assertions.assertEquals(300, ser.getMysqlTypeLength(ScalarType.createVarchar(100)));
+        Assertions.assertEquals(12000, ser.getMysqlTypeLength(ScalarType.createVarchar(4000)));
+        Assertions.assertEquals(ScalarType.MAX_VARCHAR_LENGTH * 3,
+                ser.getMysqlTypeLength(ScalarType.createVarchar(-1)));
+        Assertions.assertEquals(3_000_000, ser.getMysqlTypeLength(ScalarType.createVarchar(1_000_000)));
+        Assertions.assertEquals(Integer.MAX_VALUE,
+                ser.getMysqlTypeLength(ScalarType.createVarchar(Integer.MAX_VALUE)));
+
+        Assertions.assertEquals(ScalarType.MAX_STRING_LENGTH,
+                ser.getMysqlTypeLength(ScalarType.createStringType()));
+
+        ser.writeField("s", ScalarType.createVarchar(500));
+        byte[] varcharPacket = ser.toArray();
+        int off = skipFieldHeaderStrings(varcharPacket);
+        Assertions.assertEquals(33, leUInt2(varcharPacket, off));
+        Assertions.assertEquals(1500L, leUInt4(varcharPacket, off + 2));
+
+        MysqlSerializer strSer = MysqlSerializer.newInstance();
+        strSer.writeField("txt", ScalarType.createStringType());
+        byte[] strPacket = strSer.toArray();
+        int strOff = skipFieldHeaderStrings(strPacket);
+        Assertions.assertEquals(33, leUInt2(strPacket, strOff));
+        Assertions.assertEquals((long) ScalarType.MAX_STRING_LENGTH, leUInt4(strPacket, strOff + 2));
+        Assertions.assertEquals(MysqlColType.MYSQL_TYPE_BLOB.getCode(), strPacket[strOff + 6] & 0xFF);
     }
 
     @Test

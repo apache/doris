@@ -35,6 +35,8 @@ public class MysqlSerializer {
     private static final Logger LOG = LogManager.getLogger(MysqlSerializer.class);
     // ColumnDefinition41 flags: the column cannot be NULL (mysql_com.h NOT_NULL_FLAG).
     private static final int NOT_NULL_FLAG = 0x0001;
+    // Charset index 33 (utf8_general_ci / utf8mb3) has mbmaxlen = 3 bytes per character.
+    private static final int UTF8_MAX_BYTES_PER_CHAR = 3;
     private ByteArrayOutputStream out;
     private MysqlCapability capability;
 
@@ -346,9 +348,25 @@ public class MysqlSerializer {
             case VARBINARY: {
                 return type.getLength();
             }
-            // todo:It needs to be obtained according to the field length set during the actual creation,
-            // todo:which is not supported for the time being.default is 255
-            // CHAR,VARCHAR:
+            case CHAR: {
+                int len = type.getLength();
+                if (len < 0) {
+                    len = ScalarType.MAX_CHAR_LENGTH;
+                }
+                return (int) Math.min((long) len * UTF8_MAX_BYTES_PER_CHAR, Integer.MAX_VALUE);
+            }
+            case VARCHAR: {
+                int len = type.getLength();
+                if (len < 0) {
+                    len = ScalarType.MAX_VARCHAR_LENGTH;
+                }
+                return (int) Math.min((long) len * UTF8_MAX_BYTES_PER_CHAR, Integer.MAX_VALUE);
+            }
+            case STRING: {
+                // STRING maps to MYSQL_TYPE_BLOB (0xfc) and can hold up to MAX_STRING_LENGTH bytes.
+                // Avoid multiplying by UTF8_MAX_BYTES_PER_CHAR, which would overflow int32.
+                return ScalarType.MAX_STRING_LENGTH;
+            }
             default:
                 return 255;
         }
