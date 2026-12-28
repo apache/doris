@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMatchAll;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMatchAny;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSplit;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySplit;
@@ -151,6 +152,19 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visit(Expression expr, CollectorContext context) {
+        // The lowered array_filter(array, mask) and array_slice copy elements unchanged.
+        // A size-only consumer needs offsets from the array and data from the other arguments.
+        if (logicalOnly && (expr instanceof ArrayFilter || expr instanceof ArraySlice)) {
+            Expression input = expr.child(0);
+            if (context.type == ColumnAccessPathType.META && context.accessPathBuilder.getPathList().size() == 1) {
+                input = normalizeMapArrayProducer(input);
+            }
+            input.accept(this, context);
+            for (int i = 1; i < expr.arity(); i++) {
+                expr.child(i).accept(this, new CollectorContext(context.statementContext, context.bottomFilter));
+            }
+            return null;
+        }
         // COUNT needs only validity, even when a subscript is inlined instead of projected.
         if (logicalOnly && expr instanceof Count count && !count.isDistinct() && count.arity() == 1
                 && count.child(0).nullable()) {
@@ -454,7 +468,9 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 // Only emit META [s, field, NULL] when the selected field itself is nullable.
                 if (context.type == ColumnAccessPathType.META
                         && isUnderIsNull(context.accessPathBuilder.getPathList())) {
-                    if (!field.isNullable()) {
+                    // A required field can still inherit NULL from its parent. Only physical
+                    // pruning needs a data path to keep the field in the materialized type.
+                    if (!logicalOnly && !field.isNullable()) {
                         // Non-nullable leaf: no META NULL path for the field is needed.
                         // However the field must still appear in the type so pruneDataType
                         // preserves it — the filter expression still references
@@ -871,7 +887,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visitIf(If ifExpr, CollectorContext context) {
-        if (isUnderIsNull(context.accessPathBuilder.accessPath)) {
+        if (logicalOnly || isUnderIsNull(context.accessPathBuilder.accessPath)) {
             ifExpr.getCondition().accept(this, new CollectorContext(context.statementContext, context.bottomFilter));
             ifExpr.getTrueValue().accept(this, copyContext(context));
             ifExpr.getFalseValue().accept(this, copyContext(context));

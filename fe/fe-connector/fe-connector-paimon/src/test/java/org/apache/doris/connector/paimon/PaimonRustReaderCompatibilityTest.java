@@ -110,7 +110,7 @@ public class PaimonRustReaderCompatibilityTest {
                         nested ? new String[] {"v", "value"} : new String[] {"v"}, target, true)));
                 table = FileStoreTableFactory.create(table.fileIO(), table.location());
                 // Numeric text represents epoch days or milliseconds in Paimon.
-                assertRead(table, true, row -> {
+                assertRead(table, false, row -> {
                     InternalRow valueRow = nested ? row.getRow(1, 1) : row;
                     int pos = nested ? 0 : 1;
                     if (valueRow.isNullAt(pos)) {
@@ -292,7 +292,7 @@ public class PaimonRustReaderCompatibilityTest {
         table.schemaManager().commitChanges(Collections.singletonList(
                 SchemaChange.updateColumnType("v", DataTypes.DECIMAL(3, 2), true)));
         table = FileStoreTableFactory.create(table.fileIO(), table.location());
-        assertRead(table, true, row -> row.isNullAt(1) ? null
+        assertRead(table, false, row -> row.isNullAt(1) ? null
                 : row.getDecimal(1, 3, 2).toBigDecimal().toPlainString(), Arrays.asList("1.01", "-1.01", "1.25", null));
     }
 
@@ -976,6 +976,27 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void partitionKeysRetainPrimaryKeySemanticsInPartialUpdate() throws Exception {
+        for (boolean override : List.of(false, true)) {
+            Map<String, String> options = new HashMap<>();
+            options.put("merge-engine", "partial-update");
+            options.put("fields.seq.sequence-group", "v");
+            options.put("fields.default-aggregate-function", "sum");
+            if (override) {
+                options.put("fields.p.aggregate-function", "last_non_null_value");
+            }
+            FileStoreTable table = table(Schema.newBuilder()
+                    .column("p", DataTypes.INT().notNull()).column("id", DataTypes.INT().notNull())
+                    .column("seq", DataTypes.INT()).column("v", DataTypes.INT())
+                    .partitionKeys("p").primaryKey("p", "id"), options);
+            for (int seq = 1; seq <= 5; seq++) {
+                commit(table, GenericRow.of(7, 1, seq, 1));
+            }
+            assertRead(table, override, row -> row.getInt(3), List.of(5));
+        }
+    }
+
+    @Test
     public void overwrittenNanDoesNotAbortDecimalMerge() throws Exception {
         FileStoreTable table = table(DataTypes.DOUBLE(), Map.of());
         commit(table, GenericRow.of(1, Double.NaN));
@@ -1091,6 +1112,27 @@ public class PaimonRustReaderCompatibilityTest {
         }
         commit(table, GenericRow.ofKind(RowKind.UPDATE_BEFORE, 1, 4));
         assertRead(table, false, row -> row.getInt(1), List.of(4));
+    }
+
+    @Test
+    public void filterSkipsMalformedTextAfterPredicateColumnWidens() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())
+                .column("v", DataTypes.STRING()), Map.of("bucket", "-1"));
+        commit(table, GenericRow.of(1, BinaryString.fromString("42")),
+                GenericRow.of(2, BinaryString.fromString("4x")), GenericRow.of(3, BinaryString.fromString("90")));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("id", DataTypes.BIGINT()),
+                SchemaChange.updateColumnType("v", DataTypes.INT(), true)));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        ReadBuilder builder = table.newReadBuilder().withFilter(new PredicateBuilder(table.rowType()).equal(0, 1L));
+        PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table);
+        List<Integer> values = new ArrayList<>();
+        for (Split split : builder.newScan().plan().splits()) {
+            Assertions.assertFalse(capabilities.canRead((DataSplit) split));
+            try (RecordReader<InternalRow> reader = builder.newRead().executeFilter().createReader(split)) {
+                reader.forEachRemaining(row -> values.add(row.getInt(1)));
+            }
+        }
+        Assertions.assertEquals(List.of(42), values);
     }
 
     @Test

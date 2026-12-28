@@ -130,7 +130,7 @@ public class PaimonRustReaderEvolutionTest {
         assertNestedEvolution(DataTypes.TIMESTAMP(9), DataTypes.TIMESTAMP(3), false);
         Assertions.assertFalse(canRead(DataTypes.ARRAY(DataTypes.TIMESTAMP(9)), DataTypes.STRING()));
         assertNestedEvolution(DataTypes.BYTES(), DataTypes.TIMESTAMP(3), false);
-        assertNestedEvolution(DataTypes.STRING(), DataTypes.BOOLEAN(), true);
+        assertNestedEvolution(DataTypes.STRING(), DataTypes.BOOLEAN(), false);
         assertNestedEvolution(DataTypes.BOOLEAN(), DataTypes.INT(), true);
         assertNestedEvolution(DataTypes.BIGINT(), DataTypes.BOOLEAN(), true);
         assertNestedEvolution(DataTypes.DATE(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), false);
@@ -188,15 +188,15 @@ public class PaimonRustReaderEvolutionTest {
         for (DataType source : Arrays.asList(DataTypes.STRING(), DataTypes.VARCHAR(20), DataTypes.CHAR(20))) {
             for (DataType target : Arrays.asList(DataTypes.DATE(), DataTypes.TIMESTAMP(0), DataTypes.TIMESTAMP(3),
                     DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
-                assertNestedEvolution(source, target, !target.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE));
+                assertNestedEvolution(source, target, false);
             }
         }
     }
 
     @Test
     public void testHistoricalFloatingToDecimal() throws Exception {
-        assertNestedEvolution(DataTypes.FLOAT(), DataTypes.DECIMAL(10, 2), true);
-        assertNestedEvolution(DataTypes.DOUBLE(), DataTypes.DECIMAL(10, 2), true);
+        assertNestedEvolution(DataTypes.FLOAT(), DataTypes.DECIMAL(10, 2), false);
+        assertNestedEvolution(DataTypes.DOUBLE(), DataTypes.DECIMAL(10, 2), false);
         assertNestedEvolution(DataTypes.INT(), DataTypes.DECIMAL(10, 2), true);
         assertNestedEvolution(DataTypes.DECIMAL(3, 2), DataTypes.DECIMAL(10, 2), true);
     }
@@ -207,7 +207,7 @@ public class PaimonRustReaderEvolutionTest {
                 DataTypes.DECIMAL(10, 2), DataTypes.STRING())) {
             for (DataType target : Arrays.asList(DataTypes.TINYINT(), DataTypes.SMALLINT(),
                     DataTypes.INT(), DataTypes.BIGINT())) {
-                assertNestedEvolution(source, target, true);
+                assertNestedEvolution(source, target, !source.equals(DataTypes.STRING()));
             }
         }
     }

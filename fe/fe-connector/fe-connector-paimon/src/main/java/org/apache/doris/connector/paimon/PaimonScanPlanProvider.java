@@ -1222,6 +1222,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                             return branch == table ? scanReadType : branchReadType(physical, branch, readFieldIds);
                         }));
 
+        // DIFF compares full rows before projection. A projected check for the same schema
+        // cannot certify the unprojected fields used to determine whether a row changed.
+        Map<FileStoreTable, NativeCastChecks> diffChecks = new java.util.IdentityHashMap<>();
         // Only a resolved index has concrete row ranges. Deferred index queries still need the Java evaluator.
         for (Split split : nonDataSplits) {
             if (ignoreJni) {
@@ -1233,9 +1236,14 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
             // Check the files even for deferred index queries. Keep the original wrapper
             // for execution so its index predicate and authorization cannot be lost.
-            if (!nestedIds.isEmpty() && physicalSource.get() instanceof FileStoreTable schemaSource) {
+            Split underlying = Splits.underlying(split);
+            if (underlying instanceof IncrementalSplit && physicalSource.get() instanceof FileStoreTable diffSource) {
+                FileStoreTable branch = legacyOrcSplitTable(diffSource, split);
+                diffChecks.computeIfAbsent(branch, key -> new NativeCastChecks(historyHandle, key,
+                        new HashMap<>(), key::rowType)).validateNestedProjection(underlying, Map.of(), 0);
+            } else if (!nestedIds.isEmpty() && physicalSource.get() instanceof FileStoreTable schemaSource) {
                 checksFor.apply(legacyOrcSplitTable(schemaSource, split))
-                        .validateNestedProjection(Splits.underlying(split), logicalPaths, pathDepth);
+                        .validateNestedProjection(underlying, logicalPaths, pathDepth);
             }
             if (split instanceof IndexedSplit indexed) {
                 DataSplit data = indexed.dataSplit();

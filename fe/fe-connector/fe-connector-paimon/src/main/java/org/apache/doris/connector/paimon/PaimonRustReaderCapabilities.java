@@ -64,7 +64,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean requiresReduction;
     private final boolean snapshotOrdering;
     private final boolean ignorePersistedDeletes;
-    private final Map<FileRead, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
+    private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
         this.table = table;
@@ -125,22 +125,19 @@ final class PaimonRustReaderCapabilities {
                 }
             }
             if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
-                    new FileRead(file.schemaId(), merge), this::hasCompatibleFileSchema)) {
+                    file.schemaId(), this::hasCompatibleFileSchema)) {
                 return false;
             }
         }
         return true;
     }
 
-    private record FileRead(long schemaId, boolean merge) {
-    }
-
-    private boolean hasCompatibleFileSchema(FileRead read) {
+    private boolean hasCompatibleFileSchema(long schemaId) {
         try {
-            TableSchema fileSchema = table.schemaManager().schema(read.schemaId());
+            TableSchema fileSchema = table.schemaManager().schema(schemaId);
             // Match historical types by ID: renames and added fields do not require value casts.
             return fileSchema != null && hasCompatibleSchemaVersion(fileSchema)
-                    && !hasIncompatibleEvolution(fileSchema.fields(), schema.fields(), read.merge());
+                    && !hasIncompatibleEvolution(fileSchema.fields(), schema.fields());
         } catch (RuntimeException e) {
             // Failure to establish compatibility must not opt a historical file into Rust.
             return false;
@@ -174,46 +171,44 @@ final class PaimonRustReaderCapabilities {
                         .anyMatch(PaimonRustReaderCapabilities::unsafeStringSource));
     }
 
-    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields,
-            boolean merge) {
+    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
         Map<Integer, DataType> oldTypes = new HashMap<>();
         for (DataField field : oldFields) {
             oldTypes.put(field.id(), field.type());
         }
         for (DataField field : newFields) {
             DataType oldType = oldTypes.get(field.id());
-            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), merge)) {
+            if (oldType != null && hasIncompatibleEvolution(oldType, field.type())) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType, boolean merge) {
+    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType) {
         if (oldType.equalsIgnoreNullable(newType)) {
             return false;
         }
         if (oldType instanceof RowType && newType instanceof RowType) {
             return hasIncompatibleEvolution(((RowType) oldType).getFields(),
-                    ((RowType) newType).getFields(), merge);
+                    ((RowType) newType).getFields());
         }
         if (oldType instanceof ArrayType && newType instanceof ArrayType) {
             return hasIncompatibleEvolution(((ArrayType) oldType).getElementType(),
-                    ((ArrayType) newType).getElementType(), merge);
+                    ((ArrayType) newType).getElementType());
         }
         if (oldType instanceof MapType && newType instanceof MapType) {
             MapType oldMap = (MapType) oldType;
             MapType newMap = (MapType) newType;
-            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), merge)
-                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), merge);
+            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType())
+                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType());
         }
-        // Rust parses every input batch before merging. Java can discard an overwritten
-        // malformed value without ever parsing it, so the same query can succeed there.
-        // A discarded NaN or infinity also fails Rust's eager decimal conversion.
-        if (merge && oldType.is(DataTypeFamily.APPROXIMATE_NUMERIC) && newType.is(DataTypeRoot.DECIMAL)) {
+        // Rust casts entire batches before residual filtering or merging. Java can skip
+        // malformed text and non-finite decimal inputs in filtered or overwritten rows.
+        if (oldType.is(DataTypeFamily.APPROXIMATE_NUMERIC) && newType.is(DataTypeRoot.DECIMAL)) {
             return true;
         }
-        if (merge && oldType.is(DataTypeFamily.CHARACTER_STRING)
+        if (oldType.is(DataTypeFamily.CHARACTER_STRING)
                 && !newType.isAnyOf(DataTypeFamily.CHARACTER_STRING, DataTypeFamily.BINARY_STRING)) {
             return true;
         }
@@ -289,6 +284,15 @@ final class PaimonRustReaderCapabilities {
             if (Boolean.parseBoolean(options.get("partial-update.remove-record-on-delete"))
                     || !compatibleNames(options.get("partial-update.remove-record-on-sequence-group"))) {
                 return false;
+            }
+            // Rust revalidates partial updates with partition columns trimmed from the key.
+            // Java always exempts them from both default and per-field aggregates.
+            for (String partition : schema.partitionKeys()) {
+                String function = options.getOrDefault("fields." + partition + ".aggregate-function",
+                        options.get("fields.default-aggregate-function"));
+                if (function != null && !"last_non_null_value".equals(function)) {
+                    return false;
+                }
             }
             Set<String> fields = new HashSet<>(schema.fieldNames());
             Set<String> protectedFields = new HashSet<>();

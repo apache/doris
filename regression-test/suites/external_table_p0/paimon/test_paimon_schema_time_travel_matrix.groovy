@@ -227,6 +227,14 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
             ALTER TABLE paimon.${dbName}.anchored_history ADD COLUMN events.element.b INT;
             ALTER TABLE paimon.${dbName}.anchored_history DROP COLUMN events.element.a;
 
+            DROP TABLE IF EXISTS paimon.${dbName}.cardinality_history;
+            CREATE TABLE paimon.${dbName}.cardinality_history (
+                payload STRUCT<keep: INT, detail: STRUCT<a: INT>>
+            ) USING paimon;
+            INSERT INTO paimon.${dbName}.cardinality_history VALUES
+                (named_struct('keep', 7, 'detail', named_struct('a', 11)));
+            ALTER TABLE paimon.${dbName}.cardinality_history ADD COLUMN payload.detail.b INT;
+            ALTER TABLE paimon.${dbName}.cardinality_history DROP COLUMN payload.detail.a;
             DROP TABLE IF EXISTS paimon.${dbName}.sibling_history;
             CREATE TABLE paimon.${dbName}.sibling_history (
                 id INT, payload STRUCT<keep: INT, detail: STRUCT<a: INT>>
@@ -627,10 +635,13 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                         (select payload from sibling_history union all select payload from sibling_history) u""",
                         [[0],[0],[0],[0]])
                 check("select count(payload) from sibling_history", [[2]])
+                check('select 1 from cardinality_history$ro', [[1]])
                 check("""select size(events), if(events[1] is null,1,0), events[1].b,
                                 if(events[2] is null,1,0), events[2].b from anchored_history""",
                         [[2,0,null,0,null]], ["parquet"], ["rust"])
                 check("select count(events[1]) from shape_history", [[1]])
+                check("""select size(array_filter(x -> struct_element(x,'keep')=7, events)),
+                        size(array_slice(events,1,1)) from shape_history""", [[1,1]])
                 check("""select count(map_values(m)), count(map_keys(m)), count(map_entries(m))
                         from pair_history""", [[1,1,1]])
                 check("""select size(a), if(a is null,1,0) from

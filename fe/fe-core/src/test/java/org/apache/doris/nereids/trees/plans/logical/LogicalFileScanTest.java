@@ -44,6 +44,8 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
@@ -56,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
 import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.BooleanType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.MapType;
@@ -126,7 +129,27 @@ public class LogicalFileScanTest {
                         statement.getConnectorReadPaths(events.getExprId()));
                 statement.resetConnectorStatementScope();
             }
+            ArrayType maskType = ArrayType.of(BooleanType.INSTANCE);
+            SlotReference mask = new SlotReference("mask", maskType, true)
+                    .withColumn(new Column("mask", maskType.toCatalogDataType(), true));
+            for (Alias expr : List.of(new Alias(new Cardinality(new ArraySlice(events, new IntegerLiteral(1)))),
+                    new Alias(new Cardinality(new ArrayFilter(events, mask))))) {
+                new NestedColumnPruning().rewriteRoot(new LogicalProject<>(List.of(expr),
+                        scan.withCachedOutput(List.of(events, mask))), job);
+                Assertions.assertEquals(ImmutableMap.of(List.of("events"), false),
+                        statement.getConnectorReadPaths(events.getExprId()));
+                statement.resetConnectorStatementScope();
+            }
             MapType mapType = MapType.of(IntegerType.INSTANCE, type);
+            StructType parentType = new StructType(List.of(new StructField("m", mapType, false, "")));
+            SlotReference parent = new SlotReference("p", parentType, true)
+                    .withColumn(new Column("p", parentType.toCatalogDataType(), true));
+            Alias countValues = new Alias(new Count(new MapValues(new ElementAt(parent, new StringLiteral("m")))));
+            new NestedColumnPruning().rewriteRoot(new LogicalProject<>(List.of(countValues),
+                    scan.withCachedOutput(List.of(parent))), job);
+            Assertions.assertEquals(ImmutableMap.of(List.of("p", "m"), false),
+                    statement.getConnectorReadPaths(parent.getExprId()));
+            statement.resetConnectorStatementScope();
             SlotReference map = new SlotReference("m", mapType, true)
                     .withColumn(new Column("m", mapType.toCatalogDataType(), true));
             for (Alias alias : List.of(new Alias(new MapValues(map)), new Alias(new MapKeys(map)),

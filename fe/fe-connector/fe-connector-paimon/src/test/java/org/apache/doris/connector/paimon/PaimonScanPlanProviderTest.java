@@ -2210,11 +2210,13 @@ public class PaimonScanPlanProviderTest {
         for (String range : List.of("1,2", "2,3")) {
             PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of()).withScanOptions(
                     Map.of("incremental-between", range, "incremental-between-scan-mode", "diff"));
-            ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
-                    List.of(new PaimonColumnHandle("events", 1))).build();
-            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
-                    () -> provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")), request));
-            Assertions.assertTrue(error.getMessage().contains("no common child"), error::getMessage);
+            for (PaimonColumnHandle column : List.of(new PaimonColumnHandle("events", 1),
+                    new PaimonColumnHandle("id", 0))) {
+                ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(column)).build();
+                DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")), request));
+                Assertions.assertTrue(error.getMessage().contains("no common child"), error::getMessage);
+            }
         }
     }
 

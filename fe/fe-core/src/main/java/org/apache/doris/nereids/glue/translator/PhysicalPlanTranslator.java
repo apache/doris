@@ -3157,6 +3157,11 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                                 : "table '" + table.getName() + "'"));
             }
             scanNode.getTupleDesc().getSlots().add(smallest);
+            // The execution slot supplies row cardinality only. No expression consumes its children.
+            if (scanNode instanceof PluginDrivenScanNode plugin && smallest.getColumn() != null) {
+                String name = smallest.getColumn().getName();
+                plugin.setLogicalReadPaths(name, Map.of(List.of(name), false));
+            }
         }
         if (context.getSessionVariable() != null
                 && context.getSessionVariable().forbidUnknownColStats
