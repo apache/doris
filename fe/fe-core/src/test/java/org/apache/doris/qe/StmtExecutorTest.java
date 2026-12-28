@@ -17,6 +17,8 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.OutFileClause;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
@@ -27,6 +29,7 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
 import org.apache.doris.catalog.InternalSchemaInitializer;
+import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.ResourceMgr;
 import org.apache.doris.catalog.TableIf;
@@ -55,6 +58,9 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable.ConnectorFilteredPartitionView;
 import org.apache.doris.datasource.plugin.PluginDrivenSchemaCacheValue;
+import org.apache.doris.filesystem.FileSystem;
+import org.apache.doris.filesystem.Location;
+import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.mysql.authenticate.TestLogAppender;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.Auth;
@@ -64,8 +70,11 @@ import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.parser.AuditSqlRedactor;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.plans.AbstractPlan;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -74,13 +83,16 @@ import org.apache.doris.nereids.trees.plans.distribute.FragmentIdMapping;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLimit;
-import org.apache.doris.planner.PlanFragment;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
+import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.planner.PlanFragmentId;
+import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.rpc.RpcException;
+import org.apache.doris.statistics.model.ColumnStatisticBuilder;
 import org.apache.doris.statistics.model.Statistics;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TCounter;
@@ -99,6 +111,8 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.LogEvent;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -740,7 +754,8 @@ public class StmtExecutorTest extends TestWithFeService {
                 Assertions.assertFalse(profileText.contains("DetailProfile(" + DebugUtil.printId(firstQueryId) + ")"));
                 Assertions.assertTrue(profileText.contains("DetailProfile(" + DebugUtil.printId(retryQueryId) + ")"));
                 Assertions.assertEquals(42L, profile.rowsProducedMap.get(String.valueOf(planNodeId)));
-                Assertions.assertEquals(42L, statistics.getActualRowCount());
+                Assertions.assertEquals(42L, profile.getPhysicalPlan().getStats().getActualRowCount());
+                Assertions.assertEquals(-1L, statistics.getActualRowCount());
 
                 profile.writeToStorage(profileDirectory.toString());
                 Profile storedProfile = Profile.read(profile.getProfileStoragePath());
@@ -942,10 +957,12 @@ public class StmtExecutorTest extends TestWithFeService {
         ProfileManager manager = ProfileManager.getInstance();
         boolean fetchFailure = outcome.startsWith("FETCH_FAILURE_");
         Planner planner = fetchFailure ? Mockito.mock(NereidsPlanner.class) : Mockito.mock(Planner.class);
-        Statistics failedStatistics = Mockito.mock(Statistics.class);
-        Statistics successfulStatistics = Mockito.mock(Statistics.class);
-        Mockito.when(failedStatistics.printColumnStats()).thenReturn("abandoned-plan-column-statistics\n");
-        Mockito.when(successfulStatistics.printColumnStats()).thenReturn("successful-plan-column-statistics\n");
+        SlotReference failedColumn = new SlotReference("abandoned-plan-column-statistics", IntegerType.INSTANCE);
+        SlotReference successfulColumn = new SlotReference("successful-plan-column-statistics", IntegerType.INSTANCE);
+        Statistics failedStatistics = new Statistics(1000,
+                Map.of(failedColumn, new ColumnStatisticBuilder(1000).setNdv(10).build()));
+        Statistics successfulStatistics = new Statistics(42,
+                Map.of(successfulColumn, new ColumnStatisticBuilder(42).setNdv(10).build()));
         Field plannerField = StmtExecutor.class.getDeclaredField("planner");
         plannerField.setAccessible(true);
         Method handle = StmtExecutor.class.getDeclaredMethod("handleQueryWithRetry", TUniqueId.class);
@@ -994,8 +1011,16 @@ public class StmtExecutorTest extends TestWithFeService {
                 }
                 Mockito.when(((NereidsPlanner) planner).getDistributedPlans()).thenReturn(distributedPlans);
                 Mockito.when(((NereidsPlanner) planner).getPhysicalPlan()).thenReturn(plan);
+                PhysicalOlapScan relation = Mockito.mock(PhysicalOlapScan.class);
+                OlapTable table = Mockito.mock(OlapTable.class);
+                Mockito.when(table.getName()).thenReturn("profile_replan");
+                Mockito.when(relation.getTable()).thenReturn(table);
+                Mockito.when(relation.getQualifier()).thenReturn(List.of("test"));
+                Mockito.when(relation.getOperativeSlots()).thenReturn(List.of(
+                        attempts.get() == 1 ? failedColumn : successfulColumn));
+                Mockito.when(relation.getStats()).thenReturn(plan.getStats());
                 Mockito.when(((NereidsPlanner) planner).getPhysicalRelations())
-                        .thenReturn(Collections.singletonList(plan));
+                        .thenReturn(Collections.singletonList(relation));
             }
             plannerField.set(executor, planner);
             try {
@@ -1121,7 +1146,7 @@ public class StmtExecutorTest extends TestWithFeService {
                     Assertions.assertFalse(finalText.contains("abandoned-backend-selection"));
                     Assertions.assertFalse(profile.rowsProducedMap.containsKey(String.valueOf(plans.get(0).getId())));
                     Assertions.assertEquals(42L, profile.rowsProducedMap.get(String.valueOf(plans.get(1).getId())));
-                    Mockito.verify(failedStatistics, Mockito.times(1)).printColumnStats();
+                    Assertions.assertEquals(-1L, failedStatistics.getActualRowCount());
                 }
             } else {
                 Class<? extends Exception> errorType = "RPC".equals(outcome) ? RpcException.class : UserException.class;
@@ -1238,7 +1263,8 @@ public class StmtExecutorTest extends TestWithFeService {
                     Mockito.when(coordinator.getExecStatus()).thenReturn(Status.OK);
                     Mockito.doAnswer(dispatch -> {
                         if (!firstAttempt) {
-                            Assertions.assertSame(plan, profile.getPhysicalPlan());
+                            Assertions.assertNotSame(plan, profile.getPhysicalPlan());
+                            Assertions.assertEquals(plan.getId(), ((AbstractPlan) profile.getPhysicalPlan()).getId());
                             Assertions.assertTrue(profile.rowsProducedMap.isEmpty());
                             Assertions.assertEquals(-1L, rootStatistics.getActualRowCount());
                             Assertions.assertEquals(-1L, childStatistics.getActualRowCount());
@@ -1264,7 +1290,8 @@ public class StmtExecutorTest extends TestWithFeService {
                             String firstText = profile.getProfileByLevel();
                             Assertions.assertTrue(firstText.contains("actualRows=1000"));
                             Assertions.assertTrue(firstText.contains("actualRows=500"));
-                            Assertions.assertEquals(500L, childStatistics.getActualRowCount());
+                            Assertions.assertEquals(500L, profile.getPhysicalPlan().child(0).getStats().getActualRowCount());
+                            Assertions.assertEquals(-1L, childStatistics.getActualRowCount());
                             throw new RpcException("test-be", "fetch failed before sending results");
                         }
                         if (terminalFailure) {
@@ -1305,7 +1332,8 @@ public class StmtExecutorTest extends TestWithFeService {
             Assertions.assertTrue(finalText.contains("actualRows=42"));
             Assertions.assertFalse(finalText.contains("actualRows=1000"));
             Assertions.assertFalse(finalText.contains("actualRows=500"));
-            Assertions.assertEquals(42L, rootStatistics.getActualRowCount());
+            Assertions.assertEquals(42L, profile.getPhysicalPlan().getStats().getActualRowCount());
+            Assertions.assertEquals(-1L, rootStatistics.getActualRowCount());
             Assertions.assertEquals(-1L, childStatistics.getActualRowCount());
             Assertions.assertFalse(profile.rowsProducedMap.containsKey(String.valueOf(child.getId())));
             profile.writeToStorage(profileDirectory.toString());
@@ -1490,22 +1518,37 @@ public class StmtExecutorTest extends TestWithFeService {
 
     @Test
     public void testClearDeleteExistingFilesInPlan() throws Exception {
-        Planner planner = Mockito.mock(Planner.class);
-        PlanFragment fragment = Mockito.mock(PlanFragment.class);
-        ResultFileSink resultFileSink = Mockito.mock(ResultFileSink.class);
-        Mockito.when(fragment.getSink()).thenReturn(resultFileSink);
-        Mockito.when(planner.getFragments()).thenReturn(Lists.newArrayList(fragment));
-
-        StmtExecutor executor = new StmtExecutor(connectContext, "");
-        Field plannerField = StmtExecutor.class.getDeclaredField("planner");
-        plannerField.setAccessible(true);
-        plannerField.set(executor, planner);
-
-        Method clearMethod = StmtExecutor.class.getDeclaredMethod("clearDeleteExistingFilesInPlan");
-        clearMethod.setAccessible(true);
-        clearMethod.invoke(executor);
-
-        Mockito.verify(resultFileSink).setDeleteExistingFiles(false);
+        executeSql("CREATE RESOURCE 'rotating_store' PROPERTIES ('type'='s3',"
+                + "'s3.endpoint'='https://s3.us-east-1.amazonaws.com', 's3.bucket'='example-bucket',"
+                + "'s3.access_key'='original', 's3.secret_key'='original-secret', 's3_validity_check'='false')");
+        String path = "s3://example-bucket/exports/part";
+        Map<String, String> props = Map.of("s3.resource", "rotating_store", "success_file_name", "_SUCCESS",
+                "delete_existing_files", "true");
+        OutFileClause planned = new OutFileClause(path, "orc", props);
+        boolean previous = Config.enable_delete_existing_files;
+        try {
+            Config.enable_delete_existing_files = true;
+            planned.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
+        } finally {
+            Config.enable_delete_existing_files = previous;
+        }
+        ResultFileSink sink = new ResultFileSink(new PlanNodeId(1), planned, new ArrayList<>(List.of("id")));
+        executeSql("ALTER RESOURCE 'rotating_store' PROPERTIES ('s3.access_key'='rotated',"
+                + "'s3.secret_key'='rotated-secret')");
+        FileSystem fs = Mockito.mock(FileSystem.class);
+        try (MockedStatic<FileSystemFactory> files = Mockito.mockStatic(FileSystemFactory.class)) {
+            files.when(() -> FileSystemFactory.getFileSystem(planned.getBrokerDesc())).thenReturn(fs);
+            Assertions.assertTrue(sink.getSuccessFileOptions().isDeleteExistingFiles());
+            new StmtExecutor(connectContext, "select 1").prepareOutfile(sink);
+            Mockito.verify(fs).delete(Location.of("s3://example-bucket/exports/"), true);
+            Mockito.verify(fs).close();
+        }
+        Assertions.assertFalse(sink.getSuccessFileOptions().isDeleteExistingFiles());
+        Assertions.assertEquals("original", planned.getBrokerDesc().getBackendConfigProperties().get("AWS_ACCESS_KEY"));
+        Assertions.assertEquals("original", sink.getSuccessFileOptions().getBrokerProperties().get("AWS_ACCESS_KEY"));
+        OutFileClause next = new OutFileClause(path, "orc", Map.of("s3.resource", "rotating_store"));
+        next.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
+        Assertions.assertEquals("rotated", next.toSinkOptions().getBrokerProperties().get("AWS_ACCESS_KEY"));
     }
 
     @Test
@@ -1593,27 +1636,16 @@ public class StmtExecutorTest extends TestWithFeService {
 
     @Test
     public void testEmptyOriginStmtSkipsAuditMaskingReparse() throws Exception {
-        org.apache.doris.nereids.trees.plans.logical.LogicalPlan logicalPlan = Mockito.mock(
-                org.apache.doris.nereids.trees.plans.logical.LogicalPlan.class,
-                Mockito.withSettings().extraInterfaces(
-                        org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption.class));
-        Mockito.doThrow(new AssertionError("empty SQL should not trigger audit masking reparse"))
-                .when((org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption) logicalPlan)
-                .geneEncryptionSQL("");
-
-        org.apache.doris.analysis.StatementBase parsedStmt = new org.apache.doris.nereids.glue.LogicalPlanAdapter(
-                logicalPlan, new org.apache.doris.nereids.StatementContext());
-        parsedStmt.setOrigStmt(new OriginStatement("", 0));
-        StmtExecutor executor = new StmtExecutor(connectContext, parsedStmt);
-
-        // Empty internal SQL must bypass audit masking reparsing in both logging paths.
-        Method getStmtForLogging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
-        getStmtForLogging.setAccessible(true);
-        Assertions.assertEquals("", getStmtForLogging.invoke(executor, ""));
-
-        Method getStmtForLoggingBeforeParse = StmtExecutor.class.getDeclaredMethod("getStmtForLoggingBeforeParse");
-        getStmtForLoggingBeforeParse.setAccessible(true);
-        Assertions.assertEquals("", getStmtForLoggingBeforeParse.invoke(executor));
+        StmtExecutor executor = new StmtExecutor(connectContext, "");
+        try (MockedConstruction<NereidsParser> parsers = Mockito.mockConstruction(NereidsParser.class)) {
+            Method logging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
+            logging.setAccessible(true);
+            Assertions.assertEquals("", logging.invoke(executor, ""));
+            Method beforeParse = StmtExecutor.class.getDeclaredMethod("getStmtForLoggingBeforeParse");
+            beforeParse.setAccessible(true);
+            Assertions.assertEquals("", beforeParse.invoke(executor));
+            Assertions.assertTrue(parsers.constructed().isEmpty());
+        }
     }
 
     @Test
@@ -1631,6 +1663,9 @@ public class StmtExecutorTest extends TestWithFeService {
             Assertions.assertTrue(appender.contains(org.apache.logging.log4j.Level.INFO, "*XXX"));
             Assertions.assertFalse(appender.contains(org.apache.logging.log4j.Level.DEBUG, AI_RESOURCE_LOG_SECRET));
             Assertions.assertTrue(appender.contains(org.apache.logging.log4j.Level.DEBUG, "*XXX"));
+            String expected = buildCreateAiResourceSql(resourceName, "*XXX");
+            Assertions.assertTrue(appender.contains(Level.INFO, expected));
+            Assertions.assertTrue(appender.contains(Level.DEBUG, expected));
         } finally {
             Config.enable_print_request_before_execution = originalPrintRequest;
         }
@@ -1638,6 +1673,36 @@ public class StmtExecutorTest extends TestWithFeService {
         StmtExecutor showExecutor = new StmtExecutor(connectContext, "");
         showExecutor.execute();
         Assertions.assertEquals(QueryState.MysqlStateType.OK, connectContext.getState().getStateType());
+    }
+
+    @Test
+    public void testCatalogFailureLogsRedactUrlValuesAtInfoAndDebug() throws Exception {
+        boolean originalPrintRequest = Config.enable_print_request_before_execution;
+        Config.enable_print_request_before_execution = true;
+        try {
+            for (String prefix : List.of("/* logging */", "/* 😀😀 logging */")) {
+                // A missing catalog fails before any URL can be consumed by a connector.
+                String sql = prefix + "\nALTER CATALOG missing_url_mask_catalog SET PROPERTIES (\n"
+                        + " 'driver_url' = 'https://example.invalid/driver.jar?token=fixture-download-token&mode=read',\n"
+                        + " 'uri' = 'https://reader:fixture-userinfo@example.invalid/data?token=fixture-url-token'\n)";
+                String expected = sql.replace("token=fixture-download-token", "token=*XXX")
+                        .replace("reader:fixture-userinfo@", "").replace("token=fixture-url-token", "token=*XXX");
+                try (TestLogAppender appender = TestLogAppender.attach(StmtExecutor.class)) {
+                    connectContext.getState().reset();
+                    new StmtExecutor(connectContext, sql).execute();
+                    Assertions.assertEquals(QueryState.MysqlStateType.ERR, connectContext.getState().getStateType());
+                    for (Level level : List.of(Level.INFO, Level.DEBUG)) {
+                        Assertions.assertTrue(appender.contains(level, expected), level.toString());
+                        for (String secret : List.of("fixture-download-token", "fixture-userinfo", "fixture-url-token")) {
+                            Assertions.assertFalse(appender.contains(level, secret), secret);
+                        }
+                    }
+                }
+            }
+        } finally {
+            Config.enable_print_request_before_execution = originalPrintRequest;
+            connectContext.getState().reset();
+        }
     }
 
     @Test
@@ -1661,24 +1726,18 @@ public class StmtExecutorTest extends TestWithFeService {
 
     @Test
     public void testGetStmtForLoggingFailsClosedWhenMaskingThrows() throws Exception {
-        org.apache.doris.nereids.trees.plans.logical.LogicalPlan logicalPlan = Mockito.mock(
-                org.apache.doris.nereids.trees.plans.logical.LogicalPlan.class,
-                Mockito.withSettings().extraInterfaces(
-                        org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption.class));
-        Mockito.doThrow(new IllegalStateException("masking failed"))
-                .when((org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption) logicalPlan)
-                .geneEncryptionSQL(Mockito.anyString());
-
-        org.apache.doris.analysis.StatementBase parsedStmt = new org.apache.doris.nereids.glue.LogicalPlanAdapter(
-                logicalPlan, new org.apache.doris.nereids.StatementContext());
-        parsedStmt.setOrigStmt(new OriginStatement("CREATE EXTERNAL RESOURCE \"ai_resource\" PROPERTIES ("
-                + "\"ai.api_key\" = \"" + AI_RESOURCE_LOG_SECRET + "\")", 0));
-        StmtExecutor executor = new StmtExecutor(connectContext, parsedStmt);
-
-        Method getStmtForLogging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
-        getStmtForLogging.setAccessible(true);
-        Assertions.assertEquals(MASKED_STMT_FALLBACK, getStmtForLogging.invoke(executor,
-                parsedStmt.getOrigStmt().originStmt));
+        String sql = buildCreateAiResourceSql("ai_resource", AI_RESOURCE_LOG_SECRET);
+        StmtExecutor executor = new StmtExecutor(connectContext, sql);
+        Method logging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
+        logging.setAccessible(true);
+        try (TestLogAppender appender = TestLogAppender.attach(StmtExecutor.class);
+                MockedStatic<AuditSqlRedactor> redactor = Mockito.mockStatic(AuditSqlRedactor.class)) {
+            redactor.when(() -> AuditSqlRedactor.redactStatements(sql, false))
+                    .thenThrow(new IllegalStateException("masking failed: " + AI_RESOURCE_LOG_SECRET));
+            Assertions.assertEquals(MASKED_STMT_FALLBACK, logging.invoke(executor, sql));
+            redactor.verify(() -> AuditSqlRedactor.redactStatements(sql, false));
+            assertMaskingFailureDoesNotLogSql(appender);
+        }
     }
 
     @Test
@@ -1689,7 +1748,89 @@ public class StmtExecutorTest extends TestWithFeService {
 
         Method getStmtForLoggingBeforeParse = StmtExecutor.class.getDeclaredMethod("getStmtForLoggingBeforeParse");
         getStmtForLoggingBeforeParse.setAccessible(true);
-        Assertions.assertEquals(MASKED_STMT_FALLBACK, getStmtForLoggingBeforeParse.invoke(executor));
+        try (TestLogAppender appender = TestLogAppender.attach(StmtExecutor.class)) {
+            Assertions.assertEquals(MASKED_STMT_FALLBACK, getStmtForLoggingBeforeParse.invoke(executor));
+            assertMaskingFailureDoesNotLogSql(appender);
+        }
+    }
+
+    @Test
+    public void testPlainSqlLoggingPreservesFormatting() throws Exception {
+        String sql = "/* keep */\nSELECT\n\t1 AS value;";
+        StmtExecutor executor = new StmtExecutor(connectContext, sql);
+        Method beforeParse = StmtExecutor.class.getDeclaredMethod("getStmtForLoggingBeforeParse");
+        beforeParse.setAccessible(true);
+        Assertions.assertEquals(sql, beforeParse.invoke(executor));
+    }
+
+    @Test
+    public void testLoggingDoesNotApplyExecutionHints() throws Exception {
+        int queryTimeout = connectContext.getSessionVariable().getQueryTimeoutS();
+        String sql = "SELECT /*+ SET_VAR(query_timeout=123) */\n1";
+        StmtExecutor executor = new StmtExecutor(connectContext, sql);
+        Method beforeParse = StmtExecutor.class.getDeclaredMethod("getStmtForLoggingBeforeParse");
+        beforeParse.setAccessible(true);
+        Assertions.assertEquals(sql, beforeParse.invoke(executor));
+        Assertions.assertEquals(queryTimeout, connectContext.getSessionVariable().getQueryTimeoutS());
+    }
+
+    @Test
+    public void testParsedExplainLogsMaskedSql() throws Exception {
+        String sql = "EXPLAIN SELECT * FROM S3(\n"
+                + "  'uri' = 's3://test-bucket/file.csv',\n"
+                + "  'format' = 'csv',\n"
+                + "  's3.secret_key' = '" + AI_RESOURCE_LOG_SECRET + "'\n)";
+        org.apache.doris.nereids.trees.plans.logical.LogicalPlan plan =
+                new NereidsParser().parseSingle(sql);
+        org.apache.doris.analysis.StatementBase parsed = new LogicalPlanAdapter(
+                plan, new org.apache.doris.nereids.StatementContext());
+        parsed.setOrigStmt(new OriginStatement(sql, 0));
+        StmtExecutor executor = new StmtExecutor(connectContext, parsed);
+        Method logging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
+        logging.setAccessible(true);
+        Assertions.assertEquals(sql.replace(AI_RESOURCE_LOG_SECRET, "*XXX"), logging.invoke(executor, sql));
+    }
+
+    @Test
+    public void testParsedCtasLogsMaskedSqlWhenAuditGateSkipsIt() throws Exception {
+        String sql = "CREATE TABLE testDb.log_ctas ENGINE=OLAP AS SELECT * FROM S3(\n"
+                + "  'uri' = 's3://test-bucket/file.csv', 'format' = 'csv',\n"
+                + "  's3.secret_key' = '" + AI_RESOURCE_LOG_SECRET + "'\n)";
+        org.apache.doris.nereids.trees.plans.logical.LogicalPlan plan = new NereidsParser().parseSingle(sql);
+        Assertions.assertFalse(((org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption) plan)
+                .needAuditEncryption());
+        org.apache.doris.analysis.StatementBase parsed = new LogicalPlanAdapter(
+                plan, new org.apache.doris.nereids.StatementContext());
+        parsed.setOrigStmt(new OriginStatement(sql, 0));
+        StmtExecutor executor = new StmtExecutor(connectContext, parsed);
+        Method logging = StmtExecutor.class.getDeclaredMethod("getStmtForLogging", String.class);
+        logging.setAccessible(true);
+        Assertions.assertEquals(sql.replace(AI_RESOURCE_LOG_SECRET, "*XXX"), logging.invoke(executor, sql));
+    }
+
+    @Test
+    public void testSyntaxErrorLogsDoNotContainSql() throws Exception {
+        boolean printRequest = Config.enable_print_request_before_execution;
+        Config.enable_print_request_before_execution = true;
+        try (TestLogAppender appender = TestLogAppender.attach(StmtExecutor.class)) {
+            connectContext.getState().reset();
+            StmtExecutor executor = new StmtExecutor(connectContext,
+                    "CREATE USER 'broken_log_user' IDENTIFIED BY '" + AI_RESOURCE_LOG_SECRET + "' PROPERTIES (");
+            executor.execute();
+            Assertions.assertEquals(QueryState.MysqlStateType.ERR, connectContext.getState().getStateType());
+            Assertions.assertFalse(appender.contains(Level.INFO, AI_RESOURCE_LOG_SECRET));
+            Assertions.assertFalse(appender.contains(Level.DEBUG, AI_RESOURCE_LOG_SECRET));
+            assertMaskingFailureDoesNotLogSql(appender);
+        } finally {
+            Config.enable_print_request_before_execution = printRequest;
+        }
+    }
+
+    private void assertMaskingFailureDoesNotLogSql(TestLogAppender appender) {
+        Assertions.assertTrue(appender.contains(Level.WARN, "FE logging"));
+        Assertions.assertFalse(appender.contains(Level.WARN, AI_RESOURCE_LOG_SECRET));
+        List<LogEvent> events = Deencapsulation.getField(appender, "events");
+        Assertions.assertTrue(events.stream().allMatch(event -> event.getThrown() == null));
     }
 
     @Test

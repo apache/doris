@@ -21,6 +21,7 @@ import org.apache.doris.common.IdGenerator;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.ExprId;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
@@ -32,13 +33,16 @@ import org.apache.doris.nereids.trees.plans.PlanType;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.algebra.TVFRelation;
 import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
+import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.Utils;
 import org.apache.doris.tablefunction.TableValuedFunctionIf;
 
 import com.google.common.collect.ImmutableList;
 
 import java.util.Collection;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -49,13 +53,10 @@ public class LogicalTVFRelation extends LogicalRelation implements TVFRelation, 
     private final ImmutableList<String> qualifier;
     private final ImmutableList<Slot> operativeSlots;
     private final Optional<List<Slot>> cachedOutputs;
+    private final ImmutableList<Expression> searchPrefilter;
 
     public LogicalTVFRelation(RelationId id, TableValuedFunction function, ImmutableList<Slot> operativeSlots) {
-        super(id, PlanType.LOGICAL_TVF_RELATION);
-        this.operativeSlots = operativeSlots;
-        this.function = function;
-        this.qualifier = ImmutableList.of(TableValuedFunctionIf.TVF_TABLE_PREFIX + function.getName());
-        this.cachedOutputs = Optional.empty();
+        this(id, function, operativeSlots, Optional.empty(), Optional.empty(), Optional.empty(), ImmutableList.of());
     }
 
     public LogicalTVFRelation(RelationId id, TableValuedFunction function, ImmutableList<Slot> operativeSlots,
@@ -68,38 +69,62 @@ public class LogicalTVFRelation extends LogicalRelation implements TVFRelation, 
             Optional<List<Slot>> cachedOutputs,
             Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties) {
+        this(id, function, operativeSlots, cachedOutputs, groupExpression, logicalProperties, ImmutableList.of());
+    }
+
+    /** Create a TVF relation that retains native search prefilters in the plan. */
+    public LogicalTVFRelation(RelationId id, TableValuedFunction function,
+            ImmutableList<Slot> operativeSlots, Optional<List<Slot>> cachedOutputs,
+            Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties,
+            List<Expression> searchPrefilter) {
         super(id, PlanType.LOGICAL_TVF_RELATION, groupExpression, logicalProperties);
         this.operativeSlots = operativeSlots;
         this.function = function;
         this.cachedOutputs = Objects.requireNonNull(cachedOutputs, "cachedOutputs can not be null");
+        this.searchPrefilter = ImmutableList.copyOf(searchPrefilter);
         this.qualifier = ImmutableList.of(TableValuedFunctionIf.TVF_TABLE_PREFIX + function.getName());
     }
 
     @Override
     public LogicalTVFRelation withGroupExpression(Optional<GroupExpression> groupExpression) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalTVFRelation(relationId, function, operativeSlots,
-                groupExpression, Optional.of(getLogicalProperties())));
+                new LogicalTVFRelation(relationId, function, operativeSlots, cachedOutputs,
+                groupExpression, Optional.of(getLogicalProperties()), searchPrefilter));
     }
 
     @Override
     public Plan withGroupExprLogicalPropChildren(Optional<GroupExpression> groupExpression,
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalTVFRelation(relationId, function, operativeSlots, groupExpression, logicalProperties));
+                new LogicalTVFRelation(relationId, function, operativeSlots, cachedOutputs,
+                        groupExpression, logicalProperties, searchPrefilter));
     }
 
     @Override
     public LogicalTVFRelation withRelationId(RelationId relationId) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalTVFRelation(relationId, function, operativeSlots, Optional.empty(),
-                Optional.of(getLogicalProperties())));
+                new LogicalTVFRelation(relationId, function, operativeSlots, cachedOutputs, Optional.empty(),
+                Optional.of(getLogicalProperties()), searchPrefilter));
     }
 
     public LogicalTVFRelation withOperativeSlots(Collection<Slot> operativeSlots) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalTVFRelation(relationId, function, Utils.fastToImmutableList(operativeSlots),
-                Optional.empty(), Optional.of(getLogicalProperties())));
+                new LogicalTVFRelation(relationId, function, Utils.fastToImmutableList(operativeSlots), cachedOutputs,
+                Optional.empty(), Optional.of(getLogicalProperties()), searchPrefilter));
+    }
+
+    public LogicalTVFRelation withBoundSearch(TableValuedFunction function, List<Expression> prefilter) {
+        return AbstractPlan.copyWithSameId(this, () -> new LogicalTVFRelation(relationId, function, operativeSlots,
+                Optional.of(getOutput()), Optional.empty(), Optional.empty(), prefilter));
+    }
+
+    public List<Expression> getSearchPrefilter() {
+        return searchPrefilter;
+    }
+
+    @Override
+    public List<Expression> getExpressions() {
+        return searchPrefilter;
     }
 
     public List<Slot> getOperativeSlots() {
@@ -118,19 +143,21 @@ public class LogicalTVFRelation extends LogicalRelation implements TVFRelation, 
             return false;
         }
         LogicalTVFRelation that = (LogicalTVFRelation) o;
-        return Objects.equals(function, that.function) && Objects.equals(operativeSlots, that.operativeSlots);
+        return Objects.equals(function, that.function) && Objects.equals(operativeSlots, that.operativeSlots)
+                && searchPrefilter.equals(that.searchPrefilter);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(super.hashCode(), function);
+        return Objects.hash(super.hashCode(), function, searchPrefilter);
     }
 
     @Override
     public String toString() {
         return Utils.toSqlString("LogicalTVFRelation",
                 "output", getOutput(),
-                "function", function.toSql()
+                "function", function.toSql(),
+                "searchPrefilter", searchPrefilter
         );
     }
 
@@ -158,9 +185,19 @@ public class LogicalTVFRelation extends LogicalRelation implements TVFRelation, 
         return function;
     }
 
+    /** Replace output slots and remap search prefilters and operative slots to those outputs. */
     public LogicalTVFRelation withCachedOutputs(List<Slot> replaceSlots) {
-        return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalTVFRelation(relationId, function, Utils.fastToImmutableList(operativeSlots),
-                Optional.of(replaceSlots), Optional.empty(), Optional.empty()));
+        Map<Slot, Slot> replacements = new HashMap<>();
+        List<Slot> output = getOutput();
+        for (int i = 0; i < output.size(); i++) {
+            replacements.put(output.get(i), replaceSlots.get(i));
+        }
+        List<Expression> prefilter = searchPrefilter.stream()
+                .map(expression -> ExpressionUtils.replace(expression, replacements))
+                .collect(ImmutableList.toImmutableList());
+        ImmutableList<Slot> operative = operativeSlots.stream()
+                .map(slot -> replacements.getOrDefault(slot, slot)).collect(ImmutableList.toImmutableList());
+        return AbstractPlan.copyWithSameId(this, () -> new LogicalTVFRelation(relationId, function, operative,
+                Optional.of(replaceSlots), Optional.empty(), Optional.empty(), prefilter));
     }
 }

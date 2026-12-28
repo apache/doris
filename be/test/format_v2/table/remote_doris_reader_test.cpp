@@ -52,6 +52,7 @@
 #include "gen_cpp/PlanNodes_types.h"
 #include "io/file_factory.h"
 #include "io/io_common.h"
+#include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "testutil/desc_tbl_builder.h"
@@ -358,7 +359,7 @@ std::string nullable_string_at(const IColumn& column, size_t row) {
 class NullableIntGreaterThanExpr final : public VExpr {
 public:
     NullableIntGreaterThanExpr(size_t block_position, int32_t value)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false),
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::PREDICATE),
               _block_position(block_position),
               _value(value) {}
 

@@ -29,6 +29,7 @@ import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Pair;
+import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.mysql.CachingSha2PasswordExchange;
 import org.apache.doris.mysql.MysqlChannel;
@@ -39,6 +40,7 @@ import org.apache.doris.mysql.MysqlSerializer;
 import org.apache.doris.mysql.MysqlServerStatusFlag;
 import org.apache.doris.mysql.authenticate.password.NativePasswordResolver;
 import org.apache.doris.mysql.privilege.Auth;
+import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.mysql.protocol.MysqlProtocolAdapter;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
@@ -57,6 +59,7 @@ import org.apache.doris.thrift.TUniqueId;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.Lists;
+import org.apache.commons.codec.digest.DigestUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -68,6 +71,8 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
+import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Process one mysql connection, receive one packet, process, send one packet.
@@ -157,11 +162,13 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         MysqlProtocolAdapter.of(ctx).beginPreparedExecute(prepCtx);
         int paramCount = prepareCommand.placeholderCount();
         LOG.debug("execute prepared statement {}, paramCount {}", stmtId, paramCount);
-        // null bitmap
-        String stmtStr = "";
+        ExecuteCommand auditedExecute = null;
         try {
             if (prepCtx.getLongDataError() != null) {
                 ctx.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, prepCtx.getLongDataError());
+                if (QueryAuditPolicy.isAlwaysOn()) {
+                    auditExecute(null, prepCtx);
+                }
                 return;
             }
             ctx.getProtocolAdapter().beforeStatement(ctx);
@@ -285,10 +292,9 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             } finally {
                 finishExecution(prepCtx);
             }
-            if (ctx.getSessionVariable().isEnablePreparedStmtAuditLog()) {
-                stmtStr = executeStmt.toSql();
-                stmtStr = stmtStr + " /*originalSql = " + prepareCommand.getOriginalStmt().originStmt + "*/";
-            }
+            auditedExecute = executeStmt;
+        } catch (UserException e) {
+            ctx.getState().setError(e.getMysqlErrorCode(), e.getMessage());
         } catch (Throwable e) {
             // Catch all throwable.
             // If reach here, maybe doris bug.
@@ -298,12 +304,47 @@ public class MysqlConnectProcessor extends ConnectProcessor {
         } finally {
             prepCtx.clearLongData();
         }
-        if (ctx.getSessionVariable().isEnablePreparedStmtAuditLog() && executor != null) {
-            auditAfterExec(stmtStr, executor.getParsedStmt(), executor.getQueryStatisticsForAuditLog(), true);
-        } else {
+        auditExecute(auditedExecute, prepCtx);
+    }
+
+    // See QueryAuditPolicy.shouldAuditPreparedExecute: with query_audit_always_on, the FE that received the
+    // COM_STMT_EXECUTE audits it, and the master leaves an execution forwarded to it to that FE.
+    private boolean shouldAuditExecute() {
+        return QueryAuditPolicy.shouldAuditPreparedExecute(ctx.getSessionVariable().isEnablePreparedStmtAuditLog(),
+                ctx.isProxy());
+    }
+
+    private void auditExecute(ExecuteCommand executeStmt, PreparedStatementContext prepared) {
+        boolean alwaysOn = QueryAuditPolicy.isAlwaysOn();
+        if (!shouldAuditExecute() || (executor == null && !alwaysOn)) {
             // When audit log is disabled for prepared statements, still update QPS metrics.
             AuditLogHelper.updateMetrics(ctx);
+            return;
         }
+        String sqlHash = null;
+        if (alwaysOn) {
+            sqlHash = prepared.getSqlHash();
+            if (sqlHash == null) {
+                sqlHash = DigestUtils.md5Hex(Strings.nullToEmpty(prepared.getOriginalSql()));
+            }
+        }
+        if (executor == null) {
+            resetAuditStateWithoutExecutor();
+        }
+        // Audit the template before rendering any bound values.
+        Supplier<String> executeDisplay = executeStmt == null || prepared.shouldMaskAuditTemplate()
+                ? null : executeStmt::toSql;
+        AuditLogHelper.logPreparedAuditLog(ctx, prepared,
+                executor == null ? null : executor.getParsedStmt(),
+                executor == null ? null : executor.getQueryStatisticsForAuditLog(), sqlHash, executeDisplay);
+    }
+
+    private void resetAuditStateWithoutExecutor() {
+        // No executor assigned query/statement IDs, so do not retain the previous statement's IDs.
+        ctx.resetQueryId();
+        ctx.setStmtId(0);
+        ctx.setExecutor(null);
+        ctx.setEffectiveCloudCluster("");
     }
 
     /**
@@ -345,6 +386,12 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             LOG.warn("No such statement in context, stmtId:{}", stmtId);
             ctx.getState().setError(ErrorCode.ERR_UNKNOWN_STMT_HANDLER,
                     String.format("Unknown prepared statement handler (%s) given to mysqld_stmt_execute", stmtId));
+            if (QueryAuditPolicy.isAlwaysOn()) {
+                String stmtStr = "EXECUTE `" + Integer.toUnsignedString(stmtId) + "`";
+                resetAuditStateWithoutExecutor();
+                // The audit label is constructed from the numeric handler ID.
+                auditAfterExec(stmtStr, null, null, true, DigestUtils.md5Hex(stmtStr), UnaryOperator.identity());
+            }
             return;
         }
         handleExecute(preparedStatementContext.command, stmtId, preparedStatementContext, packetBuf, null);
@@ -393,6 +440,11 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             LOG.debug("handle command {}", command);
         }
         ctx.setCommand(command);
+        if (ctx.isPasswordResetRequired() && !BootstrapPasswordGuard.isAllowedCommand(command)) {
+            ctx.getState().setError(ErrorCode.ERR_MUST_CHANGE_PASSWORD,
+                    ErrorCode.ERR_MUST_CHANGE_PASSWORD.formatErrorMsg());
+            return;
+        }
         ctx.setStartTime();
         resolveWorkloadGroupName();
 
@@ -553,14 +605,19 @@ public class MysqlConnectProcessor extends ConnectProcessor {
 
         // Check password.
         List<UserIdentity> currentUserIdentity = Lists.newArrayList();
+        AuthenticationProtocol protocol = AuthenticationProtocol.MYSQL;
+        if (ctx.getMysqlChannel().isProxiedConnection()) {
+            protocol = AuthenticationProtocol.PROXIED_MYSQL;
+        }
         try {
             Env.getCurrentEnv().getAuth()
-                .checkPassword(userName, ctx.remoteIP, password, authPluginData, currentUserIdentity);
+                .checkPassword(userName, ctx.remoteIP, password, authPluginData, currentUserIdentity, protocol);
         } catch (AuthenticationException e) {
             ctx.getState().setError(ErrorCode.ERR_ACCESS_DENIED_ERROR, "Authentication failed.");
             return;
         }
         ctx.setCurrentUserIdentity(currentUserIdentity.get(0));
+        ctx.setPasswordResetRequired(false);
 
         // Change default db if set.
         if (Strings.isNullOrEmpty(db)) {
@@ -612,10 +669,15 @@ public class MysqlConnectProcessor extends ConnectProcessor {
             return;
         }
 
-        // dispatch
-        dispatch();
-        // finalize
-        finalizeCommand();
+        // The executor changes between statements of a multi-statement command. Resolve it
+        // when a write stalls, and never retain its cancellation state for the next command.
+        channel.setQueryCancelReason(() -> executor == null ? null : executor.getPendingCancelReason());
+        try {
+            dispatch();
+            finalizeCommand();
+        } finally {
+            channel.clearQueryCancelReason();
+        }
 
         ctx.setCommand(MysqlCommand.COM_SLEEP);
         ctx.clear();

@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Represents a unit of work (a split/range) for scanning a connector table.
@@ -40,6 +41,14 @@ import java.util.Optional;
  * and the engine converts them to {@code TScanRangeLocations} for dispatch.</p>
  */
 public interface ConnectorScanRange extends Serializable {
+
+    /**
+     * Indices in the request filter's top-level AND (zero for a single predicate) guaranteed
+     * TRUE for every row in this range. Inclusive partition pruning alone is insufficient.
+     */
+    default Set<Integer> getPartitionEnforcedConjuncts() {
+        return Collections.emptySet();
+    }
 
     /** Returns the file path, if applicable. */
     default Optional<String> getPath() {
@@ -88,6 +97,15 @@ public interface ConnectorScanRange extends Serializable {
         return "jni";
     }
 
+    /**
+     * Conservative bytes retained by this range's connector metadata, excluding the file data it scans.
+     * Report large serialized tasks, key maps and delete descriptors so streaming producers can yield
+     * before their count limit. Zero preserves count-only staging for connectors without an estimate.
+     */
+    default long estimatedRetainedSizeInBytes() {
+        return 0;
+    }
+
     /** Returns the total file size in bytes, or -1 if unknown. */
     default long getFileSize() {
         return -1;
@@ -121,6 +139,15 @@ public interface ConnectorScanRange extends Serializable {
      */
     default long getTargetSplitSize() {
         return -1;
+    }
+
+    /**
+     * Whether FE may use coarse byte ranges and supply a physical-child coalescing target for
+     * this range. Opt in only when native Parquet/ORC children preserve the range's table semantics.
+     * BE independently determines whether to refine; this declaration does not gate BE execution.
+     */
+    default boolean supportsBeSplitRefinement() {
+        return false;
     }
 
     /** Returns preferred host locations for data locality. */

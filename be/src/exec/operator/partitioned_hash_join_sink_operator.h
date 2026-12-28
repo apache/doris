@@ -28,6 +28,7 @@
 #include "exec/operator/operator.h"
 #include "exec/partitioner/partitioner.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/spill/spill_file.h"
 #include "exec/spill/spill_file_writer.h"
 

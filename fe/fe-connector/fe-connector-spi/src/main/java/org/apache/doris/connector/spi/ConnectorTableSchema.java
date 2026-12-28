@@ -24,6 +24,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 
 /**
@@ -109,6 +110,7 @@ public final class ConnectorTableSchema {
     // Opaque connector generation captured by the same remote load as columns. Write binding carries this
     // value forward so a later planning load can validate rather than silently replace the bind-time baseline.
     private final String writeMetadataIdentity;
+    private final Delegation delegation;
 
     /** For a connector whose tables all have the same capabilities — the per-table set is empty. */
     public ConnectorTableSchema(String tableName,
@@ -136,6 +138,13 @@ public final class ConnectorTableSchema {
             Map<String, String> properties,
             Set<ConnectorCapability> tableCapabilities,
             String writeMetadataIdentity) {
+        this(tableName, columns, tableFormatType, properties, tableCapabilities, writeMetadataIdentity, null);
+    }
+
+    public ConnectorTableSchema(String tableName, List<ConnectorColumn> columns, String tableFormatType,
+            Map<String, String> properties, Set<ConnectorCapability> tableCapabilities,
+            String writeMetadataIdentity, Delegation delegation) {
+        this.delegation = delegation;
         this.tableName = Objects.requireNonNull(tableName, "tableName");
         this.columns = columns == null
                 ? Collections.emptyList()
@@ -148,6 +157,15 @@ public final class ConnectorTableSchema {
                 ? Collections.emptySet()
                 : Collections.unmodifiableSet(EnumSet.copyOf(tableCapabilities));
         this.writeMetadataIdentity = writeMetadataIdentity;
+    }
+
+    /** The owner of a delegated table and its schema policy, derived from the plugin, never HMS parameters. */
+    public record Delegation(String connectorType, OptionalLong schemaCacheTtlSecond) {
+    }
+
+    /** Null for a table served directly by this catalog. */
+    public Delegation getDelegation() {
+        return delegation;
     }
 
     public String getTableName() {
@@ -205,13 +223,14 @@ public final class ConnectorTableSchema {
                 && Objects.equals(tableFormatType, that.tableFormatType)
                 && properties.equals(that.properties)
                 && tableCapabilities.equals(that.tableCapabilities)
-                && Objects.equals(writeMetadataIdentity, that.writeMetadataIdentity);
+                && Objects.equals(writeMetadataIdentity, that.writeMetadataIdentity)
+                && Objects.equals(delegation, that.delegation);
     }
 
     @Override
     public int hashCode() {
         return Objects.hash(tableName, columns, tableFormatType, properties, tableCapabilities,
-                writeMetadataIdentity);
+                writeMetadataIdentity, delegation);
     }
 
     @Override

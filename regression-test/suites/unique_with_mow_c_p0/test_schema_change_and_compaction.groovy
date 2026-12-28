@@ -116,7 +116,7 @@ suite("test_schema_change_and_compaction", "nonConcurrent") {
     boolean enable = enable_new_tablet_do_compaction.get(alterTabletBackendId).toBoolean()
     logger.info("enable: " + enable)
     for (int i = 0; i < 10; i++) {
-        (code, out, err) = curl("GET", alterTabletCompactionUrl)
+        (code, out, err) = opsGet(alterTabletCompactionUrl)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())

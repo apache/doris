@@ -35,6 +35,7 @@
 #include <mutex>
 #include <ostream>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -66,18 +67,51 @@ using StubMap = phmap::parallel_flat_hash_map<
         std::allocator<std::pair<const std::string, StubEntry<T>>>, 8, std::mutex>;
 
 namespace doris {
+// A recreated Pod keeps its hostname and comes back under a new IP. When a call to the IP that a
+// channel dials fails as if nobody were there, ask DNSCache to look the channel's hostname up again,
+// so that the next get_client() finds the new IP instead of waiting for the periodic refresh.
+// Errors that a busy but reachable peer returns (ERPCTIMEDOUT, EOVERCROWDED, ...) are left out:
+// they would send a lookup per peer per second to DNS while the cluster is overloaded.
+inline void request_dns_refresh_on_unreachable(const std::shared_ptr<const std::string>& hostname,
+                                               int error_code) {
+    if (hostname == nullptr) {
+        // The channel was created for an IP literal: there is no name to look up.
+        return;
+    }
+    switch (error_code) {
+    case EHOSTDOWN:    // brpc: the socket to this IP has failed and is not reconnected yet
+    case ECONNREFUSED: // nothing listens on the IP, e.g. it now belongs to another Pod
+    case ETIMEDOUT:    // the connect timed out: nobody answers on the IP
+    case EHOSTUNREACH:
+    case ENETUNREACH:
+        if (auto* dns_cache = ExecEnv::GetInstance()->dns_cache()) {
+            dns_cache->refresh_async(*hostname);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
 class FailureDetectClosure : public ::google::protobuf::Closure {
 public:
     FailureDetectClosure(std::shared_ptr<AtomicStatus>& channel_st,
+                         std::shared_ptr<const std::string> dns_hostname,
                          ::google::protobuf::RpcController* controller,
                          ::google::protobuf::Closure* done)
-            : _channel_st(channel_st), _controller(controller), _done(done) {}
+            : _channel_st(channel_st),
+              _dns_hostname(std::move(dns_hostname)),
+              _controller(controller),
+              _done(done) {}
 
     void Run() override {
         Defer defer {[&]() { delete this; }};
         // All brpc related API will use brpc::Controller, so that it is safe
         // to do static cast here.
         auto* cntl = static_cast<brpc::Controller*>(_controller);
+        if (cntl->Failed()) {
+            request_dns_refresh_on_unreachable(_dns_hostname, cntl->ErrorCode());
+        }
         if (cntl->Failed() && cntl->ErrorCode() == EHOSTDOWN) {
             Status error_st = Status::NetworkError(
                     "Failed to send brpc, error={}, error_text={}, client: {}, latency = {}",
@@ -96,6 +130,7 @@ public:
 
 private:
     std::shared_ptr<AtomicStatus> _channel_st;
+    std::shared_ptr<const std::string> _dns_hostname;
     ::google::protobuf::RpcController* _controller;
     ::google::protobuf::Closure* _done;
 };
@@ -109,6 +144,13 @@ public:
     FailureDetectChannel() : ::brpc::Channel() {
         _channel_st = std::make_shared<AtomicStatus>(); // default OK
     }
+
+    // The hostname whose resolved IP this channel dials. Set once by BrpcClientCache::get_client()
+    // before the stub is published; unset for a channel created for an IP literal.
+    void set_dns_hostname(const std::string& hostname) {
+        _dns_hostname = std::make_shared<const std::string>(hostname);
+    }
+
     void CallMethod(const google::protobuf::MethodDescriptor* method,
                     google::protobuf::RpcController* controller,
                     const google::protobuf::Message* request, google::protobuf::Message* response,
@@ -117,12 +159,16 @@ public:
         if (done != nullptr) {
             // If done == nullptr, then it means the call is sync call, so that should not
             // gen a failure detect closure for it. Or it will core.
-            failure_detect_closure = new FailureDetectClosure(_channel_st, controller, done);
+            failure_detect_closure =
+                    new FailureDetectClosure(_channel_st, _dns_hostname, controller, done);
         }
         ::brpc::Channel::CallMethod(method, controller, request, response, failure_detect_closure);
         // Done == nullptr, it is a sync call, should also deal with the bad channel.
         if (done == nullptr) {
             auto* cntl = static_cast<brpc::Controller*>(controller);
+            if (cntl->Failed()) {
+                request_dns_refresh_on_unreachable(_dns_hostname, cntl->ErrorCode());
+            }
             if (cntl->Failed() && cntl->ErrorCode() == EHOSTDOWN) {
                 Status error_st = Status::NetworkError(
                         "Failed to send brpc, error={}, error_text={}, client: {}, latency = {}",
@@ -138,11 +184,15 @@ public:
 
 private:
     std::shared_ptr<AtomicStatus> _channel_st;
+    std::shared_ptr<const std::string> _dns_hostname;
 };
 
 template <class T>
 class BrpcClientCache {
 public:
+    static constexpr auto default_purpose = std::is_same_v<T, PFunctionService_Stub>
+                                                    ? client::RpcPurpose::EXTERNAL_SERVICE
+                                                    : client::RpcPurpose::INTERNAL_RPC;
     BrpcClientCache(std::string protocol = "baidu_std", std::string connection_type = "",
                     std::string connection_group = "");
     virtual ~BrpcClientCache();
@@ -166,7 +216,12 @@ public:
         return get_client(paddr.hostname(), paddr.port());
     }
 
-    std::shared_ptr<T> get_client(const std::string& host, int port) {
+    std::shared_ptr<T> get_client(const std::string& host, int port,
+                                  client::RpcPurpose purpose = default_purpose) {
+        // A remote Doris BE can share an address with a local endpoint; its plaintext channel
+        // must never satisfy an internal TLS lookup (or vice versa).
+        auto& stub_map =
+                purpose == client::RpcPurpose::EXTERNAL_SERVICE ? _external_stub_map : _stub_map;
         std::string realhost = host;
         auto dns_cache = ExecEnv::GetInstance()->dns_cache();
         if (dns_cache == nullptr) {
@@ -182,7 +237,7 @@ public:
                 // forever, which is the source of the endless
                 // "Fail to wait EPOLLOUT ... Connection timed out" warnings. Drop it here
                 // so the socket is closed along with the last reference to the stub.
-                _stub_map.erase(fmt::format("{}:{}", host, port));
+                stub_map.erase(fmt::format("{}:{}", host, port));
                 return nullptr;
             }
         }
@@ -216,22 +271,26 @@ public:
             }
         };
 
-        if (LIKELY(_stub_map.if_contains(host_port, check_entry))) {
+        if (LIKELY(stub_map.if_contains(host_port, check_entry))) {
             if (stub_ptr != nullptr) {
                 return stub_ptr;
             }
             // IP changed or client unhealthy, need to remove old entry
             if (need_remove) {
-                _stub_map.erase(host_port);
+                stub_map.erase(host_port);
             }
         }
 
         // Create new stub using resolved IP for actual connection
         std::string real_host_port = get_host_port(realhost, port);
-        auto stub = get_new_client_no_cache(real_host_port);
+        auto stub = get_new_client_no_cache(real_host_port, "", "", "", 2000, 10, purpose);
         if (stub != nullptr) {
+            if (!is_valid_ip(host)) {
+                // A failed call to realhost can then ask DNSCache to look host up again.
+                static_cast<FailureDetectChannel*>(stub->channel())->set_dns_hostname(host);
+            }
             StubEntry<T> entry {realhost, stub};
-            _stub_map.try_emplace_l(
+            stub_map.try_emplace_l(
                     host_port, [&stub](const auto& v) { stub = v.second.stub; }, entry);
         }
         return stub;
@@ -254,11 +313,15 @@ public:
                                                const std::string& protocol = "",
                                                const std::string& connection_type = "",
                                                const std::string& connection_group = "",
-                                               int connect_timeout_ms = 2000, int max_retry = 10) {
+                                               int connect_timeout_ms = 2000, int max_retry = 10,
+                                               client::RpcPurpose purpose = default_purpose) {
         brpc::ChannelOptions options;
-        Status status = doris::client::configure_brpc_channel_options(&options);
+        Status status = client::configure_brpc_channel_options(&options, purpose);
         if (!status.ok()) {
-            throw status;
+            // Worker callers handle nullptr, just as for Init() failures; a thrown Status bypasses
+            // that error path. Provider diagnostics may contain identity input, so keep this generic.
+            LOG(WARNING) << "Failed to configure brpc channel transport";
+            return nullptr;
         }
         if (protocol != "") {
             options.protocol = protocol;
@@ -296,29 +359,43 @@ public:
         return std::make_shared<T>(channel.release(), google::protobuf::Service::STUB_OWNS_CHANNEL);
     }
 
-    size_t size() { return _stub_map.size(); }
+    size_t size() { return _stub_map.size() + _external_stub_map.size(); }
 
-    void clear() { _stub_map.clear(); }
+    void clear() {
+        _stub_map.clear();
+        _external_stub_map.clear();
+    }
 
-    size_t erase(const std::string& host_port) { return _stub_map.erase(host_port); }
+    size_t erase(const std::string& host_port) {
+        return _stub_map.erase(host_port) + _external_stub_map.erase(host_port);
+    }
 
-    size_t erase(const std::string& host, int port) {
+    size_t erase(const std::string& host, int port, client::RpcPurpose purpose = default_purpose) {
         std::string host_port = fmt::format("{}:{}", host, port);
-        return erase(host_port);
+        auto& stub_map =
+                purpose == client::RpcPurpose::EXTERNAL_SERVICE ? _external_stub_map : _stub_map;
+        return stub_map.erase(host_port);
     }
 
     size_t erase(const butil::EndPoint& endpoint) {
-        return _stub_map.erase(butil::endpoint2str(endpoint).c_str());
+        return erase(butil::endpoint2str(endpoint).c_str());
     }
 
     bool exist(const std::string& host_port) {
-        return _stub_map.find(host_port) != _stub_map.end();
+        return _stub_map.contains(host_port) || _external_stub_map.contains(host_port);
     }
 
     void get_all(std::vector<std::string>* endpoints) {
-        for (auto it = _stub_map.begin(); it != _stub_map.end(); ++it) {
-            endpoints->emplace_back(it->first.c_str());
-        }
+        // Pool misses can rehash either policy map while administrators list/reset channels.
+        // for_each holds each shard lock; raw iterators do not provide that protection.
+        _stub_map.for_each([&](const auto& entry) { endpoints->emplace_back(entry.first); });
+        // Report an endpoint once even when both policies have a channel. No callback on the
+        // internal map acquires an external-map lock, so this nested lookup cannot invert locks.
+        _external_stub_map.for_each([&](const auto& entry) {
+            if (!_stub_map.contains(entry.first)) {
+                endpoints->emplace_back(entry.first);
+            }
+        });
     }
 
     bool available(std::shared_ptr<T> stub, const butil::EndPoint& endpoint) {
@@ -357,6 +434,7 @@ public:
 
 private:
     StubMap<T> _stub_map;
+    StubMap<T> _external_stub_map;
     const std::string _protocol;
     const std::string _connection_type;
     const std::string _connection_group;

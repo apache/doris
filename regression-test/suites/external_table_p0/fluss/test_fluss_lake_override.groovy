@@ -94,6 +94,28 @@ suite("test_fluss_lake_override", "p0,external") {
             "restating the cluster's own warehouse changed what the lake reads")
 
     // --- one key at a time, not the whole set ---------------------------------
+    // Break only this catalog's route to object storage. Required union reads must never
+    // return just the tail, and restoring the endpoint must invalidate the failed lake client.
+    String union = "select id, name from ${sameCatalog}.fluss_test.lake_log order by id"
+    sql "set fluss_union_read_mode = 'required'"
+    def baseline = rowsOf(union)
+    assertTrue(!baseline.isEmpty())
+    try {
+        sql """alter catalog ${sameCatalog} set properties (
+            "fluss.lake.paimon.s3.endpoint" = "http://127.0.0.1:1",
+            "fluss.lake.paimon.fs.s3a.retry.limit" = "0",
+            "fluss.lake.paimon.fs.s3a.attempts.maximum" = "1")"""
+        test {
+            sql union
+            exception "ConnectException"
+        }
+    } finally {
+        sql """alter catalog ${sameCatalog} set properties (
+            "fluss.lake.paimon.s3.endpoint" = "${endpoint}")"""
+    }
+    assertEquals(baseline, rowsOf(union))
+    sql "set fluss_union_read_mode = ''"
+
     // Stating the flavor and nothing else has to leave the warehouse alone. An override
     // implemented as "use these settings instead of the cluster's" would lose it here,
     // and the failure would be about a warehouse nobody mentioned.
@@ -108,6 +130,16 @@ suite("test_fluss_lake_override", "p0,external") {
         );
     """
     order_qt_flavor_only_lake """select count(*) from ${flavorCatalog}.fluss_test.lake_log\$lake"""
+
+    // The translated metastore is gateway-owned; a nested option must not switch the sibling to JDBC.
+    sql """alter catalog ${flavorCatalog} set properties (
+        "fluss.lake.paimon.paimon.catalog.type" = "jdbc")"""
+    test {
+        sql """select * from ${flavorCatalog}.fluss_test.lake_log\$lake"""
+        exception "Lake option 'paimon.catalog.type' is reserved"
+    }
+    sql """alter catalog ${flavorCatalog} set properties (
+        "fluss.lake.paimon.paimon.catalog.type" = "")"""
 
     // --- an override that is wrong has to be wrong on both paths --------------
     // A warehouse that holds no such table, which is a location nothing could have

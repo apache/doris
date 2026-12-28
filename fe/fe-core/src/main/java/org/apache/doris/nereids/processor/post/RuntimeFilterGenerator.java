@@ -322,7 +322,7 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
                     // Currently, we only apply RF on PhysicalScan. So skip this rf.
                     // example: (select sum(x) as s from A) T join B on T.s=B.s
                     if (pushDownContext.isValid()) {
-                        join.accept(new RuntimeFilterPushDownVisitor(), pushDownContext);
+                        new RuntimeFilterPushDownVisitor().pushDown(join, pushDownContext);
                     }
                 }
             }
@@ -408,6 +408,11 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
             }
             AbstractPhysicalJoin<?, ?> decoupledBuilder = result.first;
             Expression resolvedSrcExpr = result.second;
+            // The descendant join evaluates this expression separately from the original projection.
+            // A different result could filter out a matching row on the other side of the join.
+            if (resolvedSrcExpr.containsNondeterministic()) {
+                continue;
+            }
 
             long decoupledNdv = getDecoupledBuildSideNdv(decoupledBuilder, resolvedSrcExpr);
             // Use strict NDV (returns -1 for unknown) for the preference comparison,
@@ -437,8 +442,7 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
                                 decoupledNdv, -1 /*sentinel: decoupled RF*/);
                 boolean decoupledRfPushed = false;
                 if (pushDownContext.isValid()) {
-                    decoupledRfPushed = join.right().accept(
-                            new RuntimeFilterPushDownVisitor(), pushDownContext);
+                    decoupledRfPushed = new RuntimeFilterPushDownVisitor().pushDown(join.right(), pushDownContext);
                 }
                 if (decoupledRfPushed) {
                     if (preferDecoupled) {
@@ -767,7 +771,7 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
                                 TRuntimeFilterType.MIN_MAX, getMinMaxType(compare),
                                 false, -1, exprOrder);
                 if (pushDownContext.isValid()) {
-                    join.accept(new RuntimeFilterPushDownVisitor(), pushDownContext);
+                    new RuntimeFilterPushDownVisitor().pushDown(join, pushDownContext);
                 }
             }
         }
@@ -860,7 +864,7 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
                                     ctx, setOp, sourceExpression, targetExpression,
                                     type, hasUnknownColStats, buildNdvOrRowCount, slotIdx);
                     if (pushDownContext.isValid()) {
-                        setOp.child(childId).accept(pushDownVisitor, pushDownContext);
+                        pushDownVisitor.pushDown(setOp.child(childId), pushDownContext);
                     }
                 }
             }
@@ -1114,7 +1118,7 @@ public class RuntimeFilterGenerator extends PlanPostProcessor {
                         !rf.isBloomFilterSizeCalculatedByNdv(), rf.getBuildSideNdv(), rf.getExprOrder())
                         .withNonBlocking(nonBlocking);
         if (pushDownContext.isValid()) {
-            return inputPlanNode.accept(new RuntimeFilterPushDownVisitor(), pushDownContext);
+            return new RuntimeFilterPushDownVisitor().pushDown(inputPlanNode, pushDownContext);
         }
         return false;
     }

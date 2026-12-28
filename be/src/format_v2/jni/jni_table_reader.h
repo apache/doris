@@ -22,16 +22,17 @@
 #include <vector>
 
 #include "common/status.h"
+#include "core/block/block.h"
 #include "core/data_type/data_type.h"
 #include "format/jni/jni_data_bridge.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/table_reader_runtime.h"
 #include "runtime/runtime_profile.h"
 #include "util/jni-util.h"
 #include "util/jni_plugin_registry.h"
 
 namespace doris::format {
 
-class JniTableReader : public TableReader {
+class JniTableReader : public TableReaderRuntime {
 public:
     struct JniColumn {
         std::string java_name;
@@ -49,7 +50,11 @@ public:
 
     Status init(TableReadOptions&& options) override;
     Status prepare_split(const SplitReadOptions& options) override;
-    Status refresh_conjuncts(VExprContextSPtrs conjuncts) override;
+    Status refresh_conjuncts(
+            VExprContextSPtrs conjuncts,
+            std::optional<uint64_t> condition_cache_digest = std::nullopt,
+            bool all_runtime_filters_applied = false,
+            std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
     Status get_block(Block* block, bool* eos) override;
     Status abort_split() override;
     Status close() override;

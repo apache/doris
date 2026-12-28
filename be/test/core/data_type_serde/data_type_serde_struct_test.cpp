@@ -51,7 +51,8 @@
 
 namespace doris {
 static auto serde_int32 = std::make_shared<DataTypeNumberSerDe<TYPE_INT>>();
-static auto serde_str = std::make_shared<DataTypeStringSerDe>(TYPE_STRING);
+// Unity can combine this file with string SerDe tests that define their own serde_str.
+static auto struct_serde_string = std::make_shared<DataTypeStringSerDe>(TYPE_STRING);
 
 class DataTypeStructSerDeTest : public ::testing::Test {
 protected:
@@ -59,7 +60,7 @@ protected:
 };
 
 TEST_F(DataTypeStructSerDeTest, GetName) {
-    DataTypeStructSerDe serde_struct({serde_int32, serde_str}, {"id", "name"});
+    DataTypeStructSerDe serde_struct({serde_int32, struct_serde_string}, {"id", "name"});
 
     EXPECT_EQ(serde_struct.get_name(), "Struct(id:INT, name:String)");
 }
@@ -156,7 +157,7 @@ TEST_F(DataTypeStructSerDeTest, ArrowMemNotAligned) {
     // non-const path does not find use_count > 1.
     auto ser_col = ColumnStruct::create(Columns {ColumnInt32::create(), ColumnString::create()});
     cctz::time_zone tz;
-    DataTypeSerDeSPtrs elem_serdes = {serde_int32, serde_str};
+    DataTypeSerDeSPtrs elem_serdes = {serde_int32, struct_serde_string};
     Strings field_names = {"int_field", "string_field"};
 
     auto serde_struct = std::make_shared<DataTypeStructSerDe>(elem_serdes, field_names);

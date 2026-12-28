@@ -33,6 +33,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorSqlCacheVersion;
 import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.mvcc.MvccReadSelector;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.systable.SysTable;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.mysql.FieldInfo;
 import org.apache.doris.mysql.privilege.Auth;
@@ -177,6 +178,60 @@ public class SqlCacheContext {
         return metadataVersions.isCurrent();
     }
 
+    /** Pre-register name/db/catalog metadata revisions before resolving a table from catalog/meta cache. */
+    public synchronized void watchTableNameBeforeResolve(String catalog, String db, String table) {
+        if (catalog == null || db == null || table == null) {
+            return;
+        }
+        metadataVersions.watchTableName(new FullTableName(catalog, db, table));
+        Pair<String, String> baseAndSysTable = SysTable.getTableNameWithSysTableName(table);
+        if (baseAndSysTable.second != null && !baseAndSysTable.second.isEmpty()) {
+            metadataVersions.watchTableName(new FullTableName(catalog, db, baseAndSysTable.first));
+        }
+    }
+
+    /** Pre-register tableId and canonical name revisions before locking/reading table or candidate MTMV metadata. */
+    public synchronized void watchTable(TableIf tableIf) {
+        watchTable(tableIf, null, null, null);
+    }
+
+    /**
+     * Pre-register tableId and canonical name revisions, and preserve the lookup qualifier name
+     * used to resolve {@code tableIf} so a concurrent table swap/rename before this call still
+     * invalidates cache publication.
+     */
+    public synchronized void watchTable(TableIf tableIf, String lookupCatalog, String lookupDb, String lookupTable) {
+        if (tableIf == null) {
+            return;
+        }
+        String canonicalTableName = tableIf.getName();
+        FullTableName lookupName = (lookupCatalog != null && lookupDb != null && lookupTable != null)
+                ? new FullTableName(lookupCatalog, lookupDb, lookupTable) : null;
+        FullTableName sysBaseLookupName = null;
+        if (lookupName != null && !lookupTable.equalsIgnoreCase(canonicalTableName)) {
+            // RelationUtil.getDbAndTable resolves system tables like `t$snapshots` through the
+            // base table `t`. Pass the base name as an allowed match while still retaining the
+            // literal lookupName so a real table named `t$snapshots` renamed to `t` is invalidated.
+            Pair<String, String> baseAndSysTable = SysTable.getTableNameWithSysTableName(lookupTable);
+            if (baseAndSysTable.second != null && !baseAndSysTable.second.isEmpty()) {
+                sysBaseLookupName = new FullTableName(lookupCatalog, lookupDb, baseAndSysTable.first);
+            }
+        }
+        DatabaseIf database = tableIf.getDatabase();
+        CatalogIf catalog = database == null ? null : database.getCatalog();
+        FullTableName canonicalName = catalog == null ? null
+                : new FullTableName(catalog.getName(), database.getFullName(), canonicalTableName);
+        if (canonicalName == null && lookupName == null) {
+            return;
+        }
+        metadataVersions.watchTable(tableIf.getId(), canonicalName, lookupName, sysBaseLookupName);
+    }
+
+    /** Discard temporary pre-resolution watches (e.g. unselected candidate MTMVs) before caching. */
+    public synchronized void clearWatchedMetadataVersions() {
+        metadataVersions.clearWatched();
+    }
+
     /** computeAffectQueryResultVariables */
     public static String computeAffectQueryResultVariables(SessionVariable sessionVariable) {
         if (sessionVariable == null) {
@@ -219,10 +274,11 @@ public class SqlCacheContext {
             setCannotProcessExpression(true);
             return;
         }
-        metadataVersions.addTable(tableIf.getId(),
-                new FullTableName(catalog.getName(), database.getFullName(), tableIf.getName()));
-        if (!catalog.isInternalCatalog() && !this.externalCatalogConfigs.containsKey(catalog.getName())) {
-            this.externalCatalogConfigs.put(catalog.getName(), getCatalogConfigs(catalog));
+        FullTableName fullTableName = new FullTableName(
+                catalog.getName(), database.getFullName(), tableIf.getName());
+        metadataVersions.addTable(tableIf.getId(), fullTableName);
+        if (!catalog.isInternalCatalog() && !this.externalCatalogConfigs.containsKey(fullTableName.catalog)) {
+            this.externalCatalogConfigs.put(fullTableName.catalog, getCatalogConfigs(catalog));
         }
 
         long version = 0;
@@ -257,8 +313,7 @@ public class SqlCacheContext {
         }
 
         usedTables.put(
-                new TableReference(new FullTableName(database.getCatalog().getName(),
-                        database.getFullName(), tableIf.getName()), selector),
+                new TableReference(fullTableName, selector),
                 new TableVersion(
                         tableIf.getId(),
                         version,
@@ -288,16 +343,14 @@ public class SqlCacheContext {
             setCannotProcessExpression(true);
             return;
         }
-        metadataVersions.addTable(tableIf.getId(),
-                new FullTableName(catalog.getName(), database.getFullName(), tableIf.getName()));
-        if (!catalog.isInternalCatalog() && !this.externalCatalogConfigs.containsKey(catalog.getName())) {
-            this.externalCatalogConfigs.put(catalog.getName(), getCatalogConfigs(catalog));
+        FullTableName fullTableName = new FullTableName(
+                catalog.getName(), database.getFullName(), tableIf.getName());
+        metadataVersions.addTable(tableIf.getId(), fullTableName);
+        if (!catalog.isInternalCatalog() && !this.externalCatalogConfigs.containsKey(fullTableName.catalog)) {
+            this.externalCatalogConfigs.put(fullTableName.catalog, getCatalogConfigs(catalog));
         }
 
-        usedViews.put(
-                new FullTableName(database.getCatalog().getName(), database.getFullName(), tableIf.getName()),
-                ddlSql
-        );
+        usedViews.put(fullTableName, ddlSql);
     }
 
     /** addNeedCheckPrivilegeTablesOrViews */

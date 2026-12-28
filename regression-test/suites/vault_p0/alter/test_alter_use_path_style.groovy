@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.StorageConfig
+
 suite("test_alter_use_path_style", "nonConcurrent") {
     def suiteName = name;
     if (!isCloudMode()) {
@@ -46,7 +48,7 @@ suite("test_alter_use_path_style", "nonConcurrent") {
         );
     """
 
-    expectExceptionLike({
+    test {
         sql """
             ALTER STORAGE VAULT ${s3VaultName}
             PROPERTIES (
@@ -54,27 +56,30 @@ suite("test_alter_use_path_style", "nonConcurrent") {
             "use_path_style" = ""
             );
         """
-    }, "use_path_style cannot be empty")
+        exception "use_path_style cannot be empty"
+    }
 
-    expectExceptionLike({
+    test {
         sql """
-            ALTER STORAGE VAULT ${suiteName}
+            ALTER STORAGE VAULT ${s3VaultName}
             PROPERTIES (
             "type"="S3",
             "use_path_style" = "abc"
             );
         """
-    }, "Invalid use_path_style value")
+        exception "Invalid use_path_style value"
+    }
 
-    expectExceptionLike({
+    test {
         sql """
-            ALTER STORAGE VAULT ${suiteName}
+            ALTER STORAGE VAULT ${s3VaultName}
             PROPERTIES (
             "type"="S3",
             "use_path_style" = "@#¥%*&-+=null."
             );
         """
-    }, "Invalid use_path_style value")
+        exception "Invalid use_path_style value"
+    }
 
     sql """
         CREATE TABLE IF NOT EXISTS ${s3VaultName}
@@ -118,9 +123,23 @@ suite("test_alter_use_path_style", "nonConcurrent") {
     }
     assertTrue(found)
 
-    if ("OSS".equalsIgnoreCase(getS3Provider().trim())) {
-        // OSS public cloud not allow url path style
-        expectExceptionLike({ sql """insert into ${s3VaultName} values("2", "2");""" }, "failed to put object")
+    if (StorageConfig.requiresVirtualHostedStyle(getS3Provider())) {
+        // ALTER refreshes the BE asynchronously. Allow one default 60s refresh cycle plus slack.
+        int key = 2
+        awaitUntil(90, 1) {
+            boolean rejected = false
+            test {
+                sql """INSERT INTO ${s3VaultName} VALUES (${key++}, 2)"""
+                check { rows, error, startTime, endTime ->
+                    // Check the BE permission-denied prefix before the potentially truncated SDK details.
+                    if (error != null && !error.message?.contains("[E-256]failed to put object")) {
+                        throw error
+                    }
+                    rejected = error != null
+                }
+            }
+            return rejected
+        }
     } else {
         sql """ insert into ${s3VaultName} values(2, 2); """
         sql """ sync;"""

@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#pragma once
+
 #include "exec/pipeline/task_queue.h"
 #include "exec/pipeline/task_scheduler.h"
 

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.WarmupMetricsUtils
 import groovy.json.JsonSlurper
 
 // Regression test for reading a packed inverted index file after a file cache miss.
@@ -37,19 +38,7 @@ suite("test_packed_file_inverted_index_query", "p0, nonConcurrent") {
     }
 
     def clearFileCacheOnAllBackends = {
-        def backends = sql """SHOW BACKENDS"""
-        for (be in backends) {
-            def ip = be[1]
-            def port = be[4]
-            def url = "http://${ip}:${port}/api/file_cache?op=clear&sync=true"
-            def response = new URL(url).text
-            def json = new JsonSlurper().parseText(response)
-            if (json.status != "OK") {
-                throw new RuntimeException("Clear cache on ${ip}:${port} failed: ${json.status}")
-            }
-        }
-        // Wait for the async part of the clear to settle.
-        sleep(5000)
+        WarmupMetricsUtils.clearFileCacheOnAllBackends({ q -> sql(q) })
     }
 
     setBeConfigTemporary([

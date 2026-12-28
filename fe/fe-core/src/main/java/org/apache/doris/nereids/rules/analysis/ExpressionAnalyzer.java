@@ -17,12 +17,15 @@
 
 package org.apache.doris.nereids.rules.analysis;
 
+import org.apache.doris.analysis.MatchPredicate.Operator;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.FunctionRegistry;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
+import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer.SpatialMergeBranchCast;
 import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.SqlCacheContext;
@@ -53,6 +56,7 @@ import org.apache.doris.nereids.trees.expressions.EqualPredicate;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.FlightSqlPlaceholder;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.InSubquery;
@@ -67,6 +71,7 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Variable;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
@@ -82,6 +87,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.NullableAggregat
 import org.apache.doris.nereids.trees.expressions.functions.agg.SupportMultiDistinct;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIFunction;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.IvmPlanSignatureFunc;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.udf.AliasUdfBuilder;
 import org.apache.doris.nereids.trees.expressions.functions.udf.UdfBuilder;
@@ -213,7 +219,10 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         expr = super.visit(expr, context);
 
         expr = expr.prepareBeforeTypeCoercion();
-        expr.checkLegalityBeforeTypeCoercion();
+        // An unbound Flight parameter carries a type but has no value to validate during Prepare.
+        if (!FlightSqlPlaceholder.hasUnboundValue(expr)) {
+            expr.checkLegalityBeforeTypeCoercion();
+        }
         // this cannot be removed, because some function already construct in parser.
         if (expr instanceof ImplicitCastInputTypes) {
             List<DataType> expectedInputTypes = ((ImplicitCastInputTypes) expr).expectedInputTypes();
@@ -476,6 +485,11 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private Expression analyzeLambdaFunction(Expression lambdaFunction,
             List<Slot> boundedSlots, ExpressionRewriteContext context) {
+        // Check the body before binding can fold subqueries or resolve names in the lambda scope.
+        // Subqueries supplying the enclosing function's array inputs are outside this body.
+        if (lambdaFunction.containsType(SubqueryExpr.class)) {
+            throw new AnalysisException("Subqueries are not supported in lambda expressions");
+        }
         ExpressionAnalyzer enclosingAnalyzer = this;
         ExpressionAnalyzer lambdaAnalyzer = new ExpressionAnalyzer(currentPlan, new Scope(Optional.of(getScope()),
                 boundedSlots), context == null ? null : context.cascadesContext,
@@ -677,7 +691,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     private void disableSqlCacheForUnsupportedFunction(BoundFunction function) {
         if (wantToParseSqlFromSqlCache
-                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg)) {
+                && (function instanceof Udf || function instanceof AIFunction || function instanceof AIAgg
+                        || function instanceof IvmPlanSignatureFunc)) {
             getCascadesContext().getStatementContext().getSqlCacheContext()
                     .ifPresent(cache -> cache.setCannotProcessExpression(true));
         }
@@ -843,7 +858,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
     private void registerPlaceholderIdToSlot(ComparisonPredicate cp,
                     ExpressionRewriteContext context, Expression left, Expression right) {
         if (ConnectContext.get() != null
-                    && ConnectContext.get().getCommand() == MysqlCommand.COM_STMT_EXECUTE) {
+                && (ConnectContext.get().getCommand() == MysqlCommand.COM_STMT_EXECUTE
+                || isFlightParameterAnalysis(context))) {
             // Used to replace expression in ShortCircuit plan
             if (cp.right() instanceof Placeholder && left instanceof SlotReference) {
                 PlaceholderId id = ((Placeholder) cp.right()).getPlaceholderId();
@@ -852,6 +868,21 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 PlaceholderId id = ((Placeholder) cp.left()).getPlaceholderId();
                 context.cascadesContext.getStatementContext().getIdToComparisonSlot().put(id, (SlotReference) right);
             }
+        }
+    }
+
+    private boolean isFlightParameterAnalysis(ExpressionRewriteContext context) {
+        return context != null && ConnectContext.get() != null
+                && ConnectContext.get().getConnectType() == ConnectContext.ConnectType.ARROW_FLIGHT_SQL
+                && !context.cascadesContext.getStatementContext().getPlaceholders().isEmpty();
+    }
+
+    private void registerFlightPredicateOperand(Expression operand, Expression compared,
+            ExpressionRewriteContext context) {
+        if (operand instanceof Placeholder && compared instanceof SlotReference) {
+            // Record the native comparison type while the placeholder is still distinguishable.
+            context.cascadesContext.getStatementContext().getIdToComparisonSlot().put(
+                    ((Placeholder) operand).getPlaceholderId(), (SlotReference) compared);
         }
     }
 
@@ -927,10 +958,37 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         return whenClause.withChildren(TypeCoercionUtils.castIfNotSameType(operand, BooleanType.INSTANCE), result);
     }
 
+    private void registerFlightPredicateTypes(Expression predicate, List<Expression> resolved,
+            ExpressionRewriteContext context) {
+        Expression compared = resolved.get(0);
+        if (predicate.child(0) instanceof Placeholder) {
+            // Use only known columns. A value bound to another marker must not change the
+            // inferred type between Prepare and execution, nor should the order of mixed columns.
+            compared = null;
+            for (int i = 1; i < resolved.size(); i++) {
+                Expression peer = resolved.get(i);
+                if (predicate.child(i) instanceof Placeholder || peer.getDataType().isNullType()) {
+                    continue;
+                }
+                if (!(peer instanceof SlotReference)
+                        || (compared != null && !compared.getDataType().equals(peer.getDataType()))) {
+                    return;
+                }
+                compared = peer;
+            }
+        }
+        for (Expression operand : predicate.children()) {
+            registerFlightPredicateOperand(operand, compared, context);
+        }
+    }
+
     @Override
     public Expression visitInPredicate(InPredicate inPredicate, ExpressionRewriteContext context) {
         List<Expression> rewrittenChildren = inPredicate.children().stream()
                 .map(e -> e.accept(this, context)).collect(Collectors.toList());
+        if (isFlightParameterAnalysis(context)) {
+            registerFlightPredicateTypes(inPredicate, rewrittenChildren, context);
+        }
         InPredicate newInPredicate = inPredicate.withChildren(rewrittenChildren);
         return TypeCoercionUtils.processInPredicate(newInPredicate);
     }
@@ -940,6 +998,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         Expression compareExpr = between.getCompareExpr().accept(this, context);
         Expression lowerBound = between.getLowerBound().accept(this, context);
         Expression upperBound = between.getUpperBound().accept(this, context);
+        if (isFlightParameterAnalysis(context)) {
+            registerFlightPredicateTypes(between, List.of(compareExpr, lowerBound, upperBound), context);
+        }
         if (lowerBound.equals(upperBound)) {
             // rewrite `x between a and a` to `x = a`
             return TypeCoercionUtils.processComparisonPredicate(new EqualTo(compareExpr, lowerBound));
@@ -970,7 +1031,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
 
     @Override
     public Expression visitInSubquery(InSubquery inSubquery, ExpressionRewriteContext context) {
-        // analyze subquery
+        // Analysis replaces a marker with its literal. Keep the original operand so Flight
+        // can track the subquery column before comparison coercion widens its type.
+        Expression operand = inSubquery.getCompareExpr();
         inSubquery = (InSubquery) super.visitInSubquery(inSubquery, context);
 
         // compareExpr already analyze when invoke super.visitInSubquery
@@ -984,6 +1047,9 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
                 newCompareExpr = new Cast(newCompareExpr, BigIntType.INSTANCE);
             }
         } else {
+            if (isFlightParameterAnalysis(context)) {
+                registerFlightPredicateOperand(operand, inSubquery.getQueryPlan().getOutput().get(0), context);
+            }
             ComparisonPredicate afterTypeCoercion = (ComparisonPredicate) TypeCoercionUtils.processComparisonPredicate(
                     new EqualTo(newCompareExpr, inSubquery.getSubqueryOutput()));
             newCompareExpr = afterTypeCoercion.left();
@@ -1031,14 +1097,32 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         }
 
         if (left.getDataType().isVariantType()) {
-            left = new Cast(left, right.getDataType());
+            if (Match.hasVariantValuesIndex(left)) {
+                if (match.op() != Operator.MATCH_ANY && match.op() != Operator.MATCH_ALL) {
+                    throw new AnalysisException("VARIANT root column supports only MATCH, MATCH_ANY, and MATCH_ALL. "
+                            + "Please query a subcolumn for " + match);
+                }
+                if (!right.isConstant()) {
+                    throw new AnalysisException("VARIANT root MATCH requires a constant query expression: "
+                            + right.toSql());
+                }
+            } else {
+                left = new Cast(left, right.getDataType());
+            }
         }
+
         return match.withChildren(left, right);
     }
 
     @Override
     public Expression visitCast(Cast cast, ExpressionRewriteContext context) {
         cast = (Cast) super.visitCast(cast, context);
+        if (cast instanceof SpatialMergeBranchCast) {
+            Expression value = ConnectorSpatialWriteNormalizer.normalizeBoundSpatialNulls(
+                    cast.child(), cast.getDataType());
+            return TypeCoercionUtils.castIfNotSameType(value, cast.getDataType());
+        }
+        cast = cast.withTargetType(TypeCoercionUtils.resolveAggStateDeclarations(cast.getDataType()));
 
         // NOTICE: just for compatibility with legacy planner.
         if (cast.child().getDataType().isComplexType() || cast.getDataType().isComplexType()) {

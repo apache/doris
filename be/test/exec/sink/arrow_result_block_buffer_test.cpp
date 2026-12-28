@@ -27,10 +27,25 @@
 #include <gen_cpp/internal_service.pb.h>
 #include <gtest/gtest.h>
 
+#include <cstdint>
+#include <memory>
+#include <string>
+
+#include "common/config.h"
+#include "common/status.h"
+#include "core/block/block.h"
+#include "core/column/column_string.h"
+#include "core/data_type/data_type_string.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/writer/varrow_flight_result_writer.h"
+#include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/runtime_profile.h"
+#include "runtime/thread_context.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -335,6 +350,64 @@ TEST_F(ArrowResultBlockBufferTest, TestErrorClose) {
         EXPECT_FALSE(data);
         EXPECT_FALSE(close);
         EXPECT_FALSE(fail);
+    }
+}
+
+DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, DryRunSkipsResultMaterialization) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(ArrowResultBlockBufferTest, DryRunSkipsResultMaterialization) {
+    MockRuntimeState state;
+    state._query_options.__set_dry_run_query(true);
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    auto type = std::make_shared<DataTypeString>();
+    auto col = ColumnString::create();
+    const std::string payload(65536, 'd');
+    col->insert_data(payload.data(), payload.size());
+    col->insert_data(payload.data(), payload.size());
+    Block input;
+    input.insert({std::move(col), type, "s"});
+    VExprContextSPtrs exprs {
+            VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, type, "s"))};
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+    ASSERT_TRUE(writer.write(&state, input).ok());
+    EXPECT_EQ(2, writer.get_written_rows());
+    EXPECT_EQ(0, writer._bytes_sent);
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
+    EXPECT_EQ(0, buffer->mem_tracker()->peak_consumption());
+}
+
+class ArrowSerializeFailDataType final : public DataTypeString {
+public:
+    char* serialize(const IColumn& column, char* buf, int be_exec_version) const override {
+        throw Exception(ErrorCode::MEM_LIMIT_EXCEEDED, "injected serialize failure");
+    }
+};
+
+TEST_F(ArrowResultBlockBufferTest, SerializeFailureCompletesFetchWaiter) {
+    for (bool waiter_first : {false, true}) {
+        MockRuntimeState state;
+        ArrowFlightResultBlockBuffer buffer(TUniqueId(), &state, nullptr, 16);
+        PFetchArrowDataResult result;
+        int calls = 0;
+        MockClosure done([&] { ++calls; });
+        auto ctx = GetArrowResultBatchCtx::create_shared(&result, &done);
+        auto col = ColumnString::create();
+        col->insert_data("hello", 5);
+        col->insert_data("world", 5);
+        auto input = std::make_shared<Block>();
+        input->insert({std::move(col), std::make_shared<ArrowSerializeFailDataType>(), "s"});
+        ASSERT_TRUE((waiter_first ? buffer.get_batch(ctx) : buffer.add_batch(&state, input)).ok());
+        auto status = waiter_first ? buffer.add_batch(&state, input) : buffer.get_batch(ctx);
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, status.code()) << status;
+        EXPECT_FALSE(result.has_block());
+        EXPECT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, result.status().status_code());
+        EXPECT_EQ(1, calls);
+        buffer.cancel(Status::Cancelled("end"));
+        EXPECT_EQ(1, calls);
     }
 }
 

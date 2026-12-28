@@ -17,6 +17,7 @@
 
 package org.apache.doris.qe;
 
+import org.apache.doris.analysis.BrokerDesc;
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.ExprToSqlVisitor;
 import org.apache.doris.analysis.ExprToStringValueVisitor;
@@ -25,7 +26,6 @@ import org.apache.doris.analysis.PlaceHolderExpr;
 import org.apache.doris.analysis.Queriable;
 import org.apache.doris.analysis.RedirectStatus;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.analysis.StringValueContext;
 import org.apache.doris.analysis.ToSqlParams;
@@ -828,14 +828,20 @@ public class StmtExecutor {
                 executeByNereids(queryId);
             } catch (NereidsException | ParseException e) {
                 // COMPUTE_GROUPS_NO_ALIVE_BE, planner can't get alive be, need retry
-                if (Config.isCloudMode() && SystemInfoService.needRetryWithReplan(e.getMessage())) {
+                if (e instanceof NereidsException && Config.isCloudMode()
+                        && SystemInfoService.needRetryWithReplan(e.getMessage())) {
                     profile.getSummaryProfile().recordFailedAttempt(context.queryId());
                     LOG.debug("planner failed with cloud compute group error, need retry. {}",
                             context.getQueryIdentifier(), e);
                     throw new UserException(e.getMessage());
                 }
-                ExceptionDiagnosticUtils.log(LOG, Level.WARN, "Analyze failed. {}",
-                        context.getQueryIdentifier(), e);
+                if (e instanceof ParseException) {
+                    // Parser diagnostics embed the original SQL, including any credentials.
+                    LOG.warn("Analyze failed. {} ({})", context.getQueryIdentifier(), e.getClass().getSimpleName());
+                } else {
+                    ExceptionDiagnosticUtils.log(LOG, Level.WARN, "Analyze failed. {}",
+                            context.getQueryIdentifier(), e);
+                }
                 // Planning wraps the window rejection in NereidsException/AnalysisException.
                 // NereidsException(Exception) keeps its wrapped exception outside Throwable.cause.
                 Throwable cause = e instanceof NereidsException
@@ -952,10 +958,15 @@ public class StmtExecutor {
         List<ScanNode> scanNodeList = planner.getScanNodes();
         for (ScanNode scanNode : scanNodeList) {
             if (scanNode instanceof OlapScanNode || scanNode instanceof FileScanNode) {
+                long cardinality = scanNode.getCardinality();
+                if (scanNode instanceof FileScanNode && scanNode.hasLimit()) {
+                    // File scans keep their uncapped estimate, even when the scan itself enforces a limit.
+                    cardinality = Math.min(cardinality, scanNode.getLimit());
+                }
                 Env.getCurrentEnv().getSqlBlockRuleMgr().checkLimitations(
                         scanNode.getSelectedPartitionNum(),
                         scanNode.getSelectedSplitNum(),
-                        scanNode.getCardinality(),
+                        cardinality,
                         scanNode.isPartitionedTable(),
                         scanNode.hasPartitionPredicate(),
                         context.getQualifiedUser());
@@ -983,7 +994,9 @@ public class StmtExecutor {
         Preconditions.checkState(parsedStmt instanceof LogicalPlanAdapter,
                 "Nereids only process LogicalPlanAdapter, but parsedStmt is " + parsedStmt.getClass().getName());
         context.getState().setNereids(true);
-        LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
+        LogicalPlanAdapter parsedPlan = (LogicalPlanAdapter) parsedStmt;
+        LogicalPlan logicalPlan = parsedPlan.getLogicalPlan();
+        BootstrapPasswordGuard.check(context, logicalPlan);
         checkSqlBlocked(logicalPlan.getClass());
         if (context.getCommand() == MysqlCommand.COM_STMT_PREPARE) {
             if (isForwardToMaster()) {
@@ -996,7 +1009,8 @@ public class StmtExecutor {
             // But context.statementContext is created in LogicalPlanBuilder.
             List<Placeholder> placeholders = context == null
                     ? statementContext.getPlaceholders() : context.getStatementContext().getPlaceholders();
-            logicalPlan = new PrepareCommand(prepareStmtName, logicalPlan, placeholders, originStmt);
+            long sqlMode = parsedPlan.getParsingSqlMode(context.getSessionVariable().getSqlMode());
+            logicalPlan = new PrepareCommand(prepareStmtName, logicalPlan, placeholders, originStmt, sqlMode);
         }
         // when we in transaction mode, we only support insert into command and transaction command
         if (context.isTxnModel()) {
@@ -1352,7 +1366,7 @@ public class StmtExecutor {
                         // in the begining of retryTime/2
                         int randomMillis = 1000 + (int) (Math.random() * (1000 - 500));
                         LOG.debug("stmt executor retry times {}, wait randomMillis:{}, stmt:{}",
-                                i, randomMillis, originStmt.originStmt);
+                                i, randomMillis, getStmtForLogging(originStmt.originStmt));
                         try {
                             if (i > retryTime / 2) {
                                 // sleep random millis [2000, 2500] ms
@@ -1429,11 +1443,11 @@ public class StmtExecutor {
                     // the plan would read nothing, or only what the failed attempt left, and succeed.
                     LOG.warn("not retrying query {} with the same plan: a scan node's ranges cannot be read"
                             + " again by the backend. stmt: {}",
-                            DebugUtil.printId(context.queryId()), originStmt.originStmt);
+                            DebugUtil.printId(context.queryId()), getStmtForLogging(originStmt.originStmt));
                     throw e;
                 }
                 if (i != retryTime - 1 && isNeedRetry && context.getProtocolAdapter().canRetryQuery(context)) {
-                    LOG.warn("retry {} times. stmt: {}", (i + 1), originStmt.originStmt);
+                    LOG.warn("retry {} times. stmt: {}", (i + 1), getStmtForLogging(originStmt.originStmt));
                     willRetry = true;
                 } else {
                     throw e;
@@ -1530,6 +1544,10 @@ public class StmtExecutor {
         }
         masterOpExecutor.setMoreStmtExists(moreStmtExists);
         masterOpExecutor.execute();
+        // A successful RPC can still carry a failed statement. Do not apply its local changes.
+        if (MysqlStateType.ERR.name().equalsIgnoreCase(masterOpExecutor.getProxyStatus())) {
+            return;
+        }
         if (parsedStmt instanceof LogicalPlanAdapter) {
             // for nereids command
             if (((LogicalPlanAdapter) parsedStmt).getLogicalPlan() instanceof Forward) {
@@ -1589,10 +1607,6 @@ public class StmtExecutor {
                 summaryInfo = getSummaryInfo(isFinished);
             }
             profile.updateSummary(summaryInfo, isFinished, this.planner);
-            if (planner instanceof NereidsPlanner) {
-                NereidsPlanner nereidsPlanner = ((NereidsPlanner) planner);
-                profile.setPhysicalPlan(nereidsPlanner.getPhysicalPlan());
-            }
         } catch (Throwable t) {
             LOG.warn("failed to update profile, ignore this error", t);
         }
@@ -1606,6 +1620,10 @@ public class StmtExecutor {
      */
     public void setCancelDelegate(Consumer<Status> cancelDelegate) {
         this.cancelDelegate = cancelDelegate;
+        Status pendingReason = pendingCoordinatorCancelReason.get();
+        if (pendingReason != null && cancelDelegate != null) {
+            cancelDelegate.accept(pendingReason);
+        }
     }
 
     public void clearCancelDelegate() {
@@ -1776,7 +1794,7 @@ public class StmtExecutor {
         statementContext.validateOrRevalidatePartitionPoliciesForExecution(planner);
         if (LOG.isDebugEnabled()) {
             LOG.debug("Handling query {} with query id {}",
-                    originStmt.originStmt, DebugUtil.printId(context.queryId));
+                    getStmtForLogging(originStmt.originStmt), DebugUtil.printId(context.queryId));
         }
 
         ResultSender sender = context.getResultSender();
@@ -1875,7 +1893,8 @@ public class StmtExecutor {
         if (statementContext.isShortCircuitQuery()) {
             ShortCircuitQueryContext shortCircuitQueryContext = statementContext.getShortCircuitQueryContext();
             if (shortCircuitQueryContext == null) {
-                shortCircuitQueryContext = new ShortCircuitQueryContext(planner, (Queriable) parsedStmt);
+                shortCircuitQueryContext = new ShortCircuitQueryContext(
+                        planner, (Queriable) parsedStmt, context.getSessionVariable().getLcTimeNames());
                 // ExecuteCommand publishes this same context after a successful first prepared execution.
                 statementContext.setShortCircuitQueryContext(shortCircuitQueryContext);
             }
@@ -1892,15 +1911,12 @@ public class StmtExecutor {
         }
 
         coordBase.setIsProfileSafeStmt(this.isProfileSafeStmt());
-        OutFileClause outFileClause = null;
-        if (isOutfileQuery) {
-            outFileClause = queryStmt.getOutFileClause();
-            Preconditions.checkState(outFileClause != null, "OUTFILE query must have OutFileClause");
-        }
-
         try {
-            if (outFileClause != null) {
-                deleteExistingOutfileFilesInFe(outFileClause);
+            // Cleanup, writers and the success marker must use the same resource snapshot,
+            // even if ALTER RESOURCE runs after planning.
+            ResultFileSink fileSink = isOutfileQuery ? getResultFileSink() : null;
+            if (fileSink != null) {
+                prepareOutfile(fileSink);
             }
             coordBase.exec();
             profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
@@ -1962,14 +1978,18 @@ public class StmtExecutor {
                             sender.sendFields(queryStmt.getColLabels(), queryStmt.getFieldInfos(),
                                     getReturnTypes(queryStmt));
                         } else {
-                            if (!Strings.isNullOrEmpty(outFileClause.getSuccessFileName())) {
-                                outfileWriteSuccess(outFileClause);
+                            if (!Strings.isNullOrEmpty(fileSink.getOutFileClause().getSuccessFileName())) {
+                                outfileWriteSuccess(fileSink);
                             }
                             sender.sendFields(OutFileClause.RESULT_COL_NAMES, null, OutFileClause.RESULT_COL_TYPES);
                         }
                         isSendFields = true;
                     }
                     for (ByteBuffer row : batch.getBatch().getRows()) {
+                        Status cancelReason = getPendingCancelReason();
+                        if (cancelReason != null) {
+                            throw new UserException(cancelReason.getErrorMsg());
+                        }
                         sender.sendRow(row);
                     }
                     profile.getSummaryProfile().freshWriteResultConsumeTime();
@@ -2057,16 +2077,15 @@ public class StmtExecutor {
         }
     }
 
-    private void outfileWriteSuccess(OutFileClause outFileClause) throws Exception {
+    private void outfileWriteSuccess(ResultFileSink fileSink) throws Exception {
         // 1. set TResultFileSinkOptions
-        TResultFileSinkOptions sinkOptions = outFileClause.toSinkOptions();
+        TResultFileSinkOptions sinkOptions = fileSink.getSuccessFileOptions();
 
         // 2. set brokerNetAddress
-        StorageType storageType = outFileClause.getBrokerDesc() == null
-                ? StorageBackend.StorageType.LOCAL : outFileClause.getBrokerDesc().getStorageType();
+        StorageType storageType = fileSink.getStorageType();
         if (storageType == StorageType.BROKER) {
             // set the broker address for OUTFILE sink
-            String brokerName = outFileClause.getBrokerDesc().getName();
+            String brokerName = fileSink.getBrokerName();
             FsBroker broker = Env.getCurrentEnv().getBrokerMgr().getAnyBroker(brokerName);
             sinkOptions.setBrokerAddresses(Lists.newArrayList(new TNetworkAddress(broker.host, broker.port)));
         }
@@ -2113,28 +2132,35 @@ public class StmtExecutor {
         }
     }
 
-    private void deleteExistingOutfileFilesInFe(OutFileClause outFileClause) throws UserException {
+    void prepareOutfile(ResultFileSink fileSink) throws UserException {
+        OutFileClause outFileClause = fileSink.getOutFileClause();
+        BrokerDesc execution = outFileClause.getBrokerDesc();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
         if (!outFileClause.shouldDeleteExistingFiles()) {
             return;
         }
-        Preconditions.checkState(outFileClause.getBrokerDesc() != null,
+        Preconditions.checkState(execution != null,
                 "delete_existing_files requires a remote outfile sink");
-        Preconditions.checkState(outFileClause.getBrokerDesc().storageType() != StorageType.LOCAL,
+        Preconditions.checkState(execution.storageType() != StorageType.LOCAL,
                 "delete_existing_files is not supported for local outfile sinks");
         // Concrete filesystems only accept their native schemes; normalize legacy compatibility
         // schemes (e.g. cos:// with s3.* properties) before crossing the plugin boundary.
-        String filePath = outFileClause.getBrokerDesc().getFileLocation(outFileClause.getFilePath());
+        String filePath = execution.getFileLocation(outFileClause.getFilePath());
         try (org.apache.doris.filesystem.FileSystem fs =
-                FileSystemFactory.getFileSystem(outFileClause.getBrokerDesc())) {
+                FileSystemFactory.getFileSystem(execution)) {
+            // Recheck cancellation before deleting output that the query can no longer replace.
+            Status cancelReason = getPendingCancelReason();
+            if (cancelReason != null) {
+                throw new UserException(cancelReason.getErrorMsg());
+            }
             fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
         }
-        clearDeleteExistingFilesInPlan();
+        fileSink.setDeleteExistingFiles(false);
     }
 
-    private void clearDeleteExistingFilesInPlan() {
+    private ResultFileSink getResultFileSink() {
         ResultFileSink resultFileSink = null;
         for (PlanFragment fragment : planner.getFragments()) {
             if (fragment.getSink() instanceof ResultFileSink) {
@@ -2143,7 +2169,7 @@ public class StmtExecutor {
             }
         }
         Preconditions.checkState(resultFileSink != null, "OUTFILE query must have ResultFileSink");
-        resultFileSink.setDeleteExistingFiles(false);
+        return resultFileSink;
     }
 
     public static void syncLoadForTablets(List<List<Backend>> backendsList, List<Long> allTabletIds) {
@@ -2278,7 +2304,7 @@ public class StmtExecutor {
 
     public List<ResultRow> executeInternalQuery() {
         if (LOG.isDebugEnabled()) {
-            LOG.debug("INTERNAL QUERY: {}", originStmt.toString());
+            LOG.debug("INTERNAL QUERY: {}", getStmtForLoggingBeforeParse());
         }
         try {
             return executeInternalQueryCommon(null, null);
@@ -2484,21 +2510,24 @@ public class StmtExecutor {
             }
             return httpStreamParams;
         } catch (QueryStateException e) {
-            LOG.debug("Command(" + originStmt.originStmt + ") process failed.", e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.setState(e.getQueryState());
-            throw new NereidsException("Command(" + originStmt.originStmt + ") process failed",
+            throw new NereidsException("Command(" + getStmtForLogging(originStmt.originStmt) + ") process failed",
                     new AnalysisException(e.getMessage(), e));
         } catch (UserException e) {
             // Return message to info client what happened.
-            LOG.debug("Command(" + originStmt.originStmt + ") process failed.", e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.getState().setError(e.getMysqlErrorCode(), e.getMessage());
-            throw new NereidsException("Command (" + originStmt.originStmt + ") process failed",
+            throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt) + ") process failed",
                     new AnalysisException(e.getMessage(), e));
         } catch (Exception e) {
             // Maybe our bug
-            LOG.debug("Command (" + originStmt.originStmt + ") process failed.", e);
+            LOG.debug("Command({}) process failed ({})",
+                    getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
             context.getState().setError(ErrorCode.ERR_UNKNOWN_ERROR, e.getMessage());
-            throw new NereidsException("Command (" + originStmt.originStmt + ") process failed.",
+            throw new NereidsException("Command (" + getStmtForLogging(originStmt.originStmt) + ") process failed.",
                     new AnalysisException(e.getMessage(), e));
         }
     }
@@ -2513,11 +2542,16 @@ public class StmtExecutor {
             } catch (NereidsException | ParseException e) {
                 // try to fall back to legacy planner
                 if (LOG.isDebugEnabled()) {
-                    LOG.debug("nereids cannot process statement\n{}\n because of {}",
-                            originStmt.originStmt, e.getMessage(), e);
+                    if (e instanceof ParseException) {
+                        LOG.debug("nereids cannot parse statement\n{} ({})",
+                                getStmtForLoggingBeforeParse(), e.getClass().getSimpleName());
+                    } else {
+                        LOG.debug("nereids cannot process statement\n{} ({})",
+                                getStmtForLogging(originStmt.originStmt), e.getClass().getSimpleName());
+                    }
                 }
                 if (e instanceof NereidsException) {
-                    LOG.warn("Analyze failed. {}", context.getQueryIdentifier(), e);
+                    LOG.warn("Analyze failed. {} ({})", context.getQueryIdentifier(), e.getClass().getSimpleName());
                 }
                 throw e;
             } catch (Exception e) {
@@ -2573,49 +2607,22 @@ public class StmtExecutor {
         if (stmt == null) {
             return stmt;
         }
-        if (!(parsedStmt instanceof LogicalPlanAdapter)) {
-            return getStmtForLoggingBeforeParse(stmt);
-        }
         // Internal export outfile tasks use an empty origin SQL, so audit masking must skip reparsing here.
         if (stmt.isEmpty()) {
             return stmt;
         }
-        LogicalPlan logicalPlan = ((LogicalPlanAdapter) parsedStmt).getLogicalPlan();
-        if (!(logicalPlan instanceof NeedAuditEncryption)) {
-            return stmt;
-        }
         try {
-            return ((NeedAuditEncryption) logicalPlan).geneEncryptionSQL(stmt);
+            long sqlMode = statementContext.getParsedSqlMode(SqlModeHelper.readingMode());
+            return SqlModeHelper.withSqlMode(sqlMode, () -> NeedAuditEncryption.maskSql(stmt, true));
         } catch (Exception e) {
             // Logging must not leak plaintext or change command behavior when masking fails.
-            LOG.warn("failed to mask statement for FE logging", e);
+            LOG.warn("failed to mask statement for FE logging ({})", e.getClass().getSimpleName());
             return MASKED_STMT_FALLBACK;
         }
     }
 
     private String getStmtForLoggingBeforeParse() {
-        return getStmtForLoggingBeforeParse(originStmt == null ? null : originStmt.originStmt);
-    }
-
-    private String getStmtForLoggingBeforeParse(String stmt) {
-        if (stmt == null) {
-            return null;
-        }
-        // Empty SQL cannot produce a valid parse tree for audit masking, so keep the original text.
-        if (stmt.isEmpty()) {
-            return stmt;
-        }
-        try {
-            LogicalPlan logicalPlan = new NereidsParser().parseSingle(stmt);
-            if (!(logicalPlan instanceof NeedAuditEncryption)) {
-                return stmt;
-            }
-            return ((NeedAuditEncryption) logicalPlan).geneEncryptionSQL(stmt);
-        } catch (Exception e) {
-            // Logging must fail closed before parsing so secrets never fall back to plaintext.
-            LOG.warn("failed to prepare masked statement for FE logging", e);
-            return MASKED_STMT_FALLBACK;
-        }
+        return getStmtForLogging(originStmt == null ? null : originStmt.originStmt);
     }
 
     public void sendProxyQueryResult() throws IOException {

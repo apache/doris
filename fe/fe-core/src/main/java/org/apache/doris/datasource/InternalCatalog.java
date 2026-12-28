@@ -118,6 +118,7 @@ import org.apache.doris.mtmv.MTMVRelation;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.SqlCacheContext.FullTableName;
 import org.apache.doris.nereids.trees.plans.commands.CreateStreamCommand;
 import org.apache.doris.nereids.trees.plans.commands.DropCatalogRecycleBinCommand.IdType;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionLikeOp;
@@ -478,10 +479,12 @@ public class InternalCatalog implements CatalogIf<Database> {
     public void dropDb(String dbName, boolean ifExists, boolean force) throws DdlException {
         LOG.info("begin drop database[{}], is force : {}", dbName, force);
 
+        List<Function> forceDroppedFunctions = Collections.emptyList();
         // 1. check if database exists
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
+        String droppedDbName;
         try {
             if (!fullNameToDb.containsKey(dbName)) {
                 if (ifExists) {
@@ -530,6 +533,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                             }
                         }
                     }
+                    if (force) {
+                        forceDroppedFunctions = db.getFunctions();
+                    }
                     unprotectDropDb(db, force, false, 0);
                 } finally {
                     MetaLockUtils.writeUnlockTables(tableList);
@@ -542,17 +548,26 @@ public class InternalCatalog implements CatalogIf<Database> {
             }
 
             // 3. remove db from catalog
+            droppedDbName = db.getFullName();
             idToDb.remove(db.getId());
-            fullNameToDb.remove(db.getFullName());
-            Env.getCurrentEnv().getFunctionRegistry().dropUdfByDb(db.getFullName());
+            fullNameToDb.remove(droppedDbName);
+            Env.getCurrentEnv().getFunctionRegistry().dropUdfByDb(droppedDbName);
             DropDbInfo info = new DropDbInfo(dbName, force, recycleTime);
             Env.getCurrentEnv().getQueryStats().clear(Env.getCurrentEnv().getCurrentCatalog().getId(), db.getId());
             Env.getCurrentEnv().getDictionaryManager().dropDbDictionaries(dbName);
             Env.getCurrentEnv().getEditLog().logDropDb(info);
+            Env.getCurrentEnv().getSqlCacheManager()
+                    .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
+            Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
         } finally {
             unlock();
         }
+        // Every dropped table/view already invalidated dependent MTMV rewrite caches under lock in
+        // unprotectDropTable; only sweep obsolete SQL cache entries after unlock so a concurrent
+        // CREATE DATABASE with the same name cannot have its fresh MTMV plans wiped.
+        Env.getCurrentEnv().sweepSqlCacheAboutDatabase(INTERNAL_CATALOG_NAME, droppedDbName);
 
+        FunctionUtil.submitCleanUdfCacheTasks(forceDroppedFunctions);
         LOG.info("finish drop database[{}], is force : {}", dbName, force);
     }
 
@@ -613,6 +628,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
+        String recoveredDbName;
         try {
             // check is new db with same name already exist
             String targetDbName = Strings.isNullOrEmpty(newDbName) ? dbName : newDbName;
@@ -628,12 +644,22 @@ public class InternalCatalog implements CatalogIf<Database> {
                 if (!Strings.isNullOrEmpty(newDbName)) {
                     db.setNameWithLock(newDbName);
                 }
+                recoveredDbName = db.getFullName();
+                // Advance the destination database revision before exposing the recovered DB so
+                // concurrent queries that resolve it while waiting for table locks observe the
+                // post-recovery revision.
+                Env.getCurrentEnv().getSqlCacheManager()
+                        .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, recoveredDbName);
                 // add db to catalog
-                fullNameToDb.put(db.getFullName(), db);
+                fullNameToDb.put(recoveredDbName, db);
                 idToDb.put(db.getId(), db);
                 // log
                 RecoverInfo recoverInfo = new RecoverInfo(db.getId(), -1L, -1L, newDbName, "", "", "", "");
                 Env.getCurrentEnv().getEditLog().logRecoverDb(recoverInfo);
+                // Clear pre-recovery sorted-partition entries before unlocking so fresh ranges
+                // populated by queries after unlock are never discarded by deferred cleanup.
+                Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(
+                        INTERNAL_CATALOG_NAME, recoveredDbName);
                 db.unmarkDropped();
                 registerDbFunctionsToNereids(db);
             } finally {
@@ -644,10 +670,14 @@ public class InternalCatalog implements CatalogIf<Database> {
         } finally {
             unlock();
         }
+        Env.getCurrentEnv().sweepSqlCacheAboutDatabase(INTERNAL_CATALOG_NAME, recoveredDbName);
     }
 
     public void recoverTable(String dbName, String tableName, String newTableName, long tableId) throws DdlException {
         Database db = getDbOrDdlException(dbName);
+        long recoveredTableId;
+        boolean shouldSweepSqlCache;
+        FullTableName recoveredFullName;
         db.writeLockOrDdlException();
         try {
             if (Strings.isNullOrEmpty(newTableName)) {
@@ -662,8 +692,18 @@ public class InternalCatalog implements CatalogIf<Database> {
             if (!Env.getCurrentRecycleBin().recoverTable(db, tableName, tableId, newTableName)) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_UNKNOWN_TABLE, tableName, dbName);
             }
+            String targetTableName = Strings.isNullOrEmpty(newTableName) ? tableName : newTableName;
+            Table recoveredTable = db.getTableNullable(targetTableName);
+            recoveredTableId = recoveredTable == null ? -1L : recoveredTable.getId();
+            shouldSweepSqlCache = recoveredTable == null
+                    || recoveredTable instanceof OlapTable || recoveredTable instanceof View;
+            String canonicalTableName = recoveredTable == null ? targetTableName : recoveredTable.getName();
+            recoveredFullName = new FullTableName(INTERNAL_CATALOG_NAME, db.getFullName(), canonicalTableName);
         } finally {
             db.writeUnlock();
+        }
+        if (shouldSweepSqlCache) {
+            Env.getCurrentEnv().sweepSqlCacheAboutTable(recoveredTableId, recoveredFullName);
         }
     }
 
@@ -806,6 +846,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (!tryLock(false)) {
             throw new DdlException("Failed to acquire catalog lock. Try again");
         }
+        boolean hadRelations = false;
         try {
             // check if db exists
             db = fullNameToDb.get(dbName);
@@ -819,15 +860,24 @@ public class InternalCatalog implements CatalogIf<Database> {
             // db lock
             db.writeLock();
             try {
+                hadRelations = !db.getTables().isEmpty();
                 // 1. rename db
                 db.setNameWithoutLock(newDbName);
 
-                // 2. add to meta. check again
+                // 2. fence both old and new names BEFORE exposing newDbName so concurrent queries
+                // resolving newDbName while journaling waits observe post-rename revisions.
                 fullNameToDb.remove(dbName);
+                Env.getCurrentEnv().getSqlCacheManager()
+                        .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, dbName);
+                Env.getCurrentEnv().getSqlCacheManager()
+                        .invalidateMetadataVersionsAboutDatabase(INTERNAL_CATALOG_NAME, newDbName);
                 fullNameToDb.put(newDbName, db);
 
                 DatabaseInfo dbInfo = new DatabaseInfo(dbName, newDbName, -1L, QuotaType.NONE);
                 Env.getCurrentEnv().getEditLog().logDatabaseRename(dbInfo);
+                if (hadRelations) {
+                    Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutDatabase(INTERNAL_CATALOG_NAME, dbName);
+                }
             } finally {
                 // db lock
                 db.writeUnlock();
@@ -835,6 +885,12 @@ public class InternalCatalog implements CatalogIf<Database> {
         } finally {
             // catalog lock
             unlock();
+        }
+        if (hadRelations) {
+            // Rename does not transition dependent MTMVs to SCHEMA_CHANGE, so only sweep SQL
+            // cache here in a single pass across both names; skip full-cache walks for empty DBs.
+            Env.getCurrentEnv().sweepSqlCacheAboutDatabases(
+                    INTERNAL_CATALOG_NAME, Sets.newHashSet(dbName, newDbName));
         }
 
         LOG.info("rename database[{}] to [{}]", dbName, newDbName);
@@ -3104,8 +3160,9 @@ public class InternalCatalog implements CatalogIf<Database> {
                 for (Column column : baseSchema) {
                     if (column.isAutoInc()) {
                         throw new AnalysisException("auto-inc column can't be created on table with changelog");
-                    } else if (column.getDataType().isVariantType()) {
-                        throw new AnalysisException("variant column can't be created on table with changelog");
+                    } else if (column.getType().isVariantType() && column.getVariantEnableNestedGroup()) {
+                        throw new AnalysisException(
+                                "variant column with nested group can't be created on table with changelog");
                     }
                 }
                 olapTable.setChangelogConfig(changelogConfig);
@@ -4239,11 +4296,15 @@ public class InternalCatalog implements CatalogIf<Database> {
         Env.getCurrentEnv().getRefreshManager().removeFromRefreshMap(getId());
     }
 
-    public void createTableStream(CreateStreamCommand command) throws DdlException {
+    public static void checkTableStreamEnabled() throws DdlException {
         if (!Config.enable_table_stream) {
             throw new DdlException("Table Stream is experimental."
                     + " Please set enable_table_stream=true to enable it.");
         }
+    }
+
+    public void createTableStream(CreateStreamCommand command) throws DdlException {
+        checkTableStreamEnabled();
         CreateStreamInfo createStreamInfo = command.getCreateStreamInfo();
         String dbName = createStreamInfo.getStreamName().getDb();
         String streamName = createStreamInfo.getStreamName().getTbl();

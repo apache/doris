@@ -44,6 +44,7 @@
 #include "storage/adaptive_thread_pool_controller.h"
 #include "storage/compaction/compaction_permit_limiter.h"
 #include "storage/compaction_task_types.h"
+#include "storage/data_dir_info.h"
 #include "storage/delete/calc_delete_bitmap_executor.h"
 #include "storage/olap_common.h"
 #include "storage/options.h"
@@ -55,6 +56,7 @@
 #include "util/countdown_latch.h"
 
 namespace doris {
+class PChangelogWriteColumnMappings;
 
 class DataDir;
 class EngineTask;
@@ -371,8 +373,10 @@ public:
 
     void gc_binlogs(const std::unordered_map<int64_t, int64_t>& gc_tablet_infos);
 
-    void add_async_publish_task(int64_t partition_id, int64_t tablet_id, int64_t publish_version,
-                                int64_t transaction_id, bool is_recover, int64_t commit_tso);
+    void add_async_publish_task(
+            int64_t partition_id, int64_t tablet_id, int64_t publish_version,
+            int64_t transaction_id, bool is_recover, int64_t commit_tso,
+            std::shared_ptr<const PChangelogWriteColumnMappings> column_mappings = nullptr);
     int64_t get_pending_publish_min_version(int64_t tablet_id);
 
     bool add_broken_path(std::string path);
@@ -605,7 +609,9 @@ private:
     std::mutex _cumu_compaction_delay_mtx;
 
     // tablet_id, publish_version, transaction_id, partition_id, commit_tso
-    std::map<int64_t, std::map<int64_t, std::tuple<int64_t, int64_t, int64_t>>>
+    std::map<int64_t,
+             std::map<int64_t, std::tuple<int64_t, int64_t, int64_t,
+                                          std::shared_ptr<const PChangelogWriteColumnMappings>>>>
             _async_publish_tasks;
     // aync publish for discontinuous versions of merge_on_write table
     std::shared_ptr<Thread> _async_publish_thread;

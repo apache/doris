@@ -21,6 +21,9 @@
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <string>
+#include <string_view>
+#include <vector>
 
 #include "CLucene.h" // IWYU pragma: keep
 #include "common/config.h"
@@ -38,6 +41,7 @@
 #include "storage/index/inverted/analysis/text_stream_contract.h"
 #include "storage/index/inverted/analysis/tokenizer/ik/ik_tokenizer_factory.h"
 #include "storage/index/inverted/clucene/lucene_analyzer_bridge.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 using namespace lucene::analysis;
 
@@ -85,8 +89,9 @@ protected:
         segmenter.reset(s);
 
         Lexeme lexeme;
-        while (segmenter.next(lexeme)) {
-            tokenInfos.emplace_back(lexeme.getText(), lexeme.getType());
+        std::string_view text;
+        while (segmenter.next(lexeme, text)) {
+            tokenInfos.emplace_back(std::string(text), lexeme.getType());
         }
     }
 
@@ -137,7 +142,7 @@ TEST_F(IKTokenizerTest, TestDictionaryExceptionHandling) {
     // A named custom IK analyzer defers dictionary loading until its first token stream.
     // That public boundary must report the failure as a Doris analyzer exception.
     const std::string old_dict_path = config::inverted_index_dict_path;
-    config::inverted_index_dict_path = "/non_existent_path";
+    test::set_config(config::inverted_index_dict_path, "/non_existent_path");
     inverted_index::CustomAnalyzerConfig::Builder builder;
     builder.with_tokenizer_config("ik_smart", {});
     auto custom_analyzer = inverted_index::CustomAnalyzer::build_custom_analyzer(builder.build());
@@ -152,7 +157,7 @@ TEST_F(IKTokenizerTest, TestDictionaryExceptionHandling) {
     } catch (const std::exception& e) {
         ADD_FAILURE() << "A non-Doris exception escaped the custom analyzer: " << e.what();
     }
-    config::inverted_index_dict_path = old_dict_path;
+    test::set_config(config::inverted_index_dict_path, old_dict_path);
     EXPECT_TRUE(caught_doris_exception);
 
     // A failed load leaves no dictionary behind.
@@ -393,9 +398,7 @@ TEST_F(IKTokenizerTest, TestLegacyAndCustomArrayIndexWriterResetContracts) {
         _CLLDELETE(index_reader);
     };
 
-    const std::string old_dict_path = config::inverted_index_dict_path;
-    Defer restore_dict_path {[&] { config::inverted_index_dict_path = old_dict_path; }};
-    config::inverted_index_dict_path = "./be/dict";
+    test::set_config(config::inverted_index_dict_path, "./be/dict");
 
     inverted_index::LuceneAnalyzerBridge legacy_analyzer(
             inverted_index::InvertedIndexAnalyzer::create_builtin_analyzer(
@@ -773,6 +776,66 @@ TEST_F(IKTokenizerTest, TestCNQuantifierSegmenter) {
             << "'U+5E74' should be COUNT type";
 }
 
+// lower_case only applies to the words IK hands out: the window lowercases an ASCII capital in
+// place before it segments, so "Hello" comes out as "hello" either way, while the full-width ＡＢＣ
+// stays in the window as it is and only folds to ASCII when its word is handed out, to "ABC" with
+// lower_case false and to "abc" with lower_case true.
+TEST_F(IKTokenizerTest, TestLowerCaseOnlyAppliesToTheWords) {
+    for (const bool smart : {true, false}) {
+        SCOPED_TRACE(smart);
+        IKTokenizer keep_case(ik_config(smart), false);
+        EXPECT_EQ(inverted_index::collect_terms(keep_case, "Hello ＡＢＣ"),
+                  (std::vector<std::string> {"hello", "ABC"}));
+        IKTokenizer lowercase(ik_config(smart), true);
+        EXPECT_EQ(inverted_index::collect_terms(lowercase, "Hello ＡＢＣ"),
+                  (std::vector<std::string> {"hello", "abc"}));
+    }
+}
+
+// A character on the 4096-byte window boundary, at every misalignment, after ASCII words: the
+// window ends before a character it cannot hold whole and refills at a space within its last 100
+// characters, so the next window starts with the cut character and no word is split or lost. é is
+// no word character and only ends the word before it; U+4E2D (a Han character) and 😀 are words
+// of their own.
+TEST_F(IKTokenizerTest, TestCharacterAcrossTheWindowAtEveryOffset) {
+    constexpr std::string_view kFiller = "lorem ipsum dolor sit amet consectetur ";
+    for (const bool smart : {true, false}) {
+        IKTokenizer tokenizer(ik_config(smart), true);
+        for (const std::string_view character : {"é", "中", "😀"}) {
+            for (size_t start = 4096 - 8; start <= 4096 + 4; ++start) {
+                std::string text;
+                while (text.size() < start) {
+                    text += kFiller;
+                }
+                text.resize(start);
+                std::vector<std::string> expected;
+                std::istringstream words(text);
+                for (std::string word; words >> word;) {
+                    expected.push_back(word);
+                }
+                if (character != "é") {
+                    expected.emplace_back(character);
+                }
+                expected.emplace_back("tail");
+                expected.emplace_back("words");
+                text += character;
+                text += " tail words";
+                EXPECT_EQ(inverted_index::collect_terms(tokenizer, text), expected)
+                        << smart << " " << character << " at " << start;
+            }
+        }
+    }
+}
+
+// A value whose last character is cut short throws, even after words IK could segment: the Han
+// characters U+4F60 U+597D and the first two bytes of U+4E2D. The stream reads the next value as
+// if nothing happened.
+TEST_F(IKTokenizerTest, TestUndecodableTailThrows) {
+    IKTokenizer tokenizer(ik_config(true), true);
+    EXPECT_THROW(tokenizer.reset("你好\xE4\xB8"), Exception);
+    EXPECT_EQ(inverted_index::collect_terms(tokenizer, "你好"), std::vector<std::string> {"你好"});
+}
+
 // Test the exception handling capabilities of the IKTokenizer and AnalyzeContext. The value is a
 // string, so a failure comes from bytes IK cannot decode, not from a reader.
 TEST_F(IKTokenizerTest, TestExceptionHandling) {
@@ -798,10 +861,10 @@ TEST_F(IKTokenizerTest, TestExceptionHandling) {
 
     // PART 2: Test AnalyzeContext::fillBuffer exception handling
     {
-        // Create AnalyzeContext
+        // Create AnalyzeContext, with the dictionaries PART 1 loaded
         std::shared_ptr<Configuration> config = std::make_shared<Configuration>();
         Arena arena {};
-        AnalyzeContext context(arena, config);
+        AnalyzeContext context(arena, config, *Dictionary::getSingleton());
 
         // Test case 1: bytes that decode to no character
         inverted_index::TextCursor cut_short;

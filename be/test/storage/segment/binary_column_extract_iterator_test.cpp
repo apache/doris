@@ -39,10 +39,10 @@
 #include "core/data_type_serde/data_type_variant_v2_serde.h"
 #include "core/string_buffer.hpp"
 #include "core/value/jsonb_value.h"
+#include "core/value/variant/variant_assembler.h"
 #include "exec/common/variant_util.h"
 #include "storage/iterators.h"
 #include "storage/segment/variant/sparse_column_merge_iterator.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -74,7 +74,8 @@ public:
 
     Status next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) override {
         ++_counters->next_batch;
-        const size_t rows = std::min(*n, _source->size() - _ordinal);
+        // size_t and ordinal_t are distinct 64-bit integer types on macOS.
+        const size_t rows = std::min<size_t>(*n, _source->size() - _ordinal);
         if (_ordinal == 0 && rows == _source->size()) {
             // Preserve deliberately invalid offsets in corruption tests.
             dst = std::move(_source);

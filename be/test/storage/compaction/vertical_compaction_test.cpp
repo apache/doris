@@ -78,6 +78,8 @@
 #include "storage/tablet/tablet_meta.h"
 #include "storage/tablet/tablet_schema.h"
 #include "storage/utils.h"
+#include "testutil/test_config.h"
+#include "util/debug_points.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
 
@@ -90,7 +92,6 @@ static StorageEngine* engine_ref = nullptr;
 class VerticalCompactionTest : public ::testing::Test {
 protected:
     void SetUp() override {
-        config::vertical_compaction_max_row_source_memory_mb = 1;
         char buffer[MAX_PATH_LEN];
         EXPECT_NE(getcwd(buffer, MAX_PATH_LEN), nullptr);
         absolute_dir = std::string(buffer) + kTestDir;
@@ -212,11 +213,8 @@ protected:
                                                      const SegmentsOverlapPB& overlap,
                                                      uint32_t max_rows_per_segment,
                                                      Version version) {
-        static int64_t inc_id = 1000;
         RowsetWriterContext rowset_writer_context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        rowset_writer_context.rowset_id = rowset_id;
+        rowset_writer_context.rowset_id = engine_ref->next_rowset_id();
         rowset_writer_context.rowset_type = BETA_ROWSET;
         rowset_writer_context.rowset_state = VISIBLE;
         rowset_writer_context.tablet_schema = tablet_schema;
@@ -224,7 +222,6 @@ protected:
         rowset_writer_context.version = version;
         rowset_writer_context.segments_overlap = overlap;
         rowset_writer_context.max_rows_per_segment = max_rows_per_segment;
-        inc_id++;
         return rowset_writer_context;
     }
 
@@ -396,6 +393,10 @@ private:
     DataDir* _data_dir = nullptr;
 };
 
+DORIS_TEST_SUITE_CONFIG(VerticalCompactionTest) {
+    config::vertical_compaction_max_row_source_memory_mb = 1;
+}
+
 TEST_F(VerticalCompactionTest, TestNonZeroSegmentIdAllocation) {
     auto tablet_schema = create_schema();
     auto writer_context =
@@ -518,7 +519,7 @@ TEST_F(VerticalCompactionTest, TestRowSourcesBuffer) {
 // of silently growing the in-memory buffer beyond the limit.
 TEST_F(VerticalCompactionTest, TestRowSourcesBufferSpillThreshold) {
     // 1 MB limit (set in SetUp as well, but make it explicit here).
-    config::vertical_compaction_max_row_source_memory_mb = 1;
+    test::set_config(config::vertical_compaction_max_row_source_memory_mb, 1);
     const size_t mem_limit_bytes =
             static_cast<size_t>(config::vertical_compaction_max_row_source_memory_mb) * 1024 * 1024;
 
@@ -577,6 +578,66 @@ TEST_F(VerticalCompactionTest, TestRowSourcesBufferSpillThreshold) {
     for (uint16_t source = 0; source < 8; ++source) {
         EXPECT_TRUE(buffer.is_source_exhausted(source));
     }
+}
+
+// Regression test for RowSourcesBuffer::_serialize / _deserialize looped I/O.
+// Uses non-aligned odd single-syscall byte limits to verify multi-iteration
+// write/read loops handle short I/O and split UInt16 boundaries cleanly.
+TEST_F(VerticalCompactionTest, TestRowSourcesBufferLoopIO) {
+    test::set_config(config::enable_debug_points, true);
+    test::set_config(config::vertical_compaction_max_row_source_memory_mb, 1);
+    Defer defer([&]() {
+        DebugPoints::instance()->remove("RowSourcesBuffer._serialize.max_io_bytes");
+        DebugPoints::instance()->remove("RowSourcesBuffer._deserialize.max_io_bytes");
+    });
+    // Intentionally use odd, distinct chunk sizes (not multiples of sizeof(UInt16))
+    // to exercise partial UInt16 writes/reads across syscall boundaries.
+    // Set execute_limit > 0 so DebugPoint tracks execute_num.
+    auto ser_dp = std::make_shared<DebugPoint>();
+    ser_dp->execute_limit = 1000;
+    ser_dp->params["value"] = "4099";
+    auto deser_dp = std::make_shared<DebugPoint>();
+    deser_dp->execute_limit = 1000;
+    deser_dp->params["value"] = "3001";
+    DebugPoints::instance()->add("RowSourcesBuffer._serialize.max_io_bytes", ser_dp);
+    DebugPoints::instance()->add("RowSourcesBuffer._deserialize.max_io_bytes", deser_dp);
+
+    RowSourcesBuffer buffer(201, absolute_dir, ReaderType::READER_CUMULATIVE_COMPACTION);
+
+    constexpr size_t kBatchSize = 4096;
+    constexpr size_t kTotalBatches = 200; // 819,200 rows (~1.6 MB) -> multiple spills & flush
+    size_t expected_total = 0;
+    for (size_t b = 0; b < kTotalBatches; ++b) {
+        std::vector<RowSource> batch;
+        batch.reserve(kBatchSize);
+        for (size_t i = 0; i < kBatchSize; ++i) {
+            size_t idx = b * kBatchSize + i;
+            auto src = static_cast<uint16_t>((idx * 7 + 3) % 1024);
+            bool agg = (idx % 3) == 0;
+            batch.emplace_back(src, agg);
+        }
+        ASSERT_TRUE(buffer.append(batch).ok());
+        expected_total += kBatchSize;
+    }
+
+    ASSERT_EQ(buffer.total_size(), expected_total);
+    ASSERT_TRUE(buffer.flush().ok());
+    ASSERT_TRUE(buffer.seek_to_begin().ok());
+
+    size_t read_back = 0;
+    while (buffer.has_remaining().ok()) {
+        RowSource cur = buffer.current();
+        auto expected_src = static_cast<uint16_t>((read_back * 7 + 3) % 1024);
+        bool expected_agg = (read_back % 3) == 0;
+        ASSERT_EQ(cur.get_source_num(), expected_src) << "mismatch at row " << read_back;
+        ASSERT_EQ(cur.agg_flag(), expected_agg) << "agg mismatch at row " << read_back;
+        buffer.advance(1);
+        ++read_back;
+    }
+    EXPECT_EQ(read_back, expected_total);
+
+    EXPECT_GE(ser_dp->execute_num.load(), 2);
+    EXPECT_GE(deser_dp->execute_num.load(), 2);
 }
 
 TEST_F(VerticalCompactionTest, TestDupKeyVerticalMerge) {
@@ -646,8 +707,7 @@ TEST_F(VerticalCompactionTest, TestDupKeyVerticalMerge) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     LOG(INFO) << "create rowset reader in test";
@@ -788,8 +848,7 @@ TEST_F(VerticalCompactionTest, MergeHonorsKeyRanges) {
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         RowsetReaderSharedPtr output_reader;
         create_and_init_rowset_reader(output_rowset.get(), reader_context, &output_reader);
@@ -909,8 +968,7 @@ TEST_F(VerticalCompactionTest, TestDupWithoutKeyVerticalMerge) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     LOG(INFO) << "create rowset reader in test";
@@ -1020,8 +1078,7 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMerge) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     LOG(INFO) << "create rowset reader in test";
@@ -1064,14 +1121,8 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyNonOverlappingSegmentContextRetentio
     constexpr int64_t total_segments = num_input_rowsets * num_segments_per_rowset;
     constexpr int64_t total_rows = total_segments * rows_per_segment;
 
-    auto old_compaction_batch_size = config::compaction_batch_size;
-    auto old_sparse_threshold = config::sparse_column_compaction_threshold_percent;
-    Defer restore_config {[&] {
-        config::compaction_batch_size = old_compaction_batch_size;
-        config::sparse_column_compaction_threshold_percent = old_sparse_threshold;
-    }};
-    config::compaction_batch_size = 32;
-    config::sparse_column_compaction_threshold_percent = 0;
+    test::set_config(config::compaction_batch_size, 32);
+    test::set_config(config::sparse_column_compaction_threshold_percent, 0);
 
     std::vector<std::vector<std::vector<std::tuple<int64_t, int64_t>>>> input_data;
     for (uint32_t rowset_id = 0; rowset_id < num_input_rowsets; ++rowset_id) {
@@ -1100,7 +1151,7 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyNonOverlappingSegmentContextRetentio
 
     TabletSharedPtr tablet = create_tablet(*tablet_schema, false);
     auto run_case = [&](double sparse_threshold) {
-        config::sparse_column_compaction_threshold_percent = sparse_threshold;
+        test::set_config(config::sparse_column_compaction_threshold_percent, sparse_threshold);
         tablet->compaction_density.store(1.0);
 
         std::vector<RowsetReaderSharedPtr> input_rs_readers;
@@ -1147,14 +1198,8 @@ TEST_F(VerticalCompactionTest, TestUniqueKeySegmentContextMemoryAmplification) {
     constexpr uint32_t batch_size = 32;
     constexpr uint32_t payload_size = 8 * 1024;
 
-    auto old_compaction_batch_size = config::compaction_batch_size;
-    auto old_sparse_threshold = config::sparse_column_compaction_threshold_percent;
-    Defer restore_config {[&] {
-        config::compaction_batch_size = old_compaction_batch_size;
-        config::sparse_column_compaction_threshold_percent = old_sparse_threshold;
-    }};
-    config::compaction_batch_size = batch_size;
-    config::sparse_column_compaction_threshold_percent = 0;
+    test::set_config(config::compaction_batch_size, batch_size);
+    test::set_config(config::sparse_column_compaction_threshold_percent, 0);
 
     TabletSchemaSPtr tablet_schema = std::make_shared<TabletSchema>();
     TabletSchemaPB tablet_schema_pb;
@@ -1285,8 +1330,7 @@ TEST_F(VerticalCompactionTest, TestUniqueKeySegmentContextMemoryAmplification) {
         reader_context.read_schema = read_schema;
         EXPECT_TRUE(read_schema
                             ->init_from_tablet_schema(*tablet_schema,
-                                                      /*merge_by_sequence_mapping=*/false,
-                                                      /*map_changelog_columns=*/false)
+                                                      /*merge_by_sequence_mapping=*/false)
                             .ok());
         RowsetReaderSharedPtr output_rs_reader;
         create_and_init_rowset_reader(output_rowset.get(), reader_context, &output_rs_reader);
@@ -1408,8 +1452,7 @@ TEST_F(VerticalCompactionTest, TestDupKeyVerticalMergeWithDelete) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     LOG(INFO) << "create rowset reader in test";
@@ -1514,8 +1557,7 @@ TEST_F(VerticalCompactionTest, TestDupWithoutKeyVerticalMergeWithDelete) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     LOG(INFO) << "create rowset reader in test";
@@ -1609,8 +1651,7 @@ TEST_F(VerticalCompactionTest, TestAggKeyVerticalMerge) {
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     LOG(INFO) << "create rowset reader in test";
@@ -1651,14 +1692,8 @@ TEST_F(VerticalCompactionTest, TestAggKeyVerticalMerge) {
 
 // Test sparse compaction when a value group starts with a reserve-only column.
 TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColumn) {
-    const auto original_threshold = config::sparse_column_compaction_threshold_percent;
-    const auto original_columns_per_group = config::vertical_compaction_num_columns_per_group;
-    Defer restore_config {[original_threshold, original_columns_per_group]() {
-        config::sparse_column_compaction_threshold_percent = original_threshold;
-        config::vertical_compaction_num_columns_per_group = original_columns_per_group;
-    }};
-    config::sparse_column_compaction_threshold_percent = 1.0;
-    config::vertical_compaction_num_columns_per_group = 2;
+    test::set_config(config::sparse_column_compaction_threshold_percent, 1.0);
+    test::set_config(config::vertical_compaction_num_columns_per_group, 2);
 
     auto num_input_rowset = 2;
     auto num_segments = 1;
@@ -1721,10 +1756,7 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
     std::vector<RowsetSharedPtr> input_rowsets;
     for (auto i = 0; i < num_input_rowset; i++) {
         RowsetWriterContext rowset_writer_context;
-        static int64_t inc_id = 2000;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id++);
-        rowset_writer_context.rowset_id = rowset_id;
+        rowset_writer_context.rowset_id = engine_ref->next_rowset_id();
         rowset_writer_context.tablet_id = 12345;
         rowset_writer_context.tablet_schema_hash = 1111;
         rowset_writer_context.partition_id = 10;
@@ -1808,8 +1840,7 @@ TEST_F(VerticalCompactionTest, TestUniqueKeyVerticalMergeWithNullableSparseColum
     reader_context.read_schema = read_schema;
     EXPECT_TRUE(read_schema
                         ->init_from_tablet_schema(*tablet_schema,
-                                                  /*merge_by_sequence_mapping=*/false,
-                                                  /*map_changelog_columns=*/false)
+                                                  /*merge_by_sequence_mapping=*/false)
                         .ok());
     RowsetReaderSharedPtr output_rs_reader;
     create_and_init_rowset_reader(out_rowset.get(), reader_context, &output_rs_reader);

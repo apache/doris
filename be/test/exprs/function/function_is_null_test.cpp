@@ -24,6 +24,7 @@
 #include "storage/index/inverted/clucene/clucene_index_reader.h"
 #include "storage/rowset/rowset_factory.h"
 #include "storage/storage_engine.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 namespace doris {
 
@@ -35,6 +36,9 @@ constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
 static int64_t inc_id = 0;
 
 class FunctionIsNullTest : public ::testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         // absolute dir
@@ -52,7 +56,7 @@ protected:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // storage engine
         doris::EngineOptions options;
@@ -118,9 +122,7 @@ protected:
 
     RowsetWriterContext rowset_writer_context() {
         RowsetWriterContext context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        context.rowset_id = rowset_id;
+        context.rowset_id = _engine_ref->next_rowset_id();
         context.rowset_type = BETA_ROWSET;
         context.data_dir = _data_dir.get();
         context.rowset_state = VISIBLE;

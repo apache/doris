@@ -38,13 +38,6 @@ suite("test_iceberg_write_sorted_order", "p0,external") {
             )
         """
 
-        // Lower the target file size so each pipeline block (~90 KB) exceeds the
-        // threshold, forcing _flush_to_file() → reset() on every write() call.
-        // With 10 000 rows this produces 2+ flushes from write() — the minimum
-        // needed to hit the stale-cursor crash on the second cycle.
-        sql """ SET iceberg_write_target_file_size_bytes = 51200 """
-
-        // 10 000 rows via the built-in numbers() generator — no external data needed.
         sql """
             INSERT INTO test_iceberg_sorted_write
             SELECT number,
@@ -53,19 +46,17 @@ suite("test_iceberg_write_sorted_order", "p0,external") {
             FROM numbers("number" = "10000")
         """
 
-        // Verify via Iceberg $files metadata table:
-        // - multiple files were created (proves multiple flush cycles happened)
-        // - total committed row count matches what was inserted
-        def files = sql """ SELECT count(*), sum(record_count)
+        def files = sql """ SELECT count(*), sum(record_count), min(record_count)
                             FROM test_iceberg_sorted_write\$files """
         def file_count  = files[0][0].toLong()
         def total_rows  = files[0][1].toLong()
+        def min_rows    = files[0][2].toLong()
 
         assertTrue(file_count > 1L,  "Expected multiple files from multi-flush write, got ${file_count}")
         assertEquals(10000L, total_rows)
+        assertTrue(min_rows > 0L, "Expected every sorted data file to contain rows")
 
         sql """ DROP TABLE IF EXISTS test_iceberg_sorted_write """
-        sql """ SET iceberg_write_target_file_size_bytes = 0 """
     }
 
     String enabled = context.config.otherConfigs.get("enableHiveTest")
@@ -73,6 +64,13 @@ suite("test_iceberg_write_sorted_order", "p0,external") {
         logger.info("disable Hive test.")
         return
     }
+
+    // Send two full blocks to the same writer so each crosses the flush threshold.
+    // A short tail arriving first could otherwise share a single flush with the larger block.
+    sql """ SET batch_size = 5000 """
+    sql """ SET parallel_pipeline_task_num = 1 """
+    sql """ SET enable_local_exchange = false """
+    sql """ SET iceberg_write_target_file_size_bytes = 51200 """
 
     for (String hivePrefix : ["hive2", "hive3"]) {
         setHivePrefix(hivePrefix)

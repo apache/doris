@@ -19,6 +19,10 @@
 1	0.3541
 2	0.562
 
+-- !snii_config_explicit_norms_score --
+1	0.311
+2	0.5235
+
 -- !snii_mixed_match --
 1
 2

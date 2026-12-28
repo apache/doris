@@ -73,7 +73,7 @@ suite("sync_insert", "nonConcurrent") {
         def meta = null
         httpTest {
             endpoint "${be.ip}:${be.httpPort}"
-            uri "/api/meta/header/${tabletId}"
+            opsUri "/api/meta/header/${tabletId}"
             op "get"
             check { code, body ->
                 if ((code as int) == 200) {

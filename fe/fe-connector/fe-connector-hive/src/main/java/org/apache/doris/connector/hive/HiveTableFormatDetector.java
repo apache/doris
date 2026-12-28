@@ -28,10 +28,7 @@ import java.util.Set;
 /**
  * Detects the actual table format of a table registered in HMS.
  *
- * <p>HMS can store Hive, Hudi, and Iceberg tables under the same metastore.
- * This class mirrors the detection logic from fe-core's
- * {@code HMSExternalTable.supportedIcebergTable/supportedHoodieTable/supportedHiveTable}
- * using only SPI types.</p>
+ * HMS markers take precedence over the underlying file format.
  */
 public final class HiveTableFormatDetector {
 
@@ -48,6 +45,7 @@ public final class HiveTableFormatDetector {
         Set<String> hiveFormats = new HashSet<>();
         hiveFormats.add("org.apache.hadoop.hive.ql.io.parquet.MapredParquetInputFormat");
         hiveFormats.add("org.apache.hadoop.hive.ql.io.orc.OrcInputFormat");
+        hiveFormats.add("org.apache.hadoop.hive.ql.io.avro.AvroContainerInputFormat");
         hiveFormats.add("org.apache.hadoop.mapred.TextInputFormat");
         // Some Hudi tables use HoodieParquetInputFormatBase as input format
         // but cannot be treated as Hudi — read parquet files directly as Hive.
@@ -78,9 +76,10 @@ public final class HiveTableFormatDetector {
     /**
      * Detect the table format from HMS table metadata.
      *
-     * <p>Detection order (matches fe-core):
+     * <p>Detection order:
      * <ol>
      *   <li>Iceberg: parameters contain {@code table_type=ICEBERG}</li>
+     *   <li>Paimon: table type, storage handler or Paimon input format</li>
      *   <li>Hudi: input format in SUPPORTED_HUDI_INPUT_FORMATS or
      *       {@code flink.connector=hudi}</li>
      *   <li>Hive: input format in SUPPORTED_HIVE_INPUT_FORMATS</li>
@@ -98,8 +97,15 @@ public final class HiveTableFormatDetector {
             return HiveTableType.ICEBERG;
         }
 
-        // 2. Hudi detection
+        // The SDK sets table_type. Tables created with Hive STORED BY can lack that marker.
         String inputFormat = tableInfo.getInputFormat();
+        if ((params != null && ("PAIMON".equalsIgnoreCase(params.get(TABLE_TYPE_PARAM))
+                || "org.apache.paimon.hive.PaimonStorageHandler".equals(params.get("storage_handler"))))
+                || "org.apache.paimon.hive.mapred.PaimonInputFormat".equals(inputFormat)) {
+            return HiveTableType.PAIMON;
+        }
+
+        // Hudi detection
         if (params != null && "hudi".equalsIgnoreCase(params.get(FLINK_CONNECTOR_PARAM))) {
             return HiveTableType.HUDI;
         }
@@ -107,7 +113,7 @@ public final class HiveTableFormatDetector {
             return HiveTableType.HUDI;
         }
 
-        // 3. Hive detection
+        // Hive detection
         if (inputFormat != null && SUPPORTED_HIVE_INPUT_FORMATS.contains(inputFormat)) {
             return HiveTableType.HIVE;
         }

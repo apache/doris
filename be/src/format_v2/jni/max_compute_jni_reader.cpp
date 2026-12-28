@@ -19,6 +19,7 @@
 
 #include "core/block/block.h"
 #include "exprs/vexpr_context.h"
+#include "format_v2/column_mapper.h"
 
 namespace doris::format::max_compute {
 

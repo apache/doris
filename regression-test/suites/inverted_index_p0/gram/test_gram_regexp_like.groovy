@@ -33,47 +33,30 @@ import org.apache.doris.regression.action.ProfileAction
 //      in the two modes directly.
 suite("test_gram_regexp_like", "p0") {
     def tbl = "t_gram_regexp_like"
-    // Policy names are globally unique: tokenizers and analyzers share one namespace, so the two
-    // names must differ
-    def sparseTok = "gram_rl_sparse_tok"
-    def sparseAna = "gram_rl_sparse"
-    def denseLcTok = "gram_rl_dense_lc_tok"
-    def denseLcAna = "gram_rl_dense_lc"
-
-    // An analyzer reaches BE asynchronously over the heartbeat, so before creating the table we
-    // must confirm BE has loaded it, otherwise the write side gets no gram scheme
-    def waitAnalyzerInstalled = { String name ->
-        def deadline = System.currentTimeMillis() + 180_000
-        Exception lastNotFound = null
-        while (System.currentTimeMillis() < deadline) {
-            try {
-                sql """SELECT TOKENIZE('probe', '\"analyzer\"=\"${name}\"')"""
-                return
-            } catch (Exception e) {
-                if (!e.message.contains("Policy not found")) {
-                    throw e;
-                }
-                lastNotFound = e
-                sleep(1000)
-            }
-        }
-        throw new IllegalStateException("analyzer ${name} was not installed on BE", lastNotFound);
-    }
+    def runId = UUID.randomUUID().toString().replace("-", "")
+    def sparseTok = "gram_rl_sparse_tok_${runId}"
+    def sparseAna = "gram_rl_sparse_${runId}"
+    def denseLcTok = "gram_rl_dense_lc_tok_${runId}"
+    def denseLcAna = "gram_rl_dense_lc_${runId}"
 
     // Turn the groovy-side "raw regex/LIKE text" into the contents of a SQL string literal:
     // Doris, like MySQL, eats one more layer of backslashes inside a string literal, so \. has to
     // be written as \\.
     def sqlEsc = { String s -> s.replace('\\', '\\\\').replace("'", "\\'") }
 
-    sql "DROP TABLE IF EXISTS ${tbl}"
-    try_sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${sparseAna}"
-    try_sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${denseLcAna}"
-    try_sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${sparseTok}"
-    try_sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${denseLcTok}"
+    def cleanup = {
+        sql "DROP TABLE IF EXISTS ${tbl}"
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${sparseAna}"
+        sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${denseLcAna}"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${sparseTok}"
+        sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${denseLcTok}"
+    }
+    onFail { cleanup() }
 
+    sql "DROP TABLE IF EXISTS ${tbl}"
     // Sparse gram: density=0.25, min_gram..max_gram = 3..16
     sql """
-        CREATE INVERTED INDEX TOKENIZER IF NOT EXISTS ${sparseTok}
+        CREATE INVERTED INDEX TOKENIZER ${sparseTok}
         PROPERTIES (
             "type" = "ngram",
             "mode" = "sparse",
@@ -84,13 +67,13 @@ suite("test_gram_regexp_like", "p0") {
     """
     // A gram-family analyzer must be a "bare tokenizer" and may carry no token_filter (FE checks)
     sql """
-        CREATE INVERTED INDEX ANALYZER IF NOT EXISTS ${sparseAna}
+        CREATE INVERTED INDEX ANALYZER ${sparseAna}
         PROPERTIES ("tokenizer" = "${sparseTok}")
     """
     // Dense gram + lower_case: covers case-insensitive candidate recall
     // ('code = unavailable' vs 'CODE = UNAVAILABLE')
     sql """
-        CREATE INVERTED INDEX TOKENIZER IF NOT EXISTS ${denseLcTok}
+        CREATE INVERTED INDEX TOKENIZER ${denseLcTok}
         PROPERTIES (
             "type" = "ngram",
             "mode" = "dense",
@@ -99,11 +82,11 @@ suite("test_gram_regexp_like", "p0") {
         )
     """
     sql """
-        CREATE INVERTED INDEX ANALYZER IF NOT EXISTS ${denseLcAna}
+        CREATE INVERTED INDEX ANALYZER ${denseLcAna}
         PROPERTIES ("tokenizer" = "${denseLcTok}")
     """
-    waitAnalyzerInstalled(sparseAna)
-    waitAnalyzerInstalled(denseLcAna)
+    waitAnalyzerReady(sparseAna)
+    waitAnalyzerReady(denseLcAna)
 
     // Three INVERTED indexes on the same column: sparse gram / dense gram (lower_case) / english
     // tokenized index. The first two verify that "whichever gram index the optimizer picks, the
@@ -372,12 +355,5 @@ suite("test_gram_regexp_like", "p0") {
     runParityCheck("after_delete")
 
     sql "SET enable_inverted_index_query=true"
-    // The policies live cluster-wide and the cluster is shared, so a suite that leaves
-    // its own behind eats into the instance-wide policy limit for everyone else.
-    sql "DROP TABLE IF EXISTS ${tbl}"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${sparseAna}"
-    sql "DROP INVERTED INDEX ANALYZER IF EXISTS ${denseLcAna}"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${sparseTok}"
-    sql "DROP INVERTED INDEX TOKENIZER IF EXISTS ${denseLcTok}"
-
+    cleanup()
 }

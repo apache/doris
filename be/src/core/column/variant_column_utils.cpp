@@ -17,10 +17,16 @@
 
 #include "core/column/variant_column_utils.h"
 
+#include "common/exception.h"
 #include "core/column/column_string.h"
 #include "util/jsonb_document.h"
 
 namespace doris {
+
+void throw_incompatible_variant_layout() {
+    throw Exception(ErrorCode::INTERNAL_ERROR,
+                    "Cannot append columns of different physical types into a Variant V2 column");
+}
 
 size_t find_variant_sparse_path_lower_bound(StringRef path, const ColumnString& sparse_paths,
                                             size_t start, size_t end) {

@@ -28,12 +28,15 @@
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_number.h"
 #include "exec/exchange/vdata_stream_mgr.h"
+#include "exec/exchange/vdata_stream_recvr.h"
+#include "exec/operator/exchange_sink_operator.h"
 #include "exec/operator/exchange_source_operator.h"
 #include "exec/operator/hashjoin_build_sink.h"
 #include "exec/operator/hashjoin_probe_operator.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/pipeline/dummy_task_queue.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "exec/runtime_filter/runtime_filter_definitions.h"
 #include "exprs/bloom_filter_func.h"
@@ -45,6 +48,27 @@
 #include "runtime/workload_management/resource_context.h"
 
 namespace doris {
+
+TEST(BasicSharedStateTest, NotifyOnlySelectedEndpoint) {
+    BasicSharedState state;
+    state.create_source_dependencies(2, 1, 0, "source");
+    auto* sink = state.create_sink_dependency(2, 0, "sink");
+    ASSERT_FALSE(state.source_deps[1]->ready());
+    ASSERT_TRUE(sink->ready());
+    sink->block();
+
+    state.set_ready_to_read(1);
+    EXPECT_FALSE(state.source_deps[0]->ready());
+    EXPECT_TRUE(state.source_deps[1]->ready());
+    EXPECT_FALSE(sink->ready());
+
+    state.set_ready_to_write();
+    EXPECT_TRUE(sink->ready());
+    EXPECT_FALSE(state.source_deps[0]->ready());
+
+    state.set_ready_to_read();
+    EXPECT_TRUE(state.source_deps[0]->ready());
+}
 
 static void empty_function(RuntimeState*, Status*) {}
 
@@ -313,7 +337,8 @@ TEST_F(PipelineTest, HAPPY_PATH) {
             downstream_runtime_state.get(), memory_used_counter, dest0, 1, 1,
             downstream_pipeline_profile.get(), false, block_mem_usage - 1);
     std::vector<TScanRangeParams> scan_ranges;
-    EXPECT_EQ(_pipeline_tasks[cur_pipe->id()].back()->prepare(scan_ranges, 0, tsink), Status::OK());
+    const auto& task = _pipeline_tasks[cur_pipe->id()].back();
+    ASSERT_EQ(task->prepare(scan_ranges, 0, tsink), Status::OK());
 
     auto& local_state = _runtime_states.back()
                                 .front()
@@ -323,6 +348,12 @@ TEST_F(PipelineTest, HAPPY_PATH) {
             _runtime_states.back().front()->get_sink_local_state()->cast<ExchangeSinkLocalState>();
     EXPECT_EQ(sink_local_state.channels.size(), 1);
     EXPECT_EQ(sink_local_state._only_local_exchange, true);
+    // The task must retain the receiver's backpressure dependency before execute().
+    EXPECT_FALSE(task->_opened);
+    const auto write_dependencies = task->_write_dependencies;
+    ASSERT_EQ(write_dependencies.size(), 1);
+    ASSERT_EQ(write_dependencies.front(), downstream_recvr->get_local_channel_dependency(0));
+    EXPECT_TRUE(write_dependencies.front()->ready());
 
     EXPECT_EQ(local_state.stream_recvr->sender_queues().size(), 1);
 
@@ -344,7 +375,8 @@ TEST_F(PipelineTest, HAPPY_PATH) {
                           _pipeline_tasks[cur_pipe->id()].back()->_eos || eos,
                   false);
     }
-    EXPECT_EQ(sink_local_state.channels[0]->_local_recvr != nullptr, true);
+    EXPECT_EQ(sink_local_state.channels[0]->_local_recvr, downstream_recvr);
+    EXPECT_EQ(task->_write_dependencies, write_dependencies);
     EXPECT_EQ(std::all_of(read_deps.cbegin(), read_deps.cend(),
                           [](const auto& dep) { return dep->ready(); }),
               false);
@@ -387,7 +419,6 @@ TEST_F(PipelineTest, HAPPY_PATH) {
     EXPECT_EQ(std::all_of(read_deps.cbegin(), read_deps.cend(),
                           [](const auto& dep) { return dep->ready(); }),
               true);
-    auto write_dependencies = sink_local_state.dependencies();
     // Write dependency is blocked because each data queue is limited by block_mem_usage.
     EXPECT_EQ(std::all_of(write_dependencies.cbegin(), write_dependencies.cend(),
                           [](const auto& dep) { return dep->ready(); }),
@@ -1033,7 +1064,7 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
                 EXPECT_EQ(_pipeline_tasks[_pipelines[i]->id()][j]->_wait_to_start(), true);
             }
         }
-        EXPECT_EQ(_query_ctx->get_execution_dependency()->_blocked_task.size(),
+        EXPECT_EQ(_query_ctx->get_execution_dependency()->_callbacks.size(),
                   _pipelines.size() * parallelism);
         _query_ctx->get_execution_dependency()->set_ready();
         for (size_t i = 0; i < _pipelines.size(); i++) {
@@ -1092,7 +1123,7 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
                 EXPECT_EQ(local_state.stream_recvr->_sender_queues[0]->_source_dependency->ready(),
                           false);
                 EXPECT_EQ(local_state.stream_recvr->_sender_queues[0]
-                                  ->_source_dependency->_blocked_task.size(),
+                                  ->_source_dependency->_callbacks.size(),
                           i == 1 ? 1 : 0);
                 local_state.stream_recvr->_sender_queues[0]->add_block(&block, true);
             }
@@ -1144,6 +1175,17 @@ TEST_F(PipelineTest, PLAN_HASH_JOIN) {
                               ->_runtime_filter_type,
                       RuntimeFilterType::IN_OR_BLOOM_FILTER);
             EXPECT_EQ(_pipeline_tasks[1][j]->_is_pending_finish(), false);
+            sink_local_state._finish_dependency->add();
+        }
+        // Notify the build after EOS while its RF size sync is still pending.
+        _pipelines[1]->make_all_runnable(_pipelines[0]->id());
+        for (int j = 0; j < parallelism; j++) {
+            auto& sink_local_state = _runtime_states[1][j]
+                                             ->get_sink_local_state()
+                                             ->cast<HashJoinBuildSinkLocalState>();
+            EXPECT_FALSE(_pipeline_tasks[1][j]->_wake_up_early.load());
+            EXPECT_FALSE(sink_local_state._finish_dependency->ready());
+            sink_local_state._finish_dependency->sub();
             auto wrapper =
                     sink_local_state._runtime_filter_producer_helper->_producers[0]->_wrapper;
             EXPECT_EQ(_pipeline_tasks[1][j]->close(Status::OK()), Status::OK());

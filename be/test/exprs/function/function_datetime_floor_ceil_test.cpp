@@ -35,6 +35,7 @@
 #include "exprs/function_context.h"
 #include "testutil/datetime_ut_util.h"
 #include "testutil/function_utils.h"
+#include "testutil/mock/mock_runtime_state.h"
 
 namespace doris {
 

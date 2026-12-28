@@ -226,6 +226,27 @@ class AdbcQueryBuilderTest {
     }
 
     @Test
+    void onlyOrderCompatibleDialectsPushUuidRangesAndLimit() {
+        ConnectorType uuid = ConnectorType.of("UUID");
+        for (AdbcDialect dialect : List.of(ANSI, new DorisDialect())) {
+            for (ConnectorComparison.Operator op : List.of(ConnectorComparison.Operator.LT,
+                    ConnectorComparison.Operator.LE, ConnectorComparison.Operator.GT, ConnectorComparison.Operator.GE,
+                    ConnectorComparison.Operator.EQ, ConnectorComparison.Operator.NE)) {
+                ConnectorComparison predicate = new ConnectorComparison(op,
+                        new ConnectorColumnRef("u", uuid), new ConnectorColumnRef("v", uuid));
+                ConnectorAnd filters = new ConnectorAnd(List.of(predicate,
+                        new ConnectorComparison(ConnectorComparison.Operator.EQ, col("id"), num(1))));
+                String sql = AdbcQueryBuilder.build(dialect, T1, columns("id"), Optional.of(filters), 1).getSql();
+                boolean pushed = dialect instanceof DorisDialect || op == ConnectorComparison.Operator.EQ
+                        || op == ConnectorComparison.Operator.NE;
+                Assertions.assertTrue(sql.contains(" WHERE "), sql);
+                Assertions.assertEquals(pushed, sql.contains(dialect.quoteIdentifier("u")), sql);
+                Assertions.assertEquals(pushed, sql.contains(" LIMIT "), sql);
+            }
+        }
+    }
+
+    @Test
     void emitsNoLimitClauseWhenThereIsNoLimit() {
         Assertions.assertFalse(sql(columns("a"), null, -1).contains("LIMIT"));
         Assertions.assertFalse(sql(columns("a"), null, 0).contains("LIMIT"));

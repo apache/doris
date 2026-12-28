@@ -46,6 +46,7 @@
 #include "runtime/workload_group/workload_group_metrics.h"
 #include "runtime/workload_management/io_throttle.h"
 #include "storage/adaptive_thread_pool_controller.h"
+#include "storage/data_dir_info.h"
 #include "storage/storage_engine.h"
 #include "util/mem_info.h"
 #include "util/parse_util.h"

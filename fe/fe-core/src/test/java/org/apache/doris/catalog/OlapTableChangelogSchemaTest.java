@@ -18,12 +18,18 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.binlog.BinlogTestUtils;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TStorageType;
+import org.apache.doris.thrift.TVariantSerializeType;
+import org.apache.doris.transaction.ChangelogWriteMapping;
 
 import com.google.common.collect.Lists;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.stream.Collectors;
 
@@ -59,6 +65,33 @@ public class OlapTableChangelogSchemaTest {
             table.setChangelogIndexMeta(changelogIndexMeta, "changelog");
         }
         return table;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"false, false", "false, true", "true, false", "true, true"})
+    public void testChangelogWriteMappingUsesCreationTimeIdentities(boolean lightSchemaChange, boolean historical) {
+        OlapTable table = newTestTable(BinlogTestUtils.newTestChangelogConfig(true, historical));
+        table.setEnableLightSchemaChange(lightSchemaChange);
+        table.initSchemaColumnUniqueId();
+        Assertions.assertEquals(lightSchemaChange, table.getEnableLightSchemaChange());
+        List<Column> source = table.getBaseSchema(true);
+        List<Column> target = table.getChangelogIndexMeta().getSchema(true);
+        for (List<Column> columns : List.of(source, target)) {
+            Assertions.assertTrue(columns.stream().allMatch(column -> column.getUniqueId() >= 0));
+            Assertions.assertEquals(columns.size(), columns.stream().map(Column::getUniqueId).distinct().count());
+        }
+        ChangelogWriteMapping mapping = ChangelogWriteMapping.fromColumns(source, target, historical);
+        Assertions.assertEquals(2, mapping.toThrift().getEntriesSize());
+        Assertions.assertEquals(historical, mapping.toThrift().getEntries().get(1).isSetBeforeColumnUniqueId());
+        OlapTable restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(table), OlapTable.class);
+        Assertions.assertEquals(lightSchemaChange, restored.getEnableLightSchemaChange());
+        Assertions.assertEquals(source.stream().map(Column::getUniqueId).collect(Collectors.toList()),
+                restored.getBaseSchema(true).stream().map(Column::getUniqueId).collect(Collectors.toList()));
+        Assertions.assertEquals(target.stream().map(Column::getUniqueId).collect(Collectors.toList()),
+                restored.getChangelogIndexMeta().getSchema(true).stream()
+                        .map(Column::getUniqueId).collect(Collectors.toList()));
+        Assertions.assertEquals(mapping, ChangelogWriteMapping.fromColumns(restored.getBaseSchema(true),
+                restored.getChangelogIndexMeta().getSchema(true), historical));
     }
 
     @Test
@@ -164,5 +197,41 @@ public class OlapTableChangelogSchemaTest {
         Assertions.assertFalse(columnNames.contains("__DORIS_TEST_HIDDEN_VALUE__"));
         Assertions.assertEquals(2, columnNames.indexOf(Column.CHANGELOG_TSO_COL));
         Assertions.assertEquals(3, columnNames.indexOf(Column.CHANGELOG_LSN_COL));
+    }
+
+    @Test
+    public void testChangelogVariantColumnsKeepEveryPathInSparse() {
+        Column key = new Column("k1", PrimitiveType.INT);
+        key.setIsKey(true);
+        ArrayList<VariantField> fields = new ArrayList<>();
+        fields.add(new VariantField("a", Type.INT, ""));
+        VariantType shredded = new VariantType(fields, 2048, false, 10000, 4, false, 0L, 0, false,
+                TVariantSerializeType.V2);
+        VariantType noStatistics = new VariantType(new ArrayList<>(), 0, false, 0, 0, false, 0L, 0, false,
+                TVariantSerializeType.V2);
+        OlapTable table = newTestTable(BinlogTestUtils.newTestChangelogConfig(true, true),
+                Lists.newArrayList(key, new Column("v", shredded, true), new Column("d", noStatistics, true)));
+
+        // the source columns keep their layout
+        Assertions.assertSame(shredded, table.getBaseSchema(true).get(1).getType());
+        Assertions.assertSame(noStatistics, table.getBaseSchema(true).get(2).getType());
+
+        List<Column> changelogSchema = table.getChangelogIndexMeta().getSchema(true);
+        for (String name : new String[] {"v", Column.generateBeforeColName("v"), "d",
+                Column.generateBeforeColName("d")}) {
+            VariantType type = (VariantType) changelogSchema.stream().filter(c -> c.getName().equals(name))
+                    .findFirst().orElseThrow().getType();
+            // both images keep every path in the sparse column, whatever the source layout
+            Assertions.assertEquals(TVariantSerializeType.V2, type.getVariantSerializeType(), name);
+            Assertions.assertEquals(0, type.getVariantMaxSubcolumnsCount(), name);
+            Assertions.assertFalse(type.getEnableVariantDocMode(), name);
+            Assertions.assertFalse(type.getEnableNestedGroup(), name);
+            Assertions.assertTrue(type.getEnableTypedPathsToSparse(), name);
+            // the sparse column needs a statistics size
+            Assertions.assertTrue(type.getVariantMaxSparseColumnStatisticsSize() > 0, name);
+        }
+        // typed paths keep their declared types
+        Assertions.assertEquals(fields, ((VariantType) changelogSchema.stream().filter(c -> c.getName().equals("v"))
+                .findFirst().orElseThrow().getType()).getPredefinedFields());
     }
 }

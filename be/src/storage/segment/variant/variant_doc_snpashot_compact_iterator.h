@@ -17,9 +17,9 @@
 
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
+#include "core/value/variant/variant_assembler.h"
 #include "exec/common/variant_util.h"
 #include "storage/segment/column_reader.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
 
 namespace doris::segment_v2 {

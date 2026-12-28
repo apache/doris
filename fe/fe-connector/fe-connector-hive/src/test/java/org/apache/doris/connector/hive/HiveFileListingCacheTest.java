@@ -674,7 +674,7 @@ public class HiveFileListingCacheTest {
         // a plain-hive handle, so dummy suppliers suffice.
         HiveConnectorMetadata md = new HiveConnectorMetadata(
                 null, HiveTestProperties.minimal(), new FakeConnectorContext(),
-                () -> null, () -> null, h -> null, cache);
+                type -> null, h -> null, cache, null);
 
         HiveTableHandle handle = new HiveTableHandle.Builder("db", "t", HiveTableType.HIVE)
                 .location("file:///wh/t")

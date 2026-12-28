@@ -49,7 +49,7 @@ suite("test_file_cache_write_index_file_only_packed_file", "docker") {
     def backendIdToBrpcPort = [:]
 
     def clearFileCache = { beHost, beHttpPort ->
-        def result = Http.GET("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true", true)
+        def result = Http.opsGet("http://${beHost}:${beHttpPort}/api/file_cache?op=clear&sync=true", true)
         logger.info("clear file cache result: ${result}")
     }
 

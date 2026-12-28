@@ -28,6 +28,7 @@
 #include <atomic>
 #include <ostream>
 #include <set>
+#include <unordered_map>
 
 #include "cloud/cloud_storage_engine.h"
 #include "cloud/cloud_tablet_hotspot.h"
@@ -83,6 +84,7 @@ OlapScanner::OlapScanner(ScanLocalStateBase* parent, OlapScanner::Params&& param
           _tablet_reader_params({.tablet = std::move(params.tablet),
                                  .tablet_schema {},
                                  .reader_type = ReaderType::READER_QUERY,
+                                 .io_ctx {},
                                  .read_changelog = params.read_changelog,
                                  .aggregation = params.aggregation,
                                  .version = {0, params.version},
@@ -151,16 +153,15 @@ static bool has_file_cache_statistics(const io::FileCacheStatistics& stats) {
 io::IOContext build_score_runtime_collection_io_context(RuntimeState* state, ReaderType reader_type,
                                                         int64_t expiration_time,
                                                         io::FileCacheStatistics* file_cache_stats) {
-    io::IOContext io_ctx {
-            .reader_type = reader_type,
-            .expiration_time = expiration_time,
-            .query_id = &state->query_id(),
-            .file_cache_stats = file_cache_stats,
-            .is_inverted_index = true,
-    };
+    io::IOContext io_ctx;
     if (auto* query_ctx = state->get_query_ctx(); query_ctx != nullptr) {
-        io_ctx.remote_scan_cache_write_limiter = query_ctx->remote_scan_cache_write_limiter();
+        io_ctx = query_ctx->io_context();
     }
+    io_ctx.reader_type = reader_type;
+    io_ctx.expiration_time = expiration_time;
+    io_ctx.query_id = &state->query_id();
+    io_ctx.file_cache_stats = file_cache_stats;
+    io_ctx.is_inverted_index = true;
     // The statistics read the index before the scan does, so they follow the query's file cache
     // choices as the scan's reads do.
     if (reader_type == ReaderType::READER_QUERY) {
@@ -458,6 +459,16 @@ Status OlapScanner::_init_tablet_reader_params(
 
     _tablet_reader_params.profile = _local_state->custom_profile();
     _tablet_reader_params.runtime_state = _state;
+    auto& io_ctx = _tablet_reader_params.io_ctx;
+    if (auto* query_ctx = _state->get_query_ctx(); query_ctx != nullptr) {
+        io_ctx = query_ctx->io_context();
+    }
+    // Standalone scanner callers can supply RuntimeState without a QueryContext.
+    io_ctx.query_id = &_state->query_id();
+    io_ctx.read_file_cache = _state->query_options().enable_file_cache;
+    io_ctx.is_disposable = _state->query_options().disable_file_cache;
+    io_ctx.inverted_index_snii_read_no_write_file_cache =
+            _state->query_options().inverted_index_snii_read_no_write_file_cache;
 
     const bool is_changelog_merge_scan =
             _tablet_reader_params.changelog_scan_type == TChangelogScanType::MIN_DELTA ||
@@ -679,7 +690,82 @@ Status OlapScanner::_init_read_schema() {
     // every storage key, sequence, TSO and changelog column required below.
     _tablet_reader_params.read_schema =
             std::make_shared<ReadSchema>(std::move(read_columns), std::move(expected_types));
+    const auto& scan_node = assert_cast<OlapScanLocalState*>(_local_state)->olap_scan_node();
+    return _init_changelog_read_mappings(
+            scan_node, _output_tuple_desc->slots(), *_tablet_reader_params.tablet_schema,
+            _tablet_reader_params.changelog_scan_type, *_tablet_reader_params.read_schema);
+}
 
+Status OlapScanner::_init_changelog_read_mappings(const TOlapScanNode& scan_node,
+                                                  const std::vector<SlotDescriptor*>& slots,
+                                                  const TabletSchema& tablet_schema,
+                                                  TChangelogScanType::type scan_type,
+                                                  ReadSchema& read_schema) {
+    const bool merge_scan =
+            scan_type == TChangelogScanType::DETAIL || scan_type == TChangelogScanType::MIN_DELTA;
+    // Missing mappings are a malformed merge plan. Explicit empty pairs are valid for
+    // key-only reads and DETAIL on a table that does not record historical values.
+    if (merge_scan && (!scan_node.__isset.changelog_column_mappings ||
+                       !scan_node.changelog_column_mappings.__isset.pairs)) {
+        return Status::InvalidArgument("Changelog merge scan requires explicit read mappings");
+    }
+    DORIS_CHECK_EQ(slots.size(), read_schema.num_block_columns());
+    ReadSchema::ChangelogValueColumnPairs pairs;
+    // Ordinary scans and key-only changelog reads have no pairs to resolve.
+    if (scan_node.__isset.changelog_column_mappings &&
+        !scan_node.changelog_column_mappings.pairs.empty()) {
+        std::unordered_map<int32_t, ColumnId> slot_ordinals;
+        slot_ordinals.reserve(slots.size());
+        for (ColumnId ordinal = 0; ordinal < slots.size(); ++ordinal) {
+            if (!slot_ordinals.emplace(slots[ordinal]->id(), ordinal).second) {
+                return Status::InvalidArgument("Duplicate changelog scan slot {}",
+                                               slots[ordinal]->id());
+            }
+        }
+        for (const auto& pair : scan_node.changelog_column_mappings.pairs) {
+            if (!pair.__isset.current_slot_id || !pair.__isset.before_slot_id) {
+                return Status::InvalidArgument("Changelog read pair requires both slot IDs");
+            }
+            const auto current = slot_ordinals.find(pair.current_slot_id);
+            const auto before = slot_ordinals.find(pair.before_slot_id);
+            if (current == slot_ordinals.end() || before == slot_ordinals.end()) {
+                return Status::InvalidArgument("Unknown changelog read slot pair ({}, {})",
+                                               pair.current_slot_id, pair.before_slot_id);
+            }
+            pairs.emplace_back(current->second, before->second);
+        }
+    }
+    RETURN_IF_ERROR(read_schema.init_changelog_column_mappings(tablet_schema, pairs));
+    if (scan_type != TChangelogScanType::NONE &&
+        (read_schema.tso_ordinal() < 0 || read_schema.op_ordinal() < 0)) {
+        return Status::InvalidArgument("Changelog scan requires TSO and OP columns");
+    }
+    if (scan_type == TChangelogScanType::MIN_DELTA) {
+        // ReadSchema already computed pair coverage for the scan tuple.
+        if (!read_schema.changelog_value_pairs_complete()) {
+            return Status::InvalidArgument("MIN_DELTA requires complete current and before values");
+        }
+        for (ColumnId cid = 0; cid < tablet_schema.num_columns(); ++cid) {
+            if (static_cast<int32_t>(cid) == tablet_schema.changelog_tso_col_idx() ||
+                static_cast<int32_t>(cid) == tablet_schema.changelog_lsn_col_idx() ||
+                static_cast<int32_t>(cid) == tablet_schema.changelog_op_col_idx()) {
+                continue;
+            }
+            const auto& column = tablet_schema.column(cid);
+            const int32_t ordinal = read_schema.ordinal_by_uid(column.unique_id());
+            // Even an unprojected value may change: comparing only v1 would incorrectly
+            // suppress an UPDATE that changed v2. Require the entire original value shape.
+            const auto storage_type = remove_nullable(column.get_vec_type());
+            if (ordinal < 0 || static_cast<size_t>(ordinal) >= read_schema.num_block_columns() ||
+                !remove_nullable(read_schema.data_type(ordinal))->equals(*storage_type) ||
+                remove_nullable(read_schema.data_type(ordinal))->get_name() !=
+                        storage_type->get_name()) {
+                return Status::InvalidArgument(
+                        "MIN_DELTA requires complete current and before values: column uid {}",
+                        column.unique_id());
+            }
+        }
+    }
     return Status::OK();
 }
 
@@ -771,39 +857,46 @@ void OlapScanner::update_realtime_counters() {
     _state->get_query_ctx()->resource_ctx()->io_context()->update_scan_bytes(
             stats.uncompressed_bytes_read);
 
-    // In case of no cache, we still need to update the IO stats. uncompressed bytes read == local + remote
-    if (stats.file_cache_stats.bytes_read_from_local == 0 &&
-        stats.file_cache_stats.bytes_read_from_remote == 0) {
+    const auto bytes_read_from_local_delta =
+            stats.file_cache_stats.bytes_read_from_local - _last_updated_bytes_read_from_local;
+    const auto bytes_read_from_remote_delta =
+            stats.file_cache_stats.bytes_read_from_remote - _last_updated_bytes_read_from_remote;
+    const auto bytes_write_into_cache_delta =
+            stats.file_cache_stats.bytes_write_into_cache - _last_updated_bytes_write_into_cache;
+
+    // A page-cache-only batch has no new FileCache reads even after earlier cache I/O.
+    // Use its compressed bytes for local accounting, not the reader's cumulative cache bytes.
+    if (bytes_read_from_local_delta == 0 && bytes_read_from_remote_delta == 0) {
         _state->get_query_ctx()->resource_ctx()->io_context()->update_scan_bytes_from_local_storage(
                 stats.compressed_bytes_read);
         DorisMetrics::instance()->query_scan_bytes_from_local->increment(
                 stats.compressed_bytes_read);
     } else {
         _state->get_query_ctx()->resource_ctx()->io_context()->update_scan_bytes_from_local_storage(
-                stats.file_cache_stats.bytes_read_from_local);
+                bytes_read_from_local_delta);
         _state->get_query_ctx()
                 ->resource_ctx()
                 ->io_context()
-                ->update_scan_bytes_from_remote_storage(
-                        stats.file_cache_stats.bytes_read_from_remote);
+                ->update_scan_bytes_from_remote_storage(bytes_read_from_remote_delta);
 
         DorisMetrics::instance()->query_scan_bytes_from_local->increment(
-                stats.file_cache_stats.bytes_read_from_local);
+                bytes_read_from_local_delta);
         DorisMetrics::instance()->query_scan_bytes_from_remote->increment(
-                stats.file_cache_stats.bytes_read_from_remote);
+                bytes_read_from_remote_delta);
     }
 
-    if (has_file_cache_statistics(stats.file_cache_stats)) {
-        io::FileCacheProfileReporter cache_profile(local_state->_segment_profile.get());
-        cache_profile.update(&stats.file_cache_stats);
-        _state->get_query_ctx()->resource_ctx()->io_context()->update_bytes_write_into_cache(
-                stats.file_cache_stats.bytes_write_into_cache);
-    }
+    COUNTER_UPDATE(local_state->_bytes_scanned_from_cache, bytes_read_from_local_delta);
+    COUNTER_UPDATE(local_state->_bytes_scanned_from_remote, bytes_read_from_remote_delta);
+    COUNTER_UPDATE(local_state->_bytes_write_into_cache, bytes_write_into_cache_delta);
+    _state->get_query_ctx()->resource_ctx()->io_context()->update_bytes_write_into_cache(
+            bytes_write_into_cache_delta);
 
     _tablet_reader->mutable_stats()->compressed_bytes_read = 0;
     _tablet_reader->mutable_stats()->uncompressed_bytes_read = 0;
     _tablet_reader->mutable_stats()->raw_rows_read = 0;
-    _tablet_reader->mutable_stats()->file_cache_stats = {};
+    _last_updated_bytes_read_from_local = stats.file_cache_stats.bytes_read_from_local;
+    _last_updated_bytes_read_from_remote = stats.file_cache_stats.bytes_read_from_remote;
+    _last_updated_bytes_write_into_cache = stats.file_cache_stats.bytes_write_into_cache;
 }
 
 void OlapScanner::_collect_profile_before_close() {
@@ -956,11 +1049,17 @@ void OlapScanner::_collect_profile_before_close() {
         stats.read_ahead_stats->update_profile(local_state->_segment_profile.get());
     }
 
-    if (has_file_cache_statistics(stats.file_cache_stats)) {
+    // Keep the reader totals intact and exclude bytes already reported in realtime.
+    // For example, a total of 15 after publishing 10 must add only 5 at close.
+    auto file_cache_stats = stats.file_cache_stats;
+    file_cache_stats.bytes_read_from_local -= _last_updated_bytes_read_from_local;
+    file_cache_stats.bytes_read_from_remote -= _last_updated_bytes_read_from_remote;
+    file_cache_stats.bytes_write_into_cache -= _last_updated_bytes_write_into_cache;
+    if (has_file_cache_statistics(file_cache_stats)) {
         io::FileCacheProfileReporter cache_profile(local_state->_segment_profile.get());
-        cache_profile.update(&stats.file_cache_stats);
+        cache_profile.update(&file_cache_stats);
         _state->get_query_ctx()->resource_ctx()->io_context()->update_bytes_write_into_cache(
-                stats.file_cache_stats.bytes_write_into_cache);
+                file_cache_stats.bytes_write_into_cache);
     }
     COUNTER_UPDATE(local_state->_output_index_result_column_timer,
                    stats.output_index_result_column_timer);
