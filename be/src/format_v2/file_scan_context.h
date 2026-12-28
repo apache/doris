@@ -133,6 +133,9 @@ private:
 // source of table-format semantics, while generated physical children add only opaque metadata and
 // format-local subrange ids.
 struct FileScanSplit {
+    // Members unwind in reverse order. Keep both raw and shared child descriptors
+    // charged until their nested strings and delete lists have been destroyed.
+    std::shared_ptr<SplitPayloadCharge> payload_charge;
     TFileRangeDesc range;
     std::shared_ptr<const TFileRangeDesc> source_range;
     int64_t start_offset = 0;
@@ -145,8 +148,6 @@ struct FileScanSplit {
     bool is_source_split = false;
     uint64_t source_split_id = 0;
     std::shared_ptr<SourceSplitProgress> source_progress;
-    // Physical children share the remote descriptor even after their producer has moved on.
-    std::shared_ptr<SplitPayloadCharge> payload_charge;
 
     // GLOBAL_ROWID second-phase reads batch by the FE source mapping, while start_offset/size above
     // identify only this first-phase physical child.

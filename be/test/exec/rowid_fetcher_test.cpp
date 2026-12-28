@@ -23,6 +23,7 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <semaphore>
 #include <string>
 #include <utility>
 #include <vector>
@@ -108,6 +109,43 @@ protected:
         return access_path;
     }
 };
+
+TEST_F(RowIdStorageReaderTest, ExternalWorkerForwardsMappingBudgetToScanner) {
+    TFileRangeDesc range;
+    range.__set_path("fetch-input.csv");
+    range.__set_format_type(TFileFormatType::FORMAT_CSV_PLAIN);
+    auto mapping = std::make_shared<FileMapping>(1, range, false);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "worker-fetch");
+    ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker,
+                                            &mapping->get_external_file_info().payload_charge)
+                        .ok());
+    const auto bytes = tracker->consumption();
+    TFileScanRangeParams params;
+    params.__set_format_type(range.format_type);
+    auto state = std::make_shared<RuntimeState>(TQueryOptions(), TQueryGlobals());
+    TupleDescriptor tuple(TTupleDescriptor {});
+    auto fetch = [&] {
+        std::counting_semaphore<> semaphore(0);
+        std::vector<Block> blocks(1);
+        std::vector<std::pair<size_t, size_t>> offsets(1);
+        std::vector<RowIdStorageReader::ExternalFetchStatistics> statistics(1);
+        return RowIdStorageReader::read_external_row_from_file_mapping(
+                0, {{0, 0}}, mapping, {}, TUniqueId {}, state, blocks, offsets, statistics, params,
+                {}, semaphore, tuple);
+    };
+    // Two copies cover the mapping and worker. The scanner needs a third before
+    // validation, where an unsupported CSV fetch stops without touching storage.
+    tracker->set_limit(2 * bytes);
+    EXPECT_TRUE(fetch().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(tracker->peak_consumption(), 2 * bytes);
+    EXPECT_EQ(tracker->consumption(), bytes);
+    tracker->set_limit(3 * bytes);
+    EXPECT_NE(fetch().to_string().find("row-id fetch supports only"), std::string::npos);
+    EXPECT_EQ(tracker->peak_consumption(), 3 * bytes);
+    EXPECT_EQ(tracker->consumption(), bytes);
+    mapping.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
 
 TEST_F(RowIdStorageReaderTest, ExternalFetchPreservesIcebergFileMetadata) {
     TFileRangeDesc range;

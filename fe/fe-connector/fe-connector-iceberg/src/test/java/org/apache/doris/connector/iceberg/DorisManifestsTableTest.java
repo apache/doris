@@ -17,7 +17,9 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.DorisManifestsTable;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
@@ -54,17 +56,32 @@ class DorisManifestsTableTest {
             PartitionSpec spec = PartitionSpec.builderFor(schema).identity("id").build();
             Table table = catalog.createTable(TableIdentifier.of("db", "table"), schema, spec,
                     Map.of("format-version", "2"));
-            table.newFastAppend().appendFile(DataFiles.builder(spec).withPath("memory:///data.parquet")
-                    .withPartitionPath("id=17").withFileSizeInBytes(100).withRecordCount(8).build()).commit();
+            DataFile removedData = DataFiles.builder(spec).withPath("memory:///removed-data.parquet")
+                    .withPartitionPath("id=17").withFileSizeInBytes(100).withRecordCount(8).build();
+            table.newFastAppend().appendFile(removedData).appendFile(DataFiles.builder(spec)
+                    .withPath("memory:///data.parquet").withPartitionPath("id=17")
+                    .withFileSizeInBytes(100).withRecordCount(8).build()).commit();
             long firstSnapshot = table.currentSnapshot().snapshotId();
             // V3 writers require DVs; legacy position-delete manifests remain readable after upgrade.
-            table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+            DeleteFile removedDelete = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                    .withPath("memory:///removed-delete.parquet").withPartitionPath("id=17")
+                    .withFileSizeInBytes(50).withRecordCount(2).build();
+            table.newRowDelta().addDeletes(removedDelete).addDeletes(FileMetadata.deleteFileBuilder(spec)
+                    .ofPositionDeletes()
                     .withPath("memory:///delete.parquet").withPartitionPath("id=17")
                     .withFileSizeInBytes(50).withRecordCount(2).build()).commit();
+            long added = table.currentSnapshot().snapshotId();
+            // Keep a live entry in each manifest so the SDK exposes both nonzero deletion counts.
+            table.newDelete().deleteFile(removedData).commit();
+            long removed = table.currentSnapshot().snapshotId();
+            table.newRowDelta().removeDeletes(removedDelete).commit();
             table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
             Table sdk = MetadataTableUtils.createMetadataTableInstance(table, MetadataTableType.MANIFESTS);
             Table streaming = new DorisManifestsTable(table, () -> { });
-            for (long snapshot : List.of(firstSnapshot, table.currentSnapshot().snapshotId())) {
+            Assertions.assertTrue(rows(sdk.newScan().useSnapshot(removed).select("deleted_data_files_count"))
+                    .contains(List.of(1)));
+            Assertions.assertTrue(rows(sdk.newScan().select("deleted_delete_files_count")).contains(List.of(1)));
+            for (long snapshot : List.of(firstSnapshot, added, removed, table.currentSnapshot().snapshotId())) {
                 Assertions.assertEquals(rows(sdk.newScan().useSnapshot(snapshot)),
                         rows(streaming.newScan().useSnapshot(snapshot)));
                 Assertions.assertEquals(rows(sdk.newScan().useSnapshot(snapshot)

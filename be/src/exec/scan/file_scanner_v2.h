@@ -134,7 +134,7 @@ public:
 
     Status read_by_rows(const TFileRangeDesc& range, const std::list<int64_t>& row_ids,
                         Block* result_block, int64_t* init_reader_ms, int64_t* get_block_ms,
-                        const std::shared_ptr<SplitPayloadCharge>& payload_charge = nullptr);
+                        const std::shared_ptr<SplitPayloadCharge>& payload_charge);
 
     Status init(RuntimeState* state);
     Status _open_impl(RuntimeState* state) override;
@@ -236,10 +236,11 @@ private:
     int _table_reader_rf_num = 0;
     int _predicate_snapshot_rf_num = -1;
     std::shared_ptr<const format::PredicateSnapshot> _predicate_snapshot;
+    // A cancelled scanner can destroy the materialized child without another fetch.
+    std::shared_ptr<SplitPayloadCharge> _child_payload_charge;
     FileScanSplit _current_split;
     // A raw FE split already owns its complete Thrift range. Only refined children need a copy.
     TFileRangeDesc& _current_range = _current_split.range;
-    std::shared_ptr<SplitPayloadCharge> _child_payload_charge;
 
     std::unique_ptr<format::ITableReader> _table_reader;
     std::vector<format::ColumnDefinition> _projected_columns;

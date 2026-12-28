@@ -2333,7 +2333,7 @@ protected:
         Block block;
         int64_t init_ms = 0;
         int64_t read_ms = 0;
-        const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms);
+        const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms, nullptr);
         EXPECT_EQ(status.code(), expected_status.code()) << status;
         if (!expected_status.ok()) {
             EXPECT_EQ(status.msg(),
@@ -2621,7 +2621,7 @@ TEST(FileScannerV2Test, RowIdErrorsRetainCurrentPath) {
     Block block;
     int64_t init_ms = 0;
     int64_t read_ms = 0;
-    const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms);
+    const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms, nullptr);
     EXPECT_EQ(status.code(), ErrorCode::NOT_IMPLEMENTED_ERROR);
     EXPECT_NE(status.to_string().find("row-id fetch supports only"), std::string::npos) << status;
     EXPECT_NE(status.to_string().find(". cur path: s3://test-bucket/row-id.csv"), std::string::npos)
@@ -2841,12 +2841,18 @@ TEST(FileScannerV2Test, RemotePayloadChargeIncludesNestedStringsAndSurvivesRefin
     source.range.__set_table_format_params(table);
     ASSERT_TRUE(SplitPayloadCharge::acquire(source.range, tracker, &source.payload_charge).ok());
     EXPECT_GE(tracker->consumption(), 96 * 1024);
-    FileScanSplit child;
-    child.payload_charge = source.payload_charge;
-    source.payload_charge.reset();
-    std::shared_ptr<SplitPayloadCharge> copy;
-    EXPECT_FALSE(SplitPayloadCharge::duplicate(child.payload_charge, &copy).ok());
-    child.payload_charge.reset();
+    {
+        FileScanSplit child;
+        child.payload_charge = std::move(source.payload_charge);
+        child.source_range = std::shared_ptr<const TFileRangeDesc>(
+                new TFileRangeDesc(std::move(source.range)), [&](const TFileRangeDesc* range) {
+                    // A second scanner cannot spend these bytes while the child is unwinding.
+                    EXPECT_GE(tracker->consumption(), 96 * 1024);
+                    delete range;
+                });
+        std::shared_ptr<SplitPayloadCharge> copy;
+        EXPECT_FALSE(SplitPayloadCharge::duplicate(child.payload_charge, &copy).ok());
+    }
     EXPECT_EQ(tracker->consumption(), 0);
 }
 
@@ -2855,7 +2861,7 @@ TEST(FileScannerV2Test, RemoteSourceStopAndEndOfScanReleasePayloads) {
                                                     256 * 1024);
     MockRuntimeState state;
     RuntimeProfile profile("remote_payload");
-    auto source = std::make_shared<RemoteSplitSourceConnector>(&state, nullptr, 1, 2, 1);
+    auto source = std::make_shared<RemoteSplitSourceConnector>(&state, nullptr, 1, 2, 1, nullptr);
     for (int i = 0; i < 2; ++i) {
         auto& split = source->_pending.emplace_back();
         split.range.__set_file_type(TFileType::FILE_S3);
@@ -2884,7 +2890,7 @@ TEST(FileScannerV2Test, RemoteSourceStopAndEndOfScanReleasePayloads) {
 
 TEST(FileScannerV2Test, RemoteSplitSourceStopsLocallyWithoutQueryCancellation) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1);
+    RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1, nullptr);
     std::atomic_bool scanner_stop {true};
     bool has_next = true;
     FileScanSplit range;

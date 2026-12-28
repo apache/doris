@@ -85,13 +85,18 @@ public:
     }
 
 private:
+    // Admission can run concurrently with eviction. Return the reservation only after
+    // the metadata, schema and key owners that it covers have been destroyed.
+    struct QueryCharge {
+        std::shared_ptr<MemTrackerLimiter> tracker;
+        int64_t bytes = 0;
+        ~QueryCharge();
+    } _query_charge;
     tparquet::FileMetaData _metadata;
     NativeFieldDescriptor _schema;
     std::vector<int64_t> _row_group_first_rows;
     size_t _parsed_size = 0;
     std::shared_ptr<const ParquetFileCrypto> _crypto;
-    std::shared_ptr<MemTrackerLimiter> _query_tracker;
-    int64_t _query_bytes = 0;
 };
 
 // Physical children of one parent split share immutable footer metadata and synchronized adaptive

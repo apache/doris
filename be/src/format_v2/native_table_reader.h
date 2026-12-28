@@ -438,6 +438,8 @@ protected:
     };
     const FileReadSemantics _file_semantics;
     FileDecodeOptions _decode_options;
+    // A failed initialization can leave the wire keys with the physical reader.
+    std::unique_ptr<SplitPayloadCharge> _opening_key_charge;
     DataReader _data_reader;
     // Latest immutable request queued to the physical reader. The file-block layout remains fixed
     // for the split even while predicates are refreshed at a reader-defined granule boundary.
@@ -452,7 +454,6 @@ protected:
     TFileCompressType::type _current_range_compress_type = TFileCompressType::UNKNOWN;
     std::optional<TUniqueId> _current_range_load_id;
     std::shared_ptr<SplitPayloadCharge> _range_charge;
-    std::unique_ptr<SplitPayloadCharge> _opening_key_charge;
     TFileRangeDesc _current_file_range_desc;
     std::shared_ptr<io::FileSystemProperties> _system_properties;
     // Predicates built from scan conjuncts before file-level localization.

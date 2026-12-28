@@ -86,6 +86,7 @@
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/deletion_vector_reader.h"
 #include "format_v2/avro/avro_encryption_test_util.h"
+#include "format_v2/expr/equality_delete_hash_index.h"
 #include "format_v2/native_table_reader.h"
 #include "format_v2/parquet/parquet_column_schema.h"
 #include "format_v2/parquet/parquet_reader.h"
@@ -10717,13 +10718,14 @@ TEST(IcebergEncryptionTest, OversizedRemoteDeleteListDoesNotPopulateScanCache) {
     const auto path = (directory.path() / "data.parquet").string();
     const auto pos = (directory.path() / "pos.parquet").string();
     const auto eq = (directory.path() / "eq.parquet").string();
-    write_single_int_parquet_file(path, "id", {1, 2, 3, 4}, 0);
-    write_position_delete_parquet_file(pos, {path, path, path, "other.parquet"}, {0, 1, 3, 0});
+    write_single_int_parquet_file(path, "id", {1, 2, 3, 4, 5}, 0);
+    // The foreign position is in bounds and would remove ID 4 if the path were ignored.
+    write_position_delete_parquet_file(pos, {path, path, path, "other.parquet"}, {0, 1, 4, 3});
     write_iceberg_equality_delete_parquet_file(eq, 0, 3);
     auto position = make_iceberg_position_delete_file(pos);
     auto equality = make_iceberg_equality_delete_file(eq, {0});
     position.__set_position_lower_bound(1);
-    position.__set_position_upper_bound(1);
+    position.__set_position_upper_bound(3);
     auto split = build_split_options(path);
     // A large identity partition can make even a short delete list arrive in its own batch.
     split.current_range.__set_columns_from_path_keys({"part"});
@@ -10753,16 +10755,23 @@ TEST(IcebergEncryptionTest, OversizedRemoteDeleteListDoesNotPopulateScanCache) {
     EXPECT_EQ(tracker->consumption(), bytes);
     tracker->set_limit(-1);
     ASSERT_TRUE(reader.prepare_split(split).ok());
-    EXPECT_GT(tracker->consumption(), 2 * bytes);
     ASSERT_EQ(reader._equality_delete_filters.size(), 1);
+    ASSERT_NE(reader._delete_charge, nullptr);
+    const auto& filter = reader._equality_delete_filters.front();
+    const auto& headers = filter.delete_block.get_columns_with_type_and_name();
+    ASSERT_EQ(headers.size(), 1);
+    const auto header_bytes = sizeof(ColumnWithTypeAndName) + headers.front().name.size();
+    const auto filter_bytes = sizeof(filter) + sizeof(filter.keys.front()) +
+                              filter.keys.front().field_name.size() + header_bytes;
+    EXPECT_GE(reader._delete_charge->bytes(), cast_set<int64_t>(filter_bytes + sizeof(int64_t)));
     const auto active = tracker->consumption();
-    {
-        auto converted = reader._equality_delete_filters.front();
-        ASSERT_TRUE(reader._build_equality_index(&converted).ok());
-        EXPECT_GT(tracker->consumption(), active);
-    }
-    EXPECT_EQ(tracker->consumption(), active);
-    EXPECT_EQ(read_iceberg_ids(&reader, columns), (std::vector<int32_t> {1, 4}));
+    EXPECT_EQ(active, 2 * bytes + reader._delete_charge->bytes() +
+                              cast_set<int64_t>(filter.hash_index->memory_usage()));
+    bool eof = false;
+    ASSERT_TRUE(reader.create_next_reader(&eof).ok());
+    ASSERT_FALSE(eof);
+    EXPECT_GE(tracker->consumption(), active + cast_set<int64_t>(header_bytes));
+    EXPECT_EQ(read_iceberg_ids(&reader, columns), (std::vector<int32_t> {1, 4, 5}));
     EXPECT_EQ(tracker->consumption(), bytes);
     ASSERT_TRUE(std::filesystem::remove(pos));
     ASSERT_TRUE(std::filesystem::remove(eq));
@@ -10815,13 +10824,32 @@ TEST(IcebergEncryptionTest, ReopenedPhysicalReaderHonorsTheOriginalQueryLimit) {
     EXPECT_EQ(query->consumption(), bytes);
 }
 
-TEST(IcebergEncryptionTest, InitialSlicesReuseAuthenticatedFooterWithinOneScan) {
+void verify_slice_footer_reuse(bool column_keys) {
     test::ScopedTempDirectory directory("iceberg-encrypted-footer-slices");
     const auto path = (directory.path() / "data.parquet").string();
-    const auto key = synthetic_delete_key('d');
+    auto key = synthetic_delete_key('d');
+    auto writer = delete_writer_encryption(key);
+    size_t wire_keys = key.key.size() + key.aad_prefix.size();
+    if (column_keys) {
+        const std::string column_key(16, 'c');
+        key.__set_version(2);
+        key.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
+        ::parquet::ColumnEncryptionProperties::Builder column;
+        column.key(::arrow::util::SecureString(std::string(column_key)))
+                ->key_metadata("synthetic-column-reference");
+        ::parquet::FileEncryptionProperties::Builder builder {
+                ::arrow::util::SecureString(std::string(key.key))};
+        writer = builder.aad_prefix(key.aad_prefix)
+                         ->disable_aad_prefix_storage()
+                         ->encrypted_columns({{"id", column.build()}})
+                         ->build();
+        // Each wire entry also owns an ordered-map node, ordinal and binary length.
+        wire_keys += 2 * (sizeof(decltype(key.column_keys)::value_type) + 4 * sizeof(void*) +
+                          2 * sizeof(int32_t) + column_key.size());
+    }
     int64_t boundary = 0;
-    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(
-            path, "id", {1, 2, 3, 4, 5, 6, 7, 8}, 1, delete_writer_encryption(key), &boundary));
+    ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(path, "id", {1, 2, 3, 4, 5, 6, 7, 8}, 1,
+                                                          writer, &boundary));
     auto split = build_split_options(path);
     split.current_range.__set_table_format_params(make_iceberg_table_format_desc(path, {}, 3));
     split.current_range.table_format_params.iceberg_params.__set_encryption_info(key);
@@ -10874,12 +10902,16 @@ TEST(IcebergEncryptionTest, InitialSlicesReuseAuthenticatedFooterWithinOneScan) 
             ASSERT_TRUE(reader.create_next_reader(&eof).ok());
             ASSERT_FALSE(eof);
         }
-        EXPECT_EQ(tracker->consumption(),
-                  2 * bytes - cast_set<int64_t>(key.key.size() + key.aad_prefix.size()));
+        EXPECT_EQ(tracker->consumption(), 2 * bytes - cast_set<int64_t>(wire_keys));
         ASSERT_TRUE(reader.abort_split().ok());
         EXPECT_EQ(tracker->consumption(), bytes);
     }
     ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(IcebergEncryptionTest, InitialSlicesReuseAuthenticatedFooterWithinOneScan) {
+    ASSERT_NO_FATAL_FAILURE(verify_slice_footer_reuse(false));
+    ASSERT_NO_FATAL_FAILURE(verify_slice_footer_reuse(true));
 }
 
 TEST(IcebergEncryptionTest, DataPositionAndEqualityDeletesUseIndependentKeysAcrossSplits) {
@@ -10923,7 +10955,32 @@ TEST(IcebergEncryptionTest, ConvertedEqualityDeletesDoNotShareDecryptedCacheEntr
             make_iceberg_table_format_desc(data_path, deletes, 3));
     iceberg::IcebergTableReader reader;
     init_iceberg_reader(&reader, columns, &params, io_ctx, &state, &profile);
-    for (int repeat = 0; repeat < 2; ++repeat) {
+    auto query =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "converted-index");
+    for (int repeat = 0; repeat < 3; ++repeat) {
+        if (repeat == 2) {
+            split.current_range.__set_columns_from_path_keys({"part"});
+            split.current_range.__set_columns_from_path({std::string(8 << 20, 'x')});
+            ASSERT_TRUE(
+                    SplitPayloadCharge::acquire(split.current_range, query, &split.payload_charge)
+                            .ok());
+            ASSERT_TRUE(reader.prepare_split(split).ok());
+            // Leave room for the copied predicate headers, but not the BIGINT indexes.
+            // Omitting the converted-index charge would let this open succeed.
+            ASSERT_EQ(reader._equality_delete_filters.size(), 2);
+            int64_t headers = 0;
+            for (const auto& filter : reader._equality_delete_filters) {
+                ASSERT_EQ(filter.delete_block.columns(), 1);
+                headers += cast_set<int64_t>(sizeof(ColumnWithTypeAndName) + sizeof(int) +
+                                             filter.delete_block.get_by_position(0).name.size());
+            }
+            query->set_limit(query->consumption() + headers);
+            bool eof = false;
+            EXPECT_TRUE(reader.create_next_reader(&eof).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+            ASSERT_TRUE(reader.abort_split().ok());
+            EXPECT_EQ(query->consumption(), split.payload_charge->bytes());
+            query->set_limit(-1);
+        }
         ASSERT_TRUE(reader.prepare_split(split).ok());
         std::vector<int64_t> rows;
         bool eof = false;
@@ -10936,6 +10993,9 @@ TEST(IcebergEncryptionTest, ConvertedEqualityDeletesDoNotShareDecryptedCacheEntr
             }
         }
         EXPECT_EQ(rows, (std::vector<int64_t> {1, 3, 4, 6, 7, 8}));
+        if (split.payload_charge) {
+            EXPECT_EQ(query->consumption(), split.payload_charge->bytes());
+        }
     }
     ASSERT_TRUE(reader.close().ok());
 }

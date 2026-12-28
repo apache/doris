@@ -32,6 +32,7 @@
 namespace doris {
 class RowDescriptor;
 class RuntimeState;
+class SplitPayloadCharge;
 class VExprContext;
 } // namespace doris
 
@@ -43,7 +44,8 @@ class EqualityDeletePredicate final : public VExpr {
 public:
     EqualityDeletePredicate(
             Block delete_block, std::vector<int> field_ids,
-            std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index = nullptr);
+            std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index = nullptr,
+            std::shared_ptr<SplitPayloadCharge> header_charge = nullptr);
     ~EqualityDeletePredicate() override = default;
 
     Status execute(VExprContext* context, Block* block, int* result_column_id) const override;
@@ -76,6 +78,8 @@ private:
     ColumnPtr _evaluate_key_block(const Block& data_key_block) const;
     bool _equal(const Block& data_block, size_t data_row, size_t delete_row) const;
 
+    // A refreshed predicate can outlive the split's original block headers.
+    std::shared_ptr<SplitPayloadCharge> _header_charge;
     std::string _expr_name;
     Block _delete_block;
     std::vector<int> _field_ids;

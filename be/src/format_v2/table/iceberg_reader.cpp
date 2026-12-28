@@ -2030,6 +2030,16 @@ Status IcebergTableReader::_append_equality_delete_predicates(format::FileScanRe
     return Status::OK();
 }
 
+// Block copies share column buffers but own their header vector and column names.
+static size_t equality_block_header_bytes(const Block& block) {
+    const auto& headers = block.get_columns_with_type_and_name();
+    size_t bytes = headers.capacity() * sizeof(ColumnWithTypeAndName);
+    for (const auto& header : headers) {
+        bytes += header.name.size();
+    }
+    return bytes;
+}
+
 Status IcebergTableReader::_append_equality_delete_predicate(
         const EqualityDeleteFilter& filter, const std::vector<EqualityDeleteKeyBinding>& bindings,
         const std::vector<format::ColumnDefinition>& projected_schema,
@@ -2053,8 +2063,17 @@ Status IcebergTableReader::_append_equality_delete_predicate(
         RETURN_IF_ERROR(_convert_equality_delete_filter(filter, comparison_types, &converted));
     }
     const auto& compared = needs_conversion ? converted : filter;
+    std::shared_ptr<SplitPayloadCharge> header_charge;
+    if (_delete_charge) {
+        const auto bytes = equality_block_header_bytes(compared.delete_block) +
+                           field_ids.capacity() * sizeof(int);
+        RETURN_IF_ERROR(SplitPayloadCharge::reserve(cast_set<int64_t>(bytes),
+                                                    _delete_charge->tracker(), &header_charge,
+                                                    _delete_charge->footer_cache()));
+    }
     auto delete_predicate = std::make_shared<EqualityDeletePredicate>(
-            compared.delete_block, std::move(field_ids), compared.hash_index);
+            compared.delete_block, std::move(field_ids), compared.hash_index,
+            std::move(header_charge));
     for (auto& key_expr : key_exprs) {
         delete_predicate->add_child(key_expr);
     }
@@ -2534,7 +2553,8 @@ Status IcebergTableReader::_read_equality_delete_file(const TIcebergDeleteFileDe
         RETURN_IF_ERROR(
                 _load_equality_delete_file(delete_file, scan_params, delete_io_ctx, &filter));
         if (_delete_charge) {
-            size_t bytes = sizeof(filter) + filter.keys.capacity() * sizeof(EqualityDeleteKey);
+            size_t bytes = sizeof(filter) + filter.keys.capacity() * sizeof(EqualityDeleteKey) +
+                           equality_block_header_bytes(filter.delete_block);
             for (const auto& key : filter.keys) {
                 bytes += key.field_name.size();
             }

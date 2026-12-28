@@ -50,6 +50,7 @@
 #include "exec/scan/split_source_connector.h"
 #include "exec/sink/load_stream_stub.h"
 #include "exec/sink/writer/maxcompute/vmc_table_writer.h"
+#include "format/format_common.h"
 #include "format_v2/file_scan_context.h"
 #include "gen_cpp/FrontendService.h"
 #include "gen_cpp/HeartbeatService.h"
@@ -422,7 +423,8 @@ Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool
         state.set_query_mem_tracker(MemTrackerLimiter::create_shared(
                 MemTrackerLimiter::Type::QUERY, "constrained-batch", 64 * 1024));
     }
-    RemoteSplitSourceConnector source(&state, nullptr, source_id, 1, 1);
+    ShardedKVCache scan(1);
+    RemoteSplitSourceConnector source(&state, nullptr, source_id, 1, 1, &scan);
     std::atomic_bool scanner_stop {false};
     FileScanSplit split;
     const auto status = source.get_next(has_next, &split, &scanner_stop);
@@ -436,6 +438,10 @@ Status fetch_test_source(const TNetworkAddress& address, int64_t source_id, bool
         // Verify real RPC admission before the helper moves the descriptor out of its owner.
         EXPECT_TRUE(split.payload_charge &&
                     split.payload_charge->tracker() == state.query_mem_tracker());
+        // Admission can run before a reader opens, so it needs the operator's own cache.
+        auto cache = scan_footer_cache(&scan);
+        EXPECT_NE(cache, nullptr);
+        EXPECT_TRUE(split.payload_charge && split.payload_charge->footer_cache().lock() == cache);
     }
     *range = std::move(split.range);
     return Status::OK();

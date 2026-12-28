@@ -69,12 +69,36 @@ NativeParquetMetadata::NativeParquetMetadata(tparquet::FileMetaData metadata, si
 }
 
 NativeParquetMetadata::~NativeParquetMetadata() {
-    // A reader can outlive LRU eviction. Release the charge with the last metadata owner.
-    if (_query_tracker) {
-        _query_tracker->release(_query_bytes);
-    } else {
+    if (!_query_charge.tracker) {
         ExecEnv::GetInstance()->parquet_meta_tracker()->release(get_mem_size());
+    } else if (_crypto) {
+        // An evicting scanner may hold a reservation for its next batch. Do not
+        // fold another reader's map-node refunds into that private reservation.
+        SCOPED_INIT_THREAD_CONTEXT();
+        auto* manager = thread_context()->thread_mem_tracker_mgr.get();
+        auto reserved = manager->take_reserved_memory();
+        _crypto.reset();
+        manager->flush_untracked_mem();
+        manager->adopt_reserved_memory(std::move(reserved));
     }
+}
+
+NativeParquetMetadata::QueryCharge::~QueryCharge() {
+    if (tracker) {
+        tracker->release(bytes);
+    }
+}
+
+// Estimate the shared key object and its control block separately from the
+// ordered-map node. Only the latter is accounted by the active DorisAllocator.
+static size_t retained_key_bytes(const TFileEncryptionInfo& info, bool include_nodes) {
+    constexpr size_t KEY_OWNER_BYTES = 64;
+    constexpr size_t MAP_NODE_BYTES = 64;
+    size_t bytes = KEY_OWNER_BYTES + info.key.size() + info.aad_prefix.size();
+    for (const auto& entry : info.column_keys) {
+        bytes += KEY_OWNER_BYTES + entry.second.size() + (include_nodes ? MAP_NODE_BYTES : 0);
+    }
+    return bytes;
 }
 
 Status NativeParquetMetadata::charge_encrypted_footer(
@@ -82,29 +106,32 @@ Status NativeParquetMetadata::charge_encrypted_footer(
         std::shared_ptr<MemTrackerLimiter> tracker,
         const SplitPayloadCharge::FooterCache& reclaim) {
     // TopN reopens the file on an RPC worker whose own tracker outlives the query.
+    SCOPED_INIT_THREAD_CONTEXT();
+    const auto& allocator_tracker =
+            thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     if (!tracker) {
-        SCOPED_INIT_THREAD_CONTEXT();
-        tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
+        tracker = allocator_tracker;
     }
     // INSERT SELECT scans use the load limiter even when reading the same encrypted source.
     if (!tracker || (tracker->type() != MemTrackerLimiter::Type::QUERY &&
                      tracker->type() != MemTrackerLimiter::Type::LOAD)) {
         return Status::OK();
     }
-    // Thrift vectors and key buffers use ordinary allocators. Crypto map nodes already
-    // use DorisAllocator, so do not transfer the whole LRU weight to the query.
-    _query_bytes = estimated_cache_bytes() + info.key.size() + info.aad_prefix.size();
-    for (const auto& entry : info.column_keys) {
-        _query_bytes += entry.second.size();
+    // A phase-two worker allocates the map on its own limiter. Include those nodes
+    // in the query reservation only when its allocator has not already counted them.
+    if (tracker == allocator_tracker && !info.column_keys.empty()) {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
     }
+    _query_charge.bytes =
+            estimated_cache_bytes() + retained_key_bytes(info, tracker != allocator_tracker);
     // Waiting until insertion to reclaim the previous file can reject a serial scan.
-    auto charge = [&] { return tracker->try_consume(_query_bytes); };
+    auto charge = [&] { return tracker->try_consume(_query_charge.bytes); };
     if (!(cache ? cache->try_charge(charge)
-                : SplitPayloadCharge::try_consume(tracker, _query_bytes, reclaim))) {
+                : SplitPayloadCharge::try_consume(tracker, _query_charge.bytes, reclaim))) {
         return Status::MemoryLimitExceeded("Cannot retain {} bytes of encrypted Parquet metadata",
-                                           _query_bytes);
+                                           _query_charge.bytes);
     }
-    _query_tracker = std::move(tracker);
+    _query_charge.tracker = std::move(tracker);
     ExecEnv::GetInstance()->parquet_meta_tracker()->release(get_mem_size());
     return Status::OK();
 }
@@ -460,12 +487,8 @@ Status encryption_cache_fingerprint(const TFileEncryptionInfo& info, std::string
 size_t authenticated_footer_charge(const NativeParquetMetadata& metadata,
                                    const std::string& identity, const TFileEncryptionInfo& info) {
     // The LRU and its index each retain the identity. Adaptive state belongs to the parent split.
-    size_t bytes = metadata.estimated_cache_bytes() + 1024 + identity.size() * 2 + info.key.size() +
-                   info.aad_prefix.size();
-    for (const auto& [ordinal, key] : info.column_keys) {
-        bytes += 128 + key.size();
-    }
-    return bytes;
+    return metadata.estimated_cache_bytes() + 1024 + identity.size() * 2 +
+           retained_key_bytes(info, true);
 }
 
 } // namespace

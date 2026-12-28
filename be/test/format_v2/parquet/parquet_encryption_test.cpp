@@ -1356,6 +1356,104 @@ TEST(ParquetEncryptionTest, ReopenedFooterUsesOriginalQueryBudgetOnRpcWorker) {
     EXPECT_EQ(query->consumption(), 0);
 }
 
+TEST(ParquetEncryptionTest, ReopenedColumnKeyMapCountsAgainstTheOriginalQuery) {
+    const std::string column_key(16, 'c');
+    const auto bytes = encrypted_file(true, ::parquet::ParquetDataPageVersion::V1, KEY, false, 4,
+                                      ::parquet::ParquetCipher::AES_GCM_V1, column_key);
+    auto info = parameters();
+    info.__set_version(2);
+    info.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "column-query");
+    auto worker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::GLOBAL, "column-worker");
+    std::shared_ptr<SplitPayloadCharge> charge;
+    ASSERT_TRUE(SplitPayloadCharge::reserve(0, query, &charge).ok());
+    auto open = [&](ParquetFileContext& context) {
+        return context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                            io::FileDescription {}, false, false, &info, nullptr, false, nullptr,
+                            charge);
+    };
+    int64_t direct;
+    {
+        SCOPED_ATTACH_TASK(query);
+        ParquetFileContext context;
+        ASSERT_TRUE(open(context).ok());
+        direct = context.native_metadata->_query_charge.bytes;
+        ASSERT_TRUE(context.close().ok());
+    }
+    EXPECT_EQ(query->consumption(), 0);
+    SCOPED_ATTACH_TASK(worker);
+    ParquetFileContext reopened;
+    // The worker owns the allocator charge for the two tree nodes. The query still
+    // needs room for them in addition to the direct reader's explicit reservation.
+    query->set_limit(direct);
+    EXPECT_TRUE(open(reopened).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    ASSERT_TRUE(reopened.close().ok());
+    EXPECT_EQ(query->consumption(), 0);
+    query->set_limit(-1);
+    ASSERT_TRUE(open(reopened).ok());
+    EXPECT_GT(query->consumption(), direct);
+    ASSERT_TRUE(reopened.close().ok());
+    EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, FooterReservationOutlivesNestedKeyOwners) {
+    auto query =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "footer-teardown");
+    int64_t during_release = 0;
+    {
+        // Observe the last crypto handle during metadata destruction, before the
+        // next scanner can use the bytes occupied by the schema and Thrift tree.
+        std::shared_ptr<const ParquetFileCrypto> handle(
+                nullptr, [&](const ParquetFileCrypto*) { during_release = query->consumption(); });
+        NativeParquetMetadata metadata(tparquet::FileMetaData {}, 1024, std::move(handle));
+        ASSERT_TRUE(metadata.charge_encrypted_footer(parameters(), nullptr, query).ok());
+    }
+    EXPECT_GT(during_release, 0);
+    EXPECT_EQ(query->consumption(), 0);
+}
+
+void verify_idle_column_key_refund(int64_t reserved) {
+    const std::string column_key(16, 'c');
+    const auto bytes = encrypted_file(true, ::parquet::ParquetDataPageVersion::V1, KEY, false, 4,
+                                      ::parquet::ParquetCipher::AES_GCM_V1, column_key);
+    auto info = parameters();
+    info.__set_version(2);
+    info.__set_column_keys({{0, column_key}, {1 << 16, column_key}});
+    auto query =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "idle-column-map");
+    SCOPED_ATTACH_TASK(query);
+    ShardedKVCache scan(1);
+    auto cache = scan_footer_cache(&scan);
+    io::FileDescription description;
+    description.fs_name = "column-storage";
+    ParquetFileContext context;
+    ASSERT_TRUE(context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                             description, false, false, &info, nullptr, false, &scan)
+                        .ok());
+    const auto explicit_bytes = context.native_metadata->_query_charge.bytes;
+    ASSERT_TRUE(context.close().ok());
+    // Simulate a scheduler hand-off after the original scanner flushed its allocations.
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    const auto limit = query->consumption();
+    ASSERT_GT(limit, explicit_bytes);
+    auto* manager = thread_context()->thread_mem_tracker_mgr.get();
+    if (reserved != 0) {
+        ASSERT_TRUE(manager->try_reserve(reserved).ok());
+    }
+    DEFER_RELEASE_RESERVED();
+    query->set_limit(limit + reserved);
+    ASSERT_TRUE(cache->try_charge([&] { return query->try_consume(limit); }));
+    query->release(limit);
+    EXPECT_EQ(manager->reserved_mem(), reserved);
+    EXPECT_EQ(query->consumption(), reserved);
+}
+
+TEST(ParquetEncryptionTest, IdleColumnKeyMapReturnsBufferedCreditsBeforeRetry) {
+    ASSERT_NO_FATAL_FAILURE(verify_idle_column_key_refund(0));
+    ASSERT_NO_FATAL_FAILURE(verify_idle_column_key_refund(4096));
+}
+
 TEST(ParquetEncryptionTest, ColdOpenReclaimsIdleFootersButRespectsPinnedReaders) {
     auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "cold-open");
     std::shared_ptr<SplitPayloadCharge> charge;
@@ -1450,6 +1548,55 @@ TEST(ParquetEncryptionTest, RangeAdmissionReclaimsIdleFootersBeforeOpeningTheNex
     EXPECT_TRUE(source->footer_cache().expired());
     source.reset();
     EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, AdmissionWaitsForOrdinaryFooterReplacement) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "replacement");
+    std::promise<void> detached;
+    std::promise<void> retry;
+    auto ready = detached.get_future();
+    auto release = retry.get_future();
+    AuthenticatedFooterCache cache;
+    auto victim = std::shared_ptr<NativeParquetMetadata>(
+            new NativeParquetMetadata(tparquet::FileMetaData {}, 1024),
+            [&](NativeParquetMetadata* footer) {
+                detached.set_value();
+                EXPECT_EQ(release.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+                delete footer;
+            });
+    ASSERT_TRUE(victim->charge_encrypted_footer(parameters(), &cache, tracker).ok());
+    const auto limit = tracker->consumption();
+    tracker->set_limit(limit);
+    cache.put("victim", victim, AuthenticatedFooterCache::MAX_BYTES);
+    victim.reset();
+    auto replacement = std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 1024);
+    auto insertion = std::async(std::launch::async, [&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        cache.put("next", replacement, replacement->estimated_cache_bytes());
+    });
+    // The victim has left the LRU, but the replacement must still hold the shared
+    // guard until the destructor returns its reservation. No scheduling delay is needed.
+    if (ready.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        retry.set_value();
+        insertion.get();
+        FAIL() << "Replacement did not evict the old footer";
+    }
+    bool first = true;
+    const bool admitted = cache.try_charge([&] {
+        const bool ok = tracker->try_consume(limit);
+        if (std::exchange(first, false)) {
+            EXPECT_FALSE(ok);
+            std::unique_lock guard(cache._reclamation, std::try_to_lock);
+            EXPECT_FALSE(guard.owns_lock());
+            retry.set_value();
+        }
+        return ok;
+    });
+    insertion.get();
+    EXPECT_TRUE(admitted);
+    if (admitted) {
+        tracker->release(limit);
+    }
 }
 
 TEST(ParquetEncryptionTest, DistinctColdOpensRetryAfterSharedReclamation) {

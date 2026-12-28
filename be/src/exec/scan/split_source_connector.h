@@ -189,7 +189,7 @@ private:
 public:
     RemoteSplitSourceConnector(RuntimeState* state, RuntimeProfile::Counter* get_split_timer,
                                int64_t split_source_id, int num_splits, int max_scanners,
-                               ShardedKVCache* cache = nullptr)
+                               ShardedKVCache* cache)
             : _state(state),
               _get_split_timer(get_split_timer),
               _split_source_id(split_source_id),
