@@ -264,9 +264,13 @@ public class CsvFileFormatProperties extends FileFormatProperties {
             throw new AnalysisException(
                     "column_separator and line_delimiter must not contain double quote when csv_quote is true");
         }
+        // A record delimiter can span multiple unquoted NULL cells, e.g. \N|\N.
+        String nullCellAndSeparator = "\\N" + columnSeparator;
+        String adjacentNulls = nullCellAndSeparator.repeat(2 + lineDelimiter.length() / nullCellAndSeparator.length());
         if (splitsCsvNullMarker(columnSeparator, columnSeparator)
                 || splitsCsvNullMarker(lineDelimiter, columnSeparator)
-                || splitsCsvNullMarker(lineDelimiter, lineDelimiter)) {
+                || splitsCsvNullMarker(lineDelimiter, lineDelimiter)
+                || adjacentNulls.contains(lineDelimiter)) {
             throw new AnalysisException("column_separator and line_delimiter must not split the CSV NULL marker "
                     + "when csv_quote is true");
         }

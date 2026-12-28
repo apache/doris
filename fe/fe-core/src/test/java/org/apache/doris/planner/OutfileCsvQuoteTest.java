@@ -175,12 +175,12 @@ public class OutfileCsvQuoteTest {
         BrokerDesc broker = Mockito.mock(BrokerDesc.class);
         Mockito.when(broker.getStorageType()).thenReturn(StorageBackend.StorageType.HDFS);
         Mockito.when(broker.getBackendConfigProperties()).thenReturn(Map.of(
-                "CSV_QUOTE", "true", "Column_Separator", "|", "Line_Delimiter", ";",
+                "CSV_QUOTE", "true", "column_separator", "|", "line_delimiter", ";",
                 "hadoop.username", "doris"));
         ExportJob job = new ExportJob(3);
         job.setBrokerDesc(broker);
         job.setColumnSeparator(",");
-        job.setLineDelimiter("\\n");
+        job.setLineDelimiter("\n");
         job.setCsvQuote("false");
         job.setMaxFileSize("");
         job.setWithBom("false");
@@ -194,10 +194,20 @@ public class OutfileCsvQuoteTest {
         Assertions.assertFalse(clause.toSinkOptions().isCsvQuote());
         Assertions.assertEquals(TDataSinkType.RESULT_FILE_SINK,
                 new ResultFileSink(new PlanNodeId(0), clause, new ArrayList<>()).toThrift().getType());
-        Assertions.assertEquals(",", clause.getColumnSeparator());
-        Assertions.assertEquals("\n", clause.getLineDelimiter());
+        Assertions.assertEquals("|", clause.getColumnSeparator());
+        Assertions.assertEquals(";", clause.getLineDelimiter());
+
+        job.setCsvQuote("true");
+        job.setDeleteExistingFiles("true");
+        Map<String, String> quoted = (Map<String, String>) method.invoke(job);
+        Assertions.assertEquals(",", quoted.get(OutFileClause.PROP_COLUMN_SEPARATOR));
+        Assertions.assertEquals("\n", quoted.get(OutFileClause.PROP_LINE_DELIMITER));
+        Assertions.assertEquals("true", quoted.get(OutFileClause.PROP_DELETE_EXISTING_FILES));
 
         job.setFormat("parquet");
+        job.setCsvQuote("false");
+        Mockito.when(broker.getBackendConfigProperties()).thenReturn(Map.of(
+                "CSV_QUOTE", "true", "hadoop.username", "doris"));
         Map<String, String> parquet = (Map<String, String>) method.invoke(job);
         new OutFileClause(EXPORT_PATH, "parquet", parquet)
                 .analyze(Collections.emptyList(), Collections.emptyList());
@@ -260,6 +270,8 @@ public class OutfileCsvQuoteTest {
                     () -> invokeExportFilePropertyCheck(properties));
             Assertions.assertTrue(exception.getCause().getMessage().contains("must not split the CSV NULL marker"));
         }
+        Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                () -> CsvFileFormatProperties.validateCsvQuoteSeparators(true, "|", "\\N|\\N"));
     }
 
     @Test

@@ -480,10 +480,10 @@ public class ExportJob implements Writable {
 
     private Map<String, String> convertOutfileProperties() {
         final Map<String, String> outfileProperties = Maps.newHashMap();
+        boolean quote = Boolean.parseBoolean(csvQuote);
 
         // file properties
         if (format.equals("csv") || format.equals("csv_with_names") || format.equals("csv_with_names_and_types")) {
-            boolean quote = Boolean.parseBoolean(csvQuote);
             // Quoted exports must write the same separators that were validated before registration.
             outfileProperties.put(OutFileClause.PROP_COLUMN_SEPARATOR,
                     quote ? columnSeparator.replace("\\", "\\\\") : columnSeparator);
@@ -517,11 +517,16 @@ public class ExportJob implements Writable {
             for (Entry<String, String> kv : brokerDesc.getBackendConfigProperties().entrySet()) {
                 String key = kv.getKey();
                 if (!CsvFileFormatProperties.PROP_CSV_QUOTE.equalsIgnoreCase(key)
-                        && !OutFileClause.PROP_COLUMN_SEPARATOR.equalsIgnoreCase(key)
-                        && !OutFileClause.PROP_LINE_DELIMITER.equalsIgnoreCase(key)) {
+                        && !(quote && (OutFileClause.PROP_COLUMN_SEPARATOR.equalsIgnoreCase(key)
+                                || OutFileClause.PROP_LINE_DELIMITER.equalsIgnoreCase(key)
+                                || OutFileClause.PROP_DELETE_EXISTING_FILES.equalsIgnoreCase(key)))) {
                     outfileProperties.put(key, kv.getValue());
                 }
             }
+        }
+        if (quote) {
+            outfileProperties.put(OutFileClause.PROP_DELETE_EXISTING_FILES,
+                    Boolean.toString(Boolean.parseBoolean(deleteExistingFiles)));
         }
         return outfileProperties;
     }

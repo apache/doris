@@ -266,6 +266,7 @@ public class StmtExecutor {
     private final Profile profile;
     // Direct execute() calls finish their own profiles.
     private boolean isInQueryRetry;
+    private boolean quotedOutfileDestinationPrepared;
     // queryRetry must finish the profile.
     private boolean finishProfileInQueryRetry;
     private Boolean isForwardedToMaster = null;
@@ -2143,6 +2144,11 @@ public class StmtExecutor {
         if (!outFileClause.shouldDeleteExistingFiles()) {
             return;
         }
+        // A retry can build a new sink after the first attempt already deleted the destination.
+        if (outFileClause.isCsvQuote() && quotedOutfileDestinationPrepared) {
+            fileSink.setDeleteExistingFiles(false);
+            return;
+        }
         Preconditions.checkState(execution != null,
                 "delete_existing_files requires a remote outfile sink");
         Preconditions.checkState(execution.storageType() != StorageType.LOCAL,
@@ -2158,6 +2164,7 @@ public class StmtExecutor {
                 throw new UserException(cancelReason.getErrorMsg());
             }
             fs.delete(Location.of(FileSystemUtil.extractParentDirectory(filePath)), true);
+            quotedOutfileDestinationPrepared = outFileClause.isCsvQuote();
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
         }

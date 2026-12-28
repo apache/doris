@@ -1552,6 +1552,30 @@ public class StmtExecutorTest extends TestWithFeService {
     }
 
     @Test
+    public void testQuotedOutfileRetryDeletesTheDestinationOnce() throws Exception {
+        OutFileClause clause = new OutFileClause("hdfs://nn/export/part", "csv", Map.of(
+                "hadoop.username", "doris", "csv_quote", "true", "delete_existing_files", "true"));
+        boolean previous = Config.enable_delete_existing_files;
+        try {
+            Config.enable_delete_existing_files = true;
+            clause.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
+        } finally {
+            Config.enable_delete_existing_files = previous;
+        }
+        ResultFileSink first = new ResultFileSink(new PlanNodeId(1), clause, new ArrayList<>(List.of("id")));
+        ResultFileSink retry = new ResultFileSink(new PlanNodeId(2), clause, new ArrayList<>(List.of("id")));
+        StmtExecutor executor = new StmtExecutor(connectContext, "select 1");
+        FileSystem fs = Mockito.mock(FileSystem.class);
+        try (MockedStatic<FileSystemFactory> files = Mockito.mockStatic(FileSystemFactory.class)) {
+            files.when(() -> FileSystemFactory.getFileSystem(clause.getBrokerDesc())).thenReturn(fs);
+            executor.prepareOutfile(first);
+            executor.prepareOutfile(retry);
+            Mockito.verify(fs).delete(Location.of("hdfs://nn/export/"), true);
+        }
+        Assertions.assertFalse(retry.getSuccessFileOptions().isDeleteExistingFiles());
+    }
+
+    @Test
     public void testParseByNereidsSetsParsedStatementOnStatementContext() throws Exception {
         // This test verifies the fix for a bug in multi-FE environments where
         // parseByNereids() did not propagate the parsed statement to the
