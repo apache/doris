@@ -148,13 +148,7 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
 
         // Keep the batch below writer scaling thresholds. Random routing used to put
         // every new partition on one writer, exceeding its default limit of 128.
-        def live = sql_return_maparray("show backends").count { it.Alive.toString().equalsIgnoreCase("true") }
-        if (live >= 2) {
-            sql "set enable_strict_consistency_dml=false"
-            sql "set enable_iceberg_merge_partitioning=false"
-            sql "set parallel_pipeline_task_num=2"
-            sql "set enable_profile=true"
-            sql "set profile_level=2"
+        def checkDistributedRouting = {
             def profiles = new ProfileAction(context)
             for (String mode in ["dv", "cow"]) {
                 String table = "route_${mode}"
@@ -224,8 +218,20 @@ suite("test_deltalake_merge", "p0,external,deltalake,external_docker") {
                 assertSparkDorisResultEquals(reference("""select ${changes}
                         from table_changes_by_path('${path}',2,3) ${order}"""), events)
             }
-            sql "set enable_profile=false"
-            sql "set enable_iceberg_merge_partitioning=true"
+        }
+
+        def live = sql_return_maparray("show backends").count { it.Alive.toString().equalsIgnoreCase("true") }
+        if (live >= 2) {
+            // The earlier MERGE cases disable strict consistency. Here both plans must route new rows by p.
+            def settings = [enable_strict_consistency_dml: true, enable_iceberg_merge_partitioning: true,
+                            parallel_pipeline_task_num: 2, enable_profile: true, profile_level: 2]
+            def saved = settings.keySet().collectEntries { name -> [(name): sql("show variables like '${name}'")[0][1]] }
+            try {
+                settings.each { name, value -> sql "set ${name}=${value}" }
+                checkDistributedRouting()
+            } finally {
+                saved.each { name, value -> sql "set ${name}=${value}" }
+            }
         }
     }
 
