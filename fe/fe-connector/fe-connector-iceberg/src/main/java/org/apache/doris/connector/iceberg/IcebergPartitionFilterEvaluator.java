@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
@@ -49,6 +50,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /** Owned by one scan's single-threaded file iterator. Only immutable indices leave the iterator. */
 final class IcebergPartitionFilterEvaluator {
@@ -62,6 +64,7 @@ final class IcebergPartitionFilterEvaluator {
     private final Schema schema;
     private final IcebergPredicateConverter converter;
     private final List<ConnectorExpression> conjuncts;
+    private final Map<Integer, PartitionSpec> specs = new HashMap<>();
     private final Map<Integer, Map<Integer, Evaluator>> evaluators = new HashMap<>();
     private final Map<Integer, Map<Integer, Evaluator>> orcEvaluators = new HashMap<>();
 
@@ -70,6 +73,13 @@ final class IcebergPartitionFilterEvaluator {
         this.converter = new IcebergPredicateConverter(schema, zone);
         this.conjuncts = filter instanceof ConnectorAnd
                 ? ((ConnectorAnd) filter).getConjuncts() : Collections.singletonList(filter);
+    }
+
+    Set<Integer> enforced(DataFile file, Supplier<PartitionSpec> taskSpec) {
+        // Iceberg hashes the full schema even on a task.spec() parser cache hit. Resolve the
+        // historical binding once per spec ID within this scan, including specs with no proofs.
+        PartitionSpec spec = specs.computeIfAbsent(file.specId(), id -> taskSpec.get());
+        return enforced(spec, file.partition(), file.format());
     }
 
     Set<Integer> enforced(PartitionSpec spec, StructLike partition, FileFormat format) {

@@ -2333,7 +2333,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // A delete file can require a key even after the last SQL predicate on that key disappears.
         if (file.partitionFilters != null) {
             file.enforced = file.deleteCarriers.isEmpty()
-                    ? file.partitionFilters.enforced(task.spec(), dataFile.partition(), dataFile.format())
+                    ? file.partitionFilters.enforced(dataFile, task::spec)
                     : Collections.emptySet();
         }
         return file;

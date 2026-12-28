@@ -53,11 +53,32 @@ import java.time.LocalDateTime;
 import java.time.ZoneOffset;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 
 class IcebergPartitionFilterEvaluatorTest {
     private static final Schema SCHEMA = new Schema(
             Types.NestedField.optional(1, "ts", Types.TimestampType.withoutZone()),
             Types.NestedField.optional(2, "id", Types.IntegerType.get()));
+
+    @Test
+    void loadsEachTaskSpecOnceEvenWhenNoPredicateIsProven() {
+        IcebergPartitionFilterEvaluator evaluator = new IcebergPartitionFilterEvaluator(
+                SCHEMA, ZoneOffset.UTC, intPredicate(ConnectorComparison.Operator.EQ, 7));
+        PartitionSpec byDay = PartitionSpec.builderFor(SCHEMA).withSpecId(1).day("ts").build();
+        PartitionSpec byId = PartitionSpec.builderFor(SCHEMA).withSpecId(2).identity("id").build();
+        AtomicInteger loads = new AtomicInteger();
+        for (PartitionSpec spec : List.of(byDay, byId, byDay, byId)) {
+            PartitionData partition = new PartitionData(spec.partitionType());
+            partition.set(0, 7);
+            DataFile file = DataFiles.builder(spec).withPath("data/file.parquet").withPartition(partition)
+                    .withRecordCount(1).withFileSizeInBytes(1024).build();
+            Assertions.assertEquals(spec == byId ? Set.of(0) : Set.of(), evaluator.enforced(file, () -> {
+                loads.incrementAndGet();
+                return spec;
+            }));
+        }
+        Assertions.assertEquals(2, loads.get());
+    }
 
     @Test
     void wholeDayBoundsAreEnforcedButWithinDayBoundRemains() {
