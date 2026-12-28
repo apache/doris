@@ -78,6 +78,7 @@ struct AdaptivePredicateStats {
     double cost_per_input_row_ns = 0;
     double survival_ratio = 1;
     size_t samples = 0;
+    size_t eligible_batches = 0;
 };
 
 struct ParquetAdaptiveSnapshot {
@@ -382,6 +383,7 @@ private:
     std::map<size_t, ColumnPtr> _pending_predicate_columns;
     SelectionVector _pending_output_selection;
 
+    std::optional<int64_t> _first_masked_row;
     bool _current_predicate_prefetched = false;
     bool _current_non_predicate_prefetched = false;
     bool _current_merge_range_active = false;

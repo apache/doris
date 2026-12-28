@@ -61,8 +61,7 @@ struct FineFilter {
 
     static std::shared_ptr<FineFilter> create(int64_t base, size_t count,
                                               const std::shared_ptr<MemTrackerLimiter>& tracker);
-    // Reserve the charged workspace under cache resize protection; allocate its
-    // potentially large bitmap only after releasing the guard.
+    // Charge the workspace against the shared builder limit before allocating the bitmap.
     static std::shared_ptr<FineFilter> reserve(int64_t base, size_t count,
                                                const std::shared_ptr<MemTrackerLimiter>& tracker,
                                                int rows_per_bit);
@@ -243,7 +242,9 @@ public:
     }
 
 private:
-    size_t fine_entry_limit() { return get_capacity() / _shards / 4; }
+    // Both resize paths publish capacity / 4 atomically after resizing the shards.
+    // Planning can use the last completed limit without waiting for a resize.
+    size_t fine_entry_limit() const { return _fine_builders->limit() / _shards; }
 
     std::array<std::mutex, 64> _publish_locks;
     std::shared_mutex _resize_guard;

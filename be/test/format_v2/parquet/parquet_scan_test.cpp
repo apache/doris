@@ -97,6 +97,7 @@
 #include "storage/utils.h"
 #include "testutil/benchmark_control.h"
 #include "testutil/mock/mock_query_context.h"
+#include "testutil/scoped_condition_cache.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/coding.h"
@@ -4016,6 +4017,91 @@ TEST_F(ParquetScanTest, FineCacheBoundsSparseReadsBeforeDenseTail) {
     EXPECT_EQ(adaptive->restore(*digest).predicate_batch_sequence, 11);
 }
 
+TEST_F(ParquetScanTest, FineCachePrefetchAndSamplingFollowActualMask) {
+    using namespace format::parquet;
+    constexpr int batch = 128;
+    constexpr int group = 16 * batch;
+    // The first group is dense. Only the first probe of each later group is sparse.
+    std::vector<int32_t> ids(3 * group, 13);
+    for (int start : {group, 2 * group}) {
+        std::fill_n(ids.begin() + start + 1, batch - 1, 1);
+    }
+    auto values = build_int32_array(ids);
+    auto type = arrow::schema({arrow::field("a", arrow::int32(), false),
+                               arrow::field("b", arrow::int32(), false),
+                               arrow::field("out", arrow::int32(), false)});
+    write_table(_file_path, arrow::Table::Make(type, {values, values, values}), group, false, false,
+                false);
+    io::FileReaderSPtr local;
+    ASSERT_TRUE(io::global_local_filesystem()->open_file(_file_path, &local).ok());
+    io::IOContext io_ctx;
+    io::FileDescription file;
+    file.path = _file_path;
+    file.file_size = local->size();
+    ParquetFileContext context;
+    ASSERT_TRUE(context.open(local, &io_ctx, false, file).ok());
+    std::vector<std::unique_ptr<ParquetColumnSchema>> schema;
+    ASSERT_TRUE(build_parquet_column_schema(context.native_metadata->schema(), &schema).ok());
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto request = std::make_shared<format::FileScanRequest>();
+    format::FileScanRequestBuilder builder(request.get());
+    for (int col : {0, 1}) {
+        ASSERT_TRUE(builder.add_predicate_column(format::LocalColumnId(col)).ok());
+        request->conjuncts.push_back(create_int32_runtime_in_conjunct(col, {13, 17}, 8 + col));
+    }
+    ASSERT_TRUE(builder.add_non_predicate_column(format::LocalColumnId(2)).ok());
+    auto plan = std::make_shared<RowGroupScanPlan>();
+    ASSERT_TRUE(plan_parquet_row_groups(*context.native_metadata, schema, *request, {}, false,
+                                        plan.get(), &state.timezone_obj(), &state, &context)
+                        .ok());
+    ASSERT_EQ(plan->row_groups.size(), 3);
+    auto ctx = std::make_shared<ConditionCacheContext>();
+    ctx->is_hit = true;
+    ctx->filter_result = std::make_shared<std::vector<bool>>(3, true);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "mask");
+    ctx->fine = FineFilter::create(0, 3, tracker);
+    ASSERT_TRUE(ctx->fine);
+    for (int start : {group, 2 * group}) {
+        memset(ctx->fine->keep.get() + start / 8, 0, batch / 8);
+        ctx->fine->keep[start / 8] = 1;
+    }
+    ParquetScanScheduler scheduler;
+    scheduler.set_plan(plan);
+    scheduler.set_batch_size(batch);
+    scheduler.set_scan_request(request);
+    scheduler.set_runtime_state(&state);
+    scheduler.set_timezone(&state.timezone_obj());
+    scheduler.set_condition_cache_context(ctx);
+    scheduler.set_merge_read_options(nullptr, 1);
+    scheduler._predicate_survival_ratio = 1;
+    bool opened = false;
+    ASSERT_TRUE(scheduler.open_next_row_group(context, schema, *request, &opened).ok());
+    ASSERT_TRUE(opened);
+    ASSERT_FALSE(scheduler._current_merge_range_active);
+    EXPECT_TRUE(scheduler._current_non_predicate_prefetched);
+    EXPECT_EQ(scheduler.adaptive_predicate_prefetch_columns(*request, request->predicate_columns)
+                      .size(),
+              2);
+    for (int probe = 0; probe < 48; ++probe) {
+        Block block;
+        for (const auto& col : schema) {
+            block.insert({col->type->create_column(), col->type, col->name});
+        }
+        size_t rows = 0;
+        bool eof = false;
+        ASSERT_TRUE(scheduler.read_next_batch(context, schema, &block, &rows, &eof).ok());
+        const bool masked = probe == 16 || probe == 32;
+        ASSERT_EQ(rows, masked ? 1 : batch);
+        // Probes 16 and 32 must not train the predicates or consume a due sample.
+        for (size_t position : {0, 1}) {
+            auto samples = scheduler._predicate_runtime_stats.at(position).samples;
+            if (probe == 16) EXPECT_EQ(samples, 8);
+            if (probe == 17 || probe == 32) EXPECT_EQ(samples, 9);
+            if (probe == 47) EXPECT_EQ(samples, 10);
+        }
+    }
+}
+
 TEST_F(ParquetScanTest, FineCacheLimitsJoinedProbeForWideAndNestedProjection) {
     constexpr int batch = 4096;
     constexpr int count = batch * 2;
@@ -4275,9 +4361,9 @@ TEST_F(ParquetScanTest, FineCacheFallsBackToGroupedHintWhenExactDoesNotFit) {
                 arrow::Table::Make(arrow::schema({arrow::field("id", arrow::int32(), false)}),
                                    {values}),
                 count, false, false, false);
-    segment_v2::ConditionCache cache(1024 * 1024, 16);
+    segment_v2::ScopedConditionCache cache;
     segment_v2::ConditionCache::ExternalCacheKey key("grouped", 1, 1, 0, 0, 1, 1);
-    auto fine = cache.try_build_fine(
+    auto fine = cache.get()->try_build_fine(
             0, granules,
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "grouped"),
             key.encode().size());

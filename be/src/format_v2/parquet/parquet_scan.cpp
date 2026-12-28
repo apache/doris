@@ -118,23 +118,23 @@ constexpr int64_t WORD_BYTES = sizeof(uint64_t);
 constexpr int64_t WORD_ROWS = FineFilter::BYTE_ROWS * WORD_BYTES;
 static_assert(ConditionCacheContext::GRANULE_SIZE % WORD_ROWS == 0);
 
-// An adaptive probe can span more than the caller's batch. Keep that width only
-// when the cache cannot remove any rows in the interval; otherwise use the
-// smaller sparse/empty windows so a surviving row never pulls an empty page in.
-static bool cached_range_is_unmasked(const FineFilter& fine, int64_t first_row, int64_t rows) {
-    for (int64_t pos = 0; pos < rows;) {
-        const auto row = first_row + pos;
-        const auto index = row / WORD_ROWS - fine.first_byte / WORD_BYTES;
-        const auto offset = row % WORD_ROWS;
-        const auto length = std::min(WORD_ROWS - offset, rows - pos);
-        if (index >= 0 && std::cmp_less(index, fine.bytes / WORD_BYTES)) {
-            const auto mask = UINT64_MAX >> (WORD_ROWS - length);
-            const auto word = decode_fixed64_le(fine.keep.get() + index * WORD_BYTES);
-            if (((word >> offset) & mask) != mask) return false;
-        }
-        pos += length;
+// Coordinates are bitmap bits (file rows for exact hints). Skip uncovered prefixes and
+// suffixes in constant time. A hint can cover just one split of a much larger source.
+static std::optional<int64_t> first_masked_bit(const FineFilter& fine, int64_t first_bit,
+                                               int64_t bits) {
+    const auto base = fine.first_byte * FineFilter::BYTE_ROWS;
+    first_bit -= base;
+    const auto end = std::min<int64_t>(first_bit + bits, fine.bytes * FineFilter::BYTE_ROWS);
+    for (auto bit = std::max<int64_t>(0, first_bit); bit < end;) {
+        const auto offset = bit % WORD_ROWS;
+        const auto length = std::min(WORD_ROWS - offset, end - bit);
+        const auto mask = UINT64_MAX >> (WORD_ROWS - length);
+        const auto word = decode_fixed64_le(fine.keep.get() + (bit / WORD_ROWS) * WORD_BYTES);
+        const auto removed = ~(word >> offset) & mask;
+        if (removed) return base + bit + std::countr_zero(removed);
+        bit += length;
     }
-    return true;
+    return std::nullopt;
 }
 
 // Join at most eight sparse batches. For a proven-empty prefix, skip up to the
@@ -899,7 +899,9 @@ void ParquetAdaptiveContext::publish(uint64_t predicate_digest,
     auto& current = _snapshots[predicate_digest];
     for (const auto& [position, incoming_stats] : incoming_snapshot.predicate_runtime_stats) {
         auto& current_stats = current.predicate_runtime_stats[position];
-        if (incoming_stats.samples >= current_stats.samples) {
+        if (incoming_stats.samples > current_stats.samples ||
+            (incoming_stats.samples == current_stats.samples &&
+             incoming_stats.eligible_batches >= current_stats.eligible_batches)) {
             current_stats = incoming_stats;
         }
     }
@@ -1513,6 +1515,7 @@ void ParquetScanScheduler::reset_current_row_group() {
     _current_predicate_columns.clear();
     _current_non_predicate_columns.clear();
     _current_join_selection_rows = 0;
+    _first_masked_row.reset();
     _current_row_group_request.reset();
     _current_dictionary_filters.clear();
     _current_dictionary_residual_conjuncts.clear();
@@ -1628,9 +1631,8 @@ std::vector<format::LocalColumnIndex> ParquetScanScheduler::adaptive_predicate_p
         }
     }
     auto ordered = detail::order_adaptive_predicates(positions, _predicate_runtime_stats);
-    // For a fine hit, defer speculative later stages until we have unfiltered samples.
-    if (detail::cached_fine_filter(_condition_cache_ctx.get()) && ordered.size() > 1 &&
-        !schedule.single_column_conjuncts.empty() &&
+    // Defer later stages only if this group's inputs can be reduced by the hint.
+    if (_first_masked_row && ordered.size() > 1 && !schedule.single_column_conjuncts.empty() &&
         detail::missing_samples(ordered, _predicate_runtime_stats)) {
         ordered.resize(1);
     } else {
@@ -1872,6 +1874,20 @@ Status ParquetScanScheduler::open_next_row_group(
     _current_row_group_first_row = row_group_plan.first_file_row;
     _current_row_group_rows_read = 0;
     _current_selected_ranges = row_group_plan.selected_ranges;
+    // A sibling group can be sparse while all selected rows here are still candidates.
+    // Remember the first masked row so batches in a dense prefix do not rescan the bitmap.
+    const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get());
+    if (fine) {
+        for (const auto& range : _current_selected_ranges) {
+            const auto first = _current_row_group_first_row + range.start;
+            const auto bit = first / fine->rows_per_bit;
+            const auto last = (first + (range.length - 1)) / fine->rows_per_bit;
+            if (auto masked = detail::first_masked_bit(*fine, bit, last - bit + 1)) {
+                _first_masked_row = *masked * fine->rows_per_bit;
+                break;
+            }
+        }
+    }
     _current_offset_indexes = std::move(row_group_plan.offset_indexes);
     // Condition Cache and split planning can narrow logical ranges without a physical OffsetIndex.
     // Native readers must keep the sequential level/value cursor path valid in that case; only a
@@ -1998,8 +2014,7 @@ Status ParquetScanScheduler::open_next_row_group(
                 false, _scan_profile.column_reader_profile, &column_reader, local_read_ahead));
         _current_non_predicate_columns[local_id] = std::move(column_reader);
     }
-    if (const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get());
-        fine && fine->rows_per_bit == 1) {
+    if (_first_masked_row && fine->rows_per_bit == 1) {
         // Reader structure is stable for this Row Group. Budget only extra sparse joins;
         // the current caller/adaptive row cap is resolved independently on each probe.
         const auto flat_readers = [&](const auto& readers) {
@@ -2024,11 +2039,9 @@ Status ParquetScanScheduler::open_next_row_group(
     }
     if (!_current_merge_range_active &&
         ((request.conjuncts.empty() && request.delete_conjuncts.empty()) ||
-         (_predicate_survival_ratio >= 0.8 &&
-          !detail::cached_fine_filter(_condition_cache_ctx.get())))) {
-        // With no row-level filters there is no lazy-read decision to wait for, so start warming
-        // output chunks immediately after their readers are created. Filtered scans still defer
-        // this until at least one row survives the predicate phase.
+         (_predicate_survival_ratio >= 0.8 && !_first_masked_row))) {
+        // With no row filters, or a high survival rate and no local masking, start
+        // warming output chunks immediately. Otherwise wait for a surviving row.
         RETURN_IF_ERROR(prefetch_current_row_group_columns(
                 file_context, file_schema, request,
                 physical_non_predicate_columns(row_group_request),
@@ -2596,7 +2609,7 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
     };
     remember_residual_positions(schedule.remaining_conjuncts);
     remember_residual_positions(request.delete_conjuncts);
-    const size_t predicate_batch_sequence = _predicate_batch_sequence++;
+    ++_predicate_batch_sequence;
     const bool can_read_predicate_columns_round_by_round = schedule.supports_lazy_materialization;
     auto& read_column_positions = _read_column_positions_scratch;
     read_column_positions.clear();
@@ -3047,9 +3060,11 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
             const auto block_position = position_it->second.value();
             const uint16_t rows_before = *selected_rows;
             auto& stats = _predicate_runtime_stats[position];
+            // If probes 16, 32, ... are all masked, using the physical sequence here
+            // would never sample again. Count only representative inputs to this predicate.
             const bool sample =
                     sample_predicates && detail::should_sample_adaptive_predicate(
-                                                 stats.samples, predicate_batch_sequence);
+                                                 stats.samples, stats.eligible_batches++);
             const int64_t start_ns = sample ? MonotonicNanos() : 0;
             bool used_dictionary_filter = false;
             bool used_direct_reader_filter = false;
@@ -3164,9 +3179,10 @@ Status ParquetScanScheduler::read_filter_columns(int64_t batch_rows,
     Defer resume_rf_sampling([&] {
         if (pause_rf_sampling) pause_runtime_filters(false);
     });
-    if (const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get())) {
-        const auto start = _current_row_group_first_row + _current_row_group_rows_read;
-        *selected_rows = detail::select_cached_rows(*fine, start, *selected_rows, selection);
+    const auto start = _current_row_group_first_row + _current_row_group_rows_read;
+    if (_first_masked_row && start + batch_rows > *_first_masked_row) {
+        *selected_rows = detail::select_cached_rows(*_condition_cache_ctx->fine, start,
+                                                    *selected_rows, selection);
         update_counter_if_not_null(_scan_profile.condition_cache_fine_filtered_rows,
                                    batch_rows - *selected_rows);
         if (*selected_rows == 0) {
@@ -3591,14 +3607,17 @@ Status ParquetScanScheduler::read_next_batch(
                 _current_row_group_first_row + _current_row_group_rows_read;
         int64_t batch_rows = std::min(row_cap, remaining_rows);
         // The non-lazy path returns before applying the bitmap in read_filter_columns().
-        const auto* fine = detail::cached_fine_filter(_condition_cache_ctx.get());
+        const auto* fine =
+                _first_masked_row && batch_first_file_row + batch_rows > *_first_masked_row
+                        ? _condition_cache_ctx->fine.get()
+                        : nullptr;
         if (fine && fine->rows_per_bit == 1 && !_pending_request && !_active_request->row_ids &&
             !_active_request->conjuncts.empty() && _active_request->delete_conjuncts.empty() &&
             _active_request->count_star_placeholder_columns.empty() &&
             predicate_conjunct_schedule(*_active_request).supports_lazy_materialization) {
             const int64_t base_batch = std::min(_batch_size, remaining_rows);
             if (batch_rows <= base_batch ||
-                !detail::cached_range_is_unmasked(*fine, batch_first_file_row, batch_rows)) {
+                detail::first_masked_bit(*fine, batch_first_file_row, batch_rows)) {
                 const int64_t join_limit = std::min(8 * _batch_size, _current_join_selection_rows);
                 batch_rows = detail::cached_batch_rows(*fine, batch_first_file_row, remaining_rows,
                                                        base_batch, join_limit);

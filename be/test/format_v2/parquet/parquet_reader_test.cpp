@@ -5223,6 +5223,10 @@ TEST_F(NewParquetReaderTest, ConditionCacheFineAcrossUnalignedChildren) {
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-split");
     auto fine = FineFilter::create(1, 3, tracker);
     ASSERT_TRUE(fine);
+    ASSERT_EQ(fine->rows_per_bit, 1);
+    constexpr size_t bytes_per_granule =
+            ConditionCacheContext::GRANULE_SIZE / FineFilter::BYTE_ROWS;
+    ASSERT_EQ(fine->bytes, 3 * bytes_per_granule);
     auto merged = std::make_shared<std::vector<bool>>(3, false);
     for (bool hit : {false, true}) {
         std::vector<int64_t> ids;
@@ -5265,11 +5269,12 @@ TEST_F(NewParquetReaderTest, ConditionCacheFineAcrossUnalignedChildren) {
             }
             auto* counter = profile.get_counter("ConditionCacheFineFilteredRows");
             ASSERT_NE(counter, nullptr);
-            // Each child can prune all but one 16-row group in its complete granule.
-            EXPECT_EQ(counter->value(), hit ? 2048 - 16 : 0);
+            // Only row 2061 or 8191 survives in each child's complete granule.
+            EXPECT_EQ(counter->value(), hit ? ConditionCacheContext::GRANULE_SIZE - 1 : 0);
         }
         EXPECT_EQ(ids, std::vector<int64_t>({2061, 4096, 5120, 8191}));
-        for (size_t byte = 16; byte < 32; ++byte) {
+        // Neither child owns the entire middle granule [4096, 6144).
+        for (size_t byte = bytes_per_granule; byte < 2 * bytes_per_granule; ++byte) {
             EXPECT_EQ(fine->keep[byte], 0xff);
         }
     }

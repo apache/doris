@@ -30,6 +30,7 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <future>
 #include <memory>
 #include <optional>
@@ -2437,8 +2438,8 @@ TEST(NativeTableReaderTest, SinglePhysicalSplitReusesPlanningReader) {
     EXPECT_EQ(fake_state->init_count, 1);
     EXPECT_EQ(fake_state->close_count, 0);
     for (const auto* counter_name :
-         {"NativeTableReader", "CreateReaderTime", "FileReader", "FileReaderInitTime",
-          "OpenReaderTime", "FileReaderOpenTime"}) {
+         {"TableReader", "CreateReaderTime", "FileReader", "FileReaderInitTime", "OpenReaderTime",
+          "FileReaderOpenTime"}) {
         const auto* counter = profile.get_counter(counter_name);
         ASSERT_NE(counter, nullptr) << counter_name;
         EXPECT_GT(counter->value(), 0) << counter_name;
@@ -2616,7 +2617,7 @@ TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesZeroAndManyChildren) {
         }
         EXPECT_TRUE(fake_state->physical_split_saw_open_request);
         EXPECT_EQ(fake_state->close_count, 1);
-        for (const auto* counter_name : {"NativeTableReader", "CreateReaderTime", "FileReader",
+        for (const auto* counter_name : {"TableReader", "CreateReaderTime", "FileReader",
                                          "FileReaderInitTime", "FileReaderCloseTime"}) {
             const auto* counter = profile.get_counter(counter_name);
             ASSERT_NE(counter, nullptr) << counter_name;
@@ -2821,7 +2822,7 @@ TEST(NativeTableReaderTest, PhysicalSplitPlanningProfilesAndClosesFailedReaders)
         EXPECT_EQ(error.code(),
                   fail_during_init ? ErrorCode::NOT_FOUND : ErrorCode::INTERNAL_ERROR);
         EXPECT_EQ(fake_state->close_count, 1);
-        for (const auto* counter_name : {"NativeTableReader", "CreateReaderTime", "FileReader",
+        for (const auto* counter_name : {"TableReader", "CreateReaderTime", "FileReader",
                                          "FileReaderInitTime", "FileReaderCloseTime"}) {
             const auto* counter = profile.get_counter(counter_name);
             ASSERT_NE(counter, nullptr) << counter_name;
@@ -5170,9 +5171,8 @@ TEST(NativeTableReaderTest, ConditionCacheAllowsRuntimeFilterCoveredBySplitDiges
 }
 
 TEST(NativeTableReaderTest, ConditionCacheChildrenMustMatchPruningParent) {
-    const auto path =
-            (std::filesystem::temp_directory_path() / "doris_condition_cache_parent_key.parquet")
-                    .string();
+    const test::ScopedTempDirectory directory("condition_cache_parent");
+    const auto path = (directory.path() / "input.parquet").string();
     constexpr int64_t rows = ConditionCacheContext::GRANULE_SIZE;
     std::vector<int32_t> ids(3 * rows, 2);
     std::fill_n(ids.begin() + rows, rows, 1);
@@ -5255,7 +5255,6 @@ TEST(NativeTableReaderTest, ConditionCacheChildrenMustMatchPruningParent) {
         read(source, false, 3 * rows, false);
         read(source, false, 3 * rows, true);
     }
-    std::filesystem::remove(path);
 }
 
 TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEntry) {
@@ -5339,6 +5338,24 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEn
     EXPECT_EQ(handle.get_base_granule(), 0);
 }
 
+// The parent hashes the file-local predicate, whose slot identity can differ from the table
+// slot. Build the expected key independently of the child readers under test.
+void localize_fragment_key(const std::vector<ColumnDefinition>& columns,
+                           const std::vector<ColumnDefinition>& schema,
+                           const VExprContextSPtr& predicate,
+                           segment_v2::ConditionCache::ExternalCacheKey* key) {
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper.create_mapping(columns, {}, schema).ok());
+    TableFilter filter {.conjunct = predicate, .global_indices = {GlobalIndex(0)}};
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({filter}, columns, &request).ok());
+    ASSERT_EQ(request.conjuncts.size(), 1);
+    const auto localized = request.conjuncts.front()->get_digest(0xcbf29ce484222325ULL);
+    ASSERT_NE(localized, 0);
+    key->digest = HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&localized),
+                                             sizeof(localized), key->digest);
+}
+
 TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenAssembleFragmentsOnceInAnyOrder) {
     constexpr int CHILDREN = 128;
     constexpr int64_t FILE_SIZE = CHILDREN * 100;
@@ -5355,9 +5372,8 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenAssembleFragmentsOnceIn
         segment_v2::ConditionCache::ExternalCacheKey key(
                 "fragment-input", 17, FILE_SIZE, DIGEST, 0, FILE_SIZE,
                 segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
-        const auto localized = predicate->get_digest(0xcbf29ce484222325ULL);
-        key.digest = HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&localized),
-                                                sizeof(localized), DIGEST);
+        ASSERT_NO_FATAL_FAILURE(
+                localize_fragment_key(projected_columns, file_schema, predicate, &key));
         auto context = std::make_shared<ConditionCacheSplitContext>(CHILDREN, key.encode());
         std::vector<const std::vector<bool>*> buffers;
         for (int completed = 0; completed < CHILDREN; ++completed) {
@@ -5434,12 +5450,10 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenRejectMismatchedOrIncom
         set_name_identifiers(&columns);
         auto predicate = prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 0));
         constexpr uint64_t digest_seed = 23;
-        const auto localized = predicate->get_digest(0xcbf29ce484222325ULL);
-        const auto digest = HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&localized),
-                                                       sizeof(localized), digest_seed);
         segment_v2::ConditionCache::ExternalCacheKey parent_key(
-                "incomplete-fragment-input", 0, -1, digest, 0, 200,
+                "incomplete-fragment-input", 0, -1, digest_seed, 0, 200,
                 segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
+        ASSERT_NO_FATAL_FAILURE(localize_fragment_key(columns, schema, predicate, &parent_key));
         auto context = std::make_shared<ConditionCacheSplitContext>(2, parent_key.encode());
         std::vector<segment_v2::ConditionCache::ExternalCacheKey> keys;
         for (int child = 0; child < 2; ++child) {
@@ -5472,8 +5486,12 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenRejectMismatchedOrIncom
             bool eos = false;
             ASSERT_TRUE(reader.get_block(&block, &eos).ok());
             keys.push_back(reader.TEST_condition_cache_key());
-            if (child == 0) {
+            if (child == 1 && failure == 0) {
+                EXPECT_NE(keys.back().encode(), parent_key.encode());
+            } else {
                 EXPECT_EQ(keys.back().encode(), parent_key.encode());
+            }
+            if (child == 0) {
                 EXPECT_TRUE(context->valid);
             }
             ASSERT_TRUE(reader.close().ok());
@@ -5642,7 +5660,8 @@ TEST(NativeTableReaderTest, ConditionCacheLateRefreshBeforeOpenUsesRefreshedDige
 TEST(NativeTableReaderTest, ConditionCacheFineScope) {
     ScopedConditionCacheForTest cache;
     // Match the FE fixture in nativeParquetFingerprintUsesEffectiveStorageSettings for ok.example.
-    std::string identity = "a5627b938942abcdb61eaf2b4e1618ea";
+    const std::string original_identity = "a5627b938942abcdb61eaf2b4e1618ea";
+    std::string identity = original_identity;
     bool dynamic_auth = false;
     bool small_cache = false;
 
@@ -5668,7 +5687,8 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
         bool peer_fill = false;
     };
     // NOLINTNEXTLINE(readability-function-cognitive-complexity): Check the same split lifecycle on hits and misses.
-    auto scan = [&](const std::string& endpoint, Scan scenario = {}) {
+    auto scan = [&](const std::string& endpoint, Scan scenario = {},
+                    const std::function<void()>& before_eof = {}) {
         const auto [hit, cancel_child, mixed, serial, filters_ready, no_budget, coalesce,
                     peer_fill] = scenario;
         const uint8_t marker = identity == std::string(32, 'b') ? 2 : 1;
@@ -5802,6 +5822,10 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
             } else if (hit) {
                 EXPECT_FALSE(ctx->fine);
             }
+            if (before_eof) {
+                ASSERT_FALSE(eos);
+                ASSERT_NO_FATAL_FAILURE(before_eof());
+            }
             if (child != cancel_child) {
                 auto last = build_table_block(columns);
                 ASSERT_TRUE(reader.get_block(&last, &eos).ok());
@@ -5814,6 +5838,11 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
                       hit || (child + 1 == children && cancel_child < 0 && !peer_fill));
         }
     };
+    // A disabled RF can become ready without changing the predicate digest. Let the
+    // ready peer publish between the pending reader's miss and its coarse publication.
+    ASSERT_NO_FATAL_FAILURE(scan("late.example", {.serial = true, .filters_ready = false},
+                                 [&] { scan("late.example"); }));
+    ASSERT_NO_FATAL_FAILURE(scan("late.example", {.hit = true}));
     scan("merged.example", {.coalesce = true});
     scan("limited.example", {.no_budget = true});
     scan("limited.example", {.hit = true, .no_budget = true});
@@ -5821,7 +5850,7 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
     identity.assign(32, 'b');
     scan("ok.example");
     scan("ok.example", {.hit = true});
-    identity.assign(32, 'a');
+    identity = original_identity;
     scan("ok.example", {.hit = true});
     scan("ok.example", {.hit = true, .serial = true});
     scan("ok.example", {.hit = true, .filters_ready = false});
@@ -5831,15 +5860,15 @@ TEST(NativeTableReaderTest, ConditionCacheFineScope) {
     scan("mixed.example", {.mixed = true});
     scan("serial.example", {.serial = true});
     scan("serial.example", {.hit = true, .filters_ready = false});
-    identity = std::string(32, 'b');
-    scan("ok.example");
+    identity.assign(32, 'b');
+    scan("ok.example", {.hit = true, .filters_ready = false});
     scan("ok.example", {.hit = true});
     dynamic_auth = true;
     scan("ok.example");
     dynamic_auth = false;
     identity.clear();
     scan("ok.example", {.hit = true, .filters_ready = false});
-    identity.assign(32, 'a');
+    identity = original_identity;
     // 2 KiB / four shards / four = 128 bytes per complete fine entry.
     // Neither bitmap representation fits with the key and coarse charge.
     cache.get()->adjust_capacity_weighted(1.0 / 512);
@@ -5973,8 +6002,16 @@ TEST(NativeTableReaderTest, ConditionCacheFineFallsBackDuringResize) {
     auto writer = std::async(std::launch::async, publish, 1);
     EXPECT_EQ(writer.wait_for(std::chrono::seconds(3)), std::future_status::ready);
     guard.unlock();
-    EXPECT_FALSE(planner.get());
+    auto planned = planner.get();
     writer.get();
+    // The resize finished before this reader reached EOF. Its hint can still be used.
+    ASSERT_TRUE(planned);
+    planned->keep[0] = 1;
+    segment_v2::ConditionCache::ExternalCacheKey planned_key("resize", 1, 1, 0, 0, 1, 1);
+    cache.get()->insert(planned_key, coarse, 0, planned);
+    segment_v2::ConditionCacheHandle planned_handle;
+    ASSERT_TRUE(cache.get()->lookup(planned_key, &planned_handle));
+    EXPECT_EQ(planned_handle.get_fine(), planned);
     cache.get()->adjust_capacity_weighted(0.1);
     auto grouped = cache.get()->try_build_fine(0, coarse->size(), tracker, key_bytes);
     ASSERT_TRUE(grouped);
@@ -5999,6 +6036,122 @@ TEST(NativeTableReaderTest, ConditionCacheFineFallsBackDuringResize) {
         EXPECT_EQ(handle.get_filter_result(), coarse);
         EXPECT_EQ(bool(handle.get_fine()), id == 3);
     }
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFineRetriesGroupedWithinEitherBudget) {
+    ScopedConditionCacheForTest cache;
+    const auto key_bytes =
+            segment_v2::ConditionCache::ExternalCacheKey("budget", 1, 1, 0, 0, 1).encode().size();
+    // 64 granules need 16 KiB exact or 1 KiB grouped. Exhaust each budget independently.
+    for (bool query_limited : {true, false}) {
+        auto query =
+                MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "budget", 32768);
+        auto budget = query_limited ? query : cache.get()->_fine_builders;
+        const auto held = budget->limit() - budget->consumption() - 1024;
+        budget->consume(held);
+        auto fine = cache.get()->try_build_fine(7, 64, query, key_bytes);
+        budget->release(held);
+        ASSERT_TRUE(fine);
+        EXPECT_EQ(fine->rows_per_bit, FineFilter::GROUPED_ROWS);
+        EXPECT_EQ(fine->first_byte, 7 * 16);
+        EXPECT_EQ(fine->bytes, 1024);
+        fine.reset();
+        budget->consume(held + 1);
+        EXPECT_FALSE(cache.get()->try_build_fine(7, 64, query, key_bytes));
+        budget->release(held + 1);
+        EXPECT_EQ(cache.get()->_fine_builders->consumption(), 0);
+    }
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFoldsExactOnShrink) {
+    ScopedConditionCacheForTest cache;
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "shrink");
+    segment_v2::ConditionCache::ExternalCacheKey key("shrink", 1, 1, 0, 0, 1, 1);
+    auto fine = cache.get()->try_build_fine(7, 64, query, key.encode().size());
+    ASSERT_TRUE(fine);
+    ASSERT_EQ(fine->rows_per_bit, 1);
+    // Rows 15 and 127 are candidates. Leave all later bytes unknown.
+    memset(fine->keep.get(), 0, 16);
+    fine->keep[1] = fine->keep[15] = 0x80;
+    cache.get()->adjust_capacity_weighted(0.1);
+    auto coarse = std::make_shared<std::vector<bool>>(64, true);
+    cache.get()->insert(key, coarse, 7, std::move(fine));
+    segment_v2::ConditionCacheHandle handle;
+    ASSERT_TRUE(cache.get()->lookup(key, &handle));
+    auto grouped = handle.get_fine();
+    ASSERT_TRUE(grouped);
+    EXPECT_EQ(grouped->rows_per_bit, FineFilter::GROUPED_ROWS);
+    EXPECT_EQ(grouped->first_byte, 7 * 16);
+    ASSERT_EQ(grouped->bytes, 1024);
+    EXPECT_EQ(grouped->keep[0], 0x81);
+    EXPECT_EQ(grouped->keep[1], 0xff);
+    EXPECT_EQ(cache.get()->_fine_builders->consumption(), 0);
+}
+
+TEST(NativeTableReaderTest, ConditionCachePublicationPreservesPrecisionAndLruOrder) {
+    ScopedCacheManagerForTest registry;
+    segment_v2::ConditionCache cache(1024 * 1024, 1);
+    auto* shard = static_cast<ShardedLRUCache*>(cache._cache.get())->_shards[0];
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "publish");
+    segment_v2::ConditionCache::ExternalCacheKey key("old", 1, 1, 1, 0, 1, 1);
+    segment_v2::ConditionCache::ExternalCacheKey peer("new", 1, 1, 2, 0, 1, 1);
+    auto coarse = std::make_shared<std::vector<bool>>(2, true);
+    auto grouped = FineFilter::reserve(4, 2, query, FineFilter::GROUPED_ROWS);
+    ASSERT_TRUE(grouped && grouped->initialize());
+    grouped->keep[0] = 1;
+    auto exact = FineFilter::create(4, 2, query);
+    ASSERT_TRUE(exact);
+    memset(exact->keep.get(), 0, 16);
+    exact->keep[0] = 1;
+    cache.insert(key, coarse, 4, exact);
+    cache.insert(peer, coarse, 4);
+    // Discarding a late coarse fill must not count as a lookup or promote the old key.
+    cache.insert(key, coarse, 4);
+    EXPECT_EQ(shard->get_lookup_count(), 0);
+    EXPECT_EQ(shard->get_hit_count(), 0);
+    EXPECT_EQ(shard->get_miss_count(), 0);
+    ASSERT_NE(shard->_lru_normal.next, &shard->_lru_normal);
+    EXPECT_EQ(shard->_lru_normal.next->key().to_string(), key.encode());
+    const auto usage = cache.get_usage();
+    cache.insert(key, coarse, 4, std::move(grouped));
+    EXPECT_EQ(cache.get_usage(), usage);
+    EXPECT_EQ(shard->get_lookup_count(), 0);
+    {
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.lookup(key, &handle));
+        EXPECT_EQ(handle.get_fine(), exact);
+    }
+    EXPECT_EQ(shard->get_hit_count(), 1);
+    // A disjoint span does not compete on precision. A later exact fill can upgrade it.
+    auto other = FineFilter::reserve(6, 2, query, FineFilter::GROUPED_ROWS);
+    ASSERT_TRUE(other && other->initialize());
+    other->keep[0] = 1;
+    cache.insert(key, coarse, 6, other);
+    {
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.lookup(key, &handle));
+        EXPECT_EQ(handle.get_fine(), other);
+    }
+    auto upgrade = FineFilter::create(6, 2, query);
+    ASSERT_TRUE(upgrade);
+    memset(upgrade->keep.get(), 0, 16);
+    upgrade->keep[0] = 1;
+    cache.insert(key, coarse, 6, upgrade);
+    {
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.lookup(key, &handle));
+        EXPECT_EQ(handle.get_fine(), upgrade);
+    }
+    // Different batch sizes can leave the second granule unknown in the exact hint
+    // but prove its last 1024 rows empty in the grouped hint.
+    auto more = FineFilter::reserve(6, 2, query, FineFilter::GROUPED_ROWS);
+    ASSERT_TRUE(more && more->initialize());
+    more->keep[0] = 1;
+    memset(more->keep.get() + 24, 0, 8);
+    cache.insert(key, coarse, 6, more);
+    segment_v2::ConditionCacheHandle handle;
+    ASSERT_TRUE(cache.lookup(key, &handle));
+    EXPECT_EQ(handle.get_fine(), more);
 }
 
 TEST(NativeTableReaderTest, ConditionCacheFineProtectsBothResizePaths) {

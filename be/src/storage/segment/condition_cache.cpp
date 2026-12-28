@@ -90,6 +90,45 @@ bool fine_entry_fits(size_t limit, size_t coarse_charge, size_t key_bytes, size_
     }
     return true;
 }
+
+// One unknown or candidate row keeps the whole 16-row group.
+uint8_t grouped_byte(const uint8_t* src) {
+    static_assert(FineFilter::GROUPED_ROWS == 2 * FineFilter::BYTE_ROWS);
+    uint8_t bits = 0;
+    for (int bit = 0; bit < FineFilter::BYTE_ROWS; ++bit, src += 2) {
+        bits |= ((src[0] | src[1]) != 0) << bit;
+    }
+    return bits;
+}
+
+// Different batch boundaries can leave entire regions unknown even at higher precision.
+// Keep the resident exact hint only if it rejects every group the new hint rejects.
+bool exact_covers_grouped(const FineFilter& exact, const FineFilter& grouped) {
+    constexpr auto width = FineFilter::GROUPED_ROWS;
+    if (exact.rows_per_bit != 1 || exact.first_byte != grouped.first_byte * width ||
+        exact.bytes != grouped.bytes * width) {
+        return false;
+    }
+    for (size_t i = 0; i < grouped.bytes; ++i) {
+        const uint8_t rejected = ~grouped.keep[i];
+        if (rejected && (grouped_byte(exact.keep.get() + i * width) & rejected)) return false;
+    }
+    return true;
+}
+
+// A shrink can leave room for a grouped hint but not the completed exact one.
+// Allocate and fold outside the locks.
+std::shared_ptr<FineFilter> fold_grouped(const FineFilter& exact,
+                                         const std::shared_ptr<MemTrackerLimiter>& tracker) {
+    constexpr size_t width = ConditionCacheContext::GRANULE_SIZE / FineFilter::BYTE_ROWS;
+    auto grouped = FineFilter::reserve(exact.first_byte / width, exact.bytes / width, tracker,
+                                       FineFilter::GROUPED_ROWS);
+    if (!grouped || !grouped->initialize()) return {};
+    for (size_t i = 0; i < grouped->bytes; ++i) {
+        grouped->keep[i] = grouped_byte(exact.keep.get() + i * FineFilter::GROUPED_ROWS);
+    }
+    return grouped;
+}
 } // namespace
 
 std::shared_ptr<FineFilter> ConditionCache::try_build_fine(
@@ -100,24 +139,20 @@ std::shared_ptr<FineFilter> ConditionCache::try_build_fine(
     // Match the actual vector<bool> capacity charge of the merged source span,
     // rather than the parent reader's possibly larger temporary coarse bitmap.
     const auto coarse_charge = std::vector<bool>(count).capacity();
-    std::shared_lock guard(_resize_guard, std::try_to_lock);
-    if (!guard.owns_lock()) return {};
+    // Contention at planning must not turn a brief resize into a coarse-only cache
+    // hit for the rest of the entry's lifetime. Publication rechecks the current limit.
     const auto entry_limit = fine_entry_limit();
-    int rows_per_bit = 1;
-    if (!fine_entry_fits(entry_limit, coarse_charge, key_bytes, count * width)) {
-        rows_per_bit = FineFilter::GROUPED_ROWS;
-        if (!fine_entry_fits(entry_limit, coarse_charge, key_bytes, count * width / rows_per_bit))
-            return {};
-    }
-    const auto bytes = static_cast<int64_t>(count * width / rows_per_bit);
     const auto limit = query->limit();
-    if (limit >= 0 && query->consumption() > limit - bytes) return {};
-    // Keep the capacity decision and reservation in the same resize epoch.
-    // Do not hold the resize guard during large allocations or initialization.
-    auto fine = FineFilter::reserve(base, count, _fine_builders, rows_per_bit);
-    guard.unlock();
-    if (!fine || !fine->initialize()) return {};
-    return fine;
+    for (int rows_per_bit : {1, FineFilter::GROUPED_ROWS}) {
+        const auto bytes = count * width / rows_per_bit;
+        if (!fine_entry_fits(entry_limit, coarse_charge, key_bytes, bytes) ||
+            (limit >= 0 && query->consumption() > limit - static_cast<int64_t>(bytes))) {
+            continue;
+        }
+        auto fine = FineFilter::reserve(base, count, _fine_builders, rows_per_bit);
+        if (fine && fine->initialize()) return fine;
+    }
+    return {};
 }
 
 template <typename KeyType>
@@ -146,8 +181,16 @@ void ConditionCache::insert(const KeyType& key, std::shared_ptr<std::vector<bool
     cache_value_ptr->filter_result = result;
     cache_value_ptr->base_granule = base_granule;
     size_t charge = result->capacity();
+    if (fine && fine->rows_per_bit == 1) {
+        const auto limit = fine_entry_limit();
+        if (!fine_entry_fits(limit, charge, encoded_key.size(), fine->bytes) &&
+            fine_entry_fits(limit, charge, encoded_key.size(),
+                            fine->bytes / FineFilter::GROUPED_ROWS)) {
+            fine = fold_grouped(*fine, _fine_builders);
+        }
+    }
     const bool useful = fine && fine->adds_pruning(*result, base_granule);
-    // A slower coarse fill must not replace a fine hint for the same key.
+    // A late, less precise fill must not replace a stronger hint for the same key.
     // Only publishers compete here. Take the resize guard after the stripe.
     std::unique_lock<std::mutex> publisher;
     if constexpr (std::is_same_v<KeyType, ExternalCacheKey>) {
@@ -159,16 +202,21 @@ void ConditionCache::insert(const KeyType& key, std::shared_ptr<std::vector<bool
     // Keep the capacity stable through insertion. During a resize, fall back
     // to the coarse entry without waiting for the optional hint.
     std::shared_lock guard(_resize_guard, std::defer_lock);
-    if (useful && guard.try_lock() &&
-        fine_entry_fits(fine_entry_limit(), charge, encoded_key.size(), fine->bytes)) {
+    const bool admit = useful && guard.try_lock() &&
+                       fine_entry_fits(fine_entry_limit(), charge, encoded_key.size(), fine->bytes);
+    if (publisher.owns_lock() && (!admit || fine->rows_per_bit == FineFilter::GROUPED_ROWS)) {
+        // Copy only the immutable bitmap reference under the shard lock. Compare after
+        // releasing it, without counting this publication as a hit or promoting the key.
+        std::shared_ptr<FineFilter> resident;
+        _cache->visit_if_present(encoded_key, [&](const LRUHandle* entry) {
+            resident = static_cast<const CacheValue*>(entry->value)->fine;
+        });
+        if (resident && (!admit || exact_covers_grouped(*resident, *fine))) return;
+    }
+    if (admit) {
         charge += fine->bytes;
         fine->transfer_to(_mem_tracker);
         cache_value_ptr->fine = std::move(fine);
-    } else if (publisher.owns_lock()) {
-        if (auto* resident = LRUCachePolicy::lookup(encoded_key)) {
-            ConditionCacheHandle handle(this, resident);
-            if (handle.get_fine()) return;
-        }
     }
 
     ConditionCacheHandle(this,
