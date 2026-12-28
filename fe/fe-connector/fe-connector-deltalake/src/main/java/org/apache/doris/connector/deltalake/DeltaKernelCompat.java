@@ -864,6 +864,12 @@ final class DeltaKernelCompat {
     }
 
     static Metadata restoreMetadata(Snapshot latest, Snapshot target, Protocol protocol) {
+        // An empty clustering domain still leaves the clustering writer feature enabled.
+        // RESTORE preserves that feature and cannot reintroduce partition columns alongside it.
+        if (TableFeatures.isClusteringTableFeatureSupported(protocol) && !target.getPartitionColumnNames().isEmpty()) {
+            throw new DorisConnectorException("Cannot RESTORE Delta table " + latest.getPath() + " to version "
+                    + target.getVersion() + ": partition columns conflict with the clustering writer feature");
+        }
         Map<String, String> previous = latest.getMetadata().getConfiguration();
         Map<String, String> config = new HashMap<>(target.getMetadata().getConfiguration());
         String maxId = ColumnMapping.COLUMN_MAPPING_MAX_COLUMN_ID_KEY;

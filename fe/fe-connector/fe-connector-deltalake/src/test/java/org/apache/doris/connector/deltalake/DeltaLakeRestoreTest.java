@@ -30,6 +30,7 @@ import io.delta.kernel.expressions.Column;
 import io.delta.kernel.internal.actions.Protocol;
 import io.delta.kernel.internal.deletionvectors.Base85Codec;
 import io.delta.kernel.transaction.DataLayoutSpec;
+import io.delta.kernel.types.StringType;
 import io.delta.kernel.utils.FileStatus;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -172,6 +173,32 @@ class DeltaLakeRestoreTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(failure.getMessage().contains("1 missing file"), failure.getMessage());
         Assertions.assertTrue(failure.getMessage().contains(".bin"));
         Assertions.assertEquals(2, latest().getVersion());
+    }
+
+    @Test
+    void rejectsPartitionedRestoreWhenTheMergedProtocolRetainsClustering() throws Exception {
+        table = warehouse.resolve("db/t");
+        location = table.toUri().toString();
+        DeltaKernelCompat.createTable(runtime.engine, location, DATA.add("p", StringType.STRING),
+                DataLayoutSpec.partitioned(List.of(new Column("p"))), Map.of(), null);
+        // An overwrite can remove partitioning without changing the table ID. Enable clustering later.
+        ObjectNode metadata = (ObjectNode) actions(0, "metaData").get(0);
+        metadata.putArray("partitionColumns");
+        log(1, Map.of("metaData", metadata));
+        log(2, Map.of("protocol", Map.of("minReaderVersion", 1, "minWriterVersion", 7,
+                        "writerFeatures", List.of("invariants", "appendOnly", "domainMetadata", "clustering"))),
+                Map.of("domainMetadata", Map.of("domain", "delta.clustering", "removed", false,
+                        "configuration", "{\"clusteringColumns\":[[\"id\"]]}")));
+
+        var failure = Assertions.assertThrows(DorisConnectorException.class, () -> restore(0));
+        Assertions.assertTrue(failure.getMessage().contains("partition columns conflict"), failure::getMessage);
+        Assertions.assertFalse(Files.exists(version(3)));
+        Assertions.assertEquals(2L, latest().getVersion());
+        Assertions.assertTrue(latest().getPartitionColumnNames().isEmpty());
+        restore(1);
+        Assertions.assertEquals(3L, latest().getVersion());
+        Assertions.assertEquals("{\"clusteringColumns\":[]}", latest().getDomainMetadata("delta.clustering")
+                .orElseThrow());
     }
 
     @Test
