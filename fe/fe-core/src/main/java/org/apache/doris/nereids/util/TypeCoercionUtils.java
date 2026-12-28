@@ -20,6 +20,8 @@ package org.apache.doris.nereids.util;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.annotation.Developing;
 import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.exceptions.CastException;
+import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.nereids.exceptions.UnboundException;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.rules.expression.check.CheckCast;
@@ -938,7 +940,13 @@ public class TypeCoercionUtils {
         Expression coerced = implicitCastInputTypes(boundFunction, boundFunction.expectedInputTypes());
         if ((coerced instanceof Round || coerced instanceof Ceil || coerced instanceof Floor)
                 && coerced.arity() == 2 && coerced.child(0).getDataType().isDoubleType()) {
-            Expression scale = ExpressionUtils.foldConstantArgument(coerced.child(1));
+            Expression scale;
+            try {
+                scale = ExpressionUtils.foldConstantArgument(coerced.child(1));
+            } catch (CastException | NotSupportedException e) {
+                // Leave failures while computing the scale to the usual evaluation path.
+                return coerced;
+            }
             if (scale instanceof IntegerLiteral) {
                 int value = ((IntegerLiteral) scale).getValue();
                 if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) {

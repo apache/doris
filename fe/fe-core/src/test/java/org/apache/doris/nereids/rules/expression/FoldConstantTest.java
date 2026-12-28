@@ -855,6 +855,10 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
                 new Round(value, new Cast(new StringLiteral("-32769"), IntegerType.INSTANCE))));
         Assertions.assertDoesNotThrow(() -> TypeCoercionUtils.processBoundFunction(
                 new Round(value, new SlotReference("scale", IntegerType.INSTANCE))));
+        Assertions.assertDoesNotThrow(() -> TypeCoercionUtils.processBoundFunction(
+                new Round(value, new Cast(new StringLiteral("invalid"), IntegerType.INSTANCE, true, true))));
+        Assertions.assertDoesNotThrow(() -> TypeCoercionUtils.processBoundFunction(
+                new Round(value, new Cast(new Soundex(new StringLiteral("Doris你好")), IntegerType.INSTANCE))));
     }
 
     @Test
