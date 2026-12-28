@@ -26,6 +26,7 @@ import org.apache.doris.connector.cache.ScopePath;
 
 import org.apache.iceberg.catalog.TableIdentifier;
 
+import java.util.function.Function;
 import java.util.function.Supplier;
 
 /**
@@ -47,7 +48,7 @@ import java.util.function.Supplier;
  * is a bare comment {@link String} with no {@code FileIO} /
  * credential. A comment changes only via external DDL, picked up through the REFRESH invalidate hooks. The
  * connector builds it with the table entry's {@code meta.cache.iceberg.table.(enable|ttl-second|capacity)};
- * {@code enable=false}, {@code ttl-second <= 0} or {@code capacity=0} disables it (read live), so a no-cache
+ * {@code enable=false}, {@code ttl-second = 0} or {@code capacity=0} disables it (read live), so a no-cache
  * catalog serves a fresh comment even when this object is built. Backed identically to
  * {@link IcebergTableCache}: a contextual, access-TTL {@link MetaCache} with manual miss-load, so the remote load
  * runs OUTSIDE Caffeine's compute lock and its exception (e.g. the view-handle {@code NoSuchTableException})
@@ -60,18 +61,28 @@ final class IcebergCommentCache {
     private final MetaCache<TableIdentifier, String> entry;
 
     IcebergCommentCache(long ttlSeconds, int maxSize) {
-        // "<= 0 disables" connector TTL contract, folded to CacheSpec's disable sentinel (CacheSpec.ofConnectorTtl).
-        this(CatalogMetaCache.unmanaged(), CacheSpec.ofConnectorTtl(ttlSeconds, maxSize));
+        this(CatalogMetaCache.unmanaged(), CacheSpec.of(true, ttlSeconds, maxSize));
     }
 
     IcebergCommentCache(CatalogMetaCache owner, CacheSpec spec) {
+        this(owner, spec, null);
+    }
+
+    /**
+     * {@code refreshLoader}, when not null, reads a table's comment from its identifier alone, at catalog level: a
+     * comment that is read again after FE's refresh interval is reloaded with it in the background.
+     */
+    IcebergCommentCache(CatalogMetaCache owner, CacheSpec spec, Function<TableIdentifier, String> refreshLoader) {
         this.owner = owner;
         // A disabled spec is load-bearing here: a vended no-cache catalog builds this object but must NOT cache
         // comments (operator "no meta cache" intent).
-        this.entry = owner.create(MetaCacheDefinition
+        MetaCacheDefinition.Builder<TableIdentifier, String> definition = MetaCacheDefinition
                 .<TableIdentifier, String>builder("iceberg-comment", spec, IcebergCommentCache::scope)
-                .sizeEstimator(MetaCacheSizeEstimators.reflective())
-                .build());
+                .sizeEstimator(MetaCacheSizeEstimators.reflective());
+        if (refreshLoader != null) {
+            definition.loader(refreshLoader).autoRefresh();
+        }
+        this.entry = owner.create(definition.build());
     }
 
     /** Caching is on unless the spec disables it; a disabled cache means "always read the comment live". */

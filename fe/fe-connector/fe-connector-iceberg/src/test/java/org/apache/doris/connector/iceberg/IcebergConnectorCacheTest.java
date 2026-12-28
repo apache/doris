@@ -21,6 +21,7 @@ import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
 import org.apache.doris.connector.cache.MetaCacheGovernance;
+import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 
 import org.apache.iceberg.DataFiles;
@@ -38,6 +39,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -306,8 +308,8 @@ public class IcebergConnectorCacheTest {
     }
 
     @Test
-    public void nonPositiveTableTtlKeepsConnectorLoadsLiveWithAndWithoutQuota() throws Exception {
-        for (String ttl : new String[] {"-1", "0"}) {
+    public void zeroTableTtlKeepsConnectorLoadsLiveWithAndWithoutQuota() throws Exception {
+        for (String ttl : new String[] {"0"}) {
             for (String quotaKey : new String[] {"", "meta.cache.max-weight",
                     "meta.cache.iceberg.table.max-weight"}) {
                 Map<String, String> properties = props(IcebergConnector.TABLE_CACHE_TTL_SECOND, ttl);
@@ -339,19 +341,101 @@ public class IcebergConnectorCacheTest {
     }
 
     @Test
-    public void independentPartitionTtlKeepsItsNoExpirationSemantics() throws Exception {
-        Map<String, String> properties = props(IcebergConnector.TABLE_CACHE_TTL_SECOND, "-1");
-        properties.put("meta.cache.iceberg.partition.ttl-second", "-1");
-        try (IcebergConnector connector =
-                new IcebergConnector(properties, new RecordingConnectorContext())) {
-            Assertions.assertFalse(connector.tableCacheForTest().isEnabled());
+    public void noExpirationTableTtlKeepsEveryTableCacheOnLikeThePartitionTtl() throws Exception {
+        // -1 means no expiration on the table knob too, as on the partition entry and every meta.cache ttl-second.
+        // The partition entry inherits it when it has no TTL of its own. MUTATION: folding the table knob's -1 into
+        // "disabled" -> table / partition caches off and the schema read live -> red.
+        try (IcebergConnector connector = new IcebergConnector(
+                props(IcebergConnector.TABLE_CACHE_TTL_SECOND, "-1"), new RecordingConnectorContext())) {
+            Assertions.assertTrue(connector.tableCacheForTest().isEnabled());
             Assertions.assertTrue(connector.partitionCacheForTest().isEnabled());
+            Assertions.assertEquals(OptionalLong.of(-1L), connector.schemaCacheTtlSecondOverride());
         }
     }
 
     @Test
+    public void noExpirationTableTtlReadsTheSchemaLiveWhenEveryStatementLoadsTheTable() throws Exception {
+        // REST vended credentials and iceberg.rest.session=user keep no cross-query table cache: every statement
+        // loads the table, so queries bind the live schema whatever the TTL. At -1 the schema cache must read live
+        // too, or DESC keeps listing a column that SELECT no longer binds after an external rename. A positive TTL
+        // still passes through (DESC follows within the refresh interval). MUTATION: passing -1 through -> red.
+        String[][] modes = {{"iceberg.rest.vended-credentials-enabled", "true"}, {"iceberg.rest.session", "user"}};
+        for (String[] mode : modes) {
+            Map<String, String> properties = new HashMap<>();
+            properties.put(IcebergCatalogProperties.ICEBERG_CATALOG_TYPE, IcebergCatalogProperties.TYPE_REST);
+            properties.put(mode[0], mode[1]);
+            properties.put(IcebergConnector.TABLE_CACHE_TTL_SECOND, "-1");
+            try (IcebergConnector connector = new IcebergConnector(properties, new RecordingConnectorContext())) {
+                Assertions.assertNull(connector.tableCacheForTest(), mode[0]);
+                Assertions.assertEquals(OptionalLong.of(0L), connector.schemaCacheTtlSecondOverride(), mode[0]);
+            }
+            properties.put(IcebergConnector.TABLE_CACHE_TTL_SECOND, "600");
+            try (IcebergConnector connector = new IcebergConnector(properties, new RecordingConnectorContext())) {
+                Assertions.assertEquals(OptionalLong.of(600L), connector.schemaCacheTtlSecondOverride(), mode[0]);
+            }
+        }
+    }
+
+    @Test
+    public void noExpirationTableTtlReadsSnapshotAndCommentLiveWhenEveryStatementLoadsTheTable() throws Exception {
+        // With REST vended credentials a scan reads the table that its statement loaded. At -1 a kept snapshot would
+        // not make queries repeatable; it would only tell an AUTO materialized view, whose task compares it, that
+        // nothing changed until REFRESH. A positive TTL keeps both caches. MUTATION: handing the caches the table
+        // entry's -1 -> the second statement gets the first snapshot and comment -> red.
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        for (String ttl : new String[] {"-1", "600"}) {
+            Map<String, String> properties = restProps(true, false);
+            properties.put(IcebergConnector.TABLE_CACHE_TTL_SECOND, ttl);
+            InMemoryCatalog catalog = new InMemoryCatalog();
+            catalog.initialize("vended", Collections.emptyMap());
+            catalog.createNamespace(Namespace.of("db1"));
+            Table table = catalog.createTable(id, new Schema(Types.NestedField.required(1, "id",
+                    Types.IntegerType.get())));
+            table.updateProperties().set("comment", "first").commit();
+            append(table, "first.parquet");
+            long firstSnapshot = table.currentSnapshot().snapshotId();
+            try (IcebergConnector connector = new IcebergConnector(properties, new RecordingConnectorContext())) {
+                Field catalogField = IcebergConnector.class.getDeclaredField("icebergCatalog");
+                catalogField.setAccessible(true);
+                catalogField.set(connector, catalog);
+                Assertions.assertEquals(firstSnapshot, pinnedSnapshotId(connector));
+                Assertions.assertEquals("first", connector.getMetadata(null).getTableComment(null, "db1", "t1"));
+
+                table.updateProperties().set("comment", "second").commit();
+                append(table, "second.parquet");
+                long secondSnapshot = table.currentSnapshot().snapshotId();
+                boolean live = ttl.equals("-1");
+                Assertions.assertEquals(live ? secondSnapshot : firstSnapshot, pinnedSnapshotId(connector), ttl);
+                Assertions.assertEquals(live ? "second" : "first",
+                        connector.getMetadata(null).getTableComment(null, "db1", "t1"), ttl);
+            }
+        }
+    }
+
+    /** The snapshot that a new statement pins {@code db1.t1} to. */
+    private static long pinnedSnapshotId(IcebergConnector connector) {
+        ConnectorMetadata metadata = connector.getMetadata(null);
+        return metadata.beginQuerySnapshot(null, metadata.getTableHandle(null, "db1", "t1").orElseThrow())
+                .orElseThrow().getSnapshotId();
+    }
+
+    private static void append(Table table, String path) {
+        table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath(path).withFormat("PARQUET")
+                .withFileSizeInBytes(10).withRecordCount(1).build()).commit();
+    }
+
+    @Test
+    public void schemaTtlOverrideReadsLiveForATtlBelowNoExpiration() {
+        // DDL rejects a TTL below -1, but an HMS or Iceberg catalog created before that check can still carry one.
+        // MUTATION: passing it through -> FE keeps the schema without expiry -> red.
+        Assertions.assertEquals(OptionalLong.of(0L),
+                new IcebergConnector(props(IcebergConnector.TABLE_CACHE_TTL_SECOND, "-2"),
+                        new RecordingConnectorContext()).schemaCacheTtlSecondOverride());
+    }
+
+    @Test
     public void disabledTableEntryReadsSnapshotAndCommentLive() throws Exception {
-        // table.enable=false and capacity=0 turn the table entry off, like ttl-second<=0. The latest-snapshot
+        // table.enable=false and capacity=0 turn the table entry off, like ttl-second=0. The latest-snapshot
         // and comment caches take the table entry's keys, so they read live too, and the latest schema bypasses the
         // name-keyed schema cache. MUTATION: building them from ttl-second alone -> the first pin stays cached -> red.
         for (String[] off : new String[][] {
