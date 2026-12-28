@@ -406,6 +406,7 @@ public class MTMVRelationManager implements MTMVHookService {
      * dropped tables, and return the submitted edit-log handles so callers holding an outer catalog lock
      * can await journal flush outside the lock.
      */
+    @Override
     public List<EditLogItem> dropTablesAsync(Collection<BaseTableInfo> baseTableInfos) {
         if (CollectionUtils.isEmpty(baseTableInfos)) {
             return Collections.emptyList();

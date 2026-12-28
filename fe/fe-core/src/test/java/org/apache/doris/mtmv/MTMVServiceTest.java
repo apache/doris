@@ -265,11 +265,11 @@ public class MTMVServiceTest {
         List<BaseTableInfo> infos = Arrays.asList(info1, info2);
         EditLogItem edit = Mockito.mock(EditLogItem.class);
         Mockito.when(relationManager.dropTablesAsync(infos)).thenReturn(Collections.singletonList(edit));
+        Mockito.when(jobManager.dropTablesAsync(infos)).thenReturn(Collections.emptyList());
 
         List<EditLogItem> result = service.dropTablesAsync(infos);
         Assertions.assertEquals(Collections.singletonList(edit), result);
         Mockito.verify(relationManager, Mockito.times(1)).dropTablesAsync(infos);
-        Mockito.verify(jobManager, Mockito.times(1)).dropTable(info1);
-        Mockito.verify(jobManager, Mockito.times(1)).dropTable(info2);
+        Mockito.verify(jobManager, Mockito.times(1)).dropTablesAsync(infos);
     }
 }

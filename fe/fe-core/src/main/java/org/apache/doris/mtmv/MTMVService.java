@@ -44,6 +44,7 @@ import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
 import java.util.List;
@@ -140,15 +141,9 @@ public class MTMVService implements EventListener {
         if (LOG.isDebugEnabled()) {
             LOG.debug("dropTablesAsync, tables: {}", baseTableInfos);
         }
-        List<EditLogItem> edits = Collections.emptyList();
+        List<EditLogItem> edits = new ArrayList<>();
         for (MTMVHookService mtmvHookService : hooks.values()) {
-            if (mtmvHookService == relationManager) {
-                edits = relationManager.dropTablesAsync(baseTableInfos);
-            } else {
-                for (BaseTableInfo baseTableInfo : baseTableInfos) {
-                    mtmvHookService.dropTable(baseTableInfo);
-                }
-            }
+            edits.addAll(mtmvHookService.dropTablesAsync(baseTableInfos));
         }
         return edits;
     }

@@ -26,7 +26,10 @@ import org.apache.doris.nereids.trees.plans.commands.info.CancelMTMVTaskInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.PauseMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.ResumeMTMVInfo;
+import org.apache.doris.persist.EditLog.EditLogItem;
 
+import java.util.Collection;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
@@ -82,6 +85,15 @@ public interface MTMVHookService {
      * @param baseTableInfo info of the dropped base table
      */
     void dropTable(BaseTableInfo baseTableInfo);
+
+    /**
+     * Triggered when multiple base tables are dropped (for example during DROP DATABASE),
+     * returning any edit log items to be flushed asynchronously after locks are released.
+     *
+     * @param baseTableInfos infos of the dropped base tables
+     * @return edit log items produced by this hook
+     */
+    List<EditLogItem> dropTablesAsync(Collection<BaseTableInfo> baseTableInfos);
 
     /**
      * Triggered when baseTable is altered
