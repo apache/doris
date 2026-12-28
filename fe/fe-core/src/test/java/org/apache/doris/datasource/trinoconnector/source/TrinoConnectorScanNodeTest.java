@@ -66,6 +66,10 @@ import java.util.Map;
 import java.util.Optional;
 
 public class TrinoConnectorScanNodeTest {
+    public interface HiveDateColumn extends ColumnHandle {
+        String getName();
+    }
+
     public interface HiveHandle extends ConnectorTableHandle {
         List<ColumnHandle> getPartitionColumns();
 
@@ -86,7 +90,7 @@ public class TrinoConnectorScanNodeTest {
     private final ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
     private final HiveHandle handle = Mockito.mock(HiveHandle.class);
     private final TrinoConnectorExternalCatalog catalog = Mockito.mock(TrinoConnectorExternalCatalog.class);
-    private final ColumnHandle dateKey = Mockito.mock(ColumnHandle.class);
+    private final HiveDateColumn dateKey = Mockito.mock(HiveDateColumn.class);
     private final ColumnHandle flag = Mockito.mock(ColumnHandle.class);
     private final ColumnHandle k = Mockito.mock(ColumnHandle.class);
     private final ColumnHandle partition = Mockito.mock(ColumnHandle.class);
@@ -99,6 +103,7 @@ public class TrinoConnectorScanNodeTest {
     public void setUp() throws Exception {
         TrinoConnectorExternalTable table = Mockito.mock(TrinoConnectorExternalTable.class);
         Connector connector = Mockito.mock(Connector.class);
+        Mockito.when(dateKey.getName()).thenReturn("d");
         Mockito.when(source.getConnectorName()).thenReturn(new ConnectorName("postgresql"));
         Mockito.when(source.getTargetTable()).thenReturn(table);
         Mockito.when(source.getConnector()).thenReturn(connector);
@@ -176,6 +181,27 @@ public class TrinoConnectorScanNodeTest {
         Mockito.when(source.getTrinoConnectorTableHandle()).thenReturn(Mockito.mock(ConnectorTableHandle.class));
         Assert.assertTrue(scan(key, residual).getSummary().isAll());
         Mockito.verify(metadata, Mockito.never()).getTableMetadata(Mockito.any(), Mockito.any());
+    }
+
+    @Test
+    public void testProjectedDateUsesPhysicalNameAndPreservesIsoPruning() throws Exception {
+        hivePartitionedBy(dateKey);
+        Mockito.when(dateKey.getName()).thenReturn("D");
+        Mockito.when(catalog.getTrinoConnectorPropertiesWithCreateTime())
+                .thenReturn(ImmutableMap.of("hive.partition-projection-enabled", "true"));
+        Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
+                "projection.enabled", "true", "projection.D.type", "injected", "projection.d.type", "date")));
+        assertDatePartition("1970-01-01", 0L);
+        Mockito.when(handle.getTableParameters()).thenReturn(Optional.of(ImmutableMap.of(
+                "projection.enabled", "true", "projection.D.type", "date", "projection.D.format", "yyyy-MM-dd")));
+        assertDatePartition("2024-01-01", java.time.LocalDate.of(2024, 1, 1).toEpochDay());
+        assertDatePartition("1969-12-31", -1L);
+        Expr historical = new BinaryPredicate(BinaryPredicate.Operator.EQ, new SlotRef(new TableName("t"), "d"),
+                new DateLiteral("1582-10-04", Type.DATEV2));
+        Constraint mixed = scan(historical, local);
+        Assert.assertTrue(mixed.getSummary().isAll());
+        Assert.assertTrue(mixed.predicate().get().test(ImmutableMap.of(dateKey,
+                NullableValue.of(DateType.DATE, java.time.LocalDate.of(1582, 10, 4).toEpochDay()))));
     }
 
     @Test

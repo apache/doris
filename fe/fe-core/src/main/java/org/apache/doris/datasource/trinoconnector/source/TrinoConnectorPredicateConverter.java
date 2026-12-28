@@ -61,6 +61,7 @@ import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 
 import java.math.BigDecimal;
+import java.time.LocalDate;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -103,7 +104,7 @@ public class TrinoConnectorPredicateConverter {
     // Only independent equalities can be used to recover Hive partition pruning after fallback.
     // getConjuncts splits AND only. Never extract an arm of OR or remove a cast.
     Constraint hivePartitionConstraint(List<Expr> conjuncts, List<?> partitionColumns,
-            Map<?, ?> projection, boolean glue, boolean assumeCanonicalKeys) {
+            Map<?, ?> projection, boolean glue, boolean assumeCanonicalKeys) throws ReflectiveOperationException {
         Set<ColumnHandle> predicateOnly = new HashSet<>();
         TupleDomain<ColumnHandle> partitions = TupleDomain.all();
         for (Expr conjunct : conjuncts) {
@@ -124,12 +125,8 @@ public class TrinoConnectorPredicateConverter {
                 }
                 try {
                     partitions = partitions.intersect(binaryPredicateConverter((BinaryPredicate) term));
-                    // DateProjection compares instants before formatting. Hive parses the formatted
-                    // partition names as ISO dates, so compare those values only after projection.
-                    boolean projectedDate = literal instanceof DateLiteral && projection.entrySet().stream()
-                            .anyMatch(e -> ("projection." + name + ".type").equalsIgnoreCase((String) e.getKey())
-                                    && "date".equalsIgnoreCase((String) e.getValue()));
-                    if (projectedDate || (glue && !canUseGlueExpression(name, literal, assumeCanonicalKeys))) {
+                    if (requiresParsedDate(projection, column, literal)
+                            || (glue && !canUseGlueExpression(name, literal, assumeCanonicalKeys))) {
                         predicateOnly.add(column);
                     }
                 } catch (AnalysisException e) {
@@ -145,6 +142,26 @@ public class TrinoConnectorPredicateConverter {
         // The SPI requires the predicate to check at least the entire summary.
         TupleDomain<ColumnHandle> summary = partitions.filter((column, domain) -> !predicateOnly.contains(column));
         return new Constraint(summary, partitions.asPredicate(), partitions.getDomains().get().keySet());
+    }
+
+    private static boolean requiresParsedDate(Map<?, ?> projection, ColumnHandle column, LiteralExpr literal)
+            throws ReflectiveOperationException {
+        if (projection.isEmpty() || !(literal instanceof DateLiteral)) {
+            return false;
+        }
+        // The metastore property key uses the physical spelling, even when the SQL name is lower case.
+        String prefix = "projection." + column.getClass().getMethod("getName").invoke(column) + ".";
+        if (!"date".equalsIgnoreCase((String) projection.get(prefix + "type"))) {
+            return false;
+        }
+        // DateProjection compares instants before it formats partition names. Keep ISO dates in
+        // the summary to prune before the Cartesian product. Check reformatted dates, dates before
+        // the Gregorian cutover and sub-day negative instants only after parsing the partition name.
+        LocalDate date = ((DateLiteral) literal).getTimeFormatter().toLocalDate();
+        String unit = (String) projection.get(prefix + "interval.unit");
+        return !"yyyy-MM-dd".equals(projection.get(prefix + "format"))
+                || date.isBefore(LocalDate.of(1582, 10, 15))
+                || (date.getYear() < 1970 && unit != null && !"days".equalsIgnoreCase(unit));
     }
 
     private static boolean canUseGlueExpression(String name, LiteralExpr literal, boolean assumeCanonicalKeys) {
