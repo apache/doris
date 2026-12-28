@@ -35,6 +35,19 @@ import java.util.Optional;
 class JdbcLogicalTypeMappingTest {
 
     @Test
+    void remoteDorisUuidAndNestedArraysRetainTheirLogicalType() throws ReflectiveOperationException {
+        for (boolean flag : new boolean[] {false, true}) {
+            JdbcConnectorClient client = remoteDoris(flag);
+            ConnectorType uuid = ConnectorType.of("UUID");
+            Assertions.assertEquals(uuid, client.jdbcTypeToConnectorType(arrayField("UUID")));
+            Assertions.assertEquals(ConnectorType.arrayOf(uuid),
+                    client.jdbcTypeToConnectorType(arrayField("ARRAY<UUID>")));
+            Assertions.assertEquals(ConnectorType.arrayOf(ConnectorType.arrayOf(uuid)),
+                    client.jdbcTypeToConnectorType(arrayField("ARRAY<ARRAY<UUID>>")));
+        }
+    }
+
+    @Test
     void binaryTypesKeepBytesAndDeclaredLength() {
         for (boolean flag : new boolean[] {false, true}) {
             assertVarbinary(new JdbcMySQLConnectorClient("test", JdbcDbType.MYSQL, "jdbc:mysql://localhost/test",

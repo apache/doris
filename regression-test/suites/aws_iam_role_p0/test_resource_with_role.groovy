@@ -115,7 +115,7 @@ suite("test_resource_with_role") {
 
         httpTest {
             endpoint {endPoint}
-            uri metaUri
+            opsUri metaUri
             op "get"
             check clos
         }

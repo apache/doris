@@ -167,6 +167,12 @@ uint8_t integer_width(const ParquetColumnSchema& schema, PrimitiveType type) {
 
 void append_typed_scalar(const ParquetColumnSchema& schema, const IColumn& column, size_t row,
                          VariantBatchBuilder::Row& builder) {
+    // DATE identity cannot pass through DATEV2: its calendar excludes Gregorian 0000-02-29.
+    if (schema.type_descriptor.is_variant_date) {
+        builder.add_scalar(
+                VariantScalarRef::date(assert_cast<const ColumnInt32&>(column).get_data()[row]));
+        return;
+    }
     const PrimitiveType type = remove_nullable(schema.type)->get_primitive_type();
     switch (type) {
     case TYPE_BOOLEAN:
@@ -638,7 +644,7 @@ std::unique_ptr<ParquetColumnSchema> clone_schema(
     result->repetition_level = source.repetition_level;
     result->repeated_ancestor_definition_level = source.repeated_ancestor_definition_level;
     result->repeated_repetition_level = source.repeated_repetition_level;
-    const bool partial = format::is_partial_projection(projection);
+    const bool partial = format::is_pruned_projection(projection);
     result->children.reserve(partial ? projection->children.size() : source.children.size());
     if (partial) {
         // NativeColumnReader emits a partial STRUCT in projection order, so the retained schema
@@ -693,6 +699,10 @@ bool has_present_value(const ColumnPtr& column) {
 
 bool supports_direct_typed_variant_state(const ParquetColumnSchema& schema) {
     if (schema.type == nullptr || schema.kind != ParquetColumnSchemaKind::PRIMITIVE) {
+        return false;
+    }
+    // Raw INT32 is only physical storage here; an integer typed state would lose DATE identity.
+    if (schema.type_descriptor.is_variant_date) {
         return false;
     }
     // ColumnVariantV2 typed state carries only a Doris type, so any identity the Doris type does
@@ -1501,7 +1511,8 @@ bool same_type_descriptor(const ParquetTypeDescriptor& left, const ParquetTypeDe
            left.timestamp_is_adjusted_to_utc == right.timestamp_is_adjusted_to_utc &&
            left.is_string_like == right.is_string_like &&
            left.is_string_annotation == right.is_string_annotation &&
-           left.is_uuid == right.is_uuid && left.unsupported_reason == right.unsupported_reason;
+           left.is_variant_date == right.is_variant_date && left.is_uuid == right.is_uuid &&
+           left.unsupported_reason == right.unsupported_reason;
 }
 
 bool same_shredded_schema(const ParquetColumnSchema& left, const ParquetColumnSchema& right) {
@@ -2169,8 +2180,8 @@ ColumnPtr transform_non_nullable(const VariantMaterializationNode& plan, ColumnP
                                                                       ? &*plan.variant_projection
                                                                       : nullptr),
                 std::move(physical),
-                !format::is_partial_projection(plan.variant_projection ? &*plan.variant_projection
-                                                                       : nullptr),
+                !format::is_pruned_projection(plan.variant_projection ? &*plan.variant_projection
+                                                                      : nullptr),
                 profile);
     case ParquetColumnSchemaKind::STRUCT: {
         const auto& structure = assert_cast<const ColumnStruct&>(*physical);
@@ -2212,6 +2223,10 @@ ColumnPtr transform_node(const VariantMaterializationNode& plan, ColumnPtr physi
     if (plan.schema == nullptr) {
         throw Exception(ErrorCode::INTERNAL_ERROR, "Parquet Variant materialization plan is null");
     }
+    // A sibling may still need conversion while this STRUCT carries only its null map.
+    if (!plan.contains_variant) {
+        return physical;
+    }
     if (plan.schema->kind == ParquetColumnSchemaKind::VARIANT) {
         return build_variant_column(
                 plan.variant_state_schema
@@ -2220,8 +2235,8 @@ ColumnPtr transform_node(const VariantMaterializationNode& plan, ColumnPtr physi
                                   *plan.schema,
                                   plan.variant_projection ? &*plan.variant_projection : nullptr),
                 std::move(physical),
-                !format::is_partial_projection(plan.variant_projection ? &*plan.variant_projection
-                                                                       : nullptr),
+                !format::is_pruned_projection(plan.variant_projection ? &*plan.variant_projection
+                                                                      : nullptr),
                 profile);
     }
     if (const auto* nullable = check_and_get_column<ColumnNullable>(*physical)) {

@@ -20,12 +20,17 @@ package org.apache.doris.connector.paimon;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TPaimonBlobFileDesc;
 import org.apache.doris.thrift.TPaimonDeletionFileDesc;
 import org.apache.doris.thrift.TPaimonFileDesc;
 import org.apache.doris.thrift.TPaimonReaderType;
+import org.apache.doris.thrift.TPaimonVectorPayload;
+import org.apache.doris.thrift.TPaimonVectorPayloadType;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -41,7 +46,7 @@ import java.util.Optional;
  *       and sent to BE. BE calls back into Paimon Java code via JNI.
  *       Properties carry {@code paimon.split} (serialized split).</li>
  *   <li><b>Native reader</b>: When {@code DataSplit.convertToRawFiles()} succeeds and
- *       all files are ORC/Parquet. Properties carry {@code paimon.schema_id} and
+ *       all files are ORC/Parquet/Avro. Properties carry {@code paimon.schema_id} and
  *       optional {@code paimon.deletion_file.*}.</li>
  *   <li><b>COUNT pushdown</b>: When the query is a simple COUNT(*) and the split
  *       has pre-computed merged row count. Properties carry {@code paimon.row_count}.</li>
@@ -52,6 +57,7 @@ public class PaimonScanRange implements ConnectorScanRange {
     private static final long serialVersionUID = 1L;
 
     private final String path;
+    private final String vectorIdentity;
     private final long start;
     private final long length;
     private final long fileSize;
@@ -63,15 +69,25 @@ public class PaimonScanRange implements ConnectorScanRange {
     // FileSplit proportional weight. -1 = not provided (SPI sentinel). Separate from the file-splitting
     // granularity used to slice native files.
     private final long targetSplitSize;
+    private final List<TPaimonBlobFileDesc> blobFiles;
+    private final long anchorFirstRowId;
+    private final long anchorRowCount;
+    private final List<Integer> blobDescriptorFieldIds;
 
     private PaimonScanRange(Builder builder) {
         this.path = builder.path;
+        this.vectorIdentity = builder.vectorIdentity;
         this.start = builder.start;
         this.length = builder.length;
         this.fileSize = builder.fileSize;
         this.fileFormat = builder.fileFormat;
         this.selfSplitWeight = builder.selfSplitWeight;
         this.targetSplitSize = builder.targetSplitSize;
+        this.blobFiles = builder.blobFiles == null ? null
+                : Collections.unmodifiableList(new ArrayList<>(builder.blobFiles));
+        this.anchorFirstRowId = builder.anchorFirstRowId;
+        this.anchorRowCount = builder.anchorRowCount;
+        this.blobDescriptorFieldIds = Collections.unmodifiableList(new ArrayList<>(builder.blobDescriptorFieldIds));
         this.partitionValues = builder.partitionValues != null
                 ? Collections.unmodifiableMap(builder.partitionValues)
                 : Collections.emptyMap();
@@ -81,20 +97,8 @@ public class PaimonScanRange implements ConnectorScanRange {
             props.put("paimon.split", builder.paimonSplit);
             props.put("paimon.reader_type", builder.readerType.name());
         }
-        if (builder.paimonTable != null) {
-            props.put("paimon.table", builder.paimonTable);
-        }
-        if (builder.databaseName != null) {
-            props.put("paimon.database_name", builder.databaseName);
-        }
-        if (builder.tableName != null) {
-            props.put("paimon.table_name", builder.tableName);
-        }
-        if (builder.tableSchemaJson != null) {
-            props.put("paimon.table_schema_json", builder.tableSchemaJson);
-        }
-        if (builder.branchName != null) {
-            props.put("paimon.branch_name", builder.branchName);
+        if (builder.vectorPayload != null) {
+            props.put("paimon.vector_payload", builder.vectorPayload);
         }
         if (builder.schemaId != null) {
             props.put("paimon.schema_id", String.valueOf(builder.schemaId));
@@ -143,6 +147,9 @@ public class PaimonScanRange implements ConnectorScanRange {
 
     @Override
     public String getSplitIdentity() {
+        if (vectorIdentity != null) {
+            return vectorIdentity;
+        }
         return path != null ? path : properties.getOrDefault("paimon.split", "paimon");
     }
 
@@ -195,7 +202,7 @@ public class PaimonScanRange implements ConnectorScanRange {
     }
 
     /**
-     * Whether this range takes BE's native (ORC/Parquet) reader: true iff it is NOT a JNI split
+     * Whether this range takes BE's native (ORC/Parquet/Avro) reader: true iff it is NOT a JNI split
      * (no {@code paimon.split} property — that property gates the JNI path in
      * {@link #populateRangeParams}) AND it has a data-file path. Drives the native/total split
      * accounting for the EXPLAIN {@code paimonNativeReadSplits=<native>/<total>} line. Under
@@ -209,7 +216,8 @@ public class PaimonScanRange implements ConnectorScanRange {
 
     @Override
     public boolean supportsBeSplitRefinement() {
-        return isNativeReadRange();
+        // OCF byte ranges are final. Only columnar readers can refine them on the BE.
+        return isNativeReadRange() && !"avro".equals(getFileFormat());
     }
 
     @Override
@@ -240,15 +248,11 @@ public class PaimonScanRange implements ConnectorScanRange {
             rangeDesc.setFormatType(TFileFormatType.FORMAT_JNI);
             fileDesc.setReaderType(TPaimonReaderType.valueOf(props.get("paimon.reader_type")));
             fileDesc.setPaimonSplit(paimonSplitVal);
-            if (fileDesc.getReaderType() == TPaimonReaderType.PAIMON_RUST) {
-                fileDesc.setPaimonTable(props.get("paimon.table"));
-                fileDesc.setDbName(props.get("paimon.database_name"));
-                fileDesc.setTableName(props.get("paimon.table_name"));
-                fileDesc.setPaimonTableSchemaJson(props.get("paimon.table_schema_json"));
-                String branchName = props.get("paimon.branch_name");
-                if (branchName != null) {
-                    fileDesc.setPaimonBranch(branchName);
-                }
+            String vectorPayload = props.get("paimon.vector_payload");
+            if (vectorPayload != null) {
+                fileDesc.setVectorPayload(new TPaimonVectorPayload()
+                        .setPayloadType(TPaimonVectorPayloadType.BUCKET_SPLIT_BYTES)
+                        .setBytes(ByteBuffer.wrap(Base64.getDecoder().decode(vectorPayload))));
             }
             String weightStr = props.get("paimon.self_split_weight");
             if (weightStr != null) {
@@ -256,13 +260,15 @@ public class PaimonScanRange implements ConnectorScanRange {
             }
         } else {
             // Native reader path — format already set by file extension
-            // FIX-READER-TYPE (3645dc94306): native (ORC/Parquet) reader stack.
+            // FIX-READER-TYPE (3645dc94306): native (ORC/Parquet/Avro) reader stack.
             fileDesc.setReaderType(TPaimonReaderType.PAIMON_NATIVE);
             String fmt = getFileFormat();
             if ("orc".equals(fmt)) {
                 rangeDesc.setFormatType(TFileFormatType.FORMAT_ORC);
             } else if ("parquet".equals(fmt)) {
                 rangeDesc.setFormatType(TFileFormatType.FORMAT_PARQUET);
+            } else if ("avro".equals(fmt)) {
+                rangeDesc.setFormatType(TFileFormatType.FORMAT_AVRO);
             }
             String schemaIdStr = props.get("paimon.schema_id");
             if (schemaIdStr != null) {
@@ -274,6 +280,14 @@ public class PaimonScanRange implements ConnectorScanRange {
             }
         }
 
+        if (blobFiles != null) {
+            fileDesc.setBlobFiles(blobFiles);
+            fileDesc.setAnchorFirstRowId(anchorFirstRowId);
+            fileDesc.setAnchorRowCount(anchorRowCount);
+        }
+        if (!blobDescriptorFieldIds.isEmpty()) {
+            fileDesc.setBlobDescriptorFieldIds(blobDescriptorFieldIds);
+        }
         fileDesc.setFileFormat(getFileFormat());
 
         // Deletion file
@@ -343,14 +357,15 @@ public class PaimonScanRange implements ConnectorScanRange {
 
         // JNI reader fields
         private String paimonSplit;
+        private String vectorPayload;
+        private String vectorIdentity;
         private TPaimonReaderType readerType = TPaimonReaderType.PAIMON_JNI;
-        private String paimonTable;
-        private String databaseName;
-        private String tableName;
-        private String tableSchemaJson;
-        private String branchName;
 
         // Native reader fields
+        private List<TPaimonBlobFileDesc> blobFiles;
+        private long anchorFirstRowId;
+        private long anchorRowCount;
+        private List<Integer> blobDescriptorFieldIds = Collections.emptyList();
         private Long schemaId;
         private String originalFilePath;
         private String deletionFilePath;
@@ -408,15 +423,36 @@ public class PaimonScanRange implements ConnectorScanRange {
             return this;
         }
 
-        public Builder rustSplit(String paimonSplit, String paimonTable, String databaseName,
-                String tableName, String tableSchemaJson, String branchName) {
+        public Builder rustSplit(String paimonSplit) {
             this.paimonSplit = paimonSplit;
             this.readerType = TPaimonReaderType.PAIMON_RUST;
-            this.paimonTable = paimonTable;
-            this.databaseName = databaseName;
-            this.tableName = tableName;
-            this.tableSchemaJson = tableSchemaJson;
-            this.branchName = branchName;
+            return this;
+        }
+
+        public Builder rustAuditSplit(String paimonSplit) {
+            this.paimonSplit = paimonSplit;
+            this.readerType = TPaimonReaderType.PAIMON_RUST_AUDIT;
+            return this;
+        }
+
+        /** A preplanned PK-vector bucket uses Rust exclusively; it has no JNI fallback. */
+        public Builder vectorSplit(byte[] payload, String identity) {
+            // An old BE sees the empty DataSplit and fails rather than reading unfiltered rows.
+            rustSplit("");
+            this.vectorPayload = Base64.getEncoder().encodeToString(payload);
+            this.vectorIdentity = identity;
+            return this;
+        }
+
+        public Builder blobFiles(List<TPaimonBlobFileDesc> files, long firstRowId, long rowCount) {
+            this.blobFiles = files;
+            this.anchorFirstRowId = firstRowId;
+            this.anchorRowCount = rowCount;
+            return this;
+        }
+
+        public Builder blobDescriptorFieldIds(List<Integer> ids) {
+            this.blobDescriptorFieldIds = ids;
             return this;
         }
 

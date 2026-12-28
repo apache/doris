@@ -16,13 +16,15 @@
 // under the License.
 
 suite("dotted_key_escape_layout_switch", "p0,nonConcurrent") {
+    // the layout depends on the row threshold and DESC prints it, which fuzzy mode picks at random
+    sql "set debug_variant_doc_materialization_min_rows = 0"
     sql "set debug_variant_enable_doc_mode=false"
     sql "set describe_extend_variant_column=true"
     [1, 2].each { width ->
         sql "drop table if exists dotted_key_escape_switch"
         sql """create table dotted_key_escape_switch(id int, v variant<properties(
             "variant_enable_nested_group"="false",
-            "variant_max_subcolumns_count"="1", "variant_sparse_hash_shard_count"="3",
+            "variant_max_subcolumns_count"="1", "variant_doc_hash_shard_count"="3",
             "variant_max_sparse_column_statistics_size"="10000")>)
             duplicate key(id) distributed by hash(id) buckets 1
             properties("variant_escape_dots_in_keys"="true", "replication_num"="1", "disable_auto_compaction"="true")"""
@@ -43,9 +45,11 @@ suite("dotted_key_escape_layout_switch", "p0,nonConcurrent") {
             trigger_and_wait_compaction("dotted_key_escape_switch", "full")
             order_qt_percent_schema "desc dotted_key_escape_switch"
             order_qt_percent "select id,v,v['a.b'],v['a']['b'],v['a%2Eb'],v['50%'] from dotted_key_escape_switch"
-            def tablet = sql_return_maparray("show tablets from dotted_key_escape_switch")[0].TabletId
-            order_qt_first_output """select count(*),sum(NUM_SEGMENTS),sum(ROWSET_NUM_ROWS)
-                from information_schema.rowsets where TABLET_ID=${tablet} and NUM_SEGMENTS>0"""
+            def replica = sql_return_maparray("show tablets from dotted_key_escape_switch")[0]
+            def rowsetStats = """select count(*),sum(NUM_SEGMENTS),sum(ROWSET_NUM_ROWS)
+                from information_schema.rowsets
+                where TABLET_ID=${replica.TabletId} and BACKEND_ID=${replica.BackendId} and NUM_SEGMENTS>0"""
+            order_qt_first_output rowsetStats
             sql """insert into dotted_key_escape_switch values
                 (3,parse_to_variant('{"a.b":103}')),(5,parse_to_variant('{"a.b":105}')),
                 (7,parse_to_variant('{"a.b":107}')),(9,parse_to_variant('{"a.b":109}')),
@@ -54,17 +58,17 @@ suite("dotted_key_escape_layout_switch", "p0,nonConcurrent") {
             trigger_and_wait_compaction("dotted_key_escape_switch", "full")
             order_qt_dot_schema "desc dotted_key_escape_switch"
             order_qt_dot "select id,v,v['a.b'],v['a']['b'],v['a%2Eb'],v['50%'] from dotted_key_escape_switch"
-            order_qt_second_output """select count(*),sum(NUM_SEGMENTS),sum(ROWSET_NUM_ROWS)
-                from information_schema.rowsets where TABLET_ID=${tablet} and NUM_SEGMENTS>0"""
+            order_qt_second_output rowsetStats
         }
     }
-    // Zero means unlimited. The finite-cap branch must retain a sparse path too.
-    [0, 2].each { cap ->
+    // 2048 extracts every path (0 would keep them all sparse on a new column). The finite-cap branch must
+    // retain a sparse path too.
+    [2048, 2].each { cap ->
         [1, 2].each { width ->
             sql "drop table if exists dotted_key_escape_cap"
             sql """create table dotted_key_escape_cap(id int, v variant<properties(
                 "variant_enable_nested_group"="false",
-                "variant_max_subcolumns_count"="${cap}", "variant_sparse_hash_shard_count"="3",
+                "variant_max_subcolumns_count"="${cap}", "variant_doc_hash_shard_count"="3",
                 "variant_max_sparse_column_statistics_size"="10000")>)
                 duplicate key(id) distributed by hash(id) buckets 1
                 properties("variant_escape_dots_in_keys"="true", "replication_num"="1", "disable_auto_compaction"="true")"""

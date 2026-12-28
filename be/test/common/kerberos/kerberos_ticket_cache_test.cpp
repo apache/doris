@@ -158,9 +158,11 @@ TEST_F(KerberosTicketCacheTest, Initialize) {
     SetupBasicInitExpectations();
     ASSERT_TRUE(_cache->initialize().ok());
 
-    // Verify that the cache file is created in the test directory
+    // Verify that the cache file is created in the test directory. The cache resolves symlinks in
+    // its root (weakly_canonical), and the temp dir need not be canonical: on macOS it lives under
+    // /var, a symlink to /private/var.
     std::string cache_path = _cache->get_ticket_cache_path();
-    ASSERT_TRUE(cache_path.find(_test_dir.string()) == 0);
+    ASSERT_TRUE(cache_path.find(std::filesystem::weakly_canonical(_test_dir).string()) == 0);
 }
 
 TEST_F(KerberosTicketCacheTest, LoginSuccess) {

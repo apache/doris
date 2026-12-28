@@ -209,3 +209,11 @@ Suite.metaClass.ivm_hidden_qt = { String tag, String sqlText ->
     }
 }
 
+Suite.metaClass.qtIvmPlanSignature = { String tag, String mvArgExpr ->
+    delegate.quickRunTest(
+            tag,
+            "SELECT line FROM (SELECT ivm_plan_signature(${mvArgExpr}) AS sig) t LATERAL VIEW EXPLODE_SPLIT_OUTER(sig, '\\n') e AS line".toString(),
+            false
+    )
+}
+

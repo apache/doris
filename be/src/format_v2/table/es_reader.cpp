@@ -125,6 +125,7 @@ void EsFileReader::set_batch_size(size_t batch_size) {
 Status EsFileReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_total_time);
     RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     auto status = _open_stream();
     if (!status.ok()) {
         WARN_IF_ERROR(close(), "Failed to clear ES scroll after open error");
@@ -209,7 +210,7 @@ Status EsFileReader::get_block(Block* block, size_t* rows, bool* eof) {
         *eof = true;
         return Status::OK();
     }
-    auto status = _read_block(block, rows, eof);
+    auto status = _read_rows(block, rows, eof);
     if (!status.ok()) {
         WARN_IF_ERROR(close(), "Failed to clear ES scroll after read error");
         return status;
@@ -220,15 +221,17 @@ Status EsFileReader::get_block(Block* block, size_t* rows, bool* eof) {
     return Status::OK();
 }
 
-Status EsFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
+Status EsFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
+    FileBlockProjector projector(_projection_plan, block);
     {
-        auto guard = block->mutate_columns_scoped();
+        auto guard = projector.decode_block()->mutate_columns_scoped();
         auto& columns = guard.mutable_columns();
         while (*rows < _batch_size) {
             RETURN_IF_CANCELLED(_state);
             if (_io_ctx != nullptr && _io_ctx->should_stop) {
+                // A partial batch must reach project() before its row count becomes visible.
                 *eof = true;
-                return Status::OK();
+                break;
             }
             if (_page_rows_remaining == 0) {
                 if (_source_eof) {
@@ -254,7 +257,8 @@ Status EsFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
     if (_rows_read != nullptr) {
         COUNTER_UPDATE(_rows_read, *rows);
     }
-    *eof = _source_eof && *rows == 0;
+    *eof = *eof || (_source_eof && *rows == 0);
+    projector.project(_materialize_time);
     SCOPED_TIMER(_filter_time);
     return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
 }
@@ -277,12 +281,12 @@ EsReader::EsReader(EsScrollStreamFactory stream_factory)
 
 Status EsReader::init(TableReadOptions&& options) {
     DORIS_CHECK(options.file_slot_descs != nullptr && options.scan_params != nullptr);
-    return TableReader::init(std::move(options));
+    return NativeTableReader::init(std::move(options));
 }
 
 Status EsReader::prepare_split(const SplitReadOptions& options) {
     RETURN_IF_ERROR(validate_es_range(options.current_range));
-    return TableReader::prepare_split(options);
+    return NativeTableReader::prepare_split(options);
 }
 
 Status EsReader::create_file_reader(std::unique_ptr<FileReader>* reader) {

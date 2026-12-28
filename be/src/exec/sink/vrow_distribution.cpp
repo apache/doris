@@ -17,6 +17,7 @@
 
 #include "exec/sink/vrow_distribution.h"
 
+#include <cctz/time_zone.h>
 #include <gen_cpp/FrontendService.h>
 #include <gen_cpp/FrontendService_types.h>
 #include <gen_cpp/Status_types.h>
@@ -402,7 +403,10 @@ Status VRowDistribution::_deal_missing_map(const Block& input_block, Block* bloc
     col_null_maps.reserve(part_col_num);
 
     auto format_options = DataTypeSerDe::get_default_format_options();
-    format_options.timezone = &_state->timezone_obj();
+    // Equal TIMESTAMPTZ instants must generate the same LIST name and RANGE bounds
+    // in every session, e.g. 00:00+00:00 and 08:00+08:00.
+    const auto utc = cctz::utc_time_zone();
+    format_options.timezone = &utc;
 
     for (int i = 0; i < part_col_num; ++i) {
         auto return_type = part_exprs[i]->data_type();
@@ -572,6 +576,7 @@ Status VRowDistribution::generate_rows_distribution(
     auto [part_ctxs, part_funcs] = _get_partition_function();
     std::vector<uint16_t> partition_cols_idx;
     if (_vpartition->is_projection_partition()) {
+        auto partition_routing_cols_idx = _vpartition->get_partition_keys();
         // calc the start value of missing partition ranges.
         auto func_size = part_funcs.size();
         for (int i = 0; i < func_size; ++i) {
@@ -583,10 +588,16 @@ Status VRowDistribution::generate_rows_distribution(
             DCHECK(result_idx != -1);
 
             partition_cols_idx.push_back(cast_set<uint16_t>(result_idx));
+            // Route TIMESTAMPTZ by the original instant: 20:00Z and its UTC day floor
+            // (00:00Z) belong to different explicit ranges when a boundary is at 16:00Z.
+            // Keep the projection for missing-partition requests, and preserve the
+            // existing projected routing for other types.
+            if (part_funcs[i]->data_type()->get_primitive_type() != TYPE_TIMESTAMPTZ) {
+                partition_routing_cols_idx[i] = cast_set<uint16_t>(result_idx);
+            }
         }
 
-        // change the column to compare to transformed.
-        _vpartition->set_transformed_slots(partition_cols_idx);
+        _vpartition->set_transformed_slots(partition_routing_cols_idx);
     }
 
     Status st = Status::OK();

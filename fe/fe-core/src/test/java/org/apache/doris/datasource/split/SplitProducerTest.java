@@ -29,6 +29,7 @@ import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -963,8 +964,17 @@ class SplitProducerTest {
 
     private static List<Long> drain(SplitSource source, int batchSize) throws Exception {
         List<Long> result = new ArrayList<>();
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(30);
         while (true) {
-            List<TScanRangeLocations> batch = source.getNextBatch(batchSize);
+            Assertions.assertTrue(System.nanoTime() < deadline, "Split production must reach EOF");
+            List<TScanRangeLocations> batch;
+            try {
+                batch = source.getNextBatch(batchSize);
+            } catch (SplitSource.SplitPendingException pending) {
+                // A long-poll timeout is INCOMPLETE on the real RPC path, not EOF or producer failure.
+                // Keep the same bounded drain deadline so a stalled producer still fails the test.
+                continue;
+            }
             Assertions.assertTrue(batch.size() <= batchSize);
             if (batch.isEmpty()) {
                 return result;
@@ -1059,12 +1069,14 @@ class SplitProducerTest {
             });
             assignment = new SplitAssignment(policy, generator, (be, properties, split, keys, admission) -> {
                 conversions.merge(split.getStart(), 1, Integer::sum);
+                // Wire-size validation requires the same complete location as a real backend assignment.
                 TFileScanRange range = new TFileScanRange().setParams(new TFileScanRangeParams())
                         .setRanges(Collections.singletonList(new TFileRangeDesc()));
                 return new TScanRangeLocations().setScanRange(new TScanRange().setExtScanRange(
                         new TExternalScanRange().setFileScanRange(range)))
                         .setLocations(Collections.singletonList(
-                                new TScanRangeLocation().setBackendId(split.getStart())));
+                                new TScanRangeLocation().setBackendId(split.getStart())
+                                        .setServer(new TNetworkAddress("127.0.0.1", 9050))));
             }, Collections.emptyMap(), Collections.emptyList(), true, batchSize, queueCapacity);
         }
 

@@ -51,9 +51,9 @@ suite('test_compaction_rw_separation_force', 'docker') {
     options.cloudMode = true
 
     def getTabletStatus = { ip, port, tablet_id ->
-        def url = "http://${ip}:${port}/api/compaction/show?tablet_id=${tablet_id}"
-        def response = new URL(url).text
-        return new JsonSlurper().parseText(response)
+        def (code, out, err) = be_show_tablet_status(ip, port.toString(), tablet_id.toString())
+        assertEquals(0, code, err)
+        return new JsonSlurper().parseText(out)
     }
 
     def getBeIpAndPort = { cluster_name ->
@@ -121,9 +121,7 @@ suite('test_compaction_rw_separation_force', 'docker') {
         // Keep auto compaction DISABLED on write cluster (simulating "can't compact")
         // Enable auto compaction ONLY on read cluster
         logger.info("Enabling auto compaction only on read cluster...")
-        def (code2, out2, err2) = curl("POST",
-            String.format("http://%s:%s/api/update_config?disable_auto_compaction=false",
-                readBe.ip, readBe.http_port))
+        def (code2, out2, err2) = update_be_config(readBe.ip, readBe.http_port, "disable_auto_compaction", "false")
         logger.info("Update read BE config response: code=${code2}, out=${out2}")
 
         // Wait for auto compaction to run on read cluster

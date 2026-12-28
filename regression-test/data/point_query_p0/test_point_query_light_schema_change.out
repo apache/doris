@@ -11,6 +11,9 @@
 -- !added_columns_together --
 2	2000	777	\N
 
+-- !added_empty_default --
+1	0
+
 -- !after_load_old_row --
 1	777	\N
 

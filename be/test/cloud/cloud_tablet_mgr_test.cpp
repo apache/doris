@@ -35,7 +35,9 @@
 #include "cloud/cloud_tablet.h"
 #include "cloud/config.h"
 #include "cpp/sync_point.h"
+#include "io/cache/tablet_cache_policy_registry.h"
 #include "storage/tablet/tablet_meta.h"
+#include "testutil/test_config.h"
 #include "util/countdown_latch.h"
 #include "util/defer_op.h"
 #include "util/uid_util.h"
@@ -95,15 +97,13 @@ TEST_F(CloudTabletMgrTest, VacuumReclaimsWarmupStatesWithoutStaleOrUnusedRowsets
 }
 
 TEST_F(CloudTabletMgrTest, DeleteBitmapCheckDoesNotHoldTabletMapLock) {
-    const bool old_check = config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap;
     auto sp = SyncPoint::get_instance();
     sp->clear_all_call_backs();
     Defer cleanup([&] {
         sp->disable_processing();
         sp->clear_all_call_backs();
-        config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap = old_check;
     });
-    config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap = true;
+    test::set_config(config::enable_check_agg_and_remove_pre_rowsets_delete_bitmap, true);
 
     CloudTabletMgr mgr(_engine);
     auto tablet = std::make_shared<CloudTablet>(_engine, _tablet_meta);
@@ -283,20 +283,27 @@ TEST_F(CloudTabletMgrTest, TestGetTabletIfCachedOnlyReturnsCachedTablet) {
     CloudTabletMgr mgr(_engine);
     const int64_t cached_tablet_id = 99999;
     const int64_t uncached_tablet_id = 100000;
+    auto* registry = io::TabletCachePolicyRegistry::instance();
+    registry->erase(cached_tablet_id);
+    Defer cleanup([&] {
+        registry->erase(cached_tablet_id);
+        sp->disable_processing();
+        sp->clear_all_call_backs();
+    });
+    _tablet_meta->set_ttl_seconds(3600);
+    ASSERT_FALSE(registry->deadline(cached_tablet_id).has_value());
 
     EXPECT_EQ(nullptr, mgr.get_tablet_if_cached(cached_tablet_id));
 
     auto res = mgr.get_tablet(cached_tablet_id);
     ASSERT_TRUE(res.has_value()) << res.error();
 
+    EXPECT_EQ(registry->deadline(cached_tablet_id), _tablet_meta->creation_time() + 3600);
     auto cached_tablet = mgr.get_tablet_if_cached(cached_tablet_id);
     ASSERT_NE(nullptr, cached_tablet);
     EXPECT_EQ(cached_tablet_id, cached_tablet->tablet_id());
 
     EXPECT_EQ(nullptr, mgr.get_tablet_if_cached(uncached_tablet_id));
-
-    sp->disable_processing();
-    sp->clear_all_call_backs();
 }
 
 // A tablet under continuous ingest keeps last_sync_rowsets_time_s permanently fresh, because every

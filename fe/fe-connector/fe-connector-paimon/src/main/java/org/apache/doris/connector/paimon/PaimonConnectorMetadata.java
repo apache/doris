@@ -37,6 +37,11 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
+import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearch;
+import org.apache.doris.connector.spi.search.ConnectorSearchLazyMaterialization;
+import org.apache.doris.connector.spi.search.ConnectorSearchOps;
+import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
 import org.apache.doris.thrift.THiveTable;
 import org.apache.doris.thrift.TTableDescriptor;
 import org.apache.doris.thrift.TTableType;
@@ -81,7 +86,7 @@ import java.util.stream.Collectors;
  * getting table handles, and reading table schema. Scan planning,
  * predicate pushdown, and DML operations remain in fe-core.
  */
-public class PaimonConnectorMetadata implements ConnectorMetadata {
+public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSearchOps {
 
     private static final Logger LOG = LogManager.getLogger(PaimonConnectorMetadata.class);
     private static final String PAIMON_FILE_PATH_COL = "__paimon_file_path";
@@ -172,6 +177,47 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
         this.schemaAtMemo = schemaAtMemo;
         this.latestSnapshotCache = latestSnapshotCache;
         this.partitionViewCache = partitionViewCache;
+    }
+
+    @Override
+    public ConnectorSearch prepareSearch(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorSearchRequest request) {
+        PaimonSearchArguments arguments = new PaimonSearchArguments(request);
+        ConnectorMvccSnapshot snapshot = arguments.timeTravel
+                .map(spec -> resolveTimeTravel(session, handle, spec))
+                .orElseGet(() -> beginQuerySnapshot(session, handle))
+                .orElseThrow(() -> new DorisConnectorException("Cannot resolve vector_search snapshot"));
+        PaimonTableHandle pinned = (PaimonTableHandle) applySnapshot(session, handle, snapshot);
+        // A search is scanned through its opaque handle, without a source CatalogRelation carrying the pin.
+        // Retain the resolved schema as well as the data fence, including for explicit time travel.
+        // Keep tag selectors: the tag can outlive its original snapshot file.
+        pinned = pinned.withScanOptions(PaimonScanParams.pinSearchSchema(
+                pinned.getScanOptions(), snapshot.getSchemaId()));
+        List<ConnectorColumn> columns = new ArrayList<>(getTableSchema(session, pinned, snapshot).getColumns());
+        columns.removeIf(column -> !column.isVisible());
+        if (columns.stream().anyMatch(column -> "_distance".equalsIgnoreCase(column.getName()))) {
+            throw new DorisConnectorException("vector_search output column '_distance' is reserved");
+        }
+        columns.add(new ConnectorColumn("_distance", ConnectorType.of("FLOAT"), null, false, null));
+        ConnectorVectorSearch vector = prepareVectorSearch(session, pinned,
+                new ConnectorVectorSearch(arguments.request, "_distance", true, Optional.empty()));
+        return new ConnectorSearch(pinned, columns, arguments.topK, arguments.offset,
+                ConnectorSearchLazyMaterialization.NONE, arguments.engineFilter(), Optional.of(vector), false);
+    }
+
+    @Override
+    public ConnectorSearch applyFilter(ConnectorSession session, ConnectorSearch search, ConnectorExpression filter) {
+        ConnectorVectorSearch vector = search.getVectorSearch().get();
+        return search.withVectorSearch(prepareVectorSearch(session, search.getScanHandle(),
+                new ConnectorVectorSearch(vector.getRequest(), vector.getDistanceColumn(), true, Optional.of(filter))));
+    }
+
+    private ConnectorVectorSearch prepareVectorSearch(ConnectorSession session, ConnectorTableHandle handle,
+            ConnectorVectorSearch vector) {
+        return new PaimonScanPlanProvider(catalogProperties, catalogOps, context, schemaAtMemo)
+                .prepareVectorSearch(session, handle, vector, session.getBackendCapabilities())
+                .orElseThrow(() -> new DorisConnectorException(
+                        "vector_search is not supported for this table, metric, reader or prefilter"));
     }
 
     @Override
@@ -626,12 +672,36 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
                 () -> readMetadataAuthenticated(
                         () -> catalogOps.latestSnapshotId(resolveTable(paimonHandle)).orElse(-1L)));
         StatementPin pin = statementPin(paimonHandle, resolveTable(paimonHandle), id);
-        Map<String, String> coordinates = new HashMap<>(pin.coordinates);
+        return Optional.of(partitionSnapshot(pin.snapshotId, pin.schemaId(), pin.coordinates));
+    }
+
+    private ConnectorMvccSnapshot partitionSnapshot(long snapshotId, long schemaId, Map<String, String> coordinates) {
+        ConnectorMvccSnapshot.Builder snapshot = ConnectorMvccSnapshot.builder().snapshotId(snapshotId)
+                .schemaId(schemaId).retainSchema(schemaId >= 0);
         if (!coordinates.isEmpty()) {
-            coordinates.putAll(PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), pin.snapshotId));
+            snapshot.properties(coordinates)
+                    .properties(PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), snapshotId));
+            // A REST partition endpoint may list only the current partitions, independent of the pinned copy.
+            if (!PaimonCatalogProperties.REST.equals(catalogProperties.getFlavor())) {
+                snapshot.partitionValuesFingerprint(PaimonSchemaPin.fingerprint(coordinates));
+            }
         }
-        return Optional.of(ConnectorMvccSnapshot.builder().snapshotId(pin.snapshotId).schemaId(pin.schemaId())
-                .retainSchema(pin.schemaId() >= 0).properties(coordinates).build());
+        return snapshot.build();
+    }
+
+    @Override
+    public ConnectorMvccSnapshot restorePartitionValuesSnapshot(ConnectorSession session,
+            ConnectorTableHandle handle, long snapshotId, long schemaId, String fingerprint) {
+        PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
+        return readMetadataAuthenticated(() -> {
+            // Read the requested files, never the current snapshot or its name-keyed cache.
+            Map<String, String> coordinates = PaimonSchemaPin.capture(resolveTable(paimonHandle), schemaId, snapshotId);
+            ConnectorMvccSnapshot restored = partitionSnapshot(snapshotId, schemaId, coordinates);
+            if (!restored.getPartitionValuesFingerprint().filter(fingerprint::equals).isPresent()) {
+                throw new DorisConnectorException("Paimon partition_values() snapshot changed; retry the query");
+            }
+            return restored;
+        });
     }
 
     private <T> T readMetadataAuthenticated(Supplier<T> read) {
@@ -1544,6 +1614,11 @@ public class PaimonConnectorMetadata implements ConnectorMetadata {
             ConnectorSession session, ConnectorTableHandle handle) {
         PaimonTableHandle paimonHandle = (PaimonTableHandle) handle;
         Table table = resolveTable(paimonHandle);
+        Optional<Long> boundSchema = PaimonScanParams.boundSchemaId(paimonHandle.getScanOptions());
+        if (boundSchema.isPresent()) {
+            return buildColumnHandles(schemaForPin(paimonHandle, table, boundSchema.get()).fields(),
+                    !paimonHandle.isSystemTable());
+        }
         // Mirror getTableSchema(session, handle): for a non-system data table read the LATEST schema FRESH
         // via schemaManager().latest(), NOT the cached Table's rowType(). paimon's CachingCatalog freezes
         // rowType() at load time, while an external ALTER (e.g. RENAME COLUMN) bumps the schema file WITHOUT

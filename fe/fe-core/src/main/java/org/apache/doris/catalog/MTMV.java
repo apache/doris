@@ -47,6 +47,7 @@ import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mtmv.MTMVPropertyUtil;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVRefreshState;
 import org.apache.doris.mtmv.MTMVRefreshEnum.MTMVState;
+import org.apache.doris.mtmv.MTMVRefreshHints;
 import org.apache.doris.mtmv.MTMVRefreshInfo;
 import org.apache.doris.mtmv.MTMVRefreshPartitionSnapshot;
 import org.apache.doris.mtmv.MTMVRefreshSnapshot;
@@ -95,6 +96,7 @@ import java.util.concurrent.locks.ReentrantReadWriteLock;
 public class MTMV extends OlapTable {
     private static final Logger LOG = LogManager.getLogger(MTMV.class);
     private ReentrantReadWriteLock mvRwLock;
+    private transient volatile MTMVRefreshHints cachedRefreshHints;
 
     @SerializedName("ri")
     private MTMVRefreshInfo refreshInfo;
@@ -318,6 +320,15 @@ public class MTMV extends OlapTable {
         return getIvmInfo().isEnableIvm();
     }
 
+    public IvmRefreshSummary.MetricValues getIvmRefreshMetricValues() {
+        readMvLock();
+        try {
+            return ivmRefreshSummary.metricValues();
+        } finally {
+            readMvUnlock();
+        }
+    }
+
     /**
      * Whether a refresh task of this IVM MV has ever succeeded. Until one has, the MV has no baseline for the
      * incremental refresh to keep up, and the refresh that builds it is not the incremental refresh falling back.
@@ -456,10 +467,9 @@ public class MTMV extends OlapTable {
                 this.status.setRefreshState(MTMVRefreshState.FAIL);
             }
             this.jobInfo.addHistoryTask(task);
-            if (ivmInfo.isEnableIvm()) {
-                // From the task as the journal carries it, here and in the replay alike, so that the summary does
-                // not depend on how many tasks the history keeps and a follower that takes over has the same one.
-                ivmRefreshSummary.update(task);
+            if (ivmInfo.isEnableIvm() && task.belongsToMtmv(id)) {
+                // Summary sequences belong to one MV. A stale name can now refer to another MV.
+                ivmRefreshSummary.update(task, isReplay);
             }
             compatiblePctSnapshot(partitionSnapshots);
             // What this task wrote is described by the epochs just recorded, so a partition the result
@@ -715,6 +725,32 @@ public class MTMV extends OlapTable {
         } finally {
             readMvUnlock();
         }
+    }
+
+    /**
+     * Parsed hints from the MV's {@code refresh_hints} property, or {@link MTMVRefreshHints#EMPTY}
+     * when unset or cleared. Cached by raw property string so repeated refreshes avoid re-parsing
+     * while ALTER/replay automatically invalidates the cache.
+     */
+    public MTMVRefreshHints getRefreshHints() {
+        String rawHints;
+        readMvLock();
+        try {
+            rawHints = mvProperties.get(PropertyAnalyzer.PROPERTIES_REFRESH_HINTS);
+        } finally {
+            readMvUnlock();
+        }
+        if (StringUtils.isEmpty(rawHints)) {
+            cachedRefreshHints = null;
+            return MTMVRefreshHints.EMPTY;
+        }
+        MTMVRefreshHints cached = cachedRefreshHints;
+        if (cached != null && rawHints.equals(cached.getRawHints())) {
+            return cached;
+        }
+        MTMVRefreshHints parsed = MTMVRefreshHints.parse(rawHints);
+        cachedRefreshHints = parsed;
+        return parsed;
     }
 
     public boolean isUseForRewrite() {

@@ -23,9 +23,12 @@
 #include <memory>
 #include <ostream>
 #include <string>
+#include <utility>
 
+#include "agent/be_exec_version_manager.h"
 #include "common/logging.h"
 #include "core/arena.h"
+#include "core/assert_cast.h"
 #include "core/column/column_array.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -36,6 +39,8 @@
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "core/string_buffer.hpp"
 #include "core/types.h"
 #include "exprs/aggregate/agg_function_test.h"
@@ -43,6 +48,7 @@
 #include "exprs/aggregate/aggregate_function_collect.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/column_helper.h"
 
 namespace doris {
 class IColumn;
@@ -279,6 +285,284 @@ TEST_F(VAggCollectTest, test_merge_preserve_initialized_max_size) {
         EXPECT_EQ(lhs.max_size, 1);
         EXPECT_EQ(lhs.size(), 1);
     }
+}
+
+TEST_F(VAggCollectTest, one_element_numeric_collect_list_uses_small_capacity) {
+    const DataTypes argument_types {std::make_shared<DataTypeInt64>()};
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> state(argument_types);
+    ColumnInt64 input;
+    input.insert_value(7);
+
+    state.add(input, 0);
+
+    EXPECT_EQ(state.size(), 1);
+    EXPECT_EQ(state.data.allocated_bytes(), 64);
+}
+
+TEST_F(VAggCollectTest, decimal256_collect_list_growth_matches_power_of_two_buckets) {
+    const DataTypes types {std::make_shared<DataTypeDecimal256>(76, 0)};
+    AggregateFunctionCollectListData<TYPE_DECIMAL256, false> state(types);
+    auto input = types[0]->create_column();
+    input->insert_default();
+
+    for (size_t row = 1; row <= 127; ++row) {
+        state.add(*input, 0);
+        if (row == 1) {
+            EXPECT_EQ(state.data.allocated_bytes(), 128);
+        } else if (row == 95 || row == 100 || row == 126) {
+            EXPECT_EQ(state.data.allocated_bytes(), 4096) << row;
+        } else if (row == 127) {
+            EXPECT_EQ(state.data.allocated_bytes(), 8192);
+        }
+    }
+    EXPECT_EQ(state.size(), 127);
+}
+
+TEST_F(VAggCollectTest, numeric_collect_list_live_merge_does_not_skip_capacity_bucket) {
+    const DataTypes int_types {std::make_shared<DataTypeInt64>()};
+    AggregateFunctionCollectListData<TYPE_BIGINT, false> lhs(int_types);
+    AggregateFunctionCollectListData<TYPE_BIGINT, false> rhs(int_types);
+    ColumnInt64 input;
+    for (size_t row = 0; row < 260; ++row) {
+        input.insert_value(static_cast<Int64>(row));
+    }
+    for (size_t row = 0; row < 130; ++row) {
+        lhs.add(input, row);
+        rhs.add(input, row + 130);
+    }
+    EXPECT_EQ(lhs.data.allocated_bytes(), 2048);
+    lhs.merge(rhs);
+    ASSERT_EQ(lhs.size(), 260);
+    EXPECT_EQ(lhs.data.allocated_bytes(), 4096);
+    for (size_t row = 0; row < 260; ++row) {
+        EXPECT_EQ(lhs.data[row], static_cast<Int64>(row));
+    }
+
+    const DataTypes decimal_types {std::make_shared<DataTypeDecimal256>(76, 0)};
+    AggregateFunctionCollectListData<TYPE_DECIMAL256, false> decimal_lhs(decimal_types);
+    AggregateFunctionCollectListData<TYPE_DECIMAL256, false> decimal_rhs(decimal_types);
+    auto decimal_input = decimal_types[0]->create_column();
+    decimal_input->insert_default();
+    for (size_t row = 0; row < 34; ++row) {
+        decimal_lhs.add(*decimal_input, 0);
+        decimal_rhs.add(*decimal_input, 0);
+    }
+    EXPECT_EQ(decimal_lhs.data.allocated_bytes(), 2048);
+    decimal_lhs.merge(decimal_rhs);
+    EXPECT_EQ(decimal_lhs.size(), 68);
+    EXPECT_EQ(decimal_lhs.data.allocated_bytes(), 4096);
+}
+
+TEST_F(VAggCollectTest, numeric_collect_list_limited_merge_exact_fill) {
+    const DataTypes int_types {std::make_shared<DataTypeInt64>()};
+    ColumnInt64 input;
+    for (size_t row = 0; row < 260; ++row) {
+        input.insert_value(static_cast<Int64>(row));
+    }
+
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> lhs(int_types);
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> rhs(int_types);
+    lhs.max_size = 260;
+    rhs.max_size = 260;
+    for (size_t row = 0; row < 100; ++row) {
+        lhs.add(input, row);
+    }
+    for (size_t row = 100; row < 260; ++row) {
+        rhs.add(input, row);
+    }
+    lhs.merge(rhs);
+    ASSERT_EQ(lhs.size(), 260);
+    EXPECT_EQ(lhs.data.allocated_bytes(), 4096);
+    for (size_t row = 0; row < 260; ++row) {
+        EXPECT_EQ(lhs.data[row], static_cast<Int64>(row));
+    }
+}
+
+TEST_F(VAggCollectTest, numeric_collect_list_limited_merge_truncates_and_propagates_limit) {
+    const DataTypes int_types {std::make_shared<DataTypeInt64>()};
+    ColumnInt64 input;
+    for (size_t row = 0; row < 401; ++row) {
+        input.insert_value(static_cast<Int64>(row));
+    }
+
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> lhs(int_types);
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> rhs(int_types);
+    lhs.max_size = 260;
+    rhs.max_size = 260;
+    lhs.add(input, 0);
+    ASSERT_EQ(lhs.data.allocated_bytes(), 64);
+    for (size_t row = 1; row < 401; ++row) {
+        rhs.add(input, row);
+    }
+    lhs.merge(rhs);
+    ASSERT_EQ(lhs.size(), 260);
+    EXPECT_EQ(lhs.data.allocated_bytes(), 4096);
+    for (size_t row = 0; row < 260; ++row) {
+        EXPECT_EQ(lhs.data[row], static_cast<Int64>(row));
+    }
+    lhs.merge(rhs);
+    EXPECT_EQ(lhs.size(), 260);
+
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> empty_lhs(int_types);
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> small_rhs(int_types);
+    small_rhs.max_size = 5;
+    for (size_t row = 0; row < 8; ++row) {
+        small_rhs.add(input, row);
+    }
+    empty_lhs.merge(small_rhs);
+    EXPECT_EQ(empty_lhs.max_size, 5);
+    ASSERT_EQ(empty_lhs.size(), 5);
+    EXPECT_EQ(empty_lhs.data.allocated_bytes(), 128);
+    EXPECT_EQ(empty_lhs.data[4], 4);
+}
+
+TEST_F(VAggCollectTest, numeric_collect_list_limited_merge_zero_limit_and_decimal256) {
+    const DataTypes int_types {std::make_shared<DataTypeInt64>()};
+    ColumnInt64 input;
+    for (size_t row = 0; row < 3; ++row) {
+        input.insert_value(static_cast<Int64>(row));
+    }
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> zero_lhs(int_types);
+    AggregateFunctionCollectListData<TYPE_BIGINT, true> zero_rhs(int_types);
+    zero_lhs.max_size = 0;
+    zero_rhs.max_size = 0;
+    for (size_t row = 0; row < 3; ++row) {
+        zero_rhs.add(input, row);
+    }
+    zero_lhs.merge(zero_rhs);
+    EXPECT_EQ(zero_lhs.size(), 0);
+    EXPECT_EQ(zero_lhs.data.allocated_bytes(), 0);
+
+    const DataTypes decimal_types {std::make_shared<DataTypeDecimal256>(76, 0)};
+    AggregateFunctionCollectListData<TYPE_DECIMAL256, true> lhs(decimal_types);
+    AggregateFunctionCollectListData<TYPE_DECIMAL256, true> rhs(decimal_types);
+    lhs.max_size = 68;
+    rhs.max_size = 68;
+    auto decimal_input = decimal_types[0]->create_column();
+    decimal_input->insert_default();
+    for (size_t row = 0; row < 34; ++row) {
+        lhs.add(*decimal_input, 0);
+    }
+    for (size_t row = 0; row < 50; ++row) {
+        rhs.add(*decimal_input, 0);
+    }
+    lhs.merge(rhs);
+    EXPECT_EQ(lhs.size(), 68);
+    EXPECT_EQ(lhs.data.allocated_bytes(), 4096);
+}
+
+TEST_F(VAggCollectTest, first_merge_of_empty_strings_does_not_allocate_chars) {
+    const DataTypes types {std::make_shared<DataTypeString>()};
+    AggregateFunctionCollectListData<TYPE_STRING, false> rhs(types);
+    for (size_t i = 0; i < 128; ++i) {
+        rhs.data->insert_data("", 0);
+    }
+    AggregateFunctionCollectListData<TYPE_STRING, false> merged(types);
+    merged.merge(rhs);
+    const auto& strings = assert_cast<const ColumnString&>(*merged.data);
+    EXPECT_EQ(strings.size(), 128);
+    EXPECT_EQ(strings.get_chars().allocated_bytes(), 0);
+    EXPECT_EQ(strings.get_offsets().allocated_bytes(), 1024);
+
+    AggregateFunctionCollectListData<TYPE_STRING, false> rhs_129(types);
+    auto empty_input = types[0]->create_column();
+    empty_input->insert_data("", 0);
+    for (size_t i = 0; i < 129; ++i) {
+        rhs_129.add(*empty_input, 0);
+    }
+    AggregateFunctionCollectListData<TYPE_STRING, false> merged_129(types);
+    merged_129.merge(rhs_129);
+    const auto& strings_129 = assert_cast<const ColumnString&>(*merged_129.data);
+    EXPECT_EQ(strings_129.size(), 129);
+    EXPECT_EQ(strings_129.get_chars().allocated_bytes(), 0);
+    EXPECT_EQ(strings_129.get_offsets().allocated_bytes(), 1024);
+
+    AggregateFunctionCollectListData<TYPE_STRING, true> limited_lhs(types);
+    AggregateFunctionCollectListData<TYPE_STRING, true> limited_rhs(types);
+    limited_lhs.max_size = 3;
+    limited_rhs.max_size = 3;
+    auto str_input = types[0]->create_column();
+    str_input->insert_data("a", 1);
+    str_input->insert_data("bb", 2);
+    str_input->insert_data("ccc", 3);
+    str_input->insert_data("dddd", 4);
+    limited_lhs.add(*str_input, 0);
+    limited_lhs.reset();
+    limited_lhs.max_size = 3;
+    limited_lhs.add(*str_input, 0);
+    for (size_t i = 1; i < 4; ++i) {
+        limited_rhs.add(*str_input, i);
+    }
+    limited_lhs.merge(limited_rhs);
+    const auto& limited_strings = assert_cast<const ColumnString&>(*limited_lhs.data);
+    ASSERT_EQ(limited_strings.size(), 3);
+    EXPECT_EQ(limited_strings.get_data_at(0).to_string(), "a");
+    EXPECT_EQ(limited_strings.get_data_at(1).to_string(), "bb");
+    EXPECT_EQ(limited_strings.get_data_at(2).to_string(), "ccc");
+}
+
+TEST_F(VAggCollectTest, short_string_and_complex_collect_list_preserve_values) {
+    const DataTypes string_types {std::make_shared<DataTypeString>()};
+    AggregateFunctionCollectListData<TYPE_STRING, false> string_state(string_types);
+    auto string_input = string_types[0]->create_column();
+    string_input->insert_data("x", 1);
+    string_state.add(*string_input, 0);
+    EXPECT_LE(string_state.data->allocated_bytes(), 128);
+
+    const DataTypes array_types {
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeInt64>()))};
+    AggregateFunctionCollectListData<INVALID_TYPE, false> array_state(array_types);
+    auto array_input = array_types[0]->create_column();
+    array_input->insert(
+            Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_BIGINT>(7)}));
+    array_state.add(*array_input, 0);
+    EXPECT_TRUE(
+            ColumnHelper::column_equal(std::move(array_state.column_data), std::move(array_input)));
+}
+
+TEST_F(VAggCollectTest, uuid_collect_list_uses_small_column_capacity) {
+    const DataTypes types {std::make_shared<DataTypeUUID>()};
+    AggregateFunctionCollectListData<TYPE_UUID, false> state(types);
+    auto input = types[0]->create_column();
+    input->insert_default();
+    state.add(*input, 0);
+    EXPECT_EQ(state.size(), 1);
+    EXPECT_LE(state.column_data->allocated_bytes(), 64);
+
+    state.reset();
+    state.add(*input, 0);
+    EXPECT_EQ(state.size(), 1);
+    EXPECT_LE(state.column_data->allocated_bytes(), 64);
+
+    AggregateFunctionCollectListData<TYPE_UUID, false> merged(types);
+    merged.merge(state);
+    EXPECT_EQ(merged.size(), 1);
+    EXPECT_LE(merged.column_data->allocated_bytes(), 64);
+}
+
+TEST_F(VAggCollectTest, factory_fallback_tag_does_not_reserve_empty_complex_children) {
+    const DataTypes fields(128, make_nullable(std::make_shared<DataTypeInt64>()));
+    const auto array_type = std::make_shared<DataTypeArray>(
+            make_nullable(std::make_shared<DataTypeStruct>(fields)));
+    const DataTypes types {array_type};
+    auto function = AggregateFunctionSimpleFactory::instance().get(
+            "collect_list", types, nullptr, false, BeExecVersionManager::get_newest_version());
+    using Function =
+            AggregateFunctionCollect<AggregateFunctionCollectListData<INVALID_TYPE, false>, false>;
+    ASSERT_NE(dynamic_cast<Function*>(function.get()), nullptr);
+    auto input = array_type->create_column();
+    input->insert(Field::create_field<TYPE_ARRAY>(Array {}));
+
+    AggregateFunctionCollectListData<INVALID_TYPE, false> state(types);
+    state.add(*input, 0);
+    const auto& array = assert_cast<const ColumnArray&>(*state.column_data);
+    EXPECT_EQ(array.get_data().allocated_bytes(), 0);
+
+    AggregateFunctionCollectListData<INVALID_TYPE, false> merged(types);
+    merged.merge(state);
+    const auto& merged_array = assert_cast<const ColumnArray&>(*merged.column_data);
+    EXPECT_EQ(merged_array.get_data().allocated_bytes(), 0);
+    EXPECT_EQ(merged.size(), 1);
 }
 
 struct AggregateFunctionCollectTest : public AggregateFunctiontest {};

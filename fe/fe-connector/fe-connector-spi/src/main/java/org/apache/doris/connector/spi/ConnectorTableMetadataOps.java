@@ -223,6 +223,11 @@ public interface ConnectorTableMetadataOps {
         return false;
     }
 
+    /** Mixed catalogs resolve this against the plugin that owns the scan handle. */
+    default boolean supportsColumnHandleSnapshotPin(ConnectorSession session, ConnectorTableHandle handle) {
+        return supportsColumnHandleSnapshotPin(session);
+    }
+
     /** Lists all table names within the given database. */
     @ConnectorMustImplement
     default List<String> listTableNames(ConnectorSession session,

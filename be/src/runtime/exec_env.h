@@ -86,7 +86,6 @@ class BfdParser;
 class BrokerMgr;
 template <class T>
 class BrpcClientCache;
-class ExternalScanContextMgr;
 class FragmentMgr;
 class ResultCache;
 class LoadPathMgr;
@@ -97,7 +96,6 @@ class MemTableMemoryLimiter;
 struct TrackerLimiterGroup;
 class BaseStorageEngine;
 class ResultBufferMgr;
-class ResultQueueMgr;
 class RuntimeQueryStatisticsMgr;
 class LoadChannelMgr;
 class LoadStreamMgr;
@@ -127,7 +125,6 @@ class TabletSchemaCache;
 class TabletColumnObjectPool;
 class UserFunctionCache;
 class StoragePageCache;
-class AnnIndexIVFListCache;
 class SegmentLoader;
 class LookupConnectionCache;
 class RowCache;
@@ -199,10 +196,8 @@ public:
     static bool get_is_upgrading() { return _s_upgrading.load(std::memory_order_acquire); }
     static void set_is_upgrading() { _s_upgrading = true; }
     const std::string& token() const;
-    ExternalScanContextMgr* external_scan_context_mgr() { return _external_scan_context_mgr; }
     VDataStreamMgr* vstream_mgr() { return _vstream_mgr; }
     ResultBufferMgr* result_mgr() { return _result_mgr; }
-    ResultQueueMgr* result_queue_mgr() { return _result_queue_mgr; }
     ClientCache<BackendServiceClient>* client_cache() { return _backend_client_cache; }
     ClientCache<FrontendServiceClient>* frontend_client_cache() { return _frontend_client_cache; }
     ClientCache<FrontendServiceClient>* remote_frontend_client_cache() {
@@ -373,9 +368,6 @@ public:
     void set_id_manager(IdManager* id_manager) { this->_id_manager = id_manager; }
     void set_delete_bitmap_agg_cache(DeleteBitmapAggCache* c) { _delete_bitmap_agg_cache = c; }
     void set_storage_page_cache(StoragePageCache* c) { this->_storage_page_cache = c; }
-    void set_ann_index_ivf_list_cache(AnnIndexIVFListCache* c) {
-        this->_ann_index_ivf_list_cache = c;
-    }
     void set_segment_loader(SegmentLoader* sl) { this->_segment_loader = sl; }
     void set_routine_load_task_executor(RoutineLoadTaskExecutor* r) {
         this->_routine_load_task_executor = r;
@@ -419,7 +411,6 @@ public:
     TabletSchemaCache* get_tablet_schema_cache() { return _tablet_schema_cache; }
     TabletColumnObjectPool* get_tablet_column_object_pool() { return _tablet_column_object_pool; }
     StoragePageCache* get_storage_page_cache() { return _storage_page_cache; }
-    AnnIndexIVFListCache* get_ann_index_ivf_list_cache() { return _ann_index_ivf_list_cache; }
     SegmentLoader* segment_loader() { return _segment_loader; }
     LookupConnectionCache* get_lookup_connection_cache() { return _lookup_connection_cache; }
     RowCache* get_row_cache() { return _row_cache; }
@@ -481,10 +472,8 @@ private:
     io::FileCacheFactory* _file_cache_factory = nullptr;
     UserFunctionCache* _user_function_cache = nullptr;
     // Leave protected so that subclasses can override
-    ExternalScanContextMgr* _external_scan_context_mgr = nullptr;
     VDataStreamMgr* _vstream_mgr = nullptr;
     ResultBufferMgr* _result_mgr = nullptr;
-    ResultQueueMgr* _result_queue_mgr = nullptr;
     ClientCache<BackendServiceClient>* _backend_client_cache = nullptr;
     ClientCache<FrontendServiceClient>* _frontend_client_cache = nullptr;
     ClientCache<FrontendServiceClient>* _remote_frontend_client_cache = nullptr;
@@ -586,7 +575,6 @@ private:
     TabletColumnObjectPool* _tablet_column_object_pool = nullptr;
     std::unique_ptr<BaseStorageEngine> _storage_engine;
     StoragePageCache* _storage_page_cache = nullptr;
-    AnnIndexIVFListCache* _ann_index_ivf_list_cache = nullptr;
     SegmentLoader* _segment_loader = nullptr;
     LookupConnectionCache* _lookup_connection_cache = nullptr;
     RowCache* _row_cache = nullptr;

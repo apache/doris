@@ -97,13 +97,17 @@ private:
 } // namespace
 
 CacheAdmissionContext CacheAdmissionContext::from_cache_context(const CacheContext& context,
-                                                                int64_t tablet_id) {
+                                                                BlockFileCache& cache) {
     return CacheAdmissionContext {
             .query_id = context.query_id,
             .cache_type = context.cache_type,
             .expiration_time = context.expiration_time,
-            .tablet_id = tablet_id,
+            .tablet_id = context.tablet_id,
             .is_warmup = context.is_warmup,
+            .remote_scan_cache_write_limiter = context.admit_cache_write_by_remote_scan_limiter
+                                                       ? context.remote_scan_cache_write_limiter
+                                                       : nullptr,
+            .query_file_cache_context = cache.capture_query_context(context.query_id),
     };
 }
 
@@ -116,6 +120,9 @@ CacheContext CacheAdmissionContext::to_cache_context(ReadStatistics* stats) cons
     context.tablet_id = tablet_id;
     context.is_warmup = is_warmup;
     context.stats = stats;
+    context.remote_scan_cache_write_limiter = remote_scan_cache_write_limiter;
+    context.query_file_cache_context = query_file_cache_context;
+    context.admit_cache_write_by_remote_scan_limiter = remote_scan_cache_write_limiter != nullptr;
     return context;
 }
 

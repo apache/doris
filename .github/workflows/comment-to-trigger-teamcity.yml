@@ -22,14 +22,13 @@ on:
     types: [created, edited]
 
 permissions:
-  contents: read
   pull-requests: write
-  statuses: write
+  id-token: write
 
 jobs:
-  check-comment-if-need-to-trigger-teamcity:
+  submit-comment:
 
-    # Keep this server-side filter aligned with the supported commands parsed below.
+    # Keep this server-side filter aligned with the commands accepted by the Hong Kong FC.
     # A generic "run" match also catches performance reports such as "Total hot run time".
     if: >-
       ${{
@@ -51,353 +50,39 @@ jobs:
         )
       }}
 
-    runs-on: ubuntu-latest
-    env:
-      COMMENT_BODY: ${{ github.event.comment.body }}
-      COMMENT_USER_ID: ${{ github.event.comment.user.id }}
-      TEAMCITY_CURRENT_URL: ${{ vars.TEAMCITY_CURRENT_URL }}
-      TEAMCITY_CURRENT_TOKEN: ${{ secrets.TEAMCITY_CURRENT_TOKEN }}
-      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
+    runs-on: ubuntu-slim
     steps:
-    - name: "Parse PR comment"
-      id: parse
-      run: |
-        COMMENT_BODY=$(echo "${COMMENT_BODY}" | xargs)
-        PULL_REQUEST_NUM="$(echo "${{ github.event.issue.pull_request.url }}" | awk -F/ '{print $NF}')"
-        COMMIT_ID_FROM_TRIGGER="$(curl -s -H "Authorization:Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/${{ github.repository }}/pulls/${PULL_REQUEST_NUM}" | jq -r '.head.sha')"
-        TARGET_BRANCH="$(curl -s -H "Authorization:Bearer ${GITHUB_TOKEN}" "https://api.github.com/repos/${{ github.repository }}/pulls/${PULL_REQUEST_NUM}" | jq -r '.base.ref')"
-        if [[ "${COMMENT_BODY}" == *'run buildall'* ||
-            "${COMMENT_BODY}" == *'run compile'* ||
-            "${COMMENT_BODY}" == *'run beut'* ||
-            "${COMMENT_BODY}" == *'run feut'* ||
-            "${COMMENT_BODY}" == *'run cloudut'* ||
-            "${COMMENT_BODY}" == *'run p0'* ||
-            "${COMMENT_BODY}" == *'run external'* ||
-            "${COMMENT_BODY}" == *'run cloud_p0'* ||
-            "${COMMENT_BODY}" == *'run vault_p0'* ||
-            "${COMMENT_BODY}" == *'run nonconcurrent'* ||
-            "${COMMENT_BODY}" == *'run performance'* ]]; then
-            echo "comment_trigger=true" | tee -a "$GITHUB_OUTPUT"
-            echo "comment_skip=false" | tee -a "$GITHUB_OUTPUT"
-        elif [[ "${COMMENT_BODY}" == *'skip buildall'* ]]; then
-            if [[ "${COMMENT_USER_ID}" == '27881198' ||
-                  "${COMMENT_USER_ID}" == '2899462' ||
-                  "${COMMENT_USER_ID}" == '37901441' ]]; then
-                echo "comment_trigger=false" | tee -a "$GITHUB_OUTPUT"
-                echo "comment_skip=true" | tee -a "$GITHUB_OUTPUT"
-                echo "COMMENT_USER_ID ${COMMENT_USER_ID} is allowed to skip buildall."
-            elif [[ "${COMMENT_USER_ID}" == '9208457' && "${TARGET_BRANCH}" == *'branch-4.1'* ]]; then
-                echo "COMMENT_USER_ID ${COMMENT_USER_ID} is allowed to skip buildall for branch-4.1"
-                echo "comment_trigger=false" | tee -a "$GITHUB_OUTPUT"
-                echo "comment_skip=true" | tee -a "$GITHUB_OUTPUT"
-            elif [[ "${COMMENT_USER_ID}" == '9208457' && "${TARGET_BRANCH}" == 'branch-4.2' ]]; then
-                echo "COMMENT_USER_ID ${COMMENT_USER_ID} is allowed to skip buildall for branch-4.2"
-                echo "comment_trigger=false" | tee -a "$GITHUB_OUTPUT"
-                echo "comment_skip=true" | tee -a "$GITHUB_OUTPUT"
-            else
-                echo "COMMENT_USER_ID ${COMMENT_USER_ID} is not allowed to skip buildall."
-                exit
+      - name: Submit comment to community CI
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          endpoint='https://doris-cigger-hk-rcyzovlhbu.cn-hongkong.fcapp.run/trigger'
+          payload=$(jq -ce '{pr: .issue.number, comment_id: .comment.id, updated_at: .comment.updated_at}' "$GITHUB_EVENT_PATH")
+          response="$RUNNER_TEMP/ci-receipt.json"
+          token=$(printf 'Authorization: Bearer %s\n' "$ACTIONS_ID_TOKEN_REQUEST_TOKEN" |
+            curl -qfsS --proto '=https' --max-time 20 -H @- --get \
+              --data-urlencode 'audience=urn:apache:doris:ci:comment-trigger' "$ACTIONS_ID_TOKEN_REQUEST_URL" |
+            jq -er '.value | select(type == "string" and length > 0)')
+          echo "::add-mask::$token"
+          code=$(printf 'Authorization: Bearer %s\n' "$token" |
+            curl -qsS --proto '=https' --max-time 300 --header @- -H 'Content-Type: application/json' \
+              --data-binary "$payload" --output "$response" --write-out '%{http_code}' "$endpoint")
+          if [[ "$code" != 200 ]]; then
+            echo "Community CI returned HTTP $code" >&2
+            jq -c '{error,lane,head,upstream_status,request_key,completed,failures}' "$response" >&2
+            if [[ "$code" == 403 ]] && jq -e '.error == "sensitive_pipeline_change"' "$response" >/dev/null; then
+              pr=$(jq -er '.pr' <<< "$payload")
+              gh api "repos/$GITHUB_REPOSITORY/issues/$pr/comments" -f body='This PR changes CI pipeline scripts. A committer can review those changes and use `run buildall` to authorize the build.' >/dev/null
             fi
-        else
-            echo "comment_trigger=false" | tee -a "$GITHUB_OUTPUT"
-            echo "comment_skip=false" | tee -a "$GITHUB_OUTPUT"
-            echo "find no keyword in comment body, skip this action."
-            exit
-        fi
-
-        echo "PULL_REQUEST_NUM=${PULL_REQUEST_NUM}" | tee -a "$GITHUB_OUTPUT"
-        echo "COMMIT_ID_FROM_TRIGGER=${COMMIT_ID_FROM_TRIGGER}" | tee -a "$GITHUB_OUTPUT"
-        echo "TARGET_BRANCH=${TARGET_BRANCH}" | tee -a "$GITHUB_OUTPUT"
-        echo "TARGET_BRANCH=${TARGET_BRANCH}" >> "$GITHUB_ENV"
-        case "$TARGET_BRANCH" in
-          master|branch-4.2|branch-4.1)
-            if [[ "$COMMENT_BODY" == *'run '* ]]; then
-              permission=$(curl --fail --silent --show-error \
-                -H "Authorization: Bearer ${GITHUB_TOKEN}" \
-                "https://api.github.com/repos/${{ github.repository }}/collaborators/${{ github.event.comment.user.login }}/permission" | jq -r .permission)
-              [[ "$permission" == write || "$permission" == maintain || "$permission" == admin ]] || {
-                echo 'Repository write access is required to trigger current TeamCity'; exit 1;
-              }
-            fi
-            ;;
-          *) echo "No TeamCity PR pipeline configured for $TARGET_BRANCH"; exit 1;;
-        esac
-        COMMENT_BODY_DELIMITER=$(dd if=/dev/urandom bs=15 count=1 status=none | base64)
-        {
-          echo "COMMENT_BODY<<${COMMENT_BODY_DELIMITER}"
-          echo "${COMMENT_BODY}"
-          echo "${COMMENT_BODY_DELIMITER}"
-        } | tee -a "$GITHUB_OUTPUT"
-
-        COMMENT_TRIGGER_TYPE=""
-        COMMENT_REPEAT_TIMES="1"
-        reg="^run (buildall|compile|p0|feut|beut|cloudut|external|cloud_p0|vault_p0|nonconcurrent|performance)( ([1-9][0-9]*))?$"
-        if [[ "${COMMENT_BODY}" =~ $reg ]]; then
-          COMMENT_TRIGGER_TYPE=${BASH_REMATCH[1]}
-          COMMENT_REPEAT_TIMES=${BASH_REMATCH[3]:-1}
-        elif [[ "${COMMENT_BODY}" != 'skip buildall' ]]; then
-          echo 'Unsupported command; use run <TeamCity check suffix> [count] or run buildall'; exit 1
-        fi
-        if [[ "$COMMENT_TRIGGER_TYPE" == performance ]]; then
-          [[ "$TARGET_BRANCH" == master ]] || { echo 'Performance is available only for master'; exit 1; }
-        fi
-        echo "COMMENT_TRIGGER_TYPE=${COMMENT_TRIGGER_TYPE}" | tee -a "$GITHUB_OUTPUT"
-        echo "COMMENT_REPEAT_TIMES=${COMMENT_REPEAT_TIMES}" | tee -a "$GITHUB_OUTPUT"
-
-    - name: "Checkout master"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) || fromJSON(steps.parse.outputs.comment_skip) }}
-      uses: actions/checkout@v4
-      with:
-        ref: ${{ github.event.repository.default_branch }}
-        persist-credentials: false
-
-    - name: "Check if pr need run build"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) }}
-      id: changes
-      run: |
-        source regression-test/pipeline/common/github-utils.sh
-        set +x
-        if _get_pr_changed_files "${{ steps.parse.outputs.PULL_REQUEST_NUM }}"; then
-          if file_changed_fe_ut; then
-            echo "changed_fe_ut=true" | tee -a "$GITHUB_OUTPUT"
-          else
-            echo "changed_fe_ut=false" | tee -a "$GITHUB_OUTPUT"
+            exit 1
           fi
-          if file_changed_be_ut; then
-            echo "changed_be_ut=true" | tee -a "$GITHUB_OUTPUT"
-          else
-            echo "changed_be_ut=false" | tee -a "$GITHUB_OUTPUT"
-          fi
-          if file_changed_cloud_ut; then
-            echo "changed_cloud_ut=true" | tee -a "$GITHUB_OUTPUT"
-          else
-            echo "changed_cloud_ut=false" | tee -a "$GITHUB_OUTPUT"
-          fi
-          if file_changed_regression_p0; then
-            echo "changed_p0=true" | tee -a "$GITHUB_OUTPUT"
-            echo "changed_external=true" | tee -a "$GITHUB_OUTPUT"
-            echo "changed_nonconcurrent=true" | tee -a "$GITHUB_OUTPUT"
-          else
-            echo "changed_p0=false" | tee -a "$GITHUB_OUTPUT"
-            echo "changed_external=false" | tee -a "$GITHUB_OUTPUT"
-            echo "changed_nonconcurrent=false" | tee -a "$GITHUB_OUTPUT"
-          fi
-          if file_changed_performance; then
-            echo "changed_performance=true" | tee -a "$GITHUB_OUTPUT"
-          else
-            echo "changed_performance=false" | tee -a "$GITHUB_OUTPUT"
-          fi
-          if file_changed_cloud_p0; then
-            echo "changed_cloud_p0=true" | tee -a "$GITHUB_OUTPUT"
-            echo "changed_vault_p0=true" | tee -a "$GITHUB_OUTPUT"
-          else
-            echo "changed_cloud_p0=false" | tee -a "$GITHUB_OUTPUT"
-            echo "changed_vault_p0=false" | tee -a "$GITHUB_OUTPUT"
-          fi
-        else
-          echo "INFO: failed to _get_pr_changed_files, default trigger all"
-          echo "changed_fe_ut=true" | tee -a "$GITHUB_OUTPUT"
-          echo "changed_be_ut=true" | tee -a "$GITHUB_OUTPUT"
-          echo "changed_cloud_ut=true" | tee -a "$GITHUB_OUTPUT"
-          echo "changed_p0=true" | tee -a "$GITHUB_OUTPUT"
-          echo "changed_external=true" | tee -a "$GITHUB_OUTPUT"
-          echo "changed_performance=true" | tee -a "$GITHUB_OUTPUT"
-          echo "changed_cloud_p0=true" | tee -a "$GITHUB_OUTPUT"
-          echo "changed_vault_p0=true" | tee -a "$GITHUB_OUTPUT"
-          echo "changed_nonconcurrent=true" | tee -a "$GITHUB_OUTPUT"
-        fi
-
-    # - name: "Setup tmate session"
-    #   if: ${{ failure() }}
-    #   uses: mxschmitt/action-tmate@v3
-
-    - name: "Check for sensitive pipeline script changes"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) }}
-      id: security_check
-      env:
-        PULL_REQUEST_NUM: ${{ steps.parse.outputs.PULL_REQUEST_NUM }}
-        COMMENT_TRIGGER_TYPE: ${{ steps.parse.outputs.COMMENT_TRIGGER_TYPE }}
-      run: |
-        # This check is intentionally written inline (not sourced from any repository file)
-        # so it cannot be bypassed by modifying files in a PR.
-        # Matches .sh files under regression-test/pipeline/ but excludes files under conf/ subdirectories.
-        source regression-test/pipeline/common/github-utils.sh
-
-        if [[ ! -f all_files ]]; then
-          echo "Cannot check pipeline script changes: all_files is missing."
-          exit 1
-        fi
-
-        changed_sensitive=false
-        while IFS= read -r f; do
-          if [[ "${f}" == regression-test/pipeline/*.sh ||
-                "${f}" == regression-test/pipeline/*/*.sh ||
-                "${f}" == regression-test/pipeline/*/*/*.sh ]]; then
-            if [[ "${f}" != *'/conf/'* ]]; then
-              echo "Sensitive pipeline script changed: ${f}"
-              changed_sensitive=true
-              break
-            fi
-          fi
-        done < all_files
-
-        if ${changed_sensitive} && [[ "${COMMENT_TRIGGER_TYPE}" != "buildall" ]]; then
-          msg="⚠️ **Security Notice**: This PR modifies pipeline scripts that are executed by TeamCity with credentials access (ak/sk, tokens, etc.).\n\nTo prevent injection attacks, single test triggers (\`run p0\`, \`run feut\`, etc.) are blocked when pipeline scripts are modified.\n\nPlease review the pipeline script changes carefully. If they are safe, a committer can use \`run buildall\` to explicitly acknowledge and trigger the pipeline."
-          create_an_issue_comment "${PULL_REQUEST_NUM}" "${msg}"
-          exit 1
-        fi
-
-    - name: "Trigger feut"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && contains(fromJSON('["feut", "buildall"]'), steps.parse.outputs.COMMENT_TRIGGER_TYPE) }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_fe_ut }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "feut" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-
-    - name: "Trigger beut"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && contains(fromJSON('["beut", "buildall"]'), steps.parse.outputs.COMMENT_TRIGGER_TYPE) }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_be_ut }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "beut" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-    - name: "Trigger cloudut"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && contains(fromJSON('["cloudut", "buildall"]'), steps.parse.outputs.COMMENT_TRIGGER_TYPE) }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_cloud_ut }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "cloudut" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-    - name: "Trigger compile"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && contains(fromJSON('["compile", "buildall"]'), steps.parse.outputs.COMMENT_TRIGGER_TYPE) }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        if [[ "${{ steps.changes.outputs.changed_p0 }}" == true || "${{ steps.changes.outputs.changed_cloud_p0 }}" == true ]]; then
-          changed=true
-        else
-          changed=false
-        fi
-        trigger_or_skip_build \
-          "${changed}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "compile" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-    - name: "Trigger p0"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && steps.parse.outputs.COMMENT_TRIGGER_TYPE == 'p0' }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_p0 }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "p0" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-    - name: "Trigger external"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && steps.parse.outputs.COMMENT_TRIGGER_TYPE == 'external' }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_external }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "external" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-    - name: "Trigger cloud_p0"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && steps.parse.outputs.COMMENT_TRIGGER_TYPE == 'cloud_p0' }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_cloud_p0 }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "cloud_p0" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-
-    - name: "Trigger vault_p0"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && steps.parse.outputs.COMMENT_TRIGGER_TYPE == 'vault_p0' }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_vault_p0 }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "vault_p0" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-    - name: "Trigger nonconcurrent"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && steps.parse.outputs.COMMENT_TRIGGER_TYPE == 'nonconcurrent' }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_nonconcurrent }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "nonconcurrent" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-  
-    - name: "Trigger performance"
-      if: ${{ fromJSON(steps.parse.outputs.comment_trigger) && contains(fromJSON('["performance", "buildall"]'), steps.parse.outputs.COMMENT_TRIGGER_TYPE) && steps.parse.outputs.TARGET_BRANCH == 'master' }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        set +x
-        trigger_or_skip_build \
-          "${{ steps.changes.outputs.changed_performance }}" \
-          "${{ steps.parse.outputs.PULL_REQUEST_NUM }}" \
-          "${{ steps.parse.outputs.TARGET_BRANCH }}" \
-          "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" \
-          "performance" \
-          "${{ steps.parse.outputs.COMMENT_REPEAT_TIMES }}"
-
-    - name: "Skip buildall"
-      if: ${{ fromJSON(steps.parse.outputs.comment_skip) }}
-      run: |
-        source ./regression-test/pipeline/common/teamcity-utils.sh
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" feut
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" beut
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" compile
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" p0
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" external
-        if [[ "$TARGET_BRANCH" == master ]]; then
-          skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" performance
-        fi
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" cloud_p0
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" cloudut
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" vault_p0
-        skip_build "${{ steps.parse.outputs.COMMIT_ID_FROM_TRIGGER }}" nonconcurrent
+          jq -e '
+            (.head | strings | test("^[0-9a-f]{40}$")) and
+            (.build_ids | type == "object" and all(.[]; type == "array" and length == 1 and
+              (.[0] | type == "number" and floor == . and . > 0))) and
+            (.skip | type == "array" and all(.[]; type == "string")) and
+            ((.build_ids | length) + (.skip | length) > 0)
+          ' "$response" >/dev/null
+          jq -c '{head,build_ids,skip}' "$response" >> "$GITHUB_STEP_SUMMARY"

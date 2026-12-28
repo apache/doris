@@ -18,10 +18,12 @@
 #pragma once
 
 #include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 
 namespace doris {
 
 struct DistinctDataVariants;
+class PTransmitRecCTEBlockParams;
 
 struct RecCTESharedState : public BasicSharedState {
     // Defined in rec_cte_shared_state.cpp: DistinctDataVariants carries the

@@ -21,8 +21,12 @@ import org.apache.arrow.memory.BufferAllocator;
 import org.lance.namespace.LanceNamespace;
 import org.lance.namespace.model.DescribeTableRequest;
 import org.lance.namespace.model.DescribeTableResponse;
+import org.lance.namespace.model.DescribeTableVersionRequest;
+import org.lance.namespace.model.DescribeTableVersionResponse;
 import org.lance.namespace.model.ListNamespacesRequest;
 import org.lance.namespace.model.ListNamespacesResponse;
+import org.lance.namespace.model.ListTableVersionsRequest;
+import org.lance.namespace.model.ListTableVersionsResponse;
 import org.lance.namespace.model.TableExistsRequest;
 import org.lance.namespace.model.TableExistsResponse;
 
@@ -35,19 +39,28 @@ import java.util.function.Function;
 
 /**
  * A namespace that records the requests it is sent and answers them as the test scripts: every describe by
- * default as a plain filesystem table, every table as existing, every listing as empty. A script may block, to
- * hold a call in flight. Closing it is recorded, and can be made to fail.
+ * default as a plain filesystem table, every table as existing, every listing as empty, and the version requests
+ * of a managed table as the test scripts them, or not at all. A script may block, to hold a call in flight.
+ * Closing it is recorded, and can be made to fail.
  */
 final class FakeLanceNamespace implements LanceNamespace, AutoCloseable {
     final List<DescribeTableRequest> describes = new CopyOnWriteArrayList<>();
     final List<TableExistsRequest> existenceChecks = new CopyOnWriteArrayList<>();
     final List<ListNamespacesRequest> namespaceListings = new CopyOnWriteArrayList<>();
+    final List<ListTableVersionsRequest> versionListings = new CopyOnWriteArrayList<>();
+    final List<DescribeTableVersionRequest> versionDescribes = new CopyOnWriteArrayList<>();
     final AtomicInteger closes = new AtomicInteger();
     volatile Function<DescribeTableRequest, DescribeTableResponse> describe =
             request -> new DescribeTableResponse().tableUri("file:///warehouse/items.lance");
     volatile Consumer<TableExistsRequest> tableExists = request -> { };
     volatile Function<ListNamespacesRequest, ListNamespacesResponse> listNamespaces =
             request -> new ListNamespacesResponse();
+    volatile Function<ListTableVersionsRequest, ListTableVersionsResponse> listTableVersions = request -> {
+        throw new UnsupportedOperationException("no version list scripted");
+    };
+    volatile Function<DescribeTableVersionRequest, DescribeTableVersionResponse> describeTableVersion = request -> {
+        throw new UnsupportedOperationException("no version describe scripted");
+    };
     volatile RuntimeException closeFailure;
 
     /** Answers every describe with {@code response}. */
@@ -82,6 +95,18 @@ final class FakeLanceNamespace implements LanceNamespace, AutoCloseable {
     public ListNamespacesResponse listNamespaces(ListNamespacesRequest request) {
         namespaceListings.add(request);
         return listNamespaces.apply(request);
+    }
+
+    @Override
+    public ListTableVersionsResponse listTableVersions(ListTableVersionsRequest request) {
+        versionListings.add(request);
+        return listTableVersions.apply(request);
+    }
+
+    @Override
+    public DescribeTableVersionResponse describeTableVersion(DescribeTableVersionRequest request) {
+        versionDescribes.add(request);
+        return describeTableVersion.apply(request);
     }
 
     @Override

@@ -33,6 +33,7 @@
 #include "core/data_type_serde/arrow_validation.h"
 #include "core/data_type_serde/bson_value_view.h"
 #include "core/data_type_serde/decoded_column_view.h"
+#include "core/data_type_serde/olap_string.h"
 #include "core/data_type_serde/orc_serde_utils.h"
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "format/arrow/arrow_block_convertor.h"
@@ -942,7 +943,29 @@ template <typename ColumnType>
 Status DataTypeStringSerDeBase<ColumnType>::from_string(StringRef& str, IColumn& column,
                                                         const FormatOptions& options) const {
     auto slice = str.to_slice();
-    return deserialize_one_cell_from_json(column, slice, options);
+    if constexpr (std::is_same_v<ColumnType, ColumnFixedLengthObject>) {
+        // Opaque fixed-size states have no variable string tail; keep their existing decoder.
+        return deserialize_one_cell_from_json(column, slice, options);
+    } else {
+        if (_nesting_level >= 2) {
+            slice.trim_quote();
+        }
+        auto& target = assert_cast<ColumnType&>(column);
+        const size_t begin = target.get_chars().size();
+        target.insert_data(slice.data, slice.size);
+        // Expressions can share the input buffer. Unescape only newly owned output bytes
+        // so another consumer always observes the original input.
+        if (options.escape_char != 0 && slice.size != 0) {
+            size_t decoded_size = slice.size;
+            escape_string(reinterpret_cast<char*>(target.get_chars().data() + begin), &decoded_size,
+                          options.escape_char);
+            target.get_chars().resize(begin + decoded_size);
+            // ColumnString64 inherits a UInt32 alias, but its actual offsets buffer is UInt64.
+            auto& offset = target.get_offsets().back();
+            offset = cast_set<std::remove_reference_t<decltype(offset)>>(begin + decoded_size);
+        }
+        return Status::OK();
+    }
 }
 
 // Deserializes a STRING/VARCHAR/CHAR value from its OLAP string representation
@@ -950,16 +973,7 @@ Status DataTypeStringSerDeBase<ColumnType>::from_string(StringRef& str, IColumn&
 template <typename ColumnType>
 Status DataTypeStringSerDeBase<ColumnType>::from_olap_string(const std::string& str, Field& field,
                                                              const FormatOptions& options) const {
-    // CHAR(N) is zero-padded to the declared schema length before it is written, so its
-    // stored bytes carry trailing '\0' and stop at the first one. The page read path cuts
-    // CHAR values the same way (see BinaryPlainPageCharStripPreDecoder), so a bound built
-    // like this stays comparable with the rows it describes.
-    //
-    // VARCHAR and STRING keep every byte they were given, '\0' included. Cutting such a
-    // value at an embedded '\0' would give a bound the data never held, and a zone map
-    // built from it prunes rows that match.
-    size_t len = _type == TYPE_CHAR ? strnlen(str.data(), str.size()) : str.size();
-    field = Field::create_field<TYPE_STRING>(std::string(str.data(), len));
+    field = Field::create_field<TYPE_STRING>(normalize_olap_string(_type, str).to_string());
     return Status::OK();
 }
 

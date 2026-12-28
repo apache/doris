@@ -47,13 +47,24 @@ public enum IvmFailureReason {
     /**
      * Whether COMPLETE is the only refresh that repairs this failure, so that a refresh allowed to fall back goes
      * to it directly instead of trying a partition refresh first.
+     *
+     * <p>{@link #MIN_MAX_BOUNDARY_HIT} and {@link #BITMAP_AGG_DELETE} are intentionally excluded:
+     * for a partitioned {@code FOLLOW_BASE_TABLE} MV whose changes come from PCT base partitions,
+     * a {@code PARTITIONS} fallback recomputes only the affected MV partitions and resets their
+     * stream offsets instead of rebuilding the entire MV.
      */
     public boolean requiresCompleteRefresh() {
         return this == CHANGELOG_BROKEN
                 || this == STREAM_UNSUPPORTED
-                || this == MIN_MAX_BOUNDARY_HIT
                 || this == NEGATIVE_AGGREGATE_COUNT
-                || this == BITMAP_AGG_DELETE
                 || this == PLAN_SIGNATURE_MISMATCH;
+    }
+
+    /**
+     * Whether this failure can be repaired by a strict-subset {@code PARTITIONS} fallback on a
+     * multi-partition {@code FOLLOW_BASE_TABLE} MV instead of always requiring {@code COMPLETE}.
+     */
+    public boolean allowsPartialPartitionFallback() {
+        return this == MIN_MAX_BOUNDARY_HIT || this == BITMAP_AGG_DELETE;
     }
 }

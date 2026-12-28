@@ -16,6 +16,7 @@
 // under the License.
 
 suite("product_quantization") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "drop table if exists product_quantization"
     sql """create table product_quantization (
             id int not null,

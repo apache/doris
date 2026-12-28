@@ -1416,7 +1416,7 @@ public class PluginDrivenMissingTableTest extends TestWithFeService {
             }
             Mockito.when(metadata.listPartitions(Mockito.any(), Mockito.any(), Mockito.any())).thenAnswer(absent);
             if ("partition-values".equals(operation)) {
-                read = () -> table.getNameToPartitionValues(Optional.empty());
+                read = () -> table.getPartitionValues(Optional.empty());
             } else if (operation.startsWith("scan-filter")) {
                 ConnectorExpression filter = Mockito.mock(ConnectorExpression.class);
                 if ("scan-filter".equals(operation)) {

@@ -207,13 +207,17 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         IcebergWriteSchemaContext schemaContext = handle.getWriteOperation() == WriteOperation.REWRITE
                 ? null : resolveWriteSchema(session, tableHandle, handle.getBranchName());
         if (schemaContext != null) {
-            // REWRITE resolves its schema after beginWrite and checks it in buildRewriteSink.
+            // REWRITE resolves and validates its schema after beginWrite.
             validateVariantWrite(handle, schemaContext);
+            validateSpatialWrite(handle, schemaContext);
         }
         validateNestedPartitionWriteCompatibility(handle, schemaContext);
         IcebergWriteContext writeContext = buildWriteContext(handle, schemaContext);
         transaction.beginWrite(session, tableHandle.getDbName(), tableHandle.getTableName(), writeContext);
         Table table = transaction.getTable();
+        // Shared rewrite transactions can reuse beginWrite; every native sink still enforces this boundary.
+        IcebergEncryptionRead.checkWrite(table);
+        IcebergEncryptionRead.checkRestWrite(table, catalogProps.getFlavor(), context);
         validateBoundWriteMetadata(table, handle);
         validateBoundWriteColumns(table, schemaContext, handle, writeContext.getWriteOperation());
 
@@ -236,8 +240,22 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         Map<String, List<TIcebergDeleteFileDesc>> rewritableDeletes =
                 IcebergStatementScope.rewritableDeleteSupply(session);
 
+        if (writeOp == WriteOperation.REWRITE) {
+            schemaContext = IcebergWriteSchemaContext.create(table, tableHandle.getTableName(), Optional.empty(),
+                    mappingVarbinaryEnabled(), mappingTimestampTzEnabled());
+            validateVariantWrite(handle, schemaContext);
+            validateSpatialWrite(handle, schemaContext);
+            validateNestedPartitionWriteCompatibility(handle, schemaContext);
+        }
         TDataSink dataSink = buildDataSink(writeContext.getWriteOperation(), table, tableHandle, handle,
                 rewritableDeletes, schemaContext);
+        SortOrder fileSortOrder = SortOrder.unsorted();
+        if (dataSink.getType() == TDataSinkType.ICEBERG_TABLE_SINK) {
+            fileSortOrder = IcebergWriteSortOrder.fileSortOrder(schemaContext.getSchema(),
+                    schemaContext.getSortOrder(), dataSink.getIcebergTableSink().getSortInfo());
+        }
+        // Row-level sinks do not execute sort_info, so their replacement data files remain unsorted.
+        transaction.bindFileSortOrder(fileSortOrder);
         // BE reports every file of the sink under the raw location the sink carries, whichever writer
         // produced it; the transaction rejects a reported file anywhere else.
         commitLocationsOf(dataSink).forEach(transaction::addCommitLocation);
@@ -279,7 +297,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
                 // rewritableDeletes supply does not apply to rewrite (it deals with no position deletes), and
                 // is already evicted above.
                 TDataSink dataSink = new TDataSink(TDataSinkType.ICEBERG_TABLE_SINK);
-                dataSink.setIcebergTableSink(buildRewriteSink(table, tableHandle, handle));
+                dataSink.setIcebergTableSink(buildRewriteSink(table, tableHandle, handle, schemaContext));
                 return dataSink;
             }
             default:
@@ -450,6 +468,22 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
                 schemaContext.getWriterProperties());
     }
 
+    private static void validateSpatialWrite(ConnectorWriteHandle handle, IcebergWriteSchemaContext schemaContext) {
+        WriteOperation operation = handle.getWriteOperation();
+        // DELETE and delete-only MERGE/UPDATE emit no spatial data values, so their delete-file path stays valid.
+        if (operation == WriteOperation.DELETE
+                || ((operation == WriteOperation.MERGE || operation == WriteOperation.UPDATE)
+                        && !handle.isWritesDataFiles())) {
+            return;
+        }
+        Schema schema = schemaContext.getSchema();
+        if (IcebergSpatialSchemaValidator.containsSpatial(schema)) {
+            // An INSERT column list can omit a spatial field that is still part of every written data file.
+            IcebergSpatialSchemaValidator.validateTable(schema, schemaContext.getFormatVersion(),
+                    schemaContext.getFileFormat().name());
+        }
+    }
+
     private static void validateNestedPartitionWriteCompatibility(
             ConnectorWriteHandle handle, IcebergWriteSchemaContext schemaContext) {
         WriteOperation operation = handle.getWriteOperation();
@@ -495,9 +529,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         IcebergTableHandle tableHandle = (IcebergTableHandle) handle.getTableHandle();
         output.append(prefix).append("  ICEBERG TABLE: ")
                 .append(tableHandle.getDbName()).append(".").append(tableHandle.getTableName()).append("\n");
-        // Legacy IcebergTableSink also rendered the table's write sort order (getSortOrderSql) when sorted;
-        // reuse the SHOW CREATE TABLE renderer so EXPLAIN INSERT surfaces the same "ORDER BY (...)" the BE
-        // write applies (getWriteSortColumns), keeping EXPLAIN and SHOW CREATE TABLE consistent.
+        // Display the table's declared default order, which is preserved even when this write is unsorted.
         String sortClause = IcebergConnectorMetadata.buildShowSortClause(resolveTable(session, tableHandle));
         if (!sortClause.isEmpty()) {
             output.append(prefix).append("  ").append(sortClause).append("\n");
@@ -506,10 +538,8 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
 
     /**
      * Declares the table's write-side sort columns (a {@code WRITE ORDERED BY} sort order) so the engine
-     * can build the {@code TSortInfo} from the bound sink output. Ports legacy
-     * {@code IcebergTableSink.bindDataSink}'s sort-order loop: only identity sort fields contribute, each
-     * mapped from its iceberg field id to the column's position in the table schema (1:1 with the sink
-     * output). An unsorted table yields an empty list (no sort).
+     * can build the {@code TSortInfo} from the bound sink output. Only complete orders consisting of
+     * top-level identity fields are executable. Other orders return null to select an unsorted writer.
      */
     @Override
     public List<ConnectorWriteSortColumn> getWriteSortColumns(ConnectorSession session,
@@ -525,18 +555,15 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
                 IcebergStatementScope.activeWriteSchema(
                         session, handle.getDbName(), handle.getTableName());
         Table table = active.isPresent() ? null : resolveTable(session, handle);
-        SortOrder sortOrder = active.isPresent()
-                ? active.get().getSortOrder() : table.sortOrder();
+        Schema schema = active.isPresent() ? active.get().getSchema() : table.schema();
+        SortOrder sortOrder = IcebergWriteSortOrder.supportedOrder(schema,
+                active.isPresent() ? active.get().getSortOrder() : table.sortOrder());
         if (!sortOrder.isSorted()) {
-            // null == "no write sort order" (legacy gates setSortInfo on isSorted()). A sorted table
-            // returns a (possibly empty) list so the engine still emits a TSortInfo, matching legacy's
-            // unconditional setSortInfo inside the isSorted() branch even when no identity column resolves.
             return null;
         }
         Map<Integer, Integer> positionsByFieldId = new HashMap<>();
         if (boundTargetColumns.isEmpty()) {
-            List<NestedField> currentColumns = active.isPresent()
-                    ? active.get().getSchema().columns() : table.schema().columns();
+            List<NestedField> currentColumns = schema.columns();
             for (int i = 0; i < currentColumns.size(); i++) {
                 positionsByFieldId.put(currentColumns.get(i).fieldId(), i);
             }
@@ -547,17 +574,16 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         }
         List<ConnectorWriteSortColumn> result = new ArrayList<>();
         for (SortField sortField : sortOrder.fields()) {
-            if (!sortField.transform().isIdentity()) {
-                continue;
-            }
             Integer position = positionsByFieldId.get(sortField.sourceId());
-            if (position != null) {
-                // Resolve against the bound field id, never a newly refreshed live ordinal; otherwise
-                // schema reorder can sort one output expression using another column's ordering contract.
-                result.add(new ConnectorWriteSortColumn(position,
-                        sortField.direction() == SortDirection.ASC,
-                        sortField.nullOrder() == NullOrder.NULLS_FIRST));
+            if (position == null) {
+                throw new DorisConnectorException("Iceberg sort field " + sortField.sourceId()
+                        + " is missing from the bound write columns for " + handle.getDbName()
+                        + "." + handle.getTableName());
             }
+            // Resolve against the bound field ID so a schema reorder cannot change the sorting expression.
+            result.add(new ConnectorWriteSortColumn(position,
+                    sortField.direction() == SortDirection.ASC,
+                    sortField.nullOrder() == NullOrder.NULLS_FIRST));
         }
         return result;
     }
@@ -900,7 +926,8 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
 
         // Sort info: the engine builds the TSortInfo from the connector-declared write-sort columns
         // (getWriteSortColumns) and threads it back on the handle; the connector stamps it verbatim.
-        if (handle.getSortInfo() != null) {
+        if (IcebergWriteSortOrder.fileSortOrder(schemaContext.getSchema(), schemaContext.getSortOrder(),
+                handle.getSortInfo()).isSorted()) {
             tSink.setSortInfo(handle.getSortInfo());
         }
 
@@ -908,13 +935,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         tSink.setFileFormat(toTFileFormatType(schemaContext.getFileFormat()));
         tSink.setCompressionType(toTFileCompressType(schemaContext.getFileCompression()));
 
-        // Hadoop config: BE-canonical static catalog creds (AWS_*/dfs) plus the REST per-table vended overlay
-        // (see buildHadoopConfig), mirroring legacy IcebergTableSink + the scan-side credential assembly.
-        tSink.setHadoopConfig(buildHadoopConfig(table));
-
-        // Output location: normalized for the BE writer, raw kept as the original; the BE file type comes
-        // from the engine (broker-aware). All vended-aware so a REST catalog's path still resolves.
+        // Normalize the output path and build the writer configuration from the same session.
         LocationFields location = resolveLocationFields(table, schemaContext.getDataLocation());
+        tSink.setHadoopConfig(location.hadoopConfig);
         tSink.setOutputPath(location.outputPath);
         tSink.setFileType(location.fileType);
         if (!location.brokerAddresses.isEmpty()) {
@@ -950,19 +973,12 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
      * All other fields are inherited unchanged from the INSERT path.
      */
     private TIcebergTableSink buildRewriteSink(Table table, IcebergTableHandle tableHandle,
-            ConnectorWriteHandle handle) {
+            ConnectorWriteHandle handle, IcebergWriteSchemaContext rewriteSchemaContext) {
         // A compaction REWRITE atomically replaces a file set; it is never a user INSERT OVERWRITE, and the
         // BE writer does not accept the REWRITE write-type together with the overwrite flag.
         if (handle.isOverwrite()) {
             throw new DorisConnectorException("REWRITE writes cannot be overwrite operations");
         }
-        IcebergWriteSchemaContext rewriteSchemaContext = IcebergWriteSchemaContext.create(
-                table, tableHandle.getTableName(), Optional.empty(),
-                mappingVarbinaryEnabled(), mappingTimestampTzEnabled());
-        // REWRITE resolves its schema after beginWrite, so its Variant check and rolling-upgrade fence must run
-        // here against the same schema and partition spec that the compaction sink will actually use.
-        validateVariantWrite(handle, rewriteSchemaContext);
-        validateNestedPartitionWriteCompatibility(handle, rewriteSchemaContext);
         TIcebergTableSink tSink = buildSink(table, tableHandle, handle, rewriteSchemaContext);
         tSink.setWriteType(TIcebergWriteType.REWRITE);
         if (IcebergWriterHelper.getFormatVersion(table) >= 3) {
@@ -993,9 +1009,8 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         tSink.setDeleteType(TFileContent.POSITION_DELETES);
         tSink.setFileFormat(toTFileFormatType(schemaContext.getFileFormat()));
         tSink.setCompressType(toTFileCompressType(schemaContext.getFileCompression()));
-        tSink.setHadoopConfig(buildHadoopConfig(table));
-
         LocationFields location = resolveLocationFields(table, schemaContext.getDataLocation());
+        tSink.setHadoopConfig(location.hadoopConfig);
         tSink.setOutputPath(location.outputPath);
         tSink.setTableLocation(location.rawLocation);
         tSink.setFileType(location.fileType);
@@ -1058,20 +1073,16 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             tSink.setPartitionSpecId(partitionSpec.specId());
         }
 
-        // Sort fields: identity sort-order fields whose source id is a base column, carrying the iceberg
-        // source field id directly (BE merge writer field 6) — distinct from the INSERT path's sort_info(16).
-        // A sorted table with no resolving identity column still emits an (empty) sort_fields list (legacy
-        // sets it unconditionally inside the isSorted() branch).
-        SortOrder sortOrder = schemaContext.getSortOrder();
+        SortOrder sortOrder = IcebergWriteSortOrder.supportedOrder(
+                schemaContext.getSchema(), schemaContext.getSortOrder());
         if (sortOrder.isSorted()) {
-            tSink.setSortFields(buildMergeSortFields(schemaContext.getSchema(), sortOrder));
+            tSink.setSortFields(buildMergeSortFields(sortOrder));
         }
 
         tSink.setFileFormat(toTFileFormatType(schemaContext.getFileFormat()));
         tSink.setCompressionType(toTFileCompressType(schemaContext.getFileCompression()));
-        tSink.setHadoopConfig(buildHadoopConfig(table));
-
         LocationFields location = resolveLocationFields(table, schemaContext.getDataLocation());
+        tSink.setHadoopConfig(location.hadoopConfig);
         tSink.setOutputPath(location.outputPath);
         tSink.setOriginalOutputPath(location.rawLocation);
         tSink.setTableLocation(location.rawLocation);
@@ -1114,19 +1125,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         return sets;
     }
 
-    private static List<TSortField> buildMergeSortFields(Schema schema, SortOrder sortOrder) {
-        Set<Integer> baseColumnFieldIds = new HashSet<>();
-        for (NestedField column : schema.columns()) {
-            baseColumnFieldIds.add(column.fieldId());
-        }
+    private static List<TSortField> buildMergeSortFields(SortOrder sortOrder) {
         List<TSortField> sortFields = new ArrayList<>();
         for (SortField sortField : sortOrder.fields()) {
-            if (!sortField.transform().isIdentity()) {
-                continue;
-            }
-            if (!baseColumnFieldIds.contains(sortField.sourceId())) {
-                continue;
-            }
             TSortField tSortField = new TSortField();
             tSortField.setSourceColumnId(sortField.sourceId());
             tSortField.setAscending(sortField.direction() == SortDirection.ASC);
@@ -1141,13 +1142,9 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
      * the raw data location, the normalized BE write path, and the BE file type — all vended-aware so a REST
      * catalog's object-store path still resolves. Used by all three sink dialects.
      */
-    private LocationFields resolveLocationFields(Table table) {
-        return resolveLocationFields(table, dataLocation(table));
-    }
-
     private LocationFields resolveLocationFields(Table table, String rawLocation) {
         Map<String, String> vendedToken = IcebergScanPlanProvider.extractVendedToken(
-                table, IcebergScanPlanProvider.restVendedCredentialsEnabled(properties));
+                table, IcebergScanPlanProvider.restVendedCredentialsEnabled(properties), rawLocation);
         if (context != null) {
             TFileType fileType = TFileType.valueOf(storage().getBackendFileType(rawLocation, vendedToken));
             // A broker backend (ofs://, gfs:// -> FILE_BROKER) must also carry the broker addresses, or BE
@@ -1157,9 +1154,11 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             List<TNetworkAddress> brokerAddresses = fileType == TFileType.FILE_BROKER
                     ? resolveBrokerAddresses() : Collections.emptyList();
             return new LocationFields(rawLocation,
-                    storage().normalizeStorageUri(rawLocation, vendedToken), fileType, brokerAddresses);
+                    storage().normalizeStorageUri(rawLocation, vendedToken), fileType, brokerAddresses,
+                    buildHadoopConfig(vendedToken));
         }
-        return new LocationFields(rawLocation, rawLocation, TFileType.FILE_S3, Collections.emptyList());
+        return new LocationFields(rawLocation, rawLocation, TFileType.FILE_S3, Collections.emptyList(),
+                Collections.emptyMap());
     }
 
     /**
@@ -1188,9 +1187,11 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         private final String outputPath;
         private final TFileType fileType;
         private final List<TNetworkAddress> brokerAddresses;
+        private final Map<String, String> hadoopConfig;
 
         LocationFields(String rawLocation, String outputPath, TFileType fileType,
-                List<TNetworkAddress> brokerAddresses) {
+                List<TNetworkAddress> brokerAddresses, Map<String, String> hadoopConfig) {
+            this.hadoopConfig = hadoopConfig;
             this.rawLocation = rawLocation;
             this.outputPath = outputPath;
             this.fileType = fileType;
@@ -1198,7 +1199,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
         }
     }
 
-    private Map<String, String> buildHadoopConfig(Table table) {
+    private Map<String, String> buildHadoopConfig(Map<String, String> vendedToken) {
         Map<String, String> merged = new HashMap<>();
         if (context != null) {
             // Static catalog credentials in BE-canonical form (AWS_* for object stores, dfs/hadoop for HDFS),
@@ -1215,9 +1216,7 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             }
             // REST per-table vended overlay (colliding key takes the vended value — legacy/scan precedence): a
             // vending catalog's static storage map is empty by design, so the vended creds are the only ones.
-            merged.putAll(storage().vendStorageCredentials(
-                    IcebergScanPlanProvider.extractVendedToken(
-                            table, IcebergScanPlanProvider.restVendedCredentialsEnabled(properties))));
+            merged.putAll(storage().vendStorageCredentials(vendedToken));
         }
         return merged;
     }
@@ -1344,6 +1343,11 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
                     + tableProps.get(TableProperties.WRITE_LOCATION_PROVIDER_IMPL) + " as a location provider. "
                     + "Writing to Iceberg tables with custom location provider is not supported.");
         }
+        return storageLocation(table);
+    }
+
+    static String storageLocation(Table table) {
+        Map<String, String> tableProps = table.properties();
         String dataLocation = tableProps.get(TableProperties.WRITE_DATA_LOCATION);
         if (dataLocation == null) {
             dataLocation = Boolean.parseBoolean(tableProps.get(TableProperties.OBJECT_STORE_ENABLED))

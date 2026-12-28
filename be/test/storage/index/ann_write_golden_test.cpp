@@ -28,6 +28,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -42,6 +43,7 @@
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/golden_file.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/hash_util.hpp"
 
@@ -215,32 +217,69 @@ std::map<std::string, SubFile> sub_files(const std::string& prefix,
     return files;
 }
 
+// The integer vectors make every distance exact, and many of them equal. faiss's HNSW keeps its
+// candidates in std::priority_queue ordered by distance alone (faiss/impl/HNSW.h), so equal ones
+// come out in the order of the standard library's heap: libc++ builds another graph than libstdc++,
+// which made the reference lines. A libc++ build checks its own lines, named after the library and
+// the architecture (only arm64 is frozen so far).
+constexpr std::string_view kHnswVariant =
+#ifdef _LIBCPP_VERSION
+#ifdef __aarch64__
+        "libc++-arm64";
+#else
+        "libc++-x86_64";
+#endif
+#else
+        "";
+#endif
+
+std::string golden_name(const Format& format, const AnnCase& ann_case) {
+    std::string name = std::string(format.name) + "/" + ann_case.name;
+    if (std::string_view(ann_case.name) == "hnsw" && !kHnswVariant.empty()) {
+        name += "@";
+        name += kHnswVariant;
+    }
+    return name;
+}
+
+// The lines this build must compute: every line except the HNSW ones of another variant.
+bool owned_by_this_build(const std::string& name) {
+    const auto at = name.find('@');
+    const std::string_view base = std::string_view(name).substr(0, at);
+    if (!base.ends_with("/hnsw")) {
+        return true;
+    }
+    const std::string_view variant =
+            at == std::string::npos ? std::string_view() : std::string_view(name).substr(at + 1);
+    return variant == kHnswVariant;
+}
+
 } // namespace
 
 class AnnWriteGolden : public testing::Test {
 protected:
     void SetUp() override {
         test::ensure_tmp_file_dirs();
-        _saved_omp_threads_limit = config::omp_threads_limit;
-        config::omp_threads_limit = 1;
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(kTestDir).ok());
     }
 
     void TearDown() override {
-        config::omp_threads_limit = _saved_omp_threads_limit;
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
 private:
-    int32_t _saved_omp_threads_limit = -1;
 };
+
+DORIS_TEST_SUITE_CONFIG(AnnWriteGolden) {
+    config::omp_threads_limit = 1;
+}
 
 TEST_F(AnnWriteGolden, MatchesTheFrozenDigests) {
     test::GoldenFile file(kGoldenFile);
     for (const Format& format : kFormats) {
         for (const AnnCase& ann_case : ann_cases()) {
-            const std::string name = std::string(format.name) + "/" + ann_case.name;
+            const std::string name = golden_name(format, ann_case);
             const TabletIndex meta = ann_meta(ann_case);
             std::map<std::string, SubFile> first;
             for (int round = 0; round < 2; ++round) {
@@ -261,7 +300,7 @@ TEST_F(AnnWriteGolden, MatchesTheFrozenDigests) {
             }
         }
     }
-    file.finish([](const std::string&) { return true; }, true);
+    file.finish(owned_by_this_build, true);
 }
 
 } // namespace doris::segment_v2

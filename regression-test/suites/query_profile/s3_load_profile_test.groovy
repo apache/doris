@@ -20,8 +20,8 @@ import org.apache.doris.regression.action.ProfileAction
 import org.apache.doris.regression.util.Http
 
 def fetchProfile = { masterHTTPAddr, id ->
-    return Http.GET("http://${masterHTTPAddr}/api/profile/text/?query_id=$id", false, false,
-            context.config.feHttpUser, context.config.feHttpPassword)
+    return Http.opsGet("http://${masterHTTPAddr}/api/profile/text/?query_id=$id", false, false,
+                context.config.feHttpUser, context.config.feHttpPassword)
 }
 
 def fetchProfileList = { masterHTTPAddr ->

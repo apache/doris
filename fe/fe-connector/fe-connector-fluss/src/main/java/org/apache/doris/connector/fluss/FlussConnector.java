@@ -24,6 +24,7 @@ import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 
@@ -64,7 +65,7 @@ public class FlussConnector implements Connector {
     private final String catalogName;
     private final ConnectorContext context;
 
-    private volatile Connection connection;
+    private volatile FlussAdminSession connection;
     private volatile boolean closed;
 
     // The embedded paimon SIBLING connector this catalog delegates its lake tables to. Built lazily in the
@@ -79,7 +80,7 @@ public class FlussConnector implements Connector {
     // wrong warehouse. One fluss cluster injects one lake configuration into all of its datalake tables
     // (LakeCatalogDynamicLoader), so one is also all a healthy catalog ever needs; a cluster reconfigured
     // under a live catalog gets a loud error instead (see getOrCreateLakeSibling).
-    private volatile Connector lakeSibling;
+    private volatile SiblingConnector lakeSibling;
 
     // The configuration lakeSibling was built from, for the "reconfigured under a live catalog" check.
     // Written BEFORE the volatile lakeSibling publishes it, so a reader that sees the sibling sees this.
@@ -135,8 +136,8 @@ public class FlussConnector implements Connector {
      */
     @Override
     public ConnectorScanPlanProvider getScanPlanProvider(ConnectorTableHandle handle) {
-        Connector owner = lakeSiblingOwning(handle);
-        return owner == null ? getScanPlanProvider() : owner.getScanPlanProvider(handle);
+        SiblingConnector owner = lakeSiblingOwning(handle);
+        return owner == null ? getScanPlanProvider() : owner.call(sibling -> sibling.getScanPlanProvider(handle));
     }
 
     /**
@@ -169,9 +170,9 @@ public class FlussConnector implements Connector {
      * <p>Deliberately a peek, never a build: a query that never touches a lake table must not construct a
      * paimon catalog (nor fail when the paimon plugin is absent).
      */
-    private synchronized Connector lakeSiblingOwning(ConnectorTableHandle handle) {
+    private synchronized SiblingConnector lakeSiblingOwning(ConnectorTableHandle handle) {
         throwIfClosed();
-        Connector sibling = lakeSibling;
+        SiblingConnector sibling = lakeSibling;
         return sibling != null && sibling.ownsHandle(handle) ? sibling : null;
     }
 
@@ -189,7 +190,7 @@ public class FlussConnector implements Connector {
      * <p>Package-private (not private) so a unit test can drive the sibling wiring without
      * {@link #getMetadata} first opening a real fluss connection.
      */
-    synchronized Connector getOrCreateLakeSibling(Map<String, String> siblingProperties) {
+    synchronized SiblingConnector getOrCreateLakeSibling(Map<String, String> siblingProperties) {
         throwIfClosed();
         if (lakeSibling == null) {
             lakeStorageProperties = Collections.unmodifiableMap(
@@ -205,7 +206,7 @@ public class FlussConnector implements Connector {
                                 + "': the paimon connector plugin is not available");
             }
             lakeSiblingProperties = Collections.unmodifiableMap(new HashMap<>(siblingProperties));
-            lakeSibling = sibling;
+            lakeSibling = new SiblingConnector(PAIMON_CONNECTOR_TYPE, sibling);
         }
         if (!lakeSiblingProperties.equals(siblingProperties)) {
             throw new DorisConnectorException(
@@ -249,9 +250,9 @@ public class FlussConnector implements Connector {
             // is invalidated. A single engine refresh may emit more than one targeted invalidation, and a
             // second one must not fall back to the source name merely because the first already ran.
             TablePath lakePath = lakeTablePaths.get(TablePath.of(dbName, tableName));
-            lakeSibling.invalidateTable(
+            lakeSibling.run(sibling -> sibling.invalidateTable(
                     lakePath == null ? dbName : lakePath.getDatabaseName(),
-                    lakePath == null ? tableName : lakePath.getTableName());
+                    lakePath == null ? tableName : lakePath.getTableName()));
         }
     }
 
@@ -271,7 +272,7 @@ public class FlussConnector implements Connector {
                     lakeDatabases.add(lake.getDatabaseName());
                 }
             });
-            lakeDatabases.forEach(lakeSibling::invalidateDb);
+            lakeSibling.run(sibling -> lakeDatabases.forEach(sibling::invalidateDb));
         }
     }
 
@@ -281,7 +282,7 @@ public class FlussConnector implements Connector {
         lakeProperties.invalidateAll();
         lakeTablePaths.clear();
         if (lakeSibling != null) {
-            lakeSibling.invalidateAll();
+            lakeSibling.run(Connector::invalidateAll);
         }
     }
 
@@ -292,9 +293,9 @@ public class FlussConnector implements Connector {
         lakeProperties.invalidateAll();
         if (lakeSibling != null) {
             TablePath lakePath = lakeTablePaths.get(TablePath.of(dbName, tableName));
-            lakeSibling.invalidatePartition(
+            lakeSibling.run(sibling -> sibling.invalidatePartition(
                     lakePath == null ? dbName : lakePath.getDatabaseName(),
-                    lakePath == null ? tableName : lakePath.getTableName(), partitionNames);
+                    lakePath == null ? tableName : lakePath.getTableName(), partitionNames));
         }
     }
 
@@ -316,8 +317,8 @@ public class FlussConnector implements Connector {
      */
     @Override
     public void close() throws IOException {
-        Connector sibling;
-        Connection toClose;
+        SiblingConnector sibling;
+        FlussAdminSession toClose;
         synchronized (this) {
             if (closed) {
                 return;
@@ -360,10 +361,10 @@ public class FlussConnector implements Connector {
                 properties.getBootstrapServers(), tableInfos, new FlussPartitionListCache(partitionCacheTtlSec));
     }
 
-    private synchronized Connection getOrCreateConnection() {
+    private synchronized FlussAdminSession getOrCreateConnection() {
         throwIfClosed();
         if (connection == null) {
-            connection = createConnection();
+            connection = new FlussAdminSession(this::createConnection);
         }
         return connection;
     }

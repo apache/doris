@@ -48,6 +48,7 @@
 #include "storage/index/inverted/snii/snii_doris_adapter.h"
 #include "storage/index/inverted/snii/staged_file_probe.h"
 #include "storage/options.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/slice.h"
 
@@ -124,13 +125,13 @@ private:
 class ScopedDebugPoint {
 public:
     explicit ScopedDebugPoint(const std::string& name) : _was_enabled(config::enable_debug_points) {
-        config::enable_debug_points = true;
+        test::set_config(config::enable_debug_points, true);
         DebugPoints::instance()->clear();
         DebugPoints::instance()->add(name);
     }
     ~ScopedDebugPoint() {
         DebugPoints::instance()->clear();
-        config::enable_debug_points = _was_enabled;
+        test::set_config(config::enable_debug_points, _was_enabled);
     }
 
 private:

@@ -26,6 +26,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * Represents a unit of work (a split/range) for scanning a connector table.
@@ -40,6 +41,14 @@ import java.util.Optional;
  * and the engine converts them to {@code TScanRangeLocations} for dispatch.</p>
  */
 public interface ConnectorScanRange extends Serializable {
+
+    /**
+     * Indices in the request filter's top-level AND (zero for a single predicate) guaranteed
+     * TRUE for every row in this range. Inclusive partition pruning alone is insufficient.
+     */
+    default Set<Integer> getPartitionEnforcedConjuncts() {
+        return Collections.emptySet();
+    }
 
     /** Returns the file path, if applicable. */
     default Optional<String> getPath() {
@@ -86,6 +95,15 @@ public interface ConnectorScanRange extends Serializable {
      */
     default String getFileFormat() {
         return "jni";
+    }
+
+    /**
+     * Conservative bytes retained by this range's connector metadata, excluding the file data it scans.
+     * Report large serialized tasks, key maps and delete descriptors so streaming producers can yield
+     * before their count limit. Zero preserves count-only staging for connectors without an estimate.
+     */
+    default long estimatedRetainedSizeInBytes() {
+        return 0;
     }
 
     /** Returns the total file size in bytes, or -1 if unknown. */

@@ -34,14 +34,18 @@ import org.apache.doris.common.util.JdkUtils;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.scan.FileCacheAdmissionManager;
+import org.apache.doris.foundation.fs.ObjectStorageEndpoint;
 import org.apache.doris.httpv2.HttpServer;
+import org.apache.doris.httpv2.HttpTokenManager;
 import org.apache.doris.journal.bdbje.BDBDebugger;
 import org.apache.doris.journal.bdbje.BDBTool;
 import org.apache.doris.journal.bdbje.BDBToolOptions;
+import org.apache.doris.persist.EditLog;
 import org.apache.doris.persist.meta.MetaReader;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.QeService;
+import org.apache.doris.qe.QueryAuditPolicy;
 import org.apache.doris.qe.ShutdownGate;
 import org.apache.doris.qe.SimpleScheduler;
 import org.apache.doris.resource.Tag;
@@ -52,6 +56,7 @@ import org.apache.doris.tls.server.FeServerStarterFactory;
 import org.apache.doris.tls.server.ServerStarter;
 import org.apache.doris.tls.server.TlsProtocolSet;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Charsets;
 import com.google.common.base.Strings;
 import io.netty.util.internal.logging.InternalLoggerFactory;
@@ -77,6 +82,7 @@ import java.nio.channels.OverlappingFileLockException;
 import java.nio.file.StandardOpenOption;
 import java.time.LocalDate;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
@@ -157,12 +163,18 @@ public class DorisFE {
             // Must init custom config after init config, separately.
             // Because the path of custom config file is defined in fe.conf
             config.initCustom(Config.custom_config_dir + "/fe_custom.conf");
+            HttpTokenManager.getInstance().init(Config.http_token);
             Config.validateWebSqlConfig();
             Config.validateMtmvCacheConfig();
+            Config.validateStatisticsScannerConcurrency();
             // inverted_index_storage_format's runtime callback is not invoked while parsing
             // fe.conf/fe_custom.conf, so validate the loaded value here after both files are loaded
             // and merged, to reject a "V1" left over in the config files at startup.
             InvertedIndexStorageFormatValidator.rejectStartupV1(Config.inverted_index_storage_format);
+            // Loading the config files does not run the callbacks that reject what query_audit_always_on does not
+            // allow either, so such values are corrected here, before logging and the audit pipeline start with
+            // them. They are logged once logging is up.
+            List<QueryAuditPolicy.StartupOverride> queryAuditOverrides = QueryAuditPolicy.applyStartupOverrides();
 
             // The command line value overrides fe.conf, so this can only run once Config is loaded.
             resolveLocalResourceGroup(commandLine);
@@ -173,6 +185,7 @@ public class DorisFE {
             }
 
             overwriteConfigs();
+            System.setProperty(ObjectStorageEndpoint.DEFAULT_SCHEME_PROPERTY, Config.s3_client_http_scheme);
 
             // check it after Config is initialized, otherwise the config 'check_java_version' won't work.
             if (!JdkUtils.checkJavaVersion()) {
@@ -185,6 +198,7 @@ public class DorisFE {
                 Log4jConfig.foreground = true;
             }
             Log4jConfig.initLogging(dorisHomeDir + "/conf/");
+            QueryAuditPolicy.logStartup(queryAuditOverrides);
             LOG.info("effective local_resource_group={}, source={}",
                     Config.local_resource_group, effectiveLocalResourceGroupSource);
             // Add shutdown hook for graceful exit
@@ -204,8 +218,11 @@ public class DorisFE {
                 // heartbeat to time out before they elect a new master.
                 boolean masterTransferred = false;
                 try {
-                    Env env = Env.getCurrentEnv();
-                    masterTransferred = env.transferMasterOnShutdown(env.chooseReadyMasterTransferTargets());
+                    // The handover needs a flushed journal, which an edit log that can not be written never gives.
+                    if (!EditLog.isWriteFailed()) {
+                        Env env = Env.getCurrentEnv();
+                        masterTransferred = env.transferMasterOnShutdown(env.chooseReadyMasterTransferTargets());
+                    }
                 } catch (Throwable t) {
                     LOG.warn("transfer mastership before shutdown failed", t);
                 }
@@ -295,6 +312,7 @@ public class DorisFE {
             // init catalog and wait it be ready
             Env.getCurrentEnv().initialize(args);
             Env.getCurrentEnv().waitForReady();
+            Env.getCurrentEnv().logBootstrapAuthenticationState();
 
             if (Config.enable_file_cache_admission_control) {
                 FileCacheAdmissionManager.getInstance().loadOnStartup();
@@ -775,12 +793,20 @@ public class DorisFE {
         return ids;
     }
 
-    // Waits for the given queries, or for every query when queryIds is null.
+    @VisibleForTesting
+    static void gracefulShutdown() {
+        gracefulShutdown(null, DRAIN_TIMEOUT_MS);
+    }
+
+    // Waits for the given queries, or for every query when queryIds is null, unless the edit log can not be written,
+    // which may also happen while waiting. Nothing done from then on can be persisted, and every thread that writes
+    // the edit log is blocked while holding its locks. Waiting for running queries would keep this frontend serving
+    // metadata that may never become durable.
     private static void gracefulShutdown(Set<TUniqueId> queryIds, long timeoutMs) {
         try {
             long start = System.currentTimeMillis();
             long lastLogMs = 0;
-            while (System.currentTimeMillis() - start < timeoutMs) {
+            while (!EditLog.isWriteFailed() && System.currentTimeMillis() - start < timeoutMs) {
                 int running = 0;
                 for (Coordinator coordinator : QeProcessorImpl.INSTANCE.getAllCoordinators()) {
                     if (queryIds == null || queryIds.contains(coordinator.getQueryId())) {
@@ -800,6 +826,9 @@ public class DorisFE {
             LOG.error("", t);
         }
 
+        if (EditLog.isWriteFailed()) {
+            LOG.warn("stop waiting for running queries because the edit log can not be written");
+        }
         LOG.info("graceful shutdown finished");
     }
 }

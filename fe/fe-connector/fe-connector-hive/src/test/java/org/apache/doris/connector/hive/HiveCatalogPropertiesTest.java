@@ -273,7 +273,7 @@ class HiveCatalogPropertiesTest {
     }
 
     @Test
-    void submittedMetaCacheKeysOfBothEnginesMustNameAKnownOption() {
+    void submittedMetaCacheKeysOfSiblingsMustNameAKnownOption() {
         HiveConnectorProvider provider = new HiveConnectorProvider();
         IllegalArgumentException misspelled = Assertions.assertThrows(IllegalArgumentException.class,
                 () -> provider.validateProperties(
@@ -284,6 +284,12 @@ class HiveCatalogPropertiesTest {
                 () -> provider.validateProperties(HiveTestProperties.mapWith("meta.cache.hive.file.enable", "1")));
         Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validateProperties(
                 HiveTestProperties.mapWith("meta.cache.iceberg.table.ttl-second", "-2")));
+        Assertions.assertDoesNotThrow(() -> provider.validateProperties(
+                HiveTestProperties.mapWith("meta.cache.paimon.partition_view.max-weight", "64MB")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
+                HiveTestProperties.minimalMap(), Map.of("meta.cache.paimon.partition_view.max-weight", "invalid")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validateProperties(
+                HiveTestProperties.mapWith("meta.cache.paimon.table.ttl-second", "-2")));
         // A key stored by an earlier statement is not validated again by an unrelated ALTER.
         Assertions.assertDoesNotThrow(() -> provider.validatePropertiesForUpdate(
                 HiveTestProperties.mapWith("meta.cache.hive.file.max-weigth", "64MB"),
@@ -316,5 +322,34 @@ class HiveCatalogPropertiesTest {
         m.put("added.after", "1");
         Assertions.assertFalse(p.getRaw().containsKey("added.after"));
         Assertions.assertThrows(UnsupportedOperationException.class, () -> p.getRaw().put("x", "y"));
+    }
+
+    @Test
+    void icebergViewSwitchesAreOffByDefaultAndValidatedForTheEmbeddedIcebergReader() {
+        // A Hive catalog hands these to the Iceberg connector that reads the Iceberg views in its metastore.
+        HiveConnectorProvider provider = new HiveConnectorProvider();
+        Assertions.assertFalse(HiveTestProperties.minimal().viewDialectModeEnabled());
+        Assertions.assertTrue(HiveTestProperties.with("iceberg.view.dialect-mode", "TRUE").viewDialectModeEnabled());
+        Assertions.assertDoesNotThrow(() -> provider.validateProperties(HiveTestProperties.mapWith(
+                "iceberg.view.dialect-mode", "true", "iceberg.view.catalog-mapping.spark_cat", "internal",
+                "iceberg.view.compatible-dialects", "")));
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validateProperties(HiveTestProperties.mapWith("iceberg.view.dialect-mode", "legacy")))
+                .getMessage().contains("iceberg.view.dialect-mode"));
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validateProperties(HiveTestProperties.mapWith("iceberg.view.compatible-dialects",
+                        "hive"))).getMessage().contains("accepts only spark"));
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validateProperties(HiveTestProperties.mapWith("iceberg.hms.hive-view.enabled",
+                        "true"))).getMessage().contains("Iceberg HMS catalogs"));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
+                HiveTestProperties.minimalMap(), Map.of("iceberg.view.dialect-mode", "on")));
+        // A catalog mapping needs a name on both sides here too (review r4867019466).
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validateProperties(HiveTestProperties.mapWith("iceberg.view.catalog-mapping.src", "")))
+                .getMessage().contains("iceberg.view.catalog-mapping.src needs a catalog name"));
+        Assertions.assertTrue(Assertions.assertThrows(IllegalArgumentException.class,
+                () -> provider.validateProperties(HiveTestProperties.mapWith("iceberg.view.catalog-mapping.",
+                        "internal"))).getMessage().contains("iceberg.view.catalog-mapping. needs a catalog name"));
     }
 }

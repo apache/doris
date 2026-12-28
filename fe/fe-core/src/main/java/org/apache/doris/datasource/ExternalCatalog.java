@@ -302,6 +302,15 @@ public abstract class ExternalCatalog
     }
 
     /**
+     * Whether this catalog can resolve databases/tables via the live (no-cache) path
+     * ({@link #getDbNullableWithoutCache}), which uses {@code equalsIgnoreCase} in mode 2 and
+     * default-locale lowercasing for database names in mode 1.
+     */
+    public boolean usesLiveCaseInsensitiveLookup() {
+        return false;
+    }
+
+    /**
      * Returns whether the shared table-schema cache should be skipped for the current session (the schema-level
      * analog of {@link #shouldBypassTableNameCache}).
      *

@@ -21,9 +21,7 @@ suite("test_mysql_query_tvf_sql_mode", "p0,external") {
     }
     String host = context.config.otherConfigs.get("externalEnvIp")
     String port = context.config.otherConfigs.get("mysql_57_port")
-    String bucket = getS3BucketName()
-    String s3_endpoint = getS3Endpoint()
-    String driver = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driver = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     sql "SET time_zone = '+00:00'"
     for (boolean noBackslash : [false, true]) {
         String catalog = "mysql_uuid_query_mode_${noBackslash}"

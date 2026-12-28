@@ -29,6 +29,7 @@ header:
     - "be/src/env/env_posix.cpp"
     - "**/clucene/**"
     - "**/apache-orc/**"
+    - "contrib/ipnsort/**"
     - "**/glibc-compatibility/**"
     - "**/gutil/**"
     - "**/go.sum"
@@ -52,6 +53,9 @@ header:
     # Recorded method-surface baseline; ConnectorMetadataSurfaceTest reads every
     # non-blank line as a method signature, so a header would break the test.
     - "fe/fe-connector/fe-connector-spi/src/test/resources/connector-metadata-methods.txt"
+    # Rust-generated Java commit-protocol fixture; every byte is base64 data consumed by the test.
+    # A license header would alter the decoded protocol bytes.
+    - "fe/fe-connector/fe-connector-paimon/src/test/resources/paimon/rust-append-v14.base64"
     # Recorded plugin API surface baselines, one per plugin family. Same reason as
     # above: each *PluginSurfaceTest.readBaseline() adds every non-blank line to the
     # expected signature set, so a header would be read back as phantom signatures.
@@ -160,6 +164,12 @@ header:
     # MinIO by the Iceberg third-party initializer and cannot carry source comments.
     - "docker/thirdparties/docker-compose/iceberg/scripts/preinstalled_data/paimon/**/schema/**"
     - "docker/thirdparties/docker-compose/iceberg/scripts/preinstalled_data/paimon/**/snapshot/**"
+    # Single-line sha256sum-format pin read verbatim by fetch-paimon-s3.sh (read -r);
+    # adding a comment header would alter the parsed checksum line.
+    - "docker/thirdparties/docker-compose/fluss/fixture-jars.manifest"
+    # Generated Lance datasets and payload fixtures must retain their original bytes;
+    # adding a source header would corrupt their formats or recorded payload offsets.
+    - "docker/thirdparties/docker-compose/iceberg/scripts/preinstalled_data/lance/**"
     - "docker/thirdparties/docker-compose/postgresql/certs/**"
     - "docker/thirdparties/docker-compose/mysql/certs/**"
     - "conf/mysql_ssl_default_certificate/*"

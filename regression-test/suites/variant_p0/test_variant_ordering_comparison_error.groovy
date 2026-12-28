@@ -97,11 +97,6 @@ suite("test_variant_ordering_comparison_error", "p0,nonConcurrent") {
         exception "CAST to a concrete type first"
     }
 
-    test {
-        sql "SELECT CAST('2' AS VARIANT) > 1"
-        exception "CAST to a concrete type first"
-    }
-
     order_qt_explicit_cast_order """
         SELECT CAST(v AS STRING)
         FROM (

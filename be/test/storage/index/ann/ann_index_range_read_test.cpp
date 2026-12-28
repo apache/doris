@@ -47,7 +47,6 @@
 #include "io/fs/local_file_system.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/index/ann/ann_index_reader.h"
 #include "storage/index/ann/ann_index_writer.h"
 #include "storage/index/ann/ann_search_params.h"
@@ -58,6 +57,8 @@
 #include "storage/olap_common.h"
 #include "storage/options.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/debug/leak_annotations.h"
 
 namespace doris::segment_v2 {
@@ -342,28 +343,17 @@ protected:
         }
         // One OpenMP thread: k-means and the HNSW graph then come out the same on every build, and
         // so do the lists IVF_ON_DISK reads.
-        _saved_omp_threads_limit = config::omp_threads_limit;
-        config::omp_threads_limit = 1;
+        test::set_config(config::omp_threads_limit, 1);
         // Cold reads with the file cache bypassed: every reader then opens with NO_CACHE. These
         // are local files, which never go through the file cache in any case.
-        _saved_enable_file_cache = config::enable_file_cache;
-        config::enable_file_cache = false;
+        test::set_config(config::enable_file_cache, false);
         ASSERT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
         ASSERT_TRUE(io::global_local_filesystem()->create_directory(kTestDir).ok());
-        // IVF_ON_DISK searches read through this cache in production (exec_env_init installs it).
-        // Installed only when nobody has, and torn down only by its installer.
-        if (AnnIndexIVFListCache::instance() == nullptr) {
-            (void)AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-            _owns_ivf_list_cache = true;
-        }
+        _page_cache = std::make_unique<ScopedStoragePageCache>();
     }
 
     void TearDown() override {
-        if (_owns_ivf_list_cache) {
-            AnnIndexIVFListCache::destroy_global_cache();
-        }
-        config::omp_threads_limit = _saved_omp_threads_limit;
-        config::enable_file_cache = _saved_enable_file_cache;
+        _page_cache.reset();
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
@@ -375,9 +365,7 @@ protected:
     }
 
 private:
-    int32_t _saved_omp_threads_limit = -1;
-    bool _saved_enable_file_cache = true;
-    bool _owns_ivf_list_cache = false;
+    std::unique_ptr<ScopedStoragePageCache> _page_cache;
 };
 
 TEST_F(AnnIndexRangeReadTest, LoadAndSearchIssueTheRecordedReads) {
@@ -416,8 +404,8 @@ TEST_F(AnnIndexRangeReadTest, LoadAndSearchIssueTheRecordedReads) {
     }
 }
 
-// A load whose index file is cut short reports the failure as a status, so try_load_index() can
-// fall back to brute force: the CLucene error of the read past the end must not escape. E.g. the
+// A load whose index file is cut short reports the failure as a status to the query caller;
+// corruption must not trigger brute-force fallback or let a CLucene exception escape. E.g. the
 // last 4 KiB of the file gone leaves its file table whole, and reading ann.faiss reaches EOF.
 TEST_F(AnnIndexRangeReadTest, ACutShortIndexFileFailsTheLoadWithAStatus) {
     const AnnCase& ann_case = ann_cases().front();

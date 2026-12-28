@@ -22,7 +22,9 @@
 
 #include "core/block/materialize_block.h"
 #include "core/column/column_map.h"
+#include "format/arrow/arrow_utils.h"
 #include "format/table/iceberg/schema.h"
+#include "format/table/iceberg/spatial_parquet_schema.h"
 #include "format/transformer/viceberg_parquet_writer.h"
 #include "format/transformer/vorc_transformer.h"
 #include "format/transformer/vparquet_writer.h"
@@ -58,7 +60,7 @@ bool contains_nanosecond_timestamp(const iceberg::Type& type) {
 } // namespace
 
 VIcebergPartitionWriter::VIcebergPartitionWriter(
-        const TDataSink& t_sink, std::vector<std::string> partition_values,
+        const TDataSink& t_sink, std::vector<std::optional<std::string>> partition_values,
         const VExprContextSPtrs& write_output_expr_ctxs, const iceberg::Schema& schema,
         const std::string* iceberg_schema_json, std::vector<std::string> write_column_names,
         WriteInfo write_info, std::string file_name, int file_name_index,
@@ -88,6 +90,11 @@ VIcebergPartitionWriter::VIcebergPartitionWriter(
 Status VIcebergPartitionWriter::open(RuntimeState* state, RuntimeProfile* profile,
                                      const RowDescriptor* row_desc) {
     _state = state;
+    // Reject projjson references before creating a file: closing an empty S3 writer uploads a
+    // zero-byte object, and the async sink can report the write error before outer close deletes it.
+    if (_file_format_type == TFileFormatType::FORMAT_PARQUET) {
+        RETURN_DORIS_STATUS_IF_ERROR(validate_iceberg_spatial_crs_for_write(_schema.root_struct()));
+    }
     io::FSPropertiesRef fs_properties(_write_info.file_type);
     fs_properties.properties = &_hadoop_conf;
     if (!_write_info.broker_addresses.empty()) {
@@ -151,6 +158,12 @@ void VIcebergPartitionWriter::_defer_file_cleanup() {
     // particular, a failed close may leave an asynchronous upload running, and the object must not
     // be visible after the rollback has completed.
     _file_format_transformer.reset();
+    // Stream destruction normally closes the writer. Unsupported compression has no stream;
+    // a failed close may leave pending work, and ASYNC_CLOSING requires a blocking wait.
+    // A failed close without a created writer still uses the outer cleanup callback.
+    if (_file_writer != nullptr && _file_writer->state() != io::FileWriter::State::CLOSED) {
+        WARN_IF_ERROR(_file_writer->close(), fmt::format("failed to close Iceberg file {}", _path));
+    }
     _file_writer.reset();
     if (_closed_file_callback) {
         _closed_file_callback(_fs, _path);
@@ -212,7 +225,17 @@ Status VIcebergPartitionWriter::_build_iceberg_commit_data(TIcebergCommitData* c
     commit_data->__set_affected_rows(_row_count);
     commit_data->__set_file_size(_file_format_transformer->written_len());
     commit_data->__set_file_content(TFileContent::DATA);
-    commit_data->__set_partition_values(_partition_values);
+    std::vector<std::string> partition_values;
+    std::vector<bool> partition_values_is_null;
+    partition_values.reserve(_partition_values.size());
+    partition_values_is_null.reserve(_partition_values.size());
+    for (const auto& value : _partition_values) {
+        // Keep the legacy token for older FEs; the bitmap preserves literal "null" for new FEs.
+        partition_values.emplace_back(value.value_or("null"));
+        partition_values_is_null.emplace_back(!value.has_value());
+    }
+    commit_data->__set_partition_values(partition_values);
+    commit_data->__set_partition_values_is_null(partition_values_is_null);
     // Split offsets describe the physical file, even when the table disables all column metrics.
     if (_file_format_type == TFileFormatType::FORMAT_PARQUET) {
         std::vector<int64_t> offsets;

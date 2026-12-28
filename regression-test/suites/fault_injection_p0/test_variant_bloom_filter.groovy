@@ -54,6 +54,7 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
 
     sql """DROP TABLE IF EXISTS test_variant_typed_int_bloom_filter"""
     sql "set debug_variant_enable_doc_mode = false"
+    sql "set debug_variant_enable_typed_paths_to_sparse = false"
     sql "set enable_common_expr_pushdown = true"
     // Keep doc mode controlled by the session variable above. The column-level
     // variant_enable_doc_mode property is mutually exclusive with typed-path
@@ -62,8 +63,7 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
         CREATE TABLE test_variant_typed_int_bloom_filter (
             k bigint,
             v variant<'int_1' : int, properties(
-                "variant_max_subcolumns_count" = "2",
-                "variant_enable_typed_paths_to_sparse" = "false"
+                "variant_max_subcolumns_count" = "2"
             )>
         )
         DUPLICATE KEY(`k`)
@@ -136,7 +136,7 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
     for (def tablet in tablets) {
         int beforeSegmentCount = 0
         String tablet_id = tablet.TabletId
-        def (code, out, err) = curl("GET", tablet.CompactionStatus)
+        def (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())
@@ -155,7 +155,7 @@ suite("test_variant_bloom_filter", "nonConcurrent") {
     for (def tablet in tablets) {
         int afterSegmentCount = 0
         String tablet_id = tablet.TabletId
-        def (code, out, err) = curl("GET", tablet.CompactionStatus)
+        def (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())

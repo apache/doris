@@ -82,17 +82,17 @@ public class MaterializedIndexTest {
     @Test
     public void testChangelogPartialCountsAndVisibleCommitIdempotence() {
         Assertions.assertEquals(-1, index.getRowCount());
-        index.addChangelogRows(0);
+        index.addChangelogRows(2, 0);
         Assertions.assertEquals(-1, index.getRowCount());
         index.addChangelogRows(4, 7);
         index.addChangelogRows(3, 5);
         index.addChangelogRows(4, 7);
         Assertions.assertEquals(12, index.getRowCount());
         Assertions.assertFalse(index.getRowCountReported());
-        index.setReportedRowCount(2, false, 4);
+        index.setChangelogReportedRowCount(2, false, 4, 4);
         index.addChangelogRows(3, 5);
         Assertions.assertEquals(12, index.getRowCount());
-        index.setReportedRowCount(0, true, 4);
+        index.setChangelogReportedRowCount(0, true, 4, 4);
         index.addChangelogRows(3, 5);
         Assertions.assertEquals(0, index.getRowCount());
         index.addChangelogRows(5, 3);
@@ -110,54 +110,114 @@ public class MaterializedIndexTest {
     }
 
     @Test
-    public void testStaleReportPreservesVisibleChangelogDelta() {
+    public void testIncompleteOrRegressingReportPreservesVisibleChangelogDelta() {
         index.setIsChangelog(true);
-        index.setReportedRowCount(0, true, 3);
+        index.setChangelogReportedRowCount(2, true, 2, 3);
         index.addChangelogRows(4, 10);
-        index.setReportedRowCount(0, true, 3);
-        Assertions.assertEquals(10, index.getRowCount());
-        index.setReportedRowCount(0, false, 4);
-        Assertions.assertEquals(10, index.getRowCount());
+        index.setChangelogReportedRowCount(0, false, 4, 4);
+        index.setChangelogReportedRowCount(0, true, -1, -1);
+        index.setChangelogReportedRowCount(0, true, 1, 3);
+        index.setChangelogReportedRowCount(0, true, 2, 2);
+        index.addChangelogRows(4, 10);
+        Assertions.assertEquals(12, index.getRowCount());
 
-        index.setReportedRowCount(8, true, 4);
+        index.setChangelogReportedRowCount(1, true, 2, 3);
         index.addChangelogRows(4, 10);
-        index.setReportedRowCount(0, true, 3);
-        Assertions.assertEquals(8, index.getRowCount());
+        Assertions.assertEquals(1, index.getRowCount());
+        Assertions.assertTrue(index.getRowCountReported());
     }
 
     @Test
-    public void testChangelogRangeLimitPausesUntilCompleteReport() {
-        int rangeLimit = 1_024;
-        long nextVersion = 2L * rangeLimit + 2;
-        for (long version = 2; version < nextVersion; version += 2) {
-            index.addChangelogRows(version, 1);
+    public void testLaggingChangelogReportsKeepCalibratingDuringWrites() {
+        for (boolean cloud : new boolean[] {false, true}) {
+            MaterializedIndex changelog = new MaterializedIndex(1L, IndexState.NORMAL);
+            changelog.setIsChangelog(true);
+            changelog.setChangelogReportedRowCount(100, true, 100, 100);
+            for (long version = 101; version <= 105; version++) {
+                if (cloud) {
+                    changelog.addChangelogRows(version, 10);
+                    changelog.addChangelogRows(version, 10);
+                } else {
+                    changelog.addChangelogRowsFromPublish(version, 6);
+                    changelog.addChangelogRowsFromPublish(version, 4);
+                }
+                Assertions.assertEquals(110L, changelog.getRowCount(), "cloud=" + cloud + ", version=" + version);
+                changelog.setChangelogReportedRowCount(100, true, version - 1, version - 1);
+                Assertions.assertEquals(100L, changelog.getRowCount(), "cloud=" + cloud + ", version=" + version);
+            }
         }
-        Assertions.assertEquals(rangeLimit, index.getRowCount());
-
-        index.addChangelogRows(3, 10);
-        index.addChangelogRows(nextVersion, 10);
-        Assertions.assertEquals(rangeLimit, index.getRowCount());
-
-        index.setReportedRowCount(rangeLimit, false, nextVersion);
-        index.addChangelogRows(nextVersion, 10);
-        Assertions.assertEquals(rangeLimit, index.getRowCount());
-
-        index.setReportedRowCount(rangeLimit, true, nextVersion - 2);
-        index.addChangelogRows(2, 10);
-        index.addChangelogRows(4, 10);
-        Assertions.assertEquals(rangeLimit, index.getRowCount());
-        index.addChangelogRows(nextVersion, 1);
-        Assertions.assertEquals(rangeLimit + 1, index.getRowCount());
-        index.addChangelogRows(nextVersion + 2, 10);
-        Assertions.assertEquals(rangeLimit + 11, index.getRowCount());
     }
 
     @Test
-    public void testConsecutiveChangelogVersionsFitInOneRange() {
-        for (long version = 2; version <= 1_026; version++) {
+    public void testChangelogDeltaLimitPausesUntilCompleteReport() {
+        for (long version = 2; version <= 128; version++) {
             index.addChangelogRows(version, 1);
         }
-        Assertions.assertEquals(1_025, index.getRowCount());
+        Assertions.assertEquals(127, index.getRowCount());
+        index.addChangelogRows(129, 1);
+        Assertions.assertEquals(128, index.getRowCount());
+        index.addChangelogRows(130, 10);
+        Assertions.assertEquals(128, index.getRowCount());
+        Assertions.assertEquals(130, index.getChangelogStatsRefreshVersion());
+
+        index.setChangelogReportedRowCount(5, false, 129, 129);
+        index.addChangelogRows(131, 1);
+        Assertions.assertEquals(128, index.getRowCount());
+        index.setChangelogReportedRowCount(50, true, 128, 128);
+        Assertions.assertEquals(50, index.getRowCount());
+        Assertions.assertEquals(131, index.getChangelogStatsRefreshVersion());
+
+        // Both the counted write and the write skipped at capacity may be retried.
+        index.addChangelogRows(129, 1);
+        index.addChangelogRows(130, 10);
+        Assertions.assertEquals(50, index.getRowCount());
+        index.addChangelogRows(133, 3);
+        index.addChangelogRows(132, 2);
+        index.addChangelogRows(133, 3);
+        Assertions.assertEquals(55, index.getRowCount());
+    }
+
+    @Test
+    public void testConsecutivePublishVersionsAreBoundedAndResumeAfterLaggingReport() {
+        for (long version = 2; version <= 129; version++) {
+            index.addChangelogRowsFromPublish(version, 1);
+        }
+        index.addChangelogRowsFromPublish(129, 4);
+        index.addChangelogRowsFromPublish(130, 10);
+        Assertions.assertEquals(132, index.getRowCount());
+
+        index.setChangelogReportedRowCount(50, true, 128, 128);
+        index.addChangelogRowsFromPublish(129, 4);
+        Assertions.assertEquals(50, index.getRowCount());
+        index.addChangelogRowsFromPublish(131, 1);
+        Assertions.assertEquals(51, index.getRowCount());
+    }
+
+    @Test
+    public void testChangelogReportSupersedesOverlappingPublishDeltas() {
+        // A mixed report already includes part of a subtransaction's aggregated publish delta.
+        index.addChangelogRowsFromPublish(5, 5);
+        index.setChangelogReportedRowCount(12, true, 3, 4);
+        Assertions.assertEquals(12, index.getRowCount());
+        index.addChangelogRowsFromPublish(5, 5);
+        Assertions.assertEquals(12, index.getRowCount());
+
+        // Shared-nothing tablet rows can include rowsets above the contiguous report version.
+        index.clearTabletsForRestore();
+        index.addChangelogRowsFromPublish(5, 10);
+        index.addChangelogRowsFromPublish(4, 10);
+        index.setChangelogReportedRowCount(110, true, 3, 3);
+        Assertions.assertEquals(110, index.getRowCount());
+        index.setChangelogReportedRowCount(120, true, 5, 5);
+        Assertions.assertEquals(120, index.getRowCount());
+
+        // Cloud tablet rows can already include a lazy commit above the sampled partition version.
+        index.clearTabletsForRestore();
+        index.addChangelogRows(4, 10);
+        index.setChangelogReportedRowCount(110, true, 3, 3);
+        Assertions.assertEquals(110, index.getRowCount());
+        index.addChangelogRows(4, 10);
+        Assertions.assertEquals(110, index.getRowCount());
     }
 
     @Test
@@ -304,9 +364,10 @@ public class MaterializedIndexTest {
         Assertions.assertTrue(replica.setBad(false));
         Assertions.assertEquals(original, partition.getMetaChecksum());
 
-        // 4) pathHash change must invalidate the checksum.
+        // 4) pathHash must not change the checksum. Only the master learns it from tablet
+        // reports (followers keep -1), and it is not sent to the remote cluster.
         replica.setPathHash(99L);
-        Assertions.assertNotEquals(original, partition.getMetaChecksum());
+        Assertions.assertEquals(original, partition.getMetaChecksum());
         replica.setPathHash(-1L);
         Assertions.assertEquals(original, partition.getMetaChecksum());
 
@@ -314,6 +375,28 @@ public class MaterializedIndexTest {
         // refuses to roll back, so this is asserted last with a one-way change.
         replica.updateVersion(7L);
         Assertions.assertNotEquals(original, partition.getMetaChecksum());
+    }
+
+    @Test
+    public void testPartitionMetaChecksumSameOnMasterAndFollower() {
+        // The master sets pathHash from tablet reports; a follower that replayed the same
+        // metadata keeps -1. Both must return the same checksum, or a remote Doris catalog
+        // that reaches different FEs refreshes every partition on each switch.
+        MaterializedIndex masterIndex = new MaterializedIndex(1L, IndexState.NORMAL);
+        LocalTablet masterTablet = new LocalTablet(10L);
+        LocalReplica masterReplica = new LocalReplica(100L, 1000L, Replica.ReplicaState.NORMAL, 1L, 1);
+        masterReplica.setPathHash(12345L);
+        masterTablet.addReplica(masterReplica, true);
+        masterIndex.addTablet(masterTablet, null, true);
+        Partition masterPartition = new Partition(1L, "p1", masterIndex, null);
+
+        Partition followerPartition = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(masterPartition),
+                Partition.class);
+        Replica followerReplica = followerPartition.getBaseIndex().getTablets().get(0).getReplicas().get(0);
+        // pathHash is not serialized, so the copy sent to a remote cluster never carries it.
+        Assertions.assertEquals(-1L, followerReplica.getPathHash());
+
+        Assertions.assertEquals(masterPartition.getMetaChecksum(), followerPartition.getMetaChecksum());
     }
 
     @Test

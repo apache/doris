@@ -47,6 +47,7 @@ import org.apache.doris.nereids.trees.expressions.functions.agg.AIAgg;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AIGenerate;
 import org.apache.doris.nereids.trees.expressions.functions.ai.AISentiment;
 import org.apache.doris.nereids.trees.expressions.functions.ai.Embed;
+import org.apache.doris.nereids.trees.expressions.literal.ArrayLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.JsonLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -421,6 +422,19 @@ public class AIResourceTest {
         withAIResource(aiResource, () -> {
             Embed function = new Embed(new StringLiteral("multimodal-embed-only-resource"),
                     new JsonLiteral("{\"text\":\"hello\"}"));
+            Assertions.assertDoesNotThrow(function::checkLegalityBeforeTypeCoercion);
+            Assertions.assertDoesNotThrow(function::checkLegalityAfterRewrite);
+        });
+    }
+
+    @Test
+    public void testAcceptMultimodalEmbedOnlyResourceForArrayJsonEmbed() throws DdlException {
+        AIResource aiResource = createMultimodalEmbedOnlyResource();
+        withAIResource(aiResource, () -> {
+            Embed function = new Embed(new StringLiteral("multimodal-embed-only-resource"),
+                    new ArrayLiteral(ImmutableList.of(
+                            new JsonLiteral("{\"content_type\":\"text\",\"text\":\"hello\"}"),
+                            new JsonLiteral("{\"content_type\":\"image/png\",\"uri\":\"https://a/b.png\"}"))));
             Assertions.assertDoesNotThrow(function::checkLegalityBeforeTypeCoercion);
             Assertions.assertDoesNotThrow(function::checkLegalityAfterRewrite);
         });

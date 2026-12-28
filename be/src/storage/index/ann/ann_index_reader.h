@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <string>
 
+#include "common/status.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/ann/ann_index.h"
 #include "storage/index/ann/ann_index_storage.h"
@@ -45,11 +46,10 @@ public:
                    uint32_t segment_id = 0, size_t rows_of_segment = 0);
     ~AnnIndexReader() override = default;
 
+    // Only INVERTED_INDEX_FILE_NOT_FOUND permits the caller to fall back to a scan.
     Status load_index(io::IOContext* io_ctx);
 
-    // Try to load index, return true if successful, false if failed
-    // This method is used to check if index can be loaded before query
-    bool try_load_index(io::IOContext* io_ctx);
+    Status healthy_status() const override;
 
     Status query(io::IOContext* io_ctx, AnnTopNParam* param, AnnIndexStats* stats);
 
@@ -66,6 +66,8 @@ public:
     AnnIndexMetric get_metric_type() const { return _metric_type; }
 
     size_t get_dimension() const;
+
+    Int64 get_num_rows_in_index() const;
 
 private:
     TabletIndex _index_meta;

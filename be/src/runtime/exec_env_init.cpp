@@ -64,6 +64,7 @@
 #include "io/cache/block_file_cache_factory.h"
 #include "io/cache/fs_file_cache_storage.h"
 #include "io/cache/partial_block_writeback_manager.h"
+#include "io/cache/tablet_cache_policy_registry.h"
 #include "io/fs/file_meta_cache.h"
 #include "io/fs/file_range_read_scheduler.h"
 #include "io/fs/hdfs_file_writer.h"
@@ -83,7 +84,6 @@
 #include "runtime/cache/result_cache.h"
 #include "runtime/cdc_client_mgr.h"
 #include "runtime/exec_env.h"
-#include "runtime/external_scan_context_mgr.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/heartbeat_flags.h"
@@ -96,7 +96,6 @@
 #include "runtime/process_profile.h"
 #include "runtime/query_cache/query_cache.h"
 #include "runtime/result_buffer_mgr.h"
-#include "runtime/result_queue_mgr.h"
 #include "runtime/runtime_query_statistics_mgr.h"
 #include "runtime/small_file_mgr.h"
 #include "runtime/thread_context.h"
@@ -107,7 +106,6 @@
 #include "service/backend_service.h"
 #include "service/point_query_executor.h"
 #include "storage/adaptive_thread_pool_controller.h"
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/cache/page_cache.h"
 #include "storage/id_manager.h"
 #include "storage/index/ann/ann_index_result_cache/ann_index_result_cache.h"
@@ -250,10 +248,8 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     RETURN_IF_ERROR(_tmp_file_dirs->init());
     _user_function_cache = new UserFunctionCache();
     static_cast<void>(_user_function_cache->init(doris::config::user_function_dir));
-    _external_scan_context_mgr = new ExternalScanContextMgr(this);
     set_stream_mgr(new doris::VDataStreamMgr());
     _result_mgr = new ResultBufferMgr();
-    _result_queue_mgr = new ResultQueueMgr();
     _backend_client_cache = new BackendServiceClientCache(config::max_client_cache_size_per_host);
     _frontend_client_cache = new FrontendServiceClientCache(config::max_client_cache_size_per_host);
     // Remote catalog callbacks can target a plaintext cluster even when local private TLS is enabled.
@@ -527,6 +523,10 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     RETURN_IF_ERROR(_spill_file_mgr->init());
     RETURN_IF_ERROR(_runtime_query_statistics_mgr->start_report_thread());
     _dict_factory = new doris::DictionaryFactory();
+    // File caches open before the storage engine. Start metadata fetches only once it is ready.
+    if (config::enable_file_cache) {
+        io::TabletCachePolicyRegistry::instance()->start_refresh();
+    }
     _s_ready = true;
 
     init_simdjson_parser();
@@ -647,20 +647,6 @@ Status ExecEnv::init_mem_env() {
     LOG(INFO) << "Storage page cache memory limit: "
               << PrettyPrinter::print(storage_cache_limit, TUnit::BYTES)
               << ", origin config value: " << config::storage_page_cache_limit;
-
-    // Init ANN index IVF list cache (dedicated cache for IVF on disk)
-    {
-        int64_t ann_cache_limit = ParseUtil::parse_mem_spec(config::ann_index_ivf_list_cache_limit,
-                                                            MemInfo::mem_limit(),
-                                                            MemInfo::physical_mem(), &is_percent);
-        while (!is_percent && ann_cache_limit > MemInfo::mem_limit() / 2) {
-            ann_cache_limit = ann_cache_limit / 2;
-        }
-        _ann_index_ivf_list_cache = AnnIndexIVFListCache::create_global_cache(ann_cache_limit);
-        LOG(INFO) << "ANN index IVF list cache memory limit: "
-                  << PrettyPrinter::print(ann_cache_limit, TUnit::BYTES)
-                  << ", origin config value: " << config::ann_index_ivf_list_cache_limit;
-    }
 
     // Init row cache
     int64_t row_cache_mem_limit =
@@ -912,6 +898,11 @@ void ExecEnv::destroy() {
     // Memory barrier to prevent other threads from accessing destructed resources
     _s_ready = false;
 
+    // A refresh can still be fetching tablet metadata through the storage engine.
+    if (config::enable_file_cache) {
+        io::TabletCachePolicyRegistry::instance()->stop_refresh();
+    }
+
     SAFE_STOP(_wal_manager);
     _wal_manager.reset();
     SAFE_STOP(_load_channel_mgr);
@@ -934,7 +925,6 @@ void ExecEnv::destroy() {
     // report status through FragmentMgr's async thread pool.
     SAFE_STOP(_workload_group_manager);
 
-    SAFE_STOP(_external_scan_context_mgr);
     SAFE_STOP(_fragment_mgr);
     SAFE_SHUTDOWN(_file_range_read_scheduler);
     SAFE_SHUTDOWN(_partial_block_writeback_manager);
@@ -1002,7 +992,6 @@ void ExecEnv::destroy() {
     SAFE_DELETE(_tablet_column_object_pool);
 
     // _storage_page_cache must be destoried before _cache_manager
-    SAFE_DELETE(_ann_index_ivf_list_cache);
     SAFE_DELETE(_storage_page_cache);
 
     SAFE_DELETE(_small_file_mgr);
@@ -1051,9 +1040,7 @@ void ExecEnv::destroy() {
     SAFE_DELETE(_remote_frontend_client_cache);
     SAFE_DELETE(_frontend_client_cache);
     SAFE_DELETE(_backend_client_cache);
-    SAFE_DELETE(_result_queue_mgr);
 
-    SAFE_DELETE(_external_scan_context_mgr);
     SAFE_DELETE(_user_function_cache);
 
     // Scanner schedulers and query owners are gone; release tail entries while CacheManager is alive.

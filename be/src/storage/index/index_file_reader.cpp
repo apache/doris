@@ -17,6 +17,8 @@
 
 #include "storage/index/index_file_reader.h"
 
+#include <fmt/format.h>
+
 #include <memory>
 #include <utility>
 
@@ -31,6 +33,17 @@
 #include "util/debug_points.h"
 
 namespace doris::segment_v2 {
+
+IndexFileReader::IndexFileReader(io::FileSystemSPtr fs, std::string index_path_prefix,
+                                 InvertedIndexStorageFormatPB storage_format,
+                                 InvertedIndexFileInfo idx_file_info, int64_t tablet_id)
+        : _fs(std::move(fs)),
+          _index_path_prefix(std::move(index_path_prefix)),
+          _storage_format(storage_format),
+          _idx_file_info(std::move(idx_file_info)),
+          _tablet_id(tablet_id) {}
+
+IndexFileReader::~IndexFileReader() = default;
 
 Status IndexFileReader::init(int32_t read_buffer_size, const io::IOContext* io_ctx) {
     std::unique_lock<std::shared_mutex> lock(_mutex); // Lock for writing
@@ -78,7 +91,9 @@ Status IndexFileReader::_init_from(int32_t read_buffer_size, const io::IOContext
                 return Status::Error<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>(
                         "inverted index file {} is not found.", index_file_full_path);
             } else if (err.number() == CL_ERR_EmptyIndexSegment) {
-                return Status::Error<ErrorCode::INVERTED_INDEX_BYPASS>(
+                // Small ANN segments and all-NULL VARIANT columns can legitimately leave an
+                // empty container. It has no index data, so use the missing-index fallback policy.
+                return Status::Error<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>(
                         "inverted index file {} is empty.", index_file_full_path);
             }
             return Status::Error<ErrorCode::INVERTED_INDEX_CLUCENE_ERROR>(
@@ -213,6 +228,13 @@ Result<InvertedIndexDirectoryMap> IndexFileReader::get_all_directories() {
         res.emplace(std::make_pair(index_id, index_suffix), std::move(ret.value()));
     }
     return res;
+}
+
+int64_t IndexFileReader::get_inverted_file_size() const {
+    if (_storage_format == InvertedIndexStorageFormatPB::SNII) {
+        return _snii_file_reader == nullptr ? 0 : _snii_file_reader->size();
+    }
+    return _stream == nullptr ? 0 : _stream->length();
 }
 
 Result<std::unique_ptr<DorisCompoundReader, DirectoryDeleter>> IndexFileReader::_open(
@@ -382,7 +404,7 @@ Status IndexFileReader::snii_core_metadata(uint64_t index_id, std::string_view s
 }
 
 Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_snii_bkd_index(
-        const TabletIndex* index_meta, const io::IOContext* io_ctx) const {
+        const TabletIndex* index_meta, const io::IOContext* io_ctx, uint32_t doc_id_end) const {
     DCHECK(_storage_format == InvertedIndexStorageFormatPB::SNII);
     std::shared_lock<std::shared_mutex> lock(_mutex);
     if (_snii_segment_reader == nullptr) {
@@ -413,13 +435,24 @@ Result<std::unique_ptr<doris::snii::bkd::BkdSearcher>> IndexFileReader::open_sni
         } else if (blob.name == "bkd_index") {
             sections.index_offset = blob.offset;
             sections.index_length = blob.length;
+        } else if (blob.name == "bkd_leaf_crc") {
+            sections.has_leaf_crcs = true;
+            sections.leaf_crc_offset = blob.offset;
+            sections.leaf_crc_length = blob.length;
         } else if (blob.name == "bkd_nulls") {
             searcher->null_bitmap_offset = blob.offset;
             searcher->null_bitmap_length = blob.length;
         }
     }
-    RETURN_IF_ERROR_RESULT(doris::snii::bkd::BkdReader::open(_snii_segment_reader->reader(),
-                                                             sections, &searcher->reader));
+    // The segment iterator only logs this status before it evaluates the predicate row by row, so
+    // the status names the file to rebuild.
+    if (Status status = doris::snii::bkd::BkdReader::open(_snii_segment_reader->reader(), sections,
+                                                          doc_id_end, &searcher->reader);
+        !status.ok()) {
+        return ResultError(std::move(status.prepend(
+                fmt::format("SNII BKD index {} in {}: ", index_meta->index_id(),
+                            InvertedIndexDescriptor::get_index_file_path_v2(_index_path_prefix)))));
+    }
     return searcher;
 }
 

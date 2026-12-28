@@ -1,5 +1,4 @@
-#!/bin/bash
-set -eo pipefail
+#!/usr/bin/env bash
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
 # distributed with this work for additional information
@@ -17,96 +16,74 @@ set -eo pipefail
 # specific language governing permissions and limitations
 # under the License.
 
-CUR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+set -eo pipefail
+CUR_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 . "${CUR_DIR}/bootstrap/bootstrap-groups.sh"
+. "${CUR_DIR}/fixture-lib.sh"
 
-BOOTSTRAP_GROUPS="$(bootstrap_normalize_groups "${HIVE_BOOTSTRAP_GROUPS:-}")"
-PIPELINE_DATA_URL_PREFIX="https://${s3BucketName}.${s3Endpoint}/regression/datalake/pipeline_data"
-HIVE_AUXLIB_URL_PREFIX="https://${s3BucketName}.${s3Endpoint}/regression/docker/hive3"
-echo "Prepare hive data with bootstrap groups: ${BOOTSTRAP_GROUPS}"
+groups="$(bootstrap_normalize_groups "${HIVE_BOOTSTRAP_GROUPS:-}")"
+prefix="$(hive_fixture_prefix)"
+cache="${CUR_DIR}/../cache/archives"
+mkdir -p "$cache"
+hive_cache_lock "$cache/prepare.lock"
+echo "Prepare hive data with bootstrap groups: ${groups}"
 
-extract_archives=()
-while IFS= read -r -d '' archive_path; do
-    relative_archive_path="${archive_path#${CUR_DIR}/}"
-    if bootstrap_archive_selected "${BOOTSTRAP_GROUPS}" "${relative_archive_path}"; then
-        extract_archives+=("${archive_path}")
-    fi
-done < <(find "${CUR_DIR}/data" -type f -name "*.tar.gz" -print0)
-
-if (( ${#extract_archives[@]} > 0 )); then
-    printf '%s\0' "${extract_archives[@]}" | xargs -0 -n1 -P"${LOAD_PARALLEL}" bash -c '
-      f="$0"
-      echo "Extracting hive data $f"
-      dir=$(dirname "$f")
-      tar -xzf "$f" -C "$dir"
-    '
+# Local fixture archives always live directly beside their run.sh. Do not
+# unpack nested archives from previously downloaded test data.
+prepared_groups=""
+if [[ -n ${HIVE_PREPARE_RUN_ID:-} && -s $cache/local.ready ]]; then
+    read -r previous previous_groups <"$cache/local.ready"
+    if [[ $previous == "$HIVE_PREPARE_RUN_ID" ]]; then prepared_groups=$previous_groups; fi
 fi
-
-download_archive_if_missing() {
-    local relative_dir="$1"
-    local workdir="$2"
-    local remote_path="$3"
-    local archive_name="$4"
-    local target_dir="${CUR_DIR}/${relative_dir}"
-
-    if ! bootstrap_item_selected "${BOOTSTRAP_GROUPS}" "download_dir" "${relative_dir}"; then
-        return
-    fi
-
-    if [[ ! -d "${target_dir}" ]] || [[ -z "$(find "${target_dir}" -mindepth 1 -print -quit 2>/dev/null)" ]]; then
-        echo "${target_dir} is missing or empty"
-        rm -rf "${target_dir}"
-        pushd "${CUR_DIR}/${workdir}" >/dev/null
-        curl -O "${PIPELINE_DATA_URL_PREFIX}/${remote_path}"
-        tar -xzf "${archive_name}"
-        rm -rf "${archive_name}"
-        popd >/dev/null
-    else
-        echo "${target_dir} exists and is non-empty, continue !"
-    fi
-}
-
-download_specs=(
-    "tpch1.db|.|tpch1.db.tar.gz|tpch1.db.tar.gz"
-    "tvf_data|.|tvf_data.tar.gz|tvf_data.tar.gz"
-    "data/multi_catalog/test_complex_types/data|data/multi_catalog/test_complex_types|multi_catalog/test_complex_types/data.tar.gz|data.tar.gz"
-    "data/multi_catalog/test_compress_partitioned/data|data/multi_catalog/test_compress_partitioned|multi_catalog/test_compress_partitioned/data.tar.gz|data.tar.gz"
-    "data/multi_catalog/test_wide_table/data|data/multi_catalog/test_wide_table|multi_catalog/test_wide_table/data.tar.gz|data.tar.gz"
-    "data/tvf/test_hdfs_tvf_compression/test_data|data/tvf/test_hdfs_tvf_compression|test_hdfs_tvf_compression/test_data.tar.gz|test_data.tar.gz"
-    "data/tvf/test_tvf/tvf|data/tvf/test_tvf|test_tvf/data.tar.gz|data.tar.gz"
-    "data/multi_catalog/logs1_parquet/data|data/multi_catalog/logs1_parquet|multi_catalog/logs1_parquet/data.tar.gz|data.tar.gz"
-)
-
-download_spec=""
-for download_spec in "${download_specs[@]}"; do
-    IFS='|' read -r relative_dir workdir remote_path archive_name <<<"${download_spec}"
-    download_archive_if_missing "${relative_dir}" "${workdir}" "${remote_path}" "${archive_name}"
-done
-
-# download auxiliary jars
-jars=(
-    jdom-1.1.jar
-    aliyun-java-sdk-core-3.4.0.jar
-    aliyun-java-sdk-ecs-4.2.0.jar
-    aliyun-java-sdk-ram-3.0.0.jar
-    aliyun-java-sdk-sts-3.0.0.jar
-    jindo-core-6.3.4.jar
-    jindo-core-linux-el7-aarch64-6.3.4.jar
-    jindo-sdk-6.3.4.jar
-    aws-java-sdk-bundle-1.11.375.jar
-    hadoop-huaweicloud-3.1.1-hw-54.5.jar
-    hadoop-cos-3.1.0-8.3.22.jar
-    cos_api-bundle-5.6.244.4.jar
-    hadoop-aws-3.2.1.jar
-    paimon-hive-connector-3.1-1.3-SNAPSHOT.jar
-    gcs-connector-hadoop3-2.2.24-shaded.jar
-)
-
-cd ${CUR_DIR}/auxlib
-for jar in "${jars[@]}"; do
-    if [[ -f "${CUR_DIR}/auxlib/${jar}" ]]; then
-        echo "Reuse cached hive aux jar ${jar}"
+extract_archives=()
+for archive in "${CUR_DIR}"/data/*/*/data.tar.gz; do
+    [[ -f "$archive" ]] || continue
+    if [[ ${HIVE_PREBAKE_BUILD:-0} != 1 && -n $prepared_groups ]] && \
+            bootstrap_archive_selected "$prepared_groups" "${archive#"$CUR_DIR"/}"; then
         continue
     fi
-    curl -O "${HIVE_AUXLIB_URL_PREFIX}/${jar}"
+    if bootstrap_archive_selected "$groups" "${archive#"$CUR_DIR"/}"; then
+        extract_archives+=("$archive")
+    fi
 done
+if (( ${#extract_archives[@]} )); then
+    python3 "$CUR_DIR/fixture_archives.py" --jobs "${LOAD_PARALLEL:-4}" "${extract_archives[@]}"
+fi
+
+prepare_archive() (
+    local target=$1 path="regression/datalake/pipeline_data/$2" sha archive tmp marker
+    bootstrap_item_selected "$groups" download_dir "$target" || return 0
+    sha=$(hive_fixture_sha256 "${CUR_DIR}/../fixture-archives.manifest" "$path")
+    archive="$cache/$sha-${path##*/}"
+    marker="$cache/${target//\//_}.ready"
+    target="${CUR_DIR}/$target"
+    if [[ ${HIVE_PREBAKE_BUILD:-0} != 1 && -f "$marker" && $(<"$marker") == "$sha" && -d "$target" &&
+          -n $(find "$target" -mindepth 1 -print -quit) ]]; then
+        return 0
+    fi
+    hive_download_fixture "$archive" "$sha" "$prefix" "$path"
+    python3 "$CUR_DIR/fixture_archives.py" --target "$target" "$archive"
+    tmp=$(mktemp "$marker.tmp.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    printf '%s\n' "$sha" >"$tmp"
+    mv "$tmp" "$marker"
+    rm -f "$archive"
+)
+
+prepare_archive tpch1.db tpch1.db.tar.gz
+prepare_archive tvf_data tvf_data.tar.gz
+for suite in test_complex_types test_compress_partitioned test_wide_table logs1_parquet; do
+    prepare_archive "data/multi_catalog/$suite/data" "multi_catalog/$suite/data.tar.gz"
+done
+prepare_archive data/tvf/test_hdfs_tvf_compression/test_data test_hdfs_tvf_compression/test_data.tar.gz
+prepare_archive data/tvf/test_tvf/tvf test_tvf/data.tar.gz
+
+# Publish only after all selected inputs have been prepared successfully.
+if [[ -n ${HIVE_PREPARE_RUN_ID:-} ]]; then
+    merged=$groups
+    if [[ -n $prepared_groups ]]; then merged=$(bootstrap_merge_groups "$prepared_groups" "$groups"); fi
+    tmp=$(mktemp "$cache/local.ready.tmp.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    echo "$HIVE_PREPARE_RUN_ID $merged" >"$tmp"
+    mv "$tmp" "$cache/local.ready"
+fi

@@ -22,12 +22,12 @@
 #include <gtest/gtest.h>
 
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "storage/cache/ann_index_ivf_list_cache.h"
 #include "storage/index/ann/ann_index.h"
 #include "storage/index/ann/ann_index_iterator.h"
 #include "storage/index/ann/ann_index_storage.h"
@@ -35,8 +35,10 @@
 #include "storage/index/ann/faiss_ann_index.h"
 #include "storage/index/ann/vector_search_utils.h"
 #include "storage/index/inverted/clucene/lucene_ann_store.h"
+#include "storage/segment/column_reader.h"
 #include "storage/tablet/tablet_schema.h"
-#include "util/defer_op.h"
+#include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 
 using namespace doris::vector_search_utils;
 
@@ -131,6 +133,140 @@ protected:
     std::shared_ptr<MockIndexFileReader> _mock_index_file_reader;
 };
 
+DORIS_TEST_SUITE_CONFIG(AnnIndexReaderTest) {
+    doris::declare_vector_search_test_config();
+}
+
+TEST(AnnTopNLimitTest, BoundsWideLimitsBeforeSearchingRealIndexes) {
+    using namespace segment_v2;
+    // Inspect the real reader's k before allocating Faiss buffers. A reverted fix must
+    // fail the test without trying to allocate INT_MAX entries or a negative-size array.
+    class CheckedFaissIndex : public FaissVectorIndex {
+    public:
+        int expected_limit = 0;
+        Status ann_topn_search(const float* query, int k, const IndexSearchParameters& params,
+                               IndexSearchResult& result) override {
+            EXPECT_EQ(k, expected_limit);
+            if (k != expected_limit) {
+                return Status::InternalError("Unexpected ANN limit {}", k);
+            }
+            return FaissVectorIndex::ann_topn_search(query, k, params, result);
+        }
+    };
+
+    constexpr size_t rows = 64;
+    const size_t int_max = std::numeric_limits<int>::max();
+    const std::vector<size_t> limits = {
+            1, rows, rows + 1, int_max, int_max + 1, size_t {1} << 32, (size_t {1} << 32) + 1};
+    std::vector<float> vectors;
+    for (size_t i = 0; i < rows; ++i) {
+        vectors.insert(vectors.end(), {static_cast<float>(i + 1), 0.0f});
+    }
+    const float query[] = {0, 0};
+    for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
+                      FaissBuildParameter::IndexType::IVF_ON_DISK}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        FaissBuildParameter build;
+        build.dim = 2;
+        build.max_degree = 128;
+        build.ivf_nlist = 1;
+        build.index_type = type;
+        build.metric_type = FaissBuildParameter::MetricType::L2;
+        auto index = std::make_unique<CheckedFaissIndex>();
+        index->build(build);
+        ASSERT_TRUE(index->train(rows, vectors.data()).ok());
+        ASSERT_TRUE(index->add(rows, vectors.data()).ok());
+        auto* checked_index = index.get();
+        TabletIndex meta;
+        meta._properties = {{"index_type", "hnsw"}, {"metric_type", "l2_distance"}, {"dim", "2"}};
+        AnnIndexReader reader(&meta, nullptr);
+        reader._vector_index = std::move(index);
+        reader._index_type = type == FaissBuildParameter::IndexType::HNSW ? AnnIndexType::HNSW
+                             : type == FaissBuildParameter::IndexType::IVF
+                                     ? AnnIndexType::IVF
+                                     : AnnIndexType::IVF_ON_DISK;
+        for (bool filtered : {false, true}) {
+            for (size_t limit : limits) {
+                SCOPED_TRACE(limit);
+                SCOPED_TRACE(filtered);
+                roaring::Roaring candidates;
+                candidates.addRange(0, rows);
+                if (filtered) {
+                    candidates = roaring::Roaring::bitmapOf(3, 0, 2, 63);
+                }
+                const std::vector<uint64_t> filtered_ids = {0, 2, 63};
+                checked_index->expected_limit = limit == 1 ? 1 : (filtered ? 3 : rows);
+                AnnTopNParam params {.query_value = query,
+                                     .query_value_size = 2,
+                                     .limit = limit,
+                                     ._user_params = VectorSearchUserParams {.hnsw_ef_search = 128},
+                                     .roaring = &candidates,
+                                     .rows_of_segment = rows,
+                                     .enable_result_cache = false};
+                AnnIndexStats stats;
+                ASSERT_TRUE(reader.query(nullptr, &params, &stats).ok());
+                ASSERT_NE(params.row_ids, nullptr);
+                ASSERT_EQ(params.row_ids->size(), checked_index->expected_limit);
+                EXPECT_EQ(candidates.cardinality(), checked_index->expected_limit);
+                EXPECT_EQ(params.limit, limit); // Keep the original request for cache keys.
+                for (size_t i = 0; i < params.row_ids->size(); ++i) {
+                    const uint64_t expected_id = filtered ? filtered_ids[i] : i;
+                    EXPECT_EQ((*params.row_ids)[i], expected_id);
+                    EXPECT_FLOAT_EQ(params.distance[i], static_cast<float>(expected_id + 1));
+                }
+            }
+        }
+    }
+}
+
+TEST_F(AnnIndexReaderTest, AllEmptyRangeResultsRespectDistanceContract) {
+    using namespace segment_v2;
+    for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
+                      FaissBuildParameter::IndexType::IVF_ON_DISK}) {
+        for (auto metric :
+             {FaissBuildParameter::MetricType::L2, FaissBuildParameter::MetricType::IP}) {
+            FaissBuildParameter build;
+            build.dim = 2;
+            build.ivf_nlist = 1;
+            build.index_type = type;
+            build.metric_type = metric;
+            auto index = std::make_unique<FaissVectorIndex>();
+            index->build(build);
+            ASSERT_TRUE(index->add_with_ids(0, nullptr, nullptr).ok());
+            AnnIndexReader reader(_tablet_index.get(), _mock_index_file_reader);
+            reader._vector_index = std::move(index);
+            reader._rows_of_segment = 3;
+            reader._index_type = type == FaissBuildParameter::IndexType::HNSW ? AnnIndexType::HNSW
+                                 : type == FaissBuildParameter::IndexType::IVF
+                                         ? AnnIndexType::IVF
+                                         : AnnIndexType::IVF_ON_DISK;
+            reader._metric_type = metric == FaissBuildParameter::MetricType::L2
+                                          ? AnnIndexMetric::L2
+                                          : AnnIndexMetric::IP;
+            roaring::Roaring candidates;
+            candidates.addRange(0, 3);
+            const float query[] = {0, 0};
+            AnnRangeSearchParams params;
+            params.query_value = query;
+            params.radius = 1;
+            params.roaring = &candidates;
+            params.enable_result_cache = false;
+            for (bool less : {false, true}) {
+                params.is_le_or_lt = less;
+                AnnRangeSearchResult result;
+                AnnIndexStats stats;
+                ASSERT_TRUE(reader.range_search(params, VectorSearchUserParams {}, &result, &stats)
+                                    .ok());
+                ASSERT_NE(result.roaring, nullptr);
+                EXPECT_TRUE(result.roaring->isEmpty());
+                const bool complement = (metric == FaissBuildParameter::MetricType::L2) != less;
+                EXPECT_EQ(result.distance == nullptr, complement);
+                EXPECT_EQ(result.row_ids == nullptr, complement);
+            }
+        }
+    }
+}
+
 TEST_F(AnnIndexReaderTest, TestConstructor) {
     auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
                                                                _mock_index_file_reader);
@@ -218,16 +354,22 @@ TEST_F(AnnIndexReaderTest, TestLoadIndexSuccess) {
 }
 
 TEST_F(AnnIndexReaderTest, TestLoadIndexFailureInit) {
-    auto reader = std::make_unique<segment_v2::AnnIndexReader>(_tablet_index.get(),
+    auto column_reader = std::make_shared<segment_v2::ColumnReader>();
+    auto reader = std::make_shared<segment_v2::AnnIndexReader>(_tablet_index.get(),
                                                                _mock_index_file_reader);
+    column_reader->_index_readers.emplace(_tablet_index->index_id(), reader);
 
-    // Mock failed init
     EXPECT_CALL(*_mock_index_file_reader, init(testing::_, testing::_))
             .WillOnce(testing::Return(Status::IOError("Init failed")));
 
     io::IOContext io_ctx;
-    Status status = reader->load_index(&io_ctx);
-    EXPECT_FALSE(status.ok());
+    EXPECT_FALSE(reader->load_index(&io_ctx).ok());
+    // The retained initialization failure must retire the owning ColumnReader
+    // so a later query can retry loading ANN with a new reader.
+    EXPECT_FALSE(reader->healthy_status().ok());
+    EXPECT_FALSE(column_reader->healthy_status().ok());
+    EXPECT_TRUE(column_reader->_healthy_status.status().ok());
+    EXPECT_FALSE(reader->load_index(&io_ctx).ok());
 }
 
 TEST_F(AnnIndexReaderTest, TestLoadIndexFailureOpen) {
@@ -719,16 +861,7 @@ TEST_F(AnnIndexReaderTest, AnnIndexReaderIVFRangeSearch) {
 // logging source and inputs above record the teardown, and an input destroyed after its source
 // writes into freed memory, which ASAN reports.
 TEST_F(AnnIndexReaderTest, IvfOnDiskIndexIsDestroyedBeforeItsSource) {
-    // IVF_ON_DISK reads through the list cache in production (exec_env_init installs it).
-    const bool owns_cache = AnnIndexIVFListCache::instance() == nullptr;
-    if (owns_cache) {
-        AnnIndexIVFListCache::create_global_cache(64 * 1024 * 1024);
-    }
-    Defer destroy_cache([owns_cache] {
-        if (owns_cache) {
-            AnnIndexIVFListCache::destroy_global_cache();
-        }
-    });
+    ScopedStoragePageCache cache;
 
     constexpr int kDim = 8;
     constexpr int kRows = 256;

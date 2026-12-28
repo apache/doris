@@ -30,7 +30,6 @@
 #include "storage/olap_common.h"
 #include "storage/olap_define.h"
 #include "storage/utils.h"
-#include "util/debug_util.h"
 #include "util/lru_cache.h"
 
 namespace doris {

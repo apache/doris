@@ -219,7 +219,7 @@ public class HiveConnectorMetadataFileListStatsTest {
             });
             HiveConnectorMetadata metadata = new HiveConnectorMetadata(
                     new PartitionFakeHmsClient(Collections.emptyList()), properties, new FakeConnectorContext(),
-                    () -> null, () -> null, handle -> null, cache);
+                    type -> null, handle -> null, cache, null);
             HiveTableHandle table = unpartitioned("s3://wh/t");
             Assertions.assertEquals(-1, metadata.estimateDataSizeByListingFiles(null, table));
             Assertions.assertEquals(0, listings.get(), "cold planning must not list files");
@@ -250,7 +250,7 @@ public class HiveConnectorMetadataFileListStatsTest {
         // MUTATION: re-adding a catch -> Collections.emptyList swallows the error -> assertThrows red.
         HiveConnectorMetadata metadata = new HiveConnectorMetadata(
                 new PartitionFakeHmsClient(Collections.emptyList()), HiveTestProperties.minimal(), new FakeConnectorContext(),
-                () -> null, () -> null, handle -> null, new ThrowingFileListingCache());
+                type -> null, handle -> null, new ThrowingFileListingCache(), null);
         HiveTableHandle handle = unpartitioned("s3://wh/t");
 
         ClassLoader marker = new URLClassLoader(new URL[0],

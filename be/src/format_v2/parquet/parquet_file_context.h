@@ -20,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -48,6 +49,11 @@ struct NativeParquetPageIndex;
 class ParquetFileCrypto;
 class ParquetAdaptiveContext;
 
+struct ParquetLocalReadAhead {
+    size_t remaining;
+    size_t max_per_column;
+};
+
 // V2-owned footer/schema tree. Production planning and decoding consume this object directly;
 // Arrow metadata is intentionally not materialized from the serialized footer.
 class NativeParquetMetadata {
@@ -56,8 +62,8 @@ public:
                           std::shared_ptr<const ParquetFileCrypto> crypto = nullptr);
     ~NativeParquetMetadata();
 
-    Status init_schema(bool enable_mapping_varbinary, bool enable_mapping_timestamp_tz,
-                       bool preserve_binary_uuid = false);
+    Status init_schema(bool enable_mapping_timestamp_tz, bool preserve_binary_uuid = false,
+                       bool spatial_annotations_as_bytes = false);
     const tparquet::FileMetaData& to_thrift() const { return _metadata; }
     const NativeFieldDescriptor& schema() const { return _schema; }
     const std::shared_ptr<const ParquetFileCrypto>& encryption() const { return _crypto; }
@@ -149,8 +155,8 @@ struct ParquetFileContext {
     // Native metadata, index, and data-page paths share Doris' FileReader without transferring
     // ownership to an external metadata tree.
     io::FileReaderSPtr native_file;
-    // Row-group-scoped view of native_file. Small projected chunks use MergeRangeFileReader;
-    // large chunks and in-memory files keep native_file.
+    // Row-group-scoped view of native_file. Small remote chunks can use MergeRangeFileReader;
+    // local files, in-memory files and large chunks keep native_file.
     io::FileReaderSPtr native_row_group_file;
     io::IOContext* native_io_ctx = nullptr;
     // V2-owned Thrift footer/schema used to construct native page/encoding readers. The shared
@@ -167,10 +173,10 @@ struct ParquetFileContext {
 
     Status open(io::FileReaderSPtr input_file_reader, io::IOContext* io_ctx, bool enable_page_cache,
                 const io::FileDescription& file_description,
-                bool enable_mapping_timestamp_tz = false, bool enable_mapping_varbinary = false,
-                bool preserve_binary_uuid = false,
+                bool enable_mapping_timestamp_tz = false, bool preserve_binary_uuid = false,
                 const TFileEncryptionInfo* encryption_info = nullptr,
-                std::shared_ptr<const FileContext> file_context = nullptr);
+                std::shared_ptr<const FileContext> file_context = nullptr,
+                bool spatial_annotations_as_bytes = false);
     bool can_refine_physical_splits() const;
     Status load_native_offset_indexes(
             int row_group_id, const std::unordered_set<int>& leaf_column_ids,
@@ -191,6 +197,11 @@ struct ParquetFileContext {
     bool set_native_random_access_ranges(const std::vector<ParquetPageCacheRange>& ranges,
                                          size_t avg_io_size, RuntimeProfile* profile,
                                          int64_t merge_read_slice_size);
+    // Only local execution readers share this read-ahead budget. Zero keeps page-sized reads.
+    // The ranges come from validated physical chunks in the current projection.
+    std::optional<ParquetLocalReadAhead> local_read_ahead_budget(
+            const std::vector<ParquetPageCacheRange>& ranges, int64_t merge_read_slice_size) const;
+    bool is_local_file() const;
     const io::FileReaderSPtr& native_data_file() const {
         return native_row_group_file != nullptr ? native_row_group_file : native_file;
     }

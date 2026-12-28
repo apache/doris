@@ -33,8 +33,9 @@
 #include "runtime/runtime_state.h"
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/schema.h"
-#include "storage/segment/segment.h"
-#include "storage/segment/variant/variant_column_reader.h"
+#include "util/hash_util.hpp"
+#include "util/json/path_in_data.h"
+#include "util/thrift_util.h"
 
 namespace doris {
 using namespace segment_v2;
@@ -65,51 +66,15 @@ void add_search_binding_diagnostic(const IndexExecContext* index_context,
 // old rowsets may contain values without an executable SEARCH index.
 Status verify_missing_variant_path(const TSearchFieldBinding& binding, int column_index,
                                    IndexExecContext* index_context) {
-    auto* segment = index_context->segment();
-    if (segment == nullptr || !binding.__isset.parent_field_name ||
+    if (index_context->segment() == nullptr || !binding.__isset.parent_field_name ||
         !binding.__isset.subcolumn_path) {
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "SEARCH cannot establish missing path '{}'", binding.field_name);
     }
-    const auto& read_schema = index_context->read_schema();
-    DORIS_CHECK_GE(column_index, 0);
-    DORIS_CHECK_LT(static_cast<size_t>(column_index), read_schema->num_read_columns());
-    const auto& column = *read_schema->column(column_index);
-    const auto& opts = index_context->column_iter_opts();
-    DORIS_CHECK(opts.stats != nullptr);
-    StorageReadOptions read_options(*opts.stats);
-    read_options.io_ctx = opts.io_ctx;
-    std::shared_ptr<VariantColumnReader> reader;
-    Status st = segment->get_variant_root_reader(column, read_options, &reader);
-    if (st.is<ErrorCode::NOT_FOUND>()) {
-        // After DROP v(uid=1), ADD v(uid=2), an old segment cannot contain this scan's root.
-        // Resolve by the current uid so historical values of the same name cannot match.
-        return Status::OK();
-    }
-    RETURN_IF_ERROR(st);
-    DORIS_CHECK(reader != nullptr);
-    RETURN_IF_ERROR(reader->load_external_meta_once(opts.stats, &opts.io_ctx));
-    const PathInData path(binding.subcolumn_path);
-    const auto* stats = reader->get_stats();
-    // Doc statistics enumerate stored paths without the sparse statistics limit. For example,
-    // a segment containing only `string4` can prove `string5` absent even in doc mode.
-    // An opaque root/ancestor value may contain the requested path, so it remains unavailable.
-    bool in_doc = stats->existed_in_doc_value_column("") ||
-                  stats->has_prefix_path_in_doc_value_column(path.get_path() + ".");
-    std::string ancestor = path.get_path();
-    while (!in_doc) {
-        in_doc = stats->existed_in_doc_value_column(ancestor);
-        const auto dot = ancestor.rfind('.');
-        if (dot == std::string::npos) {
-            break;
-        }
-        ancestor.resize(dot);
-    }
-    // Truncated sparse statistics cannot prove absence, nor can an existing unindexed path.
-    if (reader->get_subcolumn_meta_by_path(path) != nullptr ||
-        reader->has_prefix_path(path, opts.stats, &opts.io_ctx) ||
-        reader->exist_in_sparse_column(path) || reader->is_exceeded_sparse_column_limit() ||
-        in_doc || stats->has_nested_group) {
+    bool absent = false;
+    RETURN_IF_ERROR(index_context->is_variant_path_absent(
+            column_index, PathInData(binding.subcolumn_path), &absent));
+    if (!absent) {
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                 "SEARCH index unavailable for Variant field '{}'", binding.field_name);
     }
@@ -304,7 +269,25 @@ VSearchExpr::VSearchExpr(const TExprNode& node) : VExpr(node) {
     if (node.__isset.search_param) {
         _search_param = node.search_param;
         _original_dsl = _search_param.original_dsl;
+        ThriftSerializer serializer(false, 1024);
+        Status st = serializer.serialize(&_search_param, &_search_param_key);
+        if (!st.ok()) {
+            LOG(WARNING) << "VSearchExpr: cannot serialize search param, condition cache disabled: "
+                         << st.to_string();
+            _search_param_key.clear();
+        }
     }
+}
+
+uint64_t VSearchExpr::get_digest(uint64_t seed) const {
+    if (_search_param_key.empty()) {
+        return 0;
+    }
+    seed = VExpr::get_digest(seed);
+    if (seed == 0) {
+        return 0;
+    }
+    return HashUtil::hash64(_search_param_key.data(), _search_param_key.size(), seed);
 }
 
 Status VSearchExpr::prepare(RuntimeState* state, const RowDescriptor& row_desc,

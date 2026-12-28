@@ -358,8 +358,8 @@ suite("create_tbl_with_ann_index_test") {
 
     // IVF_ON_DISK 缺少 nlist
     sql "drop table if exists ann_tbl17"
-    test {
-        sql """
+    // nlist omitted: FE persists the default ivf_cluster_rows (see ivf_cluster_rows_test)
+    sql """
             CREATE TABLE ann_tbl17 (
                 id INT NOT NULL COMMENT "",
                 vec ARRAY<FLOAT> NOT NULL COMMENT "",
@@ -375,7 +375,7 @@ suite("create_tbl_with_ann_index_test") {
                 "replication_num" = "1"
             );
         """
-        exception "nlist of ann index must be specified for ivf/ivf_on_disk type"
-    }
+    assertTrue((sql "show create table ann_tbl17")[0][1].contains('"ivf_cluster_rows" = "384"'))
+    sql "drop table if exists ann_tbl17"
 
 }

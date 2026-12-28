@@ -58,36 +58,38 @@ public:
 template <typename T>
 void test_construct_new_obj() {
     int classSize = sizeof(T);
+    // Tablet metadata objects that already exist in the process (created before the first test
+    // runs) count too, so every check is relative to the total at the start.
+    const int64_t base = MetadataAdder<T>::get_all_tablets_size();
 
     std::cout << "Class Name: " << typeid(T).name() << std::endl;
 
-    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == 0);
     // 1 default construct
     {
         T t1;
-        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == classSize);
+        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base + classSize);
         T t2;
-        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == classSize * 2);
+        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base + classSize * 2);
     }
 
-    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == 0);
+    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base);
     // 2 copy construct
     {
         T t1;
         T t2 = t1;
-        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == classSize * 2);
+        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base + classSize * 2);
     }
 
-    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == 0);
+    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base);
 
     // 3 move construct
     {
         T t1;
         T t2 = std::move(t1);
-        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == classSize * 2);
+        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base + classSize * 2);
     }
 
-    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == 0);
+    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base);
 
     // 4 copy assignment
     {
@@ -96,10 +98,10 @@ void test_construct_new_obj() {
         int before_size = MetadataAdder<T>::get_all_tablets_size();
         t1 = t2;
         ASSERT_TRUE(before_size == MetadataAdder<T>::get_all_tablets_size());
-        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == classSize * 2);
+        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base + classSize * 2);
     }
 
-    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == 0);
+    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base);
 
     // 5 move assignment
     {
@@ -108,10 +110,10 @@ void test_construct_new_obj() {
         int before_size = MetadataAdder<T>::get_all_tablets_size();
         t1 = std::move(t2);
         ASSERT_TRUE(before_size == MetadataAdder<T>::get_all_tablets_size());
-        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == classSize * 2);
+        ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base + classSize * 2);
     }
 
-    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == 0);
+    ASSERT_TRUE(MetadataAdder<T>::get_all_tablets_size() == base);
 }
 
 TEST_F(MetadataAdderTest, metadata_adder_test) {

@@ -68,13 +68,13 @@ Status RuntimeFilterConsumerHelper::acquire_runtime_filter(RuntimeState* state,
                                                            const RowDescriptor& row_descriptor) {
     SCOPED_TIMER(_acquire_runtime_filter_timer.get());
     std::vector<RuntimeFilterExprPtr> vexprs;
+    int applied = 0;
     for (const auto& consumer : _consumers) {
         RETURN_IF_ERROR(consumer->acquire_expr(vexprs));
-        if (!consumer->is_applied()) {
-            _is_all_rf_applied = false;
-        }
+        applied += consumer->is_applied();
     }
     RETURN_IF_ERROR(_append_rf_into_conjuncts(state, vexprs, conjuncts, row_descriptor));
+    _applied_rf_num = applied;
     return Status::OK();
 }
 
@@ -98,16 +98,15 @@ Status RuntimeFilterConsumerHelper::_append_rf_into_conjuncts(
 Status RuntimeFilterConsumerHelper::try_append_late_arrival_runtime_filter(
         RuntimeState* state, const RowDescriptor& row_descriptor, int& arrived_rf_num,
         VExprContextSPtrs& arrived_conjuncts) {
-    if (_is_all_rf_applied) {
-        arrived_rf_num = cast_set<int>(_runtime_filter_descs.size());
+    const int total = cast_set<int>(_runtime_filter_descs.size());
+    if (applied_rf_num() == total) {
+        arrived_rf_num = total;
         return Status::OK();
     }
 
-    // This method will be called in scanner thread.
-    // So need to add lock
     std::unique_lock l(_rf_locks);
-    if (_is_all_rf_applied) {
-        arrived_rf_num = cast_set<int>(_runtime_filter_descs.size());
+    if (applied_rf_num() == total) {
+        arrived_rf_num = total;
         return Status::OK();
     }
 
@@ -122,9 +121,7 @@ Status RuntimeFilterConsumerHelper::try_append_late_arrival_runtime_filter(
     if (!exprs.empty()) {
         RETURN_IF_ERROR(_append_rf_into_conjuncts(state, exprs, arrived_conjuncts, row_descriptor));
     }
-    if (current_arrived_rf_num == _runtime_filter_descs.size()) {
-        _is_all_rf_applied = true;
-    }
+    _applied_rf_num = current_arrived_rf_num;
     arrived_rf_num = current_arrived_rf_num;
     return Status::OK();
 }

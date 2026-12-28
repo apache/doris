@@ -31,7 +31,7 @@ suite("test_stream_load_with_inverted_index_p0", "p0, nonConcurrent") {
 
     def tableName = "test_stream_load_with_inverted_index"
     def calc_file_crc_on_tablet = { ip, port, tablet ->
-        return curl("GET", String.format("http://%s:%s/api/calc_crc?tablet_id=%s", ip, port, tablet))
+        return opsGet(String.format("http://%s:%s/api/calc_crc?tablet_id=%s", ip, port, tablet))
     }
 
     def load_json_data = {table_name, file_name ->

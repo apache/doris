@@ -25,11 +25,12 @@ PhysicalResultSink
 --PhysicalProject[s.y]
 ----PhysicalTopN[GATHER_SORT]
 ------PhysicalProject[s.y, s.z]
---------PhysicalTopN[MERGE_SORT]
-----------PhysicalDistribute[DistributionSpecGather]
-------------PhysicalTopN[LOCAL_SORT]
---------------PhysicalProject[topn_lazy_order_by_alias_tbl.lazy_col AS `x`, topn_lazy_order_by_alias_tbl.lazy_col AS `y`, topn_lazy_order_by_alias_tbl.other_col AS `z`]
-----------------PhysicalOlapScan[topn_lazy_order_by_alias_tbl]
+--------PhysicalLazyMaterialize[materializedSlots:(x,y) lazySlots:(z)]
+----------PhysicalTopN[MERGE_SORT]
+------------PhysicalDistribute[DistributionSpecGather]
+--------------PhysicalTopN[LOCAL_SORT]
+----------------PhysicalProject[regression_test_query_p0_topn_lazy_order_by_alias.__DORIS_GLOBAL_ROWID_COL__topn_lazy_order_by_alias_tbl, topn_lazy_order_by_alias_tbl.lazy_col AS `x`, topn_lazy_order_by_alias_tbl.lazy_col AS `y`]
+------------------PhysicalLazyMaterializeOlapScan[topn_lazy_order_by_alias_tbl lazySlots:(topn_lazy_order_by_alias_tbl.other_col)]
 
 -- !nested_topn_result --
 10

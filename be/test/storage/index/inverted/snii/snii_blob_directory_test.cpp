@@ -45,6 +45,7 @@
 #include "storage/index/inverted/snii/format/metadata_directory.h"
 #include "storage/index/inverted/snii/snii_doris_adapter.h"
 #include "testutil/scoped_temp_dir.h"
+#include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
 
@@ -220,15 +221,11 @@ TEST(SniiBlobDirectory, ReadFailureKeepsNotFoundDistinguishable) {
     fx.Build();
     ASSERT_FALSE(::testing::Test::HasFatalFailure());
 
-    const auto old_enable = doris::config::enable_debug_points;
-    doris::config::enable_debug_points = true;
+    doris::test::set_config(doris::config::enable_debug_points, true);
     const std::string point = "LocalFileReader::read_at_impl.io_error";
     doris::DebugPoints::instance()->add_with_params(
             point, {{"errno", std::to_string(ENOENT)}, {"sub_path", "snii_blob_dir_test"}});
-    doris::Defer dp {[&]() {
-        doris::DebugPoints::instance()->remove(point);
-        doris::config::enable_debug_points = old_enable;
-    }};
+    doris::Defer dp {[&]() { doris::DebugPoints::instance()->remove(point); }};
 
     lucene::store::IndexInput* raw = nullptr;
     CLuceneError err;
