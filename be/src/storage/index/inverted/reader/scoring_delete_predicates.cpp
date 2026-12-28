@@ -97,8 +97,18 @@ private:
             const auto& zone_map = column->zone_map;
             const bool could_match = may_match;
             may_match = zone_map.pass_all || predicate->evaluate_and(zone_map);
-            matches_all = may_match && !zone_map.pass_all && predicate->is_always_true(zone_map);
+            matches_all = may_match && !zone_map.pass_all && is_met_by_all(zone_map);
             return may_match != could_match;
+        }
+
+        // Whether all values under a zone map meet the condition, given that some can.
+        bool is_met_by_all(const segment_v2::ZoneMap& zone_map) const {
+            const auto type = predicate->type();
+            if (type == PredicateType::IS_NULL || type == PredicateType::IS_NOT_NULL) {
+                return !zone_map.has_null || !zone_map.has_not_null;
+            }
+            // Scans ask the same to skip the pages whose rows a DELETE removes.
+            return predicate->evaluate_del(zone_map);
         }
     };
 

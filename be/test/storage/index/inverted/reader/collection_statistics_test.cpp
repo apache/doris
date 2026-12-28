@@ -4061,7 +4061,7 @@ protected:
                                  column(22, "unset", FieldType::OLAP_FIELD_TYPE_INT, 4),
                                  column(23, "seq", FieldType::OLAP_FIELD_TYPE_BIGINT, 8),
                                  column(24, "marker", FieldType::OLAP_FIELD_TYPE_INT, 4)});
-        write_segment(kRows, [](int id, RowCursor& row) {
+        ASSERT_NO_FATAL_FAILURE(write_segment(kRows, [](int id, RowCursor& row) {
             row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
             if (id % 7 != 0) {
                 row.mutable_field(1) = Field::create_field<TYPE_STRING>(tag_of(id));
@@ -4072,7 +4072,7 @@ protected:
             }
             row.mutable_field(4) = Field::create_field<TYPE_BIGINT>(id);
             row.mutable_field(5) = Field::create_field<TYPE_INT>(id % 10);
-        });
+        }));
     }
 
     void TearDown() override {
@@ -4293,6 +4293,9 @@ TEST_F(ScoringDeletePredicatesTest, EveryConditionHidesTheRowsItDescribes) {
             {{"code", "<=", {"c3"}}, [](int id) { return id >= kFirstCode && id < 4000; }},
             {{"code", "in", {"c2", "c4"}},
              [](int id) { return id >= kFirstCode && (id / 1000 == 2 || id / 1000 == 4); }},
+            {{"code", "!=", {"c3"}}, [](int id) { return id >= kFirstCode && id / 1000 != 3; }},
+            {{"code", "not in", {"c2", "c4"}},
+             [](int id) { return id >= kFirstCode && id / 1000 != 2 && id / 1000 != 4; }},
             {{"code", "is", {"NULL"}}, [](int id) { return id < kFirstCode; }},
             {{"code", "is", {"NOT NULL"}}, [](int id) { return id >= kFirstCode; }},
             {{"unset", "!=", {"1"}}, none},
@@ -4372,10 +4375,10 @@ TEST_F(ScoringDeletePredicatesTest, ConditionsMatchDictionaryAndPlainPages) {
                              column(20, "name", FieldType::OLAP_FIELD_TYPE_STRING, 65535)});
     _schema->set_storage_dict_page_size(4096);
     const auto name_of = [](int id) { return std::to_string(9999 - id); };
-    write_segment(kRows, [&](int id, RowCursor& row) {
+    ASSERT_NO_FATAL_FAILURE(write_segment(kRows, [&](int id, RowCursor& row) {
         row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
         row.mutable_field(1) = Field::create_field<TYPE_STRING>(name_of(id));
-    });
+    }));
     const std::vector<RowsetMetaSharedPtr> deletes {
             delete_rows(5, {{"name", "in", {name_of(3), name_of(4096), name_of(5002)}}}),
             delete_rows(6, {{"name", ">=", {name_of(9)}}}),
@@ -4398,11 +4401,11 @@ TEST_F(ScoringDeletePredicatesTest, SegmentsWithOtherDictionariesShareThePredica
     expect_hidden(hidden,
                   [](int id) { return is_dropped_tag(id) || (id / 1000 == 3 || id / 1000 == 4); });
 
-    write_segment(3000, [](int id, RowCursor& row) {
+    ASSERT_NO_FATAL_FAILURE(write_segment(3000, [](int id, RowCursor& row) {
         row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
         row.mutable_field(1) = Field::create_field<TYPE_STRING>(id < 1000 ? "a" : tag_of(id));
         row.mutable_field(2) = Field::create_field<TYPE_CHAR>("c" + std::to_string(id % 5));
-    });
+    }));
     hidden.clear();
     collect(predicates, 4, &hidden);
     expect_hidden(hidden,
@@ -4419,11 +4422,11 @@ TEST_F(ScoringDeletePredicatesTest, LongStringsTakeLittleMemory) {
     const auto unique_of = [](int id) {
         return std::to_string(1000 + id) + std::string(1020, 'c');
     };
-    write_segment(4096, [&](int id, RowCursor& row) {
+    ASSERT_NO_FATAL_FAILURE(write_segment(4096, [&](int id, RowCursor& row) {
         row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
         row.mutable_field(1) = Field::create_field<TYPE_STRING>(shared_of(id));
         row.mutable_field(2) = Field::create_field<TYPE_STRING>(unique_of(id));
-    });
+    }));
     const auto delete_shared = delete_rows(5, {{"shared", "!=", {shared_of(0)}}});
     const auto is_odd = [](int id) { return id % 2 != 0; };
     // The values of 4096 rows take 64 MiB and 4 MiB.
@@ -4444,10 +4447,10 @@ TEST_F(ScoringDeletePredicatesTest, FlagsOfDictionaryWordsAreTracked) {
     _schema = create_schema({column(10, "id", FieldType::OLAP_FIELD_TYPE_INT, 4),
                              column(20, "word", FieldType::OLAP_FIELD_TYPE_STRING, 65535)});
     _schema->set_storage_dict_page_size(65536);
-    write_segment(kWords, [](int id, RowCursor& row) {
+    ASSERT_NO_FATAL_FAILURE(write_segment(kWords, [](int id, RowCursor& row) {
         row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
         row.mutable_field(1) = Field::create_field<TYPE_STRING>(std::to_string(10000 + 2 * id));
-    });
+    }));
     // No row has these words, but the zone maps cannot tell.
     const std::vector<RowsetMetaSharedPtr> deletes(
             kDeletes, delete_rows(5, {{"word", "in", {"10001", "10003"}}}));
@@ -4494,10 +4497,10 @@ TEST_F(ScoringDeletePredicatesTest, MatchesRowsOnBothSidesOfABatch) {
     _schema = create_schema({column(10, "id", FieldType::OLAP_FIELD_TYPE_INT, 4),
                              column(24, "marker", FieldType::OLAP_FIELD_TYPE_INT, 4)});
     _schema->set_storage_page_size(65536);
-    write_segment(10000, [](int id, RowCursor& row) {
+    ASSERT_NO_FATAL_FAILURE(write_segment(10000, [](int id, RowCursor& row) {
         row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
         row.mutable_field(1) = Field::create_field<TYPE_INT>(id % 5);
-    });
+    }));
     // 4094, 4095 and 4096 match, 4093 and 4097 do not. 8191 and 8193 match, 8192 does not.
     const std::vector<RowsetMetaSharedPtr> deletes {
             delete_rows(5, {{"id", "in", {"4094", "4095", "4096"}}}),
@@ -4520,14 +4523,14 @@ TEST_F(ScoringDeletePredicatesTest, ReadsOnlyThePagesThatCanMatch) {
     const auto delete_id = [this](int64_t version, const std::string& id) {
         return delete_rows(version, {{"id", "=", {id}}});
     };
-    EXPECT_EQ(5, pages_read({delete_rows(5, {{"id", "!=", {"0"}}})}));
     EXPECT_EQ(0, pages_read({delete_id(5, "9999")}));
     EXPECT_EQ(1, pages_read({delete_id(5, "4100")}));
     EXPECT_EQ(1, pages_read({delete_id(5, "4100"), delete_id(6, "4101")}));
     EXPECT_EQ(2, pages_read({delete_id(5, "5002"), delete_id(6, "0")}));
     EXPECT_EQ(0, pages_read({delete_rows(5, {{"id", "=", {"4100"}}, {"code", "=", {"c9"}}})}));
-    // Zone maps alone tell that all rows of the first page match.
+    // Zone maps alone tell that all rows of the first page match, or those of all other pages.
     EXPECT_EQ(1, pages_read({delete_rows(5, {{"id", "<=", {"1024"}}})}));
+    EXPECT_EQ(1, pages_read({delete_rows(5, {{"id", "!=", {"0"}}})}));
 }
 
 TEST_F(ScoringDeletePredicatesTest, ADeleteOfAllRowsNeedsNoReads) {
@@ -4535,6 +4538,19 @@ TEST_F(ScoringDeletePredicatesTest, ADeleteOfAllRowsNeedsNoReads) {
     const auto all = delete_rows(6, {{"id", ">=", {"0"}}, {"id", "<=", {"5002"}}});
     for (const auto& deletes : {std::vector {some, all}, std::vector {all, some}}) {
         expect_hidden(hidden_rows(deletes, {2, 3}), [](int) { return true; });
+        EXPECT_EQ(0, pages_read(deletes));
+    }
+}
+
+TEST_F(ScoringDeletePredicatesTest, ZoneMapsShowThatEveryRowMatches) {
+    const std::vector<Condition> conditions {{"id", "!=", {"9999"}},
+                                             {"id", "not in", {"6000", "9999"}},
+                                             {"id", "is", {"NOT NULL"}},
+                                             {"unset", "is", {"NULL"}}};
+    for (const auto& condition : conditions) {
+        SCOPED_TRACE(condition.column + " " + condition.op);
+        const std::vector<RowsetMetaSharedPtr> deletes {delete_rows(5, {condition})};
+        expect_hidden(hidden_rows(deletes), [](int) { return true; });
         EXPECT_EQ(0, pages_read(deletes));
     }
 }
@@ -4566,20 +4582,20 @@ TEST_F(ScoringDeletePredicatesTest, RowsWithTheDeleteSignAreHidden) {
                              column(30, DELETE_SIGN, FieldType::OLAP_FIELD_TYPE_TINYINT, 1)});
     // A page holds 4096 signs. The second of the three pages has none.
     const auto is_signed = [](int id) { return id == 4095 || id == 9000 || id == 9999; };
-    write_segment(10000, [&](int id, RowCursor& row) {
+    ASSERT_NO_FATAL_FAILURE(write_segment(10000, [&](int id, RowCursor& row) {
         row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
         row.mutable_field(1) = Field::create_field<TYPE_TINYINT>(is_signed(id) ? 1 : 0);
-    });
+    }));
     expect_hidden(hidden_rows({}), is_signed);
     EXPECT_EQ(2, pages_read({}));
     expect_hidden(hidden_rows({delete_rows(5, {{"id", "in", {"0", "9000", "9001"}}})}, {3, 4095}),
                   [&](int id) { return is_signed(id) || id == 0 || id == 3 || id == 9001; });
 
     // Without a sign there is nothing to read.
-    write_segment(10000, [&](int id, RowCursor& row) {
+    ASSERT_NO_FATAL_FAILURE(write_segment(10000, [&](int id, RowCursor& row) {
         row.mutable_field(0) = Field::create_field<TYPE_INT>(id);
         row.mutable_field(1) = Field::create_field<TYPE_TINYINT>(0);
-    });
+    }));
     EXPECT_TRUE(hidden_rows({}).empty());
     EXPECT_EQ(0, pages_read({}));
 }
@@ -4643,5 +4659,32 @@ TEST_F(ScoringDeletePredicatesTest, StopsWhenTheQueryIsCancelled) {
     DorisVector<uint32_t> hidden;
     const auto status = predicates.collect(_segment, 4, options, &_state, &hidden);
     EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+}
+
+TEST_F(ScoringDeletePredicatesTest, StopsBetweenPagesWhenTheQueryIsCancelled) {
+    // The first check is before the DELETE, the next ones are before each page.
+    class CancelledAtSecondPage : public MockRuntimeState {
+    public:
+        bool is_cancelled() const override { return ++_checks > 2; }
+        Status cancel_reason() const override { return Status::Cancelled("stop"); }
+
+    private:
+        mutable int _checks = 0;
+    };
+    const std::vector<RowsetMetaSharedPtr> deletes {delete_rows(5, {{"id", "!=", {"0"}}})};
+    // Loads the zone maps and the ordinal index.
+    hidden_rows(deletes);
+    const auto before = _stats.total_pages_num;
+
+    ScoringDeletePredicates predicates;
+    ASSERT_TRUE(predicates.init(deletes, 100, _schema).ok());
+    CancelledAtSecondPage state;
+    StorageReadOptions options(_stats);
+    options.io_ctx.reader_type = ReaderType::READER_QUERY;
+    DorisVector<uint32_t> hidden;
+    const auto status = predicates.collect(_segment, 4, options, &state, &hidden);
+    EXPECT_TRUE(status.is<ErrorCode::CANCELLED>()) << status;
+    EXPECT_EQ(1, _stats.total_pages_num - before);
+    EXPECT_TRUE(hidden.empty());
 }
 } // namespace doris

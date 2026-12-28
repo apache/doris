@@ -41,11 +41,11 @@ suite("test_bm25_score_light_delete_statistics", "p0") {
                     "enable_mow_light_delete"="true", "disable_auto_compaction"="true",
                     "inverted_index_storage_format"="${format}")"""
             }
-            // Lengths above 40 tokens are rounded in the norms of the index.
+            // The norms of the index round lengths above 40 tokens, or stop at 255 in SNII.
             sql """INSERT INTO ${history} VALUES (1, 'keep', 'alpha'),
                 (2, 'keep', CONCAT('alpha alpha ', REPEAT('omega ', 39))), (3, NULL, NULL),
                 (100, 'drop', REPEAT('alpha ', 256)), (101, 'archive', REPEAT('omega ', 257)),
-                (102, 'keep', REPEAT('alpha ', 255))"""
+                (102, 'keep', REPEAT('alpha ', 300))"""
             // Enough rows for several scanners.
             for (int batch = 0; batch < 3; ++batch) {
                 sql """INSERT INTO ${history} SELECT 1000 + ${batch} * 1100 + number, 'keep',
