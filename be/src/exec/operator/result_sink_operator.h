@@ -64,6 +64,7 @@ struct ResultFileOptions {
     int file_name_padding = 0;
     std::optional<bool> return_single_file_url;
     int32_t export_result_max_message_size = 0;
+    int32_t export_result_max_rpc_message_size = 0;
 
     ResultFileOptions(const TResultFileSinkOptions& t_opt) {
         file_path = t_opt.file_path;
@@ -80,6 +81,9 @@ struct ResultFileOptions {
         }
         if (t_opt.__isset.export_result_max_message_size) {
             export_result_max_message_size = t_opt.export_result_max_message_size;
+        }
+        if (t_opt.__isset.export_result_max_rpc_message_size) {
+            export_result_max_rpc_message_size = t_opt.export_result_max_rpc_message_size;
         }
         file_suffix = t_opt.file_suffix;
         with_bom = t_opt.with_bom;

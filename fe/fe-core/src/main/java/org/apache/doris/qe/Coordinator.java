@@ -437,6 +437,11 @@ public class Coordinator implements CoordInterface {
                 ? ImmutableSet.of() : executionTask.getDispatchedBackendIds();
     }
 
+    boolean executionMayHaveStarted() {
+        PipelineExecutionTask task = executionTask;
+        return task != null && task.executionMayHaveStarted();
+    }
+
     public List<FragmentInstanceInfo> getFragmentInstanceInfos() {
         List<QueryStatisticsItem.FragmentInstanceInfo> infos = Lists.newArrayList();
         if (executionTask != null) {

@@ -170,6 +170,8 @@ struct TResultFileSinkOptions {
     24: optional bool return_single_file_url
     // The FE's limit for deserializing one export result batch.
     26: optional i32 export_result_max_message_size
+    // Maximum protobuf fetch response accepted by the FE backend channel.
+    27: optional i32 export_result_max_rpc_message_size
 }
 
 struct TMemoryScratchSink {

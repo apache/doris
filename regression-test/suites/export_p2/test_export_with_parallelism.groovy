@@ -215,8 +215,11 @@ suite("test_export_with_parallelism", "p2") {
         def expected = sql "SELECT * FROM ${table_export_name} ORDER BY id"
         assertEquals(expected, actual)
     } finally {
-        sql "set enable_parallel_outfile = ${oldParallel[0]}"
-        sql "set parallel_pipeline_task_num = ${oldParallel[1]}"
-        helper.deleteFiles(directory)
+        try {
+            sql "set enable_parallel_outfile = ${oldParallel[0]}"
+            sql "set parallel_pipeline_task_num = ${oldParallel[1]}"
+        } finally {
+            helper.deleteFiles(directory)
+        }
     }
 }

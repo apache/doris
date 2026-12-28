@@ -20,6 +20,7 @@ package org.apache.doris.planner;
 import org.apache.doris.analysis.OutFileClause;
 import org.apache.doris.analysis.StorageBackend;
 import org.apache.doris.analysis.TupleId;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.thrift.TDataSink;
@@ -79,6 +80,7 @@ public class ResultFileSink extends DataSink {
         fileSinkOptions.setReturnSingleFileUrl(exportTask);
         if (exportTask) {
             fileSinkOptions.setExportResultMaxMessageSize(receiverMaxMessageSize);
+            fileSinkOptions.setExportResultMaxRpcMessageSize(Config.grpc_max_message_size_bytes);
         }
     }
 

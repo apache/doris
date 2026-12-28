@@ -307,6 +307,25 @@ TEST_F(VFileResultWriterTest, ExportFallsBackWhenExactSuffixExceedsReceiverLimit
     EXPECT_LT(bytes.size(), 512);
 }
 
+TEST_F(VFileResultWriterTest, ExportFallsBackForHdfsGlobAndRpcLimit) {
+    _options.file_path = "hdfs://namenode/results/part_";
+    for (const auto& [suffix, rpc_limit] : std::vector<std::pair<std::string, int>> {
+                 {"c[sv].csv", 0}, {std::string(214, 'x'), 384}}) {
+        RuntimeProfile profile {"VFileResultWriterTest"};
+        _options.file_suffix = suffix;
+        _options.export_result_max_rpc_message_size = rpc_limit;
+        auto writer = make_writer(TStorageBackendType::HDFS);
+        writer->_state = &_state;
+        writer->_init_profile(&profile);
+        writer->_file_name = writer->_get_next_file_name();
+        ASSERT_TRUE(writer->_send_result().ok());
+        const auto& batch = writer->_sinker->_result_batch_queue.front()->result_batch;
+        EXPECT_EQ(_options.file_path + print_id(_fragment_id) + "_*",
+                  batch.attached_infos.at("URL"));
+        EXPECT_TRUE(mysql_url(batch.rows[0]).empty());
+    }
+}
+
 TEST_F(VFileResultWriterTest, ZeroAndMultipleFilesKeepWildcard) {
     for (int count : {0, 2}) {
         RuntimeProfile profile {"VFileResultWriterTest"};

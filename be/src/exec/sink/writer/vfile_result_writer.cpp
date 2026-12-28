@@ -22,8 +22,10 @@
 #include <gen_cpp/Metrics_types.h>
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gen_cpp/PlanNodes_types.h>
+#include <gen_cpp/internal_service.pb.h>
 #include <glog/logging.h>
 
+#include <limits>
 #include <ostream>
 #include <utility>
 #include <variant>
@@ -358,14 +360,19 @@ Status VFileResultWriter::_send_result() {
                  {"WriteTimeSec", formatted_write_time},
                  {"WriteSpeedKB", formatted_write_speed}});
 
-        // A storage-derived suffix can make the exact URL exceed a small FE
-        // receiver limit even with no duplicate URL in the result row.
-        if (single_file_export && _file_opts->export_result_max_message_size > 0) {
-            ThriftSerializer serializer(false, 1024);
-            uint32_t size = 0;
-            uint8_t* buffer = nullptr;
-            RETURN_IF_ERROR(serializer.serialize(&result->result_batch, &size, &buffer));
-            if (size > static_cast<uint32_t>(_file_opts->export_result_max_message_size)) {
+        if (single_file_export) {
+            const auto& url = result->result_batch.attached_infos.at("URL");
+            const std::string_view filename = std::string_view(url).substr(url.rfind('/') + 1);
+            const bool hdfs =
+                    _storage_type == TStorageBackendType::HDFS ||
+                    (_storage_type == TStorageBackendType::BROKER && url.starts_with("hdfs://"));
+            const bool needs_glob_fallback =
+                    hdfs && filename.find_first_of("*?[]{}\\") != std::string_view::npos;
+            bool fits = false;
+            if (!needs_glob_fallback) {
+                RETURN_IF_ERROR(_export_url_fits_receiver(result->result_batch, &fits));
+            }
+            if (!fits) {
                 _get_file_url(&file_url);
                 result->result_batch.attached_infos.at("URL") = file_url + '*';
             }
@@ -373,6 +380,31 @@ Status VFileResultWriter::_send_result() {
     }
     RETURN_NOT_OK_STATUS_WITH_WARN(_sinker->add_batch(_state, result),
                                    "failed to send outfile result");
+    return Status::OK();
+}
+
+Status VFileResultWriter::_export_url_fits_receiver(const TResultBatch& batch, bool* fits) const {
+    const auto thrift_limit = _file_opts->export_result_max_message_size;
+    const auto rpc_limit = _file_opts->export_result_max_rpc_message_size;
+    *fits = true;
+    if (thrift_limit <= 0 && rpc_limit <= 0) {
+        return Status::OK();
+    }
+    ThriftSerializer serializer(false, 1024);
+    uint32_t size = 0;
+    uint8_t* buffer = nullptr;
+    RETURN_IF_ERROR(serializer.serialize(&batch, &size, &buffer));
+    if (thrift_limit > 0 && std::cmp_greater(size, thrift_limit)) {
+        *fits = false;
+    } else if (rpc_limit > 0) {
+        PFetchDataResult response;
+        Status::OK().to_protobuf(response.mutable_status());
+        // Account for the largest sequence number used by the result buffer.
+        response.set_packet_seq(std::numeric_limits<int>::max());
+        response.set_eos(false);
+        response.set_row_batch(buffer, size);
+        *fits = std::cmp_less_equal(response.ByteSizeLong(), rpc_limit);
+    }
     return Status::OK();
 }
 

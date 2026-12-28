@@ -266,6 +266,8 @@ public class StmtExecutor {
     private final Profile profile;
     // Direct execute() calls finish their own profiles.
     private boolean isInQueryRetry;
+    private boolean outfileWritersMayHaveStarted;
+    private boolean outfileDestinationPrepared;
     // queryRetry must finish the profile.
     private boolean finishProfileInQueryRetry;
     private Boolean isForwardedToMaster = null;
@@ -714,11 +716,7 @@ public class StmtExecutor {
         }
     }
 
-    private int getMaxQueryAttempts() {
-        // OUTFILE, including an EXPORT task, can write files before any result reaches the client.
-        if (parsedStmt instanceof Queriable && ((Queriable) parsedStmt).hasOutFileClause()) {
-            return 1;
-        }
+    private static int getMaxQueryAttempts() {
         int retries = Config.max_query_retry_time;
         return retries <= 0 ? 1 : retries + 1;
     }
@@ -738,7 +736,8 @@ public class StmtExecutor {
                 return;
             } catch (UserException e) {
                 profile.getSummaryProfile().recordFailedAttempt(context.queryId());
-                if (!SystemInfoService.needRetryWithReplan(e.getMessage()) || i == retryTime) {
+                if (outfileWritersMayHaveStarted || outfileDestinationPrepared
+                        || !SystemInfoService.needRetryWithReplan(e.getMessage()) || i == retryTime) {
                     // We have retried internally(in handleQueryWithRetry()) for other kinds of exceptions.
                     // And for error in SystemInfoService.NEED_REPLAN_ERRORS, they are not handled internally but here
                     // so we just handle these errors, and throw exception for other errors.
@@ -1390,6 +1389,9 @@ public class StmtExecutor {
                 break;
             } catch (RpcException | UserException e) {
                 profile.getSummaryProfile().recordFailedAttempt(context.queryId());
+                if (outfileWritersMayHaveStarted) {
+                    throw e;
+                }
                 if (Config.isCloudMode() && SystemInfoService.needRetryWithReplan(e.getMessage())) {
                     // For errors in SystemInfoService.NEED_REPLAN_ERRORS,
                     // throw exception directly to trigger a replan retry outside(in StmtExecutor.queryRetry())
@@ -1540,7 +1542,8 @@ public class StmtExecutor {
     }
 
     private void forwardToMaster() throws Exception {
-        masterOpExecutor = new MasterOpExecutor(originStmt, context, redirectStatus, isQuery());
+        boolean readOnly = isQuery() && !((Queriable) parsedStmt).hasOutFileClause();
+        masterOpExecutor = new MasterOpExecutor(originStmt, context, redirectStatus, readOnly);
         if (LOG.isDebugEnabled()) {
             LOG.debug("need to transfer to Master. stmt: {}", context.getStmtId());
         }
@@ -2069,6 +2072,10 @@ public class StmtExecutor {
             setCoord(null);
             throw e;
         } finally {
+            if (isOutfileQuery) {
+                outfileWritersMayHaveStarted |= !(coordBase instanceof Coordinator)
+                        || ((Coordinator) coordBase).executionMayHaveStarted();
+            }
             if (coordBase instanceof Coordinator) {
                 rememberDispatchedAuditBackends((Coordinator) coordBase);
             }
@@ -2140,7 +2147,7 @@ public class StmtExecutor {
         OutFileClause outFileClause = fileSink.getOutFileClause();
         BrokerDesc execution = outFileClause.getBrokerDesc();
         // Handle directory cleanup once in FE so parallel outfile writers never race on deletion.
-        if (!outFileClause.shouldDeleteExistingFiles()) {
+        if (!outFileClause.shouldDeleteExistingFiles() || outfileDestinationPrepared) {
             return;
         }
         Preconditions.checkState(execution != null,
@@ -2161,6 +2168,7 @@ public class StmtExecutor {
         } catch (java.io.IOException e) {
             throw new UserException("Failed to delete existing files: " + e.getMessage(), e);
         }
+        outfileDestinationPrepared = true;
         fileSink.setDeleteExistingFiles(false);
     }
 

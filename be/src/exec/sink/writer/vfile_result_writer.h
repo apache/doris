@@ -93,6 +93,7 @@ private:
     Status _create_new_file_if_exceed_size();
     // send the final statistic result
     Status _send_result();
+    Status _export_url_fits_receiver(const TResultBatch& batch, bool* fits) const;
     // save result into batch rather than send it
     Status _fill_result_block();
     // delete the dir of file_path
