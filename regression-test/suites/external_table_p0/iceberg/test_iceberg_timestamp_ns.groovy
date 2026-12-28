@@ -122,6 +122,21 @@ suite("test_iceberg_timestamp_ns", "p0,external,iceberg") {
                     PROPERTIES ("format-version"="3", "write.format.default"="${format}")"""
                 sql "INSERT INTO ${partitionTable} SELECT id, ts FROM ${table}"
                 "qt_${format}_${transform}" "SELECT * FROM ${partitionTable} ORDER BY id"
+                // A matching file discarded during partition projection cannot be recovered by the row filter.
+                String first = "CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP_NS)"
+                String other = "CAST('1970-01-01 00:00:00.000000001' AS TIMESTAMP_NS)"
+                String below = "CAST('2024-01-02 03:04:05.123456788' AS TIMESTAMP_NS)"
+                def ids = { String predicate ->
+                    sql("SELECT id FROM ${partitionTable} WHERE ${predicate} ORDER BY id")
+                }
+                assertEquals([[1], [4]], ids("ts IN (${first}, ${other})"))
+                assertEquals([[2], [3], [6], [7]], ids("ts NOT IN (${first}, ${other})"))
+                assertEquals([[2]], ids("ts >= ${below} AND ts < ${first}"))
+                if (transform == "identity") {
+                    assertEquals([[1], [4], [5]], ids("ts IN (${first}, ${other}) OR ts IS NULL"))
+                    assertEquals([], ids("ts NOT IN (${first}, NULL)"))
+                    assertEquals([[1]], ids("ts IN (${first}, ${first}, NULL) AND id < 3"))
+                }
                 sql "INSERT OVERWRITE TABLE ${partitionTable} SELECT id, ts FROM ${table} WHERE id=2"
                 "qt_${format}_${transform}_overwrite" "SELECT * FROM ${partitionTable} ORDER BY id"
                 if (transform == "identity") {
