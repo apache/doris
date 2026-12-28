@@ -381,15 +381,16 @@ public abstract class FileQueryScanNode extends FileScanNode {
 
     @Override
     public void createScanRangeLocations() throws UserException {
+        StmtExecutor executor = ConnectContext.get().getExecutor();
+        if (executor != null) {
+            executor.getSummaryProfile().setGetSplitsStartTime();
+        }
         startScanRangeLocations(false).finish();
     }
 
     protected ScanFinalizer startScanRangeLocations(boolean overlap) throws UserException {
         long start = System.currentTimeMillis();
         StmtExecutor executor = ConnectContext.get().getExecutor();
-        if (!overlap && executor != null) {
-            executor.getSummaryProfile().setGetSplitsStartTime();
-        }
         TFileFormatType fileFormatType = getFileFormatType();
         if (fileFormatType == TFileFormatType.FORMAT_ORC) {
             genSlotToSchemaIdMapForOrc();

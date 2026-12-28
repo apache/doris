@@ -379,21 +379,25 @@ public class SplitAssignment {
 
     // Check on admission too, in case the timeout callback is still queued.
     void checkFirstSplitDeadline() {
-        if (!firstSplitOverdue()) {
+        if (firstSplitDeadline == null || sampleSplit != null) {
             return;
         }
         synchronized (readinessLock) {
-            if (sampleSplit != null || !needMoreSplit()) {
+            if (!expireFirstSplit(System.nanoTime())) {
                 return;
             }
-            exception = firstSplitTimeout(deferredTimeoutMillis);
         }
         stop();
     }
 
-    private boolean firstSplitOverdue() {
-        return firstSplitDeadline != null && sampleSplit == null && !scheduleFinished.get()
-                && System.nanoTime() - enumerationStartNanos >= TimeUnit.MILLISECONDS.toNanos(deferredTimeoutMillis);
+    // Called under readinessLock. Decide the winner before publishing a result or a later failure.
+    private boolean expireFirstSplit(long now) {
+        if (firstSplitDeadline == null || sampleSplit != null || !needMoreSplit()
+                || now - enumerationStartNanos < TimeUnit.MILLISECONDS.toNanos(deferredTimeoutMillis)) {
+            return false;
+        }
+        exception = firstSplitTimeout(deferredTimeoutMillis);
+        return true;
     }
 
     private void signalFirstResult() {
@@ -487,13 +491,18 @@ public class SplitAssignment {
         }
         // Publish readiness after conversion and byte validation initialize the scan-level parameters.
         synchronized (readinessLock) {
-            if (sampleSplit == null && needMoreSplit()) {
+            if (sampleSplit != null || !needMoreSplit()) {
+                return locations;
+            }
+            firstReadyNanos = System.nanoTime();
+            if (!expireFirstSplit(firstReadyNanos)) {
                 sampleSplit = splits.iterator().next();
-                firstReadyNanos = System.nanoTime();
                 signalFirstResult();
+                return locations;
             }
         }
-        return locations;
+        stop();
+        throw exception;
     }
 
     int offerBatch(Backend backend, List<TScanRangeLocations> locations, int offset, Runnable resume) {
@@ -637,8 +646,9 @@ public class SplitAssignment {
             if (isStopped.get() && exception == null) {
                 return;
             }
+            expireFirstSplit(System.nanoTime());
             if (exception == null) {
-                exception = firstSplitOverdue() ? firstSplitTimeout(deferredTimeoutMillis) : e;
+                exception = e;
             } else if (exception != e) {
                 exception.addSuppressed(e);
             }
@@ -647,12 +657,17 @@ public class SplitAssignment {
     }
 
     public void finishSchedule() {
+        boolean expired = false;
         synchronized (readinessLock) {
-            if (sampleSplit == null && !scheduleFinished.get()) {
+            if (sampleSplit == null && needMoreSplit()) {
                 firstReadyNanos = System.nanoTime();
+                expired = expireFirstSplit(firstReadyNanos);
             }
             scheduleFinished.set(true);
             signalFirstResult();
+        }
+        if (expired) {
+            stop();
         }
         notifyAssignment();
         completeTerminationIfReady();

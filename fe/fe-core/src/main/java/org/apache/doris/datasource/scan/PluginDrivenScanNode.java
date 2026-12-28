@@ -2828,7 +2828,10 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         checkRequiredBackendSemantics();
         if (!canOverlapSplitPlanning()) {
             drain.finish();
-            createScanRangeLocations();
+            // The group timer already includes the streaming estimate, even on fallback.
+            checkRequiredBackendSemantics();
+            startScanRangeLocations(false).finish();
+            pruneConjunctsFromNodeProperties();
             finishFinalize();
             return null;
         }

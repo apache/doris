@@ -735,6 +735,46 @@ class SplitProducerTest {
     }
 
     @Test
+    void lateFirstBatchCannotTriggerAnotherRead() throws Exception {
+        Fixture fixture = new Fixture(1, 4);
+        ManualExecutor enumeration = new ManualExecutor();
+        RecordingSource source = new RecordingSource(1, 0, 2) {
+            @Override
+            public List<Split> getNextBatch() throws IOException {
+                // The SDK call crosses the deadline before the timeout callback runs.
+                Deencapsulation.setField(fixture.assignment, "enumerationStartNanos",
+                        System.nanoTime() - TimeUnit.MINUTES.toNanos(1));
+                return super.getNextBatch();
+            }
+        };
+        fixture.assignment.start(30000);
+        fixture.assignment.startEnumeration();
+        fixture.start(enumeration, source);
+        enumeration.runUntilIdle();
+        Assertions.assertEquals(1, source.next);
+        Assertions.assertTrue(fixture.assignment.isStop());
+        UserException error = Assertions.assertThrows(UserException.class, fixture.assignment::getSampleSplit);
+        Assertions.assertTrue(error.getMessage().contains("first split after 30000 ms"));
+        Assertions.assertSame(error, Assertions.assertThrows(UserException.class,
+                () -> fixture.assignment.awaitFirstSplit(30000)));
+    }
+
+    @Test
+    void lateEmptyResultKeepsTimeoutAheadOfLaterFailure() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        fixture.assignment.start(30000);
+        fixture.assignment.startEnumeration();
+        Deencapsulation.setField(fixture.assignment, "enumerationStartNanos",
+                System.nanoTime() - TimeUnit.MINUTES.toNanos(1));
+        fixture.assignment.finishSchedule();
+        fixture.assignment.stop();
+        fixture.assignment.setException(new UserException("late failure"));
+        UserException failure = Assertions.assertThrows(UserException.class,
+                () -> fixture.assignment.awaitFirstSplit(30000));
+        Assertions.assertTrue(failure.getMessage().contains("first split after 30000 ms"), failure.getMessage());
+    }
+
+    @Test
     void queuedProducerClosesWithoutRunningTheEnumerationExecutor() throws Exception {
         Fixture fixture = new Fixture(1, 1);
         ManualExecutor enumeration = new ManualExecutor();

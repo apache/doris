@@ -26,6 +26,7 @@ import org.apache.doris.catalog.PartitionType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.connector.hive.HiveCatalogProperties;
 import org.apache.doris.connector.hive.HiveConnectorMetadata;
@@ -82,6 +83,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.SessionVariable;
+import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TUniqueId;
@@ -89,6 +91,7 @@ import org.apache.doris.thrift.TUniqueId;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
 import java.time.LocalDate;
@@ -128,6 +131,27 @@ public class PluginDrivenScanNodeBatchModeTest {
 
     private static final int THRESHOLD = 1024; // Explicit threshold, independent of session defaults.
     private static final AtomicInteger NEXT_REFRESH_GENERATION_QUERY = new AtomicInteger();
+
+    @Test
+    void synchronousFallbackKeepsGroupStartTime() throws Exception {
+        PluginDrivenScanNode node = streamingNode(Mockito.mock(ConnectorScanPlanProvider.class));
+        Mockito.doNothing().when(node).beginFinalize();
+        Deencapsulation.setField(node, "scanNodeProperties", Collections.emptyMap());
+        Mockito.doReturn(false).when(node).isBatchMode();
+        IllegalStateException reachedRanges = new IllegalStateException("range preparation");
+        Mockito.doThrow(reachedRanges).when(node).getFileFormatType();
+        ConnectContext context = Mockito.mock(ConnectContext.class);
+        StmtExecutor executor = Mockito.mock(StmtExecutor.class);
+        SummaryProfile profile = Mockito.mock(SummaryProfile.class);
+        Mockito.when(context.getExecutor()).thenReturn(executor);
+        Mockito.when(executor.getSummaryProfile()).thenReturn(profile);
+        try (MockedStatic<ConnectContext> contexts = Mockito.mockStatic(ConnectContext.class)) {
+            contexts.when(ConnectContext::get).thenReturn(context);
+            Assertions.assertSame(reachedRanges, Assertions.assertThrows(IllegalStateException.class,
+                    () -> node.startFinalizeForNereids(() -> { })));
+        }
+        Mockito.verify(profile, Mockito.never()).setGetSplitsStartTime();
+    }
 
     @Test
     void defaultOverlapDecisionDoesNotReadColumnHandlesAgain() throws Exception {
