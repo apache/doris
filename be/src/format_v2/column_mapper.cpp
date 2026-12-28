@@ -488,6 +488,30 @@ bool ColumnMapping::reads_nullability_only() const {
            remove_nullable(file_type)->get_primitive_type() == TYPE_BOOLEAN;
 }
 
+bool ColumnMapping::requires_string_truncation() const {
+    if (table_type == nullptr) {
+        return false;
+    }
+    const auto target = remove_nullable(table_type);
+    const auto primitive = target->get_primitive_type();
+    if (primitive != TYPE_VARCHAR && primitive != TYPE_CHAR) {
+        return false;
+    }
+    const auto target_len = assert_cast<const DataTypeString&>(*target).len();
+    if (target_len <= 0) {
+        return false;
+    }
+    if (file_type == nullptr) {
+        return true;
+    }
+    const auto source = remove_nullable(file_type);
+    if (!is_string_type(source->get_primitive_type())) {
+        return true;
+    }
+    const auto file_len = assert_cast<const DataTypeString&>(*source).len();
+    return file_len < 0 || target_len < file_len;
+}
+
 std::string ColumnDefinition::debug_string() const {
     std::ostringstream out;
     out << "ColumnDefinition{name=" << name << ", identifier=" << field_debug_string(identifier)
@@ -1407,6 +1431,35 @@ static VExprSPtr rewrite_struct_or_slot_expr_to_file_expr(
     return cast_file_expr_to_table_type(file_slot, rewrite_info.table_type, rewrite_context);
 }
 
+// Trivial mappings can reuse the data even when field names differ. TRY_CAST(e AS STRING)
+// observes those names. Compare the types because full reads can omit child mappings.
+static bool same_struct_field_names(const DataTypePtr& table, const DataTypePtr& file) {
+    if (table == file) {
+        return true;
+    }
+    const auto lhs = remove_nullable(table);
+    const auto rhs = remove_nullable(file);
+    switch (lhs->get_primitive_type()) {
+    case TYPE_ARRAY:
+        return same_struct_field_names(assert_cast<const DataTypeArray&>(*lhs).get_nested_type(),
+                                       assert_cast<const DataTypeArray&>(*rhs).get_nested_type());
+    case TYPE_MAP: {
+        const auto& a = assert_cast<const DataTypeMap&>(*lhs);
+        const auto& b = assert_cast<const DataTypeMap&>(*rhs);
+        return same_struct_field_names(a.get_key_type(), b.get_key_type()) &&
+               same_struct_field_names(a.get_value_type(), b.get_value_type());
+    }
+    case TYPE_STRUCT: {
+        const auto& a = assert_cast<const DataTypeStruct&>(*lhs);
+        const auto& b = assert_cast<const DataTypeStruct&>(*rhs);
+        return a.get_element_names() == b.get_element_names() &&
+               std::ranges::equal(a.get_elements(), b.get_elements(), same_struct_field_names);
+    }
+    default:
+        return true;
+    }
+}
+
 static VExprSPtr rewrite_table_expr_to_file_expr(
         const VExprSPtr& expr,
         const std::map<GlobalIndex, FileSlotRewriteInfo>& global_to_file_slot,
@@ -1481,13 +1534,23 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
     }
 
     if (expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR) {
-        // A lambda can observe the whole element (e.g. TRY_CAST(e AS STRING)). Equal
-        // struct types can still require field reordering before evaluating the lambda.
+        // A lambda can observe both the whole array element and captured table columns.
         std::set<int> slot_ids;
         expr->collect_slot_column_ids(slot_ids);
+        const auto* state = rewrite_context->runtime_state;
+        const bool truncate =
+                state != nullptr && state->query_options().truncate_char_or_varchar_columns;
         for (const auto& mapping : filter_mappings) {
-            if (!mapping.is_trivial && !mapping.child_mappings.empty() &&
-                slot_ids.contains(cast_set<int>(mapping.global_index.value()))) {
+            if (!mapping.file_local_id.has_value() ||
+                !slot_ids.contains(cast_set<int>(mapping.global_index.value()))) {
+                continue;
+            }
+            const bool nested =
+                    is_complex_type(remove_nullable(mapping.table_type)->get_primitive_type());
+            const bool needs_table_layout =
+                    nested && (!mapping.is_trivial ||
+                               !same_struct_field_names(mapping.table_type, mapping.file_type));
+            if (needs_table_layout || (truncate && mapping.requires_string_truncation())) {
                 *can_localize = false;
                 return expr;
             }

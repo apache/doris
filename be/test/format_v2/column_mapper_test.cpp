@@ -2305,23 +2305,36 @@ TEST(ColumnMapperLocalizeFiltersTest, PartiallyMappedStructRootPredicateStaysAbo
     EXPECT_TRUE(request.conjuncts.empty());
 }
 
-TEST(ColumnMapperLocalizeFiltersTest, ArrayMapRequiresTableStructOrder) {
-    auto items = [](const std::string& first, const std::string& second) {
-        auto element = struct_name_col("element", {name_col(first, make_nullable(i32())),
-                                                   name_col(second, make_nullable(i32()))});
+TEST(ColumnMapperLocalizeFiltersTest, ArrayMapRequiresTableStructNamesAndOrder) {
+    auto items = [](const std::string& second, bool reordered) {
+        auto a = field_id_col("a", 12, make_nullable(i32()), reordered ? 1 : 0);
+        auto b = field_id_col(second, 13, make_nullable(i32()), reordered ? 0 : 1);
+        if (reordered) {
+            std::swap(a, b);
+        }
+        auto element = struct_col("element", 11, {a, b}, 0);
         element.type = make_nullable(element.type);
-        auto array = array_col("items", -1, element);
+        auto array = array_col("items", 10, element, 0);
         array.type = make_nullable(array.type);
-        set_name_identifiers(&array, 0);
         return array;
     };
-    const auto table = items("a", "b");
-    const auto expected = name_col("expected", make_nullable(str()), 1);
-    for (bool reordered : {false, true}) {
-        const auto file = reordered ? items("b", "a") : table;
+    enum class Layout { MATCHING, REORDERED, RENAMED, RENAMED_FULL_TYPE_ONLY };
+    auto check_layout = [&](TableColumnMappingMode mode, Layout layout) {
+        const bool reordered = layout == Layout::REORDERED;
+        const bool renamed = layout == Layout::RENAMED || layout == Layout::RENAMED_FULL_TYPE_ONLY;
+        auto table = items("renamed_b", false);
+        auto file = items(renamed ? "b" : "renamed_b", reordered);
+        auto expected = field_id_col("expected", 14, make_nullable(str()), 1);
+        if (mode == TableColumnMappingMode::BY_NAME) {
+            set_name_identifiers(&table, 0);
+            set_name_identifiers(&file, 0);
+            set_name_identifiers(&expected, 1);
+        }
+        if (layout == Layout::RENAMED_FULL_TYPE_ONLY) {
+            table.children.clear();
+        }
         ASSERT_TRUE(table.type->equals(*file.type));
-        TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME},
-                                 {.independent_predicate_projection = true});
+        TableColumnMapper mapper({.mode = mode}, {.independent_predicate_projection = true});
         ASSERT_TRUE(mapper.create_mapping({table, expected}, {}, {file, expected}).ok());
 
         // element_at(array_map(e -> try_cast(e AS STRING), items), 1) = expected
@@ -2336,9 +2349,61 @@ TEST(ColumnMapperLocalizeFiltersTest, ArrayMapRequiresTableStructOrder) {
         TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
                             .global_indices = {GlobalIndex(0), GlobalIndex(1)}};
         FileScanRequest request;
-        ASSERT_TRUE(mapper.localize_filters({filter}, &request).ok());
-        EXPECT_EQ(request.conjuncts.empty(), reordered);
-    }
+        ASSERT_TRUE(mapper.create_scan_request({filter}, {table, expected}, &request).ok());
+        EXPECT_EQ(mapper.mappings()[0].is_trivial, !reordered);
+        EXPECT_EQ(request.conjuncts.empty(), layout != Layout::MATCHING);
+    };
+    check_layout(TableColumnMappingMode::BY_NAME, Layout::MATCHING);
+    check_layout(TableColumnMappingMode::BY_NAME, Layout::REORDERED);
+    check_layout(TableColumnMappingMode::BY_FIELD_ID, Layout::MATCHING);
+    check_layout(TableColumnMappingMode::BY_FIELD_ID, Layout::RENAMED);
+    check_layout(TableColumnMappingMode::BY_FIELD_ID, Layout::RENAMED_FULL_TYPE_ONLY);
+}
+
+TEST_F(ColumnMapperCastTest, ArrayMapWaitsForCapturedStringTruncation) {
+    const auto city =
+            name_col("city", make_nullable(std::make_shared<DataTypeString>(3, TYPE_VARCHAR)), 0);
+    auto lengths = array_col("lengths", -1, name_col("element", make_nullable(i32())));
+    lengths.type = make_nullable(lengths.type);
+    set_name_identifiers(&lengths, 1);
+
+    // array_contains(array_map(x -> x = length(city), lengths), TRUE)
+    auto length = std::make_shared<TestFunctionExpr>("length", make_nullable(i32()));
+    length->add_child(table_slot(20, 0, city.type, "city"));
+    auto lambda = std::make_shared<TestFunctionExpr>("lambda", make_nullable(u8()),
+                                                     TExprNodeType::LAMBDA_FUNCTION_EXPR);
+    lambda->add_child(
+            binary_predicate(TExprOpcode::EQ,
+                             std::make_shared<TestFunctionExpr>("x", make_nullable(i32()),
+                                                                TExprNodeType::COLUMN_REF),
+                             length));
+    auto call = std::make_shared<TestFunctionExpr>(
+            "array_map", make_nullable(std::make_shared<DataTypeArray>(make_nullable(u8()))),
+            TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
+    call->add_child(lambda);
+    call->add_child(table_slot(21, 1, lengths.type, "lengths"));
+    auto contains = std::make_shared<TestFunctionExpr>("array_contains", make_nullable(u8()));
+    contains->add_child(call);
+    contains->add_child(literal(u8(), Field::create_field<TYPE_BOOLEAN>(true)));
+    TableFilter filter {.conjunct = VExprContext::create_shared(contains),
+                        .global_indices = {GlobalIndex(0), GlobalIndex(1)}};
+
+    auto check_capture = [&](bool truncate, DataTypePtr file_type, bool localized) {
+        auto options = state.query_options();
+        options.__set_truncate_char_or_varchar_columns(truncate);
+        state.set_query_options(options);
+        auto file_city = name_col("city", make_nullable(file_type), 0);
+        TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME},
+                                 {.independent_predicate_projection = true});
+        ASSERT_TRUE(mapper.create_mapping({city, lengths}, {}, {file_city, lengths}).ok());
+        FileScanRequest request;
+        ASSERT_TRUE(mapper.create_scan_request({filter}, {city, lengths}, &request, &state).ok());
+        EXPECT_EQ(request.conjuncts.empty(), !localized);
+    };
+    check_capture(false, str(), true);
+    check_capture(true, str(), false);
+    check_capture(true, std::make_shared<DataTypeString>(3, TYPE_VARCHAR), true);
+    check_capture(true, std::make_shared<DataTypeString>(8, TYPE_VARCHAR), false);
 }
 
 TEST_F(ColumnMapperCastTest, NullableFileRootsKeepRequiredPredicatesAboveReader) {
