@@ -214,9 +214,8 @@ struct LikeSearchState {
         }
     };
 
-    // hyperscan compiled pattern database and scratch space, reused for performance
-    std::unique_ptr<hs_database_t, HyperscanDeleter<decltype(&hs_free_database), &hs_free_database>>
-            hs_database;
+    // The compiled database is immutable. Each scanner must own its scratch space.
+    std::shared_ptr<hs_database_t> hs_database;
     std::unique_ptr<hs_scratch_t, HyperscanDeleter<decltype(&hs_free_scratch), &hs_free_scratch>>
             hs_scratch;
 

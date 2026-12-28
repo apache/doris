@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "core/assert_cast.h"
@@ -164,6 +165,88 @@ void check_constant_pattern_batch(const std::vector<std::string>& values,
     ASSERT_EQ(result->size(), expected.size());
     for (size_t i = 0; i < expected.size(); ++i) {
         EXPECT_EQ(result->get_element(i), expected[i]) << "row " << i;
+    }
+}
+
+TEST(FunctionLikeTest, constant_like_compiled_per_fragment) {
+    TQueryOptions options;
+    RuntimeState runtime(options, TQueryGlobals {});
+    auto type = std::make_shared<DataTypeString>();
+    auto context = FunctionContext::create_context(&runtime, std::make_shared<DataTypeUInt8>(),
+                                                   {type, type, type});
+    auto constant = [](const std::string& value) {
+        auto data = ColumnString::create();
+        data->insert_data(value.data(), value.size());
+        return std::make_shared<ConstantExprResult>(ColumnConst::create(std::move(data), 1));
+    };
+    const std::string pattern = "%alpha!_%omega%";
+    auto pattern_arg = constant(pattern);
+    auto escape_arg = constant("!");
+    context->set_constant_cols({nullptr, pattern_arg, escape_arg});
+    auto state = [](FunctionContext* ctx) {
+        return static_cast<LikeState*>(ctx->get_function_state(FunctionContext::THREAD_LOCAL));
+    };
+    FunctionLike function;
+    ASSERT_TRUE(function.open(context.get(), FunctionContext::FRAGMENT_LOCAL).ok());
+    ASSERT_TRUE(function.open(context.get(), FunctionContext::THREAD_LOCAL).ok());
+    auto& original = state(context.get())->search_state;
+    ASSERT_NE(original.hs_database, nullptr);
+    ASSERT_NE(original.hs_scratch, nullptr);
+    std::vector<std::unique_ptr<FunctionContext>> copies;
+    for (int i = 0; i < 8; ++i) {
+        auto copy = context->clone();
+        ASSERT_TRUE(function.open(copy.get(), FunctionContext::THREAD_LOCAL).ok());
+        auto& search = state(copy.get())->search_state;
+        EXPECT_EQ(original.hs_database.get(), search.hs_database.get());
+        ASSERT_NE(search.hs_scratch, nullptr);
+        EXPECT_NE(original.hs_scratch.get(), search.hs_scratch.get());
+        for (const auto& previous : copies) {
+            EXPECT_NE(state(previous.get())->search_state.hs_scratch.get(),
+                      search.hs_scratch.get());
+        }
+        copies.push_back(std::move(copy));
+    }
+    auto changed = context->clone();
+    changed->set_constant_cols({nullptr, pattern_arg, constant("#")});
+    ASSERT_TRUE(function.open(changed.get(), FunctionContext::THREAD_LOCAL).ok());
+    auto* changed_state = state(changed.get());
+    ASSERT_NE(changed_state->search_state.hs_database, nullptr);
+    EXPECT_NE(original.hs_database.get(), changed_state->search_state.hs_database.get());
+    for (const auto& value : {std::string("alpha!X and omega"), std::string("alpha_ and omega")}) {
+        unsigned char match = 0;
+        ASSERT_TRUE(changed_state
+                            ->scalar_function(&changed_state->search_state, StringRef(value),
+                                              StringRef(pattern), &match)
+                            .ok());
+        EXPECT_EQ(value[5] == '!', match);
+    }
+    auto rebound = context->clone();
+    // The compiled prefix can be short even when the pattern has a long suffix after NUL.
+    auto other = constant(std::string("beta_") + '\0' + std::string(65536, 'x'));
+    rebound->set_constant_cols({nullptr, other, escape_arg});
+    const auto owners = other->column().use_count();
+    ASSERT_TRUE(function.open(rebound.get(), FunctionContext::THREAD_LOCAL).ok());
+    auto& different = state(rebound.get())->search_state;
+    ASSERT_NE(different.hs_database, nullptr);
+    EXPECT_NE(original.hs_database.get(), different.hs_database.get());
+    EXPECT_EQ(owners + 1, other->column().use_count());
+
+    context.reset();
+    std::vector<std::thread> workers;
+    for (const auto& copy : copies) {
+        workers.emplace_back([&, local = state(copy.get())] {
+            for (int i = 0; i < 128; ++i) {
+                unsigned char match = 0;
+                const std::string value = i % 2 ? "alpha_ and omega" : "alphaX and omega";
+                ASSERT_TRUE(local->scalar_function(&local->search_state, StringRef(value),
+                                                   StringRef(pattern), &match)
+                                    .ok());
+                EXPECT_EQ(i % 2, match);
+            }
+        });
+    }
+    for (auto& worker : workers) {
+        worker.join();
     }
 }
 
