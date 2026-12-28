@@ -21,6 +21,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Reference;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.nereids.trees.plans.distribute.worker.BackendDistributedPlanWorkerManager;
 import org.apache.doris.nereids.trees.plans.distribute.worker.DistributedPlanWorker;
 import org.apache.doris.system.Backend;
@@ -341,6 +342,36 @@ public class SimpleSchedulerTest {
                     () -> SimpleScheduler.getHost(be1.getId(), singleLocation, singleBeMap, ref));
             Assertions.assertTrue(deadEx.getMessage().contains("not alive"));
             Assertions.assertFalse(deadEx.getMessage().contains("in black list"));
+
+            // 4. Debug point blacklist hook works deterministically for an un-blacklisted alive backend
+            //    and honors bypass.
+            boolean originalEnableDebugPoints = Config.enable_debug_points;
+            ImmutableMap<Long, Backend> singleBe2Map = ImmutableMap.of(be2.getId(), be2);
+            TScanRangeLocation loc2 = new TScanRangeLocation();
+            loc2.setBackendId(be2.getId());
+            List<TScanRangeLocation> singleLoc2 = Lists.newArrayList(loc2);
+            TNetworkAddress be2Addr = new TNetworkAddress(be2.getHost(), be2.getBePort());
+            try {
+                be2.setAlive(true);
+                be2.setQueryDisabled(false);
+                Config.enable_debug_points = true;
+                DebugPointUtil.addDebugPointWithParams("SimpleScheduler.blacklist",
+                        ImmutableMap.of("blacklistedBeIds", String.valueOf(be2.getId())));
+
+                defaultCtx.setThreadLocalInfo();
+                Assertions.assertFalse(SimpleScheduler.isAvailable(be2));
+                UserException debugEx = Assertions.assertThrows(UserException.class,
+                        () -> SimpleScheduler.getHost(be2.getId(), singleLoc2, singleBe2Map, ref));
+                Assertions.assertTrue(debugEx.getMessage().contains("in black list(debug blacklisted)"));
+
+                bypassCtx.setThreadLocalInfo();
+                Assertions.assertTrue(SimpleScheduler.isAvailable(be2));
+                Assertions.assertEquals(be2Addr,
+                        SimpleScheduler.getHost(be2.getId(), singleLoc2, singleBe2Map, ref));
+            } finally {
+                DebugPointUtil.removeDebugPoint("SimpleScheduler.blacklist");
+                Config.enable_debug_points = originalEnableDebugPoints;
+            }
         } finally {
             be1.setAlive(true);
             be1.setQueryDisabled(false);
