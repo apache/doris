@@ -556,8 +556,11 @@ public class IcebergConnectorMetadataMvccTest {
     @Test
     public void applyTopnLazyMaterializationMarksHandleAndPreservesCoordinates() {
         Fixture f = fixture();
-        IcebergTableHandle marked = (IcebergTableHandle) metadataFor(f.table, new RecordingIcebergCatalogOps())
-                .applyTopnLazyMaterialization(null, handle());
+        IcebergConnectorMetadata metadata = metadataFor(f.table, new RecordingIcebergCatalogOps());
+        IcebergTableHandle original = (IcebergTableHandle) handle();
+        Assertions.assertFalse(original.isTopnLazyMaterialize());
+        IcebergTableHandle marked = (IcebergTableHandle) metadata.applyTopnLazyMaterialization(
+                null, original, List.of("payload"));
         // WHY: the generic node calls this when the scan carries the synthesized row-id, so the connector must
         // flag the handle (driving IcebergScanPlanProvider to build the FULL-schema field-id dict) while
         // keeping the table coordinates. MUTATION: returning the handle unchanged (the default no-op) ->

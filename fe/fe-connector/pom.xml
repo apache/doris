@@ -55,8 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <!-- Add per-range partition predicate proofs. -->
-        <connector.plugin.api.version>56.0</connector.plugin.api.version>
+        <!-- Check TopN eligibility on a snapshot-pinned scan before pruning. -->
+        <connector.plugin.api.version>57.0</connector.plugin.api.version>
     </properties>
 
     <modules>

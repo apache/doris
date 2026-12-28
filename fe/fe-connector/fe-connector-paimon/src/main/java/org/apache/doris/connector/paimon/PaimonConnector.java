@@ -403,9 +403,10 @@ public class PaimonConnector implements Connector {
                 // instanceof-based whitelist; this is the parity-neutral mechanism wiring it in). Paimon is
                 // already served by its connector plugin, so this is not inert: paimon background
                 // auto-analyze activates on merge (parity-safe — manual ANALYZE already uses
-                // the same doFull SQL path). NOT SUPPORTS_TOPN_LAZY_MATERIALIZE: paimon was never eligible for
-                // Top-N lazy materialization.
+                // the same doFull SQL path).
                 ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE,
+                // A single split requiring an SDK reader rules out row lookup for the entire scan.
+                ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK,
                 // Paimon's table properties (coreOptions incl. path) are user-facing and credential-free, so
                 // SHOW CREATE TABLE renders LOCATION + PROPERTIES for paimon. This capability replaces the
                 // legacy paimon-only engine-name gate in Env.getDdlStmt (the credential-leak guard now keyed

@@ -526,6 +526,9 @@ TFileRangeDesc RowIdStorageReader::build_external_fetch_range(const TFileRangeDe
     // needed by virtual columns, and do not mutate the FileMapping shared by other fetches.
     auto range = source_range;
     range.table_format_params.iceberg_params.__set_delete_files({});
+    // Paimon row IDs are physical positions that survived the deletion vector. The positional
+    // reader has no split cache and must not load or apply that vector a second time.
+    range.table_format_params.paimon_params.__isset.deletion_file = false;
     return range;
 }
 

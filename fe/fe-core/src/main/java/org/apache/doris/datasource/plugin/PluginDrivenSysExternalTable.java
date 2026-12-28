@@ -131,13 +131,10 @@ public class PluginDrivenSysExternalTable extends PluginDrivenExternalTable {
      * <p>This restores legacy parity: legacy sys tables ({@code IcebergSysExternalTable} /
      * {@code PaimonSysExternalTable}) extend {@code ExternalTable} — NOT the base file-scan table class — so
      * they are absent from {@code MaterializeProbeVisitor.SUPPORT_RELATION_TYPES} and were never lazy-
-     * materialized. The base {@link PluginDrivenExternalTable#supportsTopNLazyMaterialize()} keys off the
-     * connector capability alone and would otherwise (wrongly) admit a flipped sys table; this override is the
-     * sys-table opt-out. Nested-column prune is similarly opted out for sys tables — see
-     * {@link #supportsNestedColumnPrune()}.
+     * materialized. Reject these tables before checking the connector's file reader.</p>
      */
     @Override
-    public boolean supportsTopNLazyMaterialize() {
+    public boolean supportsTopNLazyMaterialize(Supplier<TopNLazyMaterializationContext> scan) {
         return false;
     }
 

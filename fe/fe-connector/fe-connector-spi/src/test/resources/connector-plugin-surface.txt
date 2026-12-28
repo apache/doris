@@ -37,6 +37,7 @@ org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SORT_ORDER
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_STORAGE_PREDICATE_PRUNING
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_SYS_TABLE_NESTED_COLUMN_PRUNE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_TOPN_LAZY_MATERIALIZE
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_USER_SESSION
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VIEW
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_VIEW_DIALECT_WRITE
@@ -493,6 +494,12 @@ org.apache.doris.connector.spi.scan.ConnectorSplitSource#hasNext():boolean
 org.apache.doris.connector.spi.scan.ConnectorSplitSource#isBlocked():java.util.concurrent.CompletableFuture
 org.apache.doris.connector.spi.scan.ConnectorSplitSource#next():org.apache.doris.connector.spi.scan.ConnectorScanRange
 org.apache.doris.connector.spi.scan.ConnectorSplitSource#onMoreSplitsRequested():void
+org.apache.doris.connector.spi.scan.ConnectorTopNScan#equals(java.lang.Object):boolean
+org.apache.doris.connector.spi.scan.ConnectorTopNScan#filter():java.util.Optional
+org.apache.doris.connector.spi.scan.ConnectorTopNScan#hashCode():int
+org.apache.doris.connector.spi.scan.ConnectorTopNScan#projectedColumns():java.util.List
+org.apache.doris.connector.spi.scan.ConnectorTopNScan#tableHandle():org.apache.doris.connector.spi.handle.ConnectorTableHandle
+org.apache.doris.connector.spi.scan.ConnectorTopNScan#toString():java.lang.String
 org.apache.doris.connector.spi.scan.ConnectorVectorSearch#equals(java.lang.Object):boolean
 org.apache.doris.connector.spi.scan.ConnectorVectorSearch#getDistanceColumn():java.lang.String
 org.apache.doris.connector.spi.scan.ConnectorVectorSearch#getFilter():java.util.Optional

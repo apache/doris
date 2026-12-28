@@ -25,6 +25,7 @@ import org.apache.doris.connector.spi.ConnectorStorageContext;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -34,6 +35,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
+import org.apache.doris.connector.spi.scan.ConnectorTopNScan;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
 import org.apache.doris.filesystem.FileSystemType;
@@ -152,6 +154,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.stream.Collectors;
 
 /**
  * Tests for {@link PaimonScanPlanProvider#resolveTable}, pinning the transient-Table reload
@@ -3327,6 +3330,33 @@ public class PaimonScanPlanProviderTest {
                     PaimonCatalogProperties.of(Collections.emptyMap()), ops);
             PaimonTableHandle handle = new PaimonTableHandle(
                     "db", "mixed_readers", table.partitionKeys(), table.primaryKeys());
+            PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(ops,
+                    PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext());
+            // Same PK table, different snapshots. The first is raw, the second requires a merge.
+            Assertions.assertTrue(metadata.canFetchTopNColumnsByRowId(PaimonReaderTestBase.enabledSession(),
+                    new ConnectorTopNScan(pinnedTo(handle, 1), List.of("pt", "id"))));
+            Assertions.assertFalse(metadata.canFetchTopNColumnsByRowId(PaimonReaderTestBase.enabledSession(),
+                    new ConnectorTopNScan(pinnedTo(handle, 2), List.of("pt", "id"))));
+            // The same snapshot supports Top-N if the filter removes both merge partitions.
+            PaimonTableHandle pinned = pinnedTo(handle, 2);
+            ConnectorExpression rawPartition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("pt", ConnectorType.of("INT")), ConnectorLiteral.ofInt(1));
+            ConnectorExpression mergedPartition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("pt", ConnectorType.of("INT")), ConnectorLiteral.ofInt(2));
+            TestStatementScope scope = new TestStatementScope();
+            ConnectorSession session = reuseSession(scope, 17);
+            Assertions.assertTrue(metadata.canFetchTopNColumnsByRowId(session,
+                    new ConnectorTopNScan(pinned, List.of("pt", "id"), Optional.of(rawPartition))));
+            Assertions.assertFalse(metadata.canFetchTopNColumnsByRowId(session,
+                    new ConnectorTopNScan(pinned, List.of("pt", "id"), Optional.of(mergedPartition))));
+            PaimonTableHandle lazy = pinned.withTopnLazyColumns(List.of("id"));
+            List<ConnectorColumnHandle> firstRead = List.of(new PaimonColumnHandle("pt", 0));
+            List<ConnectorScanRange> raw = provider.planScan(session, ConnectorScanRequest.builder(lazy, firstRead)
+                    .filter(Optional.of(rawPartition)).build());
+            Assertions.assertEquals(1, raw.size());
+            Assertions.assertEquals("1", raw.get(0).getPartitionValues().get("pt"));
+            Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(session,
+                    ConnectorScanRequest.builder(lazy, firstRead).filter(Optional.of(mergedPartition)).build()));
             ConnectorScanRequest request = ConnectorScanRequest.builder(
                     handle, List.of(new PaimonColumnHandle("id", 1)))
                     .backendCapabilities(Collections.singleton(PaimonRustReadChecks.BACKEND_CAPABILITY)).build();
@@ -3338,6 +3368,185 @@ public class PaimonScanPlanProviderTest {
                         ? "PAIMON_NATIVE" : range.getProperties().get("paimon.reader_type"));
             }
             Assertions.assertEquals(Map.of("1", "PAIMON_NATIVE", "2", "PAIMON_RUST", "3", "PAIMON_JNI"), readers);
+        }
+    }
+
+    @Test
+    public void topnKeepsDeletionVectorOnFirstRead(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "topn_dv");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("id", DataTypes.INT()).column("payload", DataTypes.INT())
+                    .primaryKey("id").option("bucket", "1").option("file.format", "parquet")
+                    .option("deletion-vectors.enabled", "true").build(), false);
+            Table table = catalog.getTable(id);
+            for (int batch = 0; batch < 2; batch++) {
+                BatchWriteBuilder builder = table.newBatchWriteBuilder();
+                try (IOManager io = IOManager.create(warehouse.resolve("spill").toString());
+                        BatchTableWrite write = builder.newWrite().withIOManager(io);
+                        BatchTableCommit commit = builder.newCommit()) {
+                    if (batch == 0) {
+                        write.write(GenericRow.of(1, 10));
+                        write.write(GenericRow.of(2, 20));
+                    } else {
+                        write.write(GenericRow.ofKind(org.apache.paimon.types.RowKind.DELETE, 1, 10));
+                    }
+                    commit.commit(write.prepareCommit());
+                }
+            }
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            PaimonCatalogProperties properties = PaimonCatalogProperties.of(Collections.emptyMap());
+            PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(ops, properties, context);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "topn_dv", List.of(), List.of("id"));
+            PaimonTableHandle pinned = pinnedTo(handle, table.latestSnapshot().orElseThrow(AssertionError::new).id());
+            ConnectorSession session = sessionWithProps(Collections.emptyMap());
+            Assertions.assertTrue(metadata.canFetchTopNColumnsByRowId(session,
+                    new ConnectorTopNScan(pinned, List.of("id", "payload"))));
+            ConnectorTableHandle lazy = metadata.applyTopnLazyMaterialization(session, pinned, List.of("payload"));
+            ConnectorScanRequest request = ConnectorScanRequest.builder(lazy,
+                    List.of(new PaimonColumnHandle("id", 0))).build();
+            List<ConnectorScanRange> ranges = new PaimonScanPlanProvider(properties, ops, context)
+                    .planScan(session, request);
+            Assertions.assertTrue(ranges.stream().anyMatch(range ->
+                    range.getProperties().containsKey("paimon.deletion_file.path")));
+        }
+    }
+
+    @Test
+    public void topnRejectsDataEvolutionEvenWithoutGlobalIndexes(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "evolution_topn");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("id", DataTypes.INT()).column("payload", DataTypes.INT())
+                    .option("bucket", "-1").option("file.format", "parquet")
+                    .option("row-tracking.enabled", "true").option("data-evolution.enabled", "true")
+                    .option("global-index.enabled", "false").build(), false);
+            Table table = catalog.getTable(id);
+            commitRows(table, GenericRow.of(1, 10), GenericRow.of(2, 20));
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(ops,
+                    PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext());
+            PaimonTableHandle pinned = pinnedTo(new PaimonTableHandle("db", "evolution_topn", List.of(), List.of()),
+                    table.latestSnapshot().orElseThrow(AssertionError::new).id());
+            ConnectorTopNScan scan = new ConnectorTopNScan(pinned, List.of("id", "payload"));
+            Assertions.assertFalse(metadata.canFetchTopNColumnsByRowId(
+                    reuseSession(new TestStatementScope(), 20), scan));
+            Assertions.assertFalse(metadata.canFetchTopNColumnsByRowId(
+                    sessionWithProps(Map.of("enable_external_scan_task_reuse", "false")), scan));
+        }
+    }
+
+    @Test
+    public void topnChecksPhysicalFileFormatsAcrossSchemaChanges(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "mixed_topn");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("pt", DataTypes.INT()).column("old_name", DataTypes.INT())
+                    .partitionKeys("pt").option("bucket", "-1").option("file.format", "orc").build(), false);
+            commitRows(catalog.getTable(id), GenericRow.of(1, 10));
+            catalog.alterTable(id, SchemaChange.renameColumn("old_name", "payload"), false);
+            catalog.alterTable(id, SchemaChange.setOption("file.format", "avro"), false);
+            commitRows(catalog.getTable(id), GenericRow.of(2, 20));
+            catalog.alterTable(id, SchemaChange.setOption("file.format", "parquet"), false);
+            Table table = catalog.getTable(id);
+            commitRows(table, GenericRow.of(3, 30));
+
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(ops,
+                    PaimonCatalogProperties.of(Collections.emptyMap()), new RecordingConnectorContext());
+            PaimonTableHandle pinned = pinnedTo(new PaimonTableHandle(
+                    "db", "mixed_topn", table.partitionKeys(), table.primaryKeys()),
+                    table.latestSnapshot().orElseThrow(AssertionError::new).id());
+            ConnectorSession session = reuseSession(new TestStatementScope(), 19);
+            List<String> columns = List.of("pt", "payload");
+            // The current format is Parquet, but a full scan would also have to fetch Avro rows.
+            Assertions.assertFalse(metadata.canFetchTopNColumnsByRowId(session,
+                    new ConnectorTopNScan(pinned, columns)));
+            for (int pt : List.of(1, 2, 3)) {
+                ConnectorExpression partition = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("pt", ConnectorType.of("INT")), ConnectorLiteral.ofInt(pt));
+                Assertions.assertEquals(pt != 2, metadata.canFetchTopNColumnsByRowId(session,
+                        new ConnectorTopNScan(pinned, columns, Optional.of(partition))), "partition " + pt);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"parquet", "orc", "avro"})
+    public void topnChecksPinnedFilesAndRetainsDeferredSchema(String format, @TempDir Path warehouse)
+            throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "lazy_topn");
+            catalog.createTable(id, Schema.newBuilder()
+                    .column("id", DataTypes.INT())
+                    .column("payload", DataTypes.INT())
+                    .column("unused", DataTypes.INT())
+                    .option("bucket", "-1")
+                    .option("file.format", format)
+                    .build(), false);
+            Table table = catalog.getTable(id);
+            commitRows(table, GenericRow.of(1, 10, 11), GenericRow.of(2, 20, 21));
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            RecordingConnectorContext context = new RecordingConnectorContext();
+            PaimonCatalogProperties properties = PaimonCatalogProperties.of(Collections.emptyMap());
+            PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(ops, properties, context);
+            TestStatementScope scope = new TestStatementScope();
+            ConnectorSession session = reuseSession(scope, 12);
+            PaimonTableHandle base = new PaimonTableHandle("db", "lazy_topn", List.of(), List.of());
+            PaimonTableHandle pinned = base.withScanOptions(Map.of("scan.snapshot-id", "1"));
+            List<String> projection = List.of("id", "payload");
+            Assertions.assertFalse(metadata.canFetchTopNColumnsByRowId(session,
+                    new ConnectorTopNScan(base, projection)));
+            Assertions.assertFalse(metadata.canFetchTopNColumnsByRowId(
+                    sessionWithProps(Map.of("force_jni_scanner", "true")), new ConnectorTopNScan(pinned, projection)));
+            Assertions.assertEquals(!"avro".equals(format),
+                    metadata.canFetchTopNColumnsByRowId(session, new ConnectorTopNScan(pinned, projection)));
+            if ("avro".equals(format)) {
+                return;
+            }
+            PaimonTableHandle lazy = (PaimonTableHandle) metadata.applyTopnLazyMaterialization(
+                    session, pinned, List.of("payload"));
+            Assertions.assertTrue(pinned.getTopnLazyColumns().isEmpty());
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(properties, ops, context);
+            List<ConnectorColumnHandle> firstRead = List.of(new PaimonColumnHandle("id", 0));
+            ConnectorScanRequest request = ConnectorScanRequest.builder(lazy, firstRead).build();
+            PaimonScanTableResolver resolver = new PaimonScanTableResolver(
+                    properties, ops, context, new PaimonSchemaAtMemo(16));
+            Table resolved = resolver.resolveScanTableConsistent(session, lazy);
+            PaimonNormalScanPlanner planner = new PaimonNormalScanPlanner(
+                    resolver, context, session, request, resolved, false);
+            List<PaimonMetricRegistry> metrics = new ArrayList<>();
+            List<Split> splits = planner.planTableSplits(metrics::add);
+            Assertions.assertSame(splits, planner.planTableSplits(metrics::add));
+            Assertions.assertEquals(2, metrics.size());
+            Assertions.assertSame(metrics.get(0), metrics.get(1), "reuse the probe's scan metrics");
+            scope.endPlanning();
+            PaimonNormalScanPlanner fresh = new PaimonNormalScanPlanner(
+                    resolver, context, session, request, resolved, false);
+            Assertions.assertNotSame(splits, fresh.planTableSplits(metrics::add), "probe must not outlive planning");
+            Assertions.assertEquals(3, metrics.size());
+            Assertions.assertNotSame(metrics.get(0), metrics.get(2));
+            List<ConnectorScanRange> ranges = provider.planScan(session, request);
+            Assertions.assertFalse(ranges.isEmpty());
+            Assertions.assertTrue(ranges.stream().allMatch(ConnectorScanRange::isNativeReadRange));
+            Map<String, String> props = provider.getScanNodeProperties(session, lazy, firstRead, Optional.empty());
+            TFileScanRangeParams params = new TFileScanRangeParams();
+            PaimonSchemaEvolution.applySchemaEvolutionParam(params, props.get("paimon.schema_evolution"));
+            Assertions.assertEquals(projection, params.getHistorySchemaInfo().get(0).getRootField().getFields()
+                    .stream().map(field -> field.getFieldPtr().getName()).collect(Collectors.toList()));
         }
     }
 
@@ -6012,7 +6221,17 @@ public class PaimonScanPlanProviderTest {
 
     private static ConnectorSession sessionWithProps(
             Map<String, String> sessionProps, ConnectorStatementScope statementScope, long catalogId) {
+        return sessionWithProps(sessionProps, statementScope, catalogId, Collections.emptySet());
+    }
+
+    private static ConnectorSession sessionWithProps(Map<String, String> sessionProps,
+            ConnectorStatementScope statementScope, long catalogId, Set<String> capabilities) {
         return new ConnectorSession() {
+            @Override
+            public Set<String> getBackendCapabilities() {
+                return capabilities;
+            }
+
             @Override
             public ConnectorStatementScope getStatementScope() {
                 return statementScope;

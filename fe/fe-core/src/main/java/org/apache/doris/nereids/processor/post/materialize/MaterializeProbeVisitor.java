@@ -174,14 +174,11 @@ public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<Materia
     }
 
     boolean checkRelationTableSupportedType(PhysicalCatalogRelation relation) {
-        boolean supported = SUPPORT_RELATION_TYPES.contains(relation.getTable().getClass());
-        if (!supported && relation.getTable() instanceof PluginDrivenExternalTable) {
-            // Post-flip iceberg becomes PluginDrivenMvccExternalTable (not in the legacy exact-class set);
-            // admit it via the connector capability instead of the legacy IcebergExternalTable.class member.
-            // Row/passthrough plugin connectors (jdbc/es) do not declare the capability, so they stay excluded.
-            supported = ((PluginDrivenExternalTable) relation.getTable()).supportsTopNLazyMaterialize();
+        if (relation instanceof PhysicalFileScan && relation.getTable() instanceof PluginDrivenExternalTable) {
+            // LazyMaterializeTopN checks each candidate file scan after resolving aliases and thresholds.
+            return true;
         }
-        if (!supported) {
+        if (!SUPPORT_RELATION_TYPES.contains(relation.getTable().getClass())) {
             return false;
         }
 
@@ -271,10 +268,10 @@ public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<Materia
         if (relation instanceof PhysicalFileScan && ((PhysicalFileScan) relation).getVectorSearch().isPresent()) {
             return Optional.empty();
         }
-        if (checkRelationTableSupportedType(relation)
-                    && relation.getOutput().contains(context.slot)
-                    && !relation.getOperativeSlots().contains(context.slot)
-                    && !context.requiredMaterializedSlots.contains(context.slot)) {
+        if (relation.getOutput().contains(context.slot)
+                && !relation.getOperativeSlots().contains(context.slot)
+                && !context.requiredMaterializedSlots.contains(context.slot)
+                && checkRelationTableSupportedType(relation)) {
             // lazy materialize slot must be backed by a base column.
             if (context.slot.getOriginalColumn().isPresent()) {
                 return Optional.of(new MaterializeSource(

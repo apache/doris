@@ -1999,6 +1999,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         pinMvccSnapshot();
         // Scope the scan to a distributed rewrite group's files (no-op for every non-rewrite read).
         pinRewriteFileScope();
+        pinTopnLazyMaterialize();
 
         // If buildRemainingFilter stripped non-pushable (CAST) conjuncts (filteredToOriginalIndex
         // != null), suppress source-side LIMIT pushdown: the connector now sees a filter that no
@@ -2454,6 +2455,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         // The pre-pin streaming estimate is only a scheduling hint; the source reads the pinned handle.
         pinMvccSnapshot();
         pinRewriteFileScope();
+        pinTopnLazyMaterialize();
         queryFinishCleanup.bind(resolveScanProvider());
         // Streaming sources enforce the same file-format admission as eager planning.
         return ConnectorScanRequest.builder(currentHandle, columns).filter(remainingFilter)

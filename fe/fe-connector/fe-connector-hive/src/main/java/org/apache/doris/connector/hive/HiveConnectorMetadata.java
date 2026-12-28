@@ -80,6 +80,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
 import org.apache.doris.connector.spi.scan.ConnectorScanContext;
+import org.apache.doris.connector.spi.scan.ConnectorTopNScan;
 import org.apache.doris.connector.spi.search.ConnectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchOps;
 import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
@@ -511,6 +512,7 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
             EnumSet.of(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE,
                     ConnectorCapability.SUPPORTS_SAMPLE_ANALYZE,
                     ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE,
+                    ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE_WITH_SPLIT_CHECK,
                     ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE,
                     ConnectorCapability.SUPPORTS_FIELD_ID_ACCESS_PATH,
                     ConnectorCapability.SUPPORTS_STORAGE_PREDICATE_PRUNING,
@@ -1653,14 +1655,19 @@ public class HiveConnectorMetadata implements ConnectorMetadata, ConnectorSearch
     }
 
     @Override
+    public boolean canFetchTopNColumnsByRowId(ConnectorSession session, ConnectorTopNScan scan) {
+        return scan.tableHandle() instanceof HiveTableHandle || ownerOf(scan.tableHandle()).forward(session,
+                metadata -> metadata.canFetchTopNColumnsByRowId(session, scan));
+    }
+
+    @Override
     public ConnectorTableHandle applyTopnLazyMaterialization(ConnectorSession session,
-            ConnectorTableHandle handle) {
-        if (!(handle instanceof HiveTableHandle)) {
-            return ownerOf(handle).forward(session,
-                    metadata -> metadata.applyTopnLazyMaterialization(session, handle));
+            ConnectorTableHandle handle, List<String> lazyColumns) {
+        if (handle instanceof HiveTableHandle) {
+            return handle;
         }
-        // Hive scan metadata already spans all columns; the SPI default returns the handle unchanged.
-        return handle;
+        return ownerOf(handle).forward(session,
+                metadata -> metadata.applyTopnLazyMaterialization(session, handle, lazyColumns));
     }
 
     @Override

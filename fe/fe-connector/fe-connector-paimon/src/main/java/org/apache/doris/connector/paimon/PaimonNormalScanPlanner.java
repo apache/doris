@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.index.pk.PrimaryKeyIndexDefinitions;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
 import org.apache.paimon.predicate.Predicate;
 import org.apache.paimon.table.BucketMode;
@@ -48,9 +49,13 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -129,6 +134,53 @@ final class PaimonNormalScanPlanner {
     private final Supplier<PaimonReaderSelector> selector = com.google.common.base.Suppliers.memoize(
             this::createReaderSelector);
 
+    /** Every possible split must support lookup before the optimizer removes columns. */
+    boolean canFetchTopNColumnsByRowId() {
+        if (ignoreNative || ignoreJni || projection.hasBlob || projection.needsNanosecondReader
+                || (context != null && context.isDebugPointEnabled("PaimonScan.testRustReader."
+                        + context.getCatalogName()))) {
+            return false;
+        }
+        FileStoreTable source = (FileStoreTable) table;
+        // Data evolution can store columns for the same rows in different files. Pruning the payload
+        // may change the physical file even with global indexes disabled. A file position cannot follow it.
+        if (source.coreOptions().dataEvolutionEnabled()) {
+            return false;
+        }
+        // A pushed predicate can introduce IndexedSplits even if an unfiltered PK scan is entirely raw.
+        if (source.coreOptions().globalIndexEnabled() && !source.primaryKeys().isEmpty()
+                && PrimaryKeyIndexDefinitions.create(source.schema()).definitions().stream()
+                        .anyMatch(definition -> definition.family().isScalar())) {
+            return false;
+        }
+        PaimonReaderSelector readers = readerSelector();
+        List<Predicate> predicates = tables.predicates(session, table, paimonHandle, request.getFilter());
+        boolean reuse = PaimonScanTableResolver.canReuseScan(session, paimonHandle);
+        TopNKey key = reuse ? topNKey(predicates) : null;
+        PlannedSplits previous = reuse ? topNSplits().get(key) : null;
+        // TODO: Reuse the enumeration after a rejected probe when the ordinary scan has the same
+        // projection, predicates and limit/aggregate semantics. A rejected scan keeps all its columns.
+        List<PaimonMetricRegistry> metrics = new ArrayList<>();
+        List<Split> splits = previous == null ? planTableSplits(predicates, metrics::add) : previous.splits();
+        for (Split split : splits) {
+            if (!(split instanceof DataSplit planned)) {
+                return false;
+            }
+            DataSplit data = normalizeDataSplit(planned);
+            Optional<List<RawFile>> files = data.convertToRawFiles();
+            if (PaimonRowLookup.forSplit(readers.select(planned, data, files), files) == PaimonRowLookup.NONE) {
+                return false;
+            }
+        }
+        if (splits.isEmpty()) {
+            return false;
+        }
+        if (reuse && previous == null) {
+            topNSplits().putIfAbsent(key, new PlannedSplits(List.copyOf(splits), List.copyOf(metrics)));
+        }
+        return true;
+    }
+
     PaimonReaderSelector readerSelector() {
         return selector.get();
     }
@@ -163,10 +215,47 @@ final class PaimonNormalScanPlanner {
                 projection.projected.length > 0 ? projection.readFieldIds : Collections.emptySet());
     }
 
+    // A positive probe can share its raw file enumeration with the narrower first phase.
+    // Keep it only during planning. Reader selection and range construction still run on the final request.
+    private record TopNKey(PaimonScanTableResolver.PaimonTableResolutionKey table,
+            List<Predicate> predicates, Set<String> columns) {
+    }
+
+    private record PlannedSplits(List<Split> splits, List<PaimonMetricRegistry> metrics) {
+    }
+
+    private Map<TopNKey, PlannedSplits> topNSplits() {
+        String key = PaimonScanUtils.SCAN_REUSE_NAMESPACE + ":topn:"
+                + session.getCatalogId() + ":" + session.getQueryId();
+        return session.getStatementScope().computeIfAbsentForPlanning(key, ConcurrentHashMap::new);
+    }
+
+    private TopNKey topNKey(List<Predicate> predicates) {
+        Set<String> columns = new HashSet<>(projection.projectedNames);
+        for (String column : paimonHandle.getTopnLazyColumns()) {
+            columns.add(column.toLowerCase(Locale.ROOT));
+        }
+        return new TopNKey(new PaimonScanTableResolver.PaimonTableResolutionKey(
+                paimonHandle, tables.effectiveScanOptions(paimonHandle)), List.copyOf(predicates), Set.copyOf(columns));
+    }
+
     List<Split> planTableSplits(Consumer<PaimonMetricRegistry> collectMetrics) {
+        List<Predicate> predicates = tables.predicates(session, table, paimonHandle, request.getFilter());
+        if (!paimonHandle.getTopnLazyColumns().isEmpty() && !request.isAggregatePushdown()
+                && request.getLimit() <= 0 && PaimonScanTableResolver.canReuseScan(session, paimonHandle)) {
+            PlannedSplits planned = topNSplits().get(topNKey(predicates));
+            if (planned != null) {
+                planned.metrics().forEach(collectMetrics);
+                return planned.splits();
+            }
+        }
+        return planTableSplits(predicates, collectMetrics);
+    }
+
+    private List<Split> planTableSplits(List<Predicate> predicates,
+            Consumer<PaimonMetricRegistry> collectMetrics) {
         Map<String, String> options = paimonHandle.getScanOptions();
         Optional<ConnectorExpression> filter = request.getFilter();
-        List<Predicate> predicates = tables.predicates(session, table, paimonHandle, filter);
         // Do not prune by row count when a later filter or reader selection can discard those rows.
         long limit = request.getLimit();
         Optional<Long> fileCreationTime = PaimonScanParams.isOptionsPin(options)
@@ -312,6 +401,11 @@ final class PaimonNormalScanPlanner {
         return PaimonScanUtils.getPartitionInfoMap(table, split.partition(), session.getTimeZone());
     }
 
+    private DataSplit normalizeDataSplit(DataSplit planned) {
+        return !audit && !rowScan.splitSource(planned).primaryKeys().isEmpty()
+                ? PaimonRowScan.normalizePrimaryKeySplit(planned) : planned;
+    }
+
     private void addDataRanges(List<DataSplit> splits, PaimonReaderSelector readers,
             List<ConnectorScanRange> ranges) {
         DataRangePlanner planner = new DataRangePlanner(splits, readers);
@@ -319,8 +413,7 @@ final class PaimonNormalScanPlanner {
         long count = 0;
         for (DataSplit planned : splits) {
             // Rust admission needs the original raw flag. Count and dispatch need corrected delete statistics.
-            DataSplit split = !audit && !rowScan.splitSource(planned).primaryKeys().isEmpty()
-                    ? PaimonRowScan.normalizePrimaryKeySplit(planned) : planned;
+            DataSplit split = normalizeDataSplit(planned);
             if (isCountPushdownSplit(countPushdown, split) && !nativeChecks.toleratesFileErrors(split)) {
                 count += split.mergedRowCount().getAsLong();
                 if (representative == null) {
