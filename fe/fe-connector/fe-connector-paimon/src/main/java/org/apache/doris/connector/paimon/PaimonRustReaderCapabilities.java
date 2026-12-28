@@ -62,6 +62,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean tableCompatible;
     private final boolean deletionVectors;
     private final boolean requiresReduction;
+    private final boolean incompatibleRetractions;
     private final boolean snapshotOrdering;
     private final boolean ignorePersistedDeletes;
     private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
@@ -77,13 +78,15 @@ final class PaimonRustReaderCapabilities {
                         || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE);
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
+        incompatibleRetractions = schema != null && options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE
+                && schema.fields().stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema);
     }
 
     boolean requiresDeleteCounts() {
-        return ignorePersistedDeletes;
+        return ignorePersistedDeletes || incompatibleRetractions;
     }
 
     boolean canRead(DataSplit split) {
@@ -120,7 +123,8 @@ final class PaimonRustReaderCapabilities {
                 retracts |= file.deleteRowCount().orElse(-1L) != 0L;
                 // Until paimon-rust #1882 reaches our SDK, a pending output row can
                 // retain decoded batches from every file across a run of deleted keys.
-                if (retracts && (rows > MAX_RETRACT_MERGE_ROWS || bytes > MAX_RETRACT_MERGE_BYTES)) {
+                if (retracts && (incompatibleRetractions || rows > MAX_RETRACT_MERGE_ROWS
+                        || bytes > MAX_RETRACT_MERGE_BYTES)) {
                     return false;
                 }
             }
@@ -254,10 +258,22 @@ final class PaimonRustReaderCapabilities {
         return c <= ' ' || Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85;
     }
 
+    private static boolean requiresJavaRetraction(DataField field, Map<String, String> options) {
+        String function = options.getOrDefault("fields." + field.name() + ".aggregate-function",
+                options.get("fields.default-aggregate-function"));
+        // An empty floating sum must negate +0.0. Array retractions can compare nested
+        // maps in entry order (nested_update) or scan every pair of keys (collect).
+        return ("sum".equals(function) && field.type().is(DataTypeFamily.APPROXIMATE_NUMERIC))
+                || "nested_update".equals(function) || "collect".equals(function);
+    }
+
     static boolean hasCompatibleAggregates(TableSchema schema) {
         Map<String, String> options = schema.options();
         CoreOptions.MergeEngine engine = new CoreOptions(options).mergeEngine();
-        if (!compatibleNames(options.get("sequence.field"))) {
+        // Java folds Unicode enum spellings such as dotless i. Rust uses ASCII matching.
+        if (!compatibleNames(options.get("sequence.field"))
+                || options.getOrDefault("sequence.field.sort-order", "").chars().anyMatch(c -> c > 127)
+                || options.getOrDefault("merge-engine", "").chars().anyMatch(c -> c > 127)) {
             return false;
         }
         if (engine != CoreOptions.MergeEngine.AGGREGATE && engine != CoreOptions.MergeEngine.PARTIAL_UPDATE) {

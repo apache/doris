@@ -2258,6 +2258,10 @@ public class PaimonScanPlanProviderTest {
             ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", force,
                     "enable_paimon_rust_reader", "true", "enable_file_scanner_v2", "true"));
             Assertions.assertFalse(provider.planScan(session, scalar).isEmpty());
+            ConnectorColumnHandle placeholder = new PaimonColumnHandle("events", 1)
+                    .withLogicalReadPaths(Map.of(List.of(), false));
+            Assertions.assertFalse(provider.planScan(session,
+                    ConnectorScanRequest.builder(handle, List.of(placeholder)).build()).isEmpty());
             if (anchored) {
                 List<ConnectorScanRange> ranges = provider.planScan(session, nested);
                 Assertions.assertEquals(1, ranges.size());

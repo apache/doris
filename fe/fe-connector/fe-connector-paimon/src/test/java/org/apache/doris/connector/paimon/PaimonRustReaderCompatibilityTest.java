@@ -70,6 +70,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TimeZone;
@@ -586,7 +587,55 @@ public class PaimonRustReaderCompatibilityTest {
             commit(table, GenericRow.of(1, 3.0));
             assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(13.0));
             commit(table, GenericRow.ofKind(kind, 1, 3.0));
-            assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(10.0));
+            assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(10.0));
+
+            FileStoreTable empty = table(DataTypes.DOUBLE(), Map.of("merge-engine", "aggregation",
+                    "fields.default-aggregate-function", "sum"));
+            for (int i = 0; i < 4; i++) {
+                commit(empty, GenericRow.of(1, null));
+            }
+            commit(empty, GenericRow.ofKind(kind, 1, 0.0));
+            assertRead(empty, false, row -> Double.doubleToRawLongBits(row.getDouble(1)), List.of(Long.MIN_VALUE));
+        }
+    }
+
+    @Test
+    public void testReorderedMapRetractions() throws Exception {
+        Map<Integer, Integer> entries = new LinkedHashMap<>();
+        entries.put(1, 11);
+        entries.put(2, 22);
+        Map<Integer, Integer> reversed = new LinkedHashMap<>();
+        reversed.put(2, 22);
+        reversed.put(1, 11);
+        for (boolean nested : List.of(false, true)) {
+            DataType map = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+            DataType element = nested ? DataTypes.ROW(DataTypes.FIELD(2, "m", map)) : map;
+            FileStoreTable table = table(DataTypes.ARRAY(element), aggregate(nested ? "nested_update" : "collect"));
+            GenericMap value = new GenericMap(entries);
+            GenericMap reverse = new GenericMap(reversed);
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {nested ? GenericRow.of(value) : value})));
+            for (int i = 0; i < 3; i++) {
+                commit(table, GenericRow.of(1, new GenericArray(new Object[0])));
+            }
+            assertRead(table, true, row -> row.getArray(1).size(), List.of(1));
+            commit(table, GenericRow.ofKind(RowKind.DELETE, 1,
+                    new GenericArray(new Object[] {nested ? GenericRow.of(reverse) : reverse})));
+            assertRead(table, false, row -> row.getArray(1).size(), List.of(0));
+        }
+    }
+
+    @Test
+    public void testUnicodeEnumFolding() throws Exception {
+        for (boolean ordered : List.of(false, true)) {
+            Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("v", DataTypes.INT()).column("seq", DataTypes.INT()).primaryKey("id");
+            FileStoreTable table = table(schema, ordered
+                    ? Map.of("sequence.field", "seq", "sequence.field.sort-order", "descendıng")
+                    : Map.of("merge-engine", "aggregatıon", "fields.v.aggregate-function", "sum"));
+            for (int i = 1; i <= 5; i++) {
+                commit(table, GenericRow.of(1, 10 * i, i));
+            }
+            assertRead(table, false, row -> row.getInt(1), List.of(ordered ? 10 : 150));
         }
     }
 

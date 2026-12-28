@@ -3070,6 +3070,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 Map<List<String>, Boolean> paths = logicalPaths.getOrDefault(
                         field.name().toLowerCase(Locale.ROOT), Map.of(List.of(), true));
                 for (Map.Entry<List<String>, Boolean> path : paths.entrySet()) {
+                    // A synthetic slot supplies rows even when its own null flag cannot be reconstructed.
+                    if (path.getKey().isEmpty() && !path.getValue()) {
+                        continue;
+                    }
                     if (missingPhysicalChild(source.type(), field.type(), path.getKey(), pathDepth, path.getValue())) {
                         throw new DorisConnectorException("Cannot read Paimon column " + field.name()
                                 + " because a nested struct has no common child with file schema " + id);

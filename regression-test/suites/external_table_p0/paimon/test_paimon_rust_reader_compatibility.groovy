@@ -506,7 +506,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 + "'fields.v.aggregate-function'='sum', 'rowkind.field'='kind'")
         sql "INSERT INTO retract_sum VALUES (1,10.0,'+I')"
         sql "INSERT INTO retract_sum VALUES (1,3.0,'-D')"
-        check("select id,v from retract_sum", [[1,7.0]], true)
+        check("select id,v from retract_sum", [[1,7.0]], false)
 
         // A live key before a long run of deletes can pin decoded batches in the current Rust SDK.
         createPk("deleted_prefix", "v STRING, kind STRING", ", 'rowkind.field'='kind'")

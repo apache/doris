@@ -229,10 +229,10 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
 
             DROP TABLE IF EXISTS paimon.${dbName}.cardinality_history;
             CREATE TABLE paimon.${dbName}.cardinality_history (
-                payload STRUCT<keep: INT, detail: STRUCT<a: INT>>
+                payload STRUCT<detail: STRUCT<a: INT>>
             ) USING paimon;
             INSERT INTO paimon.${dbName}.cardinality_history VALUES
-                (named_struct('keep', 7, 'detail', named_struct('a', 11)));
+                (named_struct('detail', named_struct('a', 11)));
             ALTER TABLE paimon.${dbName}.cardinality_history ADD COLUMN payload.detail.b INT;
             ALTER TABLE paimon.${dbName}.cardinality_history DROP COLUMN payload.detail.a;
             DROP TABLE IF EXISTS paimon.${dbName}.sibling_history;
@@ -639,7 +639,13 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("""select size(events), if(events[1] is null,1,0), events[1].b,
                                 if(events[2] is null,1,0), events[2].b from anchored_history""",
                         [[2,0,null,0,null]], ["parquet"], ["rust"])
-                check("select count(events[1]) from shape_history", [[1]])
+                check("select count(events[1]), count(size(events)) from shape_history", [[1,1]])
+                check("select count(map_size(m)) from pair_history", [[1]])
+                check("select array_enumerate(events)[2] from shape_history", [[2]])
+                check("""select size(reverse(events)), size(array_popback(events)), size(array_popfront(events)),
+                        size(array_sortby(events,[2,1])), size(coalesce(events,array_slice(events,1,1))),
+                        size(array_concat(events,events)), size(case when id=1 then events else reverse(events) end)
+                        from shape_history""", [[2,1,1,2,2,4,2]])
                 check("""select size(array_filter(x -> struct_element(x,'keep')=7, events)),
                         size(array_slice(events,1,1)) from shape_history""", [[1,1]])
                 check("""select count(map_values(m)), count(map_keys(m)), count(map_entries(m))

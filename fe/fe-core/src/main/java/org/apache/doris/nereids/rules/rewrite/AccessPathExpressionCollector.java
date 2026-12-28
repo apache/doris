@@ -25,6 +25,7 @@ import org.apache.doris.nereids.rules.rewrite.NestedColumnPruning.DataTypeAccess
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference.ArrayItemSlot;
+import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -32,8 +33,11 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.TryCast;
+import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayCount;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayEnumerate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExists;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFirst;
@@ -43,12 +47,16 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayLastInde
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMatchAll;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMatchAny;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopBack;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopFront;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSplit;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayShuffle;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
@@ -60,6 +68,9 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Reverse;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.TrimArray;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
@@ -152,9 +163,33 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visit(Expression expr, CollectorContext context) {
-        // The lowered array_filter(array, mask) and array_slice copy elements unchanged.
-        // A size-only consumer needs offsets from the array and data from the other arguments.
-        if (logicalOnly && (expr instanceof ArrayFilter || expr instanceof ArraySlice)) {
+        // Indices depend only on the input offsets, even when their values are projected.
+        if (logicalOnly && expr instanceof ArrayEnumerate) {
+            collectOffsets(expr.child(0), new CollectorContext(context.statementContext, context.bottomFilter));
+            return null;
+        }
+        if (logicalOnly && (expr instanceof Coalesce || expr instanceof Nvl || expr instanceof ArrayConcat)) {
+            for (Expression child : expr.children()) {
+                child.accept(this, copyContext(context));
+            }
+            return null;
+        }
+        if (logicalOnly && expr instanceof CaseWhen branches) {
+            branches.getValue().ifPresent(value -> value.accept(this,
+                    new CollectorContext(context.statementContext, context.bottomFilter)));
+            for (WhenClause clause : branches.getWhenClauses()) {
+                clause.getOperand().accept(this, new CollectorContext(context.statementContext, context.bottomFilter));
+                clause.getResult().accept(this, copyContext(context));
+            }
+            branches.getDefaultValue().ifPresent(value -> value.accept(this, copyContext(context)));
+            return null;
+        }
+        // These operators copy whole elements without inspecting them. Masks, sort keys
+        // and bounds still need their own paths, independently of the consumer.
+        if (logicalOnly && (expr instanceof ArrayFilter || expr instanceof ArraySlice || expr instanceof ArraySortBy
+                || expr instanceof ArrayPopBack || expr instanceof ArrayPopFront || expr instanceof ArrayShuffle
+                || expr instanceof TrimArray
+                || (expr instanceof Reverse && expr.child(0).getDataType().isArrayType()))) {
             Expression input = expr.child(0);
             if (context.type == ColumnAccessPathType.META && context.accessPathBuilder.getPathList().size() == 1) {
                 input = normalizeMapArrayProducer(input);
@@ -320,7 +355,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     public Void visitMapSize(MapSize mapSize, CollectorContext context) {
         Expression arg = mapSize.child();
         DataType argType = arg.getDataType();
-        if (argType.isMapType() && context.accessPathBuilder.isEmpty()) {
+        if (argType.isMapType() && (logicalOnly || context.accessPathBuilder.isEmpty())) {
             if (skipMetaPath) {
                 return arg.accept(this,
                         new CollectorContext(context.statementContext, false));
@@ -340,7 +375,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         // cardinality(arr) / cardinality(map) only needs the offset array, not element data.
         // Arrays and maps share the same offset-array + data storage layout as strings on the BE.
         DataType argType = arg.getDataType();
-        if ((argType.isArrayType() || argType.isMapType()) && context.accessPathBuilder.isEmpty()) {
+        // An outer null test (including COUNT) consumes the scalar result, never the elements.
+        if ((argType.isArrayType() || argType.isMapType()) && (logicalOnly || context.accessPathBuilder.isEmpty())) {
             if (skipMetaPath) {
                 return arg.accept(this,
                         new CollectorContext(context.statementContext, false));

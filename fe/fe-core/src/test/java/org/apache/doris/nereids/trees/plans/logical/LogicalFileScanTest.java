@@ -38,19 +38,29 @@ import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
+import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayEnumerate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopBack;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopFront;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Reverse;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.RelationId;
@@ -133,7 +143,17 @@ public class LogicalFileScanTest {
             SlotReference mask = new SlotReference("mask", maskType, true)
                     .withColumn(new Column("mask", maskType.toCatalogDataType(), true));
             for (Alias expr : List.of(new Alias(new Cardinality(new ArraySlice(events, new IntegerLiteral(1)))),
-                    new Alias(new Cardinality(new ArrayFilter(events, mask))))) {
+                    new Alias(new Cardinality(new ArrayFilter(events, mask))),
+                    new Alias(new Cardinality(new ArraySortBy(events, mask))),
+                    new Alias(new Cardinality(new ArrayPopBack(events))),
+                    new Alias(new Cardinality(new ArrayPopFront(events))),
+                    new Alias(new Cardinality(new Reverse(events))),
+                    new Alias(new Cardinality(new Coalesce(events, new Reverse(events)))),
+                    new Alias(new Cardinality(new CaseWhen(List.of(
+                            new WhenClause(new IsNull(mask), events)), new Reverse(events)))),
+                    new Alias(new Cardinality(new ArrayConcat(events, events))),
+                    new Alias(new ArrayEnumerate(events)),
+                    new Alias(new Count(new Cardinality(events))))) {
                 new NestedColumnPruning().rewriteRoot(new LogicalProject<>(List.of(expr),
                         scan.withCachedOutput(List.of(events, mask))), job);
                 Assertions.assertEquals(ImmutableMap.of(List.of("events"), false),
@@ -152,6 +172,11 @@ public class LogicalFileScanTest {
             statement.resetConnectorStatementScope();
             SlotReference map = new SlotReference("m", mapType, true)
                     .withColumn(new Column("m", mapType.toCatalogDataType(), true));
+            new NestedColumnPruning().rewriteRoot(new LogicalProject<>(
+                    List.of(new Alias(new Count(new MapSize(map)))), scan.withCachedOutput(List.of(map))), job);
+            Assertions.assertEquals(ImmutableMap.of(List.of("m"), false),
+                    statement.getConnectorReadPaths(map.getExprId()));
+            statement.resetConnectorStatementScope();
             for (Alias alias : List.of(new Alias(new MapValues(map)), new Alias(new MapKeys(map)),
                     new Alias(new MapEntries(map)))) {
                 LogicalProject<?> arrays = new LogicalProject<>(List.of(alias), scan.withCachedOutput(List.of(map)));
