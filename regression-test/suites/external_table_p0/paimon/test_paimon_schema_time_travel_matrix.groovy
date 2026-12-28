@@ -624,6 +624,13 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 ["explode", "explode_outer"].each { generator ->
                     check("select id from shape_history lateral view ${generator}(events) x as e", [[1],[1]])
                 }
+                check("""select val from shape_history lateral view explode([10,20],events) x as val, ignored
+                        order by val""", [[10],[20]])
+                test {
+                    sql """select id from shape_history inner join unnest(events) as x(e)
+                            on struct_element(e,'detail') is null"""
+                    exception "no common child"
+                }
                 check("""select size(array_map(x -> 1,events)), array_map(x -> 1,events)[2]
                         from shape_history""", [[2,1]])
                 test {

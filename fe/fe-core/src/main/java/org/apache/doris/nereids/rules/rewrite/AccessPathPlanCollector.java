@@ -106,6 +106,9 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
         AccessPathExpressionCollector exprCollector
                 = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
+        // UNNEST keeps its join predicates on the generator. A column used only
+        // there still needs values before we can classify an output as unused.
+        generate.getConjuncts().forEach(exprCollector::collect);
         for (int i = 0; i < output.size(); i++) {
             Slot generatorOutput = output.get(i);
             Function function = generators.get(i);
@@ -130,6 +133,10 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                         for (Expression argument : function.children()) {
                             if (argument.getDataType().isVariantType() && !isNestedGroupVariant(argument)) {
                                 exprCollector.collect(argument);
+                            } else if (logicalOnly && argument.getDataType().isArrayType()) {
+                                // Every array contributes offsets, even when only another
+                                // argument supplies projected values.
+                                exprCollector.collectGeneratorCardinality(argument);
                             }
                         }
                     }

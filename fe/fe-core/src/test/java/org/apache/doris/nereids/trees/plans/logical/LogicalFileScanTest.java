@@ -118,6 +118,41 @@ public class LogicalFileScanTest {
     }
 
     @Test
+    public void generatorPredicatesAndUnusedInputsHaveDifferentDependencies() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
+        StructType type = new StructType(List.of(new StructField("detail", IntegerType.INSTANCE, true, "")));
+        SlotReference items = new SlotReference("items", ArrayType.of(type), true);
+        SlotReference extras = new SlotReference("extras", ArrayType.of(type), true);
+        SlotReference item = new SlotReference("item", type, true);
+        LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, List.of("db"), List.of(),
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty())
+                .withCachedOutput(List.of(items, extras));
+        ConnectContext context = new ConnectContext();
+        context.getSessionVariable().enablePruneNestedColumns = false;
+        StatementContext statement = new StatementContext(context, null);
+        statement.setHasNestedColumns(true);
+        JobContext job = Mockito.mock(JobContext.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(job.getCascadesContext().getStatementContext()).thenReturn(statement);
+        LogicalGenerate<?> filtered = new LogicalGenerate<>(List.of(new Explode(items)), List.of(item), List.of(),
+                List.of(new IsNull(new ElementAt(item, new StringLiteral("detail")))), scan);
+        new NestedColumnPruning().rewriteRoot(filtered, job);
+        Assertions.assertEquals(ImmutableMap.of(List.of("items", "*", "detail"), false),
+                statement.getConnectorReadPaths(items.getExprId()));
+        statement.resetConnectorStatementScope();
+        SlotReference pair = new SlotReference("pair", new StructType(List.of(
+                new StructField("col1", type, true, ""), new StructField("col2", type, true, ""))), true);
+        LogicalGenerate<?> multi = new LogicalGenerate<>(List.of(new Explode(items, extras)), List.of(pair), scan);
+        LogicalProject<?> selected = new LogicalProject<>(
+                List.of(new Alias(new ElementAt(pair, new StringLiteral("col1")))), multi);
+        new NestedColumnPruning().rewriteRoot(selected, job);
+        Assertions.assertEquals(ImmutableMap.of(List.of("extras"), false),
+                statement.getConnectorReadPaths(extras.getExprId()));
+        Assertions.assertEquals(Boolean.TRUE,
+                statement.getConnectorReadPaths(items.getExprId()).get(List.of("items", "*")));
+    }
+
+    @Test
     public void unionAllForwardsLogicalPathsWithoutPruningItsChildren() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
