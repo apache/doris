@@ -553,7 +553,7 @@ Status LanceArrowArrayNormalizer::_narrow_decimal256_array(
 Status LanceArrowArrayNormalizer::_get_visible_child_rows(const arrow::Array& parent,
                                                           int64_t child_length,
                                                           std::span<const RowRange> visible_rows,
-                                                          std::vector<RowRange>* child_rows) {
+                                                          DorisVector<RowRange>* child_rows) {
     const auto append_child_rows = [&](auto child_offset) -> Status {
         for (const auto& range : visible_rows) {
             const auto status = arrow::internal::VisitSetBitRuns(
@@ -709,7 +709,7 @@ Status LanceArrowArrayNormalizer::_normalize(const std::shared_ptr<arrow::Array>
             continue;
         }
         auto child_array = arrow::MakeArray(child_data[child_idx]);
-        std::vector<RowRange> child_rows;
+        DorisVector<RowRange> child_rows;
         if (child_normalizer._contains_narrow_decimal) {
             RETURN_IF_ERROR(_get_visible_child_rows(*storage_array, child_array->length(),
                                                     visible_rows, &child_rows));

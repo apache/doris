@@ -26,6 +26,7 @@
 #include <vector>
 
 #include "common/status.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "gen_cpp/PlanNodes_types.h"
 #include "runtime/runtime_profile.h"
@@ -319,7 +320,7 @@ private:
                                     std::shared_ptr<arrow::Array>* normalized) const;
     static Status _get_visible_child_rows(const arrow::Array& parent, int64_t child_length,
                                           std::span<const RowRange> visible_rows,
-                                          std::vector<RowRange>* child_rows);
+                                          DorisVector<RowRange>* child_rows);
 
     std::string _field_name;
     std::shared_ptr<arrow::DataType> _storage_type;
