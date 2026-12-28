@@ -19,11 +19,9 @@ suite("test_switch_catalog_and_delete_internal", "p0,external") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
     String mysql_port = context.config.otherConfigs.get("mysql_57_port");
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     String db = context.config.getDbNameByFile(context.file)
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
         // 0.create internal db and table
         sql "drop table if exists test_switch_catalog_and_delete_internal"
         sql """

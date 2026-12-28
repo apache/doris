@@ -118,6 +118,26 @@ class Http {
         return 'Basic ' + credentials.getBytes('UTF-8').encodeBase64().toString()
     }
 
+    // Keep operations request policy separate from data, external and authentication-test requests.
+    @groovy.transform.TupleConstructor
+    static class OpsRequest {
+        final String url
+        final String user
+        final String password
+
+        URLConnection openConnection() {
+            def conn = Http.openConnection(url)
+            if (user) {
+                conn.setRequestProperty('Authorization', Http.basicAuthorization(user, password))
+            }
+            return conn
+        }
+    }
+
+    static OpsRequest opsRequest(String url, String user = '', String password = '') {
+        return new OpsRequest(url, user ?: '', password ?: '')
+    }
+
     static URLConnection openConnection(String url) {
         if (enableTls && url.startsWith('http://')) {
             url = 'https://' + url.substring('http://'.length())
@@ -131,10 +151,20 @@ class Http {
 
     static Object GET(url, isJson, printText, String user, String password) {
         def conn = openConnection(url)
-        conn.setRequestMethod('GET')
         conn.setRequestProperty('Authorization', basicAuthorization(user, password))
+        return readGet(conn, isJson, printText)
+    }
+
+    static Object opsGet(String url, boolean isJson = false, boolean printText = true,
+                         String user = 'root', String password = '') {
+        return readGet(opsRequest(url, user, password).openConnection(), isJson, printText)
+    }
+
+    private static Object readGet(URLConnection conn, boolean isJson, boolean printText) {
+        conn.setRequestMethod('GET')
+        def url = conn.getURL()
         def code = conn.responseCode
-        def text = conn.content.text
+        def text = conn.inputStream.withCloseable { it.getText('UTF-8') }
         if (printText) {
             logger.info("http get url=${url}, isJson=${isJson}, response code=${code}, text=${text}")
         } else {

@@ -339,10 +339,7 @@ void ColumnVector<T>::get_permutation(bool reverse, size_t limit, int nan_direct
 
     if (s == 0) return;
 
-    // std::partial_sort need limit << s can get performance benefit
-    if (static_cast<double>(limit) > (static_cast<double>(s) / 8.0)) limit = 0;
-
-    if (limit) {
+    if (can_use_partial_sort(limit)) {
         for (size_t i = 0; i < s; ++i) res[i] = i;
 
         if (reverse)

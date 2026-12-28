@@ -43,7 +43,7 @@ suite("test_cloud_multi_segments_re_calc_in_publish", "nonConcurrent") {
         def tablets = sql_return_maparray """ show tablets from ${table1}; """
         logger.info("tablets: ${tablets}")
         String compactionUrl = tablets[0]["CompactionStatus"]
-        def (code, out, err) = curl("GET", compactionUrl)
+        def (code, out, err) = opsGet(compactionUrl)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())

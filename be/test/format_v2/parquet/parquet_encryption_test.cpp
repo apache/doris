@@ -1283,9 +1283,10 @@ TEST(ParquetEncryptionTest, CloseClearsKeysAfterSuccessfulCancelledAndFailedInit
 class EncryptedIndexPredicate final : public VExpr {
 public:
     EncryptedIndexPredicate(int32_t value, bool equality)
-            : VExpr(std::make_shared<DataTypeUInt8>(), false), _value(value), _equality(equality) {
+            : VExpr(std::make_shared<DataTypeUInt8>(), TExprNodeType::BINARY_PRED),
+              _value(value),
+              _equality(equality) {
         _fn.name.function_name = equality ? "eq" : "gt";
-        set_node_type(TExprNodeType::BINARY_PRED);
         auto type = std::make_shared<DataTypeInt32>();
         add_child(VSlotRef::create_shared(0, 0, -1, type, "id"));
         add_child(VLiteral::create_shared(type, Field::create_field<TYPE_INT>(value)));

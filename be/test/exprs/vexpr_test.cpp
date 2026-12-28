@@ -67,6 +67,18 @@
 #include "testutil/test_config.h"
 #include "util/timezone_utils.h"
 
+TEST(TEST_VEXPR, NodeTypesForLocallyConstructedExpressions) {
+    using namespace doris;
+    auto type = std::make_shared<DataTypeInt32>();
+    VSlotRef slot(1, 0, 1, type, "id");
+    EXPECT_EQ(slot.node_type(), TExprNodeType::SLOT_REF);
+    EXPECT_EQ(slot.op(), TExprOpcode::INVALID_OPCODE);
+
+    VLiteral literal(type, Field::create_field<TYPE_INT>(42));
+    EXPECT_EQ(literal.node_type(), TExprNodeType::LITERAL);
+    EXPECT_EQ(literal.op(), TExprOpcode::INVALID_OPCODE);
+}
+
 TEST(TEST_VEXPR, DecimalV2TypeIsCanonicalAtConstruction) {
     using namespace doris;
     auto type = make_nullable(std::make_shared<DataTypeDecimalV2>(18, 2));

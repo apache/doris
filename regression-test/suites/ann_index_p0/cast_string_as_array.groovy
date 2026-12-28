@@ -17,6 +17,7 @@
 
 suite("cast_string_as_array") {
     sql "unset variable all;"
+    sql "set ann_index_max_distance_computations = 0;"
     sql "set enable_segment_limit_pushdown=true;"
 
     // L2 table: dim=3

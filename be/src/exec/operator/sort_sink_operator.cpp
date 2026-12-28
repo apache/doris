@@ -165,7 +165,7 @@ Status SortSinkOperatorX::sink_impl(doris::RuntimeState* state, Block* in_block,
 
     if (eos) {
         RETURN_IF_ERROR(local_state._shared_state->sorter->prepare_for_read(false));
-        local_state._dependency->set_ready_to_read();
+        local_state._shared_state->set_ready_to_read();
     }
     return Status::OK();
 }

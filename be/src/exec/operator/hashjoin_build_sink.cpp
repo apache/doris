@@ -24,13 +24,16 @@
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type_nullable.h"
+#include "exec/common/asof_grouping.h"
 #include "exec/common/hash_table/hash_map_util.h"
 #include "exec/common/template_helpers.hpp"
 #include "exec/operator/hashjoin_probe_operator.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/pipeline_task.h"
 #include "util/pretty_printer.h"
+#include "util/simd/bits.h"
 #include "util/uid_util.h"
 
 namespace doris {
@@ -352,29 +355,6 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
         return Status::OK();
     }
 
-    // Get hash table's first and next arrays to traverse buckets
-    uint32_t bucket_size = 0;
-    const uint32_t* first_array = nullptr;
-    const uint32_t* next_array = nullptr;
-    size_t build_rows = 0;
-
-    std::visit(Overload {[&](std::monostate&) {},
-                         [&](auto&& hash_table_ctx) {
-                             auto* hash_table = hash_table_ctx.hash_table.get();
-                             DORIS_CHECK(hash_table);
-                             bucket_size = hash_table->get_bucket_size();
-                             first_array = hash_table->get_first().data();
-                             next_array = hash_table->get_next().data();
-                             build_rows = hash_table->size();
-                         }},
-               _shared_state->hash_table_variant_vector.front()->method_variant);
-
-    if (bucket_size == 0) {
-        return Status::OK();
-    }
-    DORIS_CHECK(first_array);
-    DORIS_CHECK(next_array);
-
     // Set inequality direction from opcode (moved from probe open())
     _shared_state->asof_inequality_is_greater =
             (p._asof_opcode == TExprOpcode::GE || p._asof_opcode == TExprOpcode::GT);
@@ -392,107 +372,46 @@ Status HashJoinBuildSinkLocalState::build_asof_index(Block& block) {
         build_col_nested = nullable_col->get_nested_column_ptr();
     }
 
-    // Initialize reverse mapping (all build rows, including NULL ASOF values)
-    _shared_state->asof_build_row_to_bucket.resize(build_rows + 1, 0);
-
-    auto build_typed_groups = [&](const auto& col_data, auto key_getter) {
-        using IntType = std::remove_cvref_t<decltype(key_getter(col_data[0]))>;
-        auto& groups =
-                _shared_state->asof_index_groups.emplace<std::vector<AsofIndexGroup<IntType>>>();
-
-        std::visit(
-                Overload {
-                        [&](std::monostate&) {},
-                        [&](auto&& hash_table_ctx) {
-                            auto* hash_table = hash_table_ctx.hash_table.get();
-                            DORIS_CHECK(hash_table);
-                            const auto* build_keys = hash_table->get_build_keys();
-                            using KeyType = std::remove_const_t<
-                                    std::remove_pointer_t<decltype(build_keys)>>;
-                            uint32_t next_group_id = 0;
-
-                            // Group rows by equality key within each hash bucket,
-                            // then sort each group by ASOF value only (pure integer compare).
-                            // This avoids the previous approach of sorting by (build_key, asof_value)
-                            // which required memcmp per comparison.
-                            //
-                            // For each bucket: walk the chain, find-or-create a group for
-                            // each distinct build_key, insert rows into the group with their
-                            // inline ASOF value. After all buckets are processed, sort each group.
-
-                            // Map from build_key -> group_id, reused across buckets.
-                            // Within a single hash bucket, the number of distinct keys is
-                            // typically very small (hash collisions are rare), so a flat
-                            // scan is efficient.
-                            struct KeyGroupEntry {
-                                KeyType key;
-                                uint32_t group_id;
-                            };
-                            std::vector<KeyGroupEntry> bucket_key_groups;
-
-                            {
-                                SCOPED_TIMER(_asof_index_group_timer);
-                                for (uint32_t bucket = 0; bucket <= bucket_size; ++bucket) {
-                                    uint32_t row_idx = first_array[bucket];
-                                    if (row_idx == 0) {
-                                        continue;
-                                    }
-
-                                    // For each row in this bucket's chain, find-or-create its group
-                                    bucket_key_groups.clear();
-                                    while (row_idx != 0) {
-                                        DCHECK(row_idx <= build_rows);
-                                        const auto& key = build_keys[row_idx];
-
-                                        // Linear scan to find existing group for this key.
-                                        // Bucket chains are short (avg ~1-2 distinct keys per bucket),
-                                        // so this is faster than a hash map.
-                                        uint32_t group_id = UINT32_MAX;
-                                        for (const auto& entry : bucket_key_groups) {
-                                            if (entry.key == key) {
-                                                group_id = entry.group_id;
-                                                break;
-                                            }
-                                        }
-                                        if (group_id == UINT32_MAX) {
-                                            group_id = next_group_id++;
-                                            DCHECK(group_id == groups.size());
-                                            groups.emplace_back();
-                                            bucket_key_groups.push_back({key, group_id});
-                                        }
-
-                                        _shared_state->asof_build_row_to_bucket[row_idx] = group_id;
-                                        if (!(nullable_col && nullable_col->is_null_at(row_idx))) {
-                                            groups[group_id].add_row(key_getter(col_data[row_idx]),
-                                                                     row_idx);
-                                        }
-                                        row_idx = next_array[row_idx];
-                                    }
-                                }
-                            }
-
-                            // Sort each group by ASOF value only (pure integer comparison).
-                            {
-                                SCOPED_TIMER(_asof_index_sort_timer);
-                                for (auto& group : groups) {
-                                    group.sort_and_finalize();
-                                }
-                            }
-                        }},
-                _shared_state->hash_table_variant_vector.front()->method_variant);
-    };
-
-    // Dispatch on the build column once to use its physical key.
-    // Sub-group by actual key equality within each hash bucket (hash collisions),
-    // extract integer representation of ASOF values, then sort by inline values.
+    const uint8_t* time_nulls = nullable_col ? nullable_col->get_null_map_data().data() : nullptr;
+    // An outer join can mark only the mock row NULL. Keep the fast path for
+    // non-nullable input and ignore that synthetic row when selecting it.
+    if (time_nulls && !simd::contain_one(time_nulls + 1, block.rows() - 1)) {
+        time_nulls = nullptr;
+    }
     asof_column_dispatch(build_col_nested.get(), [&](const auto* typed_col) {
         using ColType = std::remove_const_t<std::remove_pointer_t<decltype(typed_col)>>;
         if constexpr (std::is_same_v<ColType, IColumn>) {
             throw Exception(ErrorCode::INTERNAL_ERROR,
                             "Unsupported ASOF column type for inline optimization");
         } else {
-            const auto& col_data = typed_col->get_data();
-            build_typed_groups(col_data, [](const auto& value) { return value.to_date_int_val(); });
+            const auto& data = typed_col->get_data();
+            using IntType = typename AsofColumnIntType<ColType>::type;
+            auto& groups = _shared_state->asof_index_groups
+                                   .emplace<std::vector<AsofIndexGroup<IntType>>>();
+            size_t table_growth = 0;
+            auto build_groups = [&](auto& ctx) {
+                auto& table = *ctx.hash_table;
+                SCOPED_TIMER(_asof_index_group_timer);
+                // The build counters already include the bucket heads. Only hashed
+                // groups allocate additional collision links during insertion.
+                const size_t before = table.get_byte_size();
+                table.build_asof_groups(
+                        ctx.bucket_nums, time_nulls,
+                        [&](uint32_t row) { return data[row].to_date_int_val(); }, groups);
+                table_growth = table.get_byte_size() - before;
+                // Probe initializes its own bucket numbers for each input block. Release
+                // build scratch before sorting, never grow a tiny EOS block to a full batch.
+                DorisVector<uint32_t>().swap(ctx.bucket_nums);
+            };
+            std::visit(
+                    Overload {[](std::monostate&) { DORIS_CHECK(false); }, std::move(build_groups)},
+                    _shared_state->hash_table_variant_vector.front()->method_variant);
+            SCOPED_TIMER(_asof_index_sort_timer);
+            for (auto& group : groups) {
+                group.sort_and_finalize();
+            }
+            COUNTER_UPDATE(_hash_table_memory_usage, table_growth);
+            COUNTER_UPDATE(_memory_used_counter, table_growth);
         }
     });
 
@@ -629,22 +548,31 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
     // Get the key column that needs to be built
     RETURN_IF_ERROR(_extract_join_column(block, null_map_val, raw_ptrs, _build_col_ids));
 
-    RETURN_IF_ERROR(_hash_table_init(state, raw_ptrs));
+    // The first row is a placeholder. Check the remaining rows once, before choosing the
+    // hash table, so a nullable key with no actual NULLs still uses the unmasked range scan.
+    const auto* null_map = null_map_val ? &null_map_val->get_data() : nullptr;
+    const bool has_null_key =
+            null_map && rows > 1 && simd::contain_one(null_map->data() + 1, rows - 1);
+    _shared_state->_has_null_in_build_side = has_null_key;
+    const bool short_circuit = p._short_circuit_for_null_in_build_side && has_null_key;
+    RETURN_IF_ERROR(
+            _hash_table_init(raw_ptrs, has_null_key ? null_map->data() : nullptr, short_circuit));
 
-    Status st = std::visit(
+    return std::visit(
             Overload {[&](std::monostate& arg, auto join_op) -> Status {
                           throw Exception(Status::FatalError("FATAL: uninited hash table"));
                       },
                       [&](auto&& arg, auto&& join_op) -> Status {
-                          using HashTableCtxType = std::decay_t<decltype(arg)>;
-                          using JoinOpType = std::decay_t<decltype(join_op)>;
-                          ProcessHashTableBuild<HashTableCtxType> hash_table_build_process(
-                                  rows, raw_ptrs, this, state->batch_size(), state);
-                          auto st = hash_table_build_process.template run<JoinOpType::value>(
-                                  arg, null_map_val ? &null_map_val->get_data() : nullptr,
-                                  &_shared_state->_has_null_in_build_side,
-                                  p._short_circuit_for_null_in_build_side,
-                                  p._have_other_join_conjunct);
+                          // A short-circuited NOT IN still owns the table sentinels.
+                          Status st = Status::OK();
+                          if (!short_circuit) {
+                              using HashTableCtxType = std::decay_t<decltype(arg)>;
+                              using JoinOpType = std::decay_t<decltype(join_op)>;
+                              ProcessHashTableBuild<HashTableCtxType> hash_table_build_process(
+                                      rows, raw_ptrs, this, state->batch_size(), state);
+                              st = hash_table_build_process.template run<JoinOpType::value>(
+                                      arg, null_map, has_null_key, p._have_other_join_conjunct);
+                          }
                           COUNTER_SET(_memory_used_counter,
                                       _build_blocks_memory_usage->value() +
                                               (int64_t)(arg.hash_table->get_byte_size() +
@@ -653,7 +581,6 @@ Status HashJoinBuildSinkLocalState::process_build_block(RuntimeState* state, Blo
                       }},
             _shared_state->hash_table_variant_vector.front()->method_variant,
             _shared_state->join_op_variants);
-    return st;
 }
 
 void HashJoinBuildSinkLocalState::_set_build_side_has_external_nullmap(
@@ -673,8 +600,8 @@ void HashJoinBuildSinkLocalState::_set_build_side_has_external_nullmap(
     }
 }
 
-Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
-                                                     const ColumnRawPtrs& raw_ptrs) {
+Status HashJoinBuildSinkLocalState::_hash_table_init(const ColumnRawPtrs& raw_ptrs,
+                                                     const uint8_t* null_map, bool short_circuit) {
     auto& p = _parent->cast<HashJoinBuildSinkOperatorX>();
     std::vector<DataTypePtr> data_types;
     for (size_t i = 0; i < _build_expr_ctxs.size(); ++i) {
@@ -702,11 +629,16 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
                 _shared_state->hash_table_variant_vector[p._use_shared_hash_table ? _task_idx : 0]);
     }
 
-    if (data_types.size() == 1 && is_string_type(data_types[0]->get_primitive_type())) {
-        const size_t max_length = with_join_string_column(*raw_ptrs[0], [](const auto& column) {
-            return packed_string_join::max_build_key_length(
-                    column.get_chars().data(), column.get_offsets().data() - 1, column.size());
-        });
+    // A build NULL decides non-mark NOT IN. Broadcast peers still need matching
+    // variants, but there is no need to scan keys for a packed width or direct range.
+    const bool select_by_value = !short_circuit && data_types.size() == 1;
+    if (select_by_value && is_string_type(data_types[0]->get_primitive_type())) {
+        const size_t max_length =
+                with_join_string_column(*raw_ptrs[0], [null_map](const auto& column) {
+                    return packed_string_join::max_build_key_length(column.get_chars().data(),
+                                                                    column.get_offsets().data() - 1,
+                                                                    column.size(), null_map);
+                });
         if (max_length != 0) {
             for (auto& variant_ptr : variant_ptrs) {
                 auto& variant = variant_ptr->method_variant;
@@ -725,8 +657,13 @@ Status HashJoinBuildSinkLocalState::_hash_table_init(RuntimeState* state,
     for (auto& variant_ptr : variant_ptrs) {
         RETURN_IF_ERROR(init_hash_method<JoinDataVariants>(variant_ptr.get(), data_types, true));
     }
-    std::visit([&](auto&& arg) { try_convert_to_direct_mapping(&arg, raw_ptrs, variant_ptrs); },
-               variant_ptrs[0]->method_variant);
+    if (select_by_value) {
+        std::visit(
+                [&](auto&& arg) {
+                    try_convert_to_direct_mapping(&arg, raw_ptrs, null_map, variant_ptrs);
+                },
+                variant_ptrs[0]->method_variant);
+    }
     return Status::OK();
 }
 
@@ -957,8 +894,8 @@ Status HashJoinBuildSinkOperatorX::sink_impl(RuntimeState* state, Block* in_bloc
         // If a shared hash table is used, states are shared by all tasks.
         // Sink and source has n-n relationship If a shared hash table is used otherwise 1-1 relationship.
         // So we should notify the `_task_idx` source task if a shared hash table is used.
-        local_state._dependency->set_ready_to_read(_use_shared_hash_table ? local_state._task_idx
-                                                                          : 0);
+        local_state._shared_state->set_ready_to_read(_use_shared_hash_table ? local_state._task_idx
+                                                                            : 0);
     }
 
     return Status::OK();

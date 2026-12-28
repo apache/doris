@@ -37,6 +37,7 @@ namespace doris::segment_v2 {
 namespace {
 constexpr const char* kDataFileName = "bkd_data";
 constexpr const char* kIndexFileName = "bkd_index";
+constexpr const char* kLeafCrcFileName = "bkd_leaf_crc";
 constexpr const char* kNullsFileName = "bkd_nulls";
 
 // A BlobFileSource over bytes the adapter already holds in RAM. The container
@@ -200,13 +201,14 @@ Status SniiBkdIndexColumnWriter::finish() {
     DORIS_CHECK(_index_file_writer != nullptr);
 
     // bkd_data is sized by the point count, so it is staged through a temp file
-    // rather than held in RAM; the two hot sub-files are small by construction.
+    // rather than held in RAM; the hot sub-files are small by construction.
     std::unique_ptr<::doris::snii::bkd::StagedBlobFile> data;
     RETURN_IF_ERROR(::doris::snii::bkd::StagedBlobFile::create(kDataFileName, &data));
 
     ::doris::snii::ByteSink index_sink;
+    ::doris::snii::ByteSink leaf_crc_sink;
     ::doris::snii::bkd::BkdStats stats;
-    RETURN_IF_ERROR(_builder->finish(data.get(), &index_sink, &stats));
+    RETURN_IF_ERROR(_builder->finish(data.get(), &index_sink, &leaf_crc_sink, &stats));
     RETURN_IF_ERROR(data->finalize());
 
     ::doris::snii::format::NullBitmapWriter null_writer;
@@ -236,6 +238,9 @@ Status SniiBkdIndexColumnWriter::finish() {
     std::vector<::doris::snii::writer::BlobFileSource> hot;
     hot.push_back(resident_source(kIndexFileName,
                                   std::make_shared<std::vector<uint8_t>>(index_sink.take())));
+    // Right after bkd_index, so that opening the index reads both at once.
+    hot.push_back(resident_source(kLeafCrcFileName,
+                                  std::make_shared<std::vector<uint8_t>>(leaf_crc_sink.take())));
     hot.push_back(resident_source(kNullsFileName,
                                   std::make_shared<std::vector<uint8_t>>(null_sink.take())));
 

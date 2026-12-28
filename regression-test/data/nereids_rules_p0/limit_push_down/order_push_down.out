@@ -57,9 +57,10 @@ PhysicalResultSink
 PhysicalResultSink
 --PhysicalTopN[GATHER_SORT]
 ----hashJoin[LEFT_OUTER_JOIN] hashCondition=((t1.id = t2.id)) otherCondition=()
-------PhysicalTopN[MERGE_SORT]
---------PhysicalTopN[LOCAL_SORT]
-----------PhysicalOlapScan[t1]
+------PhysicalLazyMaterialize[materializedSlots:(t1.msg) lazySlots:(t1.id)]
+--------PhysicalTopN[MERGE_SORT]
+----------PhysicalTopN[LOCAL_SORT]
+------------PhysicalLazyMaterializeOlapScan[t1 lazySlots:(t1.id)]
 ------PhysicalOlapScan[t2]
 
 -- !right_outer_join_order --
@@ -382,16 +383,18 @@ PhysicalResultSink
 --PhysicalTopN[MERGE_SORT]
 ----PhysicalTopN[LOCAL_SORT]
 ------PhysicalUnion
---------PhysicalTopN[GATHER_SORT]
-----------PhysicalWindow
-------------PhysicalQuickSort[MERGE_SORT]
---------------PhysicalQuickSort[LOCAL_SORT]
-----------------PhysicalOlapScan[t1]
---------PhysicalTopN[GATHER_SORT]
-----------PhysicalWindow
-------------PhysicalQuickSort[MERGE_SORT]
---------------PhysicalQuickSort[LOCAL_SORT]
-----------------PhysicalOlapScan[t2]
+--------PhysicalLazyMaterialize[materializedSlots:(t1.id,row_num) lazySlots:(t1.msg)]
+----------PhysicalTopN[GATHER_SORT]
+------------PhysicalWindow
+--------------PhysicalQuickSort[MERGE_SORT]
+----------------PhysicalQuickSort[LOCAL_SORT]
+------------------PhysicalLazyMaterializeOlapScan[t1 lazySlots:(t1.msg)]
+--------PhysicalLazyMaterialize[materializedSlots:(t2.id,row_num) lazySlots:(t2.msg)]
+----------PhysicalTopN[GATHER_SORT]
+------------PhysicalWindow
+--------------PhysicalQuickSort[MERGE_SORT]
+----------------PhysicalQuickSort[LOCAL_SORT]
+------------------PhysicalLazyMaterializeOlapScan[t2 lazySlots:(t2.msg)]
 
 -- !limit_subquery_join_filter --
 PhysicalResultSink
@@ -601,9 +604,10 @@ PhysicalResultSink
 ----hashJoin[LEFT_OUTER_JOIN] hashCondition=((t1.id = t3.id)) otherCondition=()
 ------PhysicalTopN[GATHER_SORT]
 --------hashJoin[LEFT_OUTER_JOIN] hashCondition=((t1.id = t2.id)) otherCondition=()
-----------PhysicalTopN[MERGE_SORT]
-------------PhysicalTopN[LOCAL_SORT]
---------------PhysicalOlapScan[t1]
+----------PhysicalLazyMaterialize[materializedSlots:(t1.msg) lazySlots:(t1.id)]
+------------PhysicalTopN[MERGE_SORT]
+--------------PhysicalTopN[LOCAL_SORT]
+----------------PhysicalLazyMaterializeOlapScan[t1 lazySlots:(t1.id)]
 ----------PhysicalOlapScan[t2]
 ------PhysicalOlapScan[t3]
 

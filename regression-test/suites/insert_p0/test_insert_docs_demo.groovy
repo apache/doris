@@ -74,7 +74,8 @@ suite("test_insert_docs_demo") {
     // or like this:
     // [DATA_QUALITY_ERROR]Encountered unqualified data, stop processing. url: http://172.16.0.10:8041/api/_load_error_log?
     // file=__shard_303/error_log_insert_stmt_a1ccfb9c67ba40f5-900d0db1d06a19dd_a1ccfb9c67ba40f5_900d0db1d06a19dd
-    expectExceptionLike({
+    boolean hasException = false
+    try {
         sql """
             INSERT INTO ${srcName} (user_id, name, age)
             VALUES (1, "Emily", 25),
@@ -83,7 +84,14 @@ suite("test_insert_docs_demo") {
                 (NULL, "Alexander", 60),
                 (5, "Ava", 17);
         """
-    }, "error_log")
+    } catch (Exception e) {
+        hasException = true
+        String msg = e.getMessage() ?: ""
+        assertTrue(msg.contains("first_error_msg"), "Unexpected error message: ${msg}")
+        assertTrue(msg.contains("error_log") || msg.contains("please use `show load` for detail msg"),
+                "Unexpected error message: ${msg}")
+    }
+    assertTrue(hasException, "Expected strict mode insert to fail")
 
     sql """ SET enable_insert_strict = false; """
 

@@ -115,8 +115,8 @@ void insert_data_fixed_length_data(MutableColumns* fixed_length_cols,
     fixed_length_cols->push_back(column_fixed->get_ptr());
     DataTypeSerDeSPtrs serde = {datatype_fixed_length->get_serde()};
     auto& data = assert_cast<ColumnFixedLengthObject*>((*fixed_length_cols)[0].get())->get_data();
-    for (size_t i = 0; i != rows_value; ++i) {
-        data[i] = i;
+    for (size_t i = 0; i != data.size(); ++i) {
+        data[i] = static_cast<uint8_t>(i);
     }
     std::cout << "finish insert data" << std::endl;
 }
@@ -138,8 +138,11 @@ TEST_P(DataTypeFixedLengthObjectTest, SerializeDeserializeTest) {
     auto column2 = datatype_fixed_length->create_column();
     datatype_fixed_length->deserialize(buf.get(), &column2,
                                        BeExecVersionManager::get_newest_version());
-    for (size_t i = 0; i != rows_value; ++i) {
-        auto* column_res = assert_cast<ColumnFixedLengthObject*>(column2.get());
+    auto* column_res = assert_cast<ColumnFixedLengthObject*>(column2.get());
+    ASSERT_EQ(column->size(), column_res->size());
+    ASSERT_EQ(column->item_size(), column_res->item_size());
+    ASSERT_EQ(column->get_data().size(), column_res->get_data().size());
+    for (size_t i = 0; i != column->get_data().size(); ++i) {
         ASSERT_EQ(column->get_data()[i], column_res->get_data()[i]);
     }
     helper->serialize_deserialize_assert(fixed_length_cols, {datatype_fixed_length});

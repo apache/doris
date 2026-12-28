@@ -62,16 +62,16 @@ suite("test_streaming_postgres_job_ssl", "p0,external,pg,external_docker,externa
             // ignore
         }
 
-        String qaBuildBucket = getConfigOrDefault("qaBuildBucket", "qa-build")
-        String qaBuildEndpoint = getConfigOrDefault("qaBuildEndpoint", getS3Endpoint())
-        sql """CREATE FILE "ca.pem"
-            IN ${currentDb}
-            PROPERTIES
-            (
-                "url" = "http://${qaBuildBucket}.${qaBuildEndpoint}/jianxu/root.crt",
-                "catalog" = "streaming_job"
-            )
-        """
+        withCdcCertificateUrl("postgresql") { certificateUrl ->
+            sql """CREATE FILE "ca.pem"
+                IN ${currentDb}
+                PROPERTIES
+                (
+                    "url" = "${certificateUrl}",
+                    "catalog" = "streaming_job"
+                )
+            """
+        }
 
         sql """CREATE JOB ${jobName}
                 ON STREAMING

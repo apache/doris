@@ -56,6 +56,10 @@ public:
 
     bool test(uint32_t data) const { return _bloom_filter->find(data); }
 
+    void test_uint32_batch(const uint8_t* values, size_t rows, uint8_t* matches) const {
+        _bloom_filter->find_uint32_batch(values, rows, matches);
+    }
+
     template <typename fixed_len_to_uint32_method, typename T>
     bool test_element(T element) const {
         if constexpr (std::is_same_v<T, StringRef>) {

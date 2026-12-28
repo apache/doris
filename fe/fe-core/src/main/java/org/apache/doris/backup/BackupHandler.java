@@ -74,6 +74,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.Condition;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
@@ -97,8 +98,11 @@ public class BackupHandler extends MasterDaemon implements Writable {
     // user can get the error message before submitting the next one.
     private final Map<Long, Deque<AbstractJob>> dbIdToBackupOrRestoreJobs = new HashMap<>();
 
-    // this lock is used for handling one backup or restore request at a time.
-    private ReentrantLock seqlock = new ReentrantLock();
+    // Reserve both resources atomically. Never hold this lock during repository I/O or journal writes.
+    private final ReentrantLock submissionLock = new ReentrantLock();
+    private final Condition submissionChanged = submissionLock.newCondition();
+    private final Set<Long> submittingDbIds = Sets.newHashSet();
+    private final Set<String> submittingRepoNames = Sets.newHashSet();
 
     private boolean isInit = false;
 
@@ -231,8 +235,7 @@ public class BackupHandler extends MasterDaemon implements Writable {
      */
     public void alterRepository(String repoName, Map<String, String> newProps)
             throws DdlException {
-        tryLock();
-        try {
+        try (Submission ignored = acquireSubmission(repoName, null)) {
             Repository oldRepo = repoMgr.getRepo(repoName);
             if (oldRepo == null) {
                 throw new DdlException("Repository does not exist");
@@ -256,8 +259,6 @@ public class BackupHandler extends MasterDaemon implements Writable {
             }
             // Update all running jobs that are using this repository
             updateOngoingJobs(oldRepo.getId(), newRepo);
-        } finally {
-            seqlock.unlock();
         }
     }
 
@@ -292,8 +293,7 @@ public class BackupHandler extends MasterDaemon implements Writable {
 
     // handle drop repository command
     public void dropRepository(String repoName) throws DdlException {
-        tryLock();
-        try {
+        try (Submission ignored = acquireSubmission(repoName, null)) {
             Repository repo = repoMgr.getRepo(repoName);
             if (repo == null) {
                 ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR, "Repository does not exist");
@@ -312,8 +312,6 @@ public class BackupHandler extends MasterDaemon implements Writable {
                 ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
                                                "Failed to drop repository: " + st.getErrMsg());
             }
-        } finally {
-            seqlock.unlock();
         }
     }
 
@@ -323,38 +321,13 @@ public class BackupHandler extends MasterDaemon implements Writable {
                     "BACKUP are not supported by the cloud mode yet");
         }
 
-        // check if repo exist
         String repoName = command.getRepoName();
-        Repository repository = null;
-        if (!repoName.equals(Repository.KEEP_ON_LOCAL_REPO_NAME)) {
-            repository = repoMgr.getRepo(repoName);
-            if (repository == null) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
-                        "Repository " + repoName + " does not exist");
-            }
-        }
-
-        // check if db exist
         String dbName = command.getDbName();
-        Database db = env.getInternalCatalog().getDbOrDdlException(dbName);
-
-        // Try to get sequence lock.
-        // We expect at most one operation on a repo at same time.
-        // But this operation may take a few seconds with lock held.
-        // So we use tryLock() to give up this operation if we can not get lock.
-        tryLock();
-        try {
-            // Check if there is backup or restore job running on this database
-            AbstractJob currentJob = getCurrentJob(db.getId());
-            if (currentJob != null && !currentJob.isDone()) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
-                        "Can only run one backup or restore job of a database at same time "
-                        + ", current running: label = " + currentJob.getLabel() + " jobId = "
-                        + currentJob.getJobId() + ", to run label = " + command.getLabel());
-            }
+        long dbId = env.getInternalCatalog().getDbOrDdlException(dbName).getId();
+        try (Submission ignored = acquireSubmission(repoName, dbId)) {
+            Repository repository = getRepositoryForSubmission(repoName);
+            Database db = checkDatabaseForSubmission(dbName, dbId, command.getLabel());
             backup(repository, db, command);
-        } finally {
-            seqlock.unlock();
         }
     }
 
@@ -364,50 +337,105 @@ public class BackupHandler extends MasterDaemon implements Writable {
                     "Restore is an experimental feature in cloud mode. Set config "
                     + "`experimental_enable_cloud_restore_job` = `true` to enable.");
         }
-        // check if repo exist
         String repoName = command.getRepoName();
-        Repository repository = null;
-        if (!repoName.equals(Repository.KEEP_ON_LOCAL_REPO_NAME)) {
-            repository = repoMgr.getRepo(repoName);
-            if (repository == null) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
-                        "Repository " + repoName + " does not exist");
-            }
-        }
-
-        // check if db exist
         String dbName = command.getDbName();
-        Database db = env.getInternalCatalog().getDbOrDdlException(dbName);
-
-        // Try to get sequence lock.
-        // We expect at most one operation on a repo at same time.
-        // But this operation may take a few seconds with lock held.
-        // So we use tryLock() to give up this operation if we can not get lock.
-        tryLock();
-        try {
-            // Check if there is backup or restore job running on this database
-            AbstractJob currentJob = getCurrentJob(db.getId());
-            if (currentJob != null && !currentJob.isDone()) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
-                        "Can only run one backup or restore job of a database at same time "
-                        + ", current running: label = " + currentJob.getLabel() + " jobId = "
-                        + currentJob.getJobId() + ", to run label = " + command.getLabel());
-            }
+        long dbId = env.getInternalCatalog().getDbOrDdlException(dbName).getId();
+        try (Submission ignored = acquireSubmission(repoName, dbId)) {
+            Repository repository = getRepositoryForSubmission(repoName);
+            Database db = checkDatabaseForSubmission(dbName, dbId, command.getLabel());
             restore(repository, db, command);
-        } finally {
-            seqlock.unlock();
         }
     }
 
-    private void tryLock() throws DdlException {
+    // Resolve after admission: ALTER may have replaced the instance, or DROP may have removed it.
+    private Repository getRepositoryForSubmission(String repoName) throws DdlException {
+        if (Repository.KEEP_ON_LOCAL_REPO_NAME.equals(repoName)) {
+            return null;
+        }
+        Repository repository = repoMgr.getRepo(repoName);
+        if (repository == null) {
+            ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
+                    "Repository " + repoName + " does not exist");
+        }
+        return repository;
+    }
+
+    private Database checkDatabaseForSubmission(String dbName, long dbId, String label) throws DdlException {
+        Database db = env.getInternalCatalog().getDbOrDdlException(dbName);
+        // A drop and recreate while waiting must not let us submit under the wrong reservation.
+        if (db.getId() != dbId) {
+            ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
+                    "Database " + dbName + " changed while waiting to submit. Please try again");
+        }
+        AbstractJob currentJob = getCurrentJob(dbId);
+        if (currentJob != null && !currentJob.isDone()) {
+            ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR,
+                    "Can only run one backup or restore job of a database at same time "
+                    + ", current running: label = " + currentJob.getLabel() + " jobId = "
+                    + currentJob.getJobId() + ", to run label = " + label);
+        }
+        return db;
+    }
+
+    // ALTER and DROP only need the repository. The local repository uses its shared sentinel name.
+    private Submission acquireSubmission(String repoName, Long dbId) throws DdlException {
+        long timeout = TimeUnit.SECONDS.toNanos(10);
+        long deadline = System.nanoTime() + timeout;
         try {
-            if (!seqlock.tryLock(10, TimeUnit.SECONDS)) {
-                ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR, "Another backup or restore job"
-                        + " is being submitted. Please wait and try again");
+            if (!submissionLock.tryLock(timeout, TimeUnit.NANOSECONDS)) {
+                reportSubmissionTimeout();
+            }
+            try {
+                while (submittingRepoNames.contains(repoName)
+                        || (dbId != null && submittingDbIds.contains(dbId))) {
+                    long remaining = deadline - System.nanoTime();
+                    if (remaining <= 0) {
+                        reportSubmissionTimeout();
+                    }
+                    submissionChanged.awaitNanos(remaining);
+                }
+                submittingRepoNames.add(repoName);
+                if (dbId != null) {
+                    submittingDbIds.add(dbId);
+                }
+            } finally {
+                submissionLock.unlock();
             }
         } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
             ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR, "Got interrupted exception when "
                     + "try locking. Try again");
+        }
+        return new Submission(repoName, dbId);
+    }
+
+    private static void reportSubmissionTimeout() throws DdlException {
+        ErrorReport.reportDdlException(ErrorCode.ERR_COMMON_ERROR, "Another backup or restore job"
+                + " is being submitted. Please wait and try again");
+    }
+
+    private final class Submission implements AutoCloseable {
+        private final String repoName;
+        private final Long dbId;
+
+        private Submission(String repoName, Long dbId) {
+            this.repoName = repoName;
+            this.dbId = dbId;
+        }
+
+        @Override
+        public void close() {
+            submissionLock.lock();
+            try {
+                Preconditions.checkState(submittingRepoNames.remove(repoName));
+                if (dbId != null) {
+                    Preconditions.checkState(submittingDbIds.remove(dbId));
+                }
+                // Waiters may need different combinations of database and repository.
+                submissionChanged.signalAll();
+            } finally {
+                submissionLock.unlock();
+            }
         }
     }
 

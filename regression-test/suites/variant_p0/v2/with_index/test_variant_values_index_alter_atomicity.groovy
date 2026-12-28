@@ -28,7 +28,7 @@ suite("test_variant_values_index_alter_atomicity", "p0,nonConcurrent") {
     def dbId = sql("SHOW PROC '/dbs'").find { it[1] == database }[0]
     def state = { table ->
         def tablet = sql_return_maparray("SHOW TABLETS FROM ${table}")[0]
-        def (code,out,err) = curl("GET",tablet.MetaUrl+"?byte_to_base64=true")
+        def (code,out,err) = opsGet(tablet.MetaUrl+"?byte_to_base64=true")
         assertEquals(0,code,err)
         def meta = parseJson(out)
         [create: sql("SHOW CREATE TABLE ${table}"), columns: sql("DESC ${table}"),

@@ -17,7 +17,6 @@
 import groovy.json.JsonOutput
 import org.apache.doris.regression.suite.Suite
 import org.apache.doris.regression.util.RowsetInfoUtils
-import org.codehaus.groovy.runtime.IOGroovyMethods
 
     Suite.metaClass.repeate_stream_load_same_data = { String tableName, int loadTimes, String filePath->
         for (int i = 0; i < loadTimes; i++) {
@@ -76,18 +75,7 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
     }
 
     Suite.metaClass.show_tablet_compaction = { HashMap tablet -> 
-        StringBuilder sb = new StringBuilder();
-        sb.append("curl -X GET ")
-        sb.append(tablet["CompactionStatus"])
-        String command = sb.toString()
-        logger.info(command)
-        if ((context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false) {
-            command = command.replace("http://", "https://") + " --cert " + context.config.otherConfigs.get("trustCert") + " --cacert " + context.config.otherConfigs.get("trustCACert") + " --key " + context.config.otherConfigs.get("trustCAKey")
-        }
-        def process = command.execute()
-        def code = process.waitFor()
-        def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-        def out = process.getText()
+        def (code, out, err) = delegate.opsGet(tablet["CompactionStatus"])
         logger.info("Get compaction status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         return parseJson(out.trim())
@@ -100,15 +88,7 @@ import org.codehaus.groovy.runtime.IOGroovyMethods
         String tabletInBe = tablet
         String showCompactionStatus = tablet["CompactionStatus"]
         String triggerCompactionUrl = showCompactionStatus.split("show")[0] + "run?tablet_id=" + tablet["TabletId"] + "&compact_type=" + compact_type
-        StringBuilder sb = new StringBuilder();
-        sb.append("curl -X POST ")
-        sb.append(triggerCompactionUrl)
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-        def out = process.getText()
+        def (code, out, err) = delegate.opsPost(triggerCompactionUrl)
         def outJson = parseJson(out)
         logger.info("Get compaction status: code=" + code + ", out=" + out + ", err=" + err)
         // if code = 0 means compaction happend, need to check

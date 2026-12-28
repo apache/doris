@@ -29,6 +29,7 @@ import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.stream.BaseTableStream;
 import org.apache.doris.catalog.stream.StreamReadMode;
 import org.apache.doris.common.Pair;
+import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.datasource.plugin.ExternalViewDialect;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
@@ -366,7 +367,7 @@ public class CollectRelation implements AnalysisRuleFactory {
      * locked like any other, and the view's metadata is read outside the locks. A body read through view metadata
      * comes from the per-statement snapshot BindRelation.analyzeConnectorView expands, with the same name
      * resolution; a stored definition (a Hive view, or a view of a catalog without SUPPORTS_VIEW_METADATA) is
-     * converted by the session dialect and resolved in the view's own catalog and database, as
+     * converted by the session dialect and uses its saved database for bare names when present, as
      * BindRelation.parseAndAnalyzeExternalView does. A view that binding rejects (no Doris SQL, definer rights, a
      * body that is not a query) is skipped, and binding reports it. So is a view already on the expansion path:
      * binding enters the same identities, a stored definition met inside an expansion included
@@ -385,7 +386,7 @@ public class CollectRelation implements AnalysisRuleFactory {
         }
         try {
             if (view.legacyDefinition() != null) {
-                collectFromStoredDefinition(table, selection.sql(), parentContext);
+                collectFromStoredDefinition(table, view.legacyDefinition(), parentContext);
                 return;
             }
             String currentCatalog = table.getCatalog().getName();
@@ -414,21 +415,22 @@ public class CollectRelation implements AnalysisRuleFactory {
      * Doris view binding converts and parses it under that view's saved session variables, whose SQL mode and
      * dialect decide what the text means, so it is read under them here too.
      */
-    private void collectFromStoredDefinition(PluginDrivenExternalTable table, String ddlSql,
+    private void collectFromStoredDefinition(PluginDrivenExternalTable table, ConnectorViewDefinition definition,
             CascadesContext parentContext) {
         ConnectContext ctx = parentContext.getConnectContext();
         LogicalPlan parsedViewPlan;
         try (AutoCloseSessionVariable autoClose = new AutoCloseSessionVariable(ctx,
                 parentContext.getStatementContext().getCollectedViewSessionVariables())) {
             parsedViewPlan = new NereidsParser().parseSingle(
-                    SqlDialectHelper.convertSqlByDialect(ddlSql, ctx.getSessionVariable()));
+                    SqlDialectHelper.convertSqlByDialect(definition.getSql(), ctx.getSessionVariable()));
         }
         if (parsedViewPlan instanceof UnboundResultSink) {
             parsedViewPlan = (LogicalPlan) ((UnboundResultSink<?>) parsedViewPlan).child();
         }
         StatementContext statement = parentContext.getStatementContext();
         NameSpaceContext previousNamespace = ctx.getNameSpaceContext();
-        Function<List<String>, List<String>> previousQualifier = statement.exchangeExternalViewQualifier(null);
+        Function<List<String>, List<String>> previousQualifier = statement.exchangeStoredViewQualifier(
+                table, definition);
         try {
             ctx.changeDefaultCatalog(table.getCatalog().getName());
             ctx.setDatabase(table.getDatabase().getFullName());

@@ -20,8 +20,7 @@ import org.apache.doris.regression.util.Http
 suite("non_nullable_mv_rewrite") {
     sql "SET enable_sql_cache = false"
     sql "SET enable_segment_limit_pushdown = true"
-    sql "SET ann_index_candidate_rows_threshold = 0"
-    sql "SET ann_index_candidate_rows_percent_threshold = 0"
+    sql "SET ann_index_max_distance_computations = 0"
     sql "DROP MATERIALIZED VIEW IF EXISTS non_nullable_mv"
     sql "DROP MATERIALIZED VIEW IF EXISTS non_nullable_part_mv"
     sql "DROP TABLE IF EXISTS non_nullable_base"
@@ -85,8 +84,9 @@ suite("non_nullable_mv_rewrite") {
     String queryId = sql("SELECT last_query_id()")[0][0].toString()
     boolean searchedIndex = false
     for (int attempt = 0; attempt < 30 && !searchedIndex; attempt++) {
-        String profile = Http.GET("http://${context.config.feHttpAddress}/api/profile/text/?query_id=${queryId}",
-                false, false, context.config.feHttpUser, context.config.feHttpPassword).toString()
+        String profile = Http.opsGet("http://${context.config.feHttpAddress}/api/profile/text/?query_id=${queryId}",
+                false, false,
+                context.config.feHttpUser, context.config.feHttpPassword).toString()
         def counters = profile =~ /AnnIndexTopNSearchCnt:\s*([0-9]+)/
         searchedIndex = counters.any { it[1].toLong() > 0 }
         if (!searchedIndex) {

@@ -60,7 +60,7 @@ suite("test_row_ttl_mow_no_resurrection", "nonConcurrent") {
                 "order_qt_full_${vertical}_${sourceColumn}"("SELECT k, v FROM row_ttl_mow_no_resurrection ORDER BY k")
                 if (!isCloudMode()) {
                     def metaUrl = sql_return_maparray("SHOW TABLETS FROM row_ttl_mow_no_resurrection")[0].MetaUrl
-                    def (code, out, err) = curl("GET", metaUrl)
+                    def (code, out, err) = opsGet(metaUrl)
                     assertEquals(0, code)
                     def physicalRows = parseJson(out.trim()).rs_metas.sum { it.num_rows as long }
                     "qt_physical_${vertical}_${sourceColumn}"("SELECT ${physicalRows} AS physical_rows")

@@ -84,4 +84,9 @@ public interface ConnectorPushdownOps {
     default boolean supportsCastPredicatePushdown(ConnectorSession session) {
         return true;
     }
+
+    /** Mixed catalogs resolve this against the plugin that owns the scan handle. */
+    default boolean supportsCastPredicatePushdown(ConnectorSession session, ConnectorTableHandle handle) {
+        return supportsCastPredicatePushdown(session);
+    }
 }

@@ -419,6 +419,36 @@ TEST_F(TestRle, TestSkip) {
     encoder.Flush();
 }
 
+TEST_F(TestRle, TestSkipStopsAtEof) {
+    // Eight zeros followed by eight ones.
+    const uint8_t data[] = {16, 0, 16, 1};
+    RleDecoder<bool> decoder(data, sizeof(data), 1);
+    EXPECT_EQ(0u, decoder.Skip(8));
+    EXPECT_EQ(8u, decoder.Skip(9));
+    EXPECT_EQ(0u, decoder.Skip(1));
+
+    // Empty buffer.
+    uint8_t dummy = 0;
+    RleDecoder<bool> empty(&dummy, 0, 1);
+    EXPECT_EQ(0u, empty.Skip(16));
+
+    // Truncated literal run declaring 16 bits with only 8 bits (5 ones) present.
+    const uint8_t truncated[] = {5, 0xB6};
+    RleDecoder<bool> literal(truncated, sizeof(truncated), 1);
+    EXPECT_EQ(5u, literal.Skip(9));
+    EXPECT_EQ(0u, literal.Skip(1));
+    bool val = true;
+    EXPECT_FALSE(literal.Get(&val));
+
+    // Truncated wide literal run (16-bit values, only 1 trailing byte) drains to EOF cleanly.
+    const uint8_t wide_truncated[] = {3, 2};
+    RleDecoder<uint16_t> wide_literal(wide_truncated, sizeof(wide_truncated), 16);
+    EXPECT_EQ(0u, wide_literal.Skip(1));
+    EXPECT_EQ(0u, wide_literal.Skip(1));
+    uint16_t wide_val = 1;
+    EXPECT_FALSE(wide_literal.Get(&wide_val));
+}
+
 // Helper to compare Put with run_length vs multiple Put(value) calls
 template <typename T>
 void ValidatePutRunLength(const std::vector<std::pair<T, size_t>>& runs, int bit_width) {
@@ -454,6 +484,43 @@ void ValidatePutRunLength(const std::vector<std::pair<T, size_t>>& runs, int bit
             EXPECT_EQ(value, decoded_val);
         }
     }
+}
+
+TEST_F(TestRle, SkipAndCountReportsPartialCounts) {
+    // Eight ones followed by a literal run declaring sixteen bits with just eight available.
+    const uint8_t bytes[] = {16, 1, 5, 0xB6};
+    RleDecoder<bool> decoder(bytes, sizeof(bytes), 1);
+    size_t count = 0;
+    ASSERT_TRUE(decoder.SkipAndCount(10, &count));
+    EXPECT_EQ(9U, count);
+    EXPECT_FALSE(decoder.SkipAndCount(7, &count));
+    EXPECT_EQ(4U, count);
+    EXPECT_EQ(0U, decoder.Skip(1));
+}
+
+TEST_F(TestRle, SkipValuesAcrossRuns) {
+    faststring buffer(1);
+    RleEncoder<uint8_t> encoder(&buffer, 1);
+    std::vector<uint8_t> values;
+    for (size_t index = 0; index < 512; ++index) {
+        const uint8_t value = index >= 104 && index < 240 ? 1 : index % 2;
+        values.push_back(value);
+        encoder.Put(value);
+    }
+    encoder.Flush();
+
+    RleDecoder<uint8_t> decoder(buffer.data(), encoder.len(), 1);
+    size_t cursor = 0;
+    for (size_t row : {0, 7, 8, 103, 105, 239, 240, 493, 511}) {
+        ASSERT_TRUE(decoder.SkipValues(row - cursor));
+        uint8_t value = 0;
+        ASSERT_TRUE(decoder.Get(&value));
+        EXPECT_EQ(values[row], value);
+        cursor = row + 1;
+    }
+    uint8_t value = 0;
+    EXPECT_FALSE(decoder.Get(&value));
+    EXPECT_FALSE(decoder.SkipValues(1));
 }
 
 // Test Put(value, run_length) with various patterns

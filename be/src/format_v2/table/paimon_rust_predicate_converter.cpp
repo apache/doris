@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <utility>
@@ -549,6 +550,13 @@ PaimonRustPredicateConverter::_convert_literal(const VExprSPtr& expr,
             value = field.get<TYPE_BIGINT>();
             break;
         default:
+            return std::nullopt;
+        }
+        // The C binding narrows int_val with an unchecked cast based on the slot tag.
+        // Keep out-of-range comparisons and IN lists in the Doris residual.
+        if ((slot_primitive == TYPE_TINYINT && !std::in_range<int8_t>(value)) ||
+            (slot_primitive == TYPE_SMALLINT && !std::in_range<int16_t>(value)) ||
+            (slot_primitive == TYPE_INT && !std::in_range<int32_t>(value))) {
             return std::nullopt;
         }
         datum.int_val = value;

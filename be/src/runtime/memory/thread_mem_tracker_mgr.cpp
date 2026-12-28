@@ -91,8 +91,16 @@ void ThreadMemTrackerMgr::attach_limiter_tracker(
     }
     CHECK(init());
     flush_untracked_mem();
-    _last_attach_snapshots_stack.push_back(
-            {_limiter_tracker_sptr, _wg_wptr, _reserved_mem, _consumer_tracker_stack});
+    auto& snapshot = _last_attach_snapshots_stack.emplace_back();
+    snapshot.limiter_tracker = _limiter_tracker_sptr;
+    snapshot.wg_wptr = _wg_wptr;
+    snapshot.reserved_mem = _reserved_mem;
+    // Move a non-empty outer stack aside without copying it. An empty one keeps its
+    // capacity, so repeated switches that push one consumer, such as each tablet write,
+    // reuse the buffer instead of allocating it again.
+    if (!_consumer_tracker_stack.empty()) {
+        snapshot.consumer_tracker_stack.swap(_consumer_tracker_stack);
+    }
     if (_reserved_mem != 0) {
         // _untracked_mem temporary store bytes that not synchronized to process reserved memory,
         // but bytes have been subtracted from thread _reserved_mem.
@@ -101,7 +109,6 @@ void ThreadMemTrackerMgr::attach_limiter_tracker(
         _reserved_mem = 0;
         _untracked_mem = 0;
     }
-    _consumer_tracker_stack.clear();
     _limiter_tracker_sptr = mem_tracker;
     _limiter_tracker = _limiter_tracker_sptr.get();
 }
@@ -136,11 +143,15 @@ void ThreadMemTrackerMgr::detach_limiter_tracker() {
                    << _last_attach_snapshots_stack.size() << ", query_id=" << std::hex
                    << doris::signal::query_id_hi << "-" << doris::signal::query_id_lo << std::dec;
     }
-    _limiter_tracker_sptr = _last_attach_snapshots_stack.back().limiter_tracker;
+    auto& snapshot = _last_attach_snapshots_stack.back();
+    _limiter_tracker_sptr = std::move(snapshot.limiter_tracker);
     _limiter_tracker = _limiter_tracker_sptr.get();
-    _wg_wptr = _last_attach_snapshots_stack.back().wg_wptr;
-    _reserved_mem = _last_attach_snapshots_stack.back().reserved_mem;
-    _consumer_tracker_stack = _last_attach_snapshots_stack.back().consumer_tracker_stack;
+    _wg_wptr = std::move(snapshot.wg_wptr);
+    _reserved_mem = snapshot.reserved_mem;
+    _consumer_tracker_stack.clear();
+    if (!snapshot.consumer_tracker_stack.empty()) {
+        _consumer_tracker_stack.swap(snapshot.consumer_tracker_stack);
+    }
     _last_attach_snapshots_stack.pop_back();
 }
 

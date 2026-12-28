@@ -20,12 +20,15 @@
 #include <gen_cpp/Types_types.h>
 
 #include <cstdint>
+#include <memory>
 
 #include "common/config.h"
 #include "io/cache/file_cache_common.h"
 #include "io/io_common.h"
 
 namespace doris::io {
+
+struct QueryFileCacheContext;
 
 // Kept apart from file_cache_common.h: the query id is held by value, which needs the generated
 // Types_types.h, and file_cache_common.h is included by most of the backend.
@@ -66,7 +69,9 @@ struct CacheContext {
     ReadStatistics* stats {nullptr};
     bool is_warmup {false};
     int64_t tablet_id {0};
-    RemoteScanCacheWriteLimiter* remote_scan_cache_write_limiter = nullptr;
+    std::shared_ptr<RemoteScanCacheWriteLimiter> remote_scan_cache_write_limiter {};
+    // Background writes retain the destination cache's policy after query unregistration.
+    std::shared_ptr<QueryFileCacheContext> query_file_cache_context {};
     bool admit_cache_write_by_remote_scan_limiter {false};
 };
 

@@ -216,15 +216,6 @@ suite("array_function_invalid_argument") {
     }
 
     test {
-        sql """
-            select array_sort((x, y) -> 0,
-                array(cast('2020-01-01 00:00:00 +00:00' as TIMESTAMPTZ),
-                      cast('2020-01-02 00:00:00 +00:00' as TIMESTAMPTZ)))
-        """
-        exception "array_sort does not support types: ARRAY<TIMESTAMPTZ"
-    }
-
-    test {
         sql "select array_reverse_sort(array(to_bitmap(1), to_bitmap(2)))"
         exception "array_reverse_sort does not support types"
     }

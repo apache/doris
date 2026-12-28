@@ -295,7 +295,8 @@ Status build_schema(const ::avro::NodePtr& input, const std::string& name, int32
     }
     column->name = lowercase(name);
     column->local_id = ordinal;
-    column->identifier = Field::create_field<TYPE_STRING>(column->name);
+    // Iceberg aliases match physical Avro names exactly, including their original case.
+    column->identifier = Field::create_field<TYPE_STRING>(iceberg_compatible ? name : column->name);
     if (node->type() == ::avro::AVRO_UNION) {
         ::avro::NodePtr value;
         for (size_t i = 0; i < node->leaves(); ++i) {
@@ -476,7 +477,7 @@ Status validate_materialized_schema(const ::avro::NodePtr& input) {
 
 const LocalColumnIndex* find_avro_child_projection(const LocalColumnIndex* projection,
                                                    int32_t local_id) {
-    if (projection == nullptr || projection->project_all_children || projection->children.empty()) {
+    if (projection == nullptr || projection->is_full() || projection->children.empty()) {
         return nullptr;
     }
     const auto found = std::ranges::find_if(
@@ -486,7 +487,7 @@ const LocalColumnIndex* find_avro_child_projection(const LocalColumnIndex* proje
 }
 
 void normalize_avro_map_projection(const ::avro::NodePtr& input, LocalColumnIndex* projection) {
-    if (projection->project_all_children || projection->children.empty()) {
+    if (projection->is_full() || projection->children.empty()) {
         return;
     }
     const auto source = resolved_node(input);
@@ -508,7 +509,7 @@ void normalize_avro_map_projection(const ::avro::NodePtr& input, LocalColumnInde
         if (key == projection->children.end()) {
             projection->children.insert(projection->children.begin(), LocalColumnIndex::local(0));
         } else {
-            key->project_all_children = true;
+            key->mode = ProjectionMode::FULL;
         }
     }
     if (logical_map) {
@@ -567,8 +568,7 @@ void clone_projected_children(const ::avro::NodePtr& source, const ::avro::NodeP
 ::avro::NodePtr clone_projected_schema(const ::avro::NodePtr& input, AvroProjectionContext* context,
                                        const LocalColumnIndex* projection, bool root) {
     const auto source = resolved_node(input);
-    if (!root && (projection == nullptr || projection->project_all_children ||
-                  (projection->children.empty() && !projection->read_null_only))) {
+    if (!root && is_full_projection(projection)) {
         projection = nullptr;
     }
     auto& copies = context->copies[source.get()];
@@ -755,8 +755,10 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
         if (legacy_calendar) {
             RETURN_IF_ERROR(rebase_hybrid_day(&day));
         }
-        day += 719528;
-        if (day < 0 || !date.get_date_from_daynr(day)) {
+        // Legacy rebasing already returns a Doris calendar offset. Standard Avro counts
+        // Gregorian days, including 0000-02-29 which has no Doris DATE representation.
+        day = legacy_calendar ? day + DAYNR_OF_UNIX_EPOCH : epoch_days_to_daynr(day);
+        if (day <= 0 || !date.get_date_from_daynr(day)) {
             return Status::InvalidArgument("Avro date is out of range");
         }
         column->insert(Field::create_field<TYPE_DATEV2>(date));
@@ -1140,8 +1142,7 @@ struct AvroReader::Impl {
         return Status::OK();
     }
 
-    bool hive_compatible = false;
-    bool iceberg_compatible = false;
+    SchemaInterpretation dialect = SchemaInterpretation::STANDARD;
     bool timestamp_tz;
     bool varbinary;
     AvroTemporalPolicy temporal;
@@ -1164,17 +1165,16 @@ AvroReader::AvroReader(std::shared_ptr<io::FileSystemProperties>& system_propert
                        std::unique_ptr<io::FileDescription>& file_description,
                        std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                        bool enable_mapping_timestamp_tz, bool enable_mapping_varbinary,
-                       std::optional<GlobalRowIdContext> global_rowid_context, bool hive_compatible,
-                       bool iceberg_compatible, std::optional<TFileEncryptionInfo> encryption,
+                       std::optional<GlobalRowIdContext> global_rowid_context,
+                       SchemaInterpretation dialect, std::optional<TFileEncryptionInfo> encryption,
                        ShardedKVCache* encrypted_file_cache)
         : FileReader(system_properties, file_description, std::move(io_ctx), profile),
           _impl(std::make_unique<Impl>()) {
     _impl->encryption = std::move(encryption);
     _impl->encrypted_file_cache = encrypted_file_cache;
-    _impl->hive_compatible = hive_compatible;
-    _impl->temporal.hive_compatible = hive_compatible;
-    _impl->iceberg_compatible = iceberg_compatible;
-    _impl->timestamp_tz = enable_mapping_timestamp_tz && !hive_compatible;
+    _impl->dialect = dialect;
+    _impl->temporal.hive_compatible = dialect == SchemaInterpretation::HIVE;
+    _impl->timestamp_tz = enable_mapping_timestamp_tz && dialect != SchemaInterpretation::HIVE;
     _impl->varbinary = enable_mapping_varbinary;
     _impl->global_rowid_context = global_rowid_context;
 }
@@ -1187,6 +1187,15 @@ Status AvroReader::init(RuntimeState* state) {
     _impl->state = state;
     _impl->memory_tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
     RETURN_IF_ERROR(FileReader::init(state));
+    // Chunked HTTP exposes its length only after the first bounded GET. OCF header
+    // validation needs that length before reading the magic, including for schema inference.
+    if (_system_properties->system_type == TFileType::FILE_HTTP &&
+        _tracing_file_reader->size() == 0) {
+        char first;
+        size_t bytes_read = 0;
+        RETURN_IF_ERROR(
+                _tracing_file_reader->read_at(0, Slice(&first, 1), &bytes_read, _io_ctx.get()));
+    }
     if (_impl->encryption.has_value()) {
         // OCF splits and row positions address plaintext; the physical descriptor retains ciphertext size.
         const auto status = AesGcmFileReader::create(_tracing_file_reader,
@@ -1216,10 +1225,11 @@ Status AvroReader::init(RuntimeState* state) {
         _impl->temporal.timezone = state->timezone_obj();
         _impl->max_block_bytes = state->preferred_block_size_bytes();
     }
-    if (_impl->iceberg_compatible) {
+    if (_impl->dialect == SchemaInterpretation::ICEBERG ||
+        _impl->dialect == SchemaInterpretation::PAIMON) {
         static std::once_flag register_map;
         std::call_once(register_map, [] {
-            // Only Iceberg reads interpret this extension; ordinary schema compilation removes it
+            // Iceberg and Paimon both use array-encoded maps; ordinary schema compilation removes it
             // before the process-wide registry can change the underlying Avro ARRAY type.
             ::avro::CustomLogicalTypeRegistry::instance().registerType(
                     "map", [](const std::string&) {
@@ -1235,9 +1245,8 @@ Status AvroReader::init(RuntimeState* state) {
                 [this](const ::avro::GenericDatum& datum, bool before) {
                     Impl::checkpoint_callback(_impl.get(), datum, before);
                 },
-                &Impl::reserve_workspace, _profile, _impl->iceberg_compatible,
-                _impl->hive_compatible);
-        if (_impl->hive_compatible) {
+                &Impl::reserve_workspace, _profile, _impl->dialect);
+        if (_impl->dialect == SchemaInterpretation::HIVE) {
             RETURN_IF_ERROR(init_hive_temporal_policy(*_impl->reader, *_system_properties,
                                                       &_impl->temporal));
         }
@@ -1257,7 +1266,8 @@ Status AvroReader::init(RuntimeState* state) {
         if (root->leaves() != 0) {
             ColumnDefinition record;
             RETURN_IF_ERROR(build_schema(root, "row", 0, _impl->timestamp_tz, _impl->varbinary,
-                                         _impl->iceberg_compatible, &ancestors, &record));
+                                         _impl->dialect == SchemaInterpretation::ICEBERG,
+                                         &ancestors, &record));
             _impl->schema = std::move(record.children);
         }
         _impl->reconcile_scratch();
@@ -1271,10 +1281,10 @@ Status AvroReader::init(RuntimeState* state) {
     }
 }
 
-Status AvroReader::validate_read_schema(const std::string& schema,
-                                        const std::string& projected_schema) const {
+Status AvroReader::validate_reader_schema(const std::string& reader_schema,
+                                          const std::string& projected_schema) const {
     try {
-        _impl->reader->validate_read_schema(schema, projected_schema);
+        _impl->reader->validate_read_schema(reader_schema, projected_schema);
         return Status::OK();
     } catch (const doris::Exception& e) {
         return e.to_status();
@@ -1297,8 +1307,7 @@ Status AvroReader::get_schema(std::vector<ColumnDefinition>* file_schema) const 
 
 std::unique_ptr<TableColumnMapper> AvroReader::create_column_mapper(
         TableColumnMapperOptions options) const {
-    // Avro reads eagerly, but its decoder can skip unselected nested values independently.
-    return std::make_unique<MaterializedColumnMapper>(options, false);
+    return std::make_unique<MaterializedColumnMapper>(options);
 }
 
 // Range ownership and initialization update the same absolute row-position state.

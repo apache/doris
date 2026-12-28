@@ -396,6 +396,26 @@ TEST_F(JsonbDocumentTest, last_offset_must_be_nonnegative) {
     }
 }
 
+TEST_F(JsonbDocumentTest, jsonb_path_clean_resets_wildcards) {
+    std::string wildcard = "$**.*";
+    std::string member = "$.qty";
+    JsonbPath path;
+    ASSERT_TRUE(path.seek(wildcard.data(), wildcard.size()));
+    EXPECT_EQ(path.get_leg_vector_size(), 1);
+    EXPECT_TRUE(path.is_wildcard());
+    EXPECT_TRUE(path.is_supper_wildcard());
+
+    path.clean();
+    EXPECT_EQ(path.get_leg_vector_size(), 0);
+    EXPECT_FALSE(path.is_wildcard());
+    EXPECT_FALSE(path.is_supper_wildcard());
+
+    ASSERT_TRUE(path.seek(member.data(), member.size()));
+    EXPECT_EQ(path.get_leg_vector_size(), 1);
+    EXPECT_FALSE(path.is_wildcard());
+    EXPECT_FALSE(path.is_supper_wildcard());
+}
+
 TEST_F(JsonbDocumentTest, jsonb_path_quoted_member_is_literal_key) {
     JsonbWriter writer;
     writer.writeStartObject();
@@ -444,6 +464,39 @@ TEST_F(JsonbDocumentTest, jsonb_path_quoted_member_is_literal_key) {
     for (std::string path_str : {"$.", "$.other.", "$..other"}) {
         JsonbPath path;
         EXPECT_FALSE(path.seek(path_str.data(), path_str.size())) << path_str;
+    }
+}
+
+TEST_F(JsonbDocumentTest, jsonb_path_quote_must_start_member_leg) {
+    // A double quote opens a quoted member only when it is the first character of the leg.
+    // In $.aaaa"b" the quote used to move leg_ptr past itself while leg_len kept the
+    // unquoted prefix's length, so the leg covered the closing quote and bytes past the end
+    // of the path string; JSON_INSERT/JSON_SET then copied those bytes into the result key.
+    for (std::string path_str : {"$.aaaa\"b\"", "$.aa\"b\"", "$.a\"b\""}) {
+        JsonbPath path;
+        EXPECT_FALSE(path.seek(path_str.data(), path_str.size())) << path_str;
+    }
+
+    // Quoted members that start the leg keep parsing, including escaped characters, and
+    // every accepted leg stays inside the path string.
+    struct Case {
+        std::string path;
+        std::string key;
+    };
+    const std::vector<Case> cases = {
+            {R"($."a b")", "a b"},
+            {R"($."a.b")", "a.b"},
+            {R"($."a\nb")", std::string("a\nb")},
+    };
+    for (const auto& c : cases) {
+        std::string path_str = c.path;
+        JsonbPath path;
+        ASSERT_TRUE(path.seek(path_str.data(), path_str.size())) << c.path;
+        ASSERT_EQ(path.get_leg_vector_size(), 1) << c.path;
+        const auto* leg = path.get_leg_from_leg_vector(0);
+        EXPECT_GE(leg->leg_ptr, path_str.data()) << c.path;
+        EXPECT_LE(leg->leg_ptr + leg->leg_len, path_str.data() + path_str.size()) << c.path;
+        EXPECT_EQ(std::string(leg->leg_ptr, leg->leg_len), c.key) << c.path;
     }
 }
 

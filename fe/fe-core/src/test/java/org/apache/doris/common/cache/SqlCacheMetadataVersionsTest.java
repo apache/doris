@@ -96,4 +96,16 @@ class SqlCacheMetadataVersionsTest {
         Assertions.assertFalse(constant.isCurrent());
         Assertions.assertTrue(versions.snapshot().isCurrent());
     }
+
+    @Test
+    void existingTableInvalidationPreservesLateBoundUnrelatedSnapshots() {
+        SqlCacheMetadataVersions.Snapshot boundTarget = snapshot(1L, table);
+        SqlCacheMetadataVersions.Snapshot lateControl = versions.snapshot();
+
+        versions.invalidateExistingTable(1L, table);
+
+        Assertions.assertFalse(boundTarget.isCurrent());
+        lateControl.addTable(2L, new FullTableName("catalog", "db", "control"));
+        Assertions.assertTrue(lateControl.isCurrent());
+    }
 }

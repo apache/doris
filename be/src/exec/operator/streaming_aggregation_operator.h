@@ -93,7 +93,7 @@ private:
     RuntimeProfile::Counter* _insert_keys_to_column_timer = nullptr;
 
     bool _should_expand_hash_table = true;
-    int64_t _cur_num_rows_returned = 0;
+    int64_t _bypassed_input_rows = 0;
     Arena _agg_arena_pool;
     AggregatedDataVariantsUPtr _agg_data = nullptr;
     std::vector<AggFnEvaluator*> _aggregate_evaluators;
@@ -208,7 +208,7 @@ public:
     StreamingAggOperatorX(ObjectPool* pool, int operator_id, const TPlanNode& tnode,
                           const DescriptorTbl& descs);
 #ifdef BE_TEST
-    StreamingAggOperatorX() : _is_first_phase {false} {}
+    explicit StreamingAggOperatorX(bool is_first_phase = false) : _is_first_phase(is_first_phase) {}
 #endif
 
     ~StreamingAggOperatorX() override = default;

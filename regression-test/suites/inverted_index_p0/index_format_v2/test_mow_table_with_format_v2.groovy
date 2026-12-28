@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.codehaus.groovy.runtime.IOGroovyMethods
 
 suite("test_mow_table_with_format_v2", "inverted_index_format_v2") {
     def tableName = "test_mow_table_with_format_v2"
@@ -44,17 +43,7 @@ suite("test_mow_table_with_format_v2", "inverted_index_format_v2") {
         int segment_count = 0
         String tablet_id = tablet.TabletId
 
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        String command = "curl -X GET " + tablet.CompactionStatus
-        if (enableTls) {
-            command = command.replace("http://", "https://") + " --cert " + context.config.otherConfigs.get("trustCert") + " --cacert " + context.config.otherConfigs.get("trustCACert") + " --key " + context.config.otherConfigs.get("trustCAKey")
-        }
-        logger.info("command: ${command}")
-        // wait for cleaning stale_rowsets
-        def process = command.execute()
-        def code = process.waitFor()
-        def err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())));
-        def out = process.getText()
+        def (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())
@@ -75,26 +64,8 @@ suite("test_mow_table_with_format_v2", "inverted_index_format_v2") {
         getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort);
         backend_id = backendId_to_backendIP.keySet()[0]
 
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        def cmd = [
-            "curl", "-X", "GET",
-            "${protocol}://${backendId_to_backendIP.get(backend_id)}:${backendId_to_backendHttpPort.get(backend_id)}/api/show_config"
-        ]
-
-        if (enableTls) {
-            cmd << "--cert" << context.config.otherConfigs.get("trustCert")
-            cmd << "--key" << context.config.otherConfigs.get("trustCAKey")
-            cmd << "--cacert" << context.config.otherConfigs.get("trustCACert")
-        }
-
-        logger.info("Executing command: ${cmd.join(' ')}")
-
-        def process = cmd.execute()
-        def output = new StringBuffer()
-        def errorOutput = new StringBuffer()
-        process.waitForProcessOutput(output, errorOutput)
-        int exitCode = process.exitValue()
+        def (exitCode, output, errorOutput) = show_be_config(
+                backendId_to_backendIP.get(backend_id), backendId_to_backendHttpPort.get(backend_id))
         logger.info("Show config: code=" + exitCode + ", out=" + output + ", err=" + errorOutput)
         assertEquals(exitCode, 0)
         def configList = parseJson(output.toString().trim())

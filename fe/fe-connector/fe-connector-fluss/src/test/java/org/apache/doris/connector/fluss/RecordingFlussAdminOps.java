@@ -182,17 +182,7 @@ class RecordingFlussAdminOps implements FlussAdminOps {
     }
 
     @Override
-    public Map<Integer, Long> listOffsets(TablePath tablePath, Collection<Integer> buckets, OffsetSpec offsetSpec) {
-        return recordedOffsets(tablePath, null, buckets, offsetSpec);
-    }
-
-    @Override
-    public Map<Integer, Long> listOffsets(TablePath tablePath, String partitionName,
-            Collection<Integer> buckets, OffsetSpec offsetSpec) {
-        return recordedOffsets(tablePath, partitionName, buckets, offsetSpec);
-    }
-
-    private Map<Integer, Long> recordedOffsets(TablePath tablePath, String partitionName,
+    public Map<Integer, Long> listOffsets(TablePath tablePath, long tableId, String partitionName,
             Collection<Integer> buckets, OffsetSpec offsetSpec) {
         calls.add("listOffsets(" + tablePath + (partitionName == null ? "" : ", " + partitionName)
                 + ", " + buckets + ", " + offsetSpec.getClass().getSimpleName() + ")");

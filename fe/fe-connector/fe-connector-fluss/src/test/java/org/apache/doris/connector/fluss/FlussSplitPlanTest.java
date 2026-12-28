@@ -17,10 +17,10 @@
 
 package org.apache.doris.connector.fluss;
 
-import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
@@ -2610,14 +2610,14 @@ public class FlussSplitPlanTest {
      * The lake sibling this catalog would build. Fails loud when a test that registered no lake table
      * reaches it: a fluss-only plan that quietly consulted the lake still passes every other assertion.
      */
-    private Connector lakeSibling(Map<String, String> siblingProperties) {
+    private SiblingConnector lakeSibling(Map<String, String> siblingProperties) {
         if (!siblingExpected) {
             throw new AssertionError("no lake sibling is expected in this test");
         }
         if (sibling == null) {
             sibling = new RecordingLakeSibling(siblingProperties);
         }
-        return sibling;
+        return new SiblingConnector("paimon", sibling);
     }
 
     /** The sibling, built now so a test can set what it answers before planning asks. */
