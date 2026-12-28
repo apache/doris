@@ -28,6 +28,7 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.MoreExecutors;
+import io.airlift.configuration.ConfigurationUtils;
 import io.airlift.node.NodeInfo;
 import io.opentelemetry.api.OpenTelemetry;
 import io.trino.Session;
@@ -89,6 +90,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.Properties;
 import java.util.Set;
 import java.util.stream.Collectors;
 
@@ -106,6 +108,7 @@ public class TrinoConnectorExternalCatalog extends ExternalCatalog {
     private ConnectorName connectorName;
     private Session trinoSession;
     private ImmutableMap<String, String> trinoProperties;
+    private Map<String, String> hivePartitionOptions = ImmutableMap.of();
 
     public TrinoConnectorExternalCatalog(long catalogId, String name, String resource,
             Map<String, String> props, String comment) {
@@ -137,6 +140,10 @@ public class TrinoConnectorExternalCatalog extends ExternalCatalog {
                                 kv1 -> kv1.getValue())));
 
         ConnectorServicesProvider connectorServicesProvider = createConnectorServicesProvider();
+        if ("hive".equals(trinoProperties.get("connector.name"))) {
+            hivePartitionOptions = resolveHivePartitionOptions(
+                    trinoProperties, System.getProperties(), System.getenv());
+        }
 
         this.connector = connectorServicesProvider.getConnectorServices(trinoCatalogHandle).getConnector();
         SessionPropertyManager sessionPropertyManager = createTrinoSessionPropertyManager(connectorServicesProvider);
@@ -301,6 +308,28 @@ public class TrinoConnectorExternalCatalog extends ExternalCatalog {
                                     Optional.empty(), Optional.empty()));
         }
         return Optional.empty();
+    }
+
+    // Airlift Bootstrap overlays system properties before expanding environment variables.
+    // Snapshot only the settings used by FE pruning. Leave the original BE options unchanged.
+    static Map<String, String> resolveHivePartitionOptions(Map<String, String> catalog, Properties system,
+            Map<String, String> environment) {
+        Map<String, String> options = new HashMap<>();
+        for (String key : ImmutableList.of("hive.metastore", "hive.partition-projection-enabled",
+                "hive.metastore.glue.assume-canonical-partition-keys")) {
+            String value = system.getProperty(key, catalog.get(key));
+            if (value != null) {
+                options.put(key, value);
+            }
+        }
+        return ImmutableMap.copyOf(ConfigurationUtils.replaceEnvironmentVariables(options, environment,
+                (key, error) -> {
+                    throw new IllegalArgumentException(error);
+                }));
+    }
+
+    public Map<String, String> getHivePartitionOptions() {
+        return hivePartitionOptions;
     }
 
     // BE need create_time key
