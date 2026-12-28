@@ -99,6 +99,21 @@ suite("test_deltalake_optimize", "p0,external,deltalake,external_docker") {
         // Row IDs assigned at initial INSERT versions (1..5) remain distinct and strictly below compacted file baseRowId.
         def distinctIds = rowTrackingRows.collect { it[1] as long }.toSet()
         assertEquals(5, distinctIds.size())
+
+        sql "drop table if exists opt_rowid"
+        String target = "delta.`${support.warehouse}/m6_optimize/opt_rowid`"
+        reference("create table ${target} (id int, `__DORIS_GLOBAL_ROWID_COL__source` string) using delta")
+        reference("insert into ${target} values (1, 'west')")
+        reference("insert into ${target} values (2, 'east')")
+        sql "refresh catalog delta_optimize"
+        def before = reference("select * from ${target} order by id")
+        def version = sql('select max(version) from `opt_rowid$history`')
+        test {
+            sql "alter table opt_rowid execute optimize()"
+            exception "conflicts with the Doris global row ID"
+        }
+        assertEquals(version, sql('select max(version) from `opt_rowid$history`'))
+        assertEquals(before, reference("select * from ${target} order by id"))
     }
 
     // Two UTC instants have the same 01:30 wall time when Los Angeles leaves daylight saving time.

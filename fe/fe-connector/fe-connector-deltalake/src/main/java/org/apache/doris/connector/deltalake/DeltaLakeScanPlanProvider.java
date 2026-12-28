@@ -617,7 +617,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
                     // Sources only read projected fields. Keep their full nested schemas and physical names.
                     // The target is checked in full by validateDelete because CoW can rewrite every column.
                     var projected = new HashSet<>(columns);
-                    DeltaKernelCompat.validateDeleteReadSchema(new StructType(snapshot.getSchema().fields().stream()
+                    DeltaKernelCompat.validateGlobalRowIdNames(new StructType(snapshot.getSchema().fields().stream()
                             .filter(field -> projected.contains(new NamedColumnHandle(field.getName())))
                             .toList()));
                 }

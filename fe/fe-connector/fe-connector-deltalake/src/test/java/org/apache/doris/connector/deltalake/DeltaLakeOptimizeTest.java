@@ -34,8 +34,10 @@ import io.delta.kernel.Snapshot;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.internal.deletionvectors.Base85Codec;
 import io.delta.kernel.transaction.DataLayoutSpec;
+import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.StringType;
+import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
@@ -331,6 +333,25 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         var groups = ops.planRewrite(session, h2, "optimize", Map.of(), null, List.of());
         Assertions.assertEquals(1, groups.size());
         Assertions.assertEquals(3, groups.get(0).getDataFilePaths().size());
+    }
+
+    @Test
+    void rejectsGlobalRowIdPhysicalNameBeforePlanningRewriteGroups() throws Exception {
+        table = warehouse.resolve("db/t");
+        location = table.toUri().toString();
+        var physical = FieldMetadata.builder().putLong("delta.columnMapping.id", 1)
+                .putString("delta.columnMapping.physicalName", "__DORIS_GLOBAL_ROWID_COL__old").build();
+        var schema = new StructType().add(new StructField("renamed", StringType.STRING, true, physical));
+        DeltaLakeTestTables.commit(table, 0, "mapped-id", schema, List.of(),
+                Map.of("minReaderVersion", 2, "minWriterVersion", 5),
+                Map.of("delta.columnMapping.mode", "name", "delta.columnMapping.maxColumnId", "1"), null, null);
+        var handle = new DeltaLakeTableHandle("db", "t", latest());
+        var session = newSession("aa-bb");
+        var failure = Assertions.assertThrows(DorisConnectorException.class,
+                () -> newOps().planRewrite(session, handle, "optimize", Map.of(), null, List.of()));
+        Assertions.assertTrue(failure.getMessage().contains("renamed"), failure::getMessage);
+        Assertions.assertTrue(failure.getMessage().contains("Doris global row ID"), failure::getMessage);
+        Assertions.assertTrue(DeltaOptimizePlanner.consumeStashedPlan(session).isEmpty());
     }
 
     @Test

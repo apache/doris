@@ -268,6 +268,7 @@ final class DeltaOptimizePlanner {
             DeltaLakeProcedureOps.checkMaintenance("optimize", properties, table.reference().managed,
                     DeltaKernelCompat.tableFeatures(pinned).contains("catalogManaged"));
             DeltaKernelCompat.validateAppend(pinned, properties.getCatalogType());
+            DeltaKernelCompat.validateGlobalRowIdNames(pinned.getSchema());
 
             if (!request.zorderColumns().isEmpty()) {
                 throw new DorisConnectorException("Delta OPTIMIZE zorder_by is not implemented yet");

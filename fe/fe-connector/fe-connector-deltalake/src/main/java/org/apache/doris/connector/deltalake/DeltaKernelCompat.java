@@ -588,21 +588,21 @@ final class DeltaKernelCompat {
                     snapshot.getMetadata(), snapshot.getPath());
             MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(snapshot.getMetadata());
         }
-        validateDeleteReadSchema(snapshot.getSchema());
+        validateGlobalRowIdNames(snapshot.getSchema());
         if (snapshot.getSchema().fieldNames().stream().anyMatch(DeltaLakeDeleteScan.ROW_ID::equalsIgnoreCase)) {
             throw new DorisConnectorException("Delta " + operation + " row locator conflicts with an existing column: "
                     + DeltaLakeDeleteScan.ROW_ID);
         }
     }
 
-    static void validateDeleteReadSchema(StructType schema) {
+    static void validateGlobalRowIdNames(StructType schema) {
         // PluginDrivenScanNode recognizes the logical prefix, and TableColumnMapper checks physical
-        // names before field IDs. A collision can change a source predicate or corrupt a CoW survivor.
+        // names before field IDs. A collision can change a predicate or replace data during a rewrite.
         for (var element : new SchemaIterable(schema)) {
             StructField field = element.getField();
             if (field.getName().startsWith(GLOBAL_ROW_ID_PREFIX)
                     || ColumnMapping.getPhysicalName(field).startsWith(GLOBAL_ROW_ID_PREFIX)) {
-                throw new DorisConnectorException("Delta DELETE column " + element.getNamePath()
+                throw new DorisConnectorException("Delta column " + element.getNamePath()
                         + " conflicts with the Doris global row ID");
             }
         }
