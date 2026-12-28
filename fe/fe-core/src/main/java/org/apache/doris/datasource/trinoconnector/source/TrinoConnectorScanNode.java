@@ -86,6 +86,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -146,12 +147,13 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
             // the SPI getTableMetadata also parses unrelated SerDe properties and can fail on them.
             ConnectorTableHandle table = source.getTrinoConnectorTableHandle();
             List<?> keys = (List<?>) table.getClass().getMethod("getPartitionColumns").invoke(table);
-            Map<String, String> options = source.getCatalog().getTrinoConnectorPropertiesWithCreateTime();
+            Map<String, String> options = source.getCatalog().getHivePartitionOptions();
             Map<?, ?> projection = partitionProjection(table, options);
             boolean glue = projection.isEmpty() && "glue".equalsIgnoreCase(options.get("hive.metastore"));
             boolean canonical = Boolean.parseBoolean(
                     options.get("hive.metastore.glue.assume-canonical-partition-keys"));
-            return converter.hivePartitionConstraint(conjuncts, keys, projection, glue, canonical);
+            return converter.hivePartitionConstraint(conjuncts, keys, projection, glue, canonical,
+                    Locale.getDefault(Locale.Category.FORMAT));
         } catch (ReflectiveOperationException | RuntimeException e) {
             LOG.warn("Failed to recover Hive partition pruning for a local Trino filter", e);
             return Constraint.alwaysTrue();
