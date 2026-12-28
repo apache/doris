@@ -701,22 +701,31 @@ public class ExportJob implements Writable {
         return curTime - completion >= retentionMs;
     }
 
-    public synchronized boolean backfillFinishTime(long confirmedTimeMs, EditLog editLog) {
-        if ((state != ExportJobState.CANCELLED && state != ExportJobState.FINISHED)
-                || finishTimeMs > 0) {
-            return false;
+    public boolean backfillFinishTime(long confirmedTimeMs, EditLog editLog) {
+        synchronized (this) {
+            if ((state != ExportJobState.CANCELLED && state != ExportJobState.FINISHED)
+                    || finishTimeMs > 0 || pendingFinishTimeMs > 0) {
+                return false;
+            }
+            pendingFinishTimeMs = confirmedTimeMs;
         }
-        logFinishTime(editLog, confirmedTimeMs);
+        commitFinishTime(editLog, confirmedTimeMs);
         return true;
     }
 
     private void logFinishTime(EditLog editLog, long completion) {
         pendingFinishTimeMs = completion;
+        commitFinishTime(editLog, completion);
+    }
+
+    private void commitFinishTime(EditLog editLog, long completion) {
         try {
             editLog.logExportUpdateState(this, state);
             finishTimeMs = completion;
         } finally {
-            pendingFinishTimeMs = 0;
+            synchronized (this) {
+                pendingFinishTimeMs = 0;
+            }
         }
     }
 

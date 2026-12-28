@@ -2515,6 +2515,7 @@ public class Env {
                 exportMgr.unprotectAddJob(job);
             }
         }
+        exportMgr.removeOldExportJobs();
         LOG.info("finished replay exportJob from image");
         return newChecksum;
     }

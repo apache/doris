@@ -687,6 +687,29 @@ public class ExportHistoryPersistenceTest {
     }
 
     @Test
+    public void testImageRestoreAppliesCountLimitToNewlyEligibleJobs() throws Exception {
+        int oldTtl = Config.history_job_keep_max_second;
+        int oldMax = Config.max_export_history_job_num;
+        try {
+            Config.history_job_keep_max_second = 3600;
+            Config.max_export_history_job_num = 0;
+            long now = System.currentTimeMillis();
+            ExportJob older = job(51, "formerly-young", ExportJobState.FINISHED, now - 360_000);
+            ExportJob young = job(52, "still-young", ExportJobState.FINISHED, now - 60_000);
+            Assertions.assertFalse(older.isRemovableAt(now - 120_000, 0));
+            Env env = restore(image(Arrays.asList(metadata(older, true), metadata(young, true))), 0);
+
+            Assertions.assertNull(env.getExportMgr().getJob(51));
+            Assertions.assertNotNull(env.getExportMgr().getJob(52));
+            admit(env, job(53, "formerly-young", ExportJobState.PENDING, -1));
+            assertLabel(env, "formerly-young", 53);
+        } finally {
+            Config.history_job_keep_max_second = oldTtl;
+            Config.max_export_history_job_num = oldMax;
+        }
+    }
+
+    @Test
     public void testUncommittedBackfillStaysOutOfImageAndRetention() throws Exception {
         Env source = new Env(false);
         ExportMgr mgr = source.getExportMgr();
@@ -708,6 +731,7 @@ public class ExportHistoryPersistenceTest {
         ExecutorService executor = Executors.newFixedThreadPool(2);
         Future<?> backfill = null;
         Future<Image> snapshot = null;
+        Future<Boolean> duplicate = null;
         Throwable failure = null;
         try {
             backfill = executor.submit(() -> mgr.backfillMissingFinishTimes(env, env, false, NOW));
@@ -716,6 +740,8 @@ public class ExportHistoryPersistenceTest {
             Image saved = snapshot.get(10, TimeUnit.SECONDS);
             Assertions.assertEquals(-1, imageRows(saved).get(0).get("finishTimeMs").getAsLong());
             Assertions.assertFalse(missing.isRemovableAt(NOW + 300_000, 0));
+            duplicate = executor.submit(() -> missing.backfillFinishTime(NOW + 1, editLog));
+            Assertions.assertFalse(duplicate.get(10, TimeUnit.SECONDS));
 
             journalDone.countDown();
             backfill.get(10, TimeUnit.SECONDS);
@@ -724,7 +750,7 @@ public class ExportHistoryPersistenceTest {
             failure = t;
         } finally {
             ExportHistoryRetentionTest.ConcurrentTestCleanup.finish(
-                    journalDone, executor, failure, backfill, snapshot);
+                    journalDone, executor, failure, backfill, snapshot, duplicate);
         }
 
         ExportMgr failingMgr = new ExportMgr();
