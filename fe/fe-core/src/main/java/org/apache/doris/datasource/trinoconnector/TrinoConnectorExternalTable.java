@@ -246,6 +246,12 @@ public class TrinoConnectorExternalTable extends ExternalTable {
         return Math.min(precision, 6);
     }
 
+    public TrinoSchemaCacheValue getSchemaForScan() {
+        makeSureInitialized();
+        return (TrinoSchemaCacheValue) getSchemaCacheValue().orElseThrow(
+                () -> new IllegalStateException("Missing Trino schema for " + getName()));
+    }
+
     public ConnectorTableHandle getConnectorTableHandle() {
         makeSureInitialized();
         Optional<SchemaCacheValue> schemaCacheValue = getSchemaCacheValue();

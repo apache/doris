@@ -124,7 +124,7 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         }
         TupleDomain<ColumnHandle> summary = TupleDomain.all();
         TrinoConnectorPredicateConverter converter = new TrinoConnectorPredicateConverter(
-                source.getTargetTable().getColumnHandleMap(), source.getTargetTable().getColumnMetadataMap());
+                source.getSchema().getColumnHandleMap(), source.getSchema().getColumnMetadataMap());
         try {
             for (Expr conjunct : conjuncts) {
                 summary = summary.intersect(converter.convertExprToTrinoTupleDomain(conjunct));
@@ -235,8 +235,8 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         }
 
         // push down projection
-        Map<String, ColumnHandle> columnHandleMap = source.getTargetTable().getColumnHandleMap();
-        Map<String, ColumnMetadata> columnMetadataMap = source.getTargetTable().getColumnMetadataMap();
+        Map<String, ColumnHandle> columnHandleMap = source.getSchema().getColumnHandleMap();
+        Map<String, ColumnMetadata> columnMetadataMap = source.getSchema().getColumnMetadataMap();
         Map<String, ColumnHandle> assignments = Maps.newLinkedHashMap();
         List<ConnectorExpression> projections = Lists.newArrayList();
         for (SlotDescriptor slotDescriptor : desc.getSlots()) {
@@ -304,8 +304,8 @@ public class TrinoConnectorScanNode extends FileQueryScanNode {
         fileDesc.setTrinoConnectorTableHandle(encodeObjectToString(
                 source.getTrinoConnectorTableHandle(), objectMapperProvider));
 
-        Map<String, ColumnHandle> columnHandleMap = source.getTargetTable().getColumnHandleMap();
-        Map<String, ColumnMetadata> columnMetadataMap = source.getTargetTable().getColumnMetadataMap();
+        Map<String, ColumnHandle> columnHandleMap = source.getSchema().getColumnHandleMap();
+        Map<String, ColumnMetadata> columnMetadataMap = source.getSchema().getColumnMetadataMap();
         List<ColumnHandle> columnHandles = new ArrayList<>();
         List<ColumnMetadata> columnMetadataList = new ArrayList<>();
         for (SlotDescriptor slotDescriptor : source.getDesc().getSlots()) {
