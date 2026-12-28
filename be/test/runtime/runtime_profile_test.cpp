@@ -21,6 +21,7 @@
 
 #include <barrier>
 #include <cstdlib>
+#include <set>
 #include <sstream>
 #include <thread>
 #include <vector>
@@ -52,6 +53,125 @@ TEST(RuntimeProfileTest, CpuTimeCounterNamesAreMarked) {
     EXPECT_NE(profile_text.find("- ScannerCpuTime:"), std::string::npos);
     EXPECT_EQ(profile_text.find("- TaskCpuTime (Cpu Time):"), std::string::npos);
     EXPECT_EQ(profile_text.find("- ScannerCpuTime (Cpu Time):"), std::string::npos);
+}
+
+TEST(RuntimeProfileTest, RootHierarchySurvivesMergeAndLateRegistration) {
+    RuntimeProfile source("source");
+    RuntimeProfile target("target");
+    source.add_counter("leaf", TUnit::UNIT)->update(2);
+    source.add_counter("unique", TUnit::BYTES)->update(11);
+    target.add_counter("parent", TUnit::UNIT);
+    target.add_counter("leaf", TUnit::UNIT, "parent")->update(3);
+    target.merge(&source);
+    EXPECT_EQ(5, target.get_counter("leaf")->value());
+    ASSERT_NE(target.get_counter("unique"), nullptr);
+    EXPECT_EQ(11, target.get_counter("unique")->value());
+    EXPECT_NE(source.get_counter("unique"), target.get_counter("unique"));
+    EXPECT_NE(target.pretty_print().find("parent"), std::string::npos);
+    auto* later = target.add_counter("late", TUnit::UNIT);
+    EXPECT_EQ(later, target.add_counter("late", TUnit::UNIT, "parent"));
+    auto shared = target.add_shared_counter("shared", TUnit::UNIT);
+    shared->update(7);
+    PRuntimeProfileTree proto;
+    target.to_proto(&proto, 3);
+    auto copy = RuntimeProfile::from_proto(proto);
+    ASSERT_NE(copy->get_counter("late"), nullptr);
+    ASSERT_NE(copy->get_counter("shared"), nullptr);
+    EXPECT_EQ(7, copy->get_counter("shared")->value());
+    target.add_counter("last", TUnit::BYTES);
+    TRuntimeProfileTree thrift;
+    target.to_thrift(&thrift, 3);
+    const auto& tree = thrift.nodes.at(0).child_counters_map;
+    const auto& roots = tree.at(RuntimeProfile::ROOT_COUNTER);
+    EXPECT_TRUE(roots.contains("unique"));
+    EXPECT_TRUE(roots.contains("parent"));
+    EXPECT_TRUE(roots.contains("leaf"));
+    EXPECT_TRUE(roots.contains("late"));
+    EXPECT_TRUE(roots.contains("last"));
+    EXPECT_FALSE(roots.contains("TotalTime"));
+    EXPECT_TRUE(tree.at("parent").contains("leaf"));
+    EXPECT_FALSE(tree.at("parent").contains("late"));
+}
+
+TEST(RuntimeProfileTest, ConcurrentRootRegistrationAndSnapshot) {
+    RuntimeProfile profile("registration");
+    constexpr int kCount = 128;
+    auto register_counters = [&](int begin, int end) {
+        for (int i = begin; i < end; ++i) {
+            profile.add_counter(std::to_string(i), TUnit::UNIT)->update(1);
+        }
+    };
+    register_counters(0, kCount / 2);
+    TRuntimeProfileTree midpoint;
+    profile.to_thrift(&midpoint, 3);
+
+    std::thread writer(register_counters, kCount / 2, kCount);
+    TRuntimeProfileTree tree;
+    for (int i = 0; i < 16; ++i) {
+        profile.to_thrift(&tree, 3);
+    }
+    writer.join();
+
+    const auto& node = midpoint.nodes.at(0);
+    std::set<std::string> names;
+    for (const auto& counter : node.counters) {
+        names.insert(counter.name);
+    }
+    const auto& roots = node.child_counters_map.at(RuntimeProfile::ROOT_COUNTER);
+    for (int i = 0; i < kCount / 2; ++i) {
+        const auto name = std::to_string(i);
+        EXPECT_TRUE(names.contains(name)) << name;
+        EXPECT_TRUE(roots.contains(name)) << name;
+    }
+    profile.to_thrift(&tree, 3);
+    EXPECT_EQ(kCount, tree.nodes.at(0).child_counters_map.at(RuntimeProfile::ROOT_COUNTER).size());
+}
+
+TEST(RuntimeProfileTest, RepeatedCounterRegistrationPreservesIdentityAndHierarchy) {
+    RuntimeProfile profile("profile");
+    profile.add_counter("parent", TUnit::UNIT, RuntimeProfile::ROOT_COUNTER, 1);
+    profile.add_counter("other", TUnit::UNIT, RuntimeProfile::ROOT_COUNTER, 1);
+    auto* counter = profile.add_counter("child", TUnit::BYTES, "parent", 1);
+    ASSERT_NE(counter, nullptr);
+    counter->set(int64_t {9});
+    EXPECT_EQ(counter, profile.add_counter("child", TUnit::BYTES, "parent", 1));
+    EXPECT_EQ(counter, profile.add_counter("child", TUnit::BYTES, "other", 1));
+
+    EXPECT_EQ(TUnit::BYTES, counter->type());
+    EXPECT_EQ(1, counter->to_thrift("child").level);
+    TRuntimeProfileTree thrift;
+    profile.to_thrift(&thrift, 3);
+    ASSERT_EQ(1, thrift.nodes.size());
+    const auto& hierarchy = thrift.nodes.front().child_counters_map;
+    EXPECT_EQ((std::set<std::string> {"child"}), hierarchy.at("parent"));
+    EXPECT_TRUE(!hierarchy.contains("other") || !hierarchy.at("other").contains("child"));
+    auto restored = RuntimeProfile::from_thrift(thrift);
+    ASSERT_NE(restored->get_counter("child"), nullptr);
+    EXPECT_EQ(9, restored->get_counter("child")->value());
+}
+
+TEST(RuntimeProfileTest, ConcurrentRegistrationUpdatesOneCounter) {
+    RuntimeProfile profile("profile");
+    auto* counter = profile.add_counter("child", TUnit::BYTES);
+    constexpr int threads_count = 8;
+    std::vector<RuntimeProfile::Counter*> observed(threads_count);
+    std::vector<std::thread> threads;
+    for (int i = 0; i < threads_count; ++i) {
+        threads.emplace_back([&, i] {
+            for (int n = 0; n < 64; ++n) {
+                observed[i] = profile.add_counter("child", TUnit::BYTES);
+                observed[i]->update(1);
+            }
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+    for (auto* ptr : observed) {
+        EXPECT_EQ(counter, ptr);
+    }
+    EXPECT_EQ(counter, profile.get_counter("child"));
+    EXPECT_EQ(threads_count * 64, counter->value());
 }
 
 TEST(RuntimeProfileTest, Basic) {

@@ -95,6 +95,7 @@ void RuntimeProfile::merge(const RuntimeProfile* other) {
         CounterMap::const_iterator src_iter;
         std::lock_guard<std::mutex> l(_counter_map_lock);
         std::lock_guard<std::mutex> m(other->_counter_map_lock);
+        const auto& source_children = other->_child_counters_locked();
 
         for (src_iter = other->_counter_map.begin(); src_iter != other->_counter_map.end();
              ++src_iter) {
@@ -115,12 +116,8 @@ void RuntimeProfile::merge(const RuntimeProfile* other) {
             }
         }
 
-        ChildCounterMap::const_iterator child_counter_src_itr;
-
-        for (child_counter_src_itr = other->_child_counter_map.begin();
-             child_counter_src_itr != other->_child_counter_map.end(); ++child_counter_src_itr) {
-            _child_counter_map[child_counter_src_itr->first].insert(
-                    child_counter_src_itr->second.begin(), child_counter_src_itr->second.end());
+        for (const auto& [parent, children] : source_children) {
+            _child_counter_map[parent].insert(children.begin(), children.end());
         }
     }
 
@@ -506,8 +503,9 @@ RuntimeProfile::Counter* RuntimeProfile::add_counter(const std::string& name, TU
                                                      int64_t level) {
     std::lock_guard<std::mutex> l(_counter_map_lock);
 
-    if (_counter_map.find(name) != _counter_map.end()) {
-        return _counter_map[name];
+    auto it = _counter_map.lower_bound(name);
+    if (it != _counter_map.end() && it->first == name) {
+        return it->second;
     }
 
     // Parent counter must already exist.
@@ -515,9 +513,31 @@ RuntimeProfile::Counter* RuntimeProfile::add_counter(const std::string& name, TU
            _counter_map.find(parent_counter_name) != _counter_map.end());
 
     Counter* counter = _pool->add(new Counter(type, 0, level));
-    _counter_map[name] = counter;
-    _child_counter_map[parent_counter_name].insert(name);
+    _counter_map.emplace_hint(it, name, counter);
+    if (parent_counter_name == ROOT_COUNTER) {
+        counter->_pending_root = true;
+        _has_pending_roots = true;
+    } else {
+        _child_counter_map[parent_counter_name].insert(name);
+    }
     return counter;
+}
+
+// Ordinary top-level counters need no second tree entry until the hierarchy is read.
+// The counter map already supplies names in sorted order.
+const RuntimeProfile::ChildCounterMap& RuntimeProfile::_child_counters_locked() const {
+    if (!_has_pending_roots) {
+        return _child_counter_map;
+    }
+    for (const auto& [name, counter] : _counter_map) {
+        if (counter->_pending_root) {
+            auto& roots = _child_counter_map[ROOT_COUNTER];
+            roots.emplace_hint(roots.end(), name);
+            counter->_pending_root = false;
+        }
+    }
+    _has_pending_roots = false;
+    return _child_counter_map;
 }
 
 std::shared_ptr<RuntimeProfile::Counter> RuntimeProfile::add_shared_counter(
@@ -660,7 +680,7 @@ void RuntimeProfile::pretty_print(std::ostream* s, const std::string& prefix,
     {
         std::lock_guard<std::mutex> l(_counter_map_lock);
         counter_map = _counter_map;
-        child_counter_map = _child_counter_map;
+        child_counter_map = _child_counters_locked();
     }
 
     std::map<std::string, Counter*>::const_iterator total_time = counter_map.find("TotalTime");
@@ -751,7 +771,7 @@ void RuntimeProfile::to_thrift(std::vector<TRuntimeProfileNode>* nodes, int64_t 
     {
         std::lock_guard<std::mutex> l(_counter_map_lock);
         RuntimeProfileCounterTreeNode conter_tree = RuntimeProfileCounterTreeNode::from_map(
-                _counter_map, _child_counter_map, ROOT_COUNTER);
+                _counter_map, _child_counters_locked(), ROOT_COUNTER);
         conter_tree = RuntimeProfileCounterTreeNode::prune_the_tree(conter_tree, profile_level);
         conter_tree.to_thrift(node.counters, node.child_counters_map);
     }
@@ -797,7 +817,7 @@ void RuntimeProfile::to_proto(google::protobuf::RepeatedPtrField<PRuntimeProfile
     {
         std::lock_guard<std::mutex> l(_counter_map_lock);
         RuntimeProfileCounterTreeNode counter_tree = RuntimeProfileCounterTreeNode::from_map(
-                _counter_map, _child_counter_map, ROOT_COUNTER);
+                _counter_map, _child_counters_locked(), ROOT_COUNTER);
         counter_tree = RuntimeProfileCounterTreeNode::prune_the_tree(counter_tree, profile_level);
         counter_tree.to_proto(node->mutable_counters(), node->mutable_child_counters_map());
     }
