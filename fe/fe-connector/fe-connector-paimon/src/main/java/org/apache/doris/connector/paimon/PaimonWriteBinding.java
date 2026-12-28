@@ -345,7 +345,7 @@ final class PaimonWriteBinding {
         return descriptor;
     }
 
-    private static boolean needsEncoderScratch(String format) {
+    static boolean needsEncoderScratch(String format) {
         return "avro".equals(format) || "row".equals(format);
     }
 

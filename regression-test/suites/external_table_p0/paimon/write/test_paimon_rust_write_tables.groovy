@@ -159,6 +159,8 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             createPk("sum_${fmt}", "v INT", """${fixed}, 'merge-engine'='aggregation',
                 'fields.v.aggregate-function'='sum', 'deletion-vectors.enabled'='true',
                 'deletion-vectors.merge-on-read'='true'"""),
+            createPk("ordered_merge_${fmt}", "seq INT, v INT, pad STRING", """${fixed}, 'merge-engine'='aggregation',
+                'sequence.field'='seq', 'fields.v.aggregate-function'='last_non_null_value'"""),
             createPk("decimal_sum_${fmt}", "seq INT, v DECIMAL(3,0)", """${fixed}, 'merge-engine'='aggregation',
                 'sequence.field'='seq', 'fields.v.aggregate-function'='sum'"""),
             createPk("fixed_seq_${fmt}", "v INT, label STRING", "${fixed}, 'sequence.field'='v'"),
@@ -348,6 +350,16 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
                     UNION ALL SELECT 1,3,-200"""
             checkWriter("Java JNI", "merge_semantics")
             assertEquals([[1,900]], sql("SELECT id,CAST(v AS INT) FROM decimal_sum_${fmt}"))
+
+            // The last non-null value is at sequence 20 even when the row with sequence
+            // 30 arrives first. The intervening payload crosses the Rust staging limit.
+            sql """INSERT INTO ordered_merge_${fmt}
+                    SELECT if(number IN (0,1,82),1,number+1),
+                           case number when 0 then 10 when 1 then 30 else 20 end,
+                           if(number=1,NULL,if(number=0,10,20)), repeat('x',16384)
+                    FROM numbers('number'='83')"""
+            checkWriter("Java JNI", "merge_semantics")
+            assertEquals([[30,20]], sql("SELECT seq,v FROM ordered_merge_${fmt} WHERE id=1"))
 
             // Opening a single bucket must not reserve buffers for all 128 buckets.
             sql "INSERT INTO many_buckets_${fmt} SELECT 1,10"

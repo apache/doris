@@ -22,15 +22,22 @@ import org.apache.doris.thrift.TPaimonTableDesc;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.rest.RESTTokenFileIO;
+import org.apache.paimon.schema.FileSystemSchemaManager;
+import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
@@ -38,6 +45,7 @@ import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.JsonSerdeUtil;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 import java.util.Arrays;
 import java.util.Collections;
@@ -82,7 +90,53 @@ public class PaimonRustWriteSupportTest {
             Assertions.assertEquals(Optional.of("merge_semantics"),
                     reason(writeTable(fields, List.of(), List.of("id"), options)));
             options.put("fields.v.aggregate-function", "last_value");
+            options.remove("sequence.field");
+            options.remove("fields.default-aggregate-function");
             Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of(), List.of("id"), options)));
+        }
+    }
+
+    @Test
+    public void sequenceRestoreCountsDecodedKeyBounds(@TempDir java.nio.file.Path warehouse) throws Exception {
+        Path path = new Path(warehouse.toUri());
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, path).createTable(Schema.newBuilder().column("k", DataTypes.STRING().notNull())
+                .primaryKey("k").option("bucket", "1").option("file.format", "avro").option("write-only", "true")
+                .option("metadata.stats-mode", "none").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, path);
+        Assertions.assertTrue(PaimonRustWriteSupport.canRestoreSequences(table));
+        for (int length : List.of(10, 1100000)) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(BinaryString.fromString("x".repeat(length))));
+                commit.commit(write.prepareCommit());
+            }
+            Assertions.assertEquals(length == 10, PaimonRustWriteSupport.canRestoreSequences(table));
+        }
+    }
+
+    @Test
+    public void sequenceMustResolveIdenticallyAcrossWriterStages() {
+        Map<String, String> options = new HashMap<>(Map.of("file.format", "parquet", "bucket", "1",
+                "write-only", "true", "metadata.stats-mode", "none", "changelog-producer", "input",
+                "changelog-file.format", "row"));
+        for (String space : List.of("\u00a0", "\u2007", "\u202f", "\u0085", "\u001f")) {
+            for (String field : List.of("seq" + space, space + "seq")) {
+                options.put("sequence.field", field);
+                List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                        DataTypes.FIELD(1, "seq", DataTypes.INT()), DataTypes.FIELD(2, field, DataTypes.INT()));
+                Assertions.assertEquals(Optional.of("merge_semantics"),
+                        reason(writeTable(fields, List.of(), List.of("id"), options)));
+            }
+        }
+        options.put("sequence.field", "seq");
+        List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "seq", DataTypes.INT()), DataTypes.FIELD(2, "v", DataTypes.INT()));
+        Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of(), List.of("id"), options)));
+        for (String engine : List.of("aggregation", "partial-update")) {
+            options.put("merge-engine", engine);
+            Assertions.assertEquals(Optional.of("merge_semantics"),
+                    reason(writeTable(fields, List.of(), List.of("id"), options)));
         }
     }
 

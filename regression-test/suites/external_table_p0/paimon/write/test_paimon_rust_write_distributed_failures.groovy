@@ -255,62 +255,71 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
 
         // Check data and input log files together. A retry can produce a correct deduplicated
         // snapshot while still publishing duplicate log events or leaking prepared files.
-        logFormats.each { data, log ->
-            def name = "retry_${data}"
-            def snapshotIds = { sql("SELECT snapshot_id FROM ${name}\$snapshots ORDER BY snapshot_id") }
-            sql "INSERT INTO ${name} SELECT -1,'seed'"
-            def initial = snapshotIds()
-            def files = keys(name, "bucket-0")
-            assertTrue(files.any { it.contains("/data-") && it.endsWith(".${data}") })
-            assertTrue(files.any { it.contains("/changelog-") && it.endsWith(".${log}") })
-            def batch = insertSql(name) + " WHERE id < 128"
-            try {
-                GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.before", [timeout:120])
-                test {
-                    sql batch
-                    exception "Injected Paimon failure before commit"
+        setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 67108864]) {
+            logFormats.each { data, log ->
+                def name = "retry_${data}"
+                def snapshotIds = { sql("SELECT snapshot_id FROM ${name}\$snapshots ORDER BY snapshot_id") }
+                sql "INSERT INTO ${name} SELECT -1,'seed'"
+                def initial = snapshotIds()
+                def files = keys(name, "bucket-0")
+                assertTrue(files.any { it.contains("/data-") && it.endsWith(".${data}") })
+                assertTrue(files.any { it.contains("/changelog-") && it.endsWith(".${log}") })
+                // One source and one bucket make each extra message a separate prepare.
+                def batch = { int start ->
+                    """INSERT INTO ${name} SELECT number + ${start}, repeat('x',1024)
+                        FROM numbers('number'='4096')"""
                 }
-            } finally {
-                GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.before")
-            }
-            awaitCondition("aborted ${data} commit removes both sets of files") {
-                keys(name, "bucket-0") == files
-            }
-            assertEquals(initial, snapshotIds())
-            assertEquals([[-1L,"seed"]], sql("SELECT * FROM ${name}"))
-            try {
-                GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.after", [timeout:120])
-                sql batch
-                String queryId = sql("SELECT last_query_id()")[0][0].toString()
-                new ProfileAction(context).getProfile(queryId, ["PaimonWriteBackend: Rust FFI", "RustWriteTime",
-                        "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
-            } finally {
-                GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.after")
-            }
-            def published = snapshotIds()
-            assertEquals(initial.size() + 1, published.size())
-            assertEquals([[129L,129L]], sql("SELECT count(*),count(distinct id) FROM ${name}"))
-            assertEquals([[128L,128L,0L,127L,128L]], sql("""SELECT count(*),count(distinct id),min(id),max(id),
-                           sum(if(rowkind='+I' AND payload=repeat('x',1024),1,0))
-                    FROM ${name}\$audit_log @incr('startSnapshotId'=${initial.last()[0]},
-                        'endSnapshotId'=${published.last()[0]}, 'incrementalBetweenScanMode'='changelog')"""))
+                try {
+                    GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.before", [timeout:120])
+                    test {
+                        sql batch(0)
+                        exception "Injected Paimon failure before commit"
+                    }
+                } finally {
+                    GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.before")
+                }
+                awaitCondition("aborted ${data} commit removes both sets of files") {
+                    keys(name, "bucket-0") == files
+                }
+                assertEquals(initial, snapshotIds())
+                assertEquals([[-1L,"seed"]], sql("SELECT * FROM ${name}"))
+                try {
+                    GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.after", [timeout:120])
+                    sql batch(0)
+                    String queryId = sql("SELECT last_query_id()")[0][0].toString()
+                    def profile = new ProfileAction(context).getProfile(queryId, ["PaimonWriteBackend: Rust FFI", "RustWriteTime",
+                            "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
+                    assertTrue((profile =~ /PreparedCommitMessages:\s*([0-9]+)/).findAll().any {
+                        (it[1] as long) > 1
+                    }, "Mixed writer did not prepare the same bucket twice")
+                } finally {
+                    GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.after")
+                }
+                def published = snapshotIds()
+                assertEquals(initial.size() + 1, published.size())
+                assertEquals([[4097L,4097L]], sql("SELECT count(*),count(distinct id) FROM ${name}"))
+                assertEquals([[4096L,4096L,0L,4095L,4096L]], sql("""SELECT count(*),count(distinct id),min(id),max(id),
+                               sum(if(rowkind='+I' AND payload=repeat('x',1024),1,0))
+                        FROM ${name}\$audit_log @incr('startSnapshotId'=${initial.last()[0]},
+                            'endSnapshotId'=${published.last()[0]}, 'incrementalBetweenScanMode'='changelog')"""))
 
-            files = keys(name, "bucket-0")
-            try {
-                GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.unknown", [timeout:120])
-                test {
-                    sql(insertSql(name) + " WHERE id BETWEEN 128 AND 255")
-                    exception "Injected Paimon commit failure with unknown outcome"
+                files = keys(name, "bucket-0")
+                try {
+                    GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.unknown", [timeout:120])
+                    test {
+                        sql batch(4096)
+                        exception "Injected Paimon commit failure with unknown outcome"
+                    }
+                } finally {
+                    GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.unknown")
                 }
-            } finally {
-                GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.unknown")
+                // Until publication is resolved, both data and log files must remain available.
+                def pending = keys(name, "bucket-0") - files
+                assertTrue(pending.any { it.contains("/data-") && it.endsWith(".${data}") })
+                assertTrue(pending.any { it.contains("/changelog-") && it.endsWith(".${log}") })
+                assertEquals(published, snapshotIds())
+                assertEquals([[0L]], sql("SELECT count(*) FROM ${name} WHERE id >= 4096"))
             }
-            // Until publication is resolved, both data and log files must remain available.
-            def pending = keys(name, "bucket-0") - files
-            assertTrue(pending.any { it.contains("/data-") && it.endsWith(".${data}") })
-            assertTrue(pending.any { it.contains("/changelog-") && it.endsWith(".${log}") })
-            assertEquals(published, snapshotIds())
-            assertEquals([[0L]], sql("SELECT count(*) FROM ${name} WHERE id >= 128"))
         }
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.before")

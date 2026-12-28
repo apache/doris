@@ -35,6 +35,7 @@ import org.apache.paimon.types.DataTypeChecks;
 import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VectorType;
 
@@ -45,6 +46,8 @@ import java.io.StreamCorruptedException;
 import java.nio.BufferUnderflowException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.HashSet;
+import java.util.Set;
 
 /** Distinguish the two positional layouts of a primary-key Row file before picking a reader. */
 final class PaimonRowLayout {
@@ -69,6 +72,8 @@ final class PaimonRowLayout {
             int offsets = block.limit() - 4 - rows * 4;
             RowType values = schema.logicalRowType();
             RowType keys = PrimaryKeyTableUtils.addKeyNamePrefix(schema.logicalTrimmedPrimaryKeysType());
+            Set<String> requiredOnDelete = new HashSet<>(schema.primaryKeys());
+            requiredOnDelete.addAll(new CoreOptions(schema.options()).sequenceField());
             RowType full = KeyValue.schema(keys, values);
             RowType thin = KeyValue.schema(RowType.of(), values);
             // A nullable value preceding a required key can make the first record
@@ -79,10 +84,10 @@ final class PaimonRowLayout {
                 if (block.getInt(offsets) != 0 || end <= start || end > offsets) {
                     throw new StreamCorruptedException("Invalid Row record boundary");
                 }
-                if (!matches(full, start, end)) {
+                if (!matches(full, start, end, keys.getFieldCount() + 1, requiredOnDelete)) {
                     break;
                 }
-                if (!matches(thin, start, end)) {
+                if (!matches(thin, start, end, 1, requiredOnDelete)) {
                     return;
                 }
                 start = end;
@@ -140,11 +145,11 @@ final class PaimonRowLayout {
         }
     }
 
-    private boolean matches(RowType type, int start, int end) {
+    private boolean matches(RowType type, int start, int end, int kindIndex, Set<String> requiredOnDelete) {
         int limit = block.limit();
         block.position(start).limit(end);
         try {
-            skipRow(type);
+            skipRow(type, kindIndex, requiredOnDelete);
             return !block.hasRemaining();
         } catch (BufferUnderflowException | IllegalArgumentException e) {
             return false;
@@ -155,7 +160,7 @@ final class PaimonRowLayout {
 
     // The SDK's positional decoder can advance into the next record and allocate
     // arrays from misaligned lengths. Walk widths without materializing any values.
-    private void skipRow(RowType type) {
+    private void skipRow(RowType type, int kindIndex, Set<String> requiredOnDelete) {
         int start = block.position();
         skip((type.getFieldCount() + 7) / 8);
         // Writers zero unused null bits. A NULL last value can otherwise make a
@@ -164,11 +169,22 @@ final class PaimonRowLayout {
         if (used != 0 && (block.get(block.position() - 1) & (0xff << used)) != 0) {
             throw new BufferUnderflowException();
         }
+        boolean delete = false;
         for (int i = 0; i < type.getFieldCount(); i++) {
             if (!isNull(start, i)) {
-                skipField(type.getTypeAt(i));
-            } else if (!type.getTypeAt(i).isNullable()) {
-                // In particular a mandatory key cannot be a NULL bit in a thin layout.
+                if (i == kindIndex) {
+                    byte kind = block.get();
+                    if (kind < 0 || kind > RowKind.DELETE.toByteValue()) {
+                        throw new BufferUnderflowException();
+                    }
+                    delete = kind == RowKind.DELETE.toByteValue();
+                } else {
+                    skipField(type.getTypeAt(i));
+                }
+            } else if (!type.getTypeAt(i).isNullable()
+                    && (!delete || requiredOnDelete.contains(type.getFields().get(i).name()))) {
+                // TableWriteImpl permits omitted non-key values on DELETE. Rejecting a
+                // valid thin delete here can make it look like a full insert instead.
                 throw new BufferUnderflowException();
             }
         }
@@ -206,7 +222,7 @@ final class PaimonRowLayout {
                 skipArray(((MultisetType) type).getElementType(), true);
                 skipArray(new IntType(), true);
             }
-            case ROW -> skipRow((RowType) type);
+            case ROW -> skipRow((RowType) type, -1, Set.of());
             default -> throw new DorisConnectorException("Unsupported Row field type " + type.getTypeRoot());
         }
     }

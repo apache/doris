@@ -109,6 +109,7 @@ import org.apache.paimon.table.system.SystemTableLoader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
@@ -2163,6 +2164,51 @@ public class PaimonScanPlanProviderTest {
                 reader.forEachRemaining(row -> values.add(row.isNullAt(0) ? null : row.getLong(0)));
             }
             Assertions.assertEquals(nullableKey ? Arrays.asList(null, 7L) : Collections.singletonList(null), values);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void primaryKeyRowDeleteMayOmitRequiredValues(boolean thin, @TempDir Path warehouse) throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path path = new org.apache.paimon.fs.Path(warehouse.toUri());
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull());
+        if (thin) {
+            schema.column("x", DataTypes.BIGINT());
+        }
+        new FileSystemSchemaManager(io, path).createTable(schema.column("v", DataTypes.INT().notNull())
+                .primaryKey("id").option("bucket", "1").option("file.format", "row")
+                .option("write-only", "true").option("data-file.thin-mode", String.valueOf(thin)).build());
+        FileStoreTable table = FileStoreTableFactory.create(io, path);
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+            if (thin) {
+                // A full positional decode would emit 101 as an inserted primary key.
+                write.write(GenericRow.ofKind(RowKind.DELETE, 1, 101L, null));
+            } else {
+                write.write(GenericRow.ofKind(RowKind.DELETE, 1, null));
+                write.write(GenericRow.of(2, 202));
+            }
+            commit.commit(write.prepareCommit());
+        }
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = table;
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle("db", "delete_test", List.of(), List.of());
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
+                List.of(new PaimonColumnHandle("id", 0))).build();
+        ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", "true"));
+        if (thin) {
+            Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(session, request)).getMessage().contains("data-file.thin-mode"));
+        } else {
+            List<ConnectorScanRange> ranges = provider.planScan(session, request);
+            List<Integer> ids = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = table.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+            Assertions.assertEquals(List.of(2), ids);
         }
     }
 

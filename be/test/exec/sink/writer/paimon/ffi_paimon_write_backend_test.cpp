@@ -792,6 +792,40 @@ TEST_F(FfiPaimonWriteBackendTest, KeyedAvroFlushSharesSdkCredit) {
     EXPECT_EQ(file_count(), 0);
 }
 
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, PostponedAvroRetainsPartitionCredit) {
+    config::paimon_rust_writer_memory_limit_bytes = 8 * 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, PostponedAvroRetainsPartitionCredit) {
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,
+        "fields":[{"id":0,"name":"id","type":"INT NOT NULL"},
+                  {"id":1,"name":"p","type":"INT NOT NULL"}],
+        "highestFieldId":1,"partitionKeys":["p"],"primaryKeys":["id","p"],
+        "options":{"bucket":"-2","file.format":"avro","metadata.stats-mode":"none",
+                   "write-only":"true","postpone.default-bucket-num":"2"},
+        "timeMillis":0
+    })");
+    _sink.__set_column_names({"id", "p"});
+    ASSERT_TRUE(open().ok());
+    auto keys = ColumnInt32::create();
+    auto partitions = ColumnInt32::create();
+    for (int i = 0; i < 32; ++i) {
+        keys->insert_value(i);
+        partitions->insert_value(i);
+    }
+    Block block({{std::move(keys), std::make_shared<DataTypeInt32>(), "id"},
+                 {std::move(partitions), std::make_shared<DataTypeInt32>(), "p"}});
+    // Each destination survives prepare and must still count towards the next batch.
+    auto status = write(block);
+    EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status.to_string();
+    EXPECT_GT(counter("PreparedCommitMessages"), 0);
+    ASSERT_TRUE(_writer->abort().ok());
+    _writer.reset();
+    ASSERT_TRUE(_backend.close().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
 DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, AvroStagingAcrossPartitions) {
     config::paimon_rust_writer_memory_limit_bytes = 64 * 1024 * 1024;
 }

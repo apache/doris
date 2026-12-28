@@ -79,8 +79,11 @@ public:
         auto scratch = [](std::string_view format) {
             return boost::iequals(format, "avro") || boost::iequals(format, "row");
         };
-        _keyed = doc.HasMember("primaryKeys") && doc["primaryKeys"].IsArray() &&
-                 !doc["primaryKeys"].Empty() && option("bucket") != "-2";
+        // Postponed writers skip sorting but keep a live configuration per partition
+        // until close. Only append writers can release the encoder charge at prepare.
+        _retains_config = doc.HasMember("primaryKeys") && doc["primaryKeys"].IsArray() &&
+                          !doc["primaryKeys"].Empty();
+        _keyed = _retains_config && option("bucket") != "-2";
         bool input = _keyed && sink.write_mode != TPaimonWriteMode::OVERWRITE &&
                      boost::iequals(option("changelog-producer"), "input");
         if (!scratch(option("file.format")) &&
@@ -128,7 +131,7 @@ public:
     int64_t batch_limit() const { return _target > 0 ? _target : _limit; }
 
     void start_batch() {
-        if (_target > 0 && !_keyed) {
+        if (_target > 0 && !_retains_config) {
             // A rolling append writer may start a new file in every batch while
             // the previous file still owns its schema and buffers in async close.
             _partitions.clear();
@@ -166,7 +169,7 @@ public:
         if (buckets < _buckets) {
             ++buckets;
         }
-        if (_keyed) {
+        if (_retains_config) {
             _retained += destination;
         }
         _used += destination + bytes;
@@ -192,6 +195,7 @@ private:
     int64_t _input = 0;
     int64_t _retained = 0;
     bool _keyed = false;
+    bool _retains_config = false;
     int _buckets = 1;
     int _outputs = 1;
     std::vector<size_t> _columns;

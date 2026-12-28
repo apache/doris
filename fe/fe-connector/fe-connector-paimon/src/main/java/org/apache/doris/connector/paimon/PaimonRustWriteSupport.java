@@ -19,6 +19,10 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.commons.lang3.StringUtils;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.Snapshot;
+import org.apache.paimon.manifest.ManifestAvroReader;
+import org.apache.paimon.manifest.ManifestFile;
+import org.apache.paimon.manifest.ManifestFileMeta;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.table.AppendOnlyFileStoreTable;
 import org.apache.paimon.table.BucketMode;
@@ -33,6 +37,8 @@ import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
 
+import java.io.IOException;
+import java.nio.ByteBuffer;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -77,6 +83,58 @@ public final class PaimonRustWriteSupport {
                 .or(support::checkOptions)
                 .or(support::checkColumns)
                 .or(() -> PaimonRustWriteStorage.unsupportedReason(table, storageOptions));
+    }
+
+    static boolean canRestoreSequences(FileStoreTable table) {
+        CoreOptions core = table.coreOptions();
+        if (core.bucket() == BucketMode.POSTPONE_BUCKET
+                || (!PaimonWriteBinding.needsEncoderScratch(core.formatType())
+                        && !(core.changelogProducer() == CoreOptions.ChangelogProducer.INPUT
+                                && PaimonWriteBinding.needsEncoderScratch(core.changelogFileFormat())))) {
+            return true;
+        }
+        // Rust restores bucket sequences before charging its resource context, even
+        // for append bucket zero. Bound the live entries and decoded key/stat bytes.
+        try {
+            Optional<Snapshot> latest = table.latestSnapshot();
+            if (latest.isEmpty()) {
+                return true;
+            }
+            Snapshot snapshot = latest.get();
+            if (snapshot.baseManifestListSize() == null || snapshot.deltaManifestListSize() == null
+                    || snapshot.baseManifestListSize() > 256 * 1024 || snapshot.deltaManifestListSize() > 256 * 1024) {
+                return false;
+            }
+            List<ManifestFileMeta> manifests = table.store().manifestListFactory().create().readDataManifests(snapshot);
+            if (manifests.size() > 32) {
+                return false;
+            }
+            ManifestFile files = table.store().manifestFileFactory().create();
+            long entries = 1024;
+            long bytes = 2 * 1024 * 1024;
+            ByteBuffer buffer = null;
+            for (ManifestFileMeta meta : manifests) {
+                if (meta.numAddedFiles() > entries || meta.numDeletedFiles() > entries - meta.numAddedFiles()
+                        || meta.fileSize() > 4 * 1024 * 1024) {
+                    return false;
+                }
+                entries -= meta.numAddedFiles() + meta.numDeletedFiles();
+                // Compressed bytes alone miss repeated, wide min/max keys. Reuse the
+                // SDK's block buffer without materializing a second set of entries.
+                try (ManifestAvroReader reader = files.scanAvroBlocks(meta.fileName(), meta.fileSize())) {
+                    while (reader.hasNext()) {
+                        buffer = reader.next().encodedBlock().decompress(buffer);
+                        bytes -= buffer.remaining();
+                        if (bytes < 0) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            return true;
+        } catch (IOException | RuntimeException e) {
+            return false;
+        }
     }
 
     private Optional<String> checkTable() {
@@ -130,7 +188,8 @@ public final class PaimonRustWriteSupport {
         String sequence = options.get("sequence.field");
         if (sequence != null) {
             for (String field : sequence.split(",", -1)) {
-                if (field.isEmpty() || !field.equals(field.strip()) || !table.schema().fieldNames().contains(field)) {
+                if (field.isEmpty() || boundarySpace(field.charAt(0)) || boundarySpace(field.charAt(field.length() - 1))
+                        || !table.schema().fieldNames().contains(field)) {
                     return false;
                 }
             }
@@ -140,7 +199,10 @@ public final class PaimonRustWriteSupport {
         }
         // Sequence groups, retracts and order-sensitive collection require a
         // Java reduction across partial runs. Keep scalar insert-only aggregates.
-        if (options.containsKey("rowkind.field") || options.containsKey("partial-update.remove-record-on-delete")) {
+        // An intermediate merge may pair a later sequence with an older non-null
+        // value. A subsequent run with a sequence between the two then loses its update.
+        if (sequence != null || options.containsKey("rowkind.field")
+                || options.containsKey("partial-update.remove-record-on-delete")) {
             return false;
         }
         for (Map.Entry<String, String> entry : options.entrySet()) {
@@ -154,6 +216,11 @@ public final class PaimonRustWriteSupport {
             }
         }
         return true;
+    }
+
+    private static boolean boundarySpace(char c) {
+        // A different trim boundary can select a different column with the same visible name.
+        return c <= ' ' || Character.isWhitespace(c) || Character.isSpaceChar(c) || c == 0x85;
     }
 
     private Optional<String> checkFormats(List<String> columns) {
