@@ -169,4 +169,45 @@ suite("test_lance_blob", "p0,external") {
                FROM test_lance_blob.`default`.local_external WHERE id = 1"""
         exception "Local external Lance BLOB objects are not supported"
     }
+
+    // IDs 6 through 2 span both fragments and include packed and dedicated payloads.
+    // Keep FL_GET_BINARY in the consumers of a shared CTE. A direct projection marks its
+    // input columns as operative and prevents TopN from deferring the FILE slots.
+    sql "SET enable_file_scanner_v2 = true"
+    sql "SET enable_sql_cache = false"
+    sql "SET enable_query_cache = false"
+    String topn = """
+        WITH picked AS (
+            SELECT id, payload, alternate FROM ${managed} ORDER BY id DESC LIMIT 5 OFFSET 1
+        )
+        SELECT a.id, LENGTH(FL_GET_BINARY(a.payload)), MD5(FL_GET_BINARY(a.payload)),
+               LENGTH(FL_GET_BINARY(b.alternate)), MD5(FL_GET_BINARY(b.alternate))
+        FROM picked a JOIN picked b ON a.id = b.id
+        ORDER BY a.id DESC
+    """
+    String expectedTopn = """
+        SELECT id, LENGTH(expected_payload), MD5(expected_payload),
+               LENGTH(expected_alternate), MD5(expected_alternate)
+        FROM ${managed} WHERE id BETWEEN 2 AND 6 ORDER BY id DESC
+    """
+    sql "SET topn_lazy_materialization_threshold = 1024"
+    explain {
+        sql "verbose ${topn}"
+        check { plan ->
+            assertTrue(plan.contains("VMaterializeNode"))
+            assertTrue(plan.contains("__DORIS_GLOBAL_ROWID_COL__managed"))
+            String deferred = plan.readLines().find { it.contains("column_descs_lists") }
+            assertTrue(deferred != null && deferred.contains("`payload`") && deferred.contains("`alternate`"))
+            assertFalse(deferred.contains("`id`"))
+            return true
+        }
+    }
+    checkBlob("topn_lazy", topn, expectedTopn)
+
+    sql "SET topn_lazy_materialization_threshold = 0"
+    explain {
+        sql "verbose ${topn}"
+        notContains "VMaterializeNode"
+    }
+    checkBlob("topn_eager", topn, expectedTopn)
 }
