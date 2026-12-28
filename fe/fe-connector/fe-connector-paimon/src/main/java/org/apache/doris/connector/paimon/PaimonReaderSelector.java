@@ -85,10 +85,10 @@ final class PaimonReaderSelector {
 
     private boolean canUseNativeReader(DataSplit split, Optional<List<RawFile>> files) {
         boolean raw = nativeChecks.canReadRawFiles(files) && nativeChecks.supportsAvroSplit(split, files.get());
-        if (raw && !nativeChecks.requiresSdkCast(split, files.get())) {
+        if (raw && !nativeChecks.tolerateFileErrors && !nativeChecks.requiresSdkCast(split, files.get())) {
             return true;
         }
-        // Only SDK cast fallback can preserve physical positions through the JNI reader.
+        // SDK fallback must still expose physical positions when metadata is projected.
         if (requireMetadata) {
             validateMetadataColumnReader(true, (raw || projection.needsNanosecondReader)
                     && nativeChecks.supportsJniPhysicalMetadata(split));

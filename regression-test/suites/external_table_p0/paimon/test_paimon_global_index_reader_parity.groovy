@@ -74,6 +74,9 @@ suite("test_paimon_global_index_reader_parity", "p0,external") {
             if (jni) {
                 required.add("PaimonJniReadBatchCalls")
             }
+            if (!rust && !jni) {
+                required.add("ParquetReader")
+            }
             String profile = profiles.getProfile(queryId, required)
             assertEquals(rust, profile.contains("PaimonRustReader"))
             if (rust) {

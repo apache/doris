@@ -63,6 +63,7 @@ final class PaimonNativeReadChecks {
     private final Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new IdentityHashMap<>();
     private final PaimonScanProjection projection;
     private final boolean requiresPaimonSdkReader;
+    final boolean tolerateFileErrors;
     final boolean nativeBlob;
     final List<Integer> blobDescriptorIds;
     private final Map<Long, Boolean> orcVariantSchemas = new HashMap<>();
@@ -72,7 +73,11 @@ final class PaimonNativeReadChecks {
         this.projection = projection;
         requiresPaimonSdkReader = handle.requiresPaimonSdkReader();
         fallback = PaimonScanUtils.usesFallbackRead(table, handle);
-        nativeBlob = projection.hasBlob && !requiresPaimonSdkReader && !forceJniScanner && !fallback;
+        // Only Paimon's Java reader distinguishes explicitly tolerated lost and corrupt files.
+        CoreOptions coreOptions = CoreOptions.fromMap(table.options());
+        tolerateFileErrors = coreOptions.scanIgnoreLostFile() || coreOptions.scanIgnoreCorruptFile();
+        nativeBlob = projection.hasBlob && !requiresPaimonSdkReader && !forceJniScanner
+                && !tolerateFileErrors && !fallback;
         blobDescriptorIds = nativeBlob ? PaimonBlobScanPlanner.descriptorFieldIds(table, projection.projectedNames)
                 : Collections.emptyList();
         this.tables = tables;

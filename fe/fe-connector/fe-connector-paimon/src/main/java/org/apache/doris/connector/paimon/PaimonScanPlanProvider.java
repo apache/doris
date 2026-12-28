@@ -40,6 +40,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.source.Split;
 import org.apache.paimon.utils.InstantiationUtil;
 
 import java.util.ArrayList;
@@ -131,12 +132,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
 
         PaimonNormalScanPlanner planner = new PaimonNormalScanPlanner(
                 tables, context, session, request, table, metadata);
-        List<ConnectorScanRange> ranges = planner.plan();
-        if (planner.indexMetrics != null) {
-            stashScanProfile(session, table, handle, planner.indexMetrics);
-        }
-        stashScanProfile(session, table, handle, planner.metricRegistry);
-        return ranges;
+        List<Split> splits = planner.planTableSplits(registry -> stashScanProfile(session, table, handle, registry));
+        return planner.buildRanges(splits);
     }
 
     @Override

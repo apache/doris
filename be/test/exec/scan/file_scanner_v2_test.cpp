@@ -2413,6 +2413,7 @@ TEST_P(FileScannerMissingFileTest, ReportsMissingFilesWithEffectivePolicy) {
         check_scan(format, "hive", true, missing, 2, {.warnings = 2, .skipped = 2, .eof = true});
         check_scan(format, "hive", false, missing, 1, {.warnings = 1});
         check_scan(format, "iceberg", true, missing, 1, {.warnings = 1});
+        check_scan(format, "paimon", true, missing, 1, {.warnings = 1});
     }
 }
 

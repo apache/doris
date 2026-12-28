@@ -4810,6 +4810,26 @@ public class PaimonScanPlanProviderTest {
                     sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")), request);
             Assertions.assertEquals(2, forced.size());
             Assertions.assertTrue(forced.stream().noneMatch(ConnectorScanRange::isNativeReadRange));
+
+            // A corrupt first file must not consume LIMIT or contribute to a metadata-only count.
+            String avroPath = plannedSplits.get(0).convertToRawFiles().get().get(0).path();
+            Files.write(Path.of(new org.apache.paimon.fs.Path(avroPath).toUri().getPath()), new byte[] {0, 1, 2, 3});
+            Table tolerant = mixedTable.copy(Collections.singletonMap("scan.ignore-corrupt-files", "true"));
+            ops.table = tolerant;
+            List<ConnectorScanRange> tolerantRanges = provider.planScan(sessionWithProps(Collections.emptyMap()),
+                    ConnectorScanRequest.builder(handle, Collections.emptyList()).limit(1).countPushdown(true).build());
+            Assertions.assertEquals(2, tolerantRanges.size());
+            ids.clear();
+            try (RecordReader<InternalRow> reader = tolerant.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(tolerantRanges))) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+            Assertions.assertEquals(Collections.singletonList(2), ids);
+
+            // Tolerance must not make the CSV split eligible for physical metadata.
+            Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(
+                    sessionWithProps(Collections.emptyMap()), ConnectorScanRequest.builder(handle,
+                            Collections.singletonList(new PaimonColumnHandle(PAIMON_ROW_POSITION_COL, -1))).build()));
         }
     }
 
@@ -5376,11 +5396,14 @@ public class PaimonScanPlanProviderTest {
                     PaimonCatalogProperties.of(Collections.emptyMap()), ops);
             PaimonTableHandle handle = new PaimonTableHandle(
                     "db", "events", Collections.emptyList(), Collections.emptyList());
+            ConnectorSession session = sessionWithProps(Collections.emptyMap());
             for (String metadata : Arrays.asList(PAIMON_FILE_PATH_COL, PAIMON_ROW_POSITION_COL)) {
                 Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(
-                        sessionWithProps(Collections.emptyMap()), ConnectorScanRequest.builder(handle, Arrays.asList(
+                        session, ConnectorScanRequest.builder(handle, Arrays.asList(
                                 new PaimonColumnHandle("event_time", 1),
                                 new PaimonColumnHandle(metadata, -1))).build()));
+                Assertions.assertEquals(1, provider.collectScanProfiles(session).size(),
+                        "manifest metrics must survive the metadata range planning failure");
             }
             Assertions.assertFalse(provider.planScan(sessionWithProps(Collections.emptyMap()),
                     ConnectorScanRequest.builder(handle,

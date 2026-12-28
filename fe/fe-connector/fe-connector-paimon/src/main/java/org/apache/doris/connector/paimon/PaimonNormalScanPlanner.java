@@ -50,6 +50,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -63,8 +64,6 @@ final class PaimonNormalScanPlanner {
     private final PaimonScanTableResolver tables;
     private final ConnectorContext context;
     private final PaimonRowScan rowScan;
-    PaimonMetricRegistry indexMetrics;
-    PaimonMetricRegistry metricRegistry = new PaimonMetricRegistry();
     private final ConnectorSession session;
     private final ConnectorScanRequest request;
     private final Table table;
@@ -97,8 +96,8 @@ final class PaimonNormalScanPlanner {
         forceJniScanner = PaimonScanUtils.isForceJniScannerEnabled(session);
         nativeChecks = new PaimonNativeReadChecks(tables, table, paimonHandle, projection, forceJniScanner);
         // Metadata needs physical positions. Binlog can combine two physical rows into one update.
-        countPushdown = request.isCountPushdown() && !metadata && request.getFilter().isEmpty()
-                && !isIncrementalBinlogScan(paimonHandle, options);
+        countPushdown = request.isCountPushdown() && !nativeChecks.tolerateFileErrors && !metadata
+                && request.getFilter().isEmpty() && !isIncrementalBinlogScan(paimonHandle, options);
         String ignore = resolveIgnoreSplitType(session);
         ignoreJni = IGNORE_SPLIT_TYPE_JNI.equals(ignore);
         ignoreNative = IGNORE_SPLIT_TYPE_NATIVE.equals(ignore);
@@ -106,10 +105,10 @@ final class PaimonNormalScanPlanner {
         weightDenominator = PaimonScanUtils.resolveSplitWeightDenominator(session);
     }
 
-    List<ConnectorScanRange> plan() {
+    List<ConnectorScanRange> buildRanges(List<Split> splits) {
         List<DataSplit> dataSplits = new ArrayList<>();
         List<Split> logicalSplits = new ArrayList<>();
-        for (Split split : planTableSplits()) {
+        for (Split split : splits) {
             if (split instanceof DataSplit) {
                 dataSplits.add((DataSplit) split);
             } else {
@@ -146,7 +145,7 @@ final class PaimonNormalScanPlanner {
         boolean rustEnabled = PaimonRustReadChecks.isEnabled(session,
                 request.allBackendsSupport(PaimonRustReadChecks.BACKEND_CAPABILITY));
         // Rust cannot return BLOB or physical metadata columns.
-        if (!rustEnabled || projection.hasBlob || metadata) {
+        if (!rustEnabled || nativeChecks.tolerateFileErrors || projection.hasBlob || metadata) {
             return null;
         }
         FileStoreTable source = tables.rustSource(table, paimonHandle);
@@ -163,7 +162,7 @@ final class PaimonNormalScanPlanner {
                 projection.projected.length > 0 ? projection.readFieldIds : Collections.emptySet());
     }
 
-    private List<Split> planTableSplits() {
+    List<Split> planTableSplits(Consumer<PaimonMetricRegistry> collectMetrics) {
         Map<String, String> options = paimonHandle.getScanOptions();
         Optional<ConnectorExpression> filter = request.getFilter();
         List<Predicate> predicates = tables.predicates(session, table, paimonHandle, filter);
@@ -171,51 +170,50 @@ final class PaimonNormalScanPlanner {
         long limit = request.getLimit();
         Optional<Long> fileCreationTime = PaimonScanParams.isOptionsPin(options)
                 ? PaimonScanParams.getPinnedFileCreationTime(options) : Optional.empty();
-        ReadBuilder readBuilder = table.newReadBuilder();
-        if (!predicates.isEmpty()) {
-            readBuilder.withFilter(predicates);
-        }
-        if (projection.projected.length > 0) {
-            readBuilder.withProjection(projection.projected);
-        }
+        ReadBuilder readBuilder = readBuilder(table, predicates);
         if (limit > 0 && limit <= Integer.MAX_VALUE
-                && filter.isEmpty() && fileCreationTime.isEmpty() && !ignoreJni && !ignoreNative
-                && !PaimonScanUtils.usesFallbackRead(table, paimonHandle)
+                && filter.isEmpty() && fileCreationTime.isEmpty() && !nativeChecks.tolerateFileErrors
+                && !ignoreJni && !ignoreNative && !PaimonScanUtils.usesFallbackRead(table, paimonHandle)
                 && table instanceof FileStoreTable && table.primaryKeys().isEmpty()) {
             // Only append-only FileStore manifests count final output rows: format tables count
             // files, while primary-key metadata may count deletes that its reader later removes.
             readBuilder.withLimit((int) limit);
         }
-        TableScan scan = readBuilder.newScan();
-        if (scan instanceof InnerTableScan) {
-            scan = ((InnerTableScan) scan).withMetricRegistry(metricRegistry);
-        }
         List<Split> splits = fileCreationTime.isPresent()
                 ? planFileCreationTimeSplits(predicates, fileCreationTime.get())
-                : planSplits(scan);
+                : planSplits(readBuilder, collectMetrics);
         if (splits.stream().anyMatch(split -> PaimonRowScan.indexedRowSplit(split)
                 && !rowScan.splitSource(split).primaryKeys().isEmpty()
                 && (!(split instanceof IndexedSplit indexed)
                         || readerSelector().select(indexed, PaimonRowScan.normalizePrimaryKeySplit(indexed.dataSplit()))
                                 != PaimonReaderSelector.Reader.RUST))) {
             // Only Rust can consume the indexed Row positions. Replan a pinned KV read for Java.
-            indexMetrics = metricRegistry;
-            metricRegistry = new PaimonMetricRegistry();
             Table unindexed = tables.withSchemaHistoryAuthentication(rowScan::withoutRowIndex);
-            ReadBuilder plain = unindexed.newReadBuilder();
-            if (!predicates.isEmpty()) {
-                plain.withFilter(predicates);
-            }
-            if (projection.projected.length > 0) {
-                plain.withProjection(projection.projected);
-            }
-            TableScan plainScan = plain.newScan();
-            if (plainScan instanceof InnerTableScan inner) {
-                plainScan = inner.withMetricRegistry(metricRegistry);
-            }
-            splits = planSplits(plainScan);
+            splits = planSplits(readBuilder(unindexed, predicates), collectMetrics);
         }
         rowScan.validateRowLayouts(splits);
+        return splits;
+    }
+
+    private ReadBuilder readBuilder(Table source, List<Predicate> predicates) {
+        ReadBuilder readBuilder = source.newReadBuilder();
+        if (!predicates.isEmpty()) {
+            readBuilder.withFilter(predicates);
+        }
+        if (projection.projected.length > 0) {
+            readBuilder.withProjection(projection.projected);
+        }
+        return readBuilder;
+    }
+
+    private List<Split> planSplits(ReadBuilder readBuilder, Consumer<PaimonMetricRegistry> collectMetrics) {
+        PaimonMetricRegistry metricRegistry = new PaimonMetricRegistry();
+        TableScan scan = readBuilder.newScan();
+        if (scan instanceof InnerTableScan) {
+            scan = ((InnerTableScan) scan).withMetricRegistry(metricRegistry);
+        }
+        List<Split> splits = planSplits(scan);
+        collectMetrics.accept(metricRegistry);
         return splits;
     }
 

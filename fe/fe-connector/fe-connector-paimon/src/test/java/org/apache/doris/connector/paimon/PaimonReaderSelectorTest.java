@@ -61,6 +61,22 @@ public class PaimonReaderSelectorTest extends PaimonReaderTestBase {
     }
 
     @Test
+    public void explicitFileToleranceUsesJavaReader() throws Exception {
+        PaimonTableHandle handle = new PaimonTableHandle("db", "routing", Collections.emptyList(),
+                Collections.emptyList());
+        for (String option : new String[] {"scan.ignore-corrupt-files", "scan.ignore-lost-files"}) {
+            FileStoreTable table = table(fileLocation(option), Collections.singletonMap(option, "true"),
+                    DataTypes.INT());
+            PaimonReaderSelector readers = readers(enabledSession(), handle, table);
+            for (String name : new String[] {"old.avro", "new.parquet"}) {
+                DataSplit raw = split(file(name, table.schema().id(), null));
+                Assertions.assertEquals(PaimonReaderSelector.Reader.JNI,
+                        readers.select(raw, raw.convertToRawFiles()), option + " " + name);
+            }
+        }
+    }
+
+    @Test
     public void sessionForceJniOverridesNativeAndRust() throws Exception {
         FileStoreTable table = table(fileLocation("session-force"), Collections.emptyMap(), DataTypes.INT());
         PaimonTableHandle handle = new PaimonTableHandle("db", "routing", Collections.emptyList(),

@@ -89,9 +89,7 @@ suite("test_paimon_rust_reader_cast_predicates", "p0,external,paimon") {
     def originalEnableProfile = sql("select @@enable_profile")[0][0]
     def originalTruncate = sql("select @@truncate_char_or_varchar_columns")[0][0]
 
-    def rustPoint = "PaimonScan.testRustReader.${catalogName}"
-    try {
-        GetDebugPoint().enableDebugPointForAllFEs(rustPoint, [timeout: 600])
+    try (def point = paimonRustReaderPoint(catalogName)) {
         sql """switch ${catalogName}"""
         sql """use ${dbName}"""
         sql """set enable_file_scanner_v2=true"""
@@ -181,7 +179,6 @@ suite("test_paimon_rust_reader_cast_predicates", "p0,external,paimon") {
             assertEquals(expectedResults[i].toString(), rustResults[i].toString())
         }
     } finally {
-        GetDebugPoint().disableDebugPointForAllFEs(rustPoint)
         sql """set enable_paimon_rust_reader=false"""
         sql """set force_jni_scanner=${originalForceJni}"""
         sql """set enable_profile=${originalEnableProfile}"""
