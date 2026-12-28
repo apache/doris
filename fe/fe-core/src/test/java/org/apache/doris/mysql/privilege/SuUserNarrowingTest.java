@@ -34,6 +34,7 @@ import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.proc.AuthProcDir;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.mtmv.MTMVPlanUtil;
 import org.apache.doris.mysql.authenticate.ldap.LdapManager;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -49,6 +50,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.SetPassVarOp;
 import org.apache.doris.nereids.trees.plans.commands.info.SetUserPropertyVarOp;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -913,6 +915,44 @@ public class SuUserNarrowingTest extends TestWithFeService {
             } finally {
                 ctx.setThreadLocalInfo();
             }
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    /**
+     * The session variables a REFRESH MATERIALIZED VIEW hint overrides are authorized as the session: USAGE on
+     * an AI resource that the person holds through a direct grant does not reach the hint of a narrowed session.
+     */
+    @Test
+    public void testRefreshHintsAreAuthorizedAsTheNarrowedSession() throws Exception {
+        addUser("mv_person", true);
+        createRole("mv_role");
+        createRole("mv_ai_role");
+        grantRole("GRANT 'mv_role','mv_ai_role' TO 'mv_person'@'%'");
+        runAsAdmin("GRANT USAGE_PRIV ON RESOURCE 'su_ai_direct' TO 'mv_person'@'%'");
+        runAsAdmin("GRANT USAGE_PRIV ON RESOURCE 'su_ai_role' TO ROLE 'mv_ai_role'");
+        Map<String, String> direct = Collections.singletonMap(SessionVariable.DEFAULT_AI_RESOURCE, "su_ai_direct");
+        Map<String, String> throughRole = Collections.singletonMap(SessionVariable.DEFAULT_AI_RESOURCE, "su_ai_role");
+
+        ConnectContext ctx = new ConnectContext();
+        ctx.setEnv(Env.getCurrentEnv());
+        ctx.setCurrentUserIdentity(ident("mv_person"));
+        ctx.setThreadLocalInfo();
+        try {
+            MTMVPlanUtil.validateRefreshSessionVariables(ctx, direct);
+            MTMVPlanUtil.validateRefreshSessionVariables(ctx, throughRole);
+
+            ctx.setSessionRoleOverride(Collections.singleton("mv_ai_role"));
+            MTMVPlanUtil.validateRefreshSessionVariables(ctx, throughRole);
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> MTMVPlanUtil.validateRefreshSessionVariables(ctx, direct));
+
+            ctx.setSessionRoleOverride(Collections.singleton("mv_role"));
+            Assertions.assertThrows(org.apache.doris.nereids.exceptions.AnalysisException.class,
+                    () -> MTMVPlanUtil.validateRefreshSessionVariables(ctx, throughRole));
+            // the validation ran on a context of its own and left the session on the thread
+            Assertions.assertSame(ctx, ConnectContext.get());
         } finally {
             connectContext.setThreadLocalInfo();
         }
