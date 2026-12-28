@@ -102,29 +102,37 @@ TEST(RuntimeProfileTest, ConcurrentRootRegistrationAndSnapshot) {
         }
     };
     register_counters(0, kCount / 2);
-    TRuntimeProfileTree midpoint;
-    profile.to_thrift(&midpoint, 3);
-
+    // Keep every frame. A later export can hide a transient mismatch in the hierarchy.
+    constexpr int kConcurrentSnapshots = 16;
+    std::vector<TRuntimeProfileTree> snapshots(kConcurrentSnapshots + 2);
+    profile.to_thrift(&snapshots.front(), 3);
     std::thread writer(register_counters, kCount / 2, kCount);
-    TRuntimeProfileTree tree;
-    for (int i = 0; i < 16; ++i) {
-        profile.to_thrift(&tree, 3);
+    for (size_t i = 1; i + 1 < snapshots.size(); ++i) {
+        profile.to_thrift(&snapshots[i], 3);
     }
     writer.join();
+    profile.to_thrift(&snapshots.back(), 3);
 
-    const auto& node = midpoint.nodes.at(0);
-    std::set<std::string> names;
-    for (const auto& counter : node.counters) {
-        names.insert(counter.name);
-    }
-    const auto& roots = node.child_counters_map.at(RuntimeProfile::ROOT_COUNTER);
+    std::set<std::string> expected;
     for (int i = 0; i < kCount / 2; ++i) {
-        const auto name = std::to_string(i);
-        EXPECT_TRUE(names.contains(name)) << name;
-        EXPECT_TRUE(roots.contains(name)) << name;
+        expected.insert(std::to_string(i));
     }
-    profile.to_thrift(&tree, 3);
-    EXPECT_EQ(kCount, tree.nodes.at(0).child_counters_map.at(RuntimeProfile::ROOT_COUNTER).size());
+    for (const auto& snapshot : snapshots) {
+        const auto& node = snapshot.nodes.at(0);
+        const auto& roots = node.child_counters_map.at(RuntimeProfile::ROOT_COUNTER);
+        std::set<std::string> names;
+        for (const auto& counter : node.counters) {
+            names.insert(counter.name);
+        }
+        names.erase("TotalTime");
+        // The writer registers consecutive names. Each frame must include every earlier one.
+        for (size_t i = expected.size(); i < names.size(); ++i) {
+            expected.insert(std::to_string(i));
+        }
+        EXPECT_EQ(expected, names);
+        EXPECT_EQ(expected, roots);
+    }
+    EXPECT_EQ(kCount, expected.size());
 }
 
 TEST(RuntimeProfileTest, RepeatedCounterRegistrationPreservesIdentityAndHierarchy) {

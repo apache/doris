@@ -43,6 +43,7 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -340,6 +341,13 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                     finishScans(pending);
                     scan.finalizeForNereids();
                     continue;
+                }
+                // Measure the whole overlapping group, including scans ready before their turn.
+                if (pending.isEmpty()) {
+                    SummaryProfile profile = SummaryProfile.getSummaryProfile(ConnectContext.get());
+                    if (profile != null) {
+                        profile.setGetSplitsStartTime();
+                    }
                 }
                 FileQueryScanNode.ScanFinalizer finish;
                 try {

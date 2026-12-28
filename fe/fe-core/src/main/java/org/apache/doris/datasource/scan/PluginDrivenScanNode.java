@@ -215,6 +215,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     // Populated from ConnectorScanPlanProvider.getScanNodePropertiesResult()
     private ScanNodePropertiesResult cachedPropertiesResult;
+    private List<ConnectorColumnHandle> propertyColumns;
     private Map<String, String> scanNodeProperties;
     // Maps filtered conjunct indices (after CAST removal) back to original conjunct indices
     private List<Integer> filteredToOriginalIndex;
@@ -1315,6 +1316,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     protected void beginFinalize() throws UserException {
         scanNodeProperties = null;
         cachedPropertiesResult = null;
+        propertyColumns = null;
         materializeDeferredSelectedPartitions();
         // Nereids prunes scan slots between init and finalize; fencing the init-time table-wide
         // tuple would reject old backends even when the executable scan no longer carries Variant.
@@ -1486,6 +1488,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     private void invalidatePredicateCaches() {
         scanNodeProperties = null;
         cachedPropertiesResult = null;
+        propertyColumns = null;
         filteredToOriginalIndex = null;
     }
 
@@ -2845,9 +2848,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
             return false;
         }
         ConnectorScanPlanProvider provider = resolveScanProvider();
-        List<ConnectorColumnHandle> columns = buildColumnHandles();
+        // Backend compatibility already loaded these handles for this scan's pinned properties.
         return readMetadata(() -> onPluginClassLoader(provider,
-                () -> provider.supportsConcurrentSplitPlanning(connectorSession, currentHandle, columns)));
+                () -> provider.supportsConcurrentSplitPlanning(connectorSession, currentHandle, propertyColumns)));
     }
 
     @Override
@@ -3069,6 +3072,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 // rebuilds it over the full schema (no-op for every non-lazy-mat read / every connector
                 // without a pruned dictionary).
                 pinTopnLazyMaterialize();
+                propertyColumns = columns;
                 cachedPropertiesResult = readMetadata(() -> onPluginClassLoader(scanProvider,
                         () -> scanProvider.getScanNodePropertiesResult(
                                 connectorSession, currentHandle, columns, filter)));

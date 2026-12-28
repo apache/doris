@@ -464,9 +464,6 @@ public abstract class FileQueryScanNode extends FileScanNode {
                 assignment.start(timeoutMillis);
                 boolean admitted = admissionResult;
                 return () -> {
-                    if (executor != null) {
-                        executor.getSummaryProfile().setGetSplitsStartTime();
-                    }
                     assignment.awaitFirstSplit(timeoutMillis);
                     finishScanRangeLocations(executor, start, locationProperties, pathPartitionKeys, admitted, true);
                 };

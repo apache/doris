@@ -18,6 +18,7 @@
 package org.apache.doris.datasource.split;
 
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.FairTaskExecutor;
 import org.apache.doris.common.util.LocationPath;
 import org.apache.doris.connector.ConnectorStatementScopeImpl;
@@ -688,6 +689,49 @@ class SplitProducerTest {
         Assertions.assertEquals(1, source.closeCalls.get());
         enumeration.runUntilIdle();
         Assertions.assertEquals(1, source.closeCalls.get());
+    }
+
+    @Test
+    void deferredDeadlineStopsQueuedProducerBeforePlannerWaits() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        ManualExecutor enumeration = new ManualExecutor();
+        RecordingSource source = new RecordingSource(1, 0);
+        Mockito.doAnswer(call -> {
+            fixture.assignment.startEnumeration();
+            fixture.start(enumeration, source);
+            return null;
+        }).when(fixture.generator).startSplit(Mockito.anyInt());
+        try {
+            fixture.assignment.start(100);
+            // The planner has moved on to another scan and has not called awaitFirstSplit.
+            Assertions.assertTrue(source.closed.await(5, TimeUnit.SECONDS));
+            enumeration.runUntilIdle();
+            Assertions.assertEquals(0, source.next);
+            Assertions.assertEquals(1, source.closeCalls.get());
+            fixture.assignment.setException(new UserException("late read failure"));
+            UserException error = Assertions.assertThrows(UserException.class,
+                    () -> fixture.assignment.awaitFirstSplit(100));
+            Assertions.assertTrue(error.getMessage().contains("first split after 100 ms"), error.getMessage());
+        } finally {
+            fixture.assignment.stop();
+        }
+    }
+
+    @Test
+    void producerChecksDeadlineEvenBeforeTimeoutCallbackRuns() throws Exception {
+        Fixture fixture = new Fixture(1, 1);
+        ManualExecutor enumeration = new ManualExecutor();
+        RecordingSource source = new RecordingSource(1, 0);
+        fixture.assignment.start(30000);
+        fixture.assignment.startEnumeration();
+        fixture.start(enumeration, source);
+        // Move the start into the past without running the scheduled timeout.
+        Deencapsulation.setField(fixture.assignment, "enumerationStartNanos",
+                System.nanoTime() - TimeUnit.MINUTES.toNanos(1));
+        enumeration.runUntilIdle();
+        Assertions.assertEquals(0, source.next);
+        Assertions.assertEquals(1, source.closeCalls.get());
+        Assertions.assertThrows(UserException.class, () -> fixture.assignment.awaitFirstSplit(30000));
     }
 
     @Test

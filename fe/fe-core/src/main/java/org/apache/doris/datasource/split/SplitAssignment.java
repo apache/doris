@@ -72,6 +72,8 @@ public class SplitAssignment {
     private boolean starting;
     private long enumerationStartNanos;
     private long firstReadyNanos;
+    private long deferredTimeoutMillis;
+    private CompletableFuture<Void> firstSplitDeadline;
     private final AtomicBoolean isStopped = new AtomicBoolean(false);
     private final AtomicBoolean scheduleFinished = new AtomicBoolean(false);
 
@@ -279,11 +281,16 @@ public class SplitAssignment {
     }
 
     public void init(long timeoutMillis) throws UserException {
-        start(timeoutMillis);
+        startSplitGeneration(timeoutMillis);
         awaitFirstSplit(timeoutMillis, false);
     }
 
     public void start(long timeoutMillis) throws UserException {
+        deferredTimeoutMillis = timeoutMillis;
+        startSplitGeneration(timeoutMillis);
+    }
+
+    private void startSplitGeneration(long timeoutMillis) throws UserException {
         Preconditions.checkArgument(timeoutMillis > 0, "First split wait timeout must be positive");
         try {
             synchronized (readinessLock) {
@@ -358,7 +365,42 @@ public class SplitAssignment {
     public void startEnumeration() {
         synchronized (readinessLock) {
             enumerationStartNanos = System.nanoTime();
+            if (deferredTimeoutMillis > 0 && needMoreSplit()) {
+                // The planner may be preparing another scan when this one times out.
+                firstSplitDeadline = new CompletableFuture<>();
+                firstSplitDeadline.orTimeout(deferredTimeoutMillis, TimeUnit.MILLISECONDS)
+                        .exceptionallyAsync(timeout -> {
+                            checkFirstSplitDeadline();
+                            return null;
+                        }, SplitTaskCleanup.executor());
+            }
         }
+    }
+
+    // Check on admission too, in case the timeout callback is still queued.
+    void checkFirstSplitDeadline() {
+        if (!firstSplitOverdue()) {
+            return;
+        }
+        synchronized (readinessLock) {
+            if (sampleSplit != null || !needMoreSplit()) {
+                return;
+            }
+            exception = firstSplitTimeout(deferredTimeoutMillis);
+        }
+        stop();
+    }
+
+    private boolean firstSplitOverdue() {
+        return firstSplitDeadline != null && sampleSplit == null && !scheduleFinished.get()
+                && System.nanoTime() - enumerationStartNanos >= TimeUnit.MILLISECONDS.toNanos(deferredTimeoutMillis);
+    }
+
+    private void signalFirstResult() {
+        if (firstSplitDeadline != null) {
+            firstSplitDeadline.complete(null);
+        }
+        readinessLock.notifyAll();
     }
 
     public ConnectorScanContext getScanContext() {
@@ -448,7 +490,7 @@ public class SplitAssignment {
             if (sampleSplit == null && needMoreSplit()) {
                 sampleSplit = splits.iterator().next();
                 firstReadyNanos = System.nanoTime();
-                readinessLock.notifyAll();
+                signalFirstResult();
             }
         }
         return locations;
@@ -596,7 +638,7 @@ public class SplitAssignment {
                 return;
             }
             if (exception == null) {
-                exception = e;
+                exception = firstSplitOverdue() ? firstSplitTimeout(deferredTimeoutMillis) : e;
             } else if (exception != e) {
                 exception.addSuppressed(e);
             }
@@ -610,7 +652,7 @@ public class SplitAssignment {
                 firstReadyNanos = System.nanoTime();
             }
             scheduleFinished.set(true);
-            readinessLock.notifyAll();
+            signalFirstResult();
         }
         notifyAssignment();
         completeTerminationIfReady();
@@ -632,7 +674,7 @@ public class SplitAssignment {
             sampleSplit = null;
             resources = new ArrayList<>(closeableResources);
             closeableResources.clear();
-            readinessLock.notifyAll();
+            signalFirstResult();
         }
         resources.forEach(this::closeResource);
         completeTerminationIfReady();

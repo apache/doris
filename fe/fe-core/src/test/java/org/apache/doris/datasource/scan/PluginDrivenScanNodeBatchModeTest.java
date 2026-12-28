@@ -130,6 +130,27 @@ public class PluginDrivenScanNodeBatchModeTest {
     private static final AtomicInteger NEXT_REFRESH_GENERATION_QUERY = new AtomicInteger();
 
     @Test
+    void defaultOverlapDecisionDoesNotReadColumnHandlesAgain() throws Exception {
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        PluginDrivenScanNode node = streamingNode(provider);
+        ConnectorSession session = Mockito.mock(ConnectorSession.class);
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
+        ConnectorTableHandle handle = Mockito.mock(ConnectorTableHandle.class);
+        Deencapsulation.setField(node, "connectorSession", session);
+        Deencapsulation.setField(node, "cachedMetadata", metadata);
+        Deencapsulation.setField(node, "currentHandle", handle);
+        Deencapsulation.setField(node, "conjuncts", new ArrayList<Expr>());
+        Mockito.doReturn(Mockito.mock(PluginDrivenExternalTable.class)).when(node).getTargetTable();
+        Mockito.doReturn(true).when(node).isBatchMode();
+        Deencapsulation.setField(node, "streamingBatch", true);
+        Deencapsulation.invoke(node, "checkRequiredBackendSemantics");
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(node, "canOverlapSplitPlanning"));
+        Mockito.verify(provider).supportsConcurrentSplitPlanning(Mockito.eq(session), Mockito.eq(handle),
+                Mockito.anyList());
+        Mockito.verify(metadata, Mockito.times(1)).getColumnHandles(session, handle);
+    }
+
+    @Test
     void batchRequestCarriesEligibleBackendCapabilities() throws Exception {
         ConnectContext previous = ConnectContext.get();
         ConnectContext.remove();

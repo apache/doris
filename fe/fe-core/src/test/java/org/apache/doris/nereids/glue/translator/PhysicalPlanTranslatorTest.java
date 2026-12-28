@@ -41,6 +41,7 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
+import org.apache.doris.common.profile.SummaryProfile;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.nereids.NereidsPlanner;
@@ -931,7 +932,15 @@ public class PhysicalPlanTranslatorTest extends TestWithFeService {
             events.add("other");
             return null;
         }).when(other).finalizeForNereids();
-        PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, other));
-        Assertions.assertEquals(ImmutableList.of("start1", "start2", "finish1", "finish2", "other"), events);
+        SummaryProfile profile = Mockito.mock(SummaryProfile.class);
+        Mockito.doAnswer(call -> {
+            events.add("timer");
+            return null;
+        }).when(profile).setGetSplitsStartTime();
+        try (MockedStatic<SummaryProfile> profiles = Mockito.mockStatic(SummaryProfile.class)) {
+            profiles.when(() -> SummaryProfile.getSummaryProfile(Mockito.any())).thenReturn(profile);
+            PhysicalPlanTranslator.finalizeScanNodes(ImmutableList.of(first, second, other));
+        }
+        Assertions.assertEquals(ImmutableList.of("timer", "start1", "start2", "finish1", "finish2", "other"), events);
     }
 }
