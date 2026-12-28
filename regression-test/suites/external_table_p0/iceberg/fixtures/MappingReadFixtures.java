@@ -74,6 +74,7 @@ final class MappingReadFixtures {
         // The first delete removes a whole partition. The second must leave the other NULL key intact.
         delete(table, first, 13, null);
         delete(table, second, null, 2);
+        addBinaryIdentity(catalog, db);
 
         // Exercise every data/delete encoding pair, with NULL as part of a composite equality key.
         for (FileFormat data : new FileFormat[] {FileFormat.PARQUET, FileFormat.ORC, FileFormat.AVRO}) {
@@ -163,6 +164,31 @@ final class MappingReadFixtures {
         return table.io().newOutputFile(table.location() + "/data/" + UUID.randomUUID() + "." + format);
     }
 
+    private static void addBinaryIdentity(Catalog catalog, String db) throws Exception {
+        Schema schema = new Schema(Types.NestedField.optional(1, "rid", INT),
+                Types.NestedField.optional(2, "part_key", Types.BinaryType.get()));
+        TableIdentifier name = TableIdentifier.of(db, "identity_binary");
+        catalog.dropTable(name, true);
+        Table table = catalog.createTable(name, schema, PartitionSpec.builderFor(schema).identity("part_key").build(),
+                Map.of("format-version", "2"));
+        PartitionKey key = new PartitionKey(table.spec(), table.schema());
+        java.nio.ByteBuffer bytes = java.nio.ByteBuffer.wrap(new byte[] {(byte) 0xab, 0});
+        key.set(0, bytes.duplicate());
+        // The equality key cannot be recovered from the Avro record or round-tripped through UTF-8.
+        Schema physical = table.schema().select("rid");
+        DataWriter<Record> writer = new GenericAppenderFactory(physical, table.spec()).newDataWriter(
+                EncryptedFiles.plainAsEncryptedOutput(output(table, "avro")), FileFormat.AVRO, key);
+        try (writer) {
+            for (int id : new int[] {1, 2}) {
+                GenericRecord row = GenericRecord.create(physical);
+                row.setField("rid", id);
+                writer.write(row);
+            }
+        }
+        table.newAppend().appendFile(writer.toDataFile()).commit();
+        delete(table, key, bytes, 1);
+    }
+
     private static PartitionKey addRows(Table table, AppendFiles append, int zone, Integer part, int... ids)
             throws Exception {
         PartitionKey key = new PartitionKey(table.spec(), table.schema());
@@ -185,7 +211,7 @@ final class MappingReadFixtures {
         return key;
     }
 
-    private static void delete(Table table, PartitionKey partition, Integer part, Integer id) throws Exception {
+    private static void delete(Table table, PartitionKey partition, Object part, Integer id) throws Exception {
         Schema keys = id == null ? table.schema().select("part_key") : table.schema().select("rid", "part_key");
         int[] ids = keys.columns().stream().mapToInt(Types.NestedField::fieldId).toArray();
         EqualityDeleteWriter<Record> writer = new GenericAppenderFactory(table.schema(), table.spec(), ids, keys, null)

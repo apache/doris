@@ -18,6 +18,9 @@
 #pragma once
 
 namespace doris::format {
+// Schema dialect is mutually exclusive; representations remain independent choices.
+enum class SchemaInterpretation { STANDARD, HIVE, ICEBERG, PAIMON };
+
 enum class FileFormat {
     PARQUET,
     ORC,
