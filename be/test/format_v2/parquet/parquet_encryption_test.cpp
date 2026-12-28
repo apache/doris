@@ -1517,6 +1517,86 @@ TEST(ParquetEncryptionTest, ColdOpenReclaimsIdleFootersButRespectsPinnedReaders)
     ASSERT_TRUE(next.close().ok());
 }
 
+struct CheckedFooterScan {
+    static Status allocate_page(DorisVector<uint8_t>* page, size_t bytes) {
+        Status status;
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(page->resize(bytes), status);
+        return status;
+    }
+
+    ShardedKVCache cache {1};
+    const TFileEncryptionInfo info = parameters();
+    const std::vector<uint8_t> bytes = encrypted_file();
+
+    Status open(ParquetFileContext& context, const std::string& storage) {
+        io::FileDescription description;
+        description.fs_name = storage;
+        Status status;
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(
+                status = context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr,
+                                      false, description, false, false, &info, nullptr, false,
+                                      &cache),
+                status);
+        return status;
+    }
+};
+
+TEST(ParquetEncryptionTest, AllocatorReclaimsIdleFootersBeforeParsingTheNextFile) {
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "footer-scratch");
+    query->set_enable_check_limit(true);
+    SCOPED_ATTACH_TASK(query);
+    CheckedFooterScan scan;
+    ParquetFileContext first;
+    ASSERT_TRUE(scan.open(first, "storage-a").ok());
+    const auto limit = query->consumption();
+    ASSERT_GT(limit, 0);
+    query->set_limit(limit);
+    ParquetFileContext next;
+    // The scanner can fail to allocate the temporary plaintext buffer before
+    // the parsed metadata reaches its explicit admission check.
+    const auto pinned = scan.open(next, "storage-b");
+    EXPECT_TRUE(pinned.is<ErrorCode::MEM_ALLOC_FAILED>()) << pinned;
+    EXPECT_EQ(next.native_footer_read_calls, 0);
+    ASSERT_TRUE(first.close().ok());
+    EXPECT_EQ(query->consumption(), limit);
+    ASSERT_TRUE(scan.open(next, "storage-b").ok());
+    EXPECT_EQ(next.native_footer_read_calls, 1);
+    ASSERT_TRUE(next.close().ok());
+    EXPECT_EQ(query->consumption(), limit);
+}
+
+TEST(ParquetEncryptionTest, PageAllocationReclaimsOnlyIdleFootersAfterOpen) {
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "page-scratch");
+    query->set_enable_check_limit(true);
+    SCOPED_ATTACH_TASK(query);
+    CheckedFooterScan scan;
+    ParquetFileContext first;
+    ASSERT_TRUE(scan.open(first, "storage-a").ok());
+    const auto limit = query->consumption();
+    std::weak_ptr<const NativeParquetMetadata> idle = first.shared_file_context->metadata_owner;
+    ASSERT_TRUE(first.close().ok());
+    // Both footers can fit at open while a later page buffer requires eviction.
+    ParquetFileContext active;
+    ASSERT_TRUE(scan.open(active, "storage-b").ok());
+    ASSERT_FALSE(idle.expired());
+    ASSERT_EQ(query->consumption(), 2 * limit);
+    constexpr int64_t page_bytes = 64 * 1024;
+    query->set_limit(limit + page_bytes);
+    {
+        DorisVector<uint8_t> page;
+        const auto status = CheckedFooterScan::allocate_page(&page, page_bytes);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_TRUE(idle.expired());
+        EXPECT_EQ(active.native_metadata->to_thrift().num_rows, 8);
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        EXPECT_EQ(query->consumption(), limit + page_bytes);
+    }
+    ASSERT_TRUE(active.close().ok());
+    scan_footer_cache(&scan.cache)->release_idle();
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(query->consumption(), 0);
+}
+
 TEST(ParquetEncryptionTest, ColdFooterAdmissionReclaimsOnlyIdleOwners) {
     auto tracker =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "footer-pressure");

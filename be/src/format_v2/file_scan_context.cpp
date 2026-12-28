@@ -19,9 +19,6 @@
 
 #include <thrift/protocol/TBinaryProtocol.h>
 
-#include <algorithm>
-#include <map>
-
 #include "common/cast_set.h"
 #include "common/status.h"
 #include "format/format_common.h"
@@ -74,56 +71,7 @@ int64_t retained_range_bytes(const TFileRangeDesc& range) {
     }
     return sink->bytes + cast_set<int64_t>(storage);
 }
-
-// Scans of the same query share a limiter, never a footer lookup namespace.
-// Keep only weak handles and take a snapshot before entering any cache lock.
-struct FooterRegistry {
-    using Tracker = std::weak_ptr<MemTrackerLimiter>;
-    using Cache = std::weak_ptr<format::parquet::AuthenticatedFooterCache>;
-    using Scans = std::multimap<Tracker, Cache, std::owner_less<Tracker>>;
-    std::mutex mutex;
-    Scans scans;
-
-    std::vector<Cache> siblings(const Tracker& tracker) {
-        std::vector<Cache> result;
-        std::lock_guard lock(mutex);
-        auto [it, end] = scans.equal_range(tracker);
-        for (; it != end; ++it) {
-            result.push_back(it->second);
-        }
-        return result;
-    }
-};
-
-const std::shared_ptr<FooterRegistry>& footer_registry() {
-    static const auto registry = std::make_shared<FooterRegistry>();
-    return registry;
-}
 } // namespace
-
-struct format::parquet::AuthenticatedFooterCache::Registration {
-    std::shared_ptr<FooterRegistry> registry = footer_registry();
-    FooterRegistry::Scans::iterator entry;
-
-    Registration(const FooterRegistry::Tracker& tracker, const FooterRegistry::Cache& cache) {
-        std::lock_guard lock(registry->mutex);
-        entry = registry->scans.emplace(tracker, cache);
-    }
-
-    ~Registration() {
-        std::lock_guard lock(registry->mutex);
-        registry->scans.erase(entry);
-    }
-};
-
-void format::parquet::AuthenticatedFooterCache::register_tracker(
-        const std::shared_ptr<MemTrackerLimiter>& tracker) {
-    std::call_once(_register_once, [&] {
-        if (auto self = weak_from_this(); !self.expired()) {
-            _registration = std::make_shared<Registration>(tracker, self);
-        }
-    });
-}
 
 std::shared_ptr<format::parquet::AuthenticatedFooterCache> scan_footer_cache(
         ShardedKVCache* cache) {
@@ -209,12 +157,8 @@ bool SplitPayloadCharge::try_consume(const std::shared_ptr<MemTrackerLimiter>& t
     if (local ? local->try_charge(retry) : retry()) {
         return true;
     }
-    // Reclaim one scan at a time, even when a TopN mapping has lost its own cache.
-    // Never hold two reclamation locks or pin all sibling caches during eviction.
-    return std::ranges::any_of(footer_registry()->siblings(tracker), [&](const auto& weak) {
-        auto peer = weak.lock();
-        return peer && peer.get() != local && peer->try_charge(retry);
-    });
+    // A TopN mapping can lose its own scan cache while sibling scans still retain idle bytes.
+    return tracker->try_consume_after_reclaim(bytes);
 }
 
 Status SplitPayloadCharge::grow(int64_t bytes) {

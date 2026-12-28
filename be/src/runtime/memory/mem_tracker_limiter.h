@@ -26,6 +26,7 @@
 #include <cmath> // IWYU pragma: keep
 #include <list>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -128,6 +129,15 @@ public:
         _enable_check_limit = enable_check_limit;
     }
     Status check_limit(int64_t bytes = 0);
+
+    // A scan may keep idle entries charged to the query. Give them a chance
+    // to release memory before rejecting an unrelated allocation or reservation.
+    struct Reclaimable {
+        virtual ~Reclaimable() = default;
+        virtual void release_idle() = 0;
+    };
+    void register_cache(const std::shared_ptr<Reclaimable>& cache);
+    bool try_consume_after_reclaim(int64_t bytes) { return _try_reclaim(bytes, true); }
     // Log the memory usage when memory limit is exceeded.
     std::string tracker_limit_exceeded_str();
 
@@ -194,7 +204,7 @@ public:
     }
 
     bool try_reserve(int64_t bytes) {
-        if (try_consume(bytes)) {
+        if (try_consume(bytes) || try_consume_after_reclaim(bytes)) {
             _reserved_counter.add(bytes);
             return true;
         } else {
@@ -231,6 +241,8 @@ public:
     bool is_group_commit_load {false};
 
 private:
+    bool _try_reclaim(int64_t bytes, bool charge);
+
     // When the accumulated untracked memory value exceeds the upper limit,
     // the current value is returned and set to 0.
     // Thread safety.
@@ -265,6 +277,9 @@ private:
     bool _enable_print_log_usage = false;
 
     std::shared_ptr<MemTrackerLimiter> _write_tracker;
+
+    std::mutex _caches_mutex;
+    std::vector<std::weak_ptr<Reclaimable>> _caches;
 
     struct AddressSanitizer {
         size_t size;
@@ -304,7 +319,7 @@ inline Status MemTrackerLimiter::check_limit(int64_t bytes) {
     // and its reserve is set to true. So that it will not reach this logic.
     // Only query and load job has exec_mem_limit and the _limit > 0, other memtracker limiter's _limit is -1 so
     // it will not take effect.
-    if (consumption() + bytes > _limit) {
+    if (consumption() + bytes > _limit && !_try_reclaim(bytes, false)) {
         return Status::MemoryLimitExceeded(fmt::format("failed alloc size {}, {}",
                                                        PrettyPrinter::print_bytes(bytes),
                                                        tracker_limit_exceeded_str()));
