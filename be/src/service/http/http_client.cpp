@@ -426,7 +426,7 @@ Status HttpClient::init(const std::string& url, bool set_fail_on_error) {
     }
 
 #ifndef BE_TEST
-    set_auth_token(ExecEnv::GetInstance()->cluster_info()->curr_auth_token);
+    set_auth_token(ExecEnv::GetInstance()->cluster_info()->get_auth_token());
 #endif
     return Status::OK();
 }
