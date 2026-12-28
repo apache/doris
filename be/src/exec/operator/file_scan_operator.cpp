@@ -30,6 +30,8 @@
 #include "exec/scan/scanner_context.h"
 #include "format/format_common.h"
 #include "format_v2/parquet/parquet_profile.h"
+#include "io/cache/block_file_cache_profile.h"
+#include "runtime/file_scan_profile.h"
 #include "storage/id_manager.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
@@ -49,6 +51,17 @@ FileScanLocalState::FileScanLocalState(RuntimeState* state, OperatorXBase* paren
         : ScanLocalState<FileScanLocalState>(state, parent) {}
 
 FileScanLocalState::~FileScanLocalState() = default;
+
+const io::FileCacheProfileReporter& FileScanLocalState::file_cache_profile_reporter() {
+    // All file scanners in this local state publish to the same scanner profile.
+    // Register the counters only once; later updates already use atomic counters.
+    std::call_once(_file_cache_profile_initialized, [this] {
+        // FileScannerV2::init has already registered the IO parent.
+        _file_cache_profile_reporter = std::make_unique<io::FileCacheProfileReporter>(
+                scanner_profile(), file_scan_profile::IO);
+    });
+    return *_file_cache_profile_reporter;
+}
 
 PushDownType FileScanLocalState::_should_push_down_binary_predicate(
         VectorizedFnCall* fn_call, VExprContext* expr_ctx, Field& constant_val,

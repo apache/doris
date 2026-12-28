@@ -252,11 +252,6 @@ FileScannerV2::RealtimeCounterDeltas FileScannerV2::TEST_collect_realtime_counte
                                             last_read_rows, last_bytes_read_from_local,
                                             last_bytes_read_from_remote);
 }
-
-void FileScannerV2::TEST_report_file_cache_profile(
-        RuntimeProfile* profile, const io::FileCacheStatistics& file_cache_statistics) {
-    _report_file_cache_profile(profile, file_cache_statistics);
-}
 #endif
 
 FileScannerV2::FileScannerV2(RuntimeState* state, FileScanLocalState* local_state, int64_t limit,
@@ -1386,7 +1381,8 @@ void FileScannerV2::_collect_profile_before_close() {
         file_cache_delta.remote_only_on_miss_threshold_bytes =
                 _file_cache_statistics->remote_only_on_miss_threshold_bytes;
         file_cache_delta.peer_hosts = _file_cache_statistics->peer_hosts;
-        _report_file_cache_profile(_profile, file_cache_delta);
+        _local_state->cast<FileScanLocalState>().file_cache_profile_reporter().update(
+                &file_cache_delta);
         _state->get_query_ctx()->resource_ctx()->io_context()->update_bytes_write_into_cache(
                 file_cache_delta.bytes_write_into_cache);
         _reported_file_cache_statistics = *_file_cache_statistics;
@@ -1409,13 +1405,6 @@ void FileScannerV2::_collect_profile_before_close() {
     // Query profiles can be collected before Scanner::close() runs. Publish condition-cache
     // counters here as well, using deltas so this method and close() cannot double count.
     _report_condition_cache_profile();
-}
-
-void FileScannerV2::_report_file_cache_profile(
-        RuntimeProfile* profile, const io::FileCacheStatistics& file_cache_statistics) {
-    file_scan_profile::ensure_hierarchy(profile);
-    io::FileCacheProfileReporter cache_profile(profile, file_scan_profile::IO);
-    cache_profile.update(&file_cache_statistics);
 }
 
 bool FileScannerV2::_should_update_load_counters() const {

@@ -18,6 +18,7 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
 #include <string>
 
 #include "common/logging.h"
@@ -26,6 +27,10 @@
 #include "exec/operator/scan_operator.h"
 #include "exec/scan/split_source_connector.h"
 #include "format/format_common.h"
+
+namespace doris::io {
+struct FileCacheProfileReporter;
+}
 
 namespace doris::format::parquet {
 class ParquetProfileCache;
@@ -95,6 +100,9 @@ private:
     PushDownType _should_push_down_binary_predicate(
             VectorizedFnCall* fn_call, VExprContext* expr_ctx, Field& constant_val,
             const std::set<std::string> fn_name) const override;
+    const io::FileCacheProfileReporter& file_cache_profile_reporter();
+    std::once_flag _file_cache_profile_initialized;
+    std::unique_ptr<io::FileCacheProfileReporter> _file_cache_profile_reporter;
     std::shared_ptr<SplitSourceConnector> _split_source = nullptr;
     std::unique_ptr<format::parquet::ParquetProfileCache> _parquet_profile_cache;
     int _max_scanners;

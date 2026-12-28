@@ -86,9 +86,14 @@
 #include "format_v2/table/hive_reader.h"
 #include "format_v2/table/iceberg_reader.h"
 #include "format_v2/table/load_reader.h"
+#include "io/cache/block_file_cache_profile.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/thread_context.h"
+#include "runtime/workload_management/io_context.h"
+#include "runtime/workload_management/resource_context.h"
 #include "storage/id_manager.h"
+#include "testutil/desc_tbl_builder.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/scoped_temp_dir.h"
@@ -3191,18 +3196,62 @@ TEST(FileScannerV2Test, RealtimeCounterDeltasDoNotChargeLocalFileFallbackAsRemot
 }
 
 TEST(FileScannerV2Test, FileCacheStatisticsArePublishedToScannerProfile) {
-    RuntimeProfile profile("file_scanner_v2");
-    io::FileCacheStatistics file_cache_statistics;
-    file_cache_statistics.num_local_io_total = 3;
-    file_cache_statistics.num_remote_io_total = 5;
-    file_cache_statistics.num_peer_io_total = 7;
-    file_cache_statistics.bytes_read_from_local = 11;
-    file_cache_statistics.bytes_read_from_remote = 13;
-    file_cache_statistics.bytes_read_from_peer = 17;
-    file_cache_statistics.bytes_write_into_cache = 19;
-    file_cache_statistics.peer_hosts = {"peer-a", "peer-b"};
+    test::set_config(config::enable_file_cache, true);
+    MockRuntimeState state;
+    ObjectPool pool;
+    DescriptorTblBuilder builder(&pool);
+    builder.declare_tuple() << TupleDescBuilder::SlotType {std::make_shared<DataTypeInt32>(), "k"};
+    auto* descriptors = builder.build();
+    state.set_desc_tbl(descriptors);
+    TPlanNode plan;
+    plan.__set_node_id(0);
+    plan.__set_node_type(TPlanNodeType::FILE_SCAN_NODE);
+    plan.__set_row_tuples({0});
+    plan.__set_nullable_tuples({false});
+    plan.file_scan_node.__set_tuple_id(0);
+    plan.__isset.file_scan_node = true;
+    FileScanOperatorX parent(&pool, plan, 0, *descriptors, 1);
+    FileScanLocalState local(&state, &parent);
+    local._custom_profile = std::make_unique<RuntimeProfile>("scan");
+    ASSERT_TRUE(local._init_profile().ok());
+    auto& profile = *local.scanner_profile();
+    local._max_scanners = 2;
+    state.get_query_ctx()->file_scan_range_params_map[local.parent_id()].__set_src_tuple_id(-1);
+    auto source = std::make_shared<LocalSplitSourceConnector>(std::vector<TScanRangeParams> {}, 2);
+    FileScannerV2 first(&state, &local, -1, source, &profile, nullptr, nullptr);
+    FileScannerV2 second(&state, &local, -1, source, &profile, nullptr, nullptr);
+    ASSERT_TRUE(first.init(&state).ok());
+    ASSERT_TRUE(second.init(&state).ok());
+    auto& stats = *first._file_cache_statistics;
+    stats.peer_hosts = {"peer-a", "peer-b"};
+    stats.num_local_io_total = 3;
+    stats.num_remote_io_total = 5;
+    stats.num_peer_io_total = 7;
+    stats.bytes_read_from_local = 11;
+    second._file_cache_statistics->bytes_read_from_remote = 13;
+    second._file_cache_statistics->bytes_read_from_peer = 17;
+    stats.bytes_write_into_cache = 5;
+    second._file_cache_statistics->bytes_write_into_cache = 14;
 
-    FileScannerV2::TEST_report_file_cache_profile(&profile, file_cache_statistics);
+    auto options = state.query_options();
+    options.__set_enable_file_cache(false);
+    state.set_query_options(options);
+    first._collect_profile_before_close();
+    EXPECT_EQ(nullptr, local._file_cache_profile_reporter);
+    options.__set_enable_file_cache(true);
+    state.set_query_options(options);
+    std::thread worker([&] {
+        SCOPED_ATTACH_TASK(&state);
+        first._collect_profile_before_close();
+    });
+    second._collect_profile_before_close();
+    worker.join();
+    auto* reporter = local._file_cache_profile_reporter.get();
+    ASSERT_NE(nullptr, reporter);
+    first._collect_profile_before_close();
+    second._collect_profile_before_close();
+    EXPECT_EQ(reporter, local._file_cache_profile_reporter.get());
+    EXPECT_EQ(19, state.get_query_ctx()->resource_ctx()->io_context()->bytes_write_into_cache());
 
     ASSERT_NE(profile.get_counter("FileCache"), nullptr);
     EXPECT_EQ(profile.get_counter("NumLocalIOTotal")->value(), 3);
