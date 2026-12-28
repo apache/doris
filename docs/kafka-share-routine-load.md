@@ -2,8 +2,9 @@
 
 By default, Routine Load gives each Kafka partition to one reader. With
 `"kafka_consumer_type" = "share"`, many readers share a partition through a Kafka
-share group. Use it for hot partitions or when you need more readers than partitions.
-Jobs without this property are not affected.
+share group. Use it when you need more readers than partitions. With the default settings
+it does not speed up a hot partition, see [Hot partitions](#hot-partitions). Jobs without
+this property are not affected.
 
 ```sql
 CREATE ROUTINE LOAD events_share ON events
@@ -21,8 +22,8 @@ FROM KAFKA (
 - Upgrade all FEs and BEs first. An older BE pauses a share job instead of loading it.
 - Stop share jobs before a downgrade. An older FE ignores the setting and runs them as
   standard jobs from the latest offset.
-- Use a broker with share groups enabled (Kafka 4.2 or later). librdkafka 2.16 still
-  marks its share consumer as a preview.
+- Use a broker with share groups enabled (Kafka 4.2.1 or later). Kafka 4.2.0 can deadlock
+  (KAFKA-20505). librdkafka 2.16 still marks its share consumer as a preview.
 - `desired_concurrent_number` is required. Kafka admits 200 readers per group by default
   (`group.share.max.size`).
 - Use one share group per job. Jobs in the same group divide the records.
@@ -65,6 +66,28 @@ poll -> load -> commit in Doris -> ACCEPT in Kafka
   topic it commits an empty transaction and starts again.
 - Empty messages are skipped. Rows that fail to parse follow the usual
   `max_error_number` and `max_filter_ratio` rules.
+
+## Hot partitions
+
+Kafka locks at most 2,000 records of a partition at a time for the whole group and frees
+them after ACCEPT. More readers cannot get past this limit:
+
+```text
+highest rows per second of a partition = locked records / seconds per load
+
+2,000 locked records, 0.05 s per load -> about 40,000 rows per second
+```
+
+A standard job has no such limit, so it is faster when rows are small. To speed up a share
+job, raise both settings:
+
+| Setting | Default | Where |
+| --- | --- | --- |
+| `property.max.poll.records` | 500 | The job. Records per load of one reader |
+| `share.partition.max.record.locks` | 2,000 | The share group, Kafka 4.3 or later. Up to 4,000, or 10,000 if the brokers raise `group.share.max.partition.max.record.locks` |
+
+With the defaults, 4 readers per partition (2,000 / 500) use all locks. More readers only
+wait.
 
 ## Limits
 
