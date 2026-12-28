@@ -60,6 +60,13 @@ suite("test_ivm_row_store_alter") {
         time 600
     }
 
+    // Verify TopN lazy materialization reads the pre-ALTER converted row from the row store
+    explain {
+        sql("""SELECT id, grp, val FROM mv_ivm_row_store_hash ORDER BY id LIMIT 1""")
+        contains("VMaterializeNode")
+    }
+    qt_after_alter_topn_before_dml """SELECT id, grp, val FROM mv_ivm_row_store_hash ORDER BY id LIMIT 1"""
+
     // Subsequent DML + strict REFRESH INCREMENTAL must succeed without PLAN_SIGNATURE_MISMATCH
     sql """UPDATE t_ivm_row_store_base SET val = 99 WHERE id = 1"""
     sql """DELETE FROM t_ivm_row_store_base WHERE id = 2"""
@@ -80,6 +87,13 @@ suite("test_ivm_row_store_alter") {
         method != null && !(method.toString() in ["", "\\N"])
     }
     qt_after_row_store_task incrTaskQuery
+
+    // Under committed-mode refresh, the task can report SUCCESS/INCREMENTAL before the new
+    // version becomes VISIBLE; wait for the newly inserted id=3 row to be visible.
+    awaitUntil(60) {
+        def rows = sql_return_maparray("""SELECT id FROM mv_ivm_row_store_hash WHERE id = 3""")
+        rows.size() == 1
+    }
 
     order_qt_after_row_store_incr """SELECT id, grp, val FROM mv_ivm_row_store_hash ORDER BY id"""
 
