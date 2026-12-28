@@ -2234,7 +2234,7 @@ TEST(SearchPredicateCollectorTest, MatchAllDoesNotRequireFieldStatistics) {
     clause.clause_type = "MATCH_ALL_DOCS";
     SearchPredicateCollector collector;
     CollectInfoMap infos;
-    auto status = collector.collect_from_clause(clause, nullptr, nullptr, &infos);
+    auto status = collector.collect_from_clause(clause, nullptr, nullptr, {}, &infos);
     EXPECT_TRUE(status.ok()) << status;
     EXPECT_TRUE(infos.empty());
 }
@@ -2253,7 +2253,7 @@ TEST(SearchPredicateCollectorTest, LucenePureExclusionAllowsFieldlessMatchAll) {
     root.__set_children({all, excluded});
     SearchPredicateCollector collector;
     CollectInfoMap infos;
-    auto status = collector.collect_from_clause(root, nullptr, nullptr, &infos);
+    auto status = collector.collect_from_clause(root, nullptr, nullptr, {}, &infos);
     EXPECT_TRUE(status.ok()) << status;
     EXPECT_TRUE(infos.empty());
 }
@@ -2311,7 +2311,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantSubcolumnIndexForSe
     clause.__set_value("foo");
     SearchPredicateCollector collector;
     CollectInfoMap collect_infos;
-    auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema,
+    auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema, {},
                                               &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
@@ -2373,7 +2373,7 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantParentIndexWithoutT
     clause.__set_value("foo");
     SearchPredicateCollector collector;
     CollectInfoMap collect_infos;
-    auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema,
+    auto status = collector.collect_from_leaf(clause, runtime_state_.get(), tablet_schema, {},
                                               &collect_infos);
     ASSERT_TRUE(status.ok()) << status.msg();
     ASSERT_EQ(collect_infos.size(), 1u);
@@ -2382,6 +2382,210 @@ TEST_F(CollectionStatisticsTest, ExtractCollectInfoForVariantParentIndexWithoutT
     ASSERT_NE(it->second.index_meta, nullptr);
     ASSERT_NE(it->second.owned_index_meta, nullptr);
     EXPECT_EQ(it->second.index_meta->index_name(), "variant_parent_idx");
+}
+
+namespace {
+constexpr int32_t kDualIndexVariantUid = 9010;
+constexpr int64_t kVariantKeywordIndexId = 3001;
+constexpr int64_t kVariantAnalyzedIndexId = 3002;
+
+const std::map<std::string, std::string> kVariantAnalyzedProperties = {
+        {"parser", "english"}, {"support_phrase", "true"}, {"field_pattern", "string_*"}};
+
+// A VARIANT column whose string_* paths have a keyword index declared before an analyzed one,
+// with the extracted column of the path string_subject.
+TabletSchemaSPtr make_dual_index_variant_schema() {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    TabletColumn variant_col;
+    variant_col.set_unique_id(kDualIndexVariantUid);
+    variant_col.set_name("v");
+    variant_col.set_type(FieldType::OLAP_FIELD_TYPE_VARIANT);
+    TabletColumn string_template =
+            make_subcolumn_template("string_*", PatternTypePB::MATCH_NAME_GLOB);
+    variant_col.add_sub_column(string_template);
+    tablet_schema->append_column(variant_col);
+
+    TabletColumn sub_col;
+    sub_col.set_unique_id(-1);
+    sub_col.set_name("v.string_subject");
+    sub_col.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    sub_col.set_parent_unique_id(kDualIndexVariantUid);
+    sub_col.set_path_info(PathInData("v.string_subject"));
+    tablet_schema->append_column(sub_col);
+
+    for (const auto& [index_id, properties] :
+         std::vector<std::pair<int64_t, std::map<std::string, std::string>>> {
+                 {kVariantKeywordIndexId, {{"field_pattern", "string_*"}}},
+                 {kVariantAnalyzedIndexId, kVariantAnalyzedProperties}}) {
+        TabletIndexPB index_pb;
+        index_pb.set_index_id(index_id);
+        index_pb.set_index_name("idx_" + std::to_string(index_id));
+        index_pb.set_index_type(IndexType::INVERTED);
+        index_pb.add_col_unique_id(kDualIndexVariantUid);
+        index_pb.mutable_properties()->insert(properties.begin(), properties.end());
+        TabletIndex index;
+        index.init_from_pb(index_pb);
+        tablet_schema->append_index(std::move(index));
+    }
+    return tablet_schema;
+}
+
+// A SEARCH leaf on v.string_subject, the path FE binds to the index with `bound_properties`.
+VExprSPtr make_variant_path_search(const std::string& clause_type, const std::string& value,
+                                   const std::map<std::string, std::string>& bound_properties) {
+    TSearchClause clause;
+    clause.__set_clause_type(clause_type);
+    clause.__set_field_name("v.string_subject");
+    clause.__set_value(value);
+    TSearchFieldBinding binding;
+    binding.__set_field_name("v.string_subject");
+    binding.__set_slot_index(0);
+    binding.__set_parent_field_name("v");
+    binding.__set_subcolumn_path("string_subject");
+    binding.__set_is_variant_subcolumn(true);
+    if (!bound_properties.empty()) {
+        binding.__set_index_properties(bound_properties);
+    }
+    TSearchParam param;
+    param.__set_root(clause);
+    param.__set_field_bindings({binding});
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::SEARCH_EXPR);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_search_param(param);
+    return VSearchExpr::create_shared(node);
+}
+
+const CollectInfo& variant_path_collect_info(const CollectInfoMap& infos) {
+    auto it = infos.find(
+            StringHelper::to_wstring(std::to_string(kDualIndexVariantUid) + ".v.string_subject"));
+    DORIS_CHECK(it != infos.end());
+    return it->second;
+}
+} // namespace
+
+// FE binds the path to its analyzed index, and SEARCH reads that index for every clause, a keyword
+// EXACT included. The statistics come from that index too, whichever index is declared first.
+TEST_F(CollectionStatisticsTest, SearchVariantPathCollectsTheBoundIndex) {
+    auto schema = make_dual_index_variant_schema();
+    SearchPredicateCollector collector;
+    for (const auto* clause_type : {"PHRASE", "ANY", "ALL", "TERM", "MATCH", "EXACT"}) {
+        CollectInfoMap infos;
+        auto expr =
+                make_variant_path_search(clause_type, "apple database", kVariantAnalyzedProperties);
+        auto status = collector.collect(runtime_state_.get(), schema, expr, &infos);
+        ASSERT_TRUE(status.ok()) << clause_type << ": " << status;
+        ASSERT_EQ(infos.size(), 1U) << clause_type;
+        const auto& info = variant_path_collect_info(infos);
+        ASSERT_NE(info.index_meta, nullptr) << clause_type;
+        EXPECT_EQ(info.index_meta->index_id(), kVariantAnalyzedIndexId) << clause_type;
+    }
+
+    CollectInfoMap infos;
+    auto phrase = make_variant_path_search("PHRASE", "apple database", kVariantAnalyzedProperties);
+    ASSERT_TRUE(collector.collect(runtime_state_.get(), schema, phrase, &infos).ok());
+    const auto& info = variant_path_collect_info(infos);
+    std::vector<std::string> terms;
+    for (const auto& term_info : info.term_infos) {
+        terms.push_back(term_info.get_single_term());
+    }
+    EXPECT_EQ(terms, (std::vector<std::string> {"apple", "database"}));
+}
+
+// FE sends no analyzer for a path whose first index has "parser" = "none". MATCH still reads the
+// analyzed index: a phrase is split with the settings of that index, and the other operators look
+// the whole value up as one term.
+TEST_F(CollectionStatisticsTest, MatchVariantPathWithoutAnalyzerCollectsTheTermsItReads) {
+    auto schema = make_dual_index_variant_schema();
+    constexpr int kSlotId = 45;
+    runtime_state_->_mock_desc_tbl->add_slot_descriptor(SlotId(kSlotId), kDualIndexVariantUid,
+                                                        "v.string_subject", {"string_subject"});
+    const std::vector<std::pair<TExprOpcode::type, std::vector<std::string>>> cases = {
+            {TExprOpcode::MATCH_ANY, {"Apple Database"}},
+            {TExprOpcode::MATCH_ALL, {"Apple Database"}},
+            {TExprOpcode::MATCH_PHRASE_PREFIX, {"Apple Database"}},
+            {TExprOpcode::MATCH_PHRASE, {"apple", "database"}}};
+    for (const auto& [op, expected_terms] : cases) {
+        TMatchPredicate match;
+        match.__set_parser_type("none");
+        match.__set_parser_lowercase(true);
+        match.__set_parser_stopwords("none");
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::MATCH_PRED);
+        node.__set_opcode(op);
+        node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+        node.__set_num_children(2);
+        node.__set_match_predicate(match);
+        auto predicate = VMatchPredicate::create_shared(node);
+        ASSERT_FALSE(predicate->query_analyzer_ctx()->requires_analysis());
+        predicate->add_child(std::make_shared<collection_statistics::MockVSlotRef>(
+                "v.string_subject", SlotId(kSlotId)));
+        predicate->add_child(
+                std::make_shared<collection_statistics::MockVLiteral>("Apple Database"));
+
+        MatchPredicateCollector collector;
+        CollectInfoMap infos;
+        auto status = collector.collect(runtime_state_.get(), schema, predicate, &infos);
+        ASSERT_TRUE(status.ok()) << to_string(op) << ": " << status;
+        ASSERT_EQ(infos.size(), 1U) << to_string(op);
+        const auto& info = variant_path_collect_info(infos);
+        EXPECT_EQ(info.index_meta->index_id(), kVariantAnalyzedIndexId) << to_string(op);
+        std::vector<std::string> terms;
+        for (const auto& term_info : info.term_infos) {
+            terms.push_back(term_info.get_single_term());
+        }
+        EXPECT_EQ(terms, expected_terms) << to_string(op);
+    }
+}
+
+// Without an index bound by FE, each clause reads the index its query type prefers.
+TEST_F(CollectionStatisticsTest, SearchVariantPathWithoutBoundIndexSelectsByClause) {
+    auto schema = make_dual_index_variant_schema();
+    SearchPredicateCollector collector;
+    for (const auto& [clause_type, index_id] :
+         std::vector<std::pair<std::string, int64_t>> {{"PHRASE", kVariantAnalyzedIndexId},
+                                                       {"ANY", kVariantAnalyzedIndexId},
+                                                       {"EXACT", kVariantKeywordIndexId}}) {
+        CollectInfoMap infos;
+        auto expr = make_variant_path_search(clause_type, "apple database", {});
+        auto status = collector.collect(runtime_state_.get(), schema, expr, &infos);
+        ASSERT_TRUE(status.ok()) << clause_type << ": " << status;
+        ASSERT_EQ(infos.size(), 1U) << clause_type;
+        EXPECT_EQ(variant_path_collect_info(infos).index_meta->index_id(), index_id) << clause_type;
+    }
+}
+
+// A phrase reads the analyzed index of the field and EXACT its keyword index, so one set of
+// statistics cannot serve both clauses.
+TEST_F(CollectionStatisticsTest, SearchClausesReadingDifferentIndexesOfOneFieldFail) {
+    auto schema = create_tablet_schema_with_inverted_index();
+    TabletIndex keyword;
+    keyword._index_id = 10;
+    keyword._index_type = IndexType::INVERTED;
+    keyword._col_unique_ids.push_back(1);
+    schema->append_index(std::move(keyword));
+
+    TSearchClause phrase;
+    phrase.__set_clause_type("PHRASE");
+    phrase.__set_field_name("content");
+    phrase.__set_value("apple banana");
+    TSearchClause exact = phrase;
+    exact.__set_clause_type("EXACT");
+    TSearchClause root;
+    root.__set_clause_type("OR");
+    root.__set_children({phrase, exact});
+    TSearchParam param;
+    param.__set_root(root);
+    TExprNode node;
+    node.__set_node_type(TExprNodeType::SEARCH_EXPR);
+    node.__set_type(create_type_desc(PrimitiveType::TYPE_BOOLEAN));
+    node.__set_search_param(param);
+
+    SearchPredicateCollector collector;
+    CollectInfoMap infos;
+    auto status = collector.collect(runtime_state_.get(), schema, VSearchExpr::create_shared(node),
+                                    &infos);
+    EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_NOT_SUPPORTED) << status;
 }
 
 } // namespace doris

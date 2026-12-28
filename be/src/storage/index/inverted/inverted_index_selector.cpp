@@ -23,6 +23,7 @@
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "storage/index/inverted/analyzer/analyzer.h"
+#include "storage/index/inverted/inverted_index_parser.h"
 #include "storage/utils.h"
 
 namespace doris::segment_v2 {
@@ -144,6 +145,24 @@ InvertedIndexReaderType infer_inverted_index_reader_type(
         return InvertedIndexReaderType::BKD;
     }
     return InvertedIndexReaderType::UNKNOWN;
+}
+
+SearchIndexSelection search_index_selection(
+        InvertedIndexQueryType query_type, bool is_text_field, bool is_variant_subcolumn,
+        const std::map<std::string, std::string>* bound_index_properties) {
+    SearchIndexSelection selection {.query_type = query_type, .analyzer_key = ""};
+    if (!is_text_field || !is_variant_subcolumn || bound_index_properties == nullptr ||
+        bound_index_properties->empty()) {
+        return selection;
+    }
+    selection.analyzer_key =
+            normalize_analyzer_key(build_analyzer_key_from_properties(*bound_index_properties));
+    if (inverted_index::InvertedIndexAnalyzer::should_analyzer(*bound_index_properties) &&
+        (query_type == InvertedIndexQueryType::EQUAL_QUERY ||
+         query_type == InvertedIndexQueryType::WILDCARD_QUERY)) {
+        selection.query_type = InvertedIndexQueryType::MATCH_ANY_QUERY;
+    }
+    return selection;
 }
 
 } // namespace doris::segment_v2

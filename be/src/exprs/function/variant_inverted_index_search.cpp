@@ -163,23 +163,17 @@ Status FieldReaderResolver::resolve(const std::string& field_name,
                 "iterator for field '{}' is not InvertedIndexIterator", field_name);
     }
 
-    InvertedIndexQueryType effective_query_type = query_type;
     const auto& column_type = data_it->second.second;
     const bool is_text_field =
             column_type != nullptr && is_string_type(column_type->get_storage_field_type());
     auto fb_it = _field_binding_map.find(field_name);
-    std::string analyzer_key;
-    if (is_text_field && is_variant_sub && fb_it != _field_binding_map.end() &&
-        fb_it->second->__isset.index_properties && !fb_it->second->index_properties.empty()) {
-        analyzer_key = normalize_analyzer_key(
-                build_analyzer_key_from_properties(fb_it->second->index_properties));
-        if (inverted_index::InvertedIndexAnalyzer::should_analyzer(
-                    fb_it->second->index_properties) &&
-            (effective_query_type == InvertedIndexQueryType::EQUAL_QUERY ||
-             effective_query_type == InvertedIndexQueryType::WILDCARD_QUERY)) {
-            effective_query_type = InvertedIndexQueryType::MATCH_ANY_QUERY;
-        }
-    }
+    const bool has_bound_index =
+            fb_it != _field_binding_map.end() && fb_it->second->__isset.index_properties;
+    const auto selection =
+            search_index_selection(query_type, is_text_field, is_variant_sub,
+                                   has_bound_index ? &fb_it->second->index_properties : nullptr);
+    const InvertedIndexQueryType effective_query_type = selection.query_type;
+    const std::string& analyzer_key = selection.analyzer_key;
 
     Result<InvertedIndexReaderPtr> reader_result;
     if (column_type) {

@@ -55,4 +55,18 @@ FieldType get_inverted_index_leaf_field_type(const DataTypePtr& column_type);
 InvertedIndexReaderType infer_inverted_index_reader_type(
         FieldType field_type, const std::map<std::string, std::string>& properties);
 
+// The query type and analyzer key that select the inverted index a SEARCH leaf reads.
+struct SearchIndexSelection {
+    InvertedIndexQueryType query_type;
+    std::string analyzer_key;
+};
+
+// A text VARIANT path reads the index FE bound to it: the analyzer key of that index narrows the
+// candidates, and when it is analyzed, an EXACT or WILDCARD leaf reads it as MATCH_ANY. Any other
+// field selects by the leaf's query type alone. SEARCH execution and its BM25 statistics both
+// select by this rule, so a score's statistics come from the index the leaf reads.
+SearchIndexSelection search_index_selection(
+        InvertedIndexQueryType query_type, bool is_text_field, bool is_variant_subcolumn,
+        const std::map<std::string, std::string>* bound_index_properties);
+
 } // namespace doris::segment_v2

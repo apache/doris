@@ -83,12 +83,17 @@ public:
 
 private:
     enum class ClauseTypeCategory { NON_TOKENIZED, TOKENIZED, COMPOUND };
+    // The FE binding of each field of the SEARCH, by field name.
+    using SearchFieldBindings = std::unordered_map<std::string, const TSearchFieldBinding*>;
 
     Status collect_from_clause(const TSearchClause& clause, RuntimeState* state,
                                const TabletSchemaSPtr& tablet_schema,
+                               const SearchFieldBindings& field_bindings,
                                CollectInfoMap* collect_infos);
     Status collect_from_leaf(const TSearchClause& clause, RuntimeState* state,
-                             const TabletSchemaSPtr& tablet_schema, CollectInfoMap* collect_infos);
+                             const TabletSchemaSPtr& tablet_schema,
+                             const SearchFieldBindings& field_bindings,
+                             CollectInfoMap* collect_infos);
     bool is_score_query_type(const std::string& clause_type) const;
     ClauseTypeCategory get_clause_type_category(const std::string& clause_type) const;
 };
