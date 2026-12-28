@@ -28,7 +28,7 @@ Suite.metaClass.checkPaimonReaders = { Closure cases ->
                     "enable_paimon_rust_reader", "enable_push_down_no_group_agg"]
     def saved = settings.collectEntries { [(it): suite.sql("select @@${it}")[0][0]] }
     def markers = [jni: "PaimonJniReadBatchCalls", rust: "PaimonRustReader",
-                   parquet: "ParquetReader", orc: "OrcReader"]
+                   parquet: "ParquetReader", orc: "OrcReader", avro: "AvroReader"]
     // Normalize JDBC numeric widths without treating SQL NULL as the string "null".
     def rows = { List result -> result.collect { row -> row.collect { it?.toString() } } }
     try {
@@ -60,7 +60,7 @@ Suite.metaClass.checkPaimonReaders = { Closure cases ->
                 int raw = counts.group(1) as int
                 int total = counts.group(2) as int
                 Assertions.assertTrue(total > 0 && raw <= total, label)
-                Assertions.assertEquals(readers.contains("parquet") || readers.contains("orc"), raw > 0, label)
+                Assertions.assertEquals(!readers.disjoint(["parquet", "orc", "avro"]), raw > 0, label)
                 Assertions.assertEquals(readers.contains("jni") || readers.contains("rust"), raw < total, label)
             }
         }

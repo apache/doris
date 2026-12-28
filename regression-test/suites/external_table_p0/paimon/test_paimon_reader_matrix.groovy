@@ -190,7 +190,6 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
         sql "INSERT INTO mixed_history VALUES (4,'abc',2),(5,'def',2),(6,NULL,2)"
         checkPaimonReaders { check ->
             formats.each { fmt ->
-                def raw = fmt == "avro" ? ["jni"] : [fmt]
                 String routed = "routed_${fmt}"
                 check("select pt,cast(v*100 as int) from ${routed} order by pt",
                         [[1,100],[2,222],[3,null]], ["jni"], ["jni","rust"])
@@ -239,7 +238,8 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 check("select id from ${gone} where v <=> null", [[2]])
                 check("select id from ${gone} where v is not null", [[3]])
                 String zeros = "zeros_${fmt}"
-                check("select id from ${zeros} order by id", [[1],[2],[3],[4],[5]], raw, ["rust"])
+                // Raw Avro splits also have a native file reader when Rust is disabled.
+                check("select id from ${zeros} order by id", [[1],[2],[3],[4],[5]], [fmt], ["rust"])
                 ["cast('0.0' as double)", "cast('-0.0' as double)"].each { z ->
                     ["d = ${z}", "d <=> ${z}", "d in (${z},42)", "d between ${z} and ${z}"].each { pred ->
                         check("select id from ${zeros} where ${pred} order by id", [[1],[2]])
