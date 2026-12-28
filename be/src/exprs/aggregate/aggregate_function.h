@@ -52,6 +52,8 @@ class AIExecutionStatistics;
 struct AggregateFunctionAttr {
     bool is_window_function {false};
     bool is_foreach {false};
+    // Only opt in when the aggregate arena owns the bytes for the full state lifetime.
+    bool use_arena_for_string_min_max {false};
     bool enable_aggregate_function_null_v2 {false};
     bool new_version_percentile {false};
     std::vector<std::string> column_names;

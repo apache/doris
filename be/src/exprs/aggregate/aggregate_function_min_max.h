@@ -138,6 +138,29 @@ private:
     using Base = IAggregateFunctionDataHelper<Data, AggregateFunctionsSingleValue<Data>>;
     using IAggregateFunction::argument_types;
 
+    static constexpr bool is_string_min =
+            std::is_same_v<Data, AggregateFunctionMinData<SingleValueDataString>> ||
+            std::is_same_v<Data, AggregateFunctionMinData<SingleValueDataStringArena>>;
+    static constexpr bool is_string_min_max =
+            is_string_min ||
+            std::is_same_v<Data, AggregateFunctionMaxData<SingleValueDataString>> ||
+            std::is_same_v<Data, AggregateFunctionMaxData<SingleValueDataStringArena>>;
+
+    template <bool selected>
+    void merge_string_batch(const AggregateDataPtr* places, size_t offset, const IColumn& column,
+                            Arena& arena, size_t num_rows) const {
+        const auto& strings = assert_cast<const ColumnString&>(column);
+        for (size_t i = 0; i < num_rows; ++i) {
+            if constexpr (selected) {
+                if (!places[i]) {
+                    continue;
+                }
+            }
+            VectorBufferReader reader(strings.get_data_at(i));
+            this->data(places[i] + offset).template merge_serialized<is_string_min>(reader, arena);
+        }
+    }
+
 public:
     AggregateFunctionsSingleValue(const DataTypes& arguments)
             : IAggregateFunctionDataHelper<Data, AggregateFunctionsSingleValue<Data>>(arguments),
@@ -253,6 +276,15 @@ public:
         }
     }
 
+    void deserialize_and_merge(AggregateDataPtr __restrict place, AggregateDataPtr __restrict rhs,
+                               BufferReadable& buf, Arena& arena) const override {
+        if constexpr (is_string_min_max) {
+            this->data(place).template merge_serialized<is_string_min>(buf, arena);
+        } else {
+            Base::deserialize_and_merge(place, rhs, buf, arena);
+        }
+    }
+
     void deserialize_and_merge_from_column_range(AggregateDataPtr __restrict place,
                                                  const IColumn& column, size_t begin, size_t end,
                                                  Arena& arena) const override {
@@ -264,13 +296,19 @@ public:
             for (size_t i = begin; i <= end; ++i) {
                 this->data(place).change_if_better(data[i], arena);
             }
+        } else if constexpr (is_string_min_max) {
+            const auto& strings = assert_cast<const ColumnString&>(column);
+            for (size_t i = begin; i <= end; ++i) {
+                VectorBufferReader reader(strings.get_data_at(i));
+                this->data(place).template merge_serialized<is_string_min>(reader, arena);
+            }
         } else {
             Base::deserialize_and_merge_from_column_range(place, column, begin, end, arena);
         }
     }
 
     bool needs_deserialize_and_merge_scratch() const override {
-        return !Data::UsesFixedLengthStateSerialization;
+        return !Data::UsesFixedLengthStateSerialization && !is_string_min_max;
     }
 
     void deserialize_and_merge_vec(const AggregateDataPtr* places, size_t offset,
@@ -280,6 +318,8 @@ public:
             const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
             const auto* data = col.get_data().data();
             this->merge_vec(places, offset, AggregateDataPtr(data), arena, num_rows);
+        } else if constexpr (is_string_min_max) {
+            merge_string_batch<false>(places, offset, *column, arena, num_rows);
         } else {
             this->deserialize_vec(rhs, assert_cast<const ColumnString*>(column), arena, num_rows);
             DEFER({ this->destroy_vec(rhs, num_rows); });
@@ -294,6 +334,8 @@ public:
             const auto& col = assert_cast<const ColumnFixedLengthObject&>(*column);
             const auto* data = col.get_data().data();
             this->merge_vec_selected(places, offset, AggregateDataPtr(data), arena, num_rows);
+        } else if constexpr (is_string_min_max) {
+            merge_string_batch<true>(places, offset, *column, arena, num_rows);
         } else {
             this->deserialize_vec(rhs, assert_cast<const ColumnString*>(column), arena, num_rows);
             DEFER({ this->destroy_vec(rhs, num_rows); });

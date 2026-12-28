@@ -231,6 +231,38 @@ TEST_F(SingleValueDataStringTest, LargeStringRealloc) {
     ASSERT_EQ(get_value(data), s2);
 }
 
+TEST_F(SingleValueDataStringTest, ArenaOwnsWinnersAndReusesCapacity) {
+    SingleValueDataStringArena state;
+    auto merge = [&](const std::string& value) {
+        auto states = ColumnString::create();
+        BufferWritable writer(*states);
+        writer.write_binary(static_cast<Int32>(value.size()));
+        writer.write(value.data(), value.size());
+        writer.commit();
+        BufferReadable reader(states->get_data_at(0));
+        state.merge_serialized<true>(reader, arena);
+    };
+    merge(std::string(48, 'z'));
+    EXPECT_EQ(arena.used_size(), 0);
+    merge(std::string(60, 'y'));
+    const auto allocated = arena.used_size();
+    EXPECT_EQ(allocated, 64);
+    merge(std::string(256, 'z'));
+    merge("x");
+    merge(std::string(55, 'w'));
+    EXPECT_EQ(arena.used_size(), allocated);
+
+    auto result = ColumnString::create();
+    state.insert_result_into(*result);
+    EXPECT_EQ(result->get_data_at(0).to_string(), std::string(55, 'w'));
+    state.reset();
+    arena.clear(true);
+    merge(std::string(49, 'v'));
+    EXPECT_EQ(arena.used_size(), 64);
+    state.insert_result_into(*result);
+    EXPECT_EQ(result->get_data_at(1).to_string(), std::string(49, 'v'));
+}
+
 TEST_F(SingleValueDataStringTest, SizeStaticAssert) {
     static_assert(sizeof(SingleValueDataString) == SingleValueDataString::AUTOMATIC_STORAGE_SIZE);
 }

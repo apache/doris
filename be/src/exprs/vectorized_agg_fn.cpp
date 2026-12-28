@@ -277,6 +277,9 @@ Status AggFnEvaluator::prepare(RuntimeState* state, const RowDescriptor& desc,
                     state->be_exec_version(),
                     {.is_window_function = _is_window_function,
                      .is_foreach = is_foreach,
+                     .use_arena_for_string_min_max =
+                             !_is_window_function && !is_foreach &&
+                             (_fn.name.function_name == "min" || _fn.name.function_name == "max"),
                      .enable_aggregate_function_null_v2 =
                              state->enable_aggregate_function_null_v2(),
                      .new_version_percentile =

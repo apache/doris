@@ -40,6 +40,13 @@ AggregateFunctionPtr create_aggregate_function_single_value(const String& name,
     case PrimitiveType::TYPE_CHAR:
     case PrimitiveType::TYPE_VARCHAR:
     case PrimitiveType::TYPE_JSONB:
+        if constexpr (!Data<SingleValueDataString>::IS_ANY) {
+            if (attr.use_arena_for_string_min_max) {
+                return creator_without_type::create_unary_arguments<
+                        AggregateFunctionsSingleValue<Data<SingleValueDataStringArena>>>(
+                        argument_types, result_is_nullable, attr);
+            }
+        }
         return creator_without_type::create_unary_arguments<
                 AggregateFunctionsSingleValue<Data<SingleValueDataString>>>(
                 argument_types, result_is_nullable, attr);
