@@ -292,8 +292,8 @@ public class HudiConnector implements Connector {
 
     @Override
     public void invalidatePartition(String dbName, String tableName, List<String> partitionNames) {
-        // An HMS partition refresh need not advance Hudi's timeline. The view is scoped to the table.
-        invalidateTable(dbName, tableName);
+        // The listing may change without advancing the timeline. Keep table metadata and statistics warm.
+        metaCache.invalidatePartitionCollection(dbName, tableName);
     }
 
     /**

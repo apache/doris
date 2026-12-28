@@ -85,7 +85,7 @@ final class HudiFileSystemViewCache {
             return;
         }
         views = owner.create(MetaCacheDefinition.<Key, Entry>builder("hudi-fs-view", spec,
-                k -> ScopePath.table(k.db(), k.table()))
+                k -> ScopePath.partitionCollection(k.db(), k.table()))
                 .removalListener((k, entry, reason) -> entry.retire())
                 .discardListener((k, entry) -> entry.retire())
                 .sizeEstimator((k, entry) -> MetaCacheSizeEstimate.incomplete("mutable Hudi filesystem view"))
@@ -102,20 +102,36 @@ final class HudiFileSystemViewCache {
             }
         }
         // An incompatible or busy view must not advance the statement's timeline.
-        HoodieMetadataConfig metadata = HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build();
-        HoodieTableFileSystemView local = FileSystemViewManager.createInMemoryFileSystemView(
-                new HoodieLocalEngineContext(client.getStorageConf()), client, metadata);
+        HoodieTableFileSystemView local = createFullView(client, metadataEnabled);
         return new Lease(local, local::close);
+    }
+
+    static HoodieTableFileSystemView createFullView(HoodieTableMetaClient client, boolean metadataEnabled) {
+        // A MOR delta after a pending compaction belongs to its new slice. Hudi's default factory
+        // drops pending instants, hiding that slice from the merge even when the delta is committed.
+        return FileSystemViewManager.createInMemoryFileSystemViewWithTimeline(
+                new HoodieLocalEngineContext(client.getStorageConf()), client,
+                HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build(),
+                client.getActiveTimeline().getCommitsAndCompactionTimeline().filterCompletedAndCompactionInstants());
     }
 
     private Lease tryAcquire(Key key, HoodieTableMetaClient client) {
         Entry entry;
         try {
-            entry = views.get(key, k -> create(client, k.metadataEnabled()));
-        } catch (IllegalStateException | IllegalArgumentException e) {
-            // ALTER may retire the cache after statement resolution. A concurrent layout upgrade
-            // can also make Hudi reject reload() with the statement's frozen layout version.
+            // Only the elected caller loads synchronously. A concurrent scan has its own frozen
+            // client and need not wait for a load that a refresh may already have superseded.
+            entry = views.getOrLoadFuture(key, k -> create(client, k.metadataEnabled()))
+                    .toCompletableFuture().getNow(null);
+        } catch (RuntimeException e) {
+            // ALTER may retire the cache, or a layout upgrade may reject the frozen layout on reload.
+            boolean incompatible = e instanceof IllegalStateException || e instanceof IllegalArgumentException;
+            if (!canUsePrivateView(e, incompatible)) {
+                throw e;
+            }
             LOG.debug("Cannot acquire cached Hudi view, using the statement client", e);
+            return null;
+        }
+        if (entry == null) {
             return null;
         }
         // Never evict a replacement installed by a concurrent refresh.
@@ -123,7 +139,7 @@ final class HudiFileSystemViewCache {
                 .ifPresent(o -> o.invalidateIfCurrent(() -> true)));
     }
 
-    private static boolean recoverableRefreshFailure(Throwable failure) {
+    private static boolean canUsePrivateView(Throwable failure, boolean incompatible) {
         if (Thread.currentThread().isInterrupted()) {
             return false;
         }
@@ -136,7 +152,7 @@ final class HudiFileSystemViewCache {
             }
             ioFailure |= cause instanceof IOException || cause instanceof HoodieIOException;
         }
-        return ioFailure;
+        return incompatible || ioFailure;
     }
 
     private Entry create(HoodieTableMetaClient source, boolean metadataEnabled) {
@@ -146,11 +162,10 @@ final class HudiFileSystemViewCache {
         if (!source.getTableConfig().getProps().equals(client.getTableConfig().getProps())) {
             throw new IllegalStateException("Hudi table properties changed during view creation");
         }
-        HoodieMetadataConfig metadata = HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build();
-        HoodieLocalEngineContext ctx = new HoodieLocalEngineContext(client.getStorageConf());
         HoodieTableFileSystemView view = config.isIncrementalTimelineSyncEnabled()
-                ? HudiIncrementalFileSystemView.create(ctx, client, metadata)
-                : FileSystemViewManager.createInMemoryFileSystemView(ctx, client, metadata);
+                ? HudiIncrementalFileSystemView.create(new HoodieLocalEngineContext(client.getStorageConf()), client,
+                        HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build())
+                : createFullView(client, metadataEnabled);
         return new Entry(client, view);
     }
 
@@ -186,7 +201,7 @@ final class HudiFileSystemViewCache {
                         view.sync();
                     } catch (RuntimeException | Error e) {
                         invalidate.run();
-                        if (!recoverableRefreshFailure(e)) {
+                        if (!canUsePrivateView(e, false)) {
                             throw e;
                         }
                         // Only the cached client's extra refresh failed. Let the frozen statement

@@ -48,7 +48,6 @@ import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieInstantTimeGenerator;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
 import org.apache.hudi.common.table.timeline.TimelineUtils.HollowCommitHandling;
-import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.common.util.Option;
 import org.apache.hudi.internal.schema.InternalSchema;
@@ -1047,12 +1046,8 @@ public class HudiScanPlanProvider implements ConnectorScanPlanProvider {
      */
     static List<String> listPartitionPathsAsOf(HoodieTableMetaClient metaClient, List<String> allPaths,
             String queryInstant) throws Exception {
-        HoodieMetadataConfig metadataConfig = HoodieMetadataConfig.newBuilder()
-                .enable(HoodieTableMetadataUtil.isFilesPartitionAvailable(metaClient))
-                .build();
-        HoodieLocalEngineContext engineCtx = new HoodieLocalEngineContext(metaClient.getStorageConf());
-        try (HoodieTableFileSystemView fsView = FileSystemViewManager.createInMemoryFileSystemView(
-                engineCtx, metaClient, metadataConfig)) {
+        try (HoodieTableFileSystemView fsView = HudiFileSystemViewCache.createFullView(
+                metaClient, HoodieTableMetadataUtil.isFilesPartitionAvailable(metaClient))) {
             List<String> asOf = new ArrayList<>(allPaths.size());
             int unresolved = 0;
             for (String partitionPath : allPaths) {

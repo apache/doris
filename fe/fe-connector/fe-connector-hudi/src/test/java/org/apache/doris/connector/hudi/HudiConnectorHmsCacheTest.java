@@ -171,6 +171,30 @@ public class HudiConnectorHmsCacheTest {
 
     // ── REFRESH flush wiring ───────────────────────────────────────────────────────────────────────────────
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void partitionEventPreservesTableMetadata(boolean retain) {
+        Map<String, String> props = HudiTestProperties.minimalMap();
+        props.put("hoodie.filesystem.view.incr.timeline.sync.enable", Boolean.toString(retain));
+        HudiConnector connector = connector(props, 1L);
+        FakeHmsClient delegate = new FakeHmsClient(ONE_PARTITION);
+        HmsClient cache = connector.wrapWithCache(delegate);
+        HmsTableInfo table = cache.getTable("db", "t");
+        cache.listPartitionNames("db", "t", -1);
+
+        connector.invalidatePartition("db", "t", ONE_PARTITION);
+        Assertions.assertTrue(cache.tableExists("db", "t"));
+        Assertions.assertSame(table, cache.getTable("db", "t"));
+        Assertions.assertEquals(0, delegate.existsCalls);
+        Assertions.assertEquals(1, delegate.tableCalls);
+        cache.listPartitionNames("db", "t", -1);
+        Assertions.assertEquals(2, delegate.cachedCalls);
+
+        connector.invalidateTable("db", "t");
+        cache.getTable("db", "t");
+        Assertions.assertEquals(2, delegate.tableCalls);
+    }
+
     @Test
     public void invalidateTableFlushesCache() {
         FakeHmsClient delegate = new FakeHmsClient(ONE_PARTITION);
@@ -281,6 +305,8 @@ public class HudiConnectorHmsCacheTest {
     private static final class FakeHmsClient implements HmsClient {
         int cachedCalls;
         int freshCalls;
+        int tableCalls;
+        int existsCalls;
         private List<String> names;
 
         FakeHmsClient(List<String> names) {
@@ -316,12 +342,14 @@ public class HudiConnectorHmsCacheTest {
 
         @Override
         public boolean tableExists(String dbName, String tableName) {
-            throw new UnsupportedOperationException();
+            existsCalls++;
+            return true;
         }
 
         @Override
         public HmsTableInfo getTable(String dbName, String tableName) {
-            throw new UnsupportedOperationException();
+            tableCalls++;
+            return HmsTableInfo.builder().dbName(dbName).tableName(tableName).build();
         }
 
         @Override
