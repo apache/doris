@@ -19,6 +19,7 @@ package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.SlotDescriptor;
+import org.apache.doris.analysis.SlotId;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
 import org.apache.doris.catalog.Column;
@@ -149,9 +150,23 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
         Assertions.assertTrue(predicates.isEmpty());
     }
 
+    @Test
+    public void projectedInputSurvivesWhenOnlyItsPredicateIsProven() throws Exception {
+        List<Expr> predicates = new ArrayList<>(planConjuncts("a = 1 and b = 2"));
+        Expr residual = predicates.get(1);
+        SlotId projected = predicates.get(0).getInputSlotRef().iterator().next().getDesc().getId();
+        Assertions.assertEquals(List.of(0, 1), readColumns(predicates, Set.of(0), Set.of(0), -1, Set.of(projected)));
+        Assertions.assertEquals(List.of(residual), predicates);
+    }
+
     // Exercise the translator and final file-slot mapping, including the positions passed to BE.
     private List<Integer> readColumns(List<Expr> predicates, Set<Integer> first, Set<Integer> second, int limit)
             throws Exception {
+        return readColumns(predicates, first, second, limit, Set.of());
+    }
+
+    private List<Integer> readColumns(List<Expr> predicates, Set<Integer> first, Set<Integer> second,
+            int limit, Set<SlotId> projected) throws Exception {
         PluginDrivenScanNode node = nodeWith(predicates, false);
         TupleDescriptor desc = new TupleDescriptor(new TupleId(1));
         List<Column> schema = new ArrayList<>();
@@ -173,7 +188,7 @@ public class PluginDrivenScanNodeCastPredicateTest extends TestWithFeService {
         node.sessionVariable = new SessionVariable();
         Mockito.doReturn((long) limit).when(node).getLimit();
         Deencapsulation.invoke(new PhysicalPlanTranslator(), "updateScanSlotsMaterialization",
-                node, Set.copyOf(desc.getAllSlotIds()), Set.of(), new PlanTranslatorContext());
+                node, Set.copyOf(desc.getAllSlotIds()), projected, new PlanTranslatorContext());
         ConnectorScanRange left = Mockito.mock(ConnectorScanRange.class);
         ConnectorScanRange right = Mockito.mock(ConnectorScanRange.class);
         Mockito.when(left.getPartitionEnforcedConjuncts()).thenReturn(first);

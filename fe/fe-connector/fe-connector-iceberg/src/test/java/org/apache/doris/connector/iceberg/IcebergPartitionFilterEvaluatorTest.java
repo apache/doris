@@ -28,6 +28,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
@@ -68,7 +69,43 @@ class IcebergPartitionFilterEvaluatorTest {
                 timestampPredicate(ConnectorComparison.Operator.LT, "2026-10-13T00:00:00"),
                 timestampPredicate(ConnectorComparison.Operator.GE, "2026-10-12T13:00:00")));
         Assertions.assertEquals(Set.of(0, 1), new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition));
+                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition, FileFormat.PARQUET));
+    }
+
+    @Test
+    void mixedPreEpochDayKeepsTheRowFilter() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).day("ts").build();
+        PartitionData partition = new PartitionData(spec.partitionType());
+        // A single Java-written file can contain both noon on Dec 30 and Dec 31 00:00:00.999999.
+        var day = Transforms.<Long>day().bind(Types.TimestampType.withoutZone());
+        partition.set(0, day.apply(-129600000000L));
+        Assertions.assertEquals(day.apply(-86399000001L), partition.get(0, Integer.class));
+        DataFile mixed = DataFiles.builder(spec).withPath("data/mixed.parquet")
+                .withPartition(partition).withFileSizeInBytes(1024).withRecordCount(2).build();
+        Expression beforeMidnight = Expressions.lessThan("ts", -86400000000L);
+        Assertions.assertTrue(new InclusiveMetricsEvaluator(SCHEMA, beforeMidnight).eval(mixed));
+        Assertions.assertTrue(new Evaluator(spec.partitionType(), Projections.strict(spec).project(beforeMidnight))
+                .eval(mixed.partition()));
+        ConnectorExpression filter = timestampPredicate(ConnectorComparison.Operator.LT, "1969-12-31T00:00:00");
+        IcebergPartitionFilterEvaluator evaluator = new IcebergPartitionFilterEvaluator(SCHEMA, ZoneOffset.UTC, filter);
+        Assertions.assertTrue(evaluator.enforced(spec, partition, FileFormat.PARQUET).isEmpty());
+    }
+
+    @Test
+    void orcSkippedHourKeepsLocalTimeBoundsWithoutDisablingOtherProofs() {
+        PartitionSpec spec = PartitionSpec.builderFor(SCHEMA).hour("ts").identity("id").build();
+        PartitionData partition = new PartitionData(spec.partitionType());
+        partition.set(0, 475010);
+        partition.set(1, 7);
+        ConnectorExpression filter = new ConnectorAnd(List.of(
+                timestampPredicate(ConnectorComparison.Operator.GE, "2024-03-10T02:00:00"),
+                timestampPredicate(ConnectorComparison.Operator.LT, "2024-03-10T03:00:00"),
+                intPredicate(ConnectorComparison.Operator.EQ, 7)));
+        IcebergPartitionFilterEvaluator evaluator = new IcebergPartitionFilterEvaluator(
+                SCHEMA, java.time.ZoneId.of("America/New_York"), filter);
+        Assertions.assertEquals(Set.of(0, 1, 2), evaluator.enforced(spec, partition, FileFormat.PARQUET));
+        Assertions.assertEquals(Set.of(2), evaluator.enforced(spec, partition, FileFormat.ORC));
+        Assertions.assertEquals(Set.of(0, 1, 2), evaluator.enforced(spec, partition, FileFormat.PARQUET));
     }
 
     @Test
@@ -80,7 +117,7 @@ class IcebergPartitionFilterEvaluatorTest {
                 timestampPredicate(ConnectorComparison.Operator.GE, "2026-10-12T00:00:00"),
                 timestampPredicate(ConnectorComparison.Operator.LT, "2026-10-13T00:00:00")));
         Assertions.assertTrue(new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition).isEmpty());
+                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition, FileFormat.PARQUET).isEmpty());
     }
 
     @Test
@@ -93,7 +130,7 @@ class IcebergPartitionFilterEvaluatorTest {
                 timestampPredicate(ConnectorComparison.Operator.LT, "2026-10-12T14:00:00"),
                 timestampPredicate(ConnectorComparison.Operator.GE, "2026-10-12T13:30:00")));
         Assertions.assertEquals(Set.of(0, 1), new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition));
+                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition, FileFormat.PARQUET));
     }
 
     @Test
@@ -106,14 +143,14 @@ class IcebergPartitionFilterEvaluatorTest {
                 intPredicate(ConnectorComparison.Operator.LT, 30),
                 intPredicate(ConnectorComparison.Operator.EQ, 21)));
         Assertions.assertTrue(new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, predicates).enforced(truncate, values).isEmpty());
+                SCHEMA, ZoneOffset.UTC, predicates).enforced(truncate, values, FileFormat.PARQUET).isEmpty());
 
         PartitionSpec bucket = PartitionSpec.builderFor(SCHEMA).bucket("id", 16).build();
         PartitionData bucketValues = new PartitionData(bucket.partitionType());
         bucketValues.set(0, Transforms.<Integer>bucket(16).bind(Types.IntegerType.get()).apply(21));
         Assertions.assertTrue(new IcebergPartitionFilterEvaluator(
                 SCHEMA, ZoneOffset.UTC, intPredicate(ConnectorComparison.Operator.EQ, 21))
-                .enforced(bucket, bucketValues).isEmpty());
+                .enforced(bucket, bucketValues, FileFormat.PARQUET).isEmpty());
     }
 
     @Test
@@ -150,10 +187,10 @@ class IcebergPartitionFilterEvaluatorTest {
                 new ConnectorIsNull(id, true),
                 timestampPredicate(ConnectorComparison.Operator.GE, "2026-10-12T00:00:00")));
         Assertions.assertEquals(Set.of(1, 2), new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition));
+                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition, FileFormat.PARQUET));
         partition.set(0, null);
         Assertions.assertEquals(Set.of(0), new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, new ConnectorIsNull(id, false)).enforced(spec, partition));
+                SCHEMA, ZoneOffset.UTC, new ConnectorIsNull(id, false)).enforced(spec, partition, FileFormat.PARQUET));
     }
 
     private static void assertTruncateRetainsFilter(Type icebergType, ConnectorType dorisType, Number rowValue,
@@ -179,7 +216,7 @@ class IcebergPartitionFilterEvaluatorTest {
         ConnectorExpression predicate = new ConnectorComparison(operator,
                 new ConnectorColumnRef("id", dorisType), new ConnectorLiteral(dorisType, literal));
         Assertions.assertTrue(new IcebergPartitionFilterEvaluator(
-                schema, ZoneOffset.UTC, predicate).enforced(spec, partition).isEmpty());
+                schema, ZoneOffset.UTC, predicate).enforced(spec, partition, FileFormat.PARQUET).isEmpty());
     }
 
     @Test
@@ -193,7 +230,7 @@ class IcebergPartitionFilterEvaluatorTest {
                 new ConnectorIsNull(id, false),
                 new ConnectorIsNull(id, true)));
         Assertions.assertEquals(Set.of(2), new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition));
+                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition, FileFormat.PARQUET));
     }
 
     @Test
@@ -209,7 +246,7 @@ class IcebergPartitionFilterEvaluatorTest {
                 nullNotIn,
                 intPredicate(ConnectorComparison.Operator.GE, 1)));
         Assertions.assertEquals(Set.of(2), new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition));
+                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition, FileFormat.PARQUET));
     }
 
     @Test
@@ -222,10 +259,11 @@ class IcebergPartitionFilterEvaluatorTest {
         ConnectorExpression predicates = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                 new ConnectorColumnRef("renamed_id", type), new ConnectorLiteral(type, 2L));
         Assertions.assertEquals(Set.of(0), new IcebergPartitionFilterEvaluator(
-                renamed, ZoneOffset.UTC, predicates).enforced(spec, partition));
+                renamed, ZoneOffset.UTC, predicates).enforced(spec, partition, FileFormat.PARQUET));
         Assertions.assertTrue(new IcebergPartitionFilterEvaluator(
                 renamed, ZoneOffset.UTC, predicates)
-                .enforced(PartitionSpec.unpartitioned(), new PartitionData(Types.StructType.of())).isEmpty());
+                .enforced(PartitionSpec.unpartitioned(), new PartitionData(Types.StructType.of()),
+                        FileFormat.PARQUET).isEmpty());
     }
 
     private static ConnectorExpression intPredicate(ConnectorComparison.Operator op, int value) {
@@ -255,7 +293,7 @@ class IcebergPartitionFilterEvaluatorTest {
                         new ConnectorLiteral(ts.getType(), LocalDateTime.parse("2021-11-08T00:00:00")))));
         for (String zone : List.of("UTC", "America/New_York", "Asia/Shanghai")) {
             Assertions.assertEquals(Set.of(0, 1), new IcebergPartitionFilterEvaluator(
-                    schema, java.time.ZoneId.of(zone), predicates).enforced(spec, partition));
+                    schema, java.time.ZoneId.of(zone), predicates).enforced(spec, partition, FileFormat.PARQUET));
         }
     }
 
@@ -267,9 +305,9 @@ class IcebergPartitionFilterEvaluatorTest {
         IcebergPartitionFilterEvaluator evaluator = new IcebergPartitionFilterEvaluator(SCHEMA, ZoneOffset.UTC,
                 intPredicate(ConnectorComparison.Operator.EQ, 2));
         IcebergScanRange range = new IcebergScanRange.Builder().path("file:///table/data.parquet")
-                .partitionEnforcedConjuncts(evaluator.enforced(spec, partition)).build();
+                .partitionEnforcedConjuncts(evaluator.enforced(spec, partition, FileFormat.PARQUET)).build();
         partition.set(0, 3);
-        Assertions.assertTrue(evaluator.enforced(spec, partition).isEmpty());
+        Assertions.assertTrue(evaluator.enforced(spec, partition, FileFormat.PARQUET).isEmpty());
         Assertions.assertEquals(Set.of(0), range.getPartitionEnforcedConjuncts());
         ByteArrayOutputStream bytes = new ByteArrayOutputStream();
         try (ObjectOutputStream output = new ObjectOutputStream(bytes)) {
@@ -291,7 +329,7 @@ class IcebergPartitionFilterEvaluatorTest {
         ConnectorExpression predicate = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                 new ConnectorColumnRef("id", type), new ConnectorLiteral(type, 2L));
         Assertions.assertTrue(new IcebergPartitionFilterEvaluator(
-                widened, ZoneOffset.UTC, predicate).enforced(spec, partition).isEmpty());
+                widened, ZoneOffset.UTC, predicate).enforced(spec, partition, FileFormat.PARQUET).isEmpty());
     }
 
     @Test
@@ -302,9 +340,9 @@ class IcebergPartitionFilterEvaluatorTest {
         IcebergPartitionFilterEvaluator evaluator = new IcebergPartitionFilterEvaluator(schema, ZoneOffset.UTC,
                 new ConnectorIsNull(new ConnectorColumnRef("d", ConnectorType.of("DATEV2")), true));
         partition.set(0, Math.toIntExact(LocalDate.of(2026, 10, 12).toEpochDay()));
-        Assertions.assertEquals(Set.of(0), evaluator.enforced(spec, partition));
+        Assertions.assertEquals(Set.of(0), evaluator.enforced(spec, partition, FileFormat.PARQUET));
         partition.set(0, Math.toIntExact(LocalDate.of(12000, 1, 1).toEpochDay()));
-        Assertions.assertTrue(evaluator.enforced(spec, partition).isEmpty());
+        Assertions.assertTrue(evaluator.enforced(spec, partition, FileFormat.PARQUET).isEmpty());
     }
 
     @Test
@@ -317,9 +355,9 @@ class IcebergPartitionFilterEvaluatorTest {
                 new ConnectorLiteral(type, LocalDateTime.parse("2026-10-12T01:00:00")),
                 new ConnectorLiteral(type, LocalDateTime.parse("2026-10-13T01:00:00"))), false);
         IcebergPartitionFilterEvaluator evaluator = new IcebergPartitionFilterEvaluator(SCHEMA, ZoneOffset.UTC, filter);
-        Set<Integer> empty = evaluator.enforced(spec, partition);
+        Set<Integer> empty = evaluator.enforced(spec, partition, FileFormat.PARQUET);
         Assertions.assertTrue(empty.isEmpty());
-        Assertions.assertSame(empty, evaluator.enforced(spec, partition));
+        Assertions.assertSame(empty, evaluator.enforced(spec, partition, FileFormat.PARQUET));
     }
 
     @Test
@@ -331,6 +369,6 @@ class IcebergPartitionFilterEvaluatorTest {
                 timestampPredicate(ConnectorComparison.Operator.GE, "2000-01-01T00:00:00"),
                 new ConnectorIsNull(new ConnectorColumnRef("ts", ConnectorType.of("DATETIMEV2", 27, 6)), true)));
         Assertions.assertTrue(new IcebergPartitionFilterEvaluator(
-                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition).isEmpty());
+                SCHEMA, ZoneOffset.UTC, predicates).enforced(spec, partition, FileFormat.PARQUET).isEmpty());
     }
 }

@@ -26,8 +26,23 @@ suite("test_iceberg_partition_enforced_filters",
     def oldBatch = sql("show variables like 'enable_external_table_batch_mode'")[0][1]
     def oldBatchSize = sql("show variables like 'num_files_in_batch_mode'")[0][1]
 
+    def oldZone = sql("show variables like 'time_zone'")[0][1]
+
     spark_iceberg_multi """
         CREATE DATABASE IF NOT EXISTS demo.partition_enforced_filters_db;
+        DROP TABLE IF EXISTS demo.partition_enforced_filters_db.before_epoch;
+        DROP TABLE IF EXISTS demo.partition_enforced_filters_db.dst_gap;
+        CREATE TABLE demo.partition_enforced_filters_db.before_epoch (ts TIMESTAMP_NTZ, amount INT)
+        USING iceberg PARTITIONED BY (days(ts)) TBLPROPERTIES ('write.format.default'='parquet');
+        INSERT INTO demo.partition_enforced_filters_db.before_epoch VALUES
+            (CAST('1969-12-30 12:00:00' AS TIMESTAMP_NTZ), 10),
+            (CAST('1969-12-31 00:00:00.999999' AS TIMESTAMP_NTZ), 20);
+        CREATE TABLE demo.partition_enforced_filters_db.dst_gap (ts TIMESTAMP_NTZ)
+        USING iceberg PARTITIONED BY (hours(ts)) TBLPROPERTIES ('write.format.default'='orc');
+        INSERT INTO demo.partition_enforced_filters_db.dst_gap VALUES
+            (CAST('2024-03-10 02:30:00' AS TIMESTAMP_NTZ));
+        INSERT INTO demo.partition_enforced_filters_db.dst_gap VALUES
+            (CAST('2024-03-10 02:40:00' AS TIMESTAMP_NTZ));
         DROP TABLE IF EXISTS demo.partition_enforced_filters_db.daily;
         DROP TABLE IF EXISTS demo.partition_enforced_filters_db.transformed;
         DROP TABLE IF EXISTS demo.partition_enforced_filters_db.unpartitioned;
@@ -110,6 +125,25 @@ suite("test_iceberg_partition_enforced_filters",
             contains "PREDICATES:"
             contains "col=ts,"
         }
+        // Compare against a row-level calculation that cannot be removed by the partition proof.
+        def expectedSum = sql """select sum(if(ts < '1969-12-31 00:00:00', amount, 0))
+                                 from ${db}.before_epoch"""
+        assertEquals(expectedSum, sql("select sum(amount) from ${db}.before_epoch where ts < '1969-12-31 00:00:00'"))
+        sql "set time_zone = 'America/New_York'"
+        String gap = "select ts from ${db}.dst_gap where ts >= '2024-03-10 02:00:00' " +
+                "and ts < '2024-03-10 03:00:00' order by ts"
+        explain {
+            sql gap
+            contains "PREDICATES:"
+        }
+        def eagerRows = sql(gap)
+        sql "set enable_external_table_batch_mode = true"
+        explain {
+            sql gap
+            contains "(approximate)inputSplitNum="
+        }
+        assertEquals(eagerRows, sql(gap))
+        sql "set time_zone = '${oldZone}'"
         [false, true].each { batch ->
             sql "set enable_external_table_batch_mode = ${batch}"
             if (batch) {
@@ -136,6 +170,7 @@ suite("test_iceberg_partition_enforced_filters",
             }
         }
     } finally {
+        sql "set time_zone = '${oldZone}'"
         sql "set enable_external_table_batch_mode = ${oldBatch}"
         sql "set num_files_in_batch_mode = ${oldBatchSize}"
     }

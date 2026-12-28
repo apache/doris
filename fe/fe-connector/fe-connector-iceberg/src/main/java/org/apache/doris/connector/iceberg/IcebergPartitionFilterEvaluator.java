@@ -26,6 +26,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorIn;
 import org.apache.doris.connector.spi.pushdown.ConnectorIsNull;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.PartitionSpecParser;
 import org.apache.iceberg.Schema;
@@ -62,6 +63,7 @@ final class IcebergPartitionFilterEvaluator {
     private final IcebergPredicateConverter converter;
     private final List<ConnectorExpression> conjuncts;
     private final Map<Integer, Map<Integer, Evaluator>> evaluators = new HashMap<>();
+    private final Map<Integer, Map<Integer, Evaluator>> orcEvaluators = new HashMap<>();
 
     IcebergPartitionFilterEvaluator(Schema schema, ZoneId zone, ConnectorExpression filter) {
         this.schema = schema;
@@ -70,11 +72,13 @@ final class IcebergPartitionFilterEvaluator {
                 ? ((ConnectorAnd) filter).getConjuncts() : Collections.singletonList(filter);
     }
 
-    Set<Integer> enforced(PartitionSpec spec, StructLike partition) {
+    Set<Integer> enforced(PartitionSpec spec, StructLike partition, FileFormat format) {
         if (spec.isUnpartitioned() || partition == null) {
             return Collections.emptySet();
         }
-        Map<Integer, Evaluator> byIndex = evaluators.computeIfAbsent(spec.specId(), id -> prepare(spec));
+        boolean orc = format == FileFormat.ORC;
+        Map<Integer, Evaluator> byIndex = (orc ? orcEvaluators : evaluators)
+                .computeIfAbsent(spec.specId(), id -> prepare(spec, orc));
         Set<Integer> result = null;
         for (Map.Entry<Integer, Evaluator> entry : byIndex.entrySet()) {
             if (entry.getValue().eval(partition)) {
@@ -87,7 +91,7 @@ final class IcebergPartitionFilterEvaluator {
         return result == null ? Collections.emptySet() : Collections.unmodifiableSet(result);
     }
 
-    private Map<Integer, Evaluator> prepare(PartitionSpec spec) {
+    private Map<Integer, Evaluator> prepare(PartitionSpec spec, boolean orc) {
         // Historical specs retain old names. Rebind by field ID only when source types agree.
         if (spec.fields().stream().anyMatch(field -> schema.findType(field.sourceId()) == null
                 || !schema.findType(field.sourceId()).equals(spec.schema().findType(field.sourceId())))) {
@@ -96,7 +100,7 @@ final class IcebergPartitionFilterEvaluator {
         PartitionSpec bound = PartitionSpecParser.fromJson(schema, PartitionSpecParser.toJson(spec));
         Map<Integer, Evaluator> result = new LinkedHashMap<>();
         for (int index = 0; index < conjuncts.size(); index++) {
-            Expression predicate = exactPredicate(spec, conjuncts.get(index));
+            Expression predicate = exactPredicate(spec, conjuncts.get(index), orc);
             if (predicate != null) {
                 // Only a strict projection can prove every row matches. Bind it once per spec so
                 // large IN lists are not transformed again for each file.
@@ -109,7 +113,7 @@ final class IcebergPartitionFilterEvaluator {
         return result;
     }
 
-    private Expression exactPredicate(PartitionSpec spec, ConnectorExpression expression) {
+    private Expression exactPredicate(PartitionSpec spec, ConnectorExpression expression, boolean orc) {
         ConnectorColumnRef column;
         if (expression instanceof ConnectorComparison) {
             ConnectorComparison comparison = (ConnectorComparison) expression;
@@ -148,7 +152,7 @@ final class IcebergPartitionFilterEvaluator {
             if (!exactColumn(spec, column)) {
                 return null;
             }
-            return isNull.isNegated() ? withNonNullDomain(column, Expressions.notNull(column.getColumnName()))
+            return isNull.isNegated() ? withNonNullDomain(spec, column, Expressions.notNull(column.getColumnName()))
                     : Expressions.isNull(column.getColumnName());
         } else {
             // SCAN conversion can widen AND, NOT and unsupported leaves. Such an expression
@@ -159,6 +163,11 @@ final class IcebergPartitionFilterEvaluator {
             return null;
         }
         Types.NestedField source = schema.findField(column.getColumnName());
+        // ORC decodes local timestamps through the session zone. A skipped DST hour can
+        // satisfy Iceberg's civil-time bounds even though the decoded value cannot.
+        if (orc && Types.TimestampType.withoutZone().equals(source.type())) {
+            return null;
+        }
         // Iceberg numeric truncate and its strict projection can overflow at signed minima,
         // for both partition values and predicate bounds. A TRUE residual alone cannot prove
         // these value filters redundant; keep them until wraparound can be excluded exactly.
@@ -173,10 +182,10 @@ final class IcebergPartitionFilterEvaluator {
         }
         // Iceberg's negated predicates may match NULL. SQL comparisons and IN/NOT IN with
         // non-NULL literals do not; retain that distinction in the proof, e.g. id != 1.
-        return withNonNullDomain(column, converted.get(0));
+        return withNonNullDomain(spec, column, converted.get(0));
     }
 
-    private Expression withNonNullDomain(ConnectorColumnRef column, Expression predicate) {
+    private Expression withNonNullDomain(PartitionSpec spec, ConnectorColumnRef column, Expression predicate) {
         String name = column.getColumnName();
         Expression domain = Expressions.notNull(name);
         Type type = schema.findType(name);
@@ -188,8 +197,13 @@ final class IcebergPartitionFilterEvaluator {
                     Expressions.greaterThanOrEqual(name, MIN_DATE_DAYS),
                     Expressions.lessThanOrEqual(name, MAX_DATE_DAYS)));
         } else if (type.typeId() == Type.TypeID.TIMESTAMP) {
+            // Iceberg 1.12 may place a pre-epoch timestamp ending in .999999 in the
+            // preceding time bucket. Only trust transformed buckets at or after the epoch.
+            int id = schema.findField(name).fieldId();
+            boolean transformed = spec.fields().stream().anyMatch(field -> field.sourceId() == id
+                    && !field.transform().isIdentity());
             domain = Expressions.and(domain, Expressions.and(
-                    Expressions.greaterThanOrEqual(name, MIN_TIMESTAMP_MICROS),
+                    Expressions.greaterThanOrEqual(name, transformed ? 0L : MIN_TIMESTAMP_MICROS),
                     Expressions.lessThanOrEqual(name, MAX_TIMESTAMP_MICROS)));
         }
         return Expressions.and(domain, predicate);

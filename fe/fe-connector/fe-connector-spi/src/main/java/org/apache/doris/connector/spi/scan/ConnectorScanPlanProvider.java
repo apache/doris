@@ -524,8 +524,10 @@ public interface ConnectorScanPlanProvider {
      * index 0 refers to that whole expression.</p>
      *
      * <p>The default wraps {@link #getScanNodeProperties} in a result WITHOUT conjunct tracking, which makes
-     * {@code PluginDrivenScanNode.pruneConjunctsFromNodeProperties} remove nothing: every conjunct is still
-     * evaluated on BE. That is the safe default — it is NOT "all conjuncts are assumed pushed". Reporting an
+     * {@code PluginDrivenScanNode.pruneConjunctsFromNodeProperties} remove nothing on the basis of properties.
+     * Providers opting into {@link #supportsPartitionEnforcedFilters()} separately let eager scans
+     * remove indices proven by every range. A not-pushed index means keep, whereas a range proof
+     * means remove only after intersection across all ranges. Reporting an
      * empty not-pushed set through {@link ScanNodePropertiesResult#withPushdownTracking} is the opposite
      * claim (everything was pushed, prune them all), so use it only when the pushdown was exact.</p>
      *
