@@ -62,10 +62,13 @@ import org.junit.jupiter.api.io.TempDir;
 import java.io.ByteArrayInputStream;
 import java.math.BigDecimal;
 import java.nio.file.Path;
+import java.time.LocalDateTime;
 import java.time.ZoneId;
+import java.time.ZoneOffset;
 import java.util.Arrays;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.TimeZone;
 
 public class PaimonArrowBatchAdapterTest {
 
@@ -261,6 +264,85 @@ public class PaimonArrowBatchAdapterTest {
     }
 
     @Test
+    public void testNarrowingAtSignedLowerBound() throws Exception {
+        for (int precision : new int[] {7, 8}) {
+            // The lower bound ends in 192 ns. Both precisions first fit at 200 ns.
+            long firstValid = Long.MIN_VALUE + 8;
+            RowType input = DataTypes.ROW(DataTypes.FIELD(0, "ts", DataTypes.TIMESTAMP(precision)));
+            try (RootAllocator allocator = new RootAllocator()) {
+                PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(input, ZoneOffset.UTC, allocator);
+                try (ArrowStreamReader reader = schemaReader(adapter, allocator)) {
+                    VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                    root.allocateNew();
+                    TimeStampVector ts = (TimeStampVector) root.getVector(0);
+                    ts.setSafe(0, Long.MIN_VALUE);
+                    ts.setSafe(1, firstValid - 1);
+                    ts.setSafe(2, firstValid);
+                    ts.setSafe(3, Long.MAX_VALUE);
+                    root.setRowCount(4);
+                    PaimonArrowBatchAdapter.Rows rows = adapter.rows(root);
+                    Assertions.assertThrows(IllegalArgumentException.class, () -> rows.row(0).getTimestamp(0, precision));
+                    Assertions.assertThrows(IllegalArgumentException.class, () -> rows.row(1).getTimestamp(0, precision));
+                    Assertions.assertEquals(224200, rows.row(2).getTimestamp(0, precision).getNanoOfMillisecond());
+                    Assertions.assertEquals(775800, rows.row(3).getTimestamp(0, precision).getNanoOfMillisecond());
+                }
+            }
+        }
+    }
+
+    @Test
+    public void testOrcEpochAndDaylightSavingGap() throws Exception {
+        TimeZone previous = TimeZone.getDefault();
+        try {
+            TimeZone.setDefault(TimeZone.getTimeZone("UTC"));
+            checkOrcTimestamp(-1, true);
+            checkOrcTimestamp(-999_000_000, true);
+            checkOrcTimestamp(-999_000_001, false);
+            checkOrcTimestamp(-1_000_000_001, false);
+            checkOrcTimestamp(0, false);
+            TimeZone.setDefault(TimeZone.getTimeZone("Asia/Shanghai"));
+            checkOrcTimestamp(28_800_000_000_000L - 1, true);
+            checkOrcTimestamp(-1, false);
+            TimeZone.setDefault(TimeZone.getTimeZone("America/New_York"));
+            long gap = LocalDateTime.of(2024, 3, 10, 2, 30).toEpochSecond(ZoneOffset.UTC) * 1_000_000_000L;
+            checkOrcTimestamp(gap + 123456789, true);
+            checkOrcTimestamp(gap + 3_600_000_000_000L, false);
+        } finally {
+            TimeZone.setDefault(previous);
+        }
+    }
+
+    private static void checkOrcTimestamp(long nanos, boolean unsafe) throws Exception {
+        RowType input = DataTypes.ROW(DataTypes.FIELD(0, "ts", DataTypes.TIMESTAMP(9)),
+                DataTypes.FIELD(1, "nested", DataTypes.ROW(DataTypes.FIELD(0, "ts", DataTypes.TIMESTAMP(9)))));
+        for (PaimonWriteSchema.OrcFiles files : PaimonWriteSchema.OrcFiles.values()) {
+            try (RootAllocator allocator = new RootAllocator()) {
+                PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(input, ZoneOffset.UTC, allocator, files);
+                try (ArrowStreamReader reader = schemaReader(adapter, allocator)) {
+                    VectorSchemaRoot root = reader.getVectorSchemaRoot();
+                    root.allocateNew();
+                    StructVector nested = (StructVector) root.getVector(1);
+                    ((TimeStampVector) root.getVector(0)).setSafe(0, nanos);
+                    ((TimeStampVector) nested.getChild("ts")).setSafe(0, nanos);
+                    nested.setIndexDefined(0);
+                    root.setRowCount(1);
+                    InternalRow row = adapter.rows(root).row(0);
+                    if (unsafe && files != PaimonWriteSchema.OrcFiles.NONE) {
+                        Assertions.assertThrows(IllegalArgumentException.class, () -> row.getTimestamp(0, 9));
+                        Assertions.assertThrows(IllegalArgumentException.class,
+                                () -> row.getRow(1, 1).getTimestamp(0, 9));
+                    } else {
+                        LocalDateTime expected = LocalDateTime.ofEpochSecond(Math.floorDiv(nanos, 1_000_000_000L),
+                                (int) Math.floorMod(nanos, 1_000_000_000L), ZoneOffset.UTC);
+                        Assertions.assertEquals(expected, row.getTimestamp(0, 9).toLocalDateTime());
+                        Assertions.assertEquals(expected, row.getRow(1, 1).getTimestamp(0, 9).toLocalDateTime());
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
     public void testPrecisionSevenAndEightKeysRoundTrip(@TempDir Path dir)
             throws Exception {
         for (String format : new String[] {"parquet", "orc"}) {
@@ -280,7 +362,7 @@ public class PaimonArrowBatchAdapterTest {
                         BatchTableWrite write = builder.newWrite();
                         BatchTableCommit commit = builder.newCommit()) {
                     PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(
-                            table.rowType(), ZoneId.of("UTC"), allocator);
+                            table.rowType(), ZoneId.of("UTC"), allocator, PaimonWriteSchema.orcFiles(table.options()));
                     try (ArrowStreamReader reader = schemaReader(adapter, allocator)) {
                         VectorSchemaRoot root = reader.getVectorSchemaRoot();
                         root.allocateNew();

@@ -48,19 +48,23 @@ import java.util.List;
 /** Adapts the strict Paimon Arrow transport to Paimon's columnar row view. */
 final class PaimonArrowBatchAdapter {
 
-    private static final WriteVectorVisitor VECTOR_VISITOR = new WriteVectorVisitor();
-
     private final RowType inputType;
     private final Arrow2PaimonVectorConverter[] vectorAdapters;
     private final byte[] serializedArrowSchema;
 
     PaimonArrowBatchAdapter(RowType inputType, ZoneId sessionTimeZone, BufferAllocator allocator)
             throws Exception {
+        this(inputType, sessionTimeZone, allocator, PaimonWriteSchema.OrcFiles.NONE);
+    }
+
+    PaimonArrowBatchAdapter(RowType inputType, ZoneId sessionTimeZone, BufferAllocator allocator,
+            PaimonWriteSchema.OrcFiles files) throws Exception {
         this.inputType = inputType;
+        WriteVectorVisitor visitor = new WriteVectorVisitor(files != PaimonWriteSchema.OrcFiles.NONE);
         this.vectorAdapters = new Arrow2PaimonVectorConverter[inputType.getFieldCount()];
         for (int i = 0; i < vectorAdapters.length; i++) {
             vectorAdapters[i] = Arrow2PaimonVectorConverter.construct(
-                    VECTOR_VISITOR, inputType.getTypeAt(i));
+                    visitor, inputType.getTypeAt(i));
         }
 
         try (VectorSchemaRoot root = ArrowUtils.createVectorSchemaRoot(
@@ -123,6 +127,12 @@ final class PaimonArrowBatchAdapter {
      */
     private static final class WriteVectorVisitor extends
             Arrow2PaimonVectorConverter.Arrow2PaimonVectorConvertorVisitor {
+        private final boolean writesOrc;
+
+        private WriteVectorVisitor(boolean writesOrc) {
+            this.writesOrc = writesOrc;
+        }
+
         @Override
         public Arrow2PaimonVectorConverter visit(VariantType variantType) {
             RowType binaryVariant = DataTypes.ROW(
@@ -142,7 +152,7 @@ final class PaimonArrowBatchAdapter {
             return timestampAdapter(localZonedTimestampType.getPrecision());
         }
 
-        private static Arrow2PaimonVectorConverter timestampAdapter(int targetPrecision) {
+        private Arrow2PaimonVectorConverter timestampAdapter(int targetPrecision) {
             final int nanosPerUnit = (int) Math.pow(10, 9 - targetPrecision);
             return vector -> {
                 TimeStampVector timestamps = (TimeStampVector) vector;
@@ -168,8 +178,19 @@ final class PaimonArrowBatchAdapter {
                                 // fractional remainder so negative epochs and leading zero digits
                                 // obey the same narrowing rule, including nested values and keys.
                                 int nanos = (int) Math.floorMod(value, 1_000_000L);
-                                return Timestamp.fromEpochMillis(Math.floorDiv(value, 1_000_000L),
-                                        nanos / nanosPerUnit * nanosPerUnit);
+                                int discarded = nanos % nanosPerUnit;
+                                // Flooring the first few instants to precision 7 or 8 can put them
+                                // below Long.MIN_VALUE. JNI could never read such a row back.
+                                if (value < Long.MIN_VALUE + discarded) {
+                                    throw new IllegalArgumentException("Paimon TIMESTAMP(" + targetPrecision
+                                            + ") truncation is outside the TIMESTAMP_NS range");
+                                }
+                                Timestamp result = Timestamp.fromEpochMillis(Math.floorDiv(value, 1_000_000L),
+                                        nanos - discarded);
+                                if (writesOrc) {
+                                    checkOrcTimestamp(result);
+                                }
+                                return result;
                             default:
                                 throw new IllegalArgumentException(
                                         "Unsupported Paimon Arrow timestamp unit: " + unit);
@@ -177,6 +198,17 @@ final class PaimonArrowBatchAdapter {
                     }
                 };
             };
+        }
+
+        private static void checkOrcTimestamp(Timestamp value) {
+            // Paimon's ORC writer converts NTZ through java.sql.Timestamp in the JVM default zone.
+            // Gaps normalize to another civil time and ORC-645 aliases negative sub-second millis.
+            java.sql.Timestamp encoded = value.toSQLTimestamp();
+            if ((encoded.getTime() < 0 && encoded.getTime() > -1000)
+                    || !encoded.toLocalDateTime().equals(value.toLocalDateTime())) {
+                throw new IllegalArgumentException("Paimon ORC cannot preserve TIMESTAMP_NS " + value
+                        + " in JVM time zone " + ZoneId.systemDefault() + ". Use Parquet for this value.");
+            }
         }
     }
 

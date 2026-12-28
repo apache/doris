@@ -75,6 +75,22 @@ suite("test_paimon_timestamp_ns", "p0,external,paimon") {
                 if (!primaryKey) {
                     sql "SET enable_file_scanner_v2=true"
                     sql "SET force_jni_scanner=false"
+                    // A safe partition conjunct can prune files. A mixed OR must retain both branches.
+                    sql "DROP TABLE IF EXISTS ${table}_part"
+                    sql """CREATE TABLE ${table}_part (id INT, ts TIMESTAMP_NS, part INT)
+                        ENGINE=paimon PARTITION BY (part) ()
+                        PROPERTIES ("file.format"="${format}", "bucket"="-1")"""
+                    sql "INSERT INTO ${table}_part SELECT id, ts, id % 2 FROM ${table}"
+                    String first = "CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP_NS)"
+                    String below = "CAST('2024-01-02 03:04:05.123456788' AS TIMESTAMP_NS)"
+                    def ids = { String predicate ->
+                        sql("SELECT id FROM ${table}_part WHERE ${predicate} ORDER BY id")
+                    }
+                    assertEquals([[1]], ids("part = 1 AND ts IN (${first}, ${below})"))
+                    assertEquals([[1], [2], [4], [6]], ids("part = 0 OR ts = ${first}"))
+                    assertEquals([[2]], ids("part = 0 AND ts >= ${below} AND ts < ${first}"))
+                    assertEquals([[3], [4], [6], [7]], ids("ts NOT IN (${first}, ${below})"))
+                    assertEquals([[5]], ids("part = 1 AND ts IS NULL"))
                     // Automatic lossless JNI reads must retain physical metadata, including after filtering.
                     def metadata = sql("""SELECT id, CAST(ts AS STRING), __paimon_file_path, __paimon_row_index
                         FROM ${table} ORDER BY id""")
