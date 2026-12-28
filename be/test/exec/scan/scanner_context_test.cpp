@@ -2230,6 +2230,58 @@ TEST_F(ScannerContextTest, get_block_from_queue) {
     EXPECT_EQ(scanner_context->_num_finished_scanners, 1);
 }
 
+TEST_F(ScannerContextTest, shared_source_eof_retires_only_unopened_scanners) {
+    class ExhaustedScanner final : public ChainMockScanner {
+    public:
+        using ChainMockScanner::ChainMockScanner;
+        bool can_skip_open() const override { return true; }
+    };
+    auto op = std::make_unique<OlapScanOperatorX>(obj_pool.get(), tnode, 0, *descs, 1,
+                                                  TQueryCacheParam {});
+    auto local = OlapScanLocalState::create_unique(state.get(), op.get());
+    std::list<std::shared_ptr<ScannerDelegate>> scanners;
+    for (int i = 0; i < 5; ++i) {
+        ScannerSPtr scanner = std::make_shared<ExhaustedScanner>(
+                state.get(), local.get(), profile.get(), 0, nullptr, nullptr, nullptr);
+        scanners.push_back(std::make_shared<ScannerDelegate>(scanner));
+    }
+    auto ctx = ScannerContext::create_shared(state.get(), local.get(), output_tuple_desc, false,
+                                             scanners, -1, scan_dependency, &shared_limit, nullptr,
+                                             nullptr, 0, false, 1);
+    // The bottom of the stack owns a reader from an earlier turn.
+    scanners.front()->_scanner->set_opened();
+    auto scheduler = std::make_unique<MockSimplifiedScanScheduler>(cgroup_cpu_ctl);
+    EXPECT_CALL(*scheduler, schedule_scan_task(testing::_, testing::_, testing::_))
+            .WillOnce(testing::Return(Status::OK()));
+    ctx->_scanner_scheduler = scheduler.get();
+    auto done = ctx->_pending_tasks.back();
+    ctx->_pending_tasks.pop_back();
+    done->set_state(ScanTask::State::IN_FLIGHT);
+    done->set_state(ScanTask::State::EOS);
+    ctx->_completed_tasks.push_back(done);
+    ctx->_in_flight_tasks_num = 0;
+
+    MockRuntimeStateLocal runtime;
+    EXPECT_CALL(runtime, is_cancelled()).WillRepeatedly(testing::Return(false));
+    Block block;
+    bool eos = false;
+    ASSERT_TRUE(ctx->get_block_from_queue(&runtime, &block, &eos, 0).ok());
+    EXPECT_FALSE(eos);
+    EXPECT_EQ(4, ctx->_num_finished_scanners);
+    ASSERT_EQ(1, ctx->_pending_tasks.size());
+    auto yielded = ctx->_pending_tasks.back();
+    EXPECT_EQ(scanners.front(), yielded->scanner.lock());
+    ctx->_pending_tasks.pop_back();
+    yielded->set_state(ScanTask::State::IN_FLIGHT);
+    yielded->set_state(ScanTask::State::EOS);
+    ctx->_completed_tasks.push_back(yielded);
+    ASSERT_TRUE(ctx->get_block_from_queue(&runtime, &block, &eos, 0).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_TRUE(ctx->_pending_tasks.empty());
+    EXPECT_EQ(5, ctx->_num_finished_scanners);
+    EXPECT_EQ(0, ctx->_in_flight_tasks_num);
+}
+
 TEST_F(ScannerContextTest, terminal_eos_skips_context_submission) {
     ThreadPoolSimplifiedScanScheduler scheduler("terminal_eos_test", cgroup_cpu_ctl);
     ASSERT_TRUE(scheduler.start(1, 1, 0, 1).ok());

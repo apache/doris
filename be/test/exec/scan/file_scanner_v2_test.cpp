@@ -3558,8 +3558,15 @@ void expect_generated_splits_keep_source_alive(SplitSourceConnector* connector) 
         auto status = connector->get_next_split(&waiter_has_next, &split);
         return std::make_tuple(status, waiter_has_next, std::move(split));
     });
-    EXPECT_EQ(waiter.wait_for(std::chrono::milliseconds(50)), std::future_status::timeout);
+    // Wait for raw EOF while the source split can still publish children.
+    {
+        std::unique_lock lock(connector->_split_lock);
+        EXPECT_TRUE(connector->_split_ready.wait_for(lock, std::chrono::seconds(2),
+                                                     [&] { return connector->_source_exhausted; }));
+    }
+    EXPECT_EQ(waiter.wait_for(std::chrono::seconds(0)), std::future_status::timeout);
 
+    EXPECT_FALSE(connector->exhausted());
     FileScanSplit child;
     child.range = source.range;
     child.range.__set_start_offset(101);
@@ -3577,6 +3584,7 @@ void expect_generated_splits_keep_source_alive(SplitSourceConnector* connector) 
     FileScanSplit end;
     ASSERT_TRUE(connector->get_next_split(&has_next, &end).ok());
     EXPECT_FALSE(has_next);
+    EXPECT_TRUE(connector->exhausted());
 }
 
 TEST(FileScannerV2Test, LocalSplitSourceWaitsForGeneratedRowGroupSplits) {
@@ -3661,8 +3669,11 @@ TEST(FileScannerV2Test, FinalRemoteFetchRechecksChildrenPublishedWhileBlocked) {
     child.range = source.range;
     child.range.__set_start_offset(101);
     child.range.__set_size(17);
-    ASSERT_TRUE(connector.finish_source_split(source, {child}).ok());
+    auto second = child;
+    second.range.__set_start_offset(118);
+    auto published = connector.finish_source_split(source, {child, second});
     connector.release_fetch();
+    ASSERT_TRUE(published.ok());
 
     ASSERT_EQ(remote_fetch.wait_for(std::chrono::seconds(2)), std::future_status::ready);
     auto [fetch_status, fetch_has_next, generated] = remote_fetch.get();
@@ -3671,9 +3682,17 @@ TEST(FileScannerV2Test, FinalRemoteFetchRechecksChildrenPublishedWhileBlocked) {
     EXPECT_EQ(generated.range.start_offset, 101);
     EXPECT_EQ(generated.range.size, 17);
 
+    // Raw EOF is final and no producer remains, but one child is still queued.
+    EXPECT_FALSE(connector.exhausted());
+    ASSERT_TRUE(connector.get_next_split(&has_next, &generated).ok());
+    ASSERT_TRUE(has_next);
+    EXPECT_EQ(generated.range.start_offset, 118);
+    EXPECT_TRUE(connector.exhausted());
+
     FileScanSplit end;
     ASSERT_TRUE(connector.get_next_split(&has_next, &end).ok());
     EXPECT_FALSE(has_next);
+    EXPECT_TRUE(connector.exhausted());
 }
 
 TEST(FileScannerV2Test, RawSourceClearsGeneratedChildEnvelope) {
@@ -3716,6 +3735,7 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
     FileScannerV2 scanner(&state, &profile, nullptr);
     scanner._split_source = std::move(split_source);
     scanner._params = &params;
+    EXPECT_FALSE(scanner.can_skip_open());
 
     bool has_next = false;
     ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
@@ -3723,6 +3743,7 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
     ASSERT_TRUE(scanner._split_source->finish_source_split(scanner._current_split, {}).ok());
     ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
     EXPECT_FALSE(has_next);
+    EXPECT_TRUE(scanner.can_skip_open());
     EXPECT_TRUE(scanner._current_range.__isset.file_type);
     EXPECT_EQ(scanner._current_range.file_type, TFileType::FILE_S3);
     EXPECT_EQ(scanner._uncached_reader_bytes_storage(scanner._current_range.file_type),
@@ -3739,6 +3760,9 @@ TEST(FileScannerV2Test, EosKeepsLastRangeIdentityForFinalAccounting) {
     ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
     EXPECT_FALSE(has_next);
     EXPECT_TRUE(scanner._should_update_load_counters());
+
+    scanner._is_load = true;
+    EXPECT_FALSE(scanner.can_skip_open());
 }
 
 TEST(FileScannerV2Test, GeneratedChildrenCompleteSourceProgressOnlyOnce) {

@@ -136,6 +136,7 @@ public:
     Status _open_impl(RuntimeState* state) override;
     Status close(RuntimeState* state) override;
     void try_stop() override;
+    bool can_skip_open() const override;
     std::string get_name() override { return FileScannerV2::NAME; }
     // A selected range can fail validation before prepare_split() starts.
     std::string get_current_scan_range_name() override { return _current_range.path; }

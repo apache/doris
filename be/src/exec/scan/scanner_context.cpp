@@ -410,6 +410,17 @@ Status ScannerContext::get_block_from_queue(RuntimeState* state, Block* block, b
         if (scan_task->is_eos()) {
             // 1. if eos, record a finished scanner.
             _num_finished_scanners++;
+            // Once a shared source reaches final EOF, retire only never-opened tasks.
+            // A yielded scanner may still own a reader even when the split queue is empty.
+            while (!_pending_tasks.empty()) {
+                auto pending = _pending_tasks.back()->scanner.lock();
+                if (!pending || pending->_scanner->is_open() ||
+                    !pending->_scanner->can_skip_open()) {
+                    break;
+                }
+                _pending_tasks.pop_back();
+                _num_finished_scanners++;
+            }
         }
     }
 

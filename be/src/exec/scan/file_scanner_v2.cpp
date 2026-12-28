@@ -330,6 +330,10 @@ Status FileScannerV2::_append_current_file_path(Status status) {
     return status;
 }
 
+bool FileScannerV2::can_skip_open() const {
+    return !_is_load && _split_source && _split_source->exhausted();
+}
+
 Status FileScannerV2::_open_impl(RuntimeState* state) {
     SCOPED_TIMER(_scanner_total_timer);
     SCOPED_TIMER(_open_timer);

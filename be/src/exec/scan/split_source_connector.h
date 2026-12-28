@@ -58,6 +58,12 @@ public:
     bool is_stopped() const { return _stopped.load(std::memory_order_acquire); }
     Status finish_source_split(const FileScanSplit& source_split,
                                std::vector<FileScanSplit> generated_splits);
+    bool exhausted() {
+        std::lock_guard lock(_split_lock);
+        // Raw EOF is not final while a footer producer can still publish physical splits.
+        return _source_exhausted && _active_source_splits.empty() && _generated_splits.empty();
+    }
+
     void stop();
 
     virtual int num_scan_ranges() = 0;
