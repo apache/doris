@@ -45,6 +45,7 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
@@ -107,7 +108,19 @@ public class LogicalFileScanTest {
             Assertions.assertEquals(ImmutableMap.of(List.of("payload"), false),
                     statement.getConnectorReadPaths(payload.getExprId()));
             statement.resetConnectorStatementScope();
-            SlotReference events = new SlotReference("events", ArrayType.of(type), true);
+            SlotReference events = new SlotReference("events", ArrayType.of(type), true)
+                    .withColumn(new Column("events", ArrayType.of(type).toCatalogDataType(), true));
+            LogicalFileScan input = scan.withCachedOutput(List.of(events));
+            Alias first = new Alias(new ElementAt(events, new IntegerLiteral(1)));
+            LogicalProject<?> elements = new LogicalProject<>(List.of(first), input);
+            for (LogicalProject<?> counted : List.of(
+                    new LogicalProject<>(List.of(new Alias(new Count(first.toSlot()))), elements),
+                    new LogicalProject<>(List.of(new Alias(new Count(first.child(0)))), input))) {
+                new NestedColumnPruning().rewriteRoot(counted, job);
+                Assertions.assertEquals(ImmutableMap.of(List.of("events", "*"), false),
+                        statement.getConnectorReadPaths(events.getExprId()));
+                statement.resetConnectorStatementScope();
+            }
             LogicalGenerate<?> generate = new LogicalGenerate<>(List.of(new Explode(events)), List.of(payload),
                     scan.withCachedOutput(List.of(events)));
             new NestedColumnPruning().rewriteRoot(generate, job);
@@ -121,8 +134,11 @@ public class LogicalFileScanTest {
     public void generatorPredicatesAndUnusedInputsHaveDifferentDependencies() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
-        StructType type = new StructType(List.of(new StructField("detail", IntegerType.INSTANCE, true, "")));
-        SlotReference items = new SlotReference("items", ArrayType.of(type), true);
+        Mockito.when(table.supportsNestedColumnPrune()).thenReturn(true);
+        StructType type = new StructType(List.of(new StructField("detail", IntegerType.INSTANCE, true, ""),
+                new StructField("ignored", IntegerType.INSTANCE, true, "")));
+        SlotReference items = new SlotReference("items", ArrayType.of(type), true)
+                .withColumn(new Column("items", ArrayType.of(type).toCatalogDataType(), true));
         SlotReference extras = new SlotReference("extras", ArrayType.of(type), true);
         SlotReference item = new SlotReference("item", type, true);
         LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, List.of("db"), List.of(),
@@ -140,9 +156,23 @@ public class LogicalFileScanTest {
         Assertions.assertEquals(ImmutableMap.of(List.of("items", "*", "detail"), false),
                 statement.getConnectorReadPaths(items.getExprId()));
         statement.resetConnectorStatementScope();
+        context.getSessionVariable().enablePruneNestedColumns = true;
+        LogicalGenerate<?> pruned = (LogicalGenerate<?>) new NestedColumnPruning().rewriteRoot(filtered, job);
+        Assertions.assertNotSame(filtered, pruned);
+        Assertions.assertEquals(1, pruned.getConjuncts().size());
+        Assertions.assertTrue(pruned.getConjuncts().get(0) instanceof IsNull);
+        context.getSessionVariable().enablePruneNestedColumns = false;
+        statement.resetConnectorStatementScope();
         SlotReference pair = new SlotReference("pair", new StructType(List.of(
                 new StructField("col1", type, true, ""), new StructField("col2", type, true, ""))), true);
         LogicalGenerate<?> multi = new LogicalGenerate<>(List.of(new Explode(items, extras)), List.of(pair), scan);
+        LogicalProject<?> validity = new LogicalProject<>(List.of(new Alias(new IsNull(pair))), multi);
+        new NestedColumnPruning().rewriteRoot(validity, job);
+        for (SlotReference input : List.of(items, extras)) {
+            Assertions.assertEquals(ImmutableMap.of(List.of(input.getName()), false),
+                    statement.getConnectorReadPaths(input.getExprId()));
+        }
+        statement.resetConnectorStatementScope();
         LogicalProject<?> selected = new LogicalProject<>(
                 List.of(new Alias(new ElementAt(pair, new StringLiteral("col1")))), multi);
         new NestedColumnPruning().rewriteRoot(selected, job);

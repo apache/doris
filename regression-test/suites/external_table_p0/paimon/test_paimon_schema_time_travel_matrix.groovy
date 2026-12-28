@@ -209,9 +209,18 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
             ALTER TABLE paimon.${dbName}.shape_history ADD COLUMN events.element.detail.b INT;
             ALTER TABLE paimon.${dbName}.shape_history DROP COLUMN events.element.detail.a;
 
+            DROP TABLE IF EXISTS paimon.${dbName}.pair_history;
+            CREATE TABLE paimon.${dbName}.pair_history (
+                id INT, m MAP<STRING, STRUCT<keep: INT, detail: STRUCT<a: INT>>>
+            ) USING paimon;
+            INSERT INTO paimon.${dbName}.pair_history VALUES
+                (1, map('k', named_struct('keep', 7, 'detail', named_struct('a', 11))));
+            ALTER TABLE paimon.${dbName}.pair_history ADD COLUMN m.value.detail.b INT;
+            ALTER TABLE paimon.${dbName}.pair_history DROP COLUMN m.value.detail.a;
+
             DROP TABLE IF EXISTS paimon.${dbName}.anchored_history;
             CREATE TABLE paimon.${dbName}.anchored_history (id INT, events ARRAY<STRUCT<a: INT>>)
-            USING paimon TBLPROPERTIES ('bucket'='-1', 'row-tracking.enabled'='true',
+            USING paimon TBLPROPERTIES ('file.format'='parquet', 'bucket'='-1', 'row-tracking.enabled'='true',
                 'data-evolution.enabled'='true', 'data-evolution.nested-field.enabled'='true');
             INSERT INTO paimon.${dbName}.anchored_history VALUES
                 (1, array(named_struct('a', 11), named_struct('a', 22)));
@@ -620,7 +629,23 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("select count(payload) from sibling_history", [[2]])
                 check("""select size(events), if(events[1] is null,1,0), events[1].b,
                                 if(events[2] is null,1,0), events[2].b from anchored_history""",
-                        [[2,0,null,0,null]], ["jni"], ["rust"])
+                        [[2,0,null,0,null]], ["parquet"], ["rust"])
+                check("select count(events[1]) from shape_history", [[1]])
+                check("""select id from shape_history inner join unnest(events) as x(e)
+                        on struct_element(e,'keep')=7""", [[1]])
+                check("""select if(pair is null,1,0) from shape_history
+                        lateral view explode(events,[10,20]) x as pair""", [[0],[0]])
+                check("""select if(pair is null,1,0) from pair_history
+                        lateral view explode_map(m) x as pair""", [[0]])
+                test {
+                    sql "select events[1] from shape_history"
+                    exception "no common child"
+                }
+                test {
+                    sql """select struct_element(v,'detail') from pair_history
+                            lateral view explode_map(m) x as k,v"""
+                    exception "no common child"
+                }
                 ["explode", "explode_outer"].each { generator ->
                     check("select id from shape_history lateral view ${generator}(events) x as e", [[1],[1]])
                 }

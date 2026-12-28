@@ -138,10 +138,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visit(Expression expr, CollectorContext context) {
-        // A unary, non-distinct COUNT reads only the slot's validity bitmap.
+        // COUNT needs only validity, even when a subscript is inlined instead of projected.
         if (logicalOnly && expr instanceof Count count && !count.isDistinct() && count.arity() == 1
-                && count.child(0) instanceof SlotReference slot && slot.nullable()) {
-            return visitIsNull(new IsNull(slot), context);
+                && count.child(0).nullable()) {
+            return visitIsNull(new IsNull(count.child(0)), context);
         }
         for (Expression child : expr.children()) {
             child.accept(this, new CollectorContext(context.statementContext, context.bottomFilter));

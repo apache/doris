@@ -297,6 +297,21 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void partialUpdateRequiresAnExactAggregateTarget() throws Exception {
+        for (String suffix : List.of("aggregate-function", "list-agg-delimiter", "distinct")) {
+            Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("a", DataTypes.INT()).column("b", DataTypes.INT()).primaryKey("id");
+            FileStoreTable table = table(schema, Map.of("merge-engine", "partial-update", "fields.a,b." + suffix,
+                    suffix.equals("aggregate-function") ? "last_non_null_value" : "true"));
+            for (int i = 1; i <= 5; i++) {
+                commit(table, GenericRow.of(1, i, 10 * i));
+            }
+            assertRead(table, false, row -> List.of(row.getInt(0), row.getInt(1), row.getInt(2)),
+                    List.of(List.of(1, 5, 50)));
+        }
+    }
+
+    @Test
     public void testPersistedUnusedAggregateDefault() throws Exception {
         for (String engine : Arrays.asList("aggregation", "partial-update")) {
             for (String function : Arrays.asList("collect", "sum")) {

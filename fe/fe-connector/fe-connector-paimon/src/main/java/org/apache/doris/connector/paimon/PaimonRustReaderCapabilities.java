@@ -290,10 +290,18 @@ final class PaimonRustReaderCapabilities {
                     || !compatibleNames(options.get("partial-update.remove-record-on-sequence-group"))) {
                 return false;
             }
+            Set<String> fields = new HashSet<>(schema.fieldNames());
             Set<String> protectedFields = new HashSet<>();
             for (String key : options.keySet()) {
                 if (!key.startsWith("fields.")) {
                     continue;
+                }
+                // Rust resolves each target literally, including a comma-separated name Java ignores.
+                int end = key.lastIndexOf('.');
+                if ((key.endsWith(".aggregate-function") || key.endsWith(".list-agg-delimiter")
+                        || key.endsWith(".distinct")) && (end <= "fields.".length()
+                        || !fields.contains(key.substring("fields.".length(), end)))) {
+                    return false;
                 }
                 // Java ignores group sort order and allows shared ordering columns.
                 // Rust applies the direction and rejects overlapping groups at open.

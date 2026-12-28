@@ -2157,6 +2157,12 @@ public class PaimonScanPlanProviderTest {
                 DataTypes.ARRAY(old), DataTypes.ARRAY(current), List.of("events"), 1, false));
         Assertions.assertTrue(PaimonScanPlanProvider.missingPhysicalChild(
                 DataTypes.ARRAY(old), DataTypes.ARRAY(current), List.of("events"), 1, true));
+        RowType before = DataTypes.ROW(DataTypes.FIELD(1, "i", DataTypes.INT()), DataTypes.FIELD(2, "ı", oldDetail));
+        RowType after = DataTypes.ROW(DataTypes.FIELD(1, "i", DataTypes.INT()), DataTypes.FIELD(2, "ı", newDetail));
+        Assertions.assertFalse(PaimonScanPlanProvider.missingPhysicalChild(
+                before, after, List.of("payload", "i"), 1, true));
+        Assertions.assertTrue(PaimonScanPlanProvider.missingPhysicalChild(
+                before, after, List.of("payload", "ı"), 1, true));
         DataType source = DataTypes.MAP(DataTypes.STRING(), old);
         DataType target = DataTypes.MAP(DataTypes.STRING(), current);
         Assertions.assertFalse(PaimonScanPlanProvider.missingPhysicalChild(
@@ -2171,6 +2177,45 @@ public class PaimonScanPlanProviderTest {
                 DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "detail", newDetail),
                         DataTypes.FIELD(5, "extra", DataTypes.INT()))),
                 List.of("events", "*", "extra"), 1, true));
+    }
+
+    @Test
+    public void validateBothSidesOfNestedIncrementalDiff(@TempDir Path warehouse) throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull()).primaryKey("id")
+                .column("events", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()))))
+                .option("write-only", "true").option("bucket", "1").option("file.format", "parquet")
+                .option("deletion-vectors.enabled", "false").build());
+        for (int id = 1; id <= 3; id++) {
+            if (id == 3) {
+                manager.commitChanges(List.of(SchemaChange.addColumn(
+                        new String[] {"events", "element", "b"}, DataTypes.INT(), null, null)));
+                manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"events", "element", "a"})));
+            }
+            BatchWriteBuilder builder = FileStoreTableFactory.create(io, location).newBatchWriteBuilder();
+            if (id == 3) {
+                builder.withOverwrite();
+            }
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(id, new org.apache.paimon.data.GenericArray(
+                        new Object[] {GenericRow.of(11), GenericRow.of(22)})));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = FileStoreTableFactory.create(io, location);
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        for (String range : List.of("1,2", "2,3")) {
+            PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of()).withScanOptions(
+                    Map.of("incremental-between", range, "incremental-between-scan-mode", "diff"));
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
+                    List.of(new PaimonColumnHandle("events", 1))).build();
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")), request));
+            Assertions.assertTrue(error.getMessage().contains("no common child"), error::getMessage);
+        }
     }
 
     @ParameterizedTest

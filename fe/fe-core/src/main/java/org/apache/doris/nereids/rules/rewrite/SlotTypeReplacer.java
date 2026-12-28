@@ -314,9 +314,11 @@ public class SlotTypeReplacer extends DefaultPlanRewriter<Void> {
         }
         Pair<Boolean, List<Slot>> replacedGeneratorOutput
                 = replaceExpressions(generate.getGeneratorOutput(), false, false);
-        if (replacedGenerators.first || replacedGeneratorOutput.first) {
+        // UNNEST join predicates refer to the rewritten outputs. Dropping them changes row counts.
+        Pair<Boolean, List<Expression>> predicates = replaceExpressions(generate.getConjuncts(), false, false);
+        if (replacedGenerators.first || replacedGeneratorOutput.first || predicates.first) {
             return new LogicalGenerate<>(replacedGenerators.second, replacedGeneratorOutput.second,
-                    generate.getExpandColumnAlias(), generate.child());
+                    generate.getExpandColumnAlias(), predicates.second, generate.child());
         }
         return generate;
     }

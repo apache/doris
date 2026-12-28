@@ -94,6 +94,7 @@ import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.BucketVectorSearchSplit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
+import org.apache.paimon.table.source.IncrementalSplit;
 import org.apache.paimon.table.source.InnerTableScan;
 import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.RawFile;
@@ -1232,10 +1233,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
             // Check the files even for deferred index queries. Keep the original wrapper
             // for execution so its index predicate and authorization cannot be lost.
-            if (!nestedIds.isEmpty() && Splits.underlying(split) instanceof DataSplit underlying
-                    && physicalSource.get() instanceof FileStoreTable schemaSource) {
+            if (!nestedIds.isEmpty() && physicalSource.get() instanceof FileStoreTable schemaSource) {
                 checksFor.apply(legacyOrcSplitTable(schemaSource, split))
-                        .validateNestedProjection(underlying, logicalPaths, pathDepth);
+                        .validateNestedProjection(Splits.underlying(split), logicalPaths, pathDepth);
             }
             if (split instanceof IndexedSplit indexed) {
                 DataSplit data = indexed.dataSplit();
@@ -2948,8 +2948,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             return false;
         }
         if (old instanceof RowType source && current instanceof RowType target) {
+            // Match the planner's normalized keys. Case-insensitive comparison also folds dotless i.
+            String key = child == null ? null : child.toLowerCase(Locale.ROOT);
             for (DataField field : target.getFields()) {
-                if ((child == null || field.name().equalsIgnoreCase(child)) && source.containsField(field.id())
+                if ((key == null || field.name().toLowerCase(Locale.ROOT).equals(key))
+                        && source.containsField(field.id())
                         && missingPhysicalChild(source.getField(field.id()).type(), field.type(),
                                 path, depth + 1, needsValue)) {
                     return true;
@@ -2994,7 +2997,21 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     .map(DataField::id).collect(Collectors.toSet()));
         }
 
-        void validateNestedProjection(DataSplit split,
+        void validateNestedProjection(Split split,
+                Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
+            if (split instanceof DataSplit data) {
+                validateNestedProjection(data, logicalPaths, pathDepth);
+            } else if (split instanceof IncrementalSplit diff
+                    && !branch.coreOptions().dataEvolutionNestedFieldEnabled()) {
+                // A diff merges two snapshots. A surviving file on either side can supply the result.
+                for (DataFileMeta file : com.google.common.collect.Iterables.concat(
+                        diff.beforeFiles(), diff.afterFiles())) {
+                    validateNestedFile(file, null, logicalPaths, pathDepth);
+                }
+            }
+        }
+
+        private void validateNestedProjection(DataSplit split,
                 Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
             // These tables already read a hidden physical child to anchor the parent.
             if (branch.coreOptions().dataEvolutionNestedFieldEnabled()
@@ -3026,15 +3043,17 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     || (file.writeCols() == null && !checkedFullSchemas.add(id)))) {
                 return;
             }
-            RowType old = id == currentSchemaId ? branch.rowType() : nestedSchemas.computeIfAbsent(id,
-                    key -> withSchemaHistoryAuthentication(() -> historicalType(handle, branch, key)));
+            RowType old = nestedSchemas.computeIfAbsent(id, key -> key == currentSchemaId ? branch.rowType()
+                    : withSchemaHistoryAuthentication(() -> historicalType(handle, branch, key)));
+            // Repeated list membership would make wide partial updates quadratic.
+            Set<String> written = file.writeCols() == null ? null : new HashSet<>(file.writeCols());
             Set<Integer> checked = checkedNestedFields.computeIfAbsent(id, key -> new HashSet<>());
             for (DataField field : projection.get().getFields()) {
                 if (!field.type().is(DataTypeFamily.CONSTRUCTED) || !old.containsField(field.id())) {
                     continue;
                 }
                 DataField source = old.getField(field.id());
-                if ((file.writeCols() != null && !file.writeCols().contains(source.name()))
+                if ((written != null && !written.contains(source.name()))
                         || (supplied != null && !supplied.add(field.id()))
                         || id == currentSchemaId || !checked.add(field.id())) {
                     continue;

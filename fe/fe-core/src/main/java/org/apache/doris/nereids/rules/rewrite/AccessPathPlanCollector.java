@@ -152,6 +152,10 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             argumentContext.getAccessPathBuilder().addSuffix(path.subList(1, path.size()));
                             function.child(0).accept(exprCollector, argumentContext);
                             continue;
+                        } else if (isPairNullCheck(accessPath)) {
+                            // The synthetic NULL marker is not a colN field. Only offsets are needed.
+                            function.children().forEach(exprCollector::collectGeneratorCardinality);
+                            continue;
                         } else if (path.size() >= 2) {
                             // $c$1.col1.VALUES.b will be extract 'col1'
                             String colName = path.get(1);
@@ -186,6 +190,11 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 } else {
                     for (CollectAccessPathResult accessPath : accessPaths) {
                         List<String> path = accessPath.getPath();
+                        if (isPairNullCheck(accessPath)) {
+                            // Testing the pair itself does not read the map's keys or values.
+                            exprCollector.collectGeneratorCardinality(function.child(0));
+                            continue;
+                        }
                         if (path.size() >= 2) {
                             if (path.get(1).equalsIgnoreCase(StructLiteral.COL_PREFIX + "1")) {
                                 // key
@@ -264,6 +273,11 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         return generate.child().accept(this, context);
     }
 
+    private static boolean isPairNullCheck(CollectAccessPathResult access) {
+        return access.getType() == ColumnAccessPathType.META && access.getPath().size() == 2
+                && AccessPathInfo.ACCESS_NULL.equals(access.getPath().get(1));
+    }
+
     // element_at keeps only the max sub-column count of a Variant input, so a NestedGroup argument
     // such as v['arr'] is recognized by the column its element_at chain reads.
     private static boolean isNestedGroupVariant(Expression argument) {
@@ -308,6 +322,16 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                                     outerSlotAccessPath.getType()
                             )
                     );
+                }
+            } else if (logicalOnly && output instanceof Alias && output.child(0) instanceof ElementAt
+                    && allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
+                // A projected subscript still needs only the path requested by its consumer.
+                // ElementAt collects the index expression separately as data.
+                for (CollectAccessPathResult access : allSlotToAccessPaths.get(output.getExprId().asInt())) {
+                    CollectorContext argument = new CollectorContext(context, access.isPredicate());
+                    argument.setType(access.getType());
+                    argument.getAccessPathBuilder().addSuffix(access.getPath().subList(1, access.getPath().size()));
+                    output.child(0).accept(exprCollector, argument);
                 }
             } else {
                 exprCollector.collect(output);
