@@ -83,6 +83,16 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
                       << ", load_id=" << load_id.to_string() << ", waited_ms=" << waited_ms;
         }
     });
+    const bool needs_wal = write_wal || config::group_commit_wait_replay_wal_finish;
+    Status prepare_status;
+    if (needs_wal && block->rows() > 0) {
+        // Sizing any WAL record can compress pending centroids and wait for memory.
+        // Keep the queue available for reads and completed fsync acknowledgements.
+        prepare_status = QuantileState::prepare_for_serialization(*block);
+    }
+
+    // Cancellation or WAL close can race preparation. Check under the publication
+    // lock before acting on its result or changing either queue or WAL offsets.
     std::unique_lock l(mutex);
     RETURN_IF_ERROR(status);
     if (_wal_closing) {
@@ -91,17 +101,24 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
     if (UNLIKELY(runtime_state->is_cancelled())) {
         return runtime_state->cancel_reason();
     }
-    RETURN_IF_ERROR(status);
     LOG(INFO) << "query_id: " << print_id(runtime_state->query_id())
               << ", add block rows=" << block->rows() << ", use group_commit label=" << label;
     DBUG_EXECUTE_IF("LoadBlockQueue.add_block.block", DBUG_BLOCK);
     if (block->rows() > 0) {
-        const bool needs_wal = write_wal || config::group_commit_wait_replay_wal_finish;
-        // Sizing a pending digest for WAL can allocate. Before this load's first
-        // append it can fail alone. Once it has published rows, keep the existing
-        // group failure path so an incomplete load cannot be committed.
-        if (needs_wal && load_wal_end_offset != nullptr && *load_wal_end_offset == 0) {
-            RETURN_IF_ERROR(QuantileState::prepare_for_serialization(*block));
+        auto fail_wal = [&](const Status& st) {
+            WakeupDeps wakeups;
+            _fail_wal_sync(st, wakeups);
+            l.unlock();
+            _notify_wal_waiters(wakeups);
+            return st;
+        };
+        if (!prepare_status.ok()) {
+            // Only a known zero offset proves that this producer has no earlier
+            // records. Otherwise preserve the group failure path used by write_wal.
+            if (load_wal_end_offset != nullptr && *load_wal_end_offset == 0) {
+                return prepare_status;
+            }
+            return fail_wal(prepare_status);
         }
         if (!config::group_commit_wait_replay_wal_finish) {
             _block_queue.emplace_back(block);
@@ -118,11 +135,7 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
         if (needs_wal) {
             auto st = _v_wal_writer->write_wal(block.get());
             if (!st.ok()) {
-                WakeupDeps wakeups;
-                _fail_wal_sync(st, wakeups);
-                l.unlock();
-                _notify_wal_waiters(wakeups);
-                return st;
+                return fail_wal(st);
             }
             _wal_appended_offset = _v_wal_writer->bytes_appended();
             if (load_wal_end_offset) {

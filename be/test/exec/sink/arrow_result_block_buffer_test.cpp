@@ -598,6 +598,76 @@ TEST_F(ArrowResultBlockBufferTest, QueuedDigestIsIndependentOfProducer) {
     ASSERT_NO_FATAL_FAILURE(check_quantile_flight_fetch(true));
 }
 
+DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, ReleasesUnreadDigestOnDestruction) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(ArrowResultBlockBufferTest, ReleasesUnreadDigestOnDestruction) {
+    ScopedInitThreadContext context;
+    MockRuntimeState state;
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    auto tracker = buffer->mem_tracker();
+    const auto initial = tracker->consumption();
+    buffer->set_dependency(TUniqueId(), Dependency::create_shared(0, 0, "unread", true));
+    {
+        auto exprs = flight_output(std::make_shared<DataTypeQuantileState>());
+        RuntimeProfile profile("writer");
+        VArrowFlightResultWriter writer(buffer, exprs, &profile);
+        ASSERT_TRUE(writer.init(&state).ok());
+        auto input = flight_digest_input();
+        ASSERT_TRUE(writer.write(&state, input).ok());
+    }
+    bool closed = false;
+    ASSERT_TRUE(buffer->close(TUniqueId(), Status::OK(), 2, closed).ok());
+    ASSERT_TRUE(closed);
+    ASSERT_EQ(1, buffer->_result_batch_queue.size());
+    std::weak_ptr<Block> unread = buffer->_result_batch_queue.front();
+    EXPECT_GT(tracker->consumption(), initial);
+    // No reader or timeout cancellation runs between completion and destruction.
+    buffer.reset();
+    EXPECT_TRUE(unread.expired());
+    EXPECT_EQ(initial, tracker->consumption());
+}
+
+DORIS_TEST_CONFIG(ArrowResultBlockBufferTest, DigestPreparationFailureCompletesWaitingRpc) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(ArrowResultBlockBufferTest, DigestPreparationFailureCompletesWaitingRpc) {
+    ScopedInitThreadContext context;
+    MockRuntimeState state;
+    auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
+    auto exprs = flight_output(std::make_shared<DataTypeQuantileState>());
+    RuntimeProfile profile("writer");
+    VArrowFlightResultWriter writer(buffer, exprs, &profile);
+    ASSERT_TRUE(writer.init(&state).ok());
+    auto input = flight_digest_input();
+    PFetchArrowDataResult result;
+    int calls = 0;
+    MockClosure done([&] { ++calls; });
+    ASSERT_TRUE(buffer->get_batch(GetArrowResultBatchCtx::create_shared(&result, &done)).ok());
+    ASSERT_EQ(1, buffer->_waiting_rpc.size());
+    auto tracker = buffer->mem_tracker();
+    const auto initial = tracker->consumption();
+    // The rows fit, but the result tracker cannot also copy 4096 pending samples.
+    tracker->set_enable_check_limit(true);
+    tracker->set_limit(initial + 16 * 1024);
+    auto st = writer.write(&state, input);
+    ASSERT_EQ(ErrorCode::MEM_LIMIT_EXCEEDED, st.code()) << st;
+    PStatus expected;
+    st.to_protobuf(&expected);
+    EXPECT_EQ(expected.SerializeAsString(), result.status().SerializeAsString());
+    EXPECT_EQ(1, calls);
+    EXPECT_FALSE(result.has_block());
+    EXPECT_TRUE(buffer->_waiting_rpc.empty());
+    EXPECT_TRUE(buffer->_result_batch_queue.empty());
+    EXPECT_EQ(0, writer.get_written_rows());
+    EXPECT_GT(tracker->peak_consumption(), initial);
+    EXPECT_EQ(initial, tracker->consumption());
+    buffer->cancel(Status::Cancelled("end"));
+    EXPECT_EQ(1, calls);
+}
+
 TEST_F(ArrowResultBlockBufferTest, SerializeFailureCompletesFetchWaiter) {
     for (bool waiter_first : {false, true}) {
         MockRuntimeState state;

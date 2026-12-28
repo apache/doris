@@ -282,23 +282,12 @@ Status MemTable::insert(const Block* input_block, const TabletAddRowsPayload& ro
 
     auto num_rows = row_idxs.size();
     size_t cursor_in_mutableblock = _input_mutable_block.rows();
-    // A failed append may have updated offsets without inserting the corresponding
-    // data. Let MemTableWriter discard the failed table without truncating its columns.
+    // MemTableWriter discards the whole table on either failure. Truncating
+    // unrelated columns can allocate again (e.g. materializing a shredded VARIANT).
     RETURN_IF_ERROR(_input_mutable_block.add_rows(input_block, row_idxs.data(),
                                                   row_idxs.data() + num_rows, &_column_offset));
-
-    // Only a complete append has a valid row boundary for dropping borrowed digests.
-    Status st;
-    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-            QuantileState::detach_digests(_input_mutable_block, cursor_in_mutableblock), st);
-    if (!st.ok()) {
-        for (auto& column : _input_mutable_block.mutable_columns()) {
-            if (column->size() > cursor_in_mutableblock) {
-                column->pop_back(column->size() - cursor_in_mutableblock);
-            }
-        }
-        return st;
-    }
+    RETURN_IF_CATCH_EXCEPTION(
+            QuantileState::detach_digests(_input_mutable_block, cursor_in_mutableblock));
     if (_need_lsn && _row_lsn_col_pos >= 0) {
         auto lsn_column = ColumnInt64::create();
         lsn_column->get_data().assign(allocated_lsns.begin(), allocated_lsns.end());

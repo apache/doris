@@ -63,6 +63,9 @@ struct QuantileState::TDigestHolder {
             {
                 std::unique_lock write_lock(mutex);
                 if (digest.have_unprocessed()) {
+#ifdef BE_TEST
+                    TEST_SYNC_POINT("QuantileState::before_compress");
+#endif
                     digest.compress();
                 }
             }

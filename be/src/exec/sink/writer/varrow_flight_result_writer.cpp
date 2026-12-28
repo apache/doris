@@ -123,6 +123,16 @@ ArrowFlightResultBlockBuffer::ArrowFlightResultBlockBuffer(TUniqueId id, Runtime
     _compressed_bytes_counter = ADD_COUNTER(&_profile, "CompressedBytes", TUnit::BYTES);
 }
 
+ArrowFlightResultBlockBuffer::~ArrowFlightResultBlockBuffer() {
+    // A completed sender can outlive the timeout worker with unread batches.
+    // The base destructor drops the tracker before the queue. Release only the
+    // data here, without notifying dependencies or calling into a stopped query.
+    if (!_result_batch_queue.empty()) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_mem_tracker);
+        _result_batch_queue.clear();
+    }
+}
+
 void ArrowFlightResultBlockBuffer::cancel_query(const Status& reason) {
     cancel(reason);
     // The result buffer can be keyed by a fragment instance id rather than the query id.
