@@ -37,6 +37,7 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.StructType;
+import io.delta.kernel.utils.FileStatus;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -54,6 +55,21 @@ class DeltaLakeHistoryTest {
     Path warehouse;
 
     private static final long FIRST_MTIME = 1_700_000_000_000L;
+
+    @Test
+    void matchesSparkS3StatusPrecisionBeforeOrderingAndFiltering() {
+        List<FileStatus> commits = List.of(
+                FileStatus.of("s3a://bucket/_delta_log/0.json", 1, FIRST_MTIME + 668),
+                FileStatus.of("s3a://bucket/_delta_log/1.json", 1, FIRST_MTIME + 999),
+                FileStatus.of("s3a://bucket/_delta_log/2.json", 1, FIRST_MTIME + 1572));
+        Assertions.assertArrayEquals(new long[] {FIRST_MTIME, FIRST_MTIME + 1, FIRST_MTIME + 1000},
+                DeltaLakeHistorySystemTable.normalizedMtimes(commits, 0));
+        Assertions.assertArrayEquals(new long[] {FIRST_MTIME + 1, FIRST_MTIME + 1000},
+                DeltaLakeHistorySystemTable.normalizedMtimes(commits, 1));
+        Assertions.assertArrayEquals(new long[] {FIRST_MTIME + 668},
+                DeltaLakeHistorySystemTable.normalizedMtimes(
+                        List.of(FileStatus.of("file:///tmp/table/0.json", 1, FIRST_MTIME + 668)), 0));
+    }
 
     @Test
     void readsTypedActionsAndRetainsVersionsWithoutCommitInfo() throws Exception {
