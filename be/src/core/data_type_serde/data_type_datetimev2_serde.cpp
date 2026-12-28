@@ -103,7 +103,6 @@ Status append_datetimev2_from_epoch_micros(ColumnDateTimeV2::Container& data,
     static constexpr int64_t MICROS_PER_MINUTE = MICROS_PER_SECOND * 60;
     static constexpr int64_t MICROS_PER_HOUR = MICROS_PER_MINUTE * 60;
     static constexpr int64_t MICROS_PER_DAY = MICROS_PER_HOUR * 24;
-    static const int64_t EPOCH_DAYNR = calc_daynr(1970, 1, 1);
 
     int64_t days_since_epoch = timestamp_micros / MICROS_PER_DAY;
     int64_t micros_of_day = timestamp_micros % MICROS_PER_DAY;
@@ -112,8 +111,9 @@ Status append_datetimev2_from_epoch_micros(ColumnDateTimeV2::Container& data,
         --days_since_epoch;
     }
 
-    const int64_t daynr = EPOCH_DAYNR + days_since_epoch;
-    if (daynr <= 0) {
+    // Parquet uses Gregorian epoch days, including 0000-02-29, which Doris cannot represent.
+    const int64_t daynr = epoch_days_to_daynr(days_since_epoch);
+    if (daynr == 0) {
         return Status::DataQualityError(
                 "Decoded DATETIMEV2 timestamp is out of range: micros={}, daynr={}",
                 timestamp_micros, daynr);

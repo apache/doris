@@ -33,14 +33,14 @@ struct ParquetInt96Timestamp {
 #pragma pack()
 static_assert(sizeof(ParquetInt96Timestamp) == 12);
 
-inline constexpr int64_t MIN_DORIS_TIMESTAMP_MICROS = -62135596800000000LL;
+inline constexpr int64_t MIN_DORIS_TIMESTAMP_MICROS = -62167219200000000LL; // 0000-01-01 00:00:00
 inline constexpr int64_t MAX_DORIS_TIMESTAMP_MICROS = 253402300799999999LL;
 
 inline Status validate_parquet_timestamp_micros(int64_t timestamp_micros) {
     if (timestamp_micros < MIN_DORIS_TIMESTAMP_MICROS ||
         timestamp_micros > MAX_DORIS_TIMESTAMP_MICROS) {
         return Status::DataQualityError(
-                "Parquet timestamp is outside the Doris 0001-9999 range: micros={}",
+                "Parquet timestamp is outside the Doris 0000-9999 range: micros={}",
                 timestamp_micros);
     }
     return Status::OK();
@@ -120,7 +120,7 @@ inline Status parquet_int96_timestamp_micros(const ParquetInt96Timestamp& value,
     if (timestamp_micros < MIN_DORIS_TIMESTAMP_MICROS ||
         timestamp_micros > MAX_DORIS_TIMESTAMP_MICROS) {
         return Status::DataQualityError(
-                "Parquet INT96 timestamp is outside the Doris 0001-9999 range");
+                "Parquet INT96 timestamp is outside the Doris 0000-9999 range");
     }
     *result = static_cast<int64_t>(timestamp_micros);
     return Status::OK();
