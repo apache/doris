@@ -102,12 +102,14 @@ final class PaimonWriteSchema {
     /** Paimon defaults for table fields omitted from the Doris input. */
     private final int[] omittedDefaultFieldIndexes;
     private final Object[] omittedDefaultValues;
-    private final String[] defaultErrors;
+    private final int tableFieldCount;
+    private final PaimonTimestampWriteGuard timestampGuard;
 
     private PaimonWriteSchema(int[] tableFieldIndexes, int[] omittedDefaultFieldIndexes,
-            Object[] omittedDefaultValues, String[] defaultErrors, RowType inputType, CharPadder[] charPadders,
+            Object[] omittedDefaultValues, int tableFieldCount, RowType inputType, CharPadder[] charPadders,
             int[] insertedKeyCharLengths, KeyReadBack[] insertedKeyReadBacks, OrcFiles orcFiles,
-            RowKindGenerator rowKindGenerator, DefaultValueRow defaultValueRow, boolean overwrite) {
+            RowKindGenerator rowKindGenerator, DefaultValueRow defaultValueRow, boolean overwrite,
+            PaimonTimestampWriteGuard timestampGuard) {
         this.fieldGetters = new InternalRow.FieldGetter[inputType.getFieldCount()];
         for (int i = 0; i < fieldGetters.length; i++) {
             // Getters describe the transport row, not the target table. Transport fields are
@@ -126,7 +128,8 @@ final class PaimonWriteSchema {
         this.tableFieldIndexes = tableFieldIndexes;
         this.omittedDefaultFieldIndexes = omittedDefaultFieldIndexes;
         this.omittedDefaultValues = omittedDefaultValues;
-        this.defaultErrors = defaultErrors;
+        this.tableFieldCount = tableFieldCount;
+        this.timestampGuard = timestampGuard;
     }
 
     /**
@@ -179,12 +182,12 @@ final class PaimonWriteSchema {
             boolean charPadding, String rowKindField, List<String> primaryKeys, List<String> partitionKeys,
             OrcFiles orcFiles, boolean overwrite) {
         return create(tableType, columnNames, changelogWrite, charPadding, rowKindField, primaryKeys, partitionKeys,
-                orcFiles, overwrite, orcFiles != OrcFiles.NONE);
+                orcFiles, overwrite, new PaimonTimestampWriteGuard(tableType, orcFiles != OrcFiles.NONE, null));
     }
 
     static PaimonWriteSchema create(RowType tableType, String[] columnNames, boolean changelogWrite,
             boolean charPadding, String rowKindField, List<String> primaryKeys, List<String> partitionKeys,
-            OrcFiles orcFiles, boolean overwrite, boolean writesOrcTimestamps) {
+            OrcFiles orcFiles, boolean overwrite, PaimonTimestampWriteGuard timestampGuard) {
         if (columnNames == null || columnNames.length == 0) {
             throw new IllegalArgumentException(
                     "PaimonJniWriter requires explicit column names");
@@ -239,24 +242,9 @@ final class PaimonWriteSchema {
         int[] omittedDefaultFieldIndexes = new int[tableType.getFieldCount()];
         Object[] omittedDefaultValues = new Object[tableType.getFieldCount()];
         int omittedDefaultCount = 0;
-        DefaultValueRow defaults = DefaultValueRow.create(tableType);
-        String[] defaultErrors = new String[tableType.getFieldCount()];
         for (int tableIndex = 0; tableIndex < tableType.getFieldCount(); tableIndex++) {
             DataField field = tableType.getFields().get(tableIndex);
-            if (field.defaultValue() == null) {
-                continue;
-            }
-            // Omitted values and Paimon's substitution for an explicit nullable NULL bypass Arrow.
-            // Check each constant once, but report it only when a row actually needs that default.
-            if (!specifiedFields[tableIndex] || field.type().isNullable()) {
-                try {
-                    PaimonTimestampWriteGuard.checkDefault(defaults.defaultValueRow(), tableIndex, field.type(),
-                            writesOrcTimestamps);
-                } catch (IllegalArgumentException e) {
-                    defaultErrors[tableIndex] = e.getMessage();
-                }
-            }
-            if (specifiedFields[tableIndex]) {
+            if (specifiedFields[tableIndex] || field.defaultValue() == null) {
                 continue;
             }
             omittedDefaultFieldIndexes[omittedDefaultCount] = tableIndex;
@@ -269,15 +257,15 @@ final class PaimonWriteSchema {
                 tableFieldIndexes,
                 Arrays.copyOf(omittedDefaultFieldIndexes, omittedDefaultCount),
                 Arrays.copyOf(omittedDefaultValues, omittedDefaultCount),
-                defaultErrors,
+                tableType.getFieldCount(),
                 new RowType(inputFields),
                 charPadders,
                 insertedKeyCharLengths,
                 insertedKeyReadBacks,
                 orcFiles,
                 rowKindField == null ? null : new RowKindGenerator(rowKindField, tableType),
-                defaults,
-                overwrite);
+                DefaultValueRow.create(tableType),
+                overwrite, timestampGuard);
     }
 
     /**
@@ -331,13 +319,9 @@ final class PaimonWriteSchema {
             throw new IllegalArgumentException(
                     "Paimon input value count does not match write schema");
         }
-        GenericRow row = new GenericRow(defaultErrors.length);
+        GenericRow row = new GenericRow(tableFieldCount);
         for (int i = 0; i < omittedDefaultFieldIndexes.length; i++) {
-            int index = omittedDefaultFieldIndexes[i];
-            if (defaultErrors[index] != null) {
-                throw new IllegalArgumentException(defaultErrors[index]);
-            }
-            row.setField(index, omittedDefaultValues[i]);
+            row.setField(omittedDefaultFieldIndexes[i], omittedDefaultValues[i]);
         }
         for (int i = 0; i < tableFieldIndexes.length; i++) {
             Object value = fieldGetters[i].getFieldOrNull(columnValues);
@@ -347,11 +331,9 @@ final class PaimonWriteSchema {
             }
             // Actual Doris input is applied last so an explicit NULL remains distinct
             // from an omitted field and retains Paimon's writer-side semantics.
-            if (value == null && defaultErrors[tableFieldIndexes[i]] != null) {
-                throw new IllegalArgumentException(defaultErrors[tableFieldIndexes[i]]);
-            }
             row.setField(tableFieldIndexes[i], value);
         }
+        timestampGuard.check(row, defaultValueRow, rowKindGenerator);
         if (padsRow(row)) {
             padRow(row);
         }

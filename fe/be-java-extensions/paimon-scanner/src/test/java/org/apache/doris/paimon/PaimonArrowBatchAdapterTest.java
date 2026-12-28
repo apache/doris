@@ -66,6 +66,7 @@ import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TimeZone;
@@ -281,10 +282,13 @@ public class PaimonArrowBatchAdapterTest {
                     ts.setSafe(3, Long.MAX_VALUE);
                     root.setRowCount(4);
                     PaimonArrowBatchAdapter.Rows rows = adapter.rows(root);
-                    Assertions.assertThrows(IllegalArgumentException.class, () -> rows.row(0).getTimestamp(0, precision));
-                    Assertions.assertThrows(IllegalArgumentException.class, () -> rows.row(1).getTimestamp(0, precision));
-                    Assertions.assertEquals(224200, rows.row(2).getTimestamp(0, precision).getNanoOfMillisecond());
-                    Assertions.assertEquals(775800, rows.row(3).getTimestamp(0, precision).getNanoOfMillisecond());
+                    PaimonWriteSchema schema = PaimonWriteSchema.create(input, new String[] {"ts"});
+                    Assertions.assertThrows(IllegalArgumentException.class, () -> schema.tableRow(rows.row(0)));
+                    Assertions.assertThrows(IllegalArgumentException.class, () -> schema.tableRow(rows.row(1)));
+                    Assertions.assertEquals(224200,
+                            schema.tableRow(rows.row(2)).getTimestamp(0, precision).getNanoOfMillisecond());
+                    Assertions.assertEquals(775800,
+                            schema.tableRow(rows.row(3)).getTimestamp(0, precision).getNanoOfMillisecond());
                 }
             }
         }
@@ -317,8 +321,10 @@ public class PaimonArrowBatchAdapterTest {
                 DataTypes.FIELD(1, "nested", DataTypes.ROW(DataTypes.FIELD(0, "ts", DataTypes.TIMESTAMP(9)))));
         for (boolean writesOrc : new boolean[] {false, true}) {
             try (RootAllocator allocator = new RootAllocator()) {
-                PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(
-                        input, ZoneOffset.UTC, allocator, writesOrc);
+                PaimonWriteSchema schema = PaimonWriteSchema.create(input, new String[] {"ts", "nested"},
+                        false, false, null, Collections.emptyList(), Collections.emptyList(),
+                        writesOrc ? PaimonWriteSchema.OrcFiles.ALL : PaimonWriteSchema.OrcFiles.NONE, false);
+                PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(input, ZoneOffset.UTC, allocator);
                 try (ArrowStreamReader reader = schemaReader(adapter, allocator)) {
                     VectorSchemaRoot root = reader.getVectorSchemaRoot();
                     root.allocateNew();
@@ -329,14 +335,15 @@ public class PaimonArrowBatchAdapterTest {
                     root.setRowCount(1);
                     InternalRow row = adapter.rows(root).row(0);
                     if (unsafe && writesOrc) {
-                        Assertions.assertThrows(IllegalArgumentException.class, () -> row.getTimestamp(0, 9));
-                        Assertions.assertThrows(IllegalArgumentException.class,
-                                () -> row.getRow(1, 1).getTimestamp(0, 9));
+                        Assertions.assertThrows(IllegalArgumentException.class, () -> schema.tableRow(row));
+                        ((TimeStampVector) root.getVector(0)).setNull(0);
+                        Assertions.assertThrows(IllegalArgumentException.class, () -> schema.tableRow(row));
                     } else {
+                        InternalRow checked = schema.tableRow(row);
                         LocalDateTime expected = LocalDateTime.ofEpochSecond(Math.floorDiv(nanos, 1_000_000_000L),
                                 (int) Math.floorMod(nanos, 1_000_000_000L), ZoneOffset.UTC);
-                        Assertions.assertEquals(expected, row.getTimestamp(0, 9).toLocalDateTime());
-                        Assertions.assertEquals(expected, row.getRow(1, 1).getTimestamp(0, 9).toLocalDateTime());
+                        Assertions.assertEquals(expected, checked.getTimestamp(0, 9).toLocalDateTime());
+                        Assertions.assertEquals(expected, checked.getRow(1, 1).getTimestamp(0, 9).toLocalDateTime());
                     }
                 }
             }
@@ -357,13 +364,15 @@ public class PaimonArrowBatchAdapterTest {
                         .primaryKey("ts").option("bucket", "1").option("file.format", format).build();
                 new FileSystemSchemaManager(fileIO, path).createTable(schema);
                 Table table = FileStoreTableFactory.create(fileIO, path);
-                PaimonWriteSchema writeSchema = PaimonWriteSchema.create(table.rowType(), new String[] {"ts", "detail"});
+                PaimonWriteSchema writeSchema = PaimonWriteSchema.create(table.rowType(),
+                        new String[] {"ts", "detail"}, false, false, null, table.primaryKeys(), table.partitionKeys(),
+                        PaimonWriteSchema.orcFiles(table.options()), false);
                 BatchWriteBuilder builder = table.newBatchWriteBuilder();
                 try (RootAllocator allocator = new RootAllocator();
                         BatchTableWrite write = builder.newWrite();
                         BatchTableCommit commit = builder.newCommit()) {
                     PaimonArrowBatchAdapter adapter = new PaimonArrowBatchAdapter(
-                            table.rowType(), ZoneId.of("UTC"), allocator, "orc".equals(format));
+                            table.rowType(), ZoneId.of("UTC"), allocator);
                     try (ArrowStreamReader reader = schemaReader(adapter, allocator)) {
                         VectorSchemaRoot root = reader.getVectorSchemaRoot();
                         root.allocateNew();

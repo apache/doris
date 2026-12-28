@@ -48,23 +48,19 @@ import java.util.List;
 /** Adapts the strict Paimon Arrow transport to Paimon's columnar row view. */
 final class PaimonArrowBatchAdapter {
 
+    private static final WriteVectorVisitor VECTOR_VISITOR = new WriteVectorVisitor();
+
     private final RowType inputType;
     private final Arrow2PaimonVectorConverter[] vectorAdapters;
     private final byte[] serializedArrowSchema;
 
     PaimonArrowBatchAdapter(RowType inputType, ZoneId sessionTimeZone, BufferAllocator allocator)
             throws Exception {
-        this(inputType, sessionTimeZone, allocator, false);
-    }
-
-    PaimonArrowBatchAdapter(RowType inputType, ZoneId sessionTimeZone, BufferAllocator allocator,
-            boolean writesOrc) throws Exception {
         this.inputType = inputType;
-        WriteVectorVisitor visitor = new WriteVectorVisitor(writesOrc);
         this.vectorAdapters = new Arrow2PaimonVectorConverter[inputType.getFieldCount()];
         for (int i = 0; i < vectorAdapters.length; i++) {
             vectorAdapters[i] = Arrow2PaimonVectorConverter.construct(
-                    visitor, inputType.getTypeAt(i));
+                    VECTOR_VISITOR, inputType.getTypeAt(i));
         }
 
         try (VectorSchemaRoot root = ArrowUtils.createVectorSchemaRoot(
@@ -127,12 +123,6 @@ final class PaimonArrowBatchAdapter {
      */
     private static final class WriteVectorVisitor extends
             Arrow2PaimonVectorConverter.Arrow2PaimonVectorConvertorVisitor {
-        private final boolean writesOrc;
-
-        private WriteVectorVisitor(boolean writesOrc) {
-            this.writesOrc = writesOrc;
-        }
-
         @Override
         public Arrow2PaimonVectorConverter visit(VariantType variantType) {
             RowType binaryVariant = DataTypes.ROW(
@@ -152,7 +142,7 @@ final class PaimonArrowBatchAdapter {
             return timestampAdapter(localZonedTimestampType.getPrecision());
         }
 
-        private Arrow2PaimonVectorConverter timestampAdapter(int targetPrecision) {
+        private static Arrow2PaimonVectorConverter timestampAdapter(int targetPrecision) {
             final int nanosPerUnit = (int) Math.pow(10, 9 - targetPrecision);
             return vector -> {
                 TimeStampVector timestamps = (TimeStampVector) vector;
@@ -178,19 +168,8 @@ final class PaimonArrowBatchAdapter {
                                 // fractional remainder so negative epochs and leading zero digits
                                 // obey the same narrowing rule, including nested values and keys.
                                 int nanos = (int) Math.floorMod(value, 1_000_000L);
-                                int discarded = nanos % nanosPerUnit;
-                                // Flooring the first few instants to precision 7 or 8 can put them
-                                // below Long.MIN_VALUE. JNI could never read such a row back.
-                                if (value < Long.MIN_VALUE + discarded) {
-                                    throw new IllegalArgumentException("Paimon TIMESTAMP(" + targetPrecision
-                                            + ") truncation is outside the TIMESTAMP_NS range");
-                                }
-                                Timestamp result = Timestamp.fromEpochMillis(Math.floorDiv(value, 1_000_000L),
-                                        nanos - discarded);
-                                if (writesOrc) {
-                                    PaimonTimestampWriteGuard.checkOrc(result);
-                                }
-                                return result;
+                                return Timestamp.fromEpochMillis(Math.floorDiv(value, 1_000_000L),
+                                        nanos / nanosPerUnit * nanosPerUnit);
                             default:
                                 throw new IllegalArgumentException(
                                         "Unsupported Paimon Arrow timestamp unit: " + unit);

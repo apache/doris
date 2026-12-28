@@ -47,6 +47,7 @@ import org.apache.paimon.table.sink.RowPartitionKeyExtractor;
 import org.apache.paimon.table.sink.SinkRecord;
 import org.apache.paimon.table.sink.TableWriteImpl;
 import org.apache.paimon.utils.ExecutorThreadFactory;
+import org.apache.paimon.utils.RowKindFilter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -189,9 +190,10 @@ public class PaimonJniWriter extends JniWriter {
                             coreOptions, !table.primaryKeys().isEmpty());
                     this.writeSchema = PaimonWriteSchema.create(table.rowType(), columnNames, changelogWrite,
                             PaimonWriteSchema.charPadding(table.options()), coreOptions.rowkindField().orElse(null),
-                            table.primaryKeys(), table.partitionKeys(), orcFiles, overwrite, writesOrc);
+                            table.primaryKeys(), table.partitionKeys(), orcFiles, overwrite,
+                            new PaimonTimestampWriteGuard(table.rowType(), writesOrc, RowKindFilter.of(coreOptions)));
                     this.arrowAdapter = new PaimonArrowBatchAdapter(
-                            writeSchema.inputType(), ZoneId.of(timeZone), allocator, writesOrc);
+                            writeSchema.inputType(), ZoneId.of(timeZone), allocator);
                     validateWriteColumnsForMergeEngine(
                             columnNames.length - (changelogWrite ? 1 : 0), coreOptions);
                     this.fullCompactionChangelog =

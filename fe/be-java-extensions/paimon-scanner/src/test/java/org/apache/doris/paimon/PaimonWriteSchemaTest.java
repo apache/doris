@@ -53,6 +53,7 @@ import org.apache.paimon.types.IntType;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
+import org.apache.paimon.utils.RowKindFilter;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -288,6 +289,54 @@ public class PaimonWriteSchemaTest {
         PaimonWriteSchema required = timestampSchema(timestampDefault(DataTypes.TIMESTAMP(9).notNull(), shifted),
                 new String[] {"id", "ts"}, OrcFiles.ALL);
         Assertions.assertTrue(tableRow(required, 1, null).isNullAt(1));
+    }
+
+    @Test
+    public void testIgnoredRetractsSkipTimestampValidation() {
+        String shifted = new java.sql.Timestamp(-500).toLocalDateTime().toString().replace('T', ' ');
+        RowType type = new RowType(Arrays.asList(new DataField(0, "id", DataTypes.INT().notNull()),
+                new DataField(1, "ts", DataTypes.TIMESTAMP(9), null, shifted),
+                new DataField(2, "op", DataTypes.STRING(), null, "-D")));
+        for (boolean ignoreDeletes : new boolean[] {true, false}) {
+            PaimonWriteSchema schema = PaimonWriteSchema.create(type, new String[] {"id", "ts", "op"}, false,
+                    false, "op", Collections.singletonList("id"), Collections.emptyList(), OrcFiles.ALL, false,
+                    new PaimonTimestampWriteGuard(type, true, new RowKindFilter(ignoreDeletes, true)));
+            Timestamp unsafe = Timestamp.fromLocalDateTime(new java.sql.Timestamp(-500).toLocalDateTime());
+            Assertions.assertDoesNotThrow(() -> tableRow(schema, 1, unsafe, BinaryString.fromString("-U")));
+            if (ignoreDeletes) {
+                Assertions.assertDoesNotThrow(() -> tableRow(schema, 1, null, null));
+                Assertions.assertDoesNotThrow(() -> tableRow(schema, 1, unsafe, BinaryString.fromString("-D")));
+            } else {
+                Assertions.assertThrows(IllegalArgumentException.class, () -> tableRow(schema, 1, null, null));
+            }
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> tableRow(schema, 1, unsafe, BinaryString.fromString("+I")));
+            Assertions.assertDoesNotThrow(
+                    () -> tableRow(schema, 2, Timestamp.fromEpochMillis(1234567890), BinaryString.fromString("+I")));
+        }
+    }
+
+    @Test
+    public void testRequiredTimestampDefaultOnDelete() {
+        // A deduplicate delete permits NULL payloads even for NOT NULL fields. The input log
+        // contains the substituted value, and rowkind.field can appear after the payload.
+        String shifted = new java.sql.Timestamp(-500).toLocalDateTime().toString().replace('T', ' ');
+        RowType type = new RowType(Arrays.asList(new DataField(0, "id", DataTypes.INT().notNull()),
+                new DataField(1, "ts", DataTypes.TIMESTAMP(9).notNull(), null, shifted),
+                new DataField(2, "op", DataTypes.STRING(), null, "-D")));
+        PaimonWriteSchema byField = PaimonWriteSchema.create(type, new String[] {"id", "ts", "op"}, false,
+                false, "op", Collections.singletonList("id"), Collections.emptyList(), OrcFiles.NONE, false,
+                new PaimonTimestampWriteGuard(type, true, null));
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> tableRow(byField, 1, null, BinaryString.fromString("-D")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> tableRow(byField, 1, null, null));
+        Assertions.assertTrue(tableRow(byField, 1, null, BinaryString.fromString("+I")).isNullAt(1));
+        PaimonWriteSchema changelog = PaimonWriteSchema.create(type,
+                new String[] {PaimonWriteSchema.ROW_KIND_COLUMN, "id", "ts"}, true, false, null,
+                Collections.singletonList("id"), Collections.emptyList(), OrcFiles.ALL, false);
+        Assertions.assertThrows(IllegalArgumentException.class,
+                () -> tableRow(changelog, PaimonWriteSchema.DELETE_OPERATION, 1, null));
+        Assertions.assertTrue(tableRow(changelog, PaimonWriteSchema.UPDATE_OPERATION, 1, null).isNullAt(1));
     }
 
     @Test
