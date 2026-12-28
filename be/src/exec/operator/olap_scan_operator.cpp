@@ -879,10 +879,6 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
         scanner_builder.set_scan_parallelism_by_per_segment(_use_scan_parallelism_by_per_segment());
 
         RETURN_IF_ERROR(scanner_builder.build_scanners(*scanners));
-        for (auto& scanner : *scanners) {
-            auto* olap_scanner = assert_cast<OlapScanner*>(scanner.get());
-            RETURN_IF_ERROR(olap_scanner->init(state(), _conjuncts));
-        }
 
         const OlapReaderStatistics* stats = scanner_builder.builder_stats();
         io::FileCacheProfileReporter cache_profile(_segment_profile.get());
@@ -972,7 +968,6 @@ Status OlapScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
                                   // Each scanner reads the tablet's entire read source.
                                   nullptr,
                           });
-            RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
             scanners->push_back(std::move(scanner));
         }
     }

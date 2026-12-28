@@ -76,8 +76,7 @@ suite('test_cross_cg_peer_read_core', 'docker') {
     }
 
     def getBeConfig = { be, key ->
-        def (code, out, err) = curl("GET",
-            "http://${be.Host}:${be.HttpPort}/api/show_config?conf_item=${key}")
+        def (code, out, err) = show_be_config(be.Host, be.HttpPort, key)
         assertEquals(0, code, "failed to get ${key} from ${be.Host}:${be.HttpPort}: ${err}")
         assertTrue(out.contains(key), "show_config response must contain ${key}: ${out}")
         def rows = parseJson(out)
@@ -87,8 +86,7 @@ suite('test_cross_cg_peer_read_core', 'docker') {
     }
 
     def updateBeConfig = { be, key, value ->
-        def (code, out, err) = curl("POST",
-            "http://${be.Host}:${be.HttpPort}/api/update_config?${key}=${value}")
+        def (code, out, err) = update_be_config(be.Host, be.HttpPort, key, value)
         assertEquals(0, code, "failed to set ${key}=${value} on ${be.Host}:${be.HttpPort}: ${err}")
         assertTrue(out.contains("OK"),
             "failed to set ${key}=${value} on ${be.Host}:${be.HttpPort}: ${out}")

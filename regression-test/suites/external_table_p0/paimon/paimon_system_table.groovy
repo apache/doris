@@ -69,6 +69,14 @@ suite("paimon_system_table", "p0,external") {
             logger.info("System table ${systemTable} query passed, result size: ${systemTableQueryResult.size()}")
         }
 
+        checkPaimonReaders { check ->
+            String snapshots = "${tableName}\$snapshots"
+            check("select snapshot_id,schema_id,commit_kind,total_record_count from ${snapshots}",
+                    [[1,0,"APPEND",1]])
+            check("select total_record_count from ${snapshots} where snapshot_id=1", [[1]])
+            check("select count(*) from ${snapshots} where snapshot_id>1", [[0]])
+        }
+
         // 2 Verify system table projection and predicate functionality
         // 2.1 Column projection tests
         qt_direct_query__snapshots_result """select * from ${tableName}\$snapshots order by snapshot_id"""

@@ -115,8 +115,10 @@ final class FlussConnectionCloser {
     }
 
     private static void closeQuietly(Connection connection) {
-        try {
-            connection.close();
+        // Fluss 1.0 leaves the cached admin's metadata-refresh threads running after a retry.
+        // Stop them when the last lease is gone, closing the connection even if admin close fails.
+        try (Connection owned = connection) {
+            owned.getAdmin().close();
         } catch (Exception e) {
             LOG.warn("Failed to close a fluss connection", e);
         }

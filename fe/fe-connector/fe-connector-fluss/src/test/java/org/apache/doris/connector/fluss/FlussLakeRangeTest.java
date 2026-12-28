@@ -19,6 +19,7 @@ package org.apache.doris.connector.fluss;
 
 import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TPaimonDeletionFileDesc;
 import org.apache.doris.thrift.TPaimonFileDesc;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
@@ -130,7 +131,13 @@ public class FlussLakeRangeTest {
 
         @Override
         public void populateRangeParams(TTableFormatFileDesc formatDesc, TFileRangeDesc rangeDesc) {
-            formatDesc.setPaimonParams(new TPaimonFileDesc());
+            TPaimonDeletionFileDesc vector = new TPaimonDeletionFileDesc();
+            vector.setPath("index/deletion-vector");
+            vector.setOffset(128L);
+            vector.setLength(64L);
+            TPaimonFileDesc file = new TPaimonFileDesc();
+            file.setDeletionFile(vector);
+            formatDesc.setPaimonParams(file);
             rangeDesc.setColumnsFromPathKeys(Collections.singletonList("dt"));
             rangeDesc.setColumnsFromPath(Collections.singletonList("20260101"));
         }
@@ -185,6 +192,14 @@ public class FlussLakeRangeTest {
         Assertions.assertEquals(first.getSplitIdentity(), second.getSplitIdentity());
     }
 
+    private static void assertDeletionVector(TTableFormatFileDesc formatDesc) {
+        // Several deletion vectors can share a file. Losing its byte range can resurrect deleted rows.
+        TPaimonDeletionFileDesc vector = formatDesc.getPaimonParams().getDeletionFile();
+        Assertions.assertEquals("index/deletion-vector", vector.getPath());
+        Assertions.assertEquals(128L, vector.getOffset());
+        Assertions.assertEquals(64L, vector.getLength());
+    }
+
     /**
      * The payload is both halves, in their own thrift fields: whatever the sibling wrote, untouched, plus
      * the fluss descriptor. Asserted whole rather than by spot check — this is an untyped string map that
@@ -202,7 +217,7 @@ public class FlussLakeRangeTest {
         expected.put("fluss.union.tail", "77:2:100:105");
         Assertions.assertEquals(expected, formatDesc.getFlussParams());
         // The sibling's own payload has to survive beside it: the paimon reader fails outright without it.
-        Assertions.assertTrue(formatDesc.isSetPaimonParams());
+        assertDeletionVector(formatDesc);
         Assertions.assertEquals(Collections.singletonList("20260101"), rangeDesc.getColumnsFromPath());
     }
 
@@ -218,7 +233,7 @@ public class FlussLakeRangeTest {
 
         Assertions.assertEquals(Collections.singletonMap("fluss.range_type", "LAKE"),
                 formatDesc.getFlussParams());
-        Assertions.assertTrue(formatDesc.isSetPaimonParams());
+        assertDeletionVector(formatDesc);
     }
 
     /**

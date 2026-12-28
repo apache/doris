@@ -33,13 +33,13 @@ suite("test_streaming_mysql_job", "p0,external,mysql,external_docker,external_do
     sql """drop table if exists ${currentDb}.${table2} force"""
     sql """drop table if exists ${currentDb}.${table3} force"""
 
-    // Pre-create table2
+    // MySQL keys table2 by name alone. Changing age must remove the old Doris key.
     sql """
         CREATE TABLE IF NOT EXISTS ${currentDb}.${table2} (
             `name` varchar(200) NULL,
             `age` int NULL
         ) ENGINE=OLAP
-        UNIQUE KEY(`name`)
+        UNIQUE KEY(`name`, `age`)
         COMMENT 'OLAP'
         DISTRIBUTED BY HASH(`name`) BUCKETS AUTO
         PROPERTIES ("replication_allocation" = "tag.location.default: 1");
@@ -168,6 +168,14 @@ suite("test_streaming_mysql_job", "p0,external,mysql,external_docker,external_do
 
         // check incremental data
         qt_select_next_binlog_table1 """ SELECT * FROM ${table1} order by name asc """
+
+        def expectedAfterKeyChange = connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {
+            sql """UPDATE ${mysqlDb}.${table2} SET age = 10 WHERE name = 'B2'"""
+            sql """SELECT name, age FROM ${mysqlDb}.${table2} ORDER BY name, age"""
+        }
+        Awaitility.await().pollInSameThread().atMost(300, SECONDS).pollInterval(1, SECONDS).until {
+            sql("SELECT name, age FROM ${currentDb}.${table2} ORDER BY name, age") == expectedAfterKeyChange
+        }
 
         // A later committed marker proves the reader has passed the rolled-back transaction.
         def expectedAfterRollback = connect("root", "123456", "jdbc:mysql://${externalEnvIp}:${mysql_port}") {

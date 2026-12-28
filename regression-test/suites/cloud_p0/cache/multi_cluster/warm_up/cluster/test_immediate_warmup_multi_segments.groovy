@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.WarmupMetricsUtils
 import org.apache.doris.regression.suite.ClusterOptions
 import org.apache.doris.regression.util.Http
 import org.apache.doris.regression.util.NodeType
@@ -39,28 +40,8 @@ suite('test_immediate_warmup_multi_segments', 'docker') {
 
     def testTable = "test"
 
-    def clearFileCache = {ip, port ->
-        def url = "http://${ip}:${port}/api/file_cache?op=clear&sync=true"
-        def response = new URL(url).text
-        def json = new JsonSlurper().parseText(response)
-
-        // Check the status
-        if (json.status != "OK") {
-            throw new RuntimeException("Clear cache on ${ip}:${port} failed: ${json.status}")
-        }
-    }
-
     def clearFileCacheOnAllBackends = {
-        def backends = sql """SHOW BACKENDS"""
-
-        for (be in backends) {
-            def ip = be[1]
-            def port = be[4]
-            clearFileCache(ip, port)
-        }
-
-        // clear file cache is async, wait it done
-        sleep(5000)
+        WarmupMetricsUtils.clearFileCacheOnAllBackends({ q -> sql(q) }, 5000)
     }
 
     def updateBeConf = {cluster, key, value ->
@@ -117,23 +98,7 @@ suite('test_immediate_warmup_multi_segments', 'docker') {
         def be = cluster_bes[0]
         def ip = be[1]
         def port = be[4]
-        StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${ip}:${port}")
-        sb.append("/api/compaction/show?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
+        def (code, out) = be_show_tablet_status(ip, port.toString(), tablet_id.toString())
         logger.info("Get tablet status:  =" + code + ", out=" + out)
         assertEquals(code, 0)
 

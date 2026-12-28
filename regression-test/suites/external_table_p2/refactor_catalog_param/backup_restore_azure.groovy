@@ -155,28 +155,31 @@ suite("refactor_storage_backup_restore_azure", "p2,external") {
         """
     }
 
-    String abfsAzureAccountName = context.config.otherConfigs.get("abfsAccountName")
-    String abfsAzureAccountKey = context.config.otherConfigs.get("abfsAccountKey")
-    String abfsContainer = context.config.otherConfigs.get("abfsContainer")
-    String abfsEndpoint = context.config.otherConfigs.get("abfsEndpoint")
+    String abfsAzureAccountName = requireConf("azureAccountName")
+    String abfsAzureAccountKey = requireConf("azureAccountKey")
+    String azureContainer = requireConf("azureContainer")
+    String azureBlobEndpoint = requireConf("azureBlobEndpoint")
+    String azureDfsEndpoint = requireConf("azureDfsEndpoint")
     def s3repoName1 = "azure_repo_1_"+System.currentTimeMillis()
-    def repoPrefix = "regression/azure/backup_restore"
+    String abfsBlobUrl = azureBlobEndpoint.contains("://") ? azureBlobEndpoint : "https://${azureBlobEndpoint}"
+    abfsBlobUrl = abfsBlobUrl.replaceFirst('/+$', '')
+    String repoPrefix = "ci/azure-backup/${UUID.randomUUID()}"
     
     
     def s3repoName2 = "azure_repo_2_"+System.currentTimeMillis()
-    createRepository("${s3repoName2}", "azure.endpoint", abfsEndpoint,  "azure.access_key", abfsAzureAccountName, "azure.secret_key", abfsAzureAccountKey,"s3://${abfsContainer}/${repoPrefix}/test_" + System.currentTimeMillis())
+    createRepository("${s3repoName2}", "azure.endpoint", azureBlobEndpoint,  "azure.access_key", abfsAzureAccountName, "azure.secret_key", abfsAzureAccountKey,"s3://${azureContainer}/${repoPrefix}/test_" + System.currentTimeMillis())
     def dbName2 = currentDBName + "azure_2"
     createDBAndTbl("${dbName2}")
     backupAndRestore("${s3repoName2}", dbName2, s3table, "backup_${s3repoName2}_test")
     
     def s3repoName3 = "azure_repo_3_"+System.currentTimeMillis()
-    createRepository("${s3repoName3}", "azure.endpoint", abfsEndpoint,  "azure.account_name", abfsAzureAccountName, "azure.account_key", abfsAzureAccountKey,"abfs://${abfsContainer}@${abfsAzureAccountName}.dfs.core.windows.net/${repoPrefix}/test_" + System.currentTimeMillis())
+    createRepository("${s3repoName3}", "azure.endpoint", azureBlobEndpoint,  "azure.account_name", abfsAzureAccountName, "azure.account_key", abfsAzureAccountKey,"abfs://${azureContainer}@${azureDfsEndpoint}/${repoPrefix}/test_" + System.currentTimeMillis())
     def dbName3 = currentDBName + "azure_3"
     createDBAndTbl("${dbName3}")
     backupAndRestore("${s3repoName3}", dbName3, s3table, "backup_${s3repoName3}_test")
     
     def s3repoName4 = "azure_repo_4_"+System.currentTimeMillis()
-    createRepository("${s3repoName4}", "azure.endpoint", abfsEndpoint,  "azure.account_name", abfsAzureAccountName, "azure.account_key", abfsAzureAccountKey,"https://${abfsAzureAccountName}.blob.core.windows.net/${abfsContainer}/${repoPrefix}/test_" + System.currentTimeMillis())
+    createRepository("${s3repoName4}", "azure.endpoint", azureBlobEndpoint,  "azure.account_name", abfsAzureAccountName, "azure.account_key", abfsAzureAccountKey,"${abfsBlobUrl}/${azureContainer}/${repoPrefix}/test_" + System.currentTimeMillis())
     def dbName4 = currentDBName + "azure_4"
     createDBAndTbl("${dbName4}")
     backupAndRestore("${s3repoName4}", dbName4, s3table, "backup_${s3repoName4}_test")

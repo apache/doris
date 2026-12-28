@@ -30,7 +30,7 @@ suite("test_changelog_alter_compaction_policy") {
         def meta = null
         httpTest {
             endpoint "${backendIdToIp["${tablet.BackendId}"]}:${backendIdToHttpPort["${tablet.BackendId}"]}"
-            uri "/api/meta/header/${tablet.TabletId}"
+            opsUri "/api/meta/header/${tablet.TabletId}"
             op "get"
             check { respCode, body ->
                 assertEquals(200, respCode as int)

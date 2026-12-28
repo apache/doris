@@ -38,6 +38,7 @@ import java.util.Optional;
 public final class ConnectorMvccSnapshot {
 
     private final long snapshotId;
+    private final ConnectorSnapshotStatistics statistics;
     private final long schemaId;
     private final Map<String, String> properties;
     private final boolean lastModifiedFreshness;
@@ -46,6 +47,7 @@ public final class ConnectorMvccSnapshot {
 
     private ConnectorMvccSnapshot(Builder b) {
         this.snapshotId = b.snapshotId;
+        this.statistics = b.statistics;
         this.schemaId = b.schemaId;
         this.properties = b.properties.isEmpty()
                 ? Collections.emptyMap()
@@ -53,6 +55,11 @@ public final class ConnectorMvccSnapshot {
         this.lastModifiedFreshness = b.lastModifiedFreshness;
         this.retainSchema = b.retainSchema;
         this.partitionValuesFingerprint = b.partitionValuesFingerprint;
+    }
+
+    /** Estimates accompany the pin but do not participate in its identity. */
+    public ConnectorSnapshotStatistics getStatistics() {
+        return statistics;
     }
 
     /** Connector-assigned snapshot identifier (e.g. Iceberg snapshot id). */
@@ -146,6 +153,7 @@ public final class ConnectorMvccSnapshot {
     public static final class Builder {
 
         private long snapshotId;
+        private ConnectorSnapshotStatistics statistics = ConnectorSnapshotStatistics.EMPTY;
         private long schemaId = -1;
         private final Map<String, String> properties = new HashMap<>();
         private boolean lastModifiedFreshness;
@@ -154,6 +162,11 @@ public final class ConnectorMvccSnapshot {
 
         public Builder partitionValuesFingerprint(String fingerprint) {
             this.partitionValuesFingerprint = Objects.requireNonNull(fingerprint, "fingerprint");
+            return this;
+        }
+
+        public Builder statistics(ConnectorSnapshotStatistics statistics) {
+            this.statistics = Objects.requireNonNull(statistics, "statistics");
             return this;
         }
 

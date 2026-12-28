@@ -31,8 +31,10 @@
 #include "common/status.h"
 #include "storage/index/inverted/snii/bkd/bkd_builder.h"
 #include "storage/index/inverted/snii/bkd/bkd_format.h"
+#include "storage/index/inverted/snii/bkd/bkd_index_block.h"
 #include "storage/index/inverted/snii/bkd/bkd_reader.h"
 #include "storage/index/inverted/snii/bkd/bkd_types.h"
+#include "storage/index/inverted/snii/bkd/leaf_codec.h"
 #include "storage/index/inverted/snii/common/slice.h"
 #include "storage/index/inverted/snii/encoding/byte_sink.h"
 #include "storage/index/inverted/snii/encoding/byte_source.h"
@@ -128,6 +130,8 @@ struct Image {
     size_t data_size = 0;
     size_t index_begin = 0;
     size_t index_size = 0;
+    // Not part of `bytes` until with_leaf_crcs() adds it.
+    std::vector<uint8_t> leaf_crc_bytes;
 
     std::vector<uint8_t> index_bytes() const {
         return std::vector<uint8_t>(bytes.begin() + static_cast<long>(index_begin),
@@ -170,18 +174,33 @@ Status build_image(const std::vector<Point>& points, uint32_t points_per_leaf, I
     }
     MemoryFileWriter data;
     ByteSink index;
+    ByteSink leaf_crcs;
     BkdStats stats;
-    RETURN_IF_ERROR(builder->finish(&data, &index, &stats));
+    RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &stats));
     *out = assemble(index.take(), data.bytes());
+    out->leaf_crc_bytes = leaf_crcs.take();
     return Status::OK();
+}
+
+// Adds a bkd_leaf_crc sub-file. The sweeps over bkd_data run without one, as a file written before it
+// existed does, so that the damage reaches the leaf decoder.
+Image with_leaf_crcs(Image image, const std::vector<uint8_t>& leaf_crc_bytes) {
+    image.sections.has_leaf_crcs = true;
+    image.sections.leaf_crc_offset = image.bytes.size();
+    image.sections.leaf_crc_length = leaf_crc_bytes.size();
+    image.bytes.insert(image.bytes.end(), leaf_crc_bytes.begin(), leaf_crc_bytes.end());
+    return image;
 }
 
 // The point set every sweep runs over: 200 distinct values in 13 leaves, so the
 // index has a real split array, real whole-leaf hits and real boundary leaves --
 // a single-leaf index would leave most of the decode paths untouched.
+// One point per row, so this is also the segment's row count.
+constexpr uint32_t kSweepRows = 200;
+
 std::vector<Point> sweep_points() {
     std::vector<Point> points;
-    for (uint32_t i = 0; i < 200; ++i) {
+    for (uint32_t i = 0; i < kSweepRows; ++i) {
         points.push_back(Point {static_cast<int64_t>(i), i});
     }
     return points;
@@ -213,7 +232,7 @@ Outcome probe(const Image& image) {
     Outcome outcome;
     MemoryFileReader file(image.bytes);
     std::unique_ptr<BkdReader> reader;
-    outcome.open_status = BkdReader::open(&file, image.sections, &reader);
+    outcome.open_status = BkdReader::open(&file, image.sections, kSweepRows, &reader);
     if (!outcome.open_status.ok()) {
         // Contract 3: nothing is published when open fails.
         EXPECT_EQ(reader, nullptr);
@@ -224,15 +243,8 @@ Outcome probe(const Image& image) {
 
     BkdQueryScratch scratch;
     roaring::Roaring hits;
-    // NOTE: the verdict below is on Status only, and that is a real limit of this
-    // suite rather than an oversight. The outcome worth catching is a damaged
-    // index returning a plausible bitmap whose doc ids address rows the segment
-    // does not have -- the caller indexes a column with them. It cannot be
-    // checked here: the header's doc_count is a count of DISTINCT documents, not
-    // a bound on doc-id VALUES, and the two differ for any column with gaps (null
-    // rows, empty arrays). Asserting `max < doc_count` rejects legitimate sparse
-    // indexes -- a single point at doc id 5 has doc_count 1. Closing this needs
-    // the format to record a doc-id bound; nothing in bkd_index does today.
+    // A damaged leaf can still decode to other rows below kSweepRows, which no checksum of bkd_data
+    // catches, so an answer is only checked to hold no doc id at or past it.
     for (const auto& [low, high] : query_battery()) {
         const std::vector<uint8_t> lower = sortable_bigint(low);
         const std::vector<uint8_t> upper = sortable_bigint(high);
@@ -242,6 +254,7 @@ Outcome probe(const Image& image) {
             outcome.query_status = status;
             break;
         }
+        EXPECT_TRUE(hits.isEmpty() || hits.maximum() < kSweepRows) << hits.maximum();
     }
     if (outcome.query_status.ok()) {
         // Both sides unbounded: every leaf, including the last one, whose tail
@@ -249,6 +262,8 @@ Outcome probe(const Image& image) {
         const Status status = reader->range(Slice(), true, Slice(), true, &hits, &scratch);
         if (!status.ok()) {
             outcome.query_status = status;
+        } else {
+            EXPECT_TRUE(hits.isEmpty() || hits.maximum() < kSweepRows) << hits.maximum();
         }
     }
     return outcome;
@@ -428,6 +443,87 @@ TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsAStatusNeverACrash) {
                                            << std::hex << static_cast<int>(mask);
         }
     }
+}
+
+// Every path that reads a leaf rejects one that does not match its checksum, and a query that does
+// not need the damaged leaf is still answered.
+TEST(BkdCorruptionTest, EveryByteFlipInBkdDataIsCaughtByTheLeafChecksum) {
+    constexpr uint32_t kPointsPerLeaf = 16;
+    Image original;
+    ASSERT_TRUE(build_image(sweep_points(), kPointsPerLeaf, &original).ok());
+    original = with_leaf_crcs(original, original.leaf_crc_bytes);
+    BkdIndexBlockReader index;
+    ASSERT_TRUE(BkdIndexBlockReader::open(Slice(original.index_bytes()), original.data_size, &index)
+                        .ok());
+
+    const auto range = [](const BkdReader& reader, int64_t low, int64_t high,
+                          roaring::Roaring* hits) {
+        return reader.range(Slice(sortable_bigint(low)), true, Slice(sortable_bigint(high)), true,
+                            hits);
+    };
+    for (uint32_t leaf = 0; leaf < index.leaf_count(); ++leaf) {
+        // Point i has value i, so these two values lie inside this leaf and the next one.
+        const int64_t inside = leaf * kPointsPerLeaf + 3;
+        const int64_t elsewhere = ((leaf + 1) % index.leaf_count()) * kPointsPerLeaf + 3;
+        const size_t end =
+                leaf + 1 < index.leaf_count() ? index.leaf(leaf + 1).offset : original.data_size;
+        for (size_t offset = index.leaf(leaf).offset; offset < end; ++offset) {
+            for (const uint8_t mask : {uint8_t {0x01}, uint8_t {0x40}, uint8_t {0xFF}}) {
+                SCOPED_TRACE("byte " + std::to_string(offset) + " of leaf " + std::to_string(leaf));
+                Image damaged = original;
+                damaged.bytes[damaged.data_begin + offset] ^= mask;
+                MemoryFileReader file(damaged.bytes);
+                std::unique_ptr<BkdReader> reader;
+                ASSERT_TRUE(BkdReader::open(&file, damaged.sections, kSweepRows, &reader).ok());
+
+                roaring::Roaring hits;
+                EXPECT_TRUE(is_rejected(range(*reader, inside, inside, &hits), "one leaf"));
+                EXPECT_TRUE(is_rejected(range(*reader, 0, 199, &hits), "every leaf"));
+                const std::vector<uint8_t> probe_value = sortable_bigint(inside);
+                EXPECT_TRUE(
+                        is_rejected(reader->lookup_many({Slice(probe_value)}, &hits), "lookup"));
+
+                ASSERT_TRUE(range(*reader, elsewhere, elsewhere, &hits).ok());
+                EXPECT_EQ(hits, roaring::Roaring::bitmapOf(1, static_cast<uint32_t>(elsewhere)));
+            }
+        }
+    }
+}
+
+TEST(BkdCorruptionTest, DamagedBkdLeafCrcIsRejectedAtOpen) {
+    Image original;
+    ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
+    const std::vector<uint8_t> intact = original.leaf_crc_bytes;
+    const auto open_status = [&original](const std::vector<uint8_t>& leaf_crc_bytes) {
+        return probe(with_leaf_crcs(original, leaf_crc_bytes)).open_status;
+    };
+    ASSERT_TRUE(open_status(intact).ok());
+
+    for (size_t offset = 0; offset < intact.size(); ++offset) {
+        std::vector<uint8_t> damaged = intact;
+        damaged[offset] ^= 0x01;
+        EXPECT_TRUE(is_rejected(open_status(damaged), "flip at byte " + std::to_string(offset)));
+    }
+    for (size_t length = 0; length < intact.size(); ++length) {
+        const std::vector<uint8_t> truncated(intact.begin(),
+                                             intact.begin() + static_cast<long>(length));
+        EXPECT_TRUE(is_rejected(open_status(truncated), "truncated to " + std::to_string(length)));
+    }
+    std::vector<uint8_t> trailing = intact;
+    trailing.push_back(0);
+    EXPECT_TRUE(is_rejected(open_status(trailing), "a trailing byte"));
+
+    // Well framed, but not the checksums of this index's 13 leaves.
+    const auto frame = [](uint8_t type, size_t payload_bytes) {
+        ByteSink sink;
+        SectionFramer::write(sink, type, Slice(std::vector<uint8_t>(payload_bytes)));
+        return sink.take();
+    };
+    for (const size_t payload_bytes : {0, 48, 51, 53, 56}) {
+        EXPECT_TRUE(is_rejected(open_status(frame(kBkdLeafCrcSectionType, payload_bytes)),
+                                std::to_string(payload_bytes) + " payload bytes"));
+    }
+    EXPECT_TRUE(is_rejected(open_status(frame(kBkdIndexSectionType, 52)), "another section type"));
 }
 
 TEST(BkdCorruptionTest, EveryReframedPayloadFlipIsAStatusNeverACrash) {
@@ -672,7 +768,7 @@ TEST(BkdCorruptionTest, SelfConsistentButAbsurdLeafCountsAreRejectedAtOpen) {
         // the sizing site, so no query is run and nothing large is allocated.
         MemoryFileReader file(damaged.bytes);
         std::unique_ptr<BkdReader> reader;
-        const Status status = BkdReader::open(&file, damaged.sections, &reader);
+        const Status status = BkdReader::open(&file, damaged.sections, kSweepRows, &reader);
         EXPECT_TRUE(is_rejected(status, "leaf count above points_per_leaf"));
         EXPECT_EQ(reader, nullptr);
     }
@@ -696,7 +792,7 @@ TEST(BkdCorruptionTest, AbsurdPointsPerLeafIsRejectedAtOpen) {
         const Image damaged = assemble(reframe(encode_payload(damaged_payload)), data_bytes);
         MemoryFileReader file(damaged.bytes);
         std::unique_ptr<BkdReader> reader;
-        const Status status = BkdReader::open(&file, damaged.sections, &reader);
+        const Status status = BkdReader::open(&file, damaged.sections, kSweepRows, &reader);
         EXPECT_TRUE(is_rejected(status, "points_per_leaf out of range"));
         EXPECT_EQ(reader, nullptr);
     }
@@ -743,7 +839,7 @@ TEST(BkdCorruptionTest, SelfConsistentSplitAboveGlobalMaximumIsRejectedBeforeQue
     // routed the query to leaf 0 while doc 15 remained in leaf 1.
     MemoryFileReader file(damaged.bytes);
     std::unique_ptr<BkdReader> reader;
-    const Status status = BkdReader::open(&file, damaged.sections, &reader);
+    const Status status = BkdReader::open(&file, damaged.sections, 20, &reader);
     EXPECT_TRUE(is_rejected(status, "split above global maximum"));
     EXPECT_EQ(reader, nullptr);
 }
@@ -900,6 +996,142 @@ TEST(BkdCorruptionTest, RandomMutationsNeverEscapeTheStatusContract) {
 }
 
 // ===========================================================================
+// Doc ids past the segment's last row
+// ===========================================================================
+
+// Five leaves of 8 points over 40 rows, row r at doc id r * scale:
+//   leaf 0  values 0..7              kRaw
+//   leaf 1  value 100                kAllEqual
+//   leaf 2  200 (rows 16..19), 201 (rows 20..23)  kRle
+//   leaf 3  values 300..307          kRaw
+//   leaf 4  values 400..407          kRaw
+constexpr uint32_t kBoundRows = 40;
+constexpr uint32_t kBoundPointsPerLeaf = 8;
+
+int64_t bound_value(uint32_t row) {
+    if (row < 8) {
+        return row;
+    }
+    if (row < 16) {
+        return 100;
+    }
+    if (row < 24) {
+        return row < 20 ? 200 : 201;
+    }
+    return row < 32 ? 300 + (row - 24) : 400 + (row - 32);
+}
+
+// The layout above with row `moved` renumbered to row kBoundRows. Its value, and so its leaf, stays.
+std::vector<Point> bound_points(uint32_t scale, uint32_t moved) {
+    std::vector<Point> points;
+    for (uint32_t row = 0; row < kBoundRows; ++row) {
+        if (row != moved) {
+            points.push_back(Point {.value = bound_value(row), .doc_id = row * scale});
+        }
+    }
+    points.push_back(Point {.value = bound_value(moved), .doc_id = kBoundRows * scale});
+    return points;
+}
+
+::testing::AssertionResult leaf_has_mode(const Image& image, uint32_t leaf, LeafValueMode mode) {
+    const std::vector<uint8_t> index = image.index_bytes();
+    BkdIndexBlockReader block;
+    const Status open_status = BkdIndexBlockReader::open(Slice(index), image.data_size, &block);
+    if (!open_status.ok() || leaf >= block.leaf_count()) {
+        return ::testing::AssertionFailure() << "no leaf " << leaf << ": " << open_status;
+    }
+    const uint64_t begin = block.leaf(leaf).offset;
+    const uint64_t end =
+            leaf + 1 < block.leaf_count() ? block.leaf(leaf + 1).offset : image.data_size;
+    DecodedLeafBlock decoded;
+    const Status status =
+            decode_leaf_block(Slice(image.bytes.data() + image.data_begin + begin, end - begin),
+                              kBytesPerDim, block.leaf(leaf).count, &decoded);
+    if (!status.ok()) {
+        return ::testing::AssertionFailure() << "leaf " << leaf << ": " << status;
+    }
+    if (decoded.value_mode != mode) {
+        return ::testing::AssertionFailure()
+               << "leaf " << leaf << " has mode " << static_cast<int>(decoded.value_mode);
+    }
+    return ::testing::AssertionSuccess();
+}
+
+// A leaf doc id at or past doc_id_end fails the query on every path that reads it: a boundary
+// leaf, a whole leaf set through the flat bitmap or through the sort, and lookup_many. With one
+// more row the same doc id is the last row and is answered.
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): GTest assertions inflate it.
+TEST(BkdCorruptionTest, LeafDocIdAtTheRowCountIsRejectedOnEveryReadPath) {
+    struct Case {
+        const char* name;
+        uint32_t moved;
+        uint32_t leaf;
+        LeafValueMode mode;
+        int64_t value;
+    };
+    const Case cases[] = {
+            {.name = "all_equal",
+             .moved = 15,
+             .leaf = 1,
+             .mode = LeafValueMode::kAllEqual,
+             .value = 100},
+            {.name = "rle", .moved = 23, .leaf = 2, .mode = LeafValueMode::kRle, .value = 201},
+            {.name = "raw", .moved = 27, .leaf = 3, .mode = LeafValueMode::kRaw, .value = 303},
+    };
+    // `> 7` reads leaves 1 to 3 whole, and the flat bitmap takes their doc ids only below
+    // 3 leaves * 8 points * 256 = 6144: scale 1 stays below it, scale 1000 goes through the sort.
+    for (const uint32_t scale : {1U, 1000U}) {
+        for (const Case& c : cases) {
+            SCOPED_TRACE(std::string(c.name) + " scale " + std::to_string(scale));
+            const std::vector<Point> points = bound_points(scale, c.moved);
+            Image image;
+            ASSERT_TRUE(build_image(points, kBoundPointsPerLeaf, &image).ok());
+            ASSERT_TRUE(leaf_has_mode(image, c.leaf, c.mode));
+
+            const uint32_t past_end = kBoundRows * scale;
+            const std::vector<uint8_t> key = sortable_bigint(c.value);
+            const std::vector<uint8_t> seven = sortable_bigint(7);
+            roaring::Roaring equal_rows;
+            roaring::Roaring above_seven;
+            for (const Point& point : points) {
+                if (point.value == c.value) {
+                    equal_rows.add(point.doc_id);
+                }
+                if (point.value > 7) {
+                    above_seven.add(point.doc_id);
+                }
+            }
+            for (const uint32_t doc_id_end : {past_end - 1, past_end, past_end + 1}) {
+                SCOPED_TRACE("doc_id_end " + std::to_string(doc_id_end));
+                MemoryFileReader file(image.bytes);
+                std::unique_ptr<BkdReader> reader;
+                ASSERT_TRUE(BkdReader::open(&file, image.sections, doc_id_end, &reader).ok());
+                roaring::Roaring boundary;
+                roaring::Roaring whole;
+                roaring::Roaring looked_up;
+                const Status boundary_status =
+                        reader->range(Slice(key), true, Slice(key), true, &boundary);
+                const Status whole_status =
+                        reader->range(Slice(seven), false, Slice(), true, &whole);
+                const Status lookup_status = reader->lookup_many({Slice(key)}, &looked_up);
+                if (doc_id_end <= past_end) {
+                    EXPECT_TRUE(is_rejected(boundary_status, "boundary leaf"));
+                    EXPECT_TRUE(is_rejected(whole_status, "whole leaves"));
+                    EXPECT_TRUE(is_rejected(lookup_status, "lookup_many"));
+                    continue;
+                }
+                ASSERT_TRUE(boundary_status.ok()) << boundary_status;
+                ASSERT_TRUE(whole_status.ok()) << whole_status;
+                ASSERT_TRUE(lookup_status.ok()) << lookup_status;
+                EXPECT_TRUE(boundary == equal_rows) << boundary.toString();
+                EXPECT_TRUE(whole == above_seven) << whole.toString();
+                EXPECT_TRUE(looked_up == equal_rows) << looked_up.toString();
+            }
+        }
+    }
+}
+
+// ===========================================================================
 // The undamaged control
 // ===========================================================================
 
@@ -908,10 +1140,12 @@ TEST(BkdCorruptionTest, TheUndamagedImageAnswersEveryQueryInTheBattery) {
     ASSERT_TRUE(build_image(sweep_points(), 16, &original).ok());
     // Without this the sweeps above could all be passing because the harness
     // never produces a readable index in the first place.
-    const Outcome outcome = probe(original);
-    EXPECT_TRUE(outcome.open_status.ok()) << outcome.open_status;
-    EXPECT_TRUE(outcome.query_status.ok()) << outcome.query_status;
-    EXPECT_TRUE(outcome.opened);
+    for (const Image& image : {original, with_leaf_crcs(original, original.leaf_crc_bytes)}) {
+        const Outcome outcome = probe(image);
+        EXPECT_TRUE(outcome.open_status.ok()) << outcome.open_status;
+        EXPECT_TRUE(outcome.query_status.ok()) << outcome.query_status;
+        EXPECT_TRUE(outcome.opened);
+    }
 }
 
 } // namespace

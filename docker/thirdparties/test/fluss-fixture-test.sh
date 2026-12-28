@@ -24,15 +24,17 @@ trap 'rm -rf "$tmp"' EXIT
 cp "$fluss"/{fetch-paimon-s3.sh,fluss.env.tpl} "$tmp/"
 export FLUSS_ARTIFACT_CACHE="$tmp/custom cache" MAVEN_REPO="$tmp/m2"
 export MAVEN_REPOSITORY_URL="file://$tmp/mirror"
-jar=paimon-s3-2.0.0.jar
-path=org/apache/paimon/paimon-s3/2.0.0/$jar
+read -r pin jar <"$fluss/fixture-jars.manifest"
+[[ $pin =~ ^[0-9a-f]{64}$ && $jar == paimon-s3-*.jar ]]
+version=${jar#paimon-s3-}
+version=${version%.jar}
+path=org/apache/paimon/paimon-s3/$version/$jar
 local_jar=$MAVEN_REPO/$path
 remote=$tmp/mirror/$path
 cached=$FLUSS_ARTIFACT_CACHE/$jar
 mkdir -p "$FLUSS_ARTIFACT_CACHE" "${local_jar%/*}" "${remote%/*}"
 printf valid >"$tmp/good"
 sha=$(printf valid | python3 -c 'import hashlib, sys; print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')
-pin=a5f79d5c5d60e14e6da7366f3f34f65a489495644e44a205291611af56ce52f0
 sed "s/$pin/$sha/" "$fluss/fixture-jars.manifest" >"$tmp/fixture-jars.manifest"
 fetch() { bash "$tmp/fetch-paimon-s3.sh"; }
 

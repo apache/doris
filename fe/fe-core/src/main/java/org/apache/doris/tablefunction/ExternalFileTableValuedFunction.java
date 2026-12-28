@@ -44,6 +44,7 @@ import org.apache.doris.common.util.FileFormatUtils;
 import org.apache.doris.common.util.NetUtils;
 import org.apache.doris.common.util.S3Util;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.ConnectorBackendCapabilities;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.PluginFileFormat;
 import org.apache.doris.connector.spi.ConnectorFileSource;
@@ -439,6 +440,10 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
             throw new AnalysisException("No Alive backends" + computeGroupHints);
         }
 
+        // Schema inference precedes split assignment and can use a pinned backend.
+        if (getTFileFormatType() == TFileFormatType.FORMAT_AVRO) {
+            ConnectorBackendCapabilities.requireNativeAvro(Collections.singleton(be));
+        }
         if (fileFormatProperties.getFileFormatType() == TFileFormatType.FORMAT_WAL) {
             List<Column> fileColumns = new ArrayList<>();
             Table table = Env.getCurrentInternalCatalog().getTableByTableId(tableId);
@@ -522,12 +527,18 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
                 return be;
             }
         }
+        Backend fallback = null;
         for (Backend be : beIdToBe.values()) {
             if (be.isAlive()) {
-                return be;
+                if (getTFileFormatType() != TFileFormatType.FORMAT_AVRO
+                        || be.getConnectorCapabilities().contains("native-avro-reader")) {
+                    return be;
+                }
+                fallback = be;
             }
         }
-        return null;
+        // Preserve the capability diagnostic when all live backends are too old.
+        return fallback;
     }
 
     /**

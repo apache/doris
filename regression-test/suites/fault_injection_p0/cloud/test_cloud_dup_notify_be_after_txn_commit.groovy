@@ -95,7 +95,7 @@ suite("test_cloud_dup_notify_be_after_txn_commit", "nonConcurrent") {
         def tablets = sql_return_maparray """ show tablets from ${tableName}; """
         assert tablets.size() == 1
         String compactionUrl = tablets[0]["CompactionStatus"]
-        def (code, out, err) = curl("GET", compactionUrl)
+        def (code, out, err) = opsGet(compactionUrl)
         def tabletJson = parseJson(out.trim())
         assert tabletJson.rowsets instanceof List
         return tabletJson.rowsets

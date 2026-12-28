@@ -136,10 +136,8 @@ suite("test_variant_subcolumn_index_norms", "p0,nonConcurrent") {
     getBackendIpHttpPort(backendIdToIp, backendIdToHttpPort)
     def normsBySuffixOf = { tableName ->
         def tablet = sql_return_maparray("show tablets from ${tableName}")[0]
-        def (code, out, err) = http_client("GET", String.format(
-                "http://%s:%s/api/show_nested_index_file?tablet_id=%s",
-                backendIdToIp.get(tablet.BackendId), backendIdToHttpPort.get(tablet.BackendId),
-                tablet.TabletId))
+        def (code, out, err) = be_show_nested_index_file(backendIdToIp.get(tablet.BackendId), backendIdToHttpPort.get(tablet.BackendId),
+                tablet.TabletId)
         logger.info("show_nested_index_file of ${tableName} code=${code}, out=${out}, err=${err}")
         assertEquals(0, code)
         def norms = [:]

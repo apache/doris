@@ -106,7 +106,7 @@ suite("test_resource_iam") {
 
         httpTest {
             endpoint {endPoint}
-            uri metaUri
+            opsUri metaUri
             op "get"
             check clos
         }

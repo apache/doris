@@ -73,6 +73,12 @@ public class HttpToHttpsJettyConfig extends AbstractConfiguration {
         mappingRest.setMethod("POST");
         handler.addConstraintMapping(mappingRest);
 
+        ConstraintMapping mappingRotateToken = new ConstraintMapping();
+        mappingRotateToken.setConstraint(constraint);
+        mappingRotateToken.setPathSpec("/api/rotate_http_token");
+        mappingRotateToken.setMethod("POST");
+        handler.addConstraintMapping(mappingRotateToken);
+
         context.setSecurityHandler(handler);
     }
 }

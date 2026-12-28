@@ -151,6 +151,20 @@ suite("paimon_data_system_table", "p0,external") {
                         + "@incr('startSnapshotId'=1, 'endSnapshotId'=2)",
                 "${tableName}\$audit_log incremental")
 
+        checkPaimonReaders { check ->
+            String window = "@incr('startSnapshotId'=1, 'endSnapshotId'=2)"
+            String audit = "${tableName}\$audit_log${window}"
+            String binlog = "${tableName}\$binlog${window}"
+            check("select rowkind,id,name from ${audit}", [["+U",2,"beta_v2"]], ["jni"], ["jni"])
+            check("select rowkind,id[1],id[2],name[1],name[2] from ${binlog}",
+                    [["+U",2,null,"beta_v2",null]], ["jni"], ["jni"])
+            check("select name from ${audit} where rowkind='+U' and id=2", [["beta_v2"]])
+            check("select id[1] from ${binlog} where name[2] is not null", [])
+            check("select count(*) from ${binlog}", [[1]])
+            check("select id,name from ${appendTableName}\$ro order by id",
+                    [[10,"delta"],[20,"epsilon"],[30,"zeta"]])
+        }
+
         order_qt_audit_log_incr """
                 select rowkind, id, name from ${tableName}\$audit_log
                 @incr('startSnapshotId'=1, 'endSnapshotId'=2)

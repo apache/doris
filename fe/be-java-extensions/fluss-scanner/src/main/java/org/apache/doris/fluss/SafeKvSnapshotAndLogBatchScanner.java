@@ -72,7 +72,8 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
     private final Map<InternalRow, KeyValueRow> logRows;
 
     @Nullable private final PublicationGuardedBatchScanner snapshotScanner;
-    @Nullable private final LogScanner logScanner;
+    @Nullable private final FlussLogScanner logScanner;
+    private long nextLogOffset;
 
     private boolean logScanFinished;
     private boolean finished;
@@ -102,10 +103,11 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
         this.logRows = new TreeMap<>(primaryKeyComparator);
 
         ScannerResources resources = acquireScanners(
-                new TableScannerFactory(table), tableBucket, snapshotId, logStartingOffset,
+                new TableScannerFactory(table), table, tableBucket, snapshotId, logStartingOffset,
                 logStoppingOffset, projectionPlan.scanProjectedFields);
         this.snapshotScanner = resources.snapshotScanner;
         this.logScanner = resources.logScanner;
+        this.nextLogOffset = logStartingOffset;
         this.logScanFinished = resources.logScanner == null;
     }
 
@@ -142,8 +144,8 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
         return sortMergeIterator;
     }
 
-    private void pollLogRecords(Duration timeout) {
-        ScanRecords scanRecords = logScanner.poll(timeout);
+    private void pollLogRecords(Duration timeout) throws IOException {
+        ScanRecords scanRecords = logScanner.poll(timeout, tableBucket, nextLogOffset);
         for (ScanRecord scanRecord : scanRecords.records(tableBucket)) {
             long logOffset = scanRecord.logOffset();
             if (logOffset >= logStoppingOffset) {
@@ -152,6 +154,7 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
             }
 
             reduceLogRecord(scanRecord);
+            nextLogOffset = logOffset + 1;
             if (logOffset >= logStoppingOffset - 1) {
                 logScanFinished = true;
                 break;
@@ -159,15 +162,16 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
         }
 
         Long consumedUpToOffset = scanRecords.consumedUpToOffset(tableBucket);
-        if (consumedUpToOffset != null && consumedUpToOffset >= logStoppingOffset) {
-            logScanFinished = true;
+        if (consumedUpToOffset != null) {
+            nextLogOffset = Math.max(nextLogOffset, consumedUpToOffset);
+            logScanFinished |= consumedUpToOffset >= logStoppingOffset;
         }
     }
 
     private void reduceLogRecord(ScanRecord scanRecord) {
         ChangeType changeType = scanRecord.getChangeType();
         boolean isDelete = changeType == ChangeType.DELETE || changeType == ChangeType.UPDATE_BEFORE;
-        KeyValueRow keyValueRow = new KeyValueRow(keyIndexesInScanRow, scanRecord.getRow(), isDelete);
+        KeyValueRow keyValueRow = new KeyValueRow(keyIndexesInScanRow, logScanner.row(scanRecord), isDelete);
         logRows.put(keyValueRow.keyRow(), keyValueRow);
     }
 
@@ -237,6 +241,7 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
     /** Acquires both readers as one transaction so a failure cannot strand the first one. */
     static ScannerResources acquireScanners(
             ScannerFactory factory,
+            @Nullable Table table,
             TableBucket tableBucket,
             long snapshotId,
             long logStartingOffset,
@@ -248,15 +253,18 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
         // consequently it cannot safely be rolled back when a later log subscription fails. Making the
         // snapshot acquisition the final operation removes that rollback state entirely.
         ScannerResources resources = new ScannerResources();
+        LogScanner scanner = null;
         try {
             boolean emptyLogRange = logStartingOffset >= logStoppingOffset || logStoppingOffset <= 0;
             if (!emptyLogRange) {
-                resources.logScanner = factory.createLogScanner(projectedFields);
+                scanner = factory.createLogScanner(projectedFields);
+                // Allocate the wrapper before starting the snapshot so only the raw log needs rollback.
+                resources.logScanner = new FlussLogScanner(scanner, table, projectedFields);
                 Long partitionId = tableBucket.getPartitionId();
                 if (partitionId == null) {
-                    resources.logScanner.subscribe(tableBucket.getBucket(), logStartingOffset);
+                    scanner.subscribe(tableBucket.getBucket(), logStartingOffset);
                 } else {
-                    resources.logScanner.subscribe(
+                    scanner.subscribe(
                             partitionId, tableBucket.getBucket(), logStartingOffset);
                 }
             }
@@ -272,7 +280,7 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
             // The snapshot call is last and assigns only after it returns, so a failure reaching here can
             // own at most the synchronous log scanner. Do not pretend the SDK's snapshot close is a safe
             // cancellation primitive; it is not in Fluss 1.0.
-            closeAfterFailure(resources.logScanner, failure);
+            closeAfterFailure(scanner, failure);
             throw failure;
         }
     }
@@ -426,7 +434,7 @@ final class SafeKvSnapshotAndLogBatchScanner implements BatchScanner {
 
     static final class ScannerResources {
         @Nullable PublicationGuardedBatchScanner snapshotScanner;
-        @Nullable LogScanner logScanner;
+        @Nullable FlussLogScanner logScanner;
 
         private ScannerResources() {
         }
