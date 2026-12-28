@@ -23,10 +23,12 @@
 #include <arrow/type.h>
 #include <fmt/format.h>
 #include <paimon_rust/paimon.h>
+#include <rapidjson/document.h>
 
 #include <algorithm>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <utility>
 
 #include "common/check.h"
@@ -52,6 +54,26 @@ constexpr size_t MAX_COMMIT_PAYLOAD = 8 * 1024 * 1024;
 constexpr size_t DPCM_HEADER_BYTES = 12;
 constexpr size_t MAX_COMMIT_TOTAL = 64 * 1024 * 1024;
 constexpr size_t MAX_INPUT_BATCH_BYTES = 8 * 1024 * 1024;
+// The SDK charges Arrow input across partitions, but Avro and Row also hold
+// owned values, uncompressed bytes and compressed output. Leave room for these
+// copies and buffer growth inside the admitted credit, including during commit.
+int64_t sdk_memory_limit(const std::string& schema, int64_t budget) {
+    rapidjson::Document document;
+    document.Parse(schema.data(), schema.size());
+    if (document.IsObject() && document.HasMember("options") && document["options"].IsObject()) {
+        const auto& options = document["options"];
+        for (const char* key : {"file.format", "changelog-file.format"}) {
+            if (options.HasMember(key) && options[key].IsString()) {
+                std::string_view format(options[key].GetString(), options[key].GetStringLength());
+                if (format == "avro" || format == "row") {
+                    return std::max<int64_t>(1, budget / 8);
+                }
+            }
+        }
+    }
+    return budget;
+}
+
 std::mutex rust_writer_admission_mutex;
 int rust_active_writers = 0;
 
@@ -223,7 +245,8 @@ public:
         RustWriterMetrics::instance().paimon_rust_active_writers->increment(1);
         RustWriterMetrics::instance().paimon_rust_fixed_memory_bytes->increment(_budget);
 
-        auto resources = paimon_resource_context_create(_budget);
+        _sdk_limit = sdk_memory_limit(desc.schema_json, _budget);
+        auto resources = paimon_resource_context_create(_sdk_limit);
         RETURN_IF_ERROR(rust_status(resources.error, "create resource context"));
         _resources.reset(resources.context);
 
@@ -265,6 +288,7 @@ public:
     Status write(Block& block) {
         RETURN_IF_CANCELLED(_state);
         DORIS_CHECK(_writer && !_prepared && !_closed);
+        const auto batch_limit = std::min(MAX_INPUT_BATCH_BYTES, static_cast<size_t>(_sdk_limit));
         size_t begin = 0;
         while (begin < block.rows()) {
             size_t end = begin;
@@ -283,20 +307,20 @@ public:
                 }
                 // Reject a row that cannot fit the admitted writer budget before copying it
                 // into Arrow. Unlike a fixed row limit, this can be raised for a retry.
-                if (std::cmp_greater(row_bytes, _budget)) {
+                if (std::cmp_greater(row_bytes, _sdk_limit)) {
                     return Status::Error<ErrorCode::QUERY_MEMORY_EXCEEDED>(
                             "Paimon Rust estimated input row size {} exceeds writer budget {}; "
                             "raise paimon_rust_writer_memory_limit_bytes or the query memory limit",
-                            row_bytes, _budget);
+                            row_bytes, _sdk_limit);
                 }
                 // A row wider than the batch target must still advance the input. Import it
                 // alone; for example, a 9 MiB string forms one batch instead of an empty one.
-                if (end > begin && row_bytes > MAX_INPUT_BATCH_BYTES - bytes) {
+                if (end > begin && row_bytes > batch_limit - bytes) {
                     break;
                 }
                 bytes += row_bytes;
                 ++end;
-                if (bytes >= MAX_INPUT_BATCH_BYTES) {
+                if (bytes >= batch_limit) {
                     break;
                 }
             }
@@ -634,6 +658,7 @@ private:
     RustHandle<paimon_commit_messages, paimon_commit_messages_free> _messages;
     std::vector<std::pair<size_t, size_t>> _vector_null_bytes;
     int64_t _budget = 0;
+    int64_t _sdk_limit = 0;
     int64_t _prepared_payload_bytes = 0;
     RuntimeProfile::Counter* _reserved_counter = nullptr;
     RuntimeProfile::Counter* _peak_counter = nullptr;

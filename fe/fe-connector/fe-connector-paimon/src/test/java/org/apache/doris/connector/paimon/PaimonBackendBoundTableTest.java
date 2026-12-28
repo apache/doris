@@ -460,7 +460,8 @@ public class PaimonBackendBoundTableTest {
         for (String format : List.of("orc", "parquet")) {
             for (String log : List.of("orc", "avro")) {
                 Map<String, String> options = Map.of("bucket", "1", "write-only", "true", "file.format", format,
-                        "metadata.stats-mode", "none", "orc.compress", "NONE",
+                        "metadata.stats-mode", "none", "orc.create.index", "false",
+                        "orc.compress", "NONE",
                         "changelog-producer", "input", "changelog-file.format", log);
                 FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
                         new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
@@ -472,6 +473,9 @@ public class PaimonBackendBoundTableTest {
                 TableSchema rust = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
                         binding.getTableDescriptor(Map.of(), true).getSchemaJson(), TableSchema.class);
                 CoreOptions core = CoreOptions.fromMap(rust.options());
+                Assertions.assertEquals(("avro".equals(log) ? 1L : 8L) * 1024 * 1024, core.writeBufferSize());
+                Assertions.assertEquals("avro".equals(log) ? "1 mb" : "8 mb",
+                        rust.options().get("write.parquet-buffer-size"));
                 String logCodec = rust.options().getOrDefault("changelog-file.compression", core.fileCompression());
                 Assertions.assertEquals("orc".equals(format) ? "none" : "zstd", core.fileCompression());
                 Assertions.assertEquals("orc".equals(log) ? "none" : "zstd", logCodec);

@@ -102,6 +102,7 @@ public class PaimonRustWriteSupportTest {
                 Assertions.assertEquals(Optional.of("manifest_stats"), reason(table));
             }
             options.put("metadata.stats-mode", "none");
+            options.put("orc.create.index", "false");
             Assertions.assertEquals(Optional.empty(), reason(table));
             options.put("fields.v.stats-mode", "full");
             Assertions.assertEquals(Optional.of("manifest_stats"), reason(table));
@@ -198,9 +199,45 @@ public class PaimonRustWriteSupportTest {
         options.put("changelog-file.format", "orc");
         Assertions.assertEquals(Optional.of("table_option:changelog-producer"), reason(table));
         options.put("changelog-file.compression", "none");
+        options.put("orc.create.index", "false");
         Assertions.assertEquals(Optional.empty(), reason(table));
         options.put("orc.compress", "ZLIB");
         Assertions.assertEquals(Optional.of("table_option:changelog-producer"), reason(table));
+    }
+
+    @Test
+    public void checkBothOutputsForAvroNamesOrcIndexesAndThinRows() {
+        for (boolean log : List.of(false, true)) {
+            Map<String, String> options = new HashMap<>(Map.of("bucket", "1", "write-only", "true",
+                    "metadata.stats-mode", "none", "file.compression", "none"));
+            if (log) {
+                options.put("changelog-producer", "input");
+            }
+            String format = log ? "changelog-file.format" : "file.format";
+            List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                    DataTypes.FIELD(1, "café", DataTypes.INT()));
+            options.put(format, "avro");
+            options.put("avro.codec", "snappy");
+            Assertions.assertEquals(Optional.of("avro_field_name"),
+                    reason(writeTable(fields, List.of(), List.of("id"), options)));
+            options.remove("avro.codec");
+            options.put(format, "row");
+            options.put("data-file.thin-mode", "true");
+            Assertions.assertEquals(Optional.of(log ? "table_option:changelog-producer" : "file_format"),
+                    reason(writeTable(fields, List.of(), List.of("id"), options)));
+            options.remove("data-file.thin-mode");
+            options.put(format, "orc");
+            FileStoreTable table = writeTable(fields, List.of(), List.of("id"), options);
+            Assertions.assertEquals(Optional.of("orc_options"), reason(table));
+            table.options().put("orc.create.index", "false");
+            Assertions.assertEquals(Optional.empty(), reason(table));
+            Map.of("orc.row.index.stride", "1000", "orc.bloom.filter.columns", "id",
+                    "orc.stripe.size", "65536", "file.block-size", "4 kb").forEach((name, value) -> {
+                        table.options().put(name, value);
+                        Assertions.assertEquals(Optional.of("orc_options"), reason(table));
+                        table.options().remove(name);
+                    });
+        }
     }
 
     @Test
@@ -210,7 +247,9 @@ public class PaimonRustWriteSupportTest {
                     DataTypes.TIMESTAMP(9), DataTypes.ARRAY(DataTypes.CHAR(3)))) {
                 FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "v", type));
                 table.options().put("file.format", format);
-                Assertions.assertTrue(reason(table).isPresent(), format + " " + type);
+                table.options().put("metadata.stats-mode", "none");
+                Assertions.assertEquals(Optional.of(type instanceof org.apache.paimon.types.TimestampType
+                        ? "timestamp_precision" : "column_type:" + type.getTypeRoot()), reason(table));
             }
         }
         FileStoreTable pending = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
@@ -285,6 +324,7 @@ public class PaimonRustWriteSupportTest {
         options.put("file.suffix.include.compression", "false");
         Assertions.assertEquals(Optional.empty(), reason(table));
         options.put("metadata.stats-mode", "none");
+        options.put("orc.create.index", "false");
         options.put("file.format", "orc");
         options.put("file.compression", "uncompressed");
         Assertions.assertEquals(Optional.empty(), reason(table));
@@ -316,7 +356,8 @@ public class PaimonRustWriteSupportTest {
         List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
                 DataTypes.FIELD(1, "pt", DataTypes.STRING().notNull()));
         Map<String, String> options = Map.of("bucket", "-1", "write-only", "true",
-                "metadata.stats-mode", "none", "file.format", "orc", "file.compression", "none");
+                "metadata.stats-mode", "none", "file.format", "orc", "file.compression", "none",
+                "orc.create.index", "false");
         Assertions.assertEquals(Optional.of("cross_partition_index"),
                 reason(writeTable(fields, List.of("pt"), List.of("id"), options)));
         Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of("pt"), List.of("id", "pt"),
@@ -641,6 +682,7 @@ public class PaimonRustWriteSupportTest {
                 DataTypes.FIELD(0, "v", DataTypes.DATE()), DataTypes.FIELD(0, "v", DataTypes.ARRAY(DataTypes.INT())))) {
             AppendOnlyFileStoreTable table = table("file:/warehouse/events", field);
             table.options().put("metadata.stats-mode", "none");
+            table.options().put("orc.create.index", "false");
             table.options().put("file.format", "orc");
             for (String compression : Arrays.asList("zstd", "none", "snappy")) {
                 table.options().put("file.compression", compression);
@@ -656,6 +698,7 @@ public class PaimonRustWriteSupportTest {
         FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "id", DataTypes.INT()));
         Map<String, String> options = table.options();
         options.put("metadata.stats-mode", "none");
+        options.put("orc.create.index", "false");
         options.put("file.format", "orc");
         options.put("file.compression", "none");
         options.put("file.compression.per.level", "0:zstd");
@@ -700,6 +743,7 @@ public class PaimonRustWriteSupportTest {
             }
             options.remove("rowkind.field");
             options.put("metadata.stats-mode", "none");
+            options.put("orc.create.index", "false");
             options.put("file.format", "orc");
             options.put("file.compression", "none");
             Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, columns, Collections.emptyMap()));

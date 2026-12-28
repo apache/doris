@@ -297,14 +297,18 @@ final class PaimonWriteBinding {
             boolean rust) {
         Map<String, String> options = new HashMap<>(backendTable.schema().options());
         if (rust) {
-            options.put("write.parquet-buffer-size", "8 mb");
             CoreOptions core = CoreOptions.fromMap(options);
+            // BE reserves encoder scratch for these formats, including mixed INPUT
+            // logs. Keep buffers below the reduced SDK limit so a writer can flush.
+            boolean scratch = needsEncoderScratch(core.formatType()) || needsEncoderScratch(core.changelogFileFormat());
+            int bufferMb = scratch ? 1 : 8;
+            options.put("write.parquet-buffer-size", bufferMb + " mb");
             applyRustOrcCompression(options, core);
             if (!backendTable.primaryKeys().isEmpty()) {
                 // The SDK's default 256 MiB key-value buffer cannot reach its flush
                 // threshold under the default 64 MiB writer budget. Retain smaller
                 // table settings and flush larger buffers before exhausting that budget.
-                long writeBufferSize = Math.min(core.writeBufferSize(), 8L * 1024 * 1024);
+                long writeBufferSize = Math.min(core.writeBufferSize(), bufferMb * 1024L * 1024);
                 options.put(CoreOptions.WRITE_BUFFER_SIZE.key(), writeBufferSize + " b");
             }
         } else {
@@ -324,6 +328,10 @@ final class PaimonWriteBinding {
                     backendTable.catalogEnvironment().supportsVersionManagement());
         }
         return descriptor;
+    }
+
+    private static boolean needsEncoderScratch(String format) {
+        return "avro".equals(format) || "row".equals(format);
     }
 
     private static void applyRustOrcCompression(Map<String, String> options, CoreOptions core) {

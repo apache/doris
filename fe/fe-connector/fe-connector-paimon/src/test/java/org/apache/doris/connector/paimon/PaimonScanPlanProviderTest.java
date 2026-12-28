@@ -76,6 +76,7 @@ import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataIncrement;
+import org.apache.paimon.io.DataInputDeserializer;
 import org.apache.paimon.io.DataInputViewStreamWrapper;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.predicate.Predicate;
@@ -2142,6 +2143,88 @@ public class PaimonScanPlanProviderTest {
                 });
             }
             Assertions.assertEquals(List.of(303), matches);
+            ConnectorSession rust = sessionWithProps(Map.of("enable_paimon_rust_reader", "true",
+                    "enable_file_scanner_v2", "true"));
+            List<ConnectorScanRange> indexedRanges = provider.planScan(rust, ConnectorScanRequest.builder(handle,
+                    List.of(new PaimonColumnHandle("id", 0), new PaimonColumnHandle("v", 1)))
+                    .filter(Optional.of(filter)).backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY))
+                    .build());
+            Assertions.assertEquals(1, indexedRanges.size());
+            Assertions.assertEquals("PAIMON_RUST", indexedRanges.get(0).getProperties().get("paimon.reader_type"));
+            byte[] encoded = Base64.getDecoder().decode(indexedRanges.get(0).getProperties().get("paimon.split"));
+            Assertions.assertEquals(1L, IndexedSplit.deserialize(new DataInputDeserializer(encoded)).rowCount());
+
+            long snapshot = table.latestSnapshot().orElseThrow().id();
+            catalog.alterTable(id, List.of(SchemaChange.addColumn("extra", DataTypes.INT())), false);
+            FileStoreTable current = (FileStoreTable) catalog.getTable(id);
+            ops.table = current;
+            Map<String, String> options = PaimonScanParams.withBoundSchema(
+                    PaimonScanParams.pinOptionsToSnapshot(Map.of(), snapshot), current.schema().id());
+            options.putAll(PaimonSchemaPin.capture(current, current.schema().id(), snapshot));
+            List<ConnectorScanRange> evolved = provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")),
+                    ConnectorScanRequest.builder(handle.withScanOptions(options), List.of(
+                            new PaimonColumnHandle("id", 0), new PaimonColumnHandle("extra", 2)))
+                            .filter(Optional.of(filter)).build());
+            List<Integer> missing = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = current.newReadBuilder()
+                    .withReadType(current.rowType().project(new int[] {0, 2})).newRead()
+                    .createReader(deserializeJniSplits(evolved))) {
+                reader.forEachRemaining(row -> {
+                    if (row.getInt(0) == 1 && row.isNullAt(1)) {
+                        missing.add(row.getInt(0));
+                    }
+                });
+            }
+            Assertions.assertEquals(List.of(1), missing);
+        }
+    }
+
+    @Test
+    public void thinPrimaryKeyRowFilesFailBeforeReadingTheWrongKey(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "thin_row");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT()).column("v", DataTypes.INT())
+                    .primaryKey("id").option("bucket", "1").option("file.format", "row")
+                    .option("data-file.thin-mode", "true").option("write-only", "true")
+                    .option("deletion-vectors.enabled", "false").build(), false);
+            BatchWriteBuilder builder = catalog.getTable(id).newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(0, 101));
+                commit.commit(write.prepareCommit());
+            }
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "thin_row", List.of(), List.of());
+            for (boolean alter : List.of(false, true)) {
+                if (alter) {
+                    catalog.alterTable(id, List.of(SchemaChange.setOption("data-file.thin-mode", "false")), false);
+                }
+                ops.table = catalog.getTable(id);
+                for (String force : List.of("true", "false")) {
+                    ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", force,
+                            "enable_paimon_rust_reader", "true", "enable_file_scanner_v2", "true"));
+                    ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
+                            List.of(new PaimonColumnHandle("id", 0)))
+                            .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
+                    DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                            () -> provider.planScan(session, request));
+                    Assertions.assertTrue(error.getMessage().contains("data-file.thin-mode=true"));
+                }
+            }
+            BatchWriteBuilder current = catalog.getTable(id).newBatchWriteBuilder().withOverwrite();
+            try (BatchTableWrite write = current.newWrite(); BatchTableCommit commit = current.newCommit()) {
+                write.write(GenericRow.of(1, 202));
+                commit.commit(write.prepareCommit());
+            }
+            ops.table = catalog.getTable(id);
+            ConnectorScanRequest diff = ConnectorScanRequest.builder(handle.withScanOptions(Map.of(
+                    "incremental-between", "1,2", "incremental-between-scan-mode", "diff")),
+                    List.of(new PaimonColumnHandle("id", 0))).build();
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")), diff));
+            Assertions.assertTrue(error.getMessage().contains("data-file.thin-mode=true"), error::getMessage);
         }
     }
 

@@ -713,6 +713,46 @@ TEST_F(FfiPaimonWriteBackendTest, WideRowsUseIndividualBatches) {
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
 }
 
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, EncoderScratchIsPartOfWriterCredit) {
+    config::paimon_rust_writer_memory_limit_bytes = 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, EncoderScratchIsPartOfWriterCredit) {
+    for (const auto& format : {"avro", "row"}) {
+        auto sink = _sink;
+        auto& json = sink.table_desc.schema_json;
+        json.replace(json.find("\"INT\""), 5, "\"STRING\"");
+        json.replace(json.find("parquet"), 7, format);
+        RuntimeProfile profile {format};
+        FfiPaimonWriteBackend backend;
+        ASSERT_TRUE(backend.open(sink, _state.get(), &profile).ok());
+        std::unique_ptr<IPaimonWriter> writer;
+        ASSERT_TRUE(backend.create_writer(&writer).ok());
+        const auto before = _state->query_mem_tracker()->consumption();
+        auto values = ColumnString::create();
+        // Input alone fits. Two encoder copies already exceed the admitted writer credit.
+        std::string large(600 * 1024, 'x');
+        values->insert_data(large.data(), large.size());
+        Block block({{std::move(values), std::make_shared<DataTypeString>(), "id"}});
+        {
+            SCOPED_ATTACH_TASK(_state.get());
+            auto status = writer->write(_state.get(), block);
+            EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status;
+            EXPECT_NE(status.to_string().find("exceeds writer budget"), std::string::npos);
+        }
+        EXPECT_EQ(profile.get_child("RustPaimonWriteBackend")
+                          ->get_counter("PeakArrowBufferBytes")
+                          ->value(),
+                  0);
+        EXPECT_EQ(_state->query_mem_tracker()->consumption(), before);
+        ASSERT_TRUE(writer->abort().ok());
+        writer.reset();
+        ASSERT_TRUE(backend.close().ok());
+        EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
+        EXPECT_EQ(file_count(), 0);
+    }
+}
+
 DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, RowAboveBudgetFailsBeforeArrowAllocationAndCanRetry) {
     config::paimon_rust_writer_memory_limit_bytes = 1024 * 1024;
 }

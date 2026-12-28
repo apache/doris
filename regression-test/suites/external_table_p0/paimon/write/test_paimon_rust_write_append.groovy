@@ -55,15 +55,18 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             'file-index.bloom-filter.columns'='id');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc (id INT, v STRING)
-        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'orc.create.index'='false',
+                'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_part_float;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_part_float (id INT, p FLOAT)
         USING paimon PARTITIONED BY (p) TBLPROPERTIES
-            ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
+            ('bucket'='-1', 'file.format'='orc', 'orc.create.index'='false',
+                'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_part_double;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_part_double (id INT, p DOUBLE)
         USING paimon PARTITIONED BY (p) TBLPROPERTIES
-            ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
+            ('bucket'='-1', 'file.format'='orc', 'orc.create.index'='false',
+                'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_override;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_override (id INT, v STRING)
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc',
@@ -93,7 +96,8 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_orc_nested;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_orc_nested (id INT, v ARRAY<INT>)
-        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'metadata.stats-mode'='none', 'file.compression'='none');
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'orc.create.index'='false',
+                'metadata.stats-mode'='none', 'file.compression'='none');
         DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.t_tracking;
         CREATE TABLE paimon.test_paimon_rust_write_db.t_tracking (
             id BIGINT, payload STRING
@@ -101,7 +105,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             'bucket' = '-1', 'file.format' = 'parquet', 'row-tracking.enabled' = 'true');
     """
     def formats = [avro: "'file.compression'='snappy'", row: "'file.compression'='zstd'",
-                   orc: "'orc.compress'='NONE'", parquet: "'file.compression'='snappy'"]
+                   orc: "'orc.compress'='NONE', 'orc.create.index'='false'", parquet: "'file.compression'='snappy'"]
     formats.each { fmt, codec ->
         spark_paimon_multi """
             DROP TABLE IF EXISTS paimon.test_paimon_rust_write_db.part_${fmt};
@@ -260,7 +264,11 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                             [3,4294967297L,null,null,null,1,3,null,1,9,null,"new"]]
             [true, false].each { force ->
                 assertEquals(expected, sql("""SELECT /*+ SET_VAR(force_jni_scanner=${force},
-                        enable_paimon_rust_reader=true) */ ${evolvedProjection} FROM ${name} ORDER BY id"""))
+                        enable_file_scanner_v2=true, enable_paimon_rust_reader=true) */
+                        ${evolvedProjection} FROM ${name} ORDER BY id"""))
+                def queryId = sql("SELECT last_query_id()")[0][0].toString()
+                profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
+                        force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
             }
         }
 
@@ -294,7 +302,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             sql "REFRESH TABLE ${name}"
             assertEquals(2, snapshots(name).size())
             def rolled = committedFiles(name)
-            assertTrue(rolled.size() > 8)
+            assertTrue(rolled.size() >= 5)
             assertEquals(32768L, rolled.sum { it[1] as long })
             assertEquals([[32768L,32768L,0L,32767L]], sql("SELECT count(*),count(distinct id),min(id),max(id) FROM ${name}"))
             assertEquals([[0L]], sql("""SELECT count(*) FROM ${name}
@@ -320,6 +328,44 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             sql "INSERT INTO ${name} SELECT 40000,'recovered',0"
             checkWriter("Rust FFI", "supported_append", [])
             assertEquals([[32769L,32769L,40000L]], sql("SELECT count(*),count(distinct id),max(id) FROM ${name}"))
+        }
+
+        // The concurrent case can produce many files from partitions alone. Isolate
+        // rolling with one numbers() scan task, one writer and a new partition.
+        def savedBatch = sql("SELECT @@batch_size")[0][0]
+        def savedTasks = sql("SELECT @@parallel_pipeline_task_num")[0][0]
+        try {
+            sql "SET parallel_pipeline_task_num=1"
+            sql "SET batch_size=512"
+            formats.keySet().each { fmt ->
+                def name = "roll_${fmt}"
+                def before = committedFiles(name)
+                sql """INSERT INTO ${name}
+                        SELECT number+50000,concat('roll-',cast(number as string)),9
+                        FROM numbers('number'='16384')"""
+                checkWriter("Rust FFI", "supported_append", ["InputBatches"])
+                def added = committedFiles(name) - before
+                assertTrue(added.size() > 1)
+                assertEquals(16384L, added.sum { it[1] as long })
+                assertEquals([[16384L,16384L]], sql("""SELECT count(*), count(distinct id)
+                        FROM ${name} WHERE part=9 AND payload=concat('roll-',cast(id-50000 as string))"""))
+            }
+        } finally {
+            sql "SET batch_size=${savedBatch}"
+            sql "SET parallel_pipeline_task_num=${savedTasks}"
+        }
+        setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 1048576]) {
+            ["avro", "row"].each { fmt ->
+                def name = "roll_${fmt}"
+                def before = snapshots(name)
+                def files = committedFiles(name)
+                test {
+                    sql "INSERT INTO ${name} SELECT 70000, repeat('x',614400), 10"
+                    exception "exceeds writer budget"
+                }
+                assertEquals(before, snapshots(name))
+                assertEquals(files, committedFiles(name))
+            }
         }
 
         // INSERT SELECT produces a Profile; INSERT VALUES does not.

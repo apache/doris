@@ -37,9 +37,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.regex.Pattern;
 
 /** Selects the table features supported by the Rust writer and its Java commit protocol. */
 public final class PaimonRustWriteSupport {
+    private static final Pattern AVRO_FIELD = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     private static final Set<String> AVRO_CODECS = Set.of("null", "snappy", "deflate");
 
     private final FileStoreTable table;
@@ -161,7 +163,8 @@ public final class PaimonRustWriteSupport {
                 return true;
             case "row":
                 // Pending files omit the key prefix that Java compaction decodes by position.
-                return !postpone;
+                // Thin Java files omit the key prefix, but the Rust writer always emits it.
+                return !postpone && (append || !core.dataFileThinMode());
             case "orc":
                 // PaimonWriteBinding supplies the missing generic codec for an explicit ORC override.
                 String orc = options.get("orc.compress");
@@ -246,6 +249,11 @@ public final class PaimonRustWriteSupport {
     private Optional<String> checkColumns() {
         boolean separateLog = input && !format.equals(logFormat);
         for (DataField field : table.schema().fields()) {
+            // Java accepts Unicode letters, but the Rust Avro schema parser requires ASCII identifiers.
+            if (("avro".equals(format) || (input && "avro".equals(logFormat)))
+                    && !AVRO_FIELD.matcher(field.name()).matches()) {
+                return Optional.of("avro_field_name");
+            }
             // The SDK cannot encode VECTOR values in its bucket hash.
             if (field.type().getTypeRoot() == DataTypeRoot.VECTOR
                     && table.schema().bucketKeys().contains(field.name())) {
@@ -272,6 +280,15 @@ public final class PaimonRustWriteSupport {
         // truncate(16) provides file pruning, and a field can override a disabled mode.
         if (needsJavaStats()) {
             return Optional.of("manifest_stats");
+        }
+        // Java builds row indexes by default. Rust has no ORC index writer and
+        // cannot honor stripe, bloom filter or other ORC-specific settings.
+        if (("orc".equals(format) || (input && "orc".equals(logFormat)))
+                && (!"false".equalsIgnoreCase(options.get("orc.create.index"))
+                        || options.containsKey("file.block-size")
+                        || options.keySet().stream().anyMatch(key -> key.startsWith("orc.")
+                                && !key.equals("orc.create.index") && !key.equals("orc.compress")))) {
+            return Optional.of("orc_options");
         }
         return Optional.empty();
     }
