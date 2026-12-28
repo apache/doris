@@ -28,12 +28,15 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FileStatus;
 import org.apache.hadoop.fs.LocalFileSystem;
 import org.apache.hadoop.fs.PathFilter;
 import org.apache.hudi.avro.model.HoodieCompactionOperation;
 import org.apache.hudi.avro.model.HoodieCompactionPlan;
 import org.apache.hudi.avro.model.HoodieMetadataRecord;
+import org.apache.hudi.avro.model.HoodieRollbackMetadata;
+import org.apache.hudi.avro.model.HoodieRollbackPartitionMetadata;
 import org.apache.hudi.common.model.HoodieBaseFile;
 import org.apache.hudi.common.model.HoodieCommitMetadata;
 import org.apache.hudi.common.model.HoodieRecord;
@@ -70,6 +73,7 @@ import java.util.Map;
 import java.util.Properties;
 import java.util.UUID;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -205,6 +209,18 @@ class HudiFileSystemViewCacheTest {
         private Runnable beforeTimelineListing;
         private IOException nextTimelineFailure;
         private IOException partitionFailure;
+        private String interruptCommit;
+
+        @Override
+        public FSDataInputStream open(org.apache.hadoop.fs.Path path, int bufferSize) throws IOException {
+            if (interruptCommit != null && path.getName().startsWith(interruptCommit)
+                    && path.getName().endsWith(".commit")) {
+                interruptCommit = null;
+                Thread.currentThread().interrupt();
+                throw new InterruptedIOException("interrupted reading commit metadata");
+            }
+            return super.open(path, bufferSize);
+        }
 
         @Override
         public FileStatus[] listStatus(org.apache.hadoop.fs.Path path, PathFilter filter) throws IOException {
@@ -288,9 +304,7 @@ class HudiFileSystemViewCacheTest {
         complete(index, instant, HoodieTimeline.DELTA_COMMIT_ACTION, delta);
     }
 
-    @Test
-    void retainedFilesIndexServesWarmAndNewPartitions() throws Exception {
-        String first = init(HoodieTableType.COPY_ON_WRITE, 8);
+    private HoodieTableMetaClient createFilesIndex(String first) throws Exception {
         HoodieTableMetaClient index = HoodieTableMetaClient.newTableBuilder()
                 .setTableType(HoodieTableType.MERGE_ON_READ).setTableName("t_metadata")
                 .setTableVersion(8).setRecordKeyFields("key")
@@ -299,6 +313,37 @@ class HudiFileSystemViewCacheTest {
         // Distinct indexed lengths make a fallback to the one-byte filesystem fixtures observable.
         indexFiles(index, LATEST, List.of(fileRecord("p=1", first, LATEST, 11L)));
         meta.getTableConfig().setMetadataPartitionState(meta, "files", true);
+        return index;
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
+    void retriesAdvertisedFilesIndexAfterTransientFallback(boolean incremental) throws Exception {
+        String first = init(HoodieTableType.COPY_ON_WRITE, 8);
+        HoodieTableMetaClient index = createFilesIndex(first);
+        // Make the index unreadable without changing the data table or waiting for Hudi's missing-file retries.
+        Properties props = new Properties();
+        props.setProperty(HoodieTableConfig.TYPE.key(), "INVALID");
+        HoodieTableConfig.update(index.getStorage(), index.getMetaPath(), props);
+        Map<String, String> settings = enabled();
+        settings.put(OPTION, Boolean.toString(incremental));
+        settings.put("meta.cache.hudi.fs_view.enable", "true");
+        try (HudiConnector connector = connector(settings)) {
+            Assertions.assertEquals(1L, scan(connector, handle).get(0).getLength());
+            Assertions.assertEquals(0, entry().size());
+            props.setProperty(HoodieTableConfig.TYPE.key(), HoodieTableType.MERGE_ON_READ.name());
+            HoodieTableConfig.update(index.getStorage(), index.getMetaPath(), props);
+            Assertions.assertEquals(11L, scan(connector, handle).get(0).getLength());
+            Assertions.assertEquals(1, entry().size());
+            Assertions.assertEquals(11L, scan(connector, handle).get(0).getLength());
+            Assertions.assertEquals(1, entry().metrics().getHitCount());
+        }
+    }
+
+    @Test
+    void retainedFilesIndexServesWarmAndNewPartitions() throws Exception {
+        String first = init(HoodieTableType.COPY_ON_WRITE, 8);
+        HoodieTableMetaClient index = createFilesIndex(first);
         HudiTableHandle both = handle.toBuilder().prunedPartitionPaths(List.of("p=1", "p=2")).build();
         List<ConnectorScanRange> warm;
         try (HudiConnector connector = connector(enabled())) {
@@ -324,6 +369,96 @@ class HudiFileSystemViewCacheTest {
         return ranges.stream().map(r -> r.getPath().orElseThrow() + "@" + r.getLength()).sorted().toList();
     }
 
+    private void forgetInstant(HoodieInstant completed) {
+        HoodieActiveTimeline timeline = meta.getActiveTimeline();
+        timeline.deleteInstantFileIfExists(completed);
+        for (HoodieInstant.State state : List.of(HoodieInstant.State.INFLIGHT, HoodieInstant.State.REQUESTED)) {
+            timeline.deleteInstantFileIfExists(meta.createNewInstant(state, completed.getAction(),
+                    completed.requestedTime()));
+        }
+    }
+
+    private void rollback(HoodieInstant completed, String id, String time) throws IOException {
+        HoodieActiveTimeline timeline = meta.getActiveTimeline();
+        HoodieInstant requested = meta.createNewInstant(HoodieInstant.State.REQUESTED,
+                HoodieTimeline.ROLLBACK_ACTION, time);
+        timeline.createNewInstant(requested);
+        HoodieInstant inflight = timeline.transitionRollbackRequestedToInflight(requested);
+        Path file = root.resolve("p=1").resolve(id + "_0-0-0_" + completed.requestedTime() + ".parquet");
+        Files.delete(file);
+        forgetInstant(completed);
+        HoodieRollbackPartitionMetadata part = new HoodieRollbackPartitionMetadata("p=1",
+                List.of(file.toUri().toString()), List.of(), Map.of(), Map.of());
+        HoodieRollbackMetadata rollback = new HoodieRollbackMetadata(time, 1L, 1, List.of(completed.requestedTime()),
+                Map.of("p=1", part), 1, List.of());
+        timeline.transitionRollbackInflightToComplete(false, inflight, rollback);
+        meta.reloadActiveTimeline();
+    }
+
+    private void assertVisibleFiles(HudiConnector cached, String... ids) throws IOException {
+        try (HudiConnector fresh = connector(HudiTestProperties.minimalMap(), CATALOG_ID + 1)) {
+            List<String> expected = pathsAndLengths(scan(fresh, handle));
+            Assertions.assertEquals(ids.length, expected.size());
+            for (String id : ids) {
+                Assertions.assertTrue(expected.stream().anyMatch(path -> path.contains(id)));
+            }
+            Assertions.assertEquals(expected, pathsAndLengths(scan(cached, handle)));
+        }
+    }
+
+    @Test
+    void rollingBackReplaceRestoresTheOriginalGroup() throws Exception {
+        String original = init(HoodieTableType.COPY_ON_WRITE, 8, FIRST);
+        HoodieReplaceCommitMetadata replace = new HoodieReplaceCommitMetadata();
+        replace.setOperationType(WriteOperationType.CLUSTER);
+        replace.getPartitionToReplaceFileIds().put("p=1", List.of(original));
+        String replacement = addFile(LATE, HoodieTimeline.REPLACE_COMMIT_ACTION, replace);
+        try (HudiConnector cached = connector(enabled())) {
+            assertVisibleFiles(cached, replacement);
+            rollback(meta.getActiveTimeline().lastInstant().get(), replacement, LATEST);
+            String later = addFile(meta.createNewInstantTime(false));
+            assertVisibleFiles(cached, original, later);
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true", "false"})
+    void reissuedCommitWithNewCompletionTimeReplacesOldFiles(boolean archiveRollback) throws Exception {
+        String first = init(HoodieTableType.COPY_ON_WRITE, 8, FIRST);
+        String old = addFile(LATE);
+        HoodieInstant prior = meta.getActiveTimeline().lastInstant().get();
+        try (HudiConnector cached = connector(enabled())) {
+            assertVisibleFiles(cached, first, old);
+            rollback(prior, old, LATEST);
+            if (archiveRollback) {
+                forgetInstant(meta.getActiveTimeline().lastInstant().get());
+                meta.reloadActiveTimeline();
+            }
+            String current = addFile(LATE);
+            HoodieInstant reissued = meta.getCommitsTimeline().lastInstant().get();
+            Assertions.assertEquals(prior, reissued);
+            Assertions.assertNotEquals(prior.getCompletionTime(), reissued.getCompletionTime());
+            assertVisibleFiles(cached, first, current);
+        }
+    }
+
+    @Test
+    void oldRollbackDoesNotHideArchivedBaseFileOnNextDelta() throws Exception {
+        String original = init(HoodieTableType.COPY_ON_WRITE, 7, "20261212170000000");
+        rollback(meta.getActiveTimeline().lastInstant().get(), original, FIRST);
+        String archived = addFile(LATE);
+        HoodieInstant toArchive = meta.getActiveTimeline().lastInstant().get();
+        String active = addFile(LATEST);
+        // Timeline v1 can retain an earlier rollback after the write has left the active timeline.
+        forgetInstant(toArchive);
+        meta.reloadActiveTimeline();
+        try (HudiConnector cached = connector(enabled())) {
+            assertVisibleFiles(cached, archived, active);
+            String later = addFile(meta.createNewInstantTime(false));
+            assertVisibleFiles(cached, archived, active, later);
+        }
+    }
+
     @Test
     void partitionRefreshRelistsRestoredFilesWithoutANewCommit() throws Exception {
         init(HoodieTableType.COPY_ON_WRITE);
@@ -340,6 +475,17 @@ class HudiFileSystemViewCacheTest {
             connector.invalidatePartition("db", "t", List.of("p=1"));
             Assertions.assertEquals(0, entry().size());
             Assertions.assertEquals(2, scan(connector, handle).size());
+        }
+    }
+
+    @Test
+    void observerIgnoresFailureBetweenObtainingStageAndReadingIt() {
+        for (RuntimeException failure : List.of(new CancellationException(), new IllegalStateException())) {
+            CompletableFuture<String> owner = new CompletableFuture<>();
+            CompletableFuture<String> observer = owner.minimalCompletionStage().toCompletableFuture();
+            owner.completeExceptionally(failure);
+            Assertions.assertNull(HudiFileSystemViewCache.completedValue(observer));
+            Assertions.assertTrue(owner.isCompletedExceptionally());
         }
     }
 
@@ -389,6 +535,29 @@ class HudiFileSystemViewCacheTest {
     private long countFiles(HudiFileSystemViewCache cache, HoodieTableMetaClient client) {
         try (HudiFileSystemViewCache.Lease lease = HudiFileSystemViewCache.acquire(cache, handle, client)) {
             return lease.view.getLatestBaseFiles("p=1").count();
+        }
+    }
+
+    @Test
+    void interruptDuringNativeCommitReplayStopsTheScan() throws Exception {
+        init(HoodieTableType.COPY_ON_WRITE, 8, FIRST);
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged();
+                RecordingFileSystem fs = new RecordingFileSystem()) {
+            fs.initialize(root.toUri(), new Configuration());
+            HoodieTableMetaClient seed = HoodieTableMetaClient.builder().setStorage(new HoodieHadoopStorage(fs))
+                    .setBasePath(handle.getBasePath()).build();
+            HudiFileSystemViewCache cache = new HudiFileSystemViewCache(owner, HudiCatalogProperties.of(enabled()));
+            Assertions.assertEquals(1L, countFiles(cache, seed));
+            addFile(LATE);
+            fs.interruptCommit = LATE;
+            try {
+                Assertions.assertThrows(CancellationException.class, () -> countFiles(cache, meta));
+                Assertions.assertNull(fs.interruptCommit);
+                Assertions.assertTrue(Thread.currentThread().isInterrupted());
+            } finally {
+                Thread.interrupted();
+            }
+            Assertions.assertEquals(2L, countFiles(cache, meta));
         }
     }
 

@@ -17,37 +17,22 @@
 
 package org.apache.doris.connector.hudi;
 
-import org.apache.hudi.common.config.HoodieMetadataConfig;
-import org.apache.hudi.common.engine.HoodieLocalEngineContext;
 import org.apache.hudi.common.model.HoodieFileGroup;
 import org.apache.hudi.common.table.HoodieTableMetaClient;
+import org.apache.hudi.common.table.timeline.HoodieInstant;
 import org.apache.hudi.common.table.timeline.HoodieTimeline;
-import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
-import org.apache.hudi.metadata.FileSystemBackedTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.storage.StoragePathInfo;
 
 import java.util.List;
+import java.util.Objects;
 
 /** Keep Hudi 1.0.2's native delta application, sharing its filtered timeline within one sync. */
 final class HudiIncrementalFileSystemView extends HoodieTableFileSystemView {
     private HoodieTimeline deltaTimeline;
 
-    static HoodieTableFileSystemView create(HoodieLocalEngineContext context, HoodieTableMetaClient client,
-            HoodieMetadataConfig config) {
-        HoodieTimeline timeline = client.getActiveTimeline().filterCompletedAndCompactionInstants();
-        if (client.getMetaserverConfig().isMetaserverEnabled()) {
-            return FileSystemViewManager.createInMemoryFileSystemViewWithTimeline(context, client, config, timeline);
-        }
-        String path = client.getBasePath().toString();
-        HoodieTableMetadata metadata = config.isEnabled() && client.getTableConfig().isMetadataTableAvailable()
-                ? HoodieTableMetadata.create(context, client.getStorage(), config, path)
-                : new FileSystemBackedTableMetadata(context, client.getTableConfig(), client.getStorage(), path);
-        return new HudiIncrementalFileSystemView(metadata, client, timeline);
-    }
-
-    private HudiIncrementalFileSystemView(HoodieTableMetadata metadata, HoodieTableMetaClient client,
+    HudiIncrementalFileSystemView(HoodieTableMetadata metadata, HoodieTableMetaClient client,
             HoodieTimeline timeline) {
         super(metadata, client, timeline, true);
     }
@@ -56,10 +41,42 @@ final class HudiIncrementalFileSystemView extends HoodieTableFileSystemView {
     protected void maySyncIncrementally() {
         // Hudi holds the view write lock here, including on the full-rebuild fallback path.
         try {
+            HoodieTimeline previous = getTimeline();
             super.maySyncIncrementally();
+            // Compare the actual generations on either side of replay. Both clients may already
+            // agree on the latest timeline even though the retained groups came from an older one.
+            if (requiresRebuild(previous, getTimeline())) {
+                clear();
+                init(metaClient, getTimeline());
+            }
         } finally {
             deltaTimeline = null;
         }
+    }
+
+    private static boolean requiresRebuild(HoodieTimeline previous, HoodieTimeline current) {
+        // Active timelines are ordered by requested time. Walk them once without retaining a second index.
+        List<HoodieInstant> before = previous.getInstants();
+        int i = 0;
+        for (HoodieInstant instant : current.getInstants()) {
+            if (!instant.isCompleted()) {
+                continue;
+            }
+            while (i < before.size() && before.get(i).compareTo(instant) < 0) {
+                i++;
+            }
+            if (i < before.size() && instant.equals(before.get(i))) {
+                // Hudi's diff ignores completion time when a writer reuses a requested instant.
+                if (!Objects.equals(instant.getCompletionTime(), before.get(i).getCompletionTime())) {
+                    return true;
+                }
+            } else if (HoodieTimeline.ROLLBACK_ACTION.equals(instant.getAction())
+                    || HoodieTimeline.RESTORE_ACTION.equals(instant.getAction())) {
+                // Native rollback removes paths but can leave replaced file groups hidden.
+                return true;
+            }
+        }
+        return false;
     }
 
     @Override
@@ -72,7 +89,8 @@ final class HudiIncrementalFileSystemView extends HoodieTableFileSystemView {
             return super.buildFileGroups(partition, statuses, timeline, true);
         }
         if (deltaTimeline == null) {
-            deltaTimeline = timeline;
+            // Match normal listings: an old rollback must not move the archival boundary.
+            deltaTimeline = timeline.getWriteTimeline();
         }
         return super.buildFileGroups(partition, statuses, deltaTimeline, false);
     }

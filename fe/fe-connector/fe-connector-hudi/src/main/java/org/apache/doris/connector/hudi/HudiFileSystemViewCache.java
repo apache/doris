@@ -35,6 +35,8 @@ import org.apache.hudi.common.table.view.FileSystemViewManager;
 import org.apache.hudi.common.table.view.FileSystemViewStorageConfig;
 import org.apache.hudi.common.table.view.HoodieTableFileSystemView;
 import org.apache.hudi.exception.HoodieIOException;
+import org.apache.hudi.metadata.FileSystemBackedTableMetadata;
+import org.apache.hudi.metadata.HoodieTableMetadata;
 import org.apache.hudi.metadata.HoodieTableMetadataUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -46,6 +48,7 @@ import java.nio.channels.ClosedByInterruptException;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.CancellationException;
+import java.util.concurrent.CompletableFuture;
 
 /** Doris owns view lifetime. Hudi owns partition listings and incremental timeline sync. */
 final class HudiFileSystemViewCache {
@@ -93,15 +96,17 @@ final class HudiFileSystemViewCache {
     }
 
     static Lease acquire(HudiFileSystemViewCache cache, HudiTableHandle handle, HoodieTableMetaClient client) {
+        checkInterrupted();
         boolean metadataEnabled = HoodieTableMetadataUtil.isFilesPartitionAvailable(client);
-        if (cache != null && cache.views != null
-                && handle.getQueryInstant() == null && handle.getBeginInstant() == null) {
+        if (cache != null && cache.views != null && handle.getQueryInstant() == null
+                && handle.getBeginInstant() == null && !client.getMetaserverConfig().isMetaserverEnabled()) {
             Lease lease = cache.tryAcquire(Key.of(handle, client, metadataEnabled), client);
             if (lease != null) {
                 return lease;
             }
         }
         // An incompatible or busy view must not advance the statement's timeline.
+        checkInterrupted();
         HoodieTableFileSystemView local = createFullView(client, metadataEnabled);
         return new Lease(local, local::close);
     }
@@ -120,8 +125,8 @@ final class HudiFileSystemViewCache {
         try {
             // Only the elected caller loads synchronously. A concurrent scan has its own frozen
             // client and need not wait for a load that a refresh may already have superseded.
-            entry = views.getOrLoadFuture(key, k -> create(client, k.metadataEnabled()))
-                    .toCompletableFuture().getNow(null);
+            entry = completedValue(views.getOrLoadFuture(key, k -> create(client, k.metadataEnabled()))
+                    .toCompletableFuture());
         } catch (RuntimeException e) {
             // ALTER may retire the cache, or a layout upgrade may reject the frozen layout on reload.
             boolean incompatible = e instanceof IllegalStateException || e instanceof IllegalArgumentException;
@@ -137,6 +142,18 @@ final class HudiFileSystemViewCache {
         // Never evict a replacement installed by a concurrent refresh.
         return entry.acquire(client, () -> views.observe(key, entry)
                 .ifPresent(o -> o.invalidateIfCurrent(() -> true)));
+    }
+
+    static <V> V completedValue(CompletableFuture<V> future) {
+        // The elected loader throws directly. An exceptional stage belongs to another statement.
+        // Check completion first so the result cannot race from pending to failed before getNow.
+        return future.isDone() && !future.isCompletedExceptionally() ? future.getNow(null) : null;
+    }
+
+    private static void checkInterrupted() {
+        if (Thread.currentThread().isInterrupted()) {
+            throw new CancellationException("Interrupted while acquiring Hudi filesystem view");
+        }
     }
 
     private static boolean canUsePrivateView(Throwable failure, boolean incompatible) {
@@ -162,10 +179,28 @@ final class HudiFileSystemViewCache {
         if (!source.getTableConfig().getProps().equals(client.getTableConfig().getProps())) {
             throw new IllegalStateException("Hudi table properties changed during view creation");
         }
+        HoodieLocalEngineContext context = new HoodieLocalEngineContext(client.getStorageConf());
+        String path = client.getBasePath().toString();
+        HoodieTableMetadata metadata = metadataEnabled && client.getTableConfig().isMetadataTableAvailable()
+                ? HoodieTableMetadata.create(context, client.getStorage(),
+                        HoodieMetadataConfig.newBuilder().enable(true).build(), path)
+                : new FileSystemBackedTableMetadata(context, client.getTableConfig(), client.getStorage(), path);
+        // Hudi silently falls back when the advertised files index cannot be opened. reset() does
+        // not reopen that index, so let the statement use its own reader and retry on the next miss.
+        if (metadataEnabled && metadata instanceof FileSystemBackedTableMetadata) {
+            try {
+                metadata.close();
+            } catch (Exception e) {
+                throw new IllegalStateException("Cannot close fallback Hudi metadata reader", e);
+            }
+            return null;
+        }
         HoodieTableFileSystemView view = config.isIncrementalTimelineSyncEnabled()
-                ? HudiIncrementalFileSystemView.create(new HoodieLocalEngineContext(client.getStorageConf()), client,
-                        HoodieMetadataConfig.newBuilder().enable(metadataEnabled).build())
-                : createFullView(client, metadataEnabled);
+                ? new HudiIncrementalFileSystemView(metadata, client,
+                        client.getActiveTimeline().filterCompletedAndCompactionInstants())
+                : new HoodieTableFileSystemView(metadata, client,
+                        client.getActiveTimeline().getCommitsAndCompactionTimeline()
+                                .filterCompletedAndCompactionInstants());
         return new Entry(client, view);
     }
 
@@ -198,7 +233,10 @@ final class HudiFileSystemViewCache {
             try {
                 if (refresh) {
                     try {
+                        checkInterrupted();
                         view.sync();
+                        // Native replay can catch an interrupted read and report a successful rebuild.
+                        checkInterrupted();
                     } catch (RuntimeException | Error e) {
                         invalidate.run();
                         if (!canUsePrivateView(e, false)) {
