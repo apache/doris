@@ -28,12 +28,13 @@ class StorageConfigTest {
     File configDirectory
 
     @Test
-    void publicObsAndOssRequireVirtualHostedStyle() {
+    void publicObjectStoresRequireVirtualHostedStyle() {
         assertEquals(true, StorageConfig.requiresVirtualHostedStyle("OBS"))
         assertEquals(true, StorageConfig.requiresVirtualHostedStyle(" obs "))
         assertEquals(true, StorageConfig.requiresVirtualHostedStyle("OSS"))
         assertEquals(false, StorageConfig.requiresVirtualHostedStyle("S3"))
-        assertEquals(false, StorageConfig.requiresVirtualHostedStyle("cos"))
+        assertEquals(true, StorageConfig.requiresVirtualHostedStyle("COS"))
+        assertEquals(true, StorageConfig.requiresVirtualHostedStyle(" cos "))
     }
 
     @Test

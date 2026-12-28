@@ -22,7 +22,7 @@ suite("test_non_nullable_es_mtmv", "p2,external") {
     sql "SET materialized_view_rewrite_enable_contain_external_table = true"
     String host = context.config.otherConfigs.get("externalEnvIp")
     for (int version : [5, 6, 7, 8]) {
-        String port = context.config.otherConfigs.get("es_${version}_port")
+        String port = requireConf("es_${version}_port")
         String catalog = "non_nullable_mv_es${version}"
         sql "DROP CATALOG IF EXISTS ${catalog}"
         sql """CREATE CATALOG ${catalog} PROPERTIES (
