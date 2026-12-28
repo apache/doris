@@ -27,7 +27,6 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.common.util.Util;
 import org.apache.doris.datasource.ExternalTable;
-import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
@@ -122,7 +121,8 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
      */
     public AbstractInsertExecutor initPlan(ConnectContext ctx, StmtExecutor stmtExecutor) throws Exception {
         List<String> qualifiedTargetTableName = InsertUtils.getTargetTableQualified(originLogicalQuery, ctx);
-        ctx.getStatementContext().setIsInsert(true);
+        StatementContext statementContext = ctx.getStatementContext();
+        statementContext.setIsInsert(true);
 
         TableIf targetTableIf = getTargetTableIf(ctx, qualifiedTargetTableName);
         if (!Env.getCurrentEnv().getAccessManager()
@@ -135,18 +135,13 @@ public class RewriteTableCommand extends Command implements NeedAuditEncryption,
                             + Util.getTempTableDisplayName(targetTableIf.getName()));
         }
 
-        StatementContext statementContext = ctx.getStatementContext();
-        boolean prepareConnectorRewrite = statementContext.getRewriteSourceFilePaths() != null
-                && targetTableIf instanceof PluginDrivenMvccExternalTable;
         BuildResult buildResult;
         try {
-            if (prepareConnectorRewrite) {
-                // Load the group's pinned snapshot under its timeout, before taking planner locks.
-                statementContext.loadSnapshots(targetTableIf, Optional.empty(), Optional.empty());
-                Status cancelled = stmtExecutor.getPendingCancelReason();
-                if (cancelled != null && !cancelled.ok()) {
-                    throw new AnalysisException("Rewrite is cancelled: " + cancelled.getErrorMsg());
-                }
+            // Load this group's partition view under its timeout, before taking planner locks.
+            statementContext.loadSnapshots(targetTableIf, Optional.empty(), Optional.empty());
+            Status cancelled = stmtExecutor.getPendingCancelReason();
+            if (cancelled != null && !cancelled.ok()) {
+                throw new AnalysisException("Rewrite is cancelled: " + cancelled.getErrorMsg());
             }
             buildResult = initPlanOnce(ctx, stmtExecutor, targetTableIf);
         } catch (Throwable e) {

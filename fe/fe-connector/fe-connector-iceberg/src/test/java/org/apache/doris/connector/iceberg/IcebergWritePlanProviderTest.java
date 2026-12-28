@@ -1351,17 +1351,29 @@ public class IcebergWritePlanProviderTest {
 
         IcebergWritePlanProvider writer = new IcebergWritePlanProvider(props, ops, ctx);
         IcebergScanPlanProvider scans = new IcebergScanPlanProvider(props, ops);
-        ConnectorScanRequest scan = ConnectorScanRequest.builder(
-                read.withRewriteFileScope(Collections.singleton(path)), Collections.emptyList()).build();
         try (ConnectorTransaction tx = metadata.beginTransaction(driver, read)) {
             for (String query : Arrays.asList("group-1", "group-2")) {
+                if (query.equals("group-2")) {
+                    table.newAppend().appendFile(DataFiles.builder(table.spec())
+                            .withPath("s3://bucket/later.parquet").withFileSizeInBytes(100).withRecordCount(1)
+                            .build()).commit();
+                    Assertions.assertNotEquals(pin.getSnapshotId(), table.currentSnapshot().snapshotId());
+                }
                 WriteSession worker = new WriteSession(tx, query);
+                IcebergTableHandle raw = (IcebergTableHandle) metadata.getTableHandle(worker, "db1", "t2").orElseThrow();
+                ConnectorMvccSnapshot workerPin = metadata.beginQuerySnapshot(worker, raw).orElseThrow();
+                Assertions.assertEquals(pin.getSnapshotId(), workerPin.getSnapshotId());
+                Assertions.assertEquals(pin.getSchemaId(), workerPin.getSchemaId());
+                IcebergTableHandle input = (IcebergTableHandle) metadata.applySnapshot(worker, raw, workerPin);
+                ConnectorScanRequest scan = ConnectorScanRequest.builder(
+                        input.withRewriteFileScope(Collections.singleton(path)), Collections.emptyList()).build();
                 Assertions.assertEquals(1, scans.planScan(worker, scan).size());
-                Assertions.assertEquals(columns.get(0).getName(),
-                        metadata.getTableSchema(worker, read, pin).getColumns().get(0).getName());
-                WriteHandle write = new WriteHandle(read).writeOperation(WriteOperation.REWRITE)
-                        .boundTargetColumns(columns)
-                        .boundWriteMetadataIdentity(writer.getWriteMetadataIdentity(worker, read));
+                List<ConnectorColumn> workerColumns = metadata.getTableSchema(worker, input, workerPin).getColumns()
+                        .stream().filter(ConnectorColumn::isVisible).collect(Collectors.toList());
+                Assertions.assertEquals(columns.get(0).getName(), workerColumns.get(0).getName());
+                WriteHandle write = new WriteHandle(input).writeOperation(WriteOperation.REWRITE)
+                        .boundTargetColumns(workerColumns)
+                        .boundWriteMetadataIdentity(writer.getWriteMetadataIdentity(worker, input));
                 TIcebergTableSink sink = writer.planWrite(worker, write).getDataSink().getIcebergTableSink();
                 Assertions.assertEquals(SchemaParser.toJson(original), sink.getSchemaJson());
                 worker.getStatementScope().closeAll();

@@ -23,24 +23,16 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.ConnectorSessionBuilder;
-import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
-import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
-import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.InternalCatalog;
-import org.apache.doris.datasource.SchemaCacheValue;
 import org.apache.doris.datasource.mvcc.MvccSnapshot;
-import org.apache.doris.datasource.mvcc.MvccTable;
 import org.apache.doris.datasource.mvcc.MvccTableInfo;
-import org.apache.doris.datasource.mvcc.MvccUtil;
 import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
-import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
-import org.apache.doris.datasource.scan.PluginDrivenScanNode;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.StatementContext;
@@ -57,7 +49,6 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -187,64 +178,6 @@ public class ConnectorRewriteGroupTaskTest {
     }
 
     @Test
-    public void groupAnalysisKeepsTheOperationSnapshotAndSchema() {
-        ExternalTable table = Mockito.mock(ExternalTable.class,
-                Mockito.withSettings().extraInterfaces(MvccTable.class));
-        DatabaseIf database = Mockito.mock(DatabaseIf.class);
-        PluginDrivenExternalCatalog catalog = Mockito.mock(PluginDrivenExternalCatalog.class);
-        Mockito.when(table.getDatabase()).thenReturn(database);
-        Mockito.when(table.getName()).thenReturn("events");
-        Mockito.when(database.getFullName()).thenReturn("db");
-        Mockito.when(database.getCatalog()).thenReturn(catalog);
-        Mockito.when(catalog.getName()).thenReturn("catalog");
-        ConnectorMvccSnapshot identity = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L).build();
-        SchemaCacheValue schema = new SchemaCacheValue(Collections.emptyList());
-        PluginDrivenMvccSnapshot snapshot = PluginDrivenMvccSnapshot.deferred(identity);
-        PluginDrivenMvccSnapshot groupSnapshot = new PluginDrivenMvccSnapshot(
-                identity, Collections.emptyMap(), Collections.emptyMap(), schema);
-        Mockito.when(((MvccTable) table).loadSnapshot(Optional.empty(), Optional.empty(), Optional.of(snapshot)))
-                .thenReturn(groupSnapshot);
-        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class);
-        ConnectorSession session = Mockito.mock(ConnectorSession.class);
-        ConnectorTableHandle input = Mockito.mock(ConnectorTableHandle.class);
-        ConnectorTableHandle pinned = Mockito.mock(ConnectorTableHandle.class);
-        Mockito.when(metadata.applySnapshot(session, input, identity)).thenReturn(pinned);
-        ConnectorRewriteGroup group = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
-        ConnectContext parent = new ConnectContext();
-        parent.setStatementContext(new StatementContext(parent, null));
-        parent.getStatementContext().setSnapshot(new MvccTableInfo(table), snapshot);
-        ConnectContext previous = ConnectContext.get();
-        try {
-            ConnectorTransaction transaction = Mockito.mock(ConnectorTransaction.class);
-            for (int i = 0; i < 2; i++) {
-                ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
-                        transaction, table, parent, null);
-                ConnectContext context = Deencapsulation.invoke(task, "buildConnectContext");
-                Assertions.assertSame(transaction,
-                        ConnectorSessionBuilder.from(context).build().getCurrentTransaction().orElseThrow());
-                // Each worker loads its own projection from the retained version.
-                context.getStatementContext().loadSnapshots(table, Optional.empty(), Optional.empty());
-                Optional<MvccSnapshot> read = MvccUtil.getSnapshotFromContext(
-                        table, Optional.empty(), Optional.empty());
-                Assertions.assertSame(groupSnapshot, read.orElseThrow(AssertionError::new));
-                Assertions.assertSame(schema, ((PluginDrivenMvccSnapshot) read.get()).getPinnedSchema());
-                Assertions.assertSame(pinned, PluginDrivenScanNode.applyMvccSnapshotPin(
-                        metadata, session, input, read));
-            }
-            Mockito.verify((MvccTable) table, Mockito.times(2))
-                    .loadSnapshot(Optional.empty(), Optional.empty(), Optional.of(snapshot));
-            Mockito.verify((MvccTable) table, Mockito.never()).loadSnapshot(Mockito.any(), Mockito.any());
-            Mockito.verify(metadata, Mockito.times(2)).applySnapshot(session, input, identity);
-        } finally {
-            if (previous == null) {
-                ConnectContext.remove();
-            } else {
-                previous.setThreadLocalInfo();
-            }
-        }
-    }
-
-    @Test
     public void cancellationDuringPartitionLoadingStopsPlanning() {
         PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
         DatabaseIf database = Mockito.mock(DatabaseIf.class);
@@ -257,28 +190,23 @@ public class ConnectorRewriteGroupTaskTest {
         Mockito.when(database.getCatalog()).thenReturn(catalog);
         Mockito.when(catalog.getName()).thenReturn("catalog");
         List<String> name = List.of("catalog", "db", "events");
-        ConnectorMvccSnapshot identity = ConnectorMvccSnapshot.builder().snapshotId(100L).schemaId(7L).build();
-        PluginDrivenMvccSnapshot snapshot = PluginDrivenMvccSnapshot.deferred(identity);
         ConnectorRewriteGroup group = new ConnectorRewriteGroup(ImmutableSet.of("a.parquet"), 1, 100L, 0);
         ConnectContext parent = new ConnectContext();
         parent.getSessionVariable().setEnableSqlCache(false);
         parent.setStatementContext(new StatementContext(parent, null));
-        parent.getStatementContext().setSnapshot(new MvccTableInfo(table), snapshot);
+        parent.getStatementContext().setSnapshot(new MvccTableInfo(table), Mockito.mock(MvccSnapshot.class));
         parent.getSessionVariable().enableIcebergInternalPartitionPruning = true;
-        ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
-                Mockito.mock(ConnectorTransaction.class), table, parent, null);
+        ConnectorTransaction transaction = Mockito.mock(ConnectorTransaction.class);
+        ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L, transaction, table, parent, null);
 
-        AtomicReference<StatementContext> workerStatement = new AtomicReference<>();
-        PluginDrivenMvccSnapshot groupSnapshot = new PluginDrivenMvccSnapshot(
-                identity, Collections.emptyMap(), Collections.emptyMap());
-        Mockito.when(table.loadSnapshot(Optional.empty(), Optional.empty(), Optional.of(snapshot)))
+        Mockito.when(table.loadSnapshot(Optional.empty(), Optional.empty()))
                 .thenAnswer(invocation -> {
                     ConnectContext worker = ConnectContext.get();
+                    ConnectorSession session = ConnectorSessionBuilder.from(worker).build();
+                    Assertions.assertSame(transaction, session.getCurrentTransaction().orElseThrow());
                     Assertions.assertTrue(worker.getSessionVariable().enableIcebergInternalPartitionPruning);
-                    StatementContext statementContext = worker.getStatementContext();
-                    workerStatement.set(statementContext);
                     task.cancel();
-                    return groupSnapshot;
+                    return Mockito.mock(MvccSnapshot.class);
                 });
         Env env = Mockito.mock(Env.class);
         InternalCatalog internalCatalog = Mockito.mock(InternalCatalog.class);
@@ -303,9 +231,8 @@ public class ConnectorRewriteGroupTaskTest {
             relations.when(() -> RelationUtil.getTable(name, env, Optional.empty())).thenReturn(table);
 
             JobException failure = Assertions.assertThrows(JobException.class, task::execute);
+            Mockito.verify(table).loadSnapshot(Optional.empty(), Optional.empty());
             Assertions.assertTrue(failure.getMessage().contains("Rewrite is cancelled"), failure::getMessage);
-            Assertions.assertSame(groupSnapshot, workerStatement.get()
-                    .getSnapshot(table, Optional.empty(), Optional.empty()).orElseThrow());
         } finally {
             if (previous == null) {
                 ConnectContext.remove();

@@ -326,27 +326,6 @@ public class PluginDrivenMvccExternalTableTest {
     }
 
     @Test
-    public void rewriteGroupProjectsPartitionsAtTheRetainedReadSnapshot() {
-        Fixture f = Fixture.partitioned();
-        ConnectorMvccSnapshot pin = ConnectorMvccSnapshot.builder().snapshotId(PINNED_SNAPSHOT_ID).build();
-        Mockito.when(f.metadata.beginQuerySnapshot(f.session, f.handle)).thenReturn(Optional.of(pin));
-        PluginDrivenMvccSnapshot readSnapshot = f.table.loadRewriteSnapshot();
-        Assertions.assertSame(pin, readSnapshot.getConnectorSnapshot());
-        Mockito.verify(f.metadata, Mockito.never()).getMvccPartitionView(Mockito.any(), Mockito.any());
-
-        Mockito.when(f.metadata.beginQuerySnapshot(f.session, f.handle)).thenReturn(Optional.of(
-                ConnectorMvccSnapshot.builder().snapshotId(PINNED_SNAPSHOT_ID + 1).build()));
-        PluginDrivenMvccSnapshot groupSnapshot = (PluginDrivenMvccSnapshot)
-                f.table.loadSnapshot(Optional.empty(), Optional.empty(), Optional.of(readSnapshot));
-
-        Assertions.assertSame(readSnapshot.getConnectorSnapshot(), groupSnapshot.getConnectorSnapshot());
-        Assertions.assertTrue(groupSnapshot.isPartitionViewMaterialized());
-        Assertions.assertEquals(2, groupSnapshot.getNameToPartitionItem().size());
-        Mockito.verify(f.metadata).getMvccPartitionView(f.session, f.pinnedHandle);
-        Mockito.verify(f.metadata).beginQuerySnapshot(f.session, f.handle);
-    }
-
-    @Test
     public void ordinaryNativePlanningDoesNotEnumeratePartitions() {
         Fixture f = Fixture.partitioned();
         nativeContext(f, new SqlBlockRuleMgr());
