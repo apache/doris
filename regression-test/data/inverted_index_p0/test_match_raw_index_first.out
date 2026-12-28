@@ -60,3 +60,16 @@
 4	false
 5	true
 
+-- !rows_case --
+1	false
+2	true
+3	true
+4	false
+5	false
+
+-- !added_match --
+1
+2
+4
+5
+

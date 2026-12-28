@@ -110,6 +110,17 @@ public class OlapTableTest {
         Assertions.assertSame(raw, table.getMatchIndex(column, List.of(), null));
         table.setIndexes(List.of(raw));
         Assertions.assertSame(raw, table.getMatchIndex(column, List.of(), null));
+
+        // The backend takes the lowest ID, but an index that is already tokenized stays the choice.
+        table.setIndexes(List.of(raw, custom, english));
+        Assertions.assertSame(english, table.getMatchIndex(column, List.of(), null));
+        table.setIndexes(List.of(custom, raw, english));
+        Assertions.assertSame(custom, table.getMatchIndex(column, List.of(), null));
+
+        // One column can be written in different case.
+        Index upper = new Index(6, "idx_6", List.of("S"), IndexType.INVERTED, english.getProperties(), "");
+        table.setIndexes(List.of(raw, upper));
+        Assertions.assertSame(upper, table.getMatchIndex(column, List.of(), null));
     }
 
     @Test
@@ -150,6 +161,7 @@ public class OlapTableTest {
         Assertions.assertSame(values, table.getVariantValuesIndex(column, "english"));
         for (int i = 0; i < paths.size(); ++i) {
             Assertions.assertSame(indexes.get(i), table.getInvertedIndex(column, paths.get(i)));
+            Assertions.assertSame(indexes.get(i), table.getMatchIndex(column, paths.get(i), null));
             Assertions.assertSame(indexes.get(i), table.getInvertedIndex(column, paths.get(i), "english"));
             Assertions.assertSame(indexes.get(i), table.getInvertedIndexByStoragePath(
                     column, table.toVariantStoragePath(paths.get(i)), "english"));
