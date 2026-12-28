@@ -2004,7 +2004,7 @@ Status TableReaderRuntime::_build_partition_prune_block(Block* block) const {
             }
         }
         block->insert({std::move(value_column), column.type, column.name});
-        if (column.is_partition_key) {
+        if (column.is_partition_key && _truncates_partition_strings()) {
             _truncate_partition_value_for_pruning(block, block->columns() - 1);
         }
     }

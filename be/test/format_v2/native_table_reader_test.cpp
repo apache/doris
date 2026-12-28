@@ -1989,6 +1989,11 @@ TEST(CloneTableExprTreeTest, PreservesForcedStrictTimestampNsCast) {
         VExprSPtr file;
         ASSERT_TRUE(clone_table_expr_tree(expr, &split).ok());
         ASSERT_TRUE(clone_table_expr_tree(split, &file).ok());
+        if (force_strict) {
+            // Reader diagnostics print both copies before their contexts are prepared.
+            EXPECT_NE(split->debug_string().find(target->get_name()), std::string::npos);
+            EXPECT_NE(file->debug_string().find(target->get_name()), std::string::npos);
+        }
         auto ctx = prepared_conjunct(&state, file);
         DateV2Value<DateV2ValueType> date;
         date.unchecked_set_time(year, 1, 1, 0, 0, 0, 0);

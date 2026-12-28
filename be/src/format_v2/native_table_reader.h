@@ -288,6 +288,7 @@ protected:
 #endif
 
     Status _truncate_char_or_varchar_columns(Block* block);
+    bool _truncates_partition_strings() const override { return true; }
 
     // Return true when the table schema has a bounded CHAR/VARCHAR length that is stricter than
     // the file-side type. Examples:
