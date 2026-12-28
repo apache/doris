@@ -815,8 +815,7 @@ static bool check_s3_root_path_version(Transaction* txn, const InstanceInfoPB& i
             }
             if (vault.has_obj_info() && same_root(vault.obj_info()) &&
                 effective_path_version(vault) != path_version) {
-                return reject(fmt::format("vault {}", vault.name()),
-                              effective_path_version(vault));
+                return reject(fmt::format("vault {}", vault.name()), effective_path_version(vault));
             }
             if (!it->has_next()) {
                 start = k;
