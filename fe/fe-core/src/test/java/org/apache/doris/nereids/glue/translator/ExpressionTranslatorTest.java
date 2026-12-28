@@ -36,6 +36,7 @@ import org.apache.doris.catalog.Function.NullableMode;
 import org.apache.doris.catalog.Index;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.PatternType;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.catalog.VariantField;
 import org.apache.doris.catalog.info.IndexType;
@@ -61,6 +62,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Concat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Elt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ShortCircuitIf;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -103,53 +105,76 @@ public class ExpressionTranslatorTest {
     }
 
     @Test
-    public void testDerivedMatchUsesTheAnalyzerOfItsText() {
+    public void testMatchOnIfAndCaseUsesTheAnalyzerOfTheReturnedColumn() {
         OlapTable table = new OlapTable();
         PlanTranslatorContext context = new PlanTranslatorContext();
         List<Index> indexes = new ArrayList<>();
         SlotReference english = matchSlot("english_text", Type.STRING, "english", table, indexes, context);
-        SlotReference standard = matchSlot("standard_text", Type.STRING, "standard", table, indexes, context);
+        SlotReference standard = matchSlot("standard_text", ScalarType.createVarchar(20), "standard", table, indexes,
+                context);
         SlotReference unicode = matchSlot("unicode_text", Type.STRING, "unicode", table, indexes, context);
-        SlotReference unicodeArray = matchSlot("unicode_array", org.apache.doris.catalog.ArrayType.create(
-                Type.STRING, true), "unicode", table, indexes, context);
+        SlotReference array = matchSlot("array_text", org.apache.doris.catalog.ArrayType.create(
+                Type.STRING, true), "none", table, indexes, context);
         SlotReference number = matchSlot("number", Type.INT, null, table, indexes, context);
-        SlotReference flag = matchSlot("flag", Type.BOOLEAN, null, table, indexes, context);
         table.setIndexes(indexes);
         // An expression computed earlier in the plan has no table.
         SlotReference computed = new SlotReference("computed", StringType.INSTANCE, true);
         context.addExprIdSlotRefPair(computed.getExprId(), new SlotRef(Type.STRING, true));
         NullLiteral none = new NullLiteral(StringType.INSTANCE);
-        ArrayItemReference item = new ArrayItemReference("x", unicodeArray);
-        Expression mapped = new ArrayMap(new Lambda(ImmutableList.of("x"),
-                new If(new IsNull(standard), item.toSlot(), none), ImmutableList.of(item)));
+        VarcharLiteral literal = new VarcharLiteral("foo bar");
+        Expression noEnglish = new IsNull(english);
+        Expression text = new Cast(standard, StringType.INSTANCE);
+        ArrayItemReference item = new ArrayItemReference("x", array);
 
-        Map<Expression, String> inputs = Map.ofEntries(
-                Map.entry(english, "english"),
-                Map.entry(new If(new IsNull(english), standard, none), "standard"),
-                Map.entry(new If(new IsNull(english), none, unicode), "unicode"),
-                Map.entry(new If(new IsNull(english), standard, unicode), "standard"),
-                Map.entry(new CaseWhen(List.of(new WhenClause(new IsNull(english), none)), standard), "standard"),
-                Map.entry(new Concat(standard, english), "standard"),
-                Map.entry(new If(new IsNull(english), new Elt(number, unicode), none), "unicode"),
-                Map.entry(new If(new IsNull(english), unicodeArray, new NullLiteral(unicodeArray.getDataType())),
-                        "unicode"),
-                // Only a condition reads a column.
-                Map.entry(new If(new IsNull(standard), new VarcharLiteral("x"), none), "standard"),
-                Map.entry(new If(new IsNull(standard), computed, none), "standard"),
-                // A lambda keeps the first column.
-                Map.entry(mapped, "standard"),
-                // The first column provides text, so its default analyzer stays.
-                Map.entry(new Concat(new Cast(flag, StringType.INSTANCE), standard), "english"));
-        for (Map.Entry<Expression, String> input : inputs.entrySet()) {
-            Assertions.assertEquals(input.getValue(), matchParser(input.getKey(), null, context),
-                    input.getKey().toSql());
+        // Every branch is a text column or a literal, so the first returned column decides.
+        Map<Expression, String> returned = Map.of(
+                english, "english",
+                new If(noEnglish, text, none), "standard",
+                new If(noEnglish, literal, unicode), "unicode",
+                new If(noEnglish, text, unicode), "standard",
+                new If(new IsNull(number), text, none), "standard",
+                new If(noEnglish, array, new NullLiteral(array.getDataType())), "none",
+                new CaseWhen(List.of(new WhenClause(noEnglish, none)), text), "standard",
+                new CaseWhen(number, List.of(new WhenClause(new IntegerLiteral(1), text))), "standard",
+                new If(noEnglish, new CaseWhen(List.of(new WhenClause(new IsNull(unicode), text))), none), "standard",
+                new If(noEnglish, text, english), "english");
+        returned.forEach((left, parser) -> Assertions.assertEquals(parser,
+                translateMatch(left, null, context).getInvertedIndexParser(), left.toSql()));
+
+        // Any other branch keeps the first column.
+        List<Expression> kept = List.of(
+                new Concat(english, text),
+                new If(noEnglish, literal, none),
+                new If(noEnglish, computed, unicode),
+                new If(noEnglish, new Concat(text, literal), none),
+                new If(noEnglish, new NullIf(literal, text), none),
+                new If(noEnglish, new Elt(number, text), none),
+                new If(noEnglish, new Cast(number, StringType.INSTANCE), text),
+                new ArrayMap(new Lambda(ImmutableList.of("x"), new If(noEnglish, item.toSlot(), none),
+                        ImmutableList.of(item))));
+        for (Expression left : kept) {
+            Assertions.assertEquals("english", translateMatch(left, null, context).getInvertedIndexParser(),
+                    left.toSql());
         }
+    }
 
-        // A named analyzer may belong to either column.
-        Expression derived = new If(new IsNull(english), standard, none);
-        Assertions.assertEquals("english", matchParser(derived, "english", context));
-        Assertions.assertEquals("standard", matchParser(derived, "standard", context));
-        Assertions.assertThrows(AnalysisException.class, () -> matchParser(derived, "unicode", context));
+    @Test
+    public void testNamedAnalyzerOfMatchOnIfPrefersTheFirstColumn() {
+        OlapTable table = new OlapTable();
+        PlanTranslatorContext context = new PlanTranslatorContext();
+        List<Index> indexes = new ArrayList<>();
+        SlotReference first = matchSlot("first_text", Type.STRING, "english", table, indexes, context);
+        SlotReference text = matchSlot("text", Type.STRING, "standard", table, indexes, context);
+        indexes.add(new Index(3, "idx_cased", List.of("text"), IndexType.INVERTED,
+                Map.of("parser", "english", "lower_case", "false"), ""));
+        table.setIndexes(indexes);
+        Expression left = new If(new IsNull(first), text, new NullLiteral(StringType.INSTANCE));
+
+        // Both columns have an english index. The first column keeps its settings.
+        Assertions.assertTrue(translateMatch(left, "english", context).getInvertedIndexParserLowercase());
+        Assertions.assertFalse(translateMatch(text, "english", context).getInvertedIndexParserLowercase());
+        Assertions.assertEquals("standard", translateMatch(left, "standard", context).getInvertedIndexParser());
+        Assertions.assertThrows(AnalysisException.class, () -> translateMatch(left, "unicode", context));
     }
 
     private static SlotReference matchSlot(String name, Type type, String parser, OlapTable table,
@@ -165,9 +190,9 @@ public class ExpressionTranslatorTest {
         return slot;
     }
 
-    private static String matchParser(Expression text, String analyzer, PlanTranslatorContext context) {
+    private static MatchPredicate translateMatch(Expression left, String analyzer, PlanTranslatorContext context) {
         return Assertions.assertInstanceOf(MatchPredicate.class, ExpressionTranslator.INSTANCE.visitMatch(
-                new MatchAny(text, new VarcharLiteral("foo"), analyzer), context)).getInvertedIndexParser();
+                new MatchAny(left, new VarcharLiteral("foo"), analyzer), context));
     }
 
     @Test

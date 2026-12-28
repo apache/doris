@@ -79,7 +79,6 @@ import org.apache.doris.nereids.trees.expressions.Or;
 import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.SearchExpression;
 import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
-import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.UnaryArithmetic;
@@ -130,10 +129,8 @@ import org.apache.logging.log4j.Logger;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Optional;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /**
@@ -245,16 +242,31 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         return visitScalarFunction(elementAt, context);
     }
 
-    /** Collect the columns read outside the conditions of IF and CASE. */
-    private static void collectValueSlots(Expression expression, Set<Slot> slots) {
-        if (expression instanceof Slot) {
-            slots.add((Slot) expression);
-            return;
+    /**
+     * Collect the columns that IF and CASE can return.
+     * Return false when a branch is not a text column of a table or a literal.
+     */
+    private boolean collectBranchColumns(Expression expression, List<SlotReference> columns) {
+        if (expression instanceof If) {
+            return collectBranchColumns(expression.child(1), columns)
+                    && collectBranchColumns(expression.child(2), columns);
         }
-        boolean hasCondition = expression instanceof If || expression instanceof WhenClause;
-        for (Expression child : expression.children().subList(hasCondition ? 1 : 0, expression.arity())) {
-            collectValueSlots(child, slots);
+        if (expression instanceof CaseWhen) {
+            CaseWhen caseWhen = (CaseWhen) expression;
+            return caseWhen.getWhenClauses().stream()
+                            .allMatch(clause -> collectBranchColumns(clause.getResult(), columns))
+                    && caseWhen.getDefaultValue().map(value -> collectBranchColumns(value, columns)).orElse(true);
         }
+        while (expression instanceof Cast && expression.getDataType().isStringLikeType()) {
+            expression = expression.child(0);
+        }
+        if (expression instanceof SlotReference) {
+            SlotReference slot = (SlotReference) expression;
+            columns.add(slot);
+            return getOlapTableDirectly(slot) != null
+                    && slot.getOriginalColumn().filter(ExpressionTranslator::isTextColumn).isPresent();
+        }
+        return expression instanceof Literal;
     }
 
     private static boolean isTextColumn(Column column) {
@@ -273,26 +285,22 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                         .map(SlotReference.class::cast)
                         .orElseThrow(() -> new AnalysisException(
                                     "No SlotReference found in Match, SQL is " + match.toSql()));
-        if (match.left().containsType(Lambda.class)) {
-            // The meaning of a lambda depends on its function, so keep the first column.
+        if (analyzer != null && hasAnalyzer(first, analyzer)) {
             return first;
         }
-        Set<Slot> valueSlots = new LinkedHashSet<>();
-        collectValueSlots(match.left(), valueSlots);
-        if (valueSlots.contains(first)) {
+        // The first column may only be read by a condition. Use a column that the branches return.
+        List<SlotReference> columns = new ArrayList<>();
+        if (!collectBranchColumns(match.left(), columns) || columns.contains(first)) {
             return first;
         }
-        // Only conditions read the first column. Use the first text column that can provide the analyzer.
-        for (Slot valueSlot : valueSlots) {
-            SlotReference slot = (SlotReference) valueSlot;
-            Column column = slot.getOriginalColumn().orElse(null);
-            OlapTable table = getOlapTableDirectly(slot);
-            if (column != null && table != null && isTextColumn(column) && (analyzer == null
-                    || table.getInvertedIndex(column, slot.getSubPath(), analyzer) != null)) {
-                return slot;
-            }
-        }
-        return first;
+        return columns.stream().filter(slot -> analyzer == null || hasAnalyzer(slot, analyzer))
+                .findFirst().orElse(first);
+    }
+
+    private boolean hasAnalyzer(SlotReference slot, String analyzer) {
+        OlapTable table = getOlapTableDirectly(slot);
+        return table != null && slot.getOriginalColumn()
+                .filter(column -> table.getInvertedIndex(column, slot.getSubPath(), analyzer) != null).isPresent();
     }
 
     @Override
