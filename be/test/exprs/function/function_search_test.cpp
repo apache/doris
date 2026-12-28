@@ -1921,6 +1921,43 @@ TEST_F(FunctionSearchTest, TestFieldReaderResolverVariantBkdDirectReader) {
     EXPECT_TRUE(cache.begin()->second.use_direct_index_reader());
 }
 
+// A plain column takes the settings of the selected index, a VARIANT path those of the frontend.
+TEST_F(FunctionSearchTest, TestFieldReaderResolverSettingsOfSelectedIndex) {
+    const std::map<std::string, std::string> stored {
+            {INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH},
+            {INVERTED_INDEX_PARSER_LOWERCASE_KEY, INVERTED_INDEX_PARSER_TRUE}};
+    const std::map<std::string, std::string> sent {
+            {INVERTED_INDEX_PARSER_KEY, INVERTED_INDEX_PARSER_ENGLISH},
+            {INVERTED_INDEX_PARSER_LOWERCASE_KEY, INVERTED_INDEX_PARSER_FALSE}};
+    for (const bool is_variant : {false, true}) {
+        auto index_meta = make_test_inverted_index(13, stored);
+        auto index_file_reader = std::make_shared<segment_v2::IndexFileReader>(
+                nullptr, "/tmp/selected_index_settings", InvertedIndexStorageFormatPB::V2);
+        // A BKD reader is resolved without opening an index file.
+        auto reader = std::make_shared<DummyInvertedIndexReader>(
+                &index_meta, index_file_reader, segment_v2::InvertedIndexReaderType::BKD);
+        segment_v2::InvertedIndexIterator iterator;
+        iterator.add_reader(segment_v2::InvertedIndexReaderType::BKD, reader);
+
+        std::unordered_map<std::string, IndexFieldNameAndTypePair> data_type_with_names;
+        data_type_with_names.emplace(
+                "body", IndexFieldNameAndTypePair {"1", std::make_shared<DataTypeString>()});
+        std::unordered_map<std::string, IndexIterator*> iterators {{"body", &iterator}};
+        TSearchFieldBinding field_binding;
+        field_binding.__set_field_name("body");
+        field_binding.__set_is_variant_subcolumn(is_variant);
+        field_binding.__set_index_properties(sent);
+
+        FieldReaderResolver resolver(data_type_with_names, iterators,
+                                     std::make_shared<IndexQueryContext>(), {field_binding});
+        FieldReaderBinding binding;
+        auto status = resolver.resolve("body", InvertedIndexQueryType::MATCH_ANY_QUERY, &binding);
+        ASSERT_TRUE(status.ok()) << status.to_string();
+        EXPECT_EQ(reader, binding.inverted_reader);
+        EXPECT_EQ(is_variant ? sent : stored, binding.index_properties);
+    }
+}
+
 TEST_F(FunctionSearchTest, UnsupportedDirectClauseFailsBeforeLeafMapping) {
     TSearchClause clause;
     clause.clause_type = "PHRASE";

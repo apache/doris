@@ -234,7 +234,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
             return null;
         }
         OlapTable olapTbl = (OlapTable) slotRef.getDesc().getParent().getTable();
-        return olapTbl.getMatchIndex(column, slotRef.getDesc().getSubColLables(), null);
+        return olapTbl.getInvertedIndex(column, slotRef.getDesc().getSubColLables());
     }
 
     @Override
@@ -749,7 +749,7 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
                 if (olapTbl != null) {
                     Column column = slot.getOriginalColumn().orElse(null);
                     if (column != null) {
-                        invertedIndex = olapTbl.getMatchIndex(column, slot.getSubPath(), null);
+                        invertedIndex = olapTbl.getInvertedIndex(column, slot.getSubPath());
                     }
                 }
             }

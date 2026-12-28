@@ -105,3 +105,30 @@
 4	false
 5	true
 
+-- !rows_case --
+1	false
+2	true
+3	true
+4	false
+5	false
+
+-- !added_match --
+1
+2
+4
+5
+
+-- !added_search_0 --
+2
+4
+5
+
+-- !added_search_1 --
+3
+5
+6
+
+-- !added_search_2 --
+5
+6
+

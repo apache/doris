@@ -96,6 +96,18 @@ public class OlapTableTest {
         Assertions.assertSame(raw, table.getMatchIndex(column, ImmutableList.of(), null));
         table.setIndexes(ImmutableList.of(raw));
         Assertions.assertSame(raw, table.getMatchIndex(column, ImmutableList.of(), null));
+
+        // The backend takes the lowest ID, but an index that is already tokenized stays the choice.
+        table.setIndexes(ImmutableList.of(raw, custom, english));
+        Assertions.assertSame(english, table.getMatchIndex(column, ImmutableList.of(), null));
+        table.setIndexes(ImmutableList.of(custom, raw, english));
+        Assertions.assertSame(custom, table.getMatchIndex(column, ImmutableList.of(), null));
+
+        // One column can be written in different case.
+        Index upper = new Index(6, "idx_6", ImmutableList.of("S"), IndexDef.IndexType.INVERTED,
+                english.getProperties(), "");
+        table.setIndexes(ImmutableList.of(raw, upper));
+        Assertions.assertSame(upper, table.getMatchIndex(column, ImmutableList.of(), null));
     }
 
     @Test

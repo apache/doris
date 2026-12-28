@@ -27,18 +27,21 @@ suite("test_match_raw_index_first", "p0") {
             x STRING,
             y STRING,
             z STRING,
+            w STRING,
             INDEX idx_x (x) USING INVERTED PROPERTIES("parser"="standard"),
             INDEX idx_y_raw (y) USING INVERTED PROPERTIES("parser"="none"),
             INDEX idx_y (y) USING INVERTED PROPERTIES("parser"="english"),
             INDEX idx_z (z) USING INVERTED PROPERTIES("parser"="english"),
-            INDEX idx_z_raw (z) USING INVERTED PROPERTIES("parser"="none")
+            INDEX idx_z_raw (z) USING INVERTED PROPERTIES("parser"="none"),
+            INDEX idx_w_raw (w) USING INVERTED PROPERTIES("parser"="none"),
+            INDEX idx_w (w) USING INVERTED PROPERTIES("parser"="english", "lower_case"="false")
         ) DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num"="1")
     """
     sql """INSERT INTO test_match_raw_index_first VALUES
-        (1, 'red', 'foo', 'foo'), (2, 'red', 'bar', 'bar'), (3, 'red', 'foo.bar', 'foo.bar'),
-        (4, 'blue', 'foo', 'foo'), (5, 'blue', 'Baz', 'Baz')"""
+        (1, 'red', 'foo', 'foo', 'foo'), (2, 'red', 'bar', 'bar', 'bar'), (3, 'red', 'foo.bar', 'foo.bar', 'foo.bar'),
+        (4, 'blue', 'foo', 'foo', 'foo'), (5, 'blue', 'Baz', 'Baz', 'Baz')"""
     sql "SYNC"
 
     def queries = [any: "MATCH_ANY 'foo.bar'", all: "MATCH_ALL 'foo.bar'", phrase: "MATCH_PHRASE 'foo.bar'",
@@ -66,5 +69,33 @@ suite("test_match_raw_index_first", "p0") {
     sql "SET enable_match_without_inverted_index = true"
     queries.each { name, match ->
         "order_qt_rows_${name}" "SELECT id, CONCAT(y, '') ${match} FROM test_match_raw_index_first"
+    }
+    // Without index settings the text would be split in lower case and row 5 would match baz.
+    order_qt_rows_case "SELECT id, CONCAT(w, '') MATCH_ANY 'bar baz' FROM test_match_raw_index_first"
+
+    // Rows 1 to 3 are written before the second index is added and have only the index without a parser.
+    sql "DROP TABLE IF EXISTS test_match_raw_index_first_added"
+    sql """
+        CREATE TABLE test_match_raw_index_first_added (
+            id INT,
+            y STRING,
+            INDEX idx_y_raw (y) USING INVERTED PROPERTIES("parser"="none")
+        ) DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_num"="1", "disable_auto_compaction"="true")
+    """
+    sql "INSERT INTO test_match_raw_index_first_added VALUES (1, 'foo'), (2, 'foo.bar'), (3, 'Baz')"
+    sql "SET enable_add_index_for_new_data = true"
+    sql """ALTER TABLE test_match_raw_index_first_added
+        ADD INDEX idx_y (y) USING INVERTED PROPERTIES("parser"="english")"""
+    wait_for_last_schema_change_finish("test_match_raw_index_first_added", 60000)
+    sql "INSERT INTO test_match_raw_index_first_added VALUES (4, 'foo'), (5, 'foo.bar'), (6, 'Baz')"
+    sql "SYNC"
+
+    // MATCH compares the old rows without an index and splits them with the new one.
+    order_qt_added_match "SELECT id FROM test_match_raw_index_first_added WHERE y MATCH_ANY 'foo.bar'"
+    // SEARCH reads the index of each row, so an old row matches only as a whole and with the same case.
+    ["foo.bar", "Ba*", "BA*"].eachWithIndex { text, i ->
+        "order_qt_added_search_${i}" "SELECT id FROM test_match_raw_index_first_added WHERE SEARCH('y:${text}')"
     }
 }
