@@ -100,21 +100,41 @@ TEST(RuntimeProfileTest, RootHierarchySurvivesMergeAndLateRegistration) {
 
 TEST(RuntimeProfileTest, ConcurrentRootRegistrationAndSnapshot) {
     RuntimeProfile profile("registration");
-    std::barrier start(2);
+    constexpr int kCount = 128;
+    std::barrier checkpoint(2);
     std::thread writer([&]() {
-        start.arrive_and_wait();
-        for (int i = 0; i < 128; ++i) {
+        for (int i = 0; i < kCount; ++i) {
+            if (i == kCount / 2) {
+                checkpoint.arrive_and_wait();
+                checkpoint.arrive_and_wait();
+            }
             profile.add_counter(std::to_string(i), TUnit::UNIT)->update(1);
         }
     });
-    start.arrive_and_wait();
+    TRuntimeProfileTree midpoint;
+    checkpoint.arrive_and_wait();
+    profile.to_thrift(&midpoint, 3);
+    checkpoint.arrive_and_wait();
+
     TRuntimeProfileTree tree;
     for (int i = 0; i < 16; ++i) {
         profile.to_thrift(&tree, 3);
     }
     writer.join();
+
+    const auto& node = midpoint.nodes.at(0);
+    std::set<std::string> names;
+    for (const auto& counter : node.counters) {
+        names.insert(counter.name);
+    }
+    const auto& roots = node.child_counters_map.at(RuntimeProfile::ROOT_COUNTER);
+    for (int i = 0; i < kCount / 2; ++i) {
+        const auto name = std::to_string(i);
+        EXPECT_TRUE(names.contains(name)) << name;
+        EXPECT_TRUE(roots.contains(name)) << name;
+    }
     profile.to_thrift(&tree, 3);
-    EXPECT_EQ(128, tree.nodes.at(0).child_counters_map.at(RuntimeProfile::ROOT_COUNTER).size());
+    EXPECT_EQ(kCount, tree.nodes.at(0).child_counters_map.at(RuntimeProfile::ROOT_COUNTER).size());
 }
 
 TEST(RuntimeProfileTest, Basic) {

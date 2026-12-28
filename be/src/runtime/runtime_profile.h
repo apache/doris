@@ -693,6 +693,9 @@ private:
     /// All counters in this profile must be of unit AveragedCounter.
     bool _is_averaged_profile;
 
+    // Protected by _counter_map_lock. Only ordinary root counters defer registration.
+    mutable bool _has_pending_roots = false;
+
     // Map from counter names to counters.  The profile owns the memory for the
     // counters.
     using CounterMap = std::map<std::string, Counter*>;

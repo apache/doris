@@ -517,6 +517,7 @@ RuntimeProfile::Counter* RuntimeProfile::add_counter(const std::string& name, TU
     _counter_map.emplace_hint(it, name, counter);
     if (parent_counter_name == ROOT_COUNTER) {
         counter->_pending_root = true;
+        _has_pending_roots = true;
     } else {
         _child_counter_map[parent_counter_name].insert(name);
     }
@@ -526,6 +527,9 @@ RuntimeProfile::Counter* RuntimeProfile::add_counter(const std::string& name, TU
 // Ordinary top-level counters need no second tree entry until the hierarchy is read.
 // The counter map already supplies names in sorted order.
 const RuntimeProfile::ChildCounterMap& RuntimeProfile::_child_counters_locked() const {
+    if (!_has_pending_roots) {
+        return _child_counter_map;
+    }
     for (const auto& [name, counter] : _counter_map) {
         if (counter->_pending_root) {
             auto& roots = _child_counter_map[ROOT_COUNTER];
@@ -533,6 +537,7 @@ const RuntimeProfile::ChildCounterMap& RuntimeProfile::_child_counters_locked() 
             counter->_pending_root = false;
         }
     }
+    _has_pending_roots = false;
     return _child_counter_map;
 }
 
