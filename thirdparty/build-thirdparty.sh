@@ -2616,6 +2616,13 @@ build_paimon_rust() {
     check_if_source_exist "${PAIMON_RUST_SOURCE}"
     cd "${TP_SOURCE_DIR}/${PAIMON_RUST_SOURCE}"
 
+    # paimon-rust-0.5.0-memory-pool.patch adds paimon_resource_context_create_with_pool,
+    # which BE uses to charge Rust read reservations to the query memory tracker.
+    # Upstream apache/paimon-rust#1814 (main, 2026-12-23) provides this API identically.
+    # Drop this patch and the hook below when PAIMON_RUST is bumped past a tag that
+    # contains #1814. No released tag contains it as of v0.6.0-rc2.
+    # If the patch is edited, remove the extracted source directory first; an already
+    # patched tree rejects the forward apply and aborts the build.
     local memory_pool_patch="${TP_DIR}/patches/paimon-rust-0.5.0-memory-pool.patch"
     if ! patch --dry-run --batch --reverse --fuzz=0 -p1 <"${memory_pool_patch}" >/dev/null 2>&1; then
         patch --batch --forward --fuzz=0 --no-backup-if-mismatch -p1 <"${memory_pool_patch}"

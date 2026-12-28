@@ -1,6 +1,6 @@
 --- a/bindings/c/src/resource.rs
 +++ b/bindings/c/src/resource.rs
-@@ -16,13 +16,117 @@
+@@ -16,13 +16,121 @@
  // under the License.
  
  use std::ffi::c_void;
@@ -65,6 +65,10 @@
 +/// Copies the callback table. On success Rust owns user_data and calls destroy once
 +/// after all context clones and reservations are dropped. On error the caller
 +/// retains ownership, and no callback is invoked.
++///
++/// Upstream apache/paimon-rust#1814 (main, 2026-12-23) provides this API identically.
++/// This local patch exists only until PAIMON_RUST is bumped past a release tag that
++/// contains #1814 (none as of v0.6.0-rc2); remove it and its hook in build_paimon_rust then.
 +///
 +/// # Safety
 +/// callbacks must be readable or null. Its functions must be thread-safe and valid
