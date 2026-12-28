@@ -46,8 +46,6 @@ import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.ImmutableSet;
-import org.apache.logging.log4j.LogManager;
-import org.apache.logging.log4j.Logger;
 
 import java.util.HashSet;
 import java.util.Map;
@@ -58,7 +56,6 @@ import java.util.Set;
  * visitor to probe the slots which can perform lazy materialization
  */
 public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<MaterializeSource>, ProbeContext> {
-    protected static final Logger LOG = LogManager.getLogger(MaterializeProbeVisitor.class);
 
     private static Set<Class> SUPPORT_RELATION_TYPES = ImmutableSet.of(
             OlapTable.class
@@ -258,11 +255,7 @@ public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<Materia
         if (!supportOlapTopnLazyMaterialize(table)) {
             return Optional.empty();
         }
-        if (context.requiredMaterializedSlots.contains(context.slot)) {
-            return Optional.empty();
-        }
-        return Optional.of(
-                new MaterializeSource(scan, findRelationOutputSlot(scan, context.slot).orElse(context.slot)));
+        return probeScan(scan, context);
     }
 
     @Override
@@ -271,20 +264,7 @@ public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<Materia
         if (relation instanceof PhysicalFileScan && ((PhysicalFileScan) relation).getVectorSearch().isPresent()) {
             return Optional.empty();
         }
-        if (checkRelationTableSupportedType(relation)
-                    && relation.getOutput().contains(context.slot)
-                    && !relation.getOperativeSlots().contains(context.slot)
-                    && !context.requiredMaterializedSlots.contains(context.slot)) {
-            // lazy materialize slot must be backed by a base column.
-            if (context.slot.getOriginalColumn().isPresent()) {
-                return Optional.of(new MaterializeSource(
-                        relation, findRelationOutputSlot(relation, context.slot).orElse(context.slot)));
-            } else {
-                context.requiredMaterializedSlots.addAll(relation.getOutputSet());
-                LOG.info("lazy materialize {} failed, because its column is empty", context.slot);
-            }
-        }
-        return Optional.empty();
+        return checkRelationTableSupportedType(relation) ? probeScan(relation, context) : Optional.empty();
     }
 
     @Override
@@ -296,19 +276,17 @@ public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<Materia
                 && context.slot.hasSubColPath()) {
             return Optional.empty();
         }
-        if (checkTVFRelationTableSupportedType(tvfRelation) && tvfRelation.getOutput().contains(context.slot)
-                && !tvfRelation.getOperativeSlots().contains(context.slot)
-                && !context.requiredMaterializedSlots.contains(context.slot)) {
-            // lazy materialize slot must be backed by a base column.
-            if (context.slot.getOriginalColumn().isPresent()) {
-                return Optional.of(new MaterializeSource(
-                        tvfRelation, findRelationOutputSlot(tvfRelation, context.slot).orElse(context.slot)));
-            } else {
-                LOG.info("lazy materialize {} failed, because its column is empty", context.slot);
-            }
-        }
+        return checkTVFRelationTableSupportedType(tvfRelation) ? probeScan(tvfRelation, context) : Optional.empty();
+    }
 
-        return Optional.empty();
+    private Optional<MaterializeSource> probeScan(Relation relation, ProbeContext context) {
+        if (context.requiredMaterializedSlots.contains(context.slot)) {
+            return Optional.empty();
+        }
+        // Row-id fetch needs a base column and the access paths on the scan's own output slot.
+        return findRelationOutputSlot(relation, context.slot)
+                .filter(slot -> slot.getOriginalColumn().isPresent())
+                .map(slot -> new MaterializeSource(relation, slot));
     }
 
     @Override
@@ -345,7 +323,7 @@ public class MaterializeProbeVisitor extends DefaultPlanVisitor<Optional<Materia
                 ProbeContext childContext = new ProbeContext(childSlot, context.requiredMaterializedSlots);
                 Optional<MaterializeSource> source = project.child().accept(this, childContext);
                 if (!source.isPresent() && !childSlot.getOriginalColumn().isPresent()) {
-                    context.requiredMaterializedSlots.addAll(project.getInputSlots());
+                    context.requiredMaterializedSlots.add(childSlot);
                 }
                 return source;
             } else {

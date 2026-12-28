@@ -2242,6 +2242,25 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void pathKeysUsePinnedNamesAcrossSpecsAndExcludeBucketInputs() {
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.required(2, "batch", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("batch").bucket("id", 4).build();
+        Table table = createTable("path_keys", schema, spec, Collections.singletonMap("format-version", "2"));
+        int schemaId = table.schema().schemaId();
+        table.updateSpec().removeField("batch").commit();
+        table.updateSchema().renameColumn("batch", "renamed").commit();
+        IcebergScanPlanProvider provider = providerOver(table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "path_keys");
+
+        Assertions.assertEquals(Optional.of(List.of("batch")),
+                provider.getPathPartitionKeys(null, handle.withSnapshot(-1, null, schemaId)));
+        Assertions.assertEquals(Optional.of(List.of("renamed")),
+                provider.getPathPartitionKeys(null, handle.withSnapshot(-1, null, table.schema().schemaId())));
+    }
+
+    @Test
     public void getScanNodePropertiesEmitsPathPartitionKeysAndNativeDefault() {
         Schema schema = new Schema(
                 Types.NestedField.required(1, "id", Types.IntegerType.get()),
@@ -2487,6 +2506,33 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertTrue(top.contains("name"), "the projected column must be present, got " + top);
         Assertions.assertTrue(top.contains("id"),
                 "the unprojected equality-delete key column must be force-included (#65502), got " + top);
+    }
+
+    @Test
+    public void topnKeepsOnlyTheSelectedSnapshotsEqualityKeysAndFilePathEarly() {
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "id", Types.IntegerType.get()),
+                Types.NestedField.optional(2, "payload", Types.StringType.get()));
+        Table table = createTable("topn_eq", schema, PartitionSpec.unpartitioned(),
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "2"));
+        table.newAppend().appendFile(dataFile(table.spec(),
+                "s3://b/db/topn_eq/f1.parquet", 1024, null, null)).commit();
+        long base = table.currentSnapshot().snapshotId();
+        int schemaId = table.schema().schemaId();
+        table.newRowDelta().addDeletes(equalityDeleteFile(
+                "s3://b/db/topn_eq/eq.parquet", FileFormat.PARQUET, 1)).commit();
+        long deleted = table.currentSnapshot().snapshotId();
+        table.updateSchema().renameColumn("id", "renamed").commit();
+
+        IcebergScanPlanProvider provider = providerOver(table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "topn_eq");
+        Assertions.assertEquals(Optional.of(List.of("_file")),
+                provider.getTopnEarlyReadColumns(null, handle.withSnapshot(base, null, schemaId)));
+        Assertions.assertEquals(Optional.of(List.of("_file", "id")),
+                provider.getTopnEarlyReadColumns(null, handle.withSnapshot(deleted, null, schemaId)));
+        Assertions.assertEquals(Optional.of(List.of("_file", "renamed")),
+                provider.getTopnEarlyReadColumns(null, handle));
+        Assertions.assertEquals(Optional.of(Collections.emptyList()), provider.getPathPartitionKeys(null, handle));
     }
 
     @Test
@@ -5012,7 +5058,7 @@ public class IcebergScanPlanProviderTest {
         IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
                 IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
         IcebergTableHandle handle = new IcebergTableHandle("db1", "comma_key");
-        Assertions.assertFalse(provider.getPathPartitionKeys(null, handle).isPresent());
+        Assertions.assertEquals(Optional.of(List.of("left,right")), provider.getPathPartitionKeys(null, handle));
         Map<String, String> props = provider.getScanNodeProperties(null, handle,
                 Collections.singletonList(new IcebergColumnHandle("left,right", 1)), Optional.empty());
         Assertions.assertEquals("left,right", props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS));

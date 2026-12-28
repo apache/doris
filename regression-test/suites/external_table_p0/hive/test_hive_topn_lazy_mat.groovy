@@ -210,6 +210,15 @@ suite("test_hive_topn_lazy_mat", "p0,external") {
         String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
         String catalog = "test_hive_topn_lazy_mat_${hivePrefix}"
 
+        // Both partitions point to the same Parquet rows, with different split constants.
+        def sharedPath = "/user/doris/preinstalled_data/parquet_table/parquet_global_lazy_mat_table/file_id=1"
+        hive_docker "drop table if exists global_lazy_mat_db.topn_shared_partitions"
+        hive_docker """create external table global_lazy_mat_db.topn_shared_partitions
+                       like global_lazy_mat_db.parquet_topn_lazy_mat_table"""
+        hive_docker """alter table global_lazy_mat_db.topn_shared_partitions add
+                       partition (file_id=1) location '${sharedPath}'
+                       partition (file_id=2) location '${sharedPath}'"""
+
         sql """drop catalog if exists ${catalog}"""
         sql """create catalog if not exists ${catalog} properties (
             'type'='hms',
@@ -231,22 +240,57 @@ suite("test_hive_topn_lazy_mat", "p0,external") {
         """
 
 
+        // The two lowest rows have the same id. Sorting by file_id in SQL would force it into the scan.
+        def shared = "id, file_id + 1, upper(name) from topn_shared_partitions order by id limit 2"
+        explain {
+            sql "select ${shared}"
+            contains("column_descs_lists[[`name` text NULL]]")
+        }
+        order_qt_shared_partitions "select ${shared}"
+
         explain {
             sql "select * from  orc_topn_lazy_mat_table order by id limit 10; "
             contains("projectList:[id, name, value, active, score, file_id]")
-            contains("column_descs_lists[[`name` text NULL, `value` double NULL, `active` boolean NULL, `score` double NULL, `file_id` int NULL]]")
-            contains("locations: [[1, 2, 3, 4, 5]]")
-            contains("column_idxs_lists: [[1, 2, 3, 4, 5]]")
+            contains("column_descs_lists[[`name` text NULL, `value` double NULL, `active` boolean NULL, `score` double NULL]]")
+            contains("locations: [[2, 3, 4, 5]]")
+            contains("column_idxs_lists: [[1, 2, 3, 4]]")
             contains("row_ids: [__DORIS_GLOBAL_ROWID_COL__orc_topn_lazy_mat_table]")
         }
        
         explain {
             sql " select file_id,id from  orc_topn_lazy_mat_table  order by name limit 10; "
             contains("projectList:[file_id, id]")
-            contains("column_descs_lists[[`id` int NULL, `file_id` int NULL]]")
-            contains("locations: [[1, 2]]")
-            contains("column_idxs_lists: [[0, 5]]")
+            contains("column_descs_lists[[`id` int NULL]]")
+            contains("locations: [[2]]")
+            contains("column_idxs_lists: [[0]]")
             contains("row_ids: [__DORIS_GLOBAL_ROWID_COL__orc_topn_lazy_mat_table]")
+        }
+
+        for (String table : ["orc_topn_lazy_mat_table", "parquet_topn_lazy_mat_table"]) {
+            // A partition constant alone must not start a second reader.
+            explain {
+                sql "select id, file_id + 1 from ${table} order by id limit 2"
+                notContains("VMaterializeNode")
+            }
+
+            // Only the final projection uses name. A filter on the same column must keep it in the scan.
+            def projection = "id, upper(name) from ${table} order by id, file_id limit 2 offset 1"
+            explain {
+                sql "select ${projection}"
+                contains("column_descs_lists[[`name` text NULL]]")
+            }
+            assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${projection}"),
+                         sql("select ${projection}"))
+
+            // Exclude the first row so a missing filter changes the TopN result.
+            def filtered = """upper(name), value from ${table} where name != 'user1'
+                              order by id, file_id limit 2"""
+            explain {
+                sql "select ${filtered}"
+                contains("column_descs_lists[[`value` double NULL]]")
+            }
+            assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${filtered}"),
+                         sql("select ${filtered}"))
         }
 
         // Output aliases must not be used to resolve physical Hive column indices.
@@ -284,9 +328,9 @@ suite("test_hive_topn_lazy_mat", "p0,external") {
             sql """ select a.name,length(a.name),a.value,b.*,a.* from  parquet_topn_lazy_mat_table as a    
             join  orc_topn_lazy_mat_table as b on a.id = b.id order by a.name    limit 10 """
             contains("projectList:[name, FunctionCallExpr{type=int}, value, id, name, value, active, score, file_id, id, name, value, active, score, file_id]")
-            contains("column_descs_lists[[`value` double NULL, `active` boolean NULL, `score` double NULL, `file_id` int NULL], [`name` text NULL, `value` double NULL, `active` boolean NULL, `score` double NULL, `file_id` int NULL]]")
-            contains("locations: [[3, 4, 5, 6], [7, 8, 9, 10, 11]]")
-            contains("column_idxs_lists: [[2, 3, 4, 5], [1, 2, 3, 4, 5]]")
+            contains("column_descs_lists[[`value` double NULL, `active` boolean NULL, `score` double NULL], [`name` text NULL, `value` double NULL, `active` boolean NULL, `score` double NULL]]")
+            contains("locations: [[5, 6, 7], [8, 9, 10, 11]]")
+            contains("column_idxs_lists: [[2, 3, 4], [1, 2, 3, 4]]")
             contains("row_ids: [__DORIS_GLOBAL_ROWID_COL__parquet_topn_lazy_mat_table, __DORIS_GLOBAL_ROWID_COL__orc_topn_lazy_mat_table]")
         }
 

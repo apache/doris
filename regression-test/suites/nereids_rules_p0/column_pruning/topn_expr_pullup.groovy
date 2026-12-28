@@ -155,6 +155,27 @@ suite("topn_expr_pullup") {
         order by t1.id limit 3 """
 
     // =============================================
+    // Test 16: Virtual column filters before TopN
+    // =============================================
+    // Both rejected rows sort first so skipping either bound changes the LIMIT 2 result.
+    sql """ INSERT INTO tep_tbl (id, str_col, int_col) VALUES
+        (-1, 'ab', -10),
+        (0, '0123456789', 0)
+    """
+    // The scan computes length(str_col) once for both predicates. Only int_col can be fetched later.
+    sql "set experimental_enable_virtual_slot_for_cse=true"
+    def virtualQuery = """id, str_col, int_col from tep_tbl
+                          where length(str_col) > 2 and length(str_col) < 10 order by id limit 2"""
+    explain {
+        sql "verbose select ${virtualQuery}"
+        contains("__DORIS_VIRTUAL_COL__")
+        contains("column_idxs_lists: [[5]]")
+    }
+    assertEquals(sql("select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ ${virtualQuery}"),
+                 sql("select ${virtualQuery}"))
+    sql "set experimental_enable_virtual_slot_for_cse=false"
+
+    // =============================================
     // Cleanup
     // =============================================
     sql """ DROP TABLE IF EXISTS tep_tbl """

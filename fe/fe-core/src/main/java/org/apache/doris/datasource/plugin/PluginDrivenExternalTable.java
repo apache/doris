@@ -47,6 +47,7 @@ import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorFilterConstraint;
 import org.apache.doris.connector.spi.pushdown.FilterApplicationResult;
+import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorChangelogMode;
 import org.apache.doris.connector.spi.write.ConnectorRowChangeStyle;
 import org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest;
@@ -485,6 +486,28 @@ public class PluginDrivenExternalTable extends ExternalTable {
      */
     public boolean supportsTopNLazyMaterialize() {
         return hasCapability(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE);
+    }
+
+    /**
+     * Projected columns that a lazy TopN should keep in the scan for this table reference.
+     */
+    public Optional<Set<String>> getTopnEarlyReadColumns(Optional<MvccSnapshot> snapshot) {
+        PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalog;
+        Connector connector = pluginCatalog.getConnector();
+        ConnectorSession session = pluginCatalog.buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        MetadataRead read = observeConnectorMetadata(session, metadata);
+        return resolveConnectorTableHandle(session, metadata)
+                .map(handle -> read.execute(() -> pinPartitionViewHandle(handle, metadata, session, snapshot)))
+                .flatMap(handle -> {
+                    ConnectorScanPlanProvider provider = withPluginContextClassLoader(connector,
+                            () -> connector.getScanPlanProvider(handle));
+                    return read.execute(() -> withPluginContextClassLoader(provider,
+                            () -> provider.getTopnEarlyReadColumns(session, handle)));
+                })
+                .map(keys -> keys.stream()
+                        .map(key -> metadata.fromRemoteColumnName(session, db.getRemoteName(), getRemoteName(), key))
+                        .collect(Collectors.toSet()));
     }
 
     /**

@@ -27,6 +27,7 @@ import org.apache.doris.nereids.processor.post.PlanPostProcessors;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalHashJoin;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalLazyMaterialize;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalOlapScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -481,6 +482,26 @@ public class TopnLazyMaterializeTest extends SSBTestBase {
         List<MaterializationNode> materializationNodes = Lists.newArrayList();
         fragment.getPlanRoot().collect(MaterializationNode.class, materializationNodes);
         return materializationNodes;
+    }
+
+    @Test
+    public void testVirtualColumnKeepsOnlyItsInputsMaterialized() throws Exception {
+        this.createTable("create table tm_virtual (k int, s string, payload string) duplicate key(k) "
+                + "distributed by hash(k) buckets 1 properties('replication_num' = '1')");
+        boolean original = connectContext.getSessionVariable().experimentalEnableVirtualSlotForCse;
+        try {
+            connectContext.getSessionVariable().experimentalEnableVirtualSlotForCse = true;
+            String sql = "select k, s, payload from tm_virtual "
+                    + "where length(s) > 2 and length(s) < 10 order by k limit 3";
+            PhysicalPlan plan = postProcess(sql);
+            List<PhysicalOlapScan> scans = plan.collectToList(node -> node instanceof PhysicalOlapScan);
+            Assertions.assertEquals(1, scans.size(), plan.treeString());
+            Assertions.assertFalse(scans.get(0).getVirtualColumns().isEmpty(), plan.treeString());
+            Assertions.assertEquals(ImmutableList.of(2), lazyColumnIndexes(plan), plan.treeString());
+            Assertions.assertEquals(1, materializationNodesOf(sql).size());
+        } finally {
+            connectContext.getSessionVariable().experimentalEnableVirtualSlotForCse = original;
+        }
     }
 
     @Test
