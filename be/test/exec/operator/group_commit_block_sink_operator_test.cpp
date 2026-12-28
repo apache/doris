@@ -34,6 +34,38 @@
 
 namespace doris {
 
+DORIS_TEST_CONFIG(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
+    config::group_commit_wal_sync_before_ack = false;
+}
+
+TEST(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
+    RowDescriptor row_desc;
+    std::vector<TExpr> expressions;
+    GroupCommitBlockSinkOperatorX sink(0, row_desc, expressions);
+    RuntimeState state;
+    GroupCommitBlockSinkLocalState local(&sink, &state);
+    std::string label = "async_eos";
+    auto queue = std::make_shared<LoadBlockQueue>(
+            UniqueId(), label, 1, 0, 1, std::make_shared<std::atomic_size_t>(0), false, 60000, 1);
+    local._load_block_queue = queue;
+    local._group_commit_mode = TGroupCommitMode::ASYNC_MODE;
+    const UniqueId id(0, 1);
+    // The task can collect both write dependencies before open() registers the load ID.
+    const auto deps = local.dependencies();
+    ASSERT_EQ(deps.size(), 2);
+    ASSERT_NE(deps[0], nullptr);
+    ASSERT_NE(deps[1], nullptr);
+    EXPECT_NE(deps[0], deps[1]);
+    EXPECT_TRUE(deps[0]->ready());
+    EXPECT_TRUE(deps[1]->ready());
+    local._put_block_dependency->block();
+    ASSERT_TRUE(queue->add_load_id(id, local._put_block_dependency).ok());
+    queue->cancel(Status::Cancelled("internal load cancelled after append"));
+    EXPECT_TRUE(deps[1]->ready());
+    EXPECT_TRUE(local._finish_load(id).ok());
+    EXPECT_FALSE(queue->contain_load_id(id));
+}
+
 class GroupCommitAnnValidationTest : public testing::Test {
 protected:
     RowDescriptor row_desc;

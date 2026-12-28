@@ -28,8 +28,8 @@ suite("test_pg_jdbc_unsupported_scan_types", "p0,external") {
     String user = context.config.otherConfigs.get("pgUser", "postgres")
     String password = context.config.otherConfigs.get("pgPassword", "123456")
     String jdbcUrl = "jdbc:postgresql://${host}:${port}/postgres?useSSL=false"
-    String driverUrl = context.config.otherConfigs.get("pgDriverUrl",
-        "https://${getS3BucketName()}.${getS3Endpoint()}/regression/jdbc_driver/postgresql-42.5.0.jar")
+    String driverUrl = context.config.otherConfigs.get("pgDriverUrl") ?:
+            "${getS3Url('https')}/regression/jdbc_driver/postgresql-42.5.0.jar"
 
     Class.forName("org.postgresql.Driver")
     def connection = DriverManager.getConnection(jdbcUrl, user, password)

@@ -69,6 +69,7 @@
 #include "exprs/vslot_ref.h"
 #include "gtest/gtest_pred_impl.h"
 #include "runtime/descriptors.h"
+#include "testutil/datetime_ut_util.h"
 #include "testutil/desc_tbl_builder.h"
 #include "testutil/mock/mock_runtime_state.h"
 
@@ -226,9 +227,7 @@ void serialize_and_deserialize_mysql_test(bool dry_run) {
                 auto column_vector_date = ColumnVector<TYPE_DATE>::create();
                 auto& date_data = column_vector_date->get_data();
                 for (int i = 0; i < row_num; ++i) {
-                    VecDateTimeValue value;
-                    value.from_date_int64(20210501);
-                    date_data.push_back(value);
+                    date_data.push_back(make_date_v1(2021, 5, 1));
                 }
                 DataTypePtr date_type(std::make_shared<DataTypeDate>());
                 ColumnWithTypeAndName test_date(column_vector_date->get_ptr(), date_type, col_name);
@@ -241,9 +240,7 @@ void serialize_and_deserialize_mysql_test(bool dry_run) {
                 auto column_vector_datetime = ColumnVector<TYPE_DATETIME>::create();
                 auto& datetime_data = column_vector_datetime->get_data();
                 for (int i = 0; i < row_num; ++i) {
-                    VecDateTimeValue value;
-                    value.from_date_int64(20210501080910);
-                    datetime_data.push_back(value);
+                    datetime_data.push_back(make_datetime_v1(2021, 5, 1, 8, 9, 10));
                 }
                 DataTypePtr datetime_type(std::make_shared<DataTypeDateTime>());
                 ColumnWithTypeAndName test_datetime(column_vector_datetime->get_ptr(),

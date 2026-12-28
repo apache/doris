@@ -104,7 +104,8 @@ Status VDataStreamRecvr::SenderQueue::get_batch(Block* block, bool* eos) {
         _block_queue.pop_front();
     }
     BlockUPtr next_block;
-    RETURN_IF_ERROR(block_item.get_block(next_block));
+    // Once popped, even a failed decode must release the queue bytes and acknowledge the sender.
+    auto status = block_item.get_block(next_block);
     size_t block_byte_size = block_item.block_byte_size();
     COUNTER_UPDATE(_recvr->_deserialize_row_batch_timer, block_item.deserialize_time());
     COUNTER_UPDATE(_recvr->_decompress_timer, block_item.decompress_time());
@@ -119,6 +120,7 @@ Status VDataStreamRecvr::SenderQueue::get_batch(Block* block, bool* eos) {
     }
 
     block_item.call_done(_recvr);
+    RETURN_IF_ERROR(status);
 
     DCHECK(block->empty());
     block->swap(*next_block);
@@ -447,7 +449,8 @@ Status VDataStreamRecvr::create_merger(const VExprContextSPtrs& ordering_expr,
                                        const std::vector<bool>& nulls_first, size_t batch_size,
                                        int64_t limit, size_t offset) {
     DCHECK(_is_merging);
-    SCOPED_CONSUME_MEM_TRACKER(_mem_tracker.get());
+    // prepare() decodes the first block, which can outlive this call. Only queued bytes
+    // belong to the backpressure tracker, not the decoded columns.
     std::vector<BlockSupplier> child_block_suppliers;
     std::vector<BlockSupplierReadyChecker> child_block_supplier_ready_checkers;
     // Create the merger that will a single stream of sorted rows.

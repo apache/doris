@@ -37,14 +37,12 @@ public class ExternalView implements ViewIf {
     private final String viewText;
     private final ExternalTable externalTable;
     private final boolean invokerPrivileges;
+    private final Set<String> replacedColumnNames;
     // The declared columns of the view version the statement binds; null when the table's schema applies.
     private final List<Column> declaredColumns;
 
     public ExternalView(ExternalTable externalTable, String viewText) {
-        this.viewText = viewText;
-        this.externalTable = externalTable;
-        this.invokerPrivileges = false;
-        this.declaredColumns = null;
+        this(externalTable, viewText, List.of(), Set.of());
     }
 
     /**
@@ -56,7 +54,23 @@ public class ExternalView implements ViewIf {
         this.viewText = viewText;
         this.externalTable = externalTable;
         this.invokerPrivileges = true;
+        this.replacedColumnNames = Set.of();
         this.declaredColumns = List.copyOf(declaredColumns);
+    }
+
+    /** Stored views use their own privileges and fall back to the table schema when no columns were supplied. */
+    public ExternalView(ExternalTable externalTable, String viewText, List<Column> declaredColumns,
+            Set<String> replacedColumnNames) {
+        this.viewText = viewText;
+        this.externalTable = externalTable;
+        this.invokerPrivileges = false;
+        this.replacedColumnNames = Set.copyOf(replacedColumnNames);
+        this.declaredColumns = declaredColumns.isEmpty() ? null : List.copyOf(declaredColumns);
+    }
+
+    /** SQL output names replaced by this view's own column list, for the mask lookup. */
+    public Set<String> getReplacedColumnNames() {
+        return replacedColumnNames;
     }
 
     public boolean usesInvokerPrivileges() {

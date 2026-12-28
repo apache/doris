@@ -39,7 +39,7 @@ suite("test_compress_uncompress") {
         (2, 'Doris测试中文字符', COMPRESS('Doris测试中文字符')),  -- Chinese characters
         (3, NULL, NULL),                                        -- Null values
         (4, '', COMPRESS('')),                                  -- Empty string
-        (5, NULL, 'invalid_compressed_data'),                   -- Invalid binary data
+        (5, NULL, CONCAT(UNHEX('01000000'), 'invalid_compressed_data')), -- In-range length, invalid zlib stream
         (6, REPEAT('a', 50), COMPRESS(REPEAT('a', 50)));        -- Short repeated string
     """
 

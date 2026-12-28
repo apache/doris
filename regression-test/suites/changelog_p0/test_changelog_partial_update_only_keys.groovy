@@ -23,7 +23,8 @@ suite("test_changelog_partial_update_only_keys", "nonConcurrent") {
             k1 INT,
             k2 INT,
             v_default INT NOT NULL DEFAULT "7",
-            v_nullable STRING NULL
+            v_nullable STRING NULL,
+            jv VARIANT NULL
         )
         UNIQUE KEY(k1, k2)
         DISTRIBUTED BY HASH(k1) BUCKETS 1
@@ -37,8 +38,8 @@ suite("test_changelog_partial_update_only_keys", "nonConcurrent") {
 
     sql """
         INSERT INTO test_changelog_partial_update_only_keys VALUES
-            (1, 10, 100, 'old-1'),
-            (2, 20, 200, 'old-2')
+            (1, 10, 100, 'old-1', parse_to_variant('{"k": 1, "d": {"row": "1 10 100 old-1"}}')),
+            (2, 20, 200, 'old-2', parse_to_variant('{"k": 2, "d": {"row": "2 20 200 old-2"}}'))
     """
 
     sql "SET enable_unique_key_partial_update = true"
@@ -51,7 +52,8 @@ suite("test_changelog_partial_update_only_keys", "nonConcurrent") {
 
     def queryTable = {
         sql """
-            SELECT k1, k2, v_default, v_nullable
+            SELECT k1, k2, v_default, v_nullable,
+                   CAST(jv['k'] AS INT), CAST(jv['d']['row'] AS STRING)
             FROM test_changelog_partial_update_only_keys
             ORDER BY k1, k2
         """
@@ -63,25 +65,27 @@ suite("test_changelog_partial_update_only_keys", "nonConcurrent") {
                    k2,
                    v_default,
                    v_nullable,
+                   CAST(jv['k'] AS INT),
                    __DORIS_CHANGELOG_BEFORE_v_default__,
-                   __DORIS_CHANGELOG_BEFORE_v_nullable__
+                   __DORIS_CHANGELOG_BEFORE_v_nullable__,
+                   CAST(__DORIS_CHANGELOG_BEFORE_jv__['k'] AS INT)
             FROM changelog("table" = "test_changelog_partial_update_only_keys")
             ORDER BY __DORIS_CHANGELOG_TSO__, __DORIS_CHANGELOG_LSN__
         """
     }
 
     def expectedTable = [
-        [1, 10, 100, "old-1"],
-        [2, 20, 200, "old-2"],
-        [3, 30, 7, null]
+        [1, 10, 100, "old-1", 1, "1 10 100 old-1"],
+        [2, 20, 200, "old-2", 2, "2 20 200 old-2"],
+        [3, 30, 7, null, null, null]
     ]
     assertEquals(expectedTable, queryTable())
 
     def expectedAppendChangelog = [
-        [0L, 1, 10, 100, "old-1", null, null],
-        [0L, 2, 20, 200, "old-2", null, null],
-        [1L, 1, 10, 100, "old-1", 100, "old-1"],
-        [0L, 3, 30, 7, null, null, null]
+        [0L, 1, 10, 100, "old-1", 1, null, null, null],
+        [0L, 2, 20, 200, "old-2", 2, null, null, null],
+        [1L, 1, 10, 100, "old-1", 1, 100, "old-1", 1],
+        [0L, 3, 30, 7, null, null, null, null, null]
     ]
     assertEquals(expectedAppendChangelog, queryChangelog())
 
@@ -94,8 +98,8 @@ suite("test_changelog_partial_update_only_keys", "nonConcurrent") {
 
     assertEquals(expectedTable, queryTable())
     def expectedErrorExistingChangelog = expectedAppendChangelog + [
-        [1L, 1, 10, 100, "old-1", 100, "old-1"],
-        [1L, 2, 20, 200, "old-2", 200, "old-2"]
+        [1L, 1, 10, 100, "old-1", 1, 100, "old-1", 1],
+        [1L, 2, 20, 200, "old-2", 2, 200, "old-2", 2]
     ]
     assertEquals(expectedErrorExistingChangelog, queryChangelog())
 

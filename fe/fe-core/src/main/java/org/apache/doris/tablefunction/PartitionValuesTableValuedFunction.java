@@ -17,6 +17,7 @@
 
 package org.apache.doris.tablefunction;
 
+import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
@@ -24,19 +25,23 @@ import org.apache.doris.catalog.TableIf;
 import org.apache.doris.catalog.TableIf.TableType;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.MetaNotFoundException;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.datasource.CatalogIf;
-import org.apache.doris.datasource.ExternalTable;
-import org.apache.doris.datasource.mvcc.MvccUtil;
+import org.apache.doris.datasource.mvcc.MvccSnapshot;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccExternalTable;
+import org.apache.doris.datasource.mvcc.PluginDrivenMvccSnapshot;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.thrift.TMetaScanRange;
 import org.apache.doris.thrift.TMetadataType;
 import org.apache.doris.thrift.TPartitionValuesMetadataParams;
+import org.apache.doris.thrift.TPartitionValuesSnapshot;
+import org.apache.doris.thrift.TTypeDesc;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -66,7 +71,8 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
     private final String catalogName;
     private final String databaseName;
     private final String tableName;
-    private TableIf table;
+    private final PluginDrivenExternalTable table;
+    private Optional<TPartitionValuesSnapshot> partitionSnapshot = Optional.empty();
     private List<Column> schema;
 
     public PartitionValuesTableValuedFunction(Map<String, String> params) throws AnalysisException {
@@ -93,7 +99,8 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
         }
     }
 
-    public static TableIf analyzeAndGetTable(String catalogName, String dbName, String tableName, boolean checkAuth) {
+    public static PluginDrivenExternalTable analyzeAndGetTable(
+            String catalogName, String dbName, String tableName, boolean checkAuth) {
         if (checkAuth) {
             // This method will be called at 2 places:
             // One is when planing the query, which should check the privilege of the user.
@@ -129,20 +136,19 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
             throw new AnalysisException(e.getMessage(), e);
         }
 
-        // A flipped hms table is a PluginDrivenExternalTable, not an HMSExternalTable; both are served
-        // via their common partition SPI below, mirroring the $partitions TVF (PartitionsTableValuedFunction).
-        if (table instanceof PluginDrivenExternalTable) {
-            if (!((PluginDrivenExternalTable) table).isPartitionedTable()) {
-                throw new AnalysisException("Table " + tableName + " is not a partitioned table");
-            }
-            return table;
+        if (!(table instanceof PluginDrivenExternalTable)) {
+            throw new AnalysisException("Currently only support hive table's partition values meta table");
         }
-        throw new AnalysisException("Currently only support hive table's partition values meta table");
+        return (PluginDrivenExternalTable) table;
     }
 
     @Override
     public TMetadataType getMetadataType() {
         return TMetadataType.PARTITION_VALUES;
+    }
+
+    public List<TTypeDesc> projectedTypes(List<SlotDescriptor> slots) {
+        return PartitionValueProjection.plan(slots, catalogName + "." + databaseName + "." + tableName);
     }
 
     @Override
@@ -156,6 +162,7 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
         partitionParam.setCatalog(catalogName);
         partitionParam.setDatabase(databaseName);
         partitionParam.setTable(tableName);
+        partitionSnapshot.ifPresent(partitionParam::setSnapshot);
         metaScanRange.setPartitionValuesParams(partitionParam);
         return metaScanRange;
     }
@@ -167,16 +174,40 @@ public class PartitionValuesTableValuedFunction extends MetadataTableValuedFunct
 
     @Override
     public List<Column> getTableColumns() throws AnalysisException {
-        Preconditions.checkNotNull(table);
-        // TODO: support other type of sys tables
         if (schema == null) {
-            List<Column> partitionColumns = ((ExternalTable) table).getPartitionColumns(
-                    MvccUtil.getSnapshotFromContext(table));
+            Optional<MvccSnapshot> pin = statementSnapshot();
+            List<Column> partitionColumns = table.getPartitionColumns(pin);
+            if (partitionColumns.isEmpty()) {
+                throw new AnalysisException("Table " + tableName + " is not a partitioned table");
+            }
+            partitionSnapshot = pin.map(value -> ((PluginDrivenMvccSnapshot) value).getConnectorSnapshot())
+                    .flatMap(PartitionValuesTableValuedFunction::toThrift);
             schema = Lists.newArrayList();
             for (Column column : partitionColumns) {
                 schema.add(new Column(column));
             }
         }
         return schema;
+    }
+
+    private Optional<MvccSnapshot> statementSnapshot() {
+        if (!(table instanceof PluginDrivenMvccExternalTable)) {
+            return Optional.empty();
+        }
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        if (statement == null) {
+            return Optional.of(((PluginDrivenMvccExternalTable) table).loadSnapshot(
+                    Optional.empty(), Optional.empty()));
+        }
+        // The TVF has no time-travel selector. Share the plain scan's pin, even if the only
+        // other reference in the statement is a historical or branch read.
+        statement.loadSnapshots(table, Optional.empty(), Optional.empty());
+        return statement.getSnapshot(table, Optional.empty(), Optional.empty());
+    }
+
+    private static Optional<TPartitionValuesSnapshot> toThrift(ConnectorMvccSnapshot pin) {
+        return pin.getPartitionValuesFingerprint().map(fingerprint -> new TPartitionValuesSnapshot()
+                .setSnapshotId(pin.getSnapshotId()).setSchemaId(pin.getSchemaId()).setFingerprint(fingerprint));
     }
 }

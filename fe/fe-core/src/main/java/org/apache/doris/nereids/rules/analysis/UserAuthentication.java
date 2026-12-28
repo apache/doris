@@ -65,26 +65,9 @@ public class UserAuthentication {
         }
         String dbName = db.getFullName();
 
-        // Special handling: cluster snapshot related tables in information_schema
-        // require privilege based on configuration
         if (dbName.equalsIgnoreCase(InfoSchemaDb.DATABASE_NAME)
-                && (tableName.equalsIgnoreCase("cluster_snapshots")
-                    || tableName.equalsIgnoreCase("cluster_snapshot_properties"))) {
-            if ("admin".equalsIgnoreCase(Config.cluster_snapshot_min_privilege)) {
-                // When configured as admin, check ADMIN privilege
-                if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(connectContext, PrivPredicate.ADMIN)) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
-                            PrivPredicate.ADMIN.getPrivs().toString());
-                }
-            } else {
-                // Default or configured as root, check if user is root
-                UserIdentity currentUser = connectContext.getCurrentUserIdentity();
-                if (currentUser == null || !currentUser.isRootUser()) {
-                    ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
-                            "root privilege");
-                }
-            }
-            return; // privilege check passed, allow access
+                && checkSpecialInfoSchemaPrivileges(tableName, connectContext)) {
+            return;
         }
 
         CatalogIf catalog = db.getCatalog();
@@ -102,5 +85,26 @@ public class UserAuthentication {
             accessManager.checkColumnsPriv(connectContext, ctlName, dbName, tableName, authColumns,
                     PrivPredicate.SELECT);
         }
+    }
+
+    /** Returns false if the table should use the regular SELECT checks. */
+    private static boolean checkSpecialInfoSchemaPrivileges(String tableName, ConnectContext connectContext)
+            throws UserException {
+        boolean isSnapshotTable = tableName.equalsIgnoreCase("cluster_snapshots")
+                || tableName.equalsIgnoreCase("cluster_snapshot_properties");
+        if (!isSnapshotTable && !tableName.equalsIgnoreCase("active_queries")) {
+            return false;
+        }
+
+        if (isSnapshotTable && !"admin".equalsIgnoreCase(Config.cluster_snapshot_min_privilege)) {
+            UserIdentity currentUser = connectContext.getCurrentUserIdentity();
+            if (currentUser == null || !currentUser.isRootUser()) {
+                ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR, "root privilege");
+            }
+        } else if (!Env.getCurrentEnv().getAccessManager().checkGlobalPriv(connectContext, PrivPredicate.ADMIN)) {
+            ErrorReport.reportAnalysisException(ErrorCode.ERR_SPECIFIC_ACCESS_DENIED_ERROR,
+                    PrivPredicate.ADMIN.getPrivs().toString());
+        }
+        return true;
     }
 }

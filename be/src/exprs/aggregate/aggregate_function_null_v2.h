@@ -631,6 +631,10 @@ public:
                       AggregateFunctionNullUnaryInlineV2<NestFuction, result_is_nullable>>(
                       nested_function_, arguments, is_window_function_, be_exec_version) {}
 
+    bool supports_streaming_agg_run_serialization() const override {
+        return this->nested_function->supports_streaming_agg_run_serialization();
+    }
+
     void add(AggregateDataPtr __restrict place, const IColumn** columns, ssize_t row_num,
              Arena& arena) const override {
         const auto* column =

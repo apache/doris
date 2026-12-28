@@ -216,4 +216,13 @@ TEST_F(HttpRequestTest, request_without_query_keeps_path_in_debug_string) {
     evhttp_request_free(evhttp_req);
 }
 
+TEST_F(HttpRequestTest, default_method_is_unknown_before_init) {
+    auto* evhttp_req = evhttp_request_new(nullptr, nullptr);
+    HttpRequest req(evhttp_req);
+    EXPECT_EQ(HttpMethod::UNKNOWN, req.method());
+    EXPECT_NE(req.debug_string().find("method:" + std::to_string(HttpMethod::UNKNOWN)),
+              std::string::npos);
+    evhttp_request_free(evhttp_req);
+}
+
 } // namespace doris

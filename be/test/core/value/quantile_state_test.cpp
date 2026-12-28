@@ -829,4 +829,38 @@ TEST(QuantileStateTest, merge) {
     EXPECT_EQ(10, another.get_value_by_percentile(1));
 }
 
+TEST(QuantileStateTest, InvalidSliceFallsBackToEmptyWithDefaultCompression) {
+    QuantileState from_empty((Slice()));
+    EXPECT_EQ(EMPTY, from_empty._type);
+    EXPECT_FLOAT_EQ(static_cast<float>(QUANTILE_STATE_COMPRESSION_DEFAULT),
+                    from_empty._compression);
+
+    const uint8_t truncated[2] = {0x01, 0x02};
+    QuantileState from_truncated(
+            Slice(reinterpret_cast<const char*>(truncated), sizeof(truncated)));
+    EXPECT_EQ(EMPTY, from_truncated._type);
+    EXPECT_FLOAT_EQ(static_cast<float>(QUANTILE_STATE_COMPRESSION_DEFAULT),
+                    from_truncated._compression);
+
+    std::vector<uint8_t> serialized(from_truncated.get_serialized_size());
+    ASSERT_EQ(serialized.size(), from_truncated.serialize(serialized.data()));
+
+    QuantileState round_trip(
+            Slice(reinterpret_cast<const char*>(serialized.data()), serialized.size()));
+    EXPECT_EQ(EMPTY, round_trip._type);
+    EXPECT_FLOAT_EQ(static_cast<float>(QUANTILE_STATE_COMPRESSION_DEFAULT),
+                    round_trip._compression);
+
+    // Valid non-default compression must be preserved across serialize/deserialize.
+    QuantileState custom(128.0f);
+    custom.add_value(42.0);
+    std::vector<uint8_t> custom_bytes(custom.get_serialized_size());
+    ASSERT_EQ(custom_bytes.size(), custom.serialize(custom_bytes.data()));
+    QuantileState custom_round_trip(
+            Slice(reinterpret_cast<const char*>(custom_bytes.data()), custom_bytes.size()));
+    EXPECT_EQ(SINGLE, custom_round_trip._type);
+    EXPECT_FLOAT_EQ(128.0f, custom_round_trip._compression);
+    EXPECT_DOUBLE_EQ(42.0, custom_round_trip.get_value_by_percentile(0.5));
+}
+
 } // namespace doris

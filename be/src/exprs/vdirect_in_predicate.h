@@ -69,9 +69,7 @@ public:
     Status open(RuntimeState* state, VExprContext* context,
                 FunctionContext::FunctionStateScope scope) override {
         DCHECK(_prepare_finished);
-        RETURN_IF_ERROR(VExpr::open(state, context, scope));
-        _open_finished = true;
-        return Status::OK();
+        return VExpr::open(state, context, scope);
     }
 
     Status execute_column_impl(VExprContext* context, const Block* block, const Selector* selector,

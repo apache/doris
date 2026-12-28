@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.iceberg.glue.ConfigurationAWSCredentialsProvider2x;
+import org.apache.doris.connector.iceberg.glue.GlueAwsClientFactory;
 import org.apache.doris.connector.metastore.iceberg.glue.IcebergGlueMetaStoreProperties;
 import org.apache.doris.connector.metastore.iceberg.jdbc.IcebergJdbcMetaStoreProperties;
 import org.apache.doris.connector.metastore.iceberg.rest.IcebergRestMetaStoreProperties;
@@ -31,6 +33,7 @@ import org.apache.hadoop.fs.Path;
 import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.apache.hadoop.hive.conf.HiveConf;
 import org.apache.iceberg.CatalogUtil;
+import org.apache.iceberg.aws.AwsClientFactories;
 import org.apache.iceberg.aws.AwsClientProperties;
 import org.apache.iceberg.aws.HttpClientProperties;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
@@ -47,10 +50,11 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import software.amazon.awssdk.auth.credentials.AnonymousCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.AwsBasicCredentials;
-import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import software.amazon.awssdk.auth.credentials.EnvironmentVariableCredentialsProvider;
 import software.amazon.awssdk.auth.credentials.WebIdentityTokenFileCredentialsProvider;
+import software.amazon.awssdk.identity.spi.AwsCredentialsIdentity;
+import software.amazon.awssdk.services.glue.GlueClient;
 import software.amazon.awssdk.services.s3.S3Client;
 
 import java.nio.charset.StandardCharsets;
@@ -740,42 +744,57 @@ public class IcebergCatalogFactoryTest {
 
     @Test
     public void appendGlueAccessKeyBranchEmitsProviderKeysAndWins() {
-        // WHY: when glue access_key & secret_key are both set, emit the ConfigurationAWSCredentialsProvider2x
-        // provider keys and RETURN (mutually exclusive with the IAM-role branch). MUTATION: wrong key/value, or
-        // also emitting client.factory (IAM branch) -> red.
+        // Static Glue credentials must select the scoped factory even when a role is also configured.
         Map<String, String> opts = new HashMap<>();
         appendGlue(opts,
                 props("glue.access_key", "GAK", "glue.secret_key", "GSK", "aws.glue.session-token", "GST",
                         "glue.role_arn", "arn:aws:iam::1:role/should-not-fire",
                         "glue.endpoint", "https://glue.us-east-1.amazonaws.com"),
                 Optional.empty());
-        Assertions.assertEquals("org.apache.doris.connector.iceberg.glue.ConfigurationAWSCredentialsProvider2x",
-                opts.get("client.credentials-provider"));
+        Assertions.assertNull(opts.get("client.credentials-provider"));
+        Assertions.assertEquals(GlueAwsClientFactory.class.getName(), opts.get("client.factory"));
+        Assertions.assertEquals("org.apache.doris.connector.iceberg.DorisS3FileIOAwsClientFactory",
+                opts.get(S3FileIOProperties.CLIENT_FACTORY));
         Assertions.assertEquals("GAK", opts.get("client.credentials-provider.glue.access_key"));
         Assertions.assertEquals("GSK", opts.get("client.credentials-provider.glue.secret_key"));
         Assertions.assertEquals("GST", opts.get("client.credentials-provider.glue.session_token"));
         Assertions.assertNull(opts.get("aws.catalog.credentials.provider.factory.class"),
                 "the factory key was only ever read by the removed thrift-generation Glue client");
-        Assertions.assertNull(opts.get("client.factory"), "AK/SK branch must short-circuit the IAM-role branch");
+        Assertions.assertNull(opts.get("client.assume-role.arn"), "AK/SK must short-circuit the IAM-role branch");
+    }
+
+    @Test
+    public void glueStaticCredentialsPreserveExplicitS3Factory() {
+        Map<String, String> opts = new HashMap<>();
+        opts.put(S3FileIOProperties.CLIENT_FACTORY, "example.CustomS3Factory");
+        appendGlue(opts, props("glue.access_key", "GAK", "glue.secret_key", "GSK"), Optional.empty());
+        Assertions.assertEquals("example.CustomS3Factory", opts.get(S3FileIOProperties.CLIENT_FACTORY));
+        Assertions.assertNull(opts.get("client.factory"));
+        Assertions.assertEquals(ConfigurationAWSCredentialsProvider2x.class.getName(),
+                opts.get(AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER));
+    }
+
+    @Test
+    public void glueStaticCredentialsPreserveExplicitAwsFactory() {
+        Map<String, String> opts = new HashMap<>();
+        opts.put("client.factory", "example.CustomAwsFactory");
+        appendGlue(opts, props("glue.access_key", "GAK", "glue.secret_key", "GSK"), Optional.empty());
+        Assertions.assertEquals("example.CustomAwsFactory", opts.get("client.factory"));
+        Assertions.assertEquals(ConfigurationAWSCredentialsProvider2x.class.getName(),
+                opts.get(AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER));
+        Assertions.assertFalse(opts.containsKey(S3FileIOProperties.CLIENT_FACTORY));
     }
 
     @Test
     public void glueSessionTokenSurvivesToTheResolvedCredential() {
-        // Drives the REAL iceberg plumbing end to end -- emit -> AwsClientProperties strips the
-        // "client.credentials-provider." prefix -> DynMethods reflects into create(Map) -> we read the token.
-        // Asserting the emission alone (see the test above) cannot catch the two halves drifting apart: the
-        // provider used to read only ak/sk, so a supplied token was dropped here and AWS then rejected the
-        // temporary credentials. MUTATION: dropping the token read in create() -> AwsBasicCredentials -> red.
+        // Resolve through the real Glue client: emitted keys alone cannot detect a provider dropping the token.
         Map<String, String> opts = new HashMap<>();
         appendGlue(opts,
                 props("glue.access_key", "GAK", "glue.secret_key", "GSK", "aws.glue.session-token", "GST",
                         "glue.endpoint", "https://glue.us-east-1.amazonaws.com"),
                 Optional.empty());
 
-        // null ak/sk so iceberg falls back to the named client.credentials-provider (the glue client's path).
-        AwsCredentials resolved = new AwsClientProperties(opts)
-                .credentialsProvider(null, null, null)
-                .resolveCredentials();
+        AwsCredentialsIdentity resolved = resolveGlueCredentials(opts);
 
         Assertions.assertInstanceOf(AwsSessionCredentials.class, resolved,
                 "a supplied glue session token must yield session credentials, not basic ones");
@@ -795,13 +814,20 @@ public class IcebergCatalogFactoryTest {
                         "glue.endpoint", "https://glue.us-east-1.amazonaws.com"),
                 Optional.empty());
 
-        AwsCredentials resolved = new AwsClientProperties(opts)
-                .credentialsProvider(null, null, null)
-                .resolveCredentials();
+        AwsCredentialsIdentity resolved = resolveGlueCredentials(opts);
 
         Assertions.assertInstanceOf(AwsBasicCredentials.class, resolved);
         Assertions.assertEquals("GAK", resolved.accessKeyId());
         Assertions.assertEquals("GSK", resolved.secretAccessKey());
+    }
+
+    private static AwsCredentialsIdentity resolveGlueCredentials(Map<String, String> options) {
+        // These tests call the appender directly, bypassing the base catalog's HTTP transport default.
+        Map<String, String> clientOptions = new HashMap<>(options);
+        clientOptions.put(HttpClientProperties.CLIENT_TYPE, HttpClientProperties.CLIENT_TYPE_URLCONNECTION);
+        try (GlueClient glue = AwsClientFactories.from(clientOptions).glue()) {
+            return glue.serviceClientConfiguration().credentialsProvider().resolveIdentity().join();
+        }
     }
 
     @Test

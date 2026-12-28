@@ -23,12 +23,15 @@
 #include <string>
 
 #include "cctz/time_zone.h"
+#include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_date.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_date_time.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_time.h"
@@ -41,6 +44,7 @@
 #include "exprs/function/function_date_or_datetime_computation.h"
 #include "exprs/function/function_test_util.h"
 #include "exprs/function/simple_function_factory.h"
+#include "testutil/column_helper.h"
 #include "testutil/datetime_ut_util.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "util/timezone_utils.h"
@@ -2041,6 +2045,37 @@ TEST(VTimestampFunctionsTest, hours_sub_v2_test) {
     }
 }
 
+TEST(VTimestampFunctionsTest, minute_interval_overflow) {
+    MockRuntimeState state;
+    FunctionContext context;
+    context._state = &state;
+    using DateTime = DateV2Value<DateTimeV2ValueType>;
+    using Add = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime, AddMinutesImpl<TYPE_DATETIMEV2>>;
+    using Sub = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime,
+                           SubtractMinutesImpl<TYPE_DATETIMEV2>>;
+
+    DateTime input;
+    input.unchecked_set_time(2020, 2, 2, 0, 0, 0, 123456);
+    constexpr Int64 wrapped = (Int64 {1} << 62) + 5;
+    for (Int64 delta : {wrapped, -wrapped, Int64 {307445734561825861},
+                        std::numeric_limits<Int64>::min(), std::numeric_limits<Int64>::max()}) {
+        SCOPED_TRACE(delta);
+        EXPECT_THROW(Add::execute(input, delta, &context), Exception);
+        EXPECT_THROW(Sub::execute(input, delta, &context), Exception);
+    }
+
+    // The largest valid minute offset exceeds INT32_MAX and must preserve the fraction.
+    DateTime first;
+    first.unchecked_set_time(0, 1, 1, 0, 0, 0, 123456);
+    DateTime last;
+    last.unchecked_set_time(9999, 12, 31, 23, 59, 0, 123456);
+    constexpr Int64 minutes = 5259490559LL;
+    EXPECT_EQ(Add::execute(first, minutes, &context), last);
+    EXPECT_EQ(Sub::execute(last, minutes, &context), first);
+    EXPECT_THROW(Add::execute(first, minutes + 1, &context), Exception);
+    EXPECT_THROW(Sub::execute(last, minutes + 1, &context), Exception);
+}
+
 TEST(VTimestampFunctionsTest, minutes_add_v2_test) {
     std::string func_name = "minutes_add";
     {
@@ -2117,6 +2152,45 @@ TEST(VTimestampFunctionsTest, seconds_sub_v2_test) {
     }
 }
 
+TEST(VTimestampFunctionsTest, millisecond_interval_overflow) {
+    MockRuntimeState state;
+    FunctionContext context;
+    context._state = &state;
+    using DateTime = DateV2Value<DateTimeV2ValueType>;
+    using Add = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime,
+                           AddMillisecondsImpl<TYPE_DATETIMEV2>>;
+    using Sub = DateTimeOp<TYPE_DATETIMEV2, TYPE_BIGINT, DateTime,
+                           SubtractMillisecondsImpl<TYPE_DATETIMEV2>>;
+
+    DateTime input;
+    input.unchecked_set_time(2020, 2, 2, 0, 0, 0, 0);
+    constexpr Int64 wrapped = (Int64 {1} << 61) + 1000;
+    for (Int64 delta : {wrapped, -wrapped, std::numeric_limits<Int64>::min(),
+                        std::numeric_limits<Int64>::max()}) {
+        SCOPED_TRACE(delta);
+        EXPECT_THROW(Add::execute(input, delta, &context), Exception);
+        EXPECT_THROW(Sub::execute(input, delta, &context), Exception);
+    }
+
+    DateTime before;
+    before.unchecked_set_time(2020, 2, 29, 23, 59, 59, 123456);
+    DateTime after;
+    after.unchecked_set_time(2020, 3, 1, 0, 0, 0, 123456);
+    EXPECT_EQ(Add::execute(before, 1000, &context), after);
+    EXPECT_EQ(Sub::execute(after, 1000, &context), before);
+
+    // The largest valid offset spans the whole range and must preserve the fraction.
+    DateTime first;
+    first.unchecked_set_time(0, 1, 1, 0, 0, 0, 456);
+    DateTime last;
+    last.unchecked_set_time(9999, 12, 31, 23, 59, 59, 999456);
+    constexpr Int64 milliseconds = 315569433599999LL;
+    EXPECT_EQ(Add::execute(first, milliseconds, &context), last);
+    EXPECT_EQ(Sub::execute(last, milliseconds, &context), first);
+    EXPECT_THROW(Add::execute(first, milliseconds + 1, &context), Exception);
+    EXPECT_THROW(Sub::execute(last, milliseconds + 1, &context), Exception);
+}
+
 TEST(VTimestampFunctionsTest, year_of_week_test) {
     std::string func_name = "year_of_week";
     {
@@ -2147,6 +2221,155 @@ TEST(VTimestampFunctionsTest, months_between_test) {
     };
 
     check_function_all_arg_comb<DataTypeFloat64, true>(func_name, input_types, data_set);
+}
+
+TEST(VTimestampFunctionsTest, months_between_null_payload_test) {
+    auto date_type = std::make_shared<DataTypeDateV2>();
+    auto nullable_date_type = make_nullable(date_type);
+    auto bool_type = std::make_shared<DataTypeBool>();
+    auto nullable_bool_type = make_nullable(bool_type);
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto nullable_double_type = make_nullable(double_type);
+
+    auto make_raw_date = [](uint32_t year, uint32_t month, uint32_t day) {
+        return DateV2Value<DateV2ValueType>((year << 9) | (month << 5) | day);
+    };
+
+    const auto d_2020_01_01 = make_raw_date(2020, 1, 1);
+    const auto d_2020_02_01 = make_raw_date(2020, 2, 1);
+    const auto d_2020_03_15 = make_raw_date(2020, 3, 15);
+    // Masked NULL payloads with 4-bit month in 13..15 would read past S_DAYS_IN_MONTH[13] if
+    // evaluated.
+    const auto d_bad_m13 = make_raw_date(2020, 13, 31);
+    const auto d_bad_m14 = make_raw_date(2020, 14, 31);
+    const auto d_bad_m15 = make_raw_date(2020, 15, 31);
+    ASSERT_EQ(d_bad_m13.month(), 13);
+    ASSERT_EQ(d_bad_m14.month(), 14);
+    ASSERT_EQ(d_bad_m15.month(), 15);
+
+    auto run_months_between = [](Block& block, const DataTypePtr& return_type) {
+        FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
+                "months_between", block.get_columns_with_type_and_name(), return_type);
+        EXPECT_NE(func, nullptr);
+        block.insert({nullptr, return_type, "result"});
+        return func->execute(nullptr, block, {0, 1, 2}, 3, block.rows());
+    };
+
+    // Mixed NULL batch with invalid month bitfields under NULL rows in date1 and date2, plus
+    // nullable round_off.
+    {
+        auto date1_nested = ColumnHelper::create_column<DataTypeDateV2>(
+                {d_2020_02_01, d_bad_m15, d_2020_01_01, d_2020_03_15, d_bad_m13, d_2020_03_15});
+        ColumnPtr date1_col = ColumnNullable::create(
+                date1_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 0, 1, 0}));
+        auto date2_col = ColumnHelper::create_nullable_column<DataTypeDateV2>(
+                {d_2020_01_01, d_2020_01_01, d_bad_m14, d_2020_01_01, d_bad_m13, d_2020_01_01},
+                {0, 0, 1, 0, 1, 0});
+        auto round_off_col = ColumnHelper::create_nullable_column<DataTypeBool>({0, 0, 1, 1, 0, 0},
+                                                                                {0, 0, 0, 1, 0, 0});
+
+        Block block;
+        block.insert({date1_col, nullable_date_type, "d1"});
+        block.insert({date2_col, nullable_date_type, "d2"});
+        block.insert({round_off_col, nullable_bool_type, "round_off"});
+
+        Status st = run_months_between(block, nullable_double_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(3).column);
+        const auto& res_data =
+                assert_cast<const ColumnFloat64&>(res.get_nested_column()).get_data();
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_DOUBLE_EQ(res_data[0], 1.0);
+        // Substituting 1970-01-01 for only the masked date preserves the other operand.
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_DOUBLE_EQ(res_data[1], -600.0);
+        EXPECT_TRUE(res.is_null_at(2));
+        EXPECT_DOUBLE_EQ(res_data[2], 600.0);
+        EXPECT_TRUE(res.is_null_at(3));
+        // The hidden true flag must become false. Whole months would hide rounding.
+        EXPECT_NEAR(res_data[3], 2.0 + 14.0 / 31.0, 1e-12);
+        EXPECT_TRUE(res.is_null_at(4));
+        EXPECT_DOUBLE_EQ(res_data[4], 0.0);
+        EXPECT_FALSE(res.is_null_at(5));
+        EXPECT_NEAR(res_data[5], 2.0 + 14.0 / 31.0, 1e-12);
+        // The shared date column still contains the original invalid month.
+        EXPECT_EQ(assert_cast<const ColumnDateV2&>(*date1_nested).get_data()[1].month(), 15);
+    }
+
+    // All-NULL non-const argument with invalid month payloads must short-circuit to all-NULL.
+    {
+        auto date1_col = ColumnHelper::create_nullable_column<DataTypeDateV2>(
+                {d_bad_m15, d_bad_m14}, {1, 1});
+        ColumnPtr date2_col =
+                ColumnConst::create(ColumnHelper::create_column<DataTypeDateV2>({d_2020_01_01}), 2);
+        ColumnPtr round_off_col =
+                ColumnConst::create(ColumnHelper::create_column<DataTypeBool>({1}), 2);
+
+        Block block;
+        block.insert({date1_col, nullable_date_type, "d1"});
+        block.insert({date2_col, date_type, "d2"});
+        block.insert({round_off_col, bool_type, "round_off"});
+
+        Status st = run_months_between(block, nullable_double_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_TRUE(block.get_by_position(3).column->only_null());
+        EXPECT_EQ(block.get_by_position(3).column->size(), 2);
+    }
+
+    // Empty 0-row batch returns an empty nullable column.
+    {
+        Block block;
+        block.insert({nullable_date_type->create_column(), nullable_date_type, "d1"});
+        block.insert({date_type->create_column(), date_type, "d2"});
+        block.insert({bool_type->create_column(), bool_type, "round_off"});
+
+        Status st = run_months_between(block, nullable_double_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_EQ(block.get_by_position(3).column->size(), 0);
+    }
+
+    // Non-nullable inputs return a non-nullable Float64 column.
+    {
+        Block block;
+        block.insert(
+                {ColumnHelper::create_column<DataTypeDateV2>({d_2020_02_01}), date_type, "d1"});
+        block.insert(
+                {ColumnHelper::create_column<DataTypeDateV2>({d_2020_01_01}), date_type, "d2"});
+        block.insert({ColumnHelper::create_column<DataTypeBool>({0}), bool_type, "round_off"});
+
+        Status st = run_months_between(block, double_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_FALSE(is_column_nullable(*block.get_by_position(3).column));
+        EXPECT_DOUBLE_EQ(
+                assert_cast<const ColumnFloat64&>(*block.get_by_position(3).column).get_data()[0],
+                1.0);
+    }
+
+    // Exercise const/non-const combinations with NULLs for both DATEV2 and TIMESTAMP_NS.
+    {
+        InputTypeSet date_types = {PrimitiveType::TYPE_DATEV2, PrimitiveType::TYPE_DATEV2,
+                                   PrimitiveType::TYPE_BOOLEAN};
+        DataSet date_data = {
+                {{std::string("2020-02-01"), std::string("2020-01-01"), uint8_t(0)}, double(1.0)},
+                {{Null(), std::string("2020-01-01"), uint8_t(0)}, Null()},
+                {{std::string("2020-02-01"), Null(), uint8_t(1)}, Null()},
+                {{std::string("2020-02-01"), std::string("2020-01-01"), Null()}, Null()},
+        };
+        check_function_all_arg_comb<DataTypeFloat64, true>("months_between", date_types, date_data);
+
+        InputTypeSet ts_types = {{PrimitiveType::TYPE_TIMESTAMP_NS},
+                                 {PrimitiveType::TYPE_TIMESTAMP_NS},
+                                 {PrimitiveType::TYPE_BOOLEAN}};
+        DataSet ts_data = {
+                {{std::string("2024-03-31 23:59:59.999999999"),
+                  std::string("2024-02-29 00:00:00.000000001"), uint8_t(1)},
+                 double(1.0)},
+                {{Null(), std::string("2024-02-29 00:00:00.000000001"), uint8_t(1)}, Null()},
+                {{std::string("2024-03-31 23:59:59.999999999"), Null(), uint8_t(0)}, Null()},
+        };
+        check_function_all_arg_comb<DataTypeFloat64, true>("months_between", ts_types, ts_data);
+    }
 }
 
 namespace {

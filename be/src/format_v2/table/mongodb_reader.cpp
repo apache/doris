@@ -817,6 +817,7 @@ Status MongoFileReader::open(std::shared_ptr<FileScanRequest> request) {
     _serdes.clear();
     _eof = false;
     RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     // Request iteration order need not match slot order. Keep binding/SerDe entries aligned with
     // their file-local block positions, including reordered or pruned projections.
     for (const auto& [id, position] : _request->local_positions) {
@@ -869,15 +870,16 @@ Status MongoFileReader::get_block(Block* block, size_t* rows, bool* eof) {
         SCOPED_TIMER(_read_time);
         RETURN_IF_ERROR(_open_stream());
     }
-    Status status = _read_block(block, rows, eof);
+    Status status = _read_rows(block, rows, eof);
     if (!status.ok() || *eof) {
         (void)close();
     }
     return status;
 }
-Status MongoFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
+Status MongoFileReader::_read_rows(Block* block, size_t* rows, bool* eof) {
+    FileBlockProjector projector(_projection_plan, block);
     {
-        auto guard = block->mutate_columns_scoped();
+        auto guard = projector.decode_block()->mutate_columns_scoped();
         auto& columns = guard.mutable_columns();
         std::vector<size_t> sizes(_positions.size());
         size_t bson_bytes = 0;
@@ -946,6 +948,7 @@ Status MongoFileReader::_read_block(Block* block, size_t* rows, bool* eof) {
     if (_rows_read) {
         COUNTER_UPDATE(_rows_read, *rows);
     }
+    projector.project(_decode_time);
     SCOPED_TIMER(_filter_time);
     return apply_materialized_reader_filters(_request.get(), _io_ctx.get(), block, rows);
 }

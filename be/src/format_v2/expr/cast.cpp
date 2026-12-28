@@ -22,12 +22,14 @@
 #include <glog/logging.h>
 
 #include <ostream>
+#include <typeinfo>
 #include <utility>
 
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "exprs/function/cast/cast_base.h"
+#include "exprs/json_member_extract.h"
 #include "exprs/vexpr_context.h"
 
 namespace doris::format {
@@ -58,14 +60,7 @@ Status Cast::prepare(RuntimeState* state, const RowDescriptor& desc, VExprContex
 Status Cast::open(RuntimeState* state, VExprContext* context,
                   FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    for (auto& i : _children) {
-        RETURN_IF_ERROR(i->open(state, context, scope));
-    }
-    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
-        RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
-    }
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 void Cast::close(VExprContext* context, FunctionContext::FunctionStateScope scope) {
@@ -95,7 +90,19 @@ Status Cast::_do_execute(VExprContext* context, const Block* block, const Select
     }
 
     ColumnPtr input_column;
-    RETURN_IF_ERROR(_children[0]->execute_column(context, block, selector, count, input_column));
+    if (!selector && _children[0]->node_type() == TExprNodeType::FUNCTION_CALL &&
+        typeid(*this) == typeid(Cast)) {
+        RETURN_IF_ERROR(try_extract_json_member(*this, context, block, count, input_column));
+        if (input_column && _data_type->get_primitive_type() == TYPE_STRING) {
+            result_column = std::move(input_column);
+            return result_column->column_self_check();
+        }
+    }
+
+    if (!input_column) {
+        RETURN_IF_ERROR(
+                _children[0]->execute_column(context, block, selector, count, input_column));
+    }
     ColumnWithTypeAndName source {input_column, _children[0]->execute_type(block),
                                   _children[0]->expr_name()};
     ColumnWithTypeAndName target {nullptr, _data_type, _expr_name};

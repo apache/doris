@@ -117,7 +117,8 @@ is absent. Evidence on those rows is related routing/contract coverage, not succ
 | --- | --- | --- |
 | V1/V2/V3 and delete representations | `write/test_iceberg_write_v1_void_partition.groovy`, `test_iceberg_equality_delete.groovy`, `test_iceberg_deletion_vector.groovy` | New transaction append preserves historical files in all three versions. Position/Equality/DV ordering and concurrent rewrite/failure combinations remain partial. |
 | Source models and COW/MOR | `write/test_iceberg_write_source_models.groovy`, `write/test_iceberg_write_dml_modes_evolution.groovy` | Final rows alone cannot validate affected-row protocol or per-operation isolation properties. |
-| Parquet, ORC, mixed files | `test_iceberg_mixed_file_formats.groovy`, `test_iceberg_partition_evolution_format_scanner.groovy` | New metadata/delete/history suite crosses V2/V3 with Parquet/ORC; unsupported AVRO native data reads are not a positive-test promise. |
+| Parquet, ORC, Avro | `test_iceberg_partition_evolution_equality_delete.groovy` | Nine data and equality delete format pairs, a composite NULL key and a later matching insert. |
+| V4 reads | `test_iceberg_v4_read.groovy` | HMS and client-planned REST read inherited absolute paths and a relative file with a deletion vector. V4 writes remain unsupported. |
 | Branch versus tag/snapshot schema | `test_iceberg_schema_dual_relation_matrix.groovy`, `test_iceberg_schema_ref_actions_matrix.groovy` | New unit puts branch and tag at the same old snapshot after schema-only evolution; tests explicit snapshot after rollback. |
 | V3 row lineage | `test_iceberg_v3_row_lineage_uniqueness_stability.groovy`, `test_iceberg_v3_row_lineage_schema_evolution.groovy`, `action/test_iceberg_v3_row_lineage_rewrite_data_files.groovy` | New V2-to-V3 schema-only transition and ADD/RENAME reserved-name atomicity checks. Overflow and mixed inherited/physical lineage remain partial. |
 | File metadata and TopN | `test_iceberg_file_metadata_columns.groovy` | New `test_iceberg_file_metadata_delete_history.groovy` checks physical position holes after deletes, partition predicates, historical refs and eager/TopN-setting parity. |
@@ -158,3 +159,32 @@ comparisons, so they do not require handwritten golden results. SQL product exec
 the managed test environment. Offline unit success and Groovy compilation do not imply SQL
 execution, BE unit success, a release compatibility matrix, or full backend coverage.
 Actual commands and results belong in the PR validation section.
+
+## Running the optional read contracts
+
+The P0 matrix needs the Iceberg Docker fixtures. Run the updated fixture service for the V4 suite.
+On master both settings of `enable_file_scanner_v2` select FileScannerV2. Use batch planning,
+file pruning, scan profiles and delete metadata for path coverage.
+
+For `test_iceberg_catalog_read_contract`, set `icebergReadCatalogs` to a comma-separated subset of
+`hms,hadoop,glue,dlf,jdbc,s3tables,rest,hive` or the full list. Set `icebergRead_<backend>` to
+each existing non-REST catalog name and `icebergReadNamespace` to the common database. Use an HMS catalog
+that delegates to Iceberg for `hive`. For REST and native S3 Tables also provide a separate catalog
+with a restricted identity in `icebergDenied_<backend>` and the expected denial substring in
+`icebergDeniedMessage_<backend>`. For REST supply `icebergReadRestProperties` with the endpoint and catalog authentication
+properties only. The suite creates a temporary REST catalog with vending enabled. Use short-lived credentials.
+Provision each `read_contract` in an isolated test namespace with an Iceberg writer as follows.
+
+1. Create a V2 table with INT columns `rid, p, q, r, old_payload` in that order, identity partitions
+   on `p, q, r` and merge-on-read deletes. Append `(1,7,13,99,71)`, `(2,8,NULL,98,82)` and
+   `(3,7,13,99,93)` in one snapshot. Keep rows 1 and 3 in the same file.
+2. Delete row 3 by `rid` with a position delete, retaining the original snapshot.
+3. Rename `old_payload` to `payload` and set `schema.name-mapping.default` to
+   `[{"field-id":2,"names":["q"]},{"field-id":3,"names":["r"]},{"field-id":4,"names":["p"]}]`.
+   Use ID-bearing data files so the cyclic aliases cannot replace current field IDs.
+
+The native S3 Tables JUnit probe requires `DORIS_TEST_S3_TABLES_WAREHOUSE`, `DORIS_TEST_S3_TABLES_REGION`,
+`DORIS_TEST_S3_TABLES_NAMESPACE` and `DORIS_TEST_S3_TABLES_TABLE` with SDK credentials and a nonempty table.
+The separate P2 write suites require `enableNativeS3TablesTest`, `icebergNativeS3TablesCatalogName` and
+`icebergS3TablesNamespace`. Enable `enableIcebergVendedStorageTest` only with dedicated OSS, COS
+and S3 test warehouses. Neither write suite is required by the read-only catalog contract.

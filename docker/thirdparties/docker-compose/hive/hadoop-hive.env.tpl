@@ -40,6 +40,8 @@ CORE_CONF_hadoop_proxyuser_hue_hosts=*
 CORE_CONF_hadoop_proxyuser_hue_groups=*
 
 HDFS_CONF_dfs_webhdfs_enabled=true
+# Keep the block-report threshold, but skip the grace period on this single-DataNode fixture.
+HDFS_CONF_dfs_namenode_safemode_extension=0
 HDFS_CONF_dfs_permissions_enabled=false
 HDFS_CONF_dfs_namenode_datanode_registration_ip___hostname___check=false
 

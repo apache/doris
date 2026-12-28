@@ -207,8 +207,7 @@ class ProfileCompletionStateTest {
         report(execution, "127.0.0.1", true);
         ExecutorService renderer = Executors.newSingleThreadExecutor();
         try {
-            // updateSummary() holds this monitor while it takes ProfileManager's write lock, and
-            // ProfileManager renders under its read lock, so rendering must not need the monitor.
+            // Profile state is guarded by a private lock, independent of the public monitor.
             synchronized (profile) {
                 Future<String> rendered = renderer.submit(profile::getProfileByLevel);
                 Assertions.assertTrue(rendered.get(10, TimeUnit.SECONDS)

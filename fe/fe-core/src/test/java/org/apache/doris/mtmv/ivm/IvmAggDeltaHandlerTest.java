@@ -17,14 +17,23 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
+import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
+import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.And;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -33,16 +42,19 @@ import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -54,15 +66,23 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
@@ -914,6 +934,264 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 "same-named identity keys must map to distinct delta key slots");
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(0).getExprId()));
         Assertions.assertTrue(deltaSides.contains(deltaKeySlots.get(1).getExprId()));
+    }
+
+    @Test
+    void testArrayAggDeltaPacksElementAsNullableStructField() {
+        // Non-key NOT NULL column (nn) becomes nullable=true on incremental stream scan, while key
+        // NOT NULL column (id) stays nullable=false. The packed struct(dml_factor, elem) field of
+        // both targets must be nullable regardless of the input nullability, so the ArrayFilter
+        // above the delta aggregate keeps the same struct type after AdjustNullable.
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, false, null, ""),
+                new Column("nn", Type.INT, false, AggregateType.NONE, false, null, ""));
+        OlapTable table = new OlapTable(50L, "t_arr_nn", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        Partition partition = new Partition(5001L, "p1",
+                new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL),
+                new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        partition.setVisibleVersionAndTime(Partition.PARTITION_INIT_VERSION + 1, 50010L, 50010L);
+        partition.setNextVersion(Partition.PARTITION_INIT_VERSION + 2);
+        table.addPartition(partition);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        enableChangelog(table);
+        table.setQualifiedDbName("test_db");
+        registerTestStreams(table);
+        LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot idKeySlot = scan.getOutput().get(0);
+        Slot nonKeySlot = scan.getOutput().get(1);
+        Assertions.assertFalse(idKeySlot.nullable());
+        Assertions.assertFalse(nonKeySlot.nullable());
+
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idKeySlot),
+                ImmutableList.of(
+                        idKeySlot,
+                        new Alias(new ArrayAgg(nonKeySlot), "arr_non_key"),
+                        new Alias(new ArrayAgg(idKeySlot), "arr_key")),
+                true, Optional.empty(), scan);
+
+        AggRewriteResult result = rewriteAgg(agg);
+        LogicalProject<?> deltaTop = getDeltaTopProject(result);
+
+        List<ArrayFilter> filters = new ArrayList<>();
+        for (NamedExpression proj : deltaTop.getProjects()) {
+            proj.foreach(expr -> {
+                if (expr instanceof ArrayFilter) {
+                    filters.add((ArrayFilter) expr);
+                }
+            });
+        }
+        // Two targets (arr_non_key, arr_key) * two polarity sides (insert, delete) = 4 ArrayFilters.
+        Assertions.assertEquals(4, filters.size());
+        for (ArrayFilter filter : filters) {
+            StructType pairStruct = (StructType) ((ArrayType) filter.getDataType()).getItemType();
+            Assertions.assertFalse(pairStruct.getField("col1").isNullable());
+            Assertions.assertTrue(pairStruct.getField("col2").isNullable(),
+                    "packed element field must be nullable independent of the input nullability");
+            // The filtered pairs argument and the return type must agree on the struct type.
+            Assertions.assertEquals(filter.getDataType(), filter.child(0).getDataType());
+        }
+    }
+
+    private void markMvKeyColumns(MTMV mtmv, String... keyColNames) {
+        Set<String> keySet = new HashSet<>(Arrays.asList(keyColNames));
+        for (Column col : mtmv.getBaseSchema(true)) {
+            if (keySet.contains(col.getName())) {
+                col.setIsKey(true);
+            }
+        }
+    }
+
+    private AggRewriteResult rewriteAggPlanWithMvKeys(Plan plan, List<Slot> identityKeys, String... mvKeyCols) {
+        return rewriteAggPlanWithMvKeys(newConnectContext(), plan, identityKeys, mvKeyCols);
+    }
+
+    private AggRewriteResult rewriteAggPlanWithMvKeys(ConnectContext connectContext, Plan plan,
+            List<Slot> identityKeys, String... mvKeyCols) {
+        JobContext jobContext = newJobContextForRoot(plan, connectContext);
+        Plan normalizedPlan = new IvmNormalizeUniqKeysMTMV().normalize(plan, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedPlan);
+        PlanBundle bundle = new PlanBundle(connectContext, normalizedPlan, rewriteResult);
+        if (identityKeys != null) {
+            bundle.rewriteResult.setIdentityKeySlots(identityKeys);
+        }
+        MTMV mtmv = buildMtmvFromPlan(bundle.normalizedPlan.getOutput());
+        markMvKeyColumns(mtmv, mvKeyCols);
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        mtmv.getIvmInfo().advanceSequencePrefix();
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                bundle.normalizedPlan, bundle.rewriteResult,
+                IvmRewriteContext.incremental(mtmv), bundle.connectContext);
+        Assertions.assertNotNull(rewritten);
+        InsertIntoTableCommand command = new IvmIncrRefreshManager()
+                .buildInsertCommand((LogicalPlan) rewritten, mtmv);
+        UnboundTableSink<?> sink = getSink(command);
+        return new AggRewriteResult(bundle, mtmv, sink, (LogicalProject<?>) sink.child());
+    }
+
+    @Test
+    void testApplyJoinAddsVisibleMvKeyConjunctsWithoutFullKeys() {
+        LogicalOlapScan scan = buildScan();
+        LogicalAggregate<LogicalOlapScan> agg = buildGroupedAgg(scan);
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, null, "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(2, join.getHashJoinConjuncts().size(),
+                "expected visible MV key conjunct plus row_id conjunct, got: " + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().stream()
+                .anyMatch(c -> c instanceof EqualTo
+                        && c.toSql().contains("id")
+                        && !c.toSql().contains(Column.IVM_ROW_ID_COL)),
+                "non-nullable visible MV key should use EqualTo to allow runtime-filter pushdown: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().stream()
+                .anyMatch(c -> c instanceof NullSafeEqual && c.toSql().contains(Column.IVM_ROW_ID_COL)));
+    }
+
+    @Test
+    void testApplyJoinDeduplicatesVisibleMvKeyWithFullKeys() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        LogicalAggregate<LogicalOlapScan> agg = buildGroupedAgg(scan);
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(agg, ImmutableList.of(idSlot), "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(2, join.getHashJoinConjuncts().size(),
+                "visible MV key already covered by identityKeys must not duplicate conjuncts: "
+                        + join.getHashJoinConjuncts());
+    }
+
+    @Test
+    void testApplyJoinMapsAliasedSameNamedGroupKeysBySlotIdentity() {
+        LogicalOlapScan leftScan = buildScanForTable(1L, "l");
+        LogicalOlapScan rightScan = buildScanForTable(2L, "r");
+        Slot leftId = leftScan.getOutput().get(0);
+        Slot leftName = leftScan.getOutput().get(1);
+        Slot rightId = rightScan.getOutput().get(0);
+        Slot rightName = rightScan.getOutput().get(1);
+        // Join on name rather than id so left_id and right_id can hold distinct values.
+        LogicalJoin<LogicalOlapScan, LogicalOlapScan> joinInput = new LogicalJoin<>(
+                JoinType.INNER_JOIN, ImmutableList.of(new EqualTo(leftName, rightName)),
+                leftScan, rightScan, JoinReorderContext.EMPTY);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(leftId, rightId),
+                ImmutableList.of(leftId, rightId, countAlias),
+                true, Optional.empty(), joinInput);
+        LogicalProject<LogicalAggregate<LogicalJoin<LogicalOlapScan, LogicalOlapScan>>> topProject =
+                new LogicalProject<>(ImmutableList.of(
+                        new Alias(leftId, "left_id"),
+                        new Alias(rightId, "right_id"),
+                        countAlias.toSlot()), agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, "left_id", "right_id");
+        LogicalJoin<?, ?> join = getJoin(result);
+        LogicalProject<?> deltaTop = getDeltaTopProject(result);
+        Slot deltaLeftId = deltaTop.getOutput().get(1);
+        Slot deltaRightId = deltaTop.getOutput().get(2);
+
+        Map<String, ExprId> mvToDeltaKey = new HashMap<>();
+        for (Expression conjunct : join.getHashJoinConjuncts()) {
+            if (conjunct.toSql().contains(Column.IVM_ROW_ID_COL)) {
+                continue;
+            }
+            Assertions.assertTrue(conjunct instanceof EqualTo || conjunct instanceof NullSafeEqual,
+                    "unexpected apply join conjunct: " + conjunct);
+            Slot leftSlot = (Slot) conjunct.child(0);
+            Slot rightSlot = (Slot) conjunct.child(1);
+            mvToDeltaKey.put(leftSlot.getName(), rightSlot.getExprId());
+        }
+        Assertions.assertEquals(2, mvToDeltaKey.size(),
+                "expected aliased visible MV keys to produce distinct conjuncts: " + mvToDeltaKey);
+        Assertions.assertEquals(deltaLeftId.getExprId(), mvToDeltaKey.get("left_id"));
+        Assertions.assertEquals(deltaRightId.getExprId(), mvToDeltaKey.get("right_id"));
+    }
+
+    @Test
+    void testApplyJoinSkipsTransformedGroupKeyExpression() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, countAlias),
+                true, Optional.empty(), scan);
+        // Project transforms id -> id + 1 while keeping column name "id".
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> topProject = new LogicalProject<>(
+                ImmutableList.of(
+                        new Alias(new Add(idSlot, new IntegerLiteral(1)), "id"),
+                        countAlias.toSlot()),
+                agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, "id");
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(1, join.getHashJoinConjuncts().size(),
+                "transformed MV key must not be joined against raw delta group key: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testApplyJoinDoesNotConflateUnicodeCaseFoldedColumnNames() {
+        LogicalOlapScan scan = buildScan();
+        Slot idSlot = scan.getOutput().get(0);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idSlot),
+                ImmutableList.of(idSlot, countAlias),
+                true, Optional.empty(), scan);
+        // U+0069 U+0307 (2 chars) and U+0130 (1 char) both map to the same string under
+        // toLowerCase(Locale.ROOT), but are distinct column names under equalsIgnoreCase().
+        // The transformed key must not pick up the direct alias of the other Unicode name.
+        String dottedLowerI = new String(new char[] {'i', 0x0307});
+        String dottedUpperI = String.valueOf((char) 0x0130);
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> topProject = new LogicalProject<>(
+                ImmutableList.of(
+                        new Alias(new Add(idSlot, new IntegerLiteral(1)), dottedLowerI),
+                        new Alias(idSlot, dottedUpperI),
+                        countAlias.toSlot()),
+                agg);
+
+        AggRewriteResult result = rewriteAggPlanWithMvKeys(topProject, null, dottedLowerI);
+        LogicalJoin<?, ?> join = getJoin(result);
+
+        Assertions.assertEquals(1, join.getHashJoinConjuncts().size(),
+                "transformed key must not match distinct Unicode column under toLowerCase: "
+                        + join.getHashJoinConjuncts());
+        Assertions.assertTrue(join.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testApplyJoinSkipsVarcharKeyWhenInsertStrictDisabled() {
+        LogicalOlapScan scan = buildScan();
+        Slot nameSlot = scan.getOutput().get(1);
+        Alias vcAlias = new Alias(new Cast(nameSlot, VarcharType.createVarcharType(16)), "vc");
+        LogicalProject<LogicalOlapScan> inputProject = new LogicalProject<>(ImmutableList.of(vcAlias), scan);
+        Slot vcSlot = vcAlias.toSlot();
+        Assertions.assertTrue(vcSlot.getDataType().isVarcharType());
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalProject<LogicalOlapScan>> agg = new LogicalAggregate<>(
+                ImmutableList.of(vcSlot),
+                ImmutableList.of(vcSlot, countAlias),
+                true, Optional.empty(), inputProject);
+
+        ConnectContext strictCtx = newConnectContext();
+        strictCtx.getSessionVariable().setEnableInsertStrict(true);
+        LogicalJoin<?, ?> strictJoin = getJoin(rewriteAggPlanWithMvKeys(strictCtx, agg, null, "vc"));
+        Assertions.assertEquals(2, strictJoin.getHashJoinConjuncts().size(),
+                "strict mode should keep VARCHAR visible MV key conjunct: " + strictJoin.getHashJoinConjuncts());
+
+        ConnectContext nonStrictCtx = newConnectContext();
+        nonStrictCtx.getSessionVariable().setEnableInsertStrict(false);
+        LogicalJoin<?, ?> nonStrictJoin = getJoin(rewriteAggPlanWithMvKeys(nonStrictCtx, agg, null, "vc"));
+        Assertions.assertEquals(1, nonStrictJoin.getHashJoinConjuncts().size(),
+                "non-strict mode must skip VARCHAR visible MV key conjunct: " + nonStrictJoin.getHashJoinConjuncts());
+        Assertions.assertTrue(nonStrictJoin.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
     }
 
     private static final class AggRewriteResult {

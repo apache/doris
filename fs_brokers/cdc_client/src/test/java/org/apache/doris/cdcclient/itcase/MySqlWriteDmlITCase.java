@@ -107,19 +107,24 @@ class MySqlWriteDmlITCase {
             // snapshot first (establishes the high-watermark to resume binlog from)
             List<SnapshotSplit> splits = harness.fetchAllSnapshotSplits("t_user");
             harness.writeSnapshot(splits);
+            assertThat(mock.schemaRequestCount()).isZero();
+            harness.enterBinlog(splits);
 
-            // three DML ops after the snapshot
+            // Both updates use the same cached target key.
             try (Connection conn = rootConnection(database);
                     Statement st = conn.createStatement()) {
                 st.execute("INSERT INTO t_user VALUES (4, 'dave')");
                 st.execute("UPDATE t_user SET name = 'alice2' WHERE id = 1");
+                st.execute("UPDATE t_user SET name = 'carol2' WHERE id = 3");
                 st.execute("DELETE FROM t_user WHERE id = 2");
             }
 
-            List<String> binlog = harness.writeBinlogUntil(splits, 3, Duration.ofSeconds(60));
+            List<String> binlog = harness.continueBinlog(4, Duration.ofSeconds(60));
+            assertThat(binlog).hasSize(4);
+            assertThat(mock.schemaRequestCount()).isEqualTo(1);
 
             Map<Integer, JsonNode> byId = indexById(binlog);
-            assertThat(byId).containsKeys(1, 2, 4);
+            assertThat(byId).containsKeys(1, 2, 3, 4);
             // insert
             assertThat(byId.get(4).get("name").asText()).isEqualTo("dave");
             assertThat(byId.get(4).get(Constants.DORIS_DELETE_SIGN).asInt()).isZero();
@@ -128,6 +133,23 @@ class MySqlWriteDmlITCase {
             assertThat(byId.get(1).get(Constants.DORIS_DELETE_SIGN).asInt()).isZero();
             // delete carries the delete sign
             assertThat(byId.get(2).get(Constants.DORIS_DELETE_SIGN).asInt()).isEqualTo(1);
+
+            // After a reader rebuild, name is part of the Doris key but not the MySQL key.
+            mock.setSchemaKeys("id", "name");
+            harness.rebuildReaderOnNextWrite();
+            try (Connection conn = rootConnection(database);
+                    Statement st = conn.createStatement()) {
+                st.execute("UPDATE t_user SET name = 'alice3' WHERE id = 1");
+            }
+            List<String> moved = harness.continueBinlog(2, Duration.ofSeconds(60));
+            assertThat(mock.schemaRequestCount()).isEqualTo(2);
+            assertThat(moved).hasSize(2);
+            JsonNode before = MAPPER.readTree(moved.get(0));
+            JsonNode after = MAPPER.readTree(moved.get(1));
+            assertThat(before.get("name").asText()).isEqualTo("alice2");
+            assertThat(before.get(Constants.DORIS_DELETE_SIGN).asInt()).isEqualTo(1);
+            assertThat(after.get("name").asText()).isEqualTo("alice3");
+            assertThat(after.get(Constants.DORIS_DELETE_SIGN).asInt()).isZero();
         }
     }
 

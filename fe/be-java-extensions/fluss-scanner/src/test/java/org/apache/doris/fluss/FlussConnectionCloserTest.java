@@ -35,6 +35,21 @@ public class FlussConnectionCloserTest {
     private static final long PATIENCE_SECONDS = 60;
 
     @Test
+    public void adminFailureStillReleasesTheConnection() throws Exception {
+        CountDownLatch closed = new CountDownLatch(1);
+        AtomicReference<String> order = new AtomicReference<>("");
+        FlussConnectionCloser.close(new StubConnection(() -> {
+            order.updateAndGet(value -> value + "connection");
+            closed.countDown();
+        }, () -> {
+            order.set("admin,");
+            throw new IllegalStateException("admin close failed");
+        }));
+        Assertions.assertTrue(closed.await(PATIENCE_SECONDS, TimeUnit.SECONDS));
+        Assertions.assertEquals("admin,connection", order.get());
+    }
+
+    @Test
     public void theCallerDoesNotWaitForItsConnectionToClose() throws Exception {
         Thread caller = Thread.currentThread();
         CountDownLatch mayFinish = new CountDownLatch(1);

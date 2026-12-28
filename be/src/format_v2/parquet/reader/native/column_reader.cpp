@@ -41,6 +41,7 @@
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "exprs/vexpr.h"
 #include "format_v2/parquet/native_schema_desc.h"
+#include "format_v2/parquet/parquet_file_context.h"
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
 #include "format_v2/parquet/reader/native/level_decoder.h"
 #include "io/fs/tracing_file_reader.h"
@@ -60,6 +61,16 @@ ParquetTimeUnit parquet_time_unit(const tparquet::TimeUnit& unit) {
         return ParquetTimeUnit::NANOS;
     }
     return ParquetTimeUnit::UNKNOWN;
+}
+
+bool is_identity_numeric(const ParquetDecodeContext& context, PrimitiveType target) {
+    if (context.logical_type != ParquetLogicalType::NONE || context.dictionary_index_only) {
+        return false;
+    }
+    return (target == TYPE_INT && context.physical_type == ParquetPhysicalType::INT32) ||
+           (target == TYPE_BIGINT && context.physical_type == ParquetPhysicalType::INT64) ||
+           (target == TYPE_FLOAT && context.physical_type == ParquetPhysicalType::FLOAT) ||
+           (target == TYPE_DOUBLE && context.physical_type == ParquetPhysicalType::DOUBLE);
 }
 
 template <typename T>
@@ -82,6 +93,11 @@ bool release_filter_if_oversized(IColumn::Filter* values, size_t max_retained_by
 }
 
 size_t retained_set_bytes(const std::unordered_set<size_t>& values) {
+    // libstdc++ reports one inline bucket for a never-allocated set. Counting it can make an
+    // otherwise in-budget live decompression buffer look oversized.
+    if (values.empty() && values.bucket_count() <= 1) {
+        return 0;
+    }
     return values.bucket_count() * sizeof(void*) + values.size() * sizeof(size_t);
 }
 
@@ -482,27 +498,31 @@ void mark_local_timestamp_defaults_for_test(const NativeFieldSchema& field,
 }
 #endif
 
-static void fill_struct_null_map(NativeFieldSchema* field, NullMap& null_map,
-                                 const std::vector<level_t>& rep_levels,
-                                 const std::vector<level_t>& def_levels) {
-    size_t num_levels = def_levels.size();
-    DCHECK_EQ(num_levels, rep_levels.size());
-    size_t origin_size = null_map.size();
-    null_map.resize(origin_size + num_levels);
-    size_t pos = origin_size;
-    for (size_t i = 0; i < num_levels; ++i) {
-        // skip the levels affect its ancestor or its descendants
+// Count elements at the STRUCT boundary, which can differ from the number of top-level
+// rows. Required structs need the same count but have no null map to append to.
+static size_t append_struct_presence(const NativeFieldSchema* field, NullMap* nulls,
+                                     const std::vector<level_t>& rep_levels,
+                                     const std::vector<level_t>& def_levels) {
+    DORIS_CHECK_EQ(rep_levels.size(), def_levels.size());
+    const size_t before = nulls == nullptr ? 0 : nulls->size();
+    if (nulls != nullptr) {
+        nulls->resize(before + def_levels.size());
+    }
+    size_t count = 0;
+    for (size_t i = 0; i < def_levels.size(); ++i) {
         if (def_levels[i] < field->repeated_parent_def_level ||
             rep_levels[i] > field->repetition_level) {
             continue;
         }
-        if (def_levels[i] >= field->definition_level) {
-            null_map[pos++] = 0;
-        } else {
-            null_map[pos++] = 1;
+        if (nulls != nullptr) {
+            (*nulls)[before + count] = def_levels[i] < field->definition_level;
         }
+        ++count;
     }
-    null_map.resize(pos);
+    if (nulls != nullptr) {
+        nulls->resize(before + count);
+    }
+    return count;
 }
 
 static Status fill_array_offset(NativeFieldSchema* field, ColumnArray::Offsets64& offsets_data,
@@ -770,6 +790,12 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::init(
         // turn off prefetch data when using MergeRangeFileReader
         prefetch_buffer_size = 0;
     }
+    if (auto* budget = options.local_read_ahead) {
+        // Multiple readers can visit one leaf, so charge every actual stream against the budget.
+        prefetch_buffer_size =
+                std::min({prefetch_buffer_size, budget->max_per_column, budget->remaining});
+        budget->remaining -= prefetch_buffer_size;
+    }
     _stream_reader = std::make_unique<io::BufferedFileStreamReader>(file, chunk_start, chunk_len,
                                                                     prefetch_buffer_size);
     ParquetPageReadContext ctx(options.enable_page_cache, options.page_cache_file_key,
@@ -876,7 +902,12 @@ void ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::release_batch_scratch(
         _serde->release_parquet_raw_predicate_scratch(0);
     }
     if (aggregate_over_budget() && _chunk_reader != nullptr) {
-        _chunk_reader->release_decoder_scratch(0);
+        // Smaller scratch buffers can put this reader back under budget. Recheck before
+        // scheduling the live decompression allocation for release at the next page boundary.
+        _chunk_reader->release_decoder_scratch(0, false);
+        if (aggregate_over_budget()) {
+            _chunk_reader->release_decompression_scratch(0);
+        }
     }
     if (release_selection) {
         _select_vector = ColumnSelectVector();
@@ -995,12 +1026,29 @@ Status ScalarColumnReader<IN_COLLECTION, OFFSET_INDEX>::_read_values(size_t num_
     NullMap* map_data_column = nullptr;
     doris_column = IColumn::mutate(std::move(doris_column));
     if (is_column_nullable(*doris_column)) {
-        SCOPED_RAW_TIMER(&_decode_null_map_time);
         auto mutable_column = doris_column->assert_mutable();
         auto* nullable_column = assert_cast<ColumnNullable*>(mutable_column.get());
 
         data_column = nullable_column->get_nested_column_ptr();
         map_data_column = &(nullable_column->get_null_map_data());
+        if (!IN_COLLECTION && !filter_map.has_filter() && !data_column->is_column_dictionary() &&
+            num_values >= 128 && _chunk_reader->max_rep_level() == 0 &&
+            _chunk_reader->max_def_level() == 1 && _field_schema->definition_level == 1 &&
+            is_identity_numeric(_decode_context, type->get_primitive_type())) {
+            const size_t offset = map_data_column->size();
+            map_data_column->resize(offset + num_values);
+            auto* nulls = map_data_column->data() + offset;
+            {
+                SCOPED_RAW_TIMER(&_decode_null_map_time);
+                RETURN_IF_ERROR(_chunk_reader->def_level_decoder().read_flat_nulls(
+                        nulls, num_values, &num_nulls));
+            }
+            _filter_map_index += num_values;
+            return _chunk_reader->materialize_flat_numeric(*data_column, *_serde, _decode_context,
+                                                           _materialization_state, nulls,
+                                                           num_values, num_nulls);
+        }
+        SCOPED_RAW_TIMER(&_decode_null_map_time);
         if (_chunk_reader->max_def_level() > 0) {
             LevelDecoder& def_decoder = _chunk_reader->def_level_decoder();
             size_t has_read = 0;
@@ -2068,6 +2116,13 @@ Status StructColumnReader::read_column_data(ColumnPtr& doris_column, const DataT
         }
         data_column = doris_column->assert_mutable();
     }
+    if (type->get_primitive_type() == TYPE_BOOLEAN) {
+        // Only level entries at this STRUCT boundary produce rows, including inside collections.
+        RETURN_IF_ERROR(read_column_levels(filter_map, batch_size, read_rows, eof));
+        data_column->insert_many_defaults(append_struct_presence(_field_schema, null_map_ptr,
+                                                                 get_rep_level(), get_def_level()));
+        return Status::OK();
+    }
     if (type->get_primitive_type() != PrimitiveType::TYPE_STRUCT) {
         return Status::Corruption(
                 "Wrong data type for column '{}', expected Struct type, actual type id {}.",
@@ -2186,66 +2241,19 @@ Status StructColumnReader::read_column_data(ColumnPtr& doris_column, const DataT
         }
     }
 
-    int64_t missing_column_sz = -1;
-
+    size_t missing_column_sz = 0;
     if (not_missing_column_id == -1) {
-        // All queried columns are missing in the file (e.g., all added after schema change)
-        // We need to pick a column from _field_schema children that exists in the file for RL/DL reference
-        std::string reference_file_column_name;
-        std::unique_ptr<ColumnReader>* reference_reader = nullptr;
-
-        for (const auto& child : _field_schema->children) {
-            auto it = _child_readers.find(child.name);
-            if (it != _child_readers.end()) {
-                // Skip SkipReadingReader as they don't have valid RL/DL
-                bool is_skip_reader = dynamic_cast<SkipReadingReader*>(it->second.get()) != nullptr;
-                if (!is_skip_reader) {
-                    reference_file_column_name = child.name;
-                    reference_reader = &(it->second);
-                    break;
-                }
-            }
-        }
-
-        if (reference_reader != nullptr) {
-            size_t field_rows = 0;
-            bool field_eof = false;
-            RETURN_IF_ERROR(
-                    (*reference_reader)
-                            ->read_column_levels(filter_map, batch_size, &field_rows, &field_eof));
-
-            *read_rows = field_rows;
-            *eof = field_eof;
-            _read_column_names.emplace_back(reference_file_column_name);
-            missing_column_sz = 0;
-            const auto& rep_levels = (*reference_reader)->get_rep_level();
-            const auto& def_levels = (*reference_reader)->get_def_level();
-            DORIS_CHECK_EQ(rep_levels.size(), def_levels.size());
-            for (size_t level_index = 0; level_index < def_levels.size(); ++level_index) {
-                if (def_levels[level_index] >= _field_schema->repeated_parent_def_level &&
-                    rep_levels[level_index] <= _field_schema->repetition_level) {
-                    ++missing_column_sz;
-                }
-            }
-        } else {
-            return Status::Corruption(
-                    "Cannot read struct '{}': all queried columns are missing and no reference "
-                    "column found in file",
-                    _field_schema->name);
-        }
-    }
-
-    //  This missing_column_sz is not *read_rows. Because read_rows returns the number of rows.
-    //  For example: suppose we have a column array<struct<a:int,b:string>>,
-    //  where b is a newly added column, that is, a missing column.
-    //  There are two rows of data in this column,
-    //      [{1,null},{2,null},{3,null}]
-    //      [{4,null},{5,null}]
-    //  When you first read subcolumn a, you read 5 data items and the value of *read_rows is 2.
-    //  You should insert 5 records into subcolumn b instead of 2.
-    if (missing_column_sz == -1) {
+        // Schema evolution can leave only synthetic children. Use the same physical
+        // reference as a NULL_ONLY projection to preserve both presence and element count.
+        RETURN_IF_ERROR(read_column_levels(filter_map, batch_size, read_rows, eof));
+        missing_column_sz = append_struct_presence(_field_schema, null_map_ptr, get_rep_level(),
+                                                   get_def_level());
+    } else {
         missing_column_sz = doris_struct.get_column(not_missing_column_id).size() -
                             not_missing_orig_column_size;
+        if (null_map_ptr != nullptr) {
+            append_struct_presence(_field_schema, null_map_ptr, get_rep_level(), get_def_level());
+        }
     }
 
     // Fill SkipReadingReader columns with the correct amount of data based on reference column
@@ -2274,10 +2282,6 @@ Status StructColumnReader::read_column_data(ColumnPtr& doris_column, const DataT
         nullable_column->insert_many_defaults(missing_column_sz);
     }
 
-    if (null_map_ptr != nullptr) {
-        fill_struct_null_map(_field_schema, *null_map_ptr, this->get_rep_level(),
-                             this->get_def_level());
-    }
 #ifndef NDEBUG
     doris_column->sanity_check();
 #endif

@@ -136,15 +136,12 @@ public:
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
 
-    // Expose shared pruning state through the native execution model.
-    bool current_split_pruned() const override;
     // Report shared COUNT, a retained planning aggregate, or successfully materialized COUNT/MINMAX.
     bool current_split_uses_aggregate_pushdown() const override;
 
     // Refine a prepared source using physical reader capabilities. A planning reader is closed
     // on failure; when refinement is unavailable, the original split remains readable.
-    Status build_physical_splits(const FileScanSplit& source_split,
-                                 std::vector<FileScanSplit>* splits, bool* was_split) override;
+    Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) override;
 
     // Close any partially opened physical reader and discard the active task and incomplete
     // cache state, so a subsequent prepare_split() cannot reuse the failed split.
@@ -215,6 +212,7 @@ protected:
     // Localize projection/predicates and output bindings, apply safe constant pruning, then
     // customize and reconcile the request before validating/opening localized filters.
     Status _build_file_scan_request(FileScanRequest* request);
+    static bool contains_empty_struct(const DataTypePtr& type);
     // Build file-local block positions and projected types from the completed request.
     // The physical layout remains fixed while compatible late predicates are refreshed.
     Status _prepare_file_block(const FileScanRequest& request);
@@ -236,8 +234,6 @@ protected:
     // Publish only complete EOF results, coordinating physical children when needed.
     // Abort/stop discards partial misses so another split cannot skip unexamined rows.
     void _finalize_reader_condition_cache();
-    // Request a shared digest only for physical readers that consume adaptive predicate keys.
-    std::optional<uint64_t> _current_predicate_snapshot_digest() const;
     // Return the file-local predicate digest only when its row bitmap is cacheable. Table formats
     // must reject unstable physical bindings (such as Iceberg positional ID fallback), even when
     // the scanner and localized expression digests stay unchanged.
@@ -312,9 +308,6 @@ protected:
 
     static ColumnPtr _take_and_detach_block_column(Block* block, int position);
 
-    static Status _align_column_nullability(ColumnPtr* column, const DataTypePtr& table_type,
-                                            const NullMap* nullable_parent_null_map = nullptr);
-
     static Status _execute_default_expr_without_root_type_check(
             const VExprContextSPtr& default_expr, const Block* block,
             ColumnWithTypeAndName* result_data);
@@ -381,99 +374,6 @@ protected:
         return column.get();
     }
 
-    static bool _requires_parent_null_map_for_alignment(const ColumnPtr& column,
-                                                        const DataTypePtr& table_type);
-
-    static bool _requires_parent_null_map_for_alignment_at(const ColumnPtr& column,
-                                                           const DataTypePtr& table_type,
-                                                           const size_t row);
-
-    static bool _requires_collection_parent_null_map(const NullMap* parent_null_map,
-                                                     const ColumnPtr& column,
-                                                     const DataTypePtr& table_type);
-
-    template <typename Offsets>
-    static bool _parent_null_map_hides_collection_entries(const NullMap* container_null_map,
-                                                          const NullMap* ancestor_null_map,
-                                                          const size_t rows,
-                                                          const Offsets& offsets) {
-        if (container_null_map == nullptr && ancestor_null_map == nullptr) {
-            return false;
-        }
-        DORIS_CHECK(container_null_map == nullptr || container_null_map->size() == rows);
-        DORIS_CHECK(ancestor_null_map == nullptr || ancestor_null_map->size() == rows);
-        DORIS_CHECK(offsets.size() == rows);
-        size_t begin = 0;
-        for (size_t row = 0; row < rows; ++row) {
-            const size_t end = offsets[row];
-            const bool hidden = (container_null_map != nullptr && (*container_null_map)[row]) ||
-                                (ancestor_null_map != nullptr && (*ancestor_null_map)[row]);
-            // A hidden collection row protects descendants only when its offset span is nonempty.
-            if (hidden && end > begin) {
-                return true;
-            }
-            begin = end;
-        }
-        return false;
-    }
-
-    template <typename Offsets>
-    static bool _requires_collection_parent_null_map(const NullMap* parent_null_map,
-                                                     const ColumnPtr& column,
-                                                     const DataTypePtr& table_type,
-                                                     const size_t rows, const Offsets& offsets) {
-        if (parent_null_map == nullptr) {
-            return false;
-        }
-        DORIS_CHECK(parent_null_map->size() == rows);
-        DORIS_CHECK(offsets.size() == rows);
-        DORIS_CHECK(offsets.empty() || offsets.back() == column->size());
-        size_t begin = 0;
-        for (size_t row = 0; row < rows; ++row) {
-            const size_t end = offsets[row];
-            if ((*parent_null_map)[row]) {
-                // Only ancestor-hidden entries can consume this projection. Restricting the probe
-                // to their spans avoids scanning visible payload covered by nearer nullable masks.
-                for (size_t child_row = begin; child_row < end; ++child_row) {
-                    if (_requires_parent_null_map_for_alignment_at(column, table_type, child_row)) {
-                        return true;
-                    }
-                }
-            }
-            begin = end;
-        }
-        return false;
-    }
-
-    template <typename Offsets>
-    static const NullMap* _project_collection_parent_null_map_for_hidden_entries(
-            const NullMap* container_null_map, const NullMap* ancestor_null_map, const size_t rows,
-            const Offsets& offsets, const size_t child_rows, NullMap* const projected_null_map) {
-        if (!_parent_null_map_hides_collection_entries(container_null_map, ancestor_null_map, rows,
-                                                       offsets)) {
-            // Nullable collection wrappers expose a null-map even when every row is present; avoid
-            // allocating entry-coordinate scratch unless a hidden row owns physical entries.
-            return nullptr;
-        }
-        projected_null_map->resize(child_rows);
-        std::ranges::fill(*projected_null_map, 0);
-        size_t begin = 0;
-        for (size_t row = 0; row < rows; ++row) {
-            const size_t end = offsets[row];
-            const bool hidden = (container_null_map != nullptr && (*container_null_map)[row]) ||
-                                (ancestor_null_map != nullptr && (*ancestor_null_map)[row]);
-            if (hidden) {
-                // Collection masks use row coordinates; descendants need the same invariant
-                // projected through offsets so hidden physical payload cannot fail validation.
-                std::fill(projected_null_map->begin() + begin, projected_null_map->begin() + end,
-                          1);
-            }
-            begin = end;
-        }
-        DORIS_CHECK(begin == child_rows);
-        return projected_null_map;
-    }
-
     Status _materialize_struct_mapping_column(const ColumnMapping& mapping,
                                               const ColumnPtr& file_column, const size_t rows,
                                               ColumnPtr* column,
@@ -535,6 +435,7 @@ protected:
     // Latest immutable request queued to the physical reader. The file-block layout remains fixed
     // for the split even while predicates are refreshed at a reader-defined granule boundary.
     std::shared_ptr<FileScanRequest> _file_scan_request;
+    bool _count_star_projection = false;
     std::unique_ptr<ScanTask> _current_task;
     std::optional<TFileEncryptionInfo> _current_file_encryption;
     ShardedKVCache* _encrypted_file_cache = nullptr;

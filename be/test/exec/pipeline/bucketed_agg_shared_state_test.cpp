@@ -20,7 +20,7 @@
 #include <thread>
 
 #include "exec/common/agg_utils.h"
-#include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 
 namespace doris {
 

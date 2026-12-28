@@ -67,6 +67,25 @@ past a gate is never to bypass it, but one of:
   `concurrentqueue.h`/`<ranges>`) to the headers listed in `ANGLE_BANS`:
   their bodies were deliberately moved out of line, and `<ranges>` in a src
   header additionally breaks the `-fno-access-control` UT build on libc++.
+- **Keep integer types consistent across Linux and macOS.** PR CI builds BE
+  only on Linux, but BE is also built on macOS (libc++), where `int64_t` is
+  `long long` instead of `long` and `uint64_t` is `unsigned long long`
+  instead of `unsigned long`; `size_t` is `unsigned long` on both. So
+  `size_t` and `uint64_t`, or `int64_t` and `long`, are one type on Linux
+  and two on macOS, and code that mixes them compiles on Linux but fails,
+  or silently selects other code, on macOS. Use the fixed-width types, not
+  `long` or `long long` (convert at the boundary of an API that uses them),
+  and give an expression that mixes such a pair one explicit type:
+  - `std::max` and `std::min` deduce one type from both arguments: cast
+    first, or name the type (`std::max<uint64_t>(a, b)`). Do not let `auto`
+    take the type of a mixed sum: with `int64_t count`,
+    `auto size = values.size() + count;` is `unsigned long long` on macOS,
+    so `std::max(size, values.capacity())` fails there; write
+    `const size_t size = values.size() + static_cast<size_t>(count);`.
+  - A call with `long` to overloads for `int32_t` and `int64_t` is
+    ambiguous on macOS, and a specialization for `int64_t` does not match
+    `long` there, so the primary template is used instead.
+  - Print 64-bit integers with fmt or `PRId64`/`PRIu64`, not `%ld`/`%lu`.
 
 ## Review checkpoints (AI review and self-review)
 
@@ -87,6 +106,10 @@ past a gate is never to bypass it, but one of:
       skip entry present?
 - [ ] `git grep` for a deleted/renamed header in skip lists and gate tables:
       stale entries fail configure loudly — fix them in the same PR.
+- [ ] Integer types mixed in `std::max`/`std::min`, `auto`, overload calls,
+      specializations, or printf formats (`size_t` with `uint64_t` or
+      `int64_t`, `long` with `int64_t`): does it compile, and select the same
+      code, on macOS (`int64_t` is `long long`) as on Linux?
 
 ## Preserve the glibc 2.17 runtime baseline
 

@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
+import org.apache.doris.load.StreamLoadHandler;
 import org.apache.doris.nereids.load.NereidsStreamLoadPlanner;
 import org.apache.doris.nereids.load.NereidsStreamLoadTask;
 import org.apache.doris.proto.InternalService;
@@ -73,14 +74,14 @@ public class InsertStreamTxnExecutor {
         NereidsStreamLoadPlanner planner = new NereidsStreamLoadPlanner((Database) txnEntry.getDb(), table,
                 streamLoadTask);
         boolean isMowTable = ((OlapTable) txnEntry.getTable()).getEnableUniqueKeyMergeOnWrite();
-        TPipelineFragmentParamsList pipelineParamsList = new TPipelineFragmentParamsList();
+        TPipelineFragmentParams tRequest;
         if (!table.tryReadLock(1, TimeUnit.MINUTES)) {
             throw new UserException("get table read lock timeout, database=" + table.getDatabase().getId() + ",table="
                     + table.getName());
         }
         try {
             // Will using load id as query id in fragment
-            TPipelineFragmentParams tRequest = planner.plan(streamLoadTask.getId());
+            tRequest = planner.plan(streamLoadTask.getId());
             TxnWriteSchemaSnapshot snapshot = planner.getWriteSchemaSnapshot();
             validatePreparedSchema(schemaVersions, snapshot);
             tRequest.setTxnConf(txnConf).setImportLabel(txnEntry.getLabel());
@@ -100,8 +101,6 @@ public class InsertStreamTxnExecutor {
             this.txnEntry.setpLoadId(Types.PUniqueId.newBuilder()
                     .setHi(loadId.getHi())
                     .setLo(loadId.getLo()).build());
-
-            pipelineParamsList.addToParamsList(tRequest);
 
             if (Config.isCloudMode()) {
                 TransactionState transactionState = Env.getCurrentGlobalTransactionMgr()
@@ -123,6 +122,9 @@ public class InsertStreamTxnExecutor {
         }
 
         Backend backend = selectBackendForTxnLoad();
+        StreamLoadHandler.assignAdaptiveRandomBucket(tRequest, backend.getId(), request.getDb(), request.getTbl());
+        TPipelineFragmentParamsList pipelineParamsList = new TPipelineFragmentParamsList();
+        pipelineParamsList.addToParamsList(tRequest);
         txnConf.setUserIp(backend.getHost());
         txnEntry.setBackend(backend);
         TNetworkAddress address = new TNetworkAddress(backend.getHost(), backend.getBrpcPort());

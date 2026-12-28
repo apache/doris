@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.WarmupMetricsUtils
 import org.apache.doris.regression.suite.ClusterOptions
 import org.apache.doris.regression.util.NodeType
 import groovy.json.JsonSlurper
@@ -51,21 +52,8 @@ suite('test_warm_up_cluster_event_cancel_expired', 'docker') {
     options.enableDebugPoints()
     options.cloudMode = true
 
-    def clearFileCache = { ip, port ->
-        def url = "http://${ip}:${port}/api/file_cache?op=clear&sync=true"
-        def response = new URL(url).text
-        def json = new JsonSlurper().parseText(response)
-        if (json.status != "OK") {
-            throw new RuntimeException("Clear cache on ${ip}:${port} failed: ${json.status}")
-        }
-    }
-
     def clearFileCacheOnAllBackends = {
-        def backends = sql """SHOW BACKENDS"""
-        for (be in backends) {
-            clearFileCache(be[1], be[4])
-        }
-        sleep(10000)
+        WarmupMetricsUtils.clearFileCacheOnAllBackends({ q -> sql(q) }, 10000)
     }
 
     def getBrpcMetrics = { ip, port, name ->

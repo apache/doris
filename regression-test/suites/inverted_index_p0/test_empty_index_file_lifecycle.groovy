@@ -41,8 +41,7 @@ suite("test_empty_index_file_lifecycle", "p0") {
         for (def tablet : sql_return_maparray(" show tablets from ${tableName} ")) {
             String ip = backendId_to_backendIP.get(tablet.BackendId)
             String port = backendId_to_backendHttpPort.get(tablet.BackendId)
-            def (code, out, err) = http_client("GET", String.format(
-                    "http://%s:%s/api/show_nested_index_file?tablet_id=%s", ip, port, tablet.TabletId))
+            def (code, out, err) = be_show_nested_index_file(ip, port, tablet.TabletId)
             logger.info("show_nested_index_file tablet=${tablet.TabletId}: code=${code}, out=${out}, err=${err}")
             def status = code == 500 ? parseJson(out.trim()).status : "OK"
             if (status == "E-6003") {

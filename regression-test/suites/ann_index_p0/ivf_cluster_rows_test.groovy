@@ -18,6 +18,7 @@
 // ivf_cluster_rows: IVF indexes without a fixed nlist size every segment's nlist as
 // round(rows / ivf_cluster_rows). ivf_nprobe_ratio: probe ceil(ratio * nlist) lists per segment.
 suite ("ivf_cluster_rows_test") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "set enable_ann_index_result_cache = false"
 
     def ddlOf = { String name, String extraProps ->

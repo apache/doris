@@ -26,8 +26,8 @@ import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 import java.util.Map;
 
 /**
- * Credentials provider for the glue flavor's static AK/SK, named by the {@code client.credentials-provider}
- * property {@link org.apache.doris.connector.iceberg.IcebergCatalogFactory} emits.
+ * Credentials provider for the Glue flavor's static AK/SK, selected by {@link GlueAwsClientFactory}
+ * for metadata clients. Explicit caller factories retain the legacy global provider mapping.
  *
  * <p>MUST live in this plugin module: iceberg's {@code AwsClientProperties} resolves the property's class name
  * through the plugin's child-first loader and gates it on {@code AwsCredentialsProvider.isAssignableFrom},

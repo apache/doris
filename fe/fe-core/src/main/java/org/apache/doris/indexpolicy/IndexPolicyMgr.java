@@ -394,10 +394,6 @@ public class IndexPolicyMgr implements Writable, GsonPostProcessable {
                 throw new DdlException("Index policy " + policyName + " already exists");
             }
 
-            if (idToIndexPolicy.size() >= 100) {
-                throw new DdlException("Index policy number cannot exceed 100");
-            }
-
             idToIndexPolicy.put(indexPolicy.getId(), indexPolicy);
             registerPolicyNameLocked(indexPolicy);
             Env.getCurrentEnv().getEditLog().logCreateIndexPolicy(indexPolicy);

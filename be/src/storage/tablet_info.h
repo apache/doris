@@ -131,9 +131,9 @@ public:
     Status init_unique_key_update_mode(const TOlapTableSchemaParam& tschema);
 
 private:
-    int64_t _db_id;
-    int64_t _table_id;
-    int64_t _version;
+    int64_t _db_id = 0;
+    int64_t _table_id = 0;
+    int64_t _version = 0;
 
     TupleDescriptor* _tuple_desc = nullptr;
     mutable POlapTableSchemaParam* _proto_schema = nullptr;
@@ -146,7 +146,7 @@ private:
     std::set<std::string> _partial_update_input_columns;
     bool _is_strict_mode = false;
     std::string _auto_increment_column;
-    int32_t _auto_increment_column_unique_id;
+    int32_t _auto_increment_column_unique_id = -1;
     int64_t _timestamp_ms = 0;
     int32_t _nano_seconds {0};
     std::string _timezone;
@@ -171,7 +171,7 @@ struct VOlapTablePartition {
     std::vector<BlockRow> in_keys;
     int64_t num_buckets = 0;
     std::vector<OlapTableIndexTablets> indexes;
-    bool is_mutable;
+    bool is_mutable = true;
     // -1 indicates partition with hash distribution
     int64_t load_tablet_idx = -1;
     // Fallback FE-selected bucket owner BE for adaptive random bucket mode. New FE versions send

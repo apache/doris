@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "common/status.h"
-#include "format_v2/file_reader.h"
+#include "format_v2/materialized_reader_util.h"
 #include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
 
@@ -86,13 +86,14 @@ public:
     Status close() override;
 
 private:
+    FileBlockProjector::Plan _projection_plan;
     void _init_profile() override;
     Status _open_stream();
     Status _materialize_record_batch(const arrow::RecordBatch& batch, Block* file_block,
                                      size_t* rows) const;
     // Takes the already-normalized array rather than the batch column: third-party drivers emit
     // Arrow variants the serdes reject, so normalization has to happen before this point.
-    Status _materialize_arrow_column(const std::string& column_name,
+    Status _materialize_arrow_column(const arrow::Field& field,
                                      const std::shared_ptr<arrow::Array>& array, int64_t num_rows,
                                      LocalColumnId file_column_id, const LocalIndex& block_position,
                                      Block* file_block) const;

@@ -57,6 +57,7 @@ public:
         return _analyzer_ctx.get();
     }
 
+    uint64_t get_digest(uint64_t seed) const override;
     std::string debug_string() const override;
 
     FunctionBasePtr function() { return _function; }
@@ -68,6 +69,7 @@ private:
     FunctionBasePtr _function;
     std::string _expr_name;
     std::string _function_name;
+    std::string _match_predicate_key;
 
     // Lifecycle management: holds ownership of the analyzer
     segment_v2::inverted_index::TextAnalyzerPtr _analyzer;

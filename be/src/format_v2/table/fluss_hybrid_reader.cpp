@@ -116,11 +116,6 @@ Status FlussHybridReader::get_block(Block* block, bool* eos) {
     return Status::OK();
 }
 
-bool FlussHybridReader::current_split_pruned() const {
-    DORIS_CHECK(_current_split_reader != nullptr);
-    return _current_split_reader->current_split_pruned();
-}
-
 bool FlussHybridReader::current_split_uses_aggregate_pushdown() const {
     DORIS_CHECK(_current_split_reader != nullptr);
     return _current_split_reader->current_split_uses_aggregate_pushdown();

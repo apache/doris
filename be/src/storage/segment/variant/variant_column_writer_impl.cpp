@@ -749,12 +749,25 @@ Status VariantSubcolumnWriter::finalize() {
                                                                   true /* is_nullable */);
     } else {
         flush_type = storage_type != nullptr ? storage_type : merged_type;
+        UInt32 precision = 0;
         for (auto& chunk : _chunks) {
             if (chunk.builder->non_null_rows() == 0) {
                 continue;
             }
             RETURN_IF_ERROR(chunk.builder->convert_to(flush_type));
             non_null_value_size += chunk.builder->rowids().size();
+            if (!storage_type) {
+                precision =
+                        std::max(precision, variant_decimal_precision(*chunk.builder->column()));
+            }
+        }
+        if (precision) {
+            flush_type = with_variant_decimal_precision(flush_type, precision);
+            for (auto& chunk : _chunks) {
+                if (chunk.builder->non_null_rows()) {
+                    RETURN_IF_ERROR(chunk.builder->convert_to(flush_type, false));
+                }
+            }
         }
     }
 

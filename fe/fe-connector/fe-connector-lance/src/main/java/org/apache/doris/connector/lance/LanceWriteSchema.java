@@ -65,6 +65,10 @@ final class LanceWriteSchema {
         if (comment != null && !comment.isEmpty()) {
             metadata.put("comment", comment);
         }
+        // Persist the logical annotation; a bare fixed16 CREATE would reopen as VARBINARY.
+        if (type.getTypeName().equals("UUID")) {
+            metadata.put("ARROW:extension:name", "arrow.uuid");
+        }
         if (type.getTypeName().equals("JSONB")) {
             metadata.put("ARROW:extension:name", "arrow.json");
         }
@@ -111,6 +115,8 @@ final class LanceWriteSchema {
             case "STRING":
             case "JSONB":
                 return ArrowType.Utf8.INSTANCE;
+            case "UUID":
+                return new ArrowType.FixedSizeBinary(16);
             case "VARBINARY":
                 if (type.getPrecision() > 0 && type.getPrecision() != Integer.MAX_VALUE) {
                     throw new DorisConnectorException("Lance DDL does not support length-bounded VARBINARY");

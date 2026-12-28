@@ -31,6 +31,7 @@
 #include "common/config.h"
 #include "common/status.h"
 #include "io/fs/local_file_system.h"
+#include "io/fs/local_file_writer.h"
 #include "load/group_commit/wal/wal_dirs_info.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
@@ -111,19 +112,44 @@ Status WalManager::_init_wal_dirs_conf() {
     return Status::OK();
 }
 
-Status WalManager::_init_wal_dirs() {
+Status WalManager::_create_and_sync_wal_root(const std::string& wal_dir) {
+    auto fs = io::global_local_filesystem();
+    io::Path dir = io::Path(wal_dir).lexically_normal();
+    if (!dir.has_filename() && dir.has_relative_path()) {
+        dir = dir.parent_path();
+    }
+    std::vector<io::Path> missing;
     bool exists = false;
-    for (auto wal_dir : _wal_dirs) {
+    RETURN_IF_ERROR(fs->exists(dir, &exists));
+    while (!exists) {
+        missing.push_back(dir);
+        const io::Path parent = dir.parent_path();
+        if (parent.empty() || parent == dir) {
+            break;
+        }
+        dir = parent;
+        RETURN_IF_ERROR(fs->exists(dir, &exists));
+    }
+    for (auto it = missing.rbegin(); it != missing.rend(); ++it) {
+        RETURN_IF_ERROR(fs->create_directory(*it));
+        const io::Path parent = it->parent_path();
+        if (!parent.empty()) {
+            RETURN_IF_ERROR(io::sync_dir(parent));
+        }
+    }
+    return Status::OK();
+}
+
+Status WalManager::_init_wal_dirs() {
+    for (const auto& wal_dir : _wal_dirs) {
         std::string tmp_dir = wal_dir + "/" + _tmp;
         LOG(INFO) << "wal_dir:" << wal_dir << ", tmp_dir:" << tmp_dir;
-        RETURN_IF_ERROR(io::global_local_filesystem()->exists(wal_dir, &exists));
-        if (!exists) {
+        if (config::group_commit_wal_sync_before_ack) {
+            RETURN_IF_ERROR(_create_and_sync_wal_root(wal_dir));
+        } else {
             RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(wal_dir));
         }
-        RETURN_IF_ERROR(io::global_local_filesystem()->exists(tmp_dir, &exists));
-        if (!exists) {
-            RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tmp_dir));
-        }
+        RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tmp_dir));
     }
     return Status::OK();
 }
@@ -228,14 +254,30 @@ std::string WalManager::get_last_replay_wal_failed_reason(int64_t table_id) {
     return "";
 }
 
+Status WalManager::_create_and_sync_wal_table_dir(const io::Path& table_dir) {
+    auto fs = io::global_local_filesystem();
+    const io::Path db_dir = table_dir.parent_path();
+    // Always sync both parent directories rather than skipping when the directory already exists:
+    // if mkdir succeeded on a previous attempt or concurrent creator whose sync_dir failed or is
+    // still in flight, syncing unconditionally keeps retries and concurrent creators durable.
+    RETURN_IF_ERROR(fs->create_directory(db_dir));
+    RETURN_IF_ERROR(io::sync_dir(db_dir.parent_path()));
+    RETURN_IF_ERROR(fs->create_directory(table_dir));
+    RETURN_IF_ERROR(io::sync_dir(db_dir));
+    return Status::OK();
+}
+
 Status WalManager::create_wal_path(int64_t db_id, int64_t table_id, int64_t wal_id,
                                    const std::string& label, std::string& base_path,
                                    uint32_t wal_version) {
     base_path = _wal_dirs_info->get_available_random_wal_dir();
+    const auto table_dir = io::Path(base_path) / std::to_string(db_id) / std::to_string(table_id);
+    if (config::group_commit_wal_sync_before_ack) {
+        RETURN_IF_ERROR(_create_and_sync_wal_table_dir(table_dir));
+    }
     std::stringstream ss;
-    ss << base_path << "/" << std::to_string(db_id) << "/" << std::to_string(table_id) << "/"
-       << std::to_string(wal_version) << "_" << _exec_env->cluster_info()->backend_id << "_"
-       << std::to_string(wal_id) << "_" << label;
+    ss << table_dir.native() << "/" << std::to_string(wal_version) << "_"
+       << _exec_env->cluster_info()->backend_id << "_" << std::to_string(wal_id) << "_" << label;
     {
         std::lock_guard<std::shared_mutex> wrlock(_wal_path_lock);
         auto it = _wal_path_map.find(wal_id);

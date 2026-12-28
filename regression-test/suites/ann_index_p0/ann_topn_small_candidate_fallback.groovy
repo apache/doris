@@ -24,8 +24,8 @@ def getProfileList = {
 }
 
 def getProfile = { id ->
-    return Http.GET("http://${context.config.feHttpAddress}/api/profile/text/?query_id=$id", false, false,
-            context.config.feHttpUser, context.config.feHttpPassword)
+    return Http.opsGet("http://${context.config.feHttpAddress}/api/profile/text/?query_id=$id", false, false,
+                context.config.feHttpUser, context.config.feHttpPassword)
 }
 
 def extractCounterValue = { String profileText, String counterName ->
@@ -71,7 +71,7 @@ suite("ann_topn_small_candidate_fallback", "nonConcurrent") {
     sql "set parallel_pipeline_task_num=1;"
     sql "set enable_sql_cache=false;"
     sql "set enable_condition_cache=false;"
-    sql "set ann_index_candidate_rows_percent_threshold=0;"
+    sql "set enable_ann_index_result_cache=false;"
 
     sql "drop table if exists ann_topn_small_candidate_fallback"
     sql """
@@ -104,33 +104,16 @@ suite("ann_topn_small_candidate_fallback", "nonConcurrent") {
         (10, [16.0, 0.0, 0.0], 'large candidate');
     """
 
-    def defaultRows = sql """
-        select id
-        from ann_topn_small_candidate_fallback
-        where comment match_any 'small'
-        order by l2_distance_approximate(embedding, [0.0, 0.0, 0.0])
-        limit 2;
-    """
-    assertEquals([1, 2], defaultRows.collect { it[0] })
-
-    sql "set ann_index_candidate_rows_threshold=4;"
-    def fallbackRows = sql """
-        select id
-        from ann_topn_small_candidate_fallback
-        where comment match_any 'small'
-        order by l2_distance_approximate(embedding, [0.0, 0.0, 0.0])
-        limit 2;
-    """
-    assertEquals([1, 2], fallbackRows.collect { it[0] })
-
+    // The default budget covers all three candidates, even at 30% of this segment.
     def tokenFallback = UUID.randomUUID().toString()
-    sql """
+    def fallbackRows = sql """
         select id, "${tokenFallback}"
         from ann_topn_small_candidate_fallback
         where comment match_any 'small'
         order by l2_distance_approximate(embedding, [0.0, 0.0, 0.0])
         limit 2;
     """
+    assertEquals([1, 2], fallbackRows.collect { it[0] })
     def fallbackProfile = getProfileWithToken(tokenFallback)
     def smallCandidateFallbackCnt =
             extractCounterValue(fallbackProfile, "AnnIndexTopNFallbackBySmallCandidateCnt")
@@ -140,14 +123,16 @@ suite("ann_topn_small_candidate_fallback", "nonConcurrent") {
     assertEquals("1", smallCandidateFallbackCnt)
     assertEquals("3", smallCandidateRows)
 
-    sql "set ann_index_candidate_rows_threshold=11;"
+    // The range predicate starts with all ten vectors.
+    sql "set ann_index_max_distance_computations=30;"
     def tokenRangeFallback = UUID.randomUUID().toString()
-    sql """
+    def rangeRows = sql """
         select id, "${tokenRangeFallback}"
         from ann_topn_small_candidate_fallback
         where l2_distance_approximate(embedding, [0.0, 0.0, 0.0]) < 1.0
         order by id;
     """
+    assertEquals([1, 2, 3], rangeRows.collect { it[0] })
     def rangeFallbackProfile = getProfileWithToken(tokenRangeFallback)
     def rangeSmallCandidateFallbackCnt =
             extractCounterValue(rangeFallbackProfile, "AnnIndexRangeFallbackBySmallCandidateCnt")
@@ -162,7 +147,8 @@ suite("ann_topn_small_candidate_fallback", "nonConcurrent") {
         GetDebugPoint().enableDebugPointForAllBEs(
                 "segment_iterator._read_columns_by_index", [column_name: "embedding"])
 
-        sql "set ann_index_candidate_rows_threshold=4;"
+        // Three candidates at dimension 3 fit exactly in a budget of 9.
+        sql "set ann_index_max_distance_computations=9;"
         test {
             sql """
                 select id
@@ -174,7 +160,7 @@ suite("ann_topn_small_candidate_fallback", "nonConcurrent") {
             exception "does not need to read data"
         }
 
-        sql "set ann_index_candidate_rows_threshold=11;"
+        sql "set ann_index_max_distance_computations=30;"
         test {
             sql """
                 select id
@@ -185,36 +171,32 @@ suite("ann_topn_small_candidate_fallback", "nonConcurrent") {
             exception "does not need to read data"
         }
 
-        sql "set ann_index_candidate_rows_threshold=0;"
-        sql """
-            select id
-            from ann_topn_small_candidate_fallback
-            where comment match_any 'small'
-            order by l2_distance_approximate(embedding, [0.0, 0.0, 0.0])
-            limit 2;
-        """
-        sql """
-            select id
-            from ann_topn_small_candidate_fallback
-            where l2_distance_approximate(embedding, [0.0, 0.0, 0.0]) < 1.0
-            order by id;
-        """
+        // One below each boundary must keep the index-only path, as must a zero budget.
+        for (def budget : [8, 0]) {
+            sql "set ann_index_max_distance_computations=${budget};"
+            sql """
+                select id
+                from ann_topn_small_candidate_fallback
+                where comment match_any 'small'
+                order by l2_distance_approximate(embedding, [0.0, 0.0, 0.0])
+                limit 2;
+            """
+        }
+        for (def budget : [29, 0]) {
+            sql "set ann_index_max_distance_computations=${budget};"
+            sql """
+                select id
+                from ann_topn_small_candidate_fallback
+                where l2_distance_approximate(embedding, [0.0, 0.0, 0.0]) < 1.0
+                order by id;
+            """
+        }
     } finally {
         GetDebugPoint().disableDebugPointForAllBEs("segment_iterator._read_columns_by_index")
     }
 
     test {
-        sql "set ann_index_candidate_rows_threshold=-1;"
-        exception "ann_index_candidate_rows_threshold should be greater than or equal to 0"
-    }
-
-    test {
-        sql "set ann_index_candidate_rows_percent_threshold=1.1;"
-        exception "ann_index_candidate_rows_percent_threshold should be between 0 and 1"
-    }
-
-    test {
-        sql "set ann_index_candidate_rows_percent_threshold=NaN;"
-        exception "ann_index_candidate_rows_percent_threshold should be between 0 and 1"
+        sql "set ann_index_max_distance_computations=-1;"
+        exception "ann_index_max_distance_computations should be greater than or equal to 0"
     }
 }

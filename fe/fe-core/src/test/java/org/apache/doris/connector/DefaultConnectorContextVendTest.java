@@ -42,6 +42,21 @@ public class DefaultConnectorContextVendTest {
     }
 
     @Test
+    public void normalizesRenewedSessionForAwsAndCompatibleEndpoints() {
+        for (String endpoint : new String[] {"https://s3.us-east-1.amazonaws.com", "https://storage.example.invalid"}) {
+            // AWS and MinIO prefer different spellings. Both must ignore older, lower-priority aliases.
+            Map<String, String> raw = Map.of("s3.endpoint", endpoint,
+                    "s3.access_key", "new-id", "s3.secret_key", "new-key", "s3.session_token", "new-token",
+                    "s3.access-key-id", "new-id", "s3.secret-access-key", "new-key", "s3.session-token", "new-token",
+                    "AWS_ACCESS_KEY", "old-id", "AWS_SECRET_KEY", "old-key", "AWS_TOKEN", "old-token");
+            Map<String, String> backend = context().vendStorageCredentials(raw);
+            Assertions.assertEquals("new-id", backend.get("AWS_ACCESS_KEY"), endpoint);
+            Assertions.assertEquals("new-key", backend.get("AWS_SECRET_KEY"), endpoint);
+            Assertions.assertEquals("new-token", backend.get("AWS_TOKEN"), endpoint);
+        }
+    }
+
+    @Test
     public void normalizesOssTokenToBackendAwsProps() {
         // Mirrors the raw OSS vended token shape from PaimonVendedCredentialsProviderTest.
         Map<String, String> token = new HashMap<>();

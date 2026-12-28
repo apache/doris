@@ -27,11 +27,15 @@ import org.apache.fluss.client.admin.OffsetSpec;
 import org.apache.fluss.client.metadata.KvSnapshots;
 import org.apache.fluss.client.table.Table;
 import org.apache.fluss.client.table.writer.UpsertWriter;
+import org.apache.fluss.config.ConfigOptions;
 import org.apache.fluss.fs.FsPathAndFileName;
+import org.apache.fluss.metadata.AggFunctions;
 import org.apache.fluss.metadata.DatabaseDescriptor;
+import org.apache.fluss.metadata.MergeEngineType;
 import org.apache.fluss.metadata.PartitionSpec;
 import org.apache.fluss.metadata.Schema;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.metadata.TableChange;
 import org.apache.fluss.metadata.TableDescriptor;
 import org.apache.fluss.metadata.TablePath;
 import org.apache.fluss.row.BinaryString;
@@ -49,6 +53,8 @@ import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.RegisterExtension;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.io.FileInputStream;
 import java.io.IOException;
@@ -69,6 +75,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
@@ -122,8 +129,9 @@ public class FlussJniScannerPkTest {
 
     @AfterAll
     public static void disconnect() throws Exception {
-        if (connection != null) {
-            connection.close();
+        // Fluss 1.0 leaves the admin's metadata refresh executor to its caller.
+        try (Connection ownedConnection = connection; Admin ownedAdmin = admin) {
+            // Close the admin before its underlying connection.
         }
     }
 
@@ -461,6 +469,99 @@ public class FlussJniScannerPkTest {
         Assertions.assertThrows(Exception.class, () -> read(params, 1024));
     }
 
+    @Test
+    public void newlyAddedColumnIsResolvedBeforeMergingKeys() throws Exception {
+        TablePath path = TablePath.of(db, "pk_add_column");
+        createPkTable(path);
+        upsert(path, row(1, "snapshot"));
+        long snapshotId = snapshot(path);
+        long start = snapshotLogOffset(path);
+        upsert(path, row(2, "old"));
+        admin.alterTable(path, List.of(TableChange.addColumn(
+                "extra", DataTypes.INT(), null, TableChange.ColumnPosition.last())), false).get();
+        upsert(path, GenericRow.of(3, BinaryString.fromString("new"), 30));
+        Map<String, String> projection = columns("extra", "int", "name", "string");
+        Object[][] merged = readMerged(path, snapshotId, start, projection);
+        Arrays.sort(merged, Comparator.comparing(row -> (String) row[1]));
+        Assertions.assertArrayEquals(new Object[][] {{30, "new"}, {null, "old"}, {null, "snapshot"}}, merged);
+        assertTail(path, start, columns("id", "int", "extra", "int"), new Object[][] {{2, null}, {3, 30}});
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = MergeEngineType.class, names = {"FIRST_ROW", "VERSIONED", "AGGREGATION"})
+    public void mergeEngineStateSurvivesSnapshotAndTailReads(MergeEngineType engine) throws Exception {
+        TablePath path = TablePath.of(db, "merged");
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().copy(false));
+        TableDescriptor.Builder descriptor = TableDescriptor.builder()
+                .distributedBy(BUCKETS, "id").property(ConfigOptions.TABLE_MERGE_ENGINE, engine);
+        if (engine == MergeEngineType.AGGREGATION) {
+            schema.column("amount", DataTypes.INT(), AggFunctions.SUM());
+        } else {
+            schema.column("amount", DataTypes.INT());
+        }
+        if (engine == MergeEngineType.VERSIONED) {
+            descriptor.property(ConfigOptions.TABLE_MERGE_ENGINE_VERSION_COLUMN, "amount");
+        }
+        admin.createTable(path, descriptor.schema(schema.primaryKey("id").build()).build(), false).get();
+        upsert(path, GenericRow.of(1, 10));
+        long snapshotId = snapshot(path);
+        long start = snapshotLogOffset(path);
+        upsert(path, GenericRow.of(1, 30), GenericRow.of(1, 20), GenericRow.of(2, 7));
+
+        // The final write is neither the first nor the greatest. SUM also includes the pre-snapshot value.
+        boolean first = engine == MergeEngineType.FIRST_ROW;
+        int value = first ? 10 : (engine == MergeEngineType.VERSIONED ? 30 : 60);
+        Map<String, String> projection = columns("id", "int", "amount", "int");
+        Object[][] expected = {{1, value}, {2, 7}};
+        Assertions.assertArrayEquals(expected, sortById(readMerged(path, NO_SNAPSHOT, EARLIEST, projection)));
+        Assertions.assertArrayEquals(expected, sortById(readMerged(path, snapshotId, start, projection)));
+        // FirstRow ignores both updates, leaving key 1 exclusively in the lake.
+        assertTail(path, start, projection, first ? new Object[][] {{2, 7}} : expected);
+    }
+
+    @Test
+    public void partialUpdatesAndReinsertionsSurviveSnapshotRotation() throws Exception {
+        TablePath path = TablePath.of(db, "rotating");
+        admin.createTable(path, TableDescriptor.builder().schema(Schema.newBuilder()
+                .column("id", DataTypes.INT().copy(false))
+                .column("a", DataTypes.INT()).column("b", DataTypes.INT()).primaryKey("id").build())
+                .distributedBy(BUCKETS, "id").build(), false).get();
+        upsert(path, GenericRow.of(1, 10, 20), GenericRow.of(2, 30, 40));
+        long first = snapshot(path);
+        long start = snapshotLogOffset(path);
+        try (Table table = connection.getTable(path)) {
+            UpsertWriter writer = table.newUpsert().partialUpdate("id", "b").createWriter();
+            CompletableFuture<?> firstUpdate = writer.upsert(GenericRow.of(1, null, 21));
+            CompletableFuture<?> secondUpdate = writer.upsert(GenericRow.of(2, null, null));
+            writer.flush();
+            CompletableFuture.allOf(firstUpdate, secondUpdate).get();
+        }
+        Map<String, String> projection = columns("id", "int", "a", "int", "b", "int");
+        Object[][] partial = {{1, 10, 21}, {2, 30, null}};
+        Assertions.assertArrayEquals(partial, sortById(readMerged(path, first, start, projection)));
+        assertTail(path, start, projection, partial);
+
+        long second = snapshot(path);
+        long next = snapshotLogOffset(path);
+        Assertions.assertNotEquals(first, second);
+        Assertions.assertTrue(next > start);
+        delete(path, GenericRow.of(1, 10, 21));
+        upsert(path, GenericRow.of(1, 50, 60));
+        delete(path, GenericRow.of(2, 30, null));
+        Object[][] survivors = {{1, 50, 60}};
+        Assertions.assertArrayEquals(survivors, readMerged(path, second, next, projection));
+        assertTail(path, next, projection, survivors);
+        assertTail(path, start, projection, survivors);
+    }
+
+    private static void assertTail(TablePath path, long start, Map<String, String> projection,
+            Object[][] expected) throws Exception {
+        Map<String, String> params = pkParams(path, projection, NO_SNAPSHOT, start, latestOffset(path));
+        params.put("fluss.range_type", "PK_TAIL");
+        params.put("fluss.union.max_tail_rows", "100");
+        Assertions.assertArrayEquals(expected, sortById(read(params, 1)));
+    }
+
     // ---------------------------------------------------------------- lifecycle
 
     /**
@@ -529,18 +630,20 @@ public class FlussJniScannerPkTest {
     private static void upsert(TablePath tablePath, GenericRow... rows) throws Exception {
         try (Table table = connection.getTable(tablePath)) {
             UpsertWriter writer = table.newUpsert().createWriter();
-            for (GenericRow row : rows) {
-                writer.upsert(row);
-            }
+            // flush() waits for completion but a failed record is reported through its future.
+            CompletableFuture<?>[] writes = Arrays.stream(rows).map(writer::upsert)
+                    .toArray(CompletableFuture<?>[]::new);
             writer.flush();
+            CompletableFuture.allOf(writes).get();
         }
     }
 
     private static void delete(TablePath tablePath, GenericRow row) throws Exception {
         try (Table table = connection.getTable(tablePath)) {
             UpsertWriter writer = table.newUpsert().createWriter();
-            writer.delete(row);
+            CompletableFuture<?> deletion = writer.delete(row);
             writer.flush();
+            deletion.get();
         }
     }
 
