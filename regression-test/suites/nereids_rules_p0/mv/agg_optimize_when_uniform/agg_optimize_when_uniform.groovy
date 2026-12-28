@@ -130,7 +130,7 @@ suite("agg_optimize_when_uniform") {
     sql """analyze table partsupp with sync;"""
 
     sql """alter table lineitem modify column l_comment set stats ('row_count'='5');"""
-    sql """alter table orders modify column O_COMMENT set stats ('row_count'='8');"""
+    sql """alter table orders modify column o_clerk set stats ('row_count'='8');"""
     sql """alter table partsupp modify column ps_comment set stats ('row_count'='2');"""
 
     // single table

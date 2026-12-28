@@ -687,10 +687,6 @@ public class CloudGlobalTransactionMgr implements GlobalTransactionMgrIface {
             if (partition == null) {
                 continue;
             }
-            if (version == 2) {
-                partition.getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true)
-                        .forEach(MaterializedIndex::resetRowCountReportedForFirstLoad);
-            }
             partitionVersionMap.put(partition, Pair.of(version, commitTxnResponse.getVersionUpdateTimeMs()));
         }
         // collect table versions

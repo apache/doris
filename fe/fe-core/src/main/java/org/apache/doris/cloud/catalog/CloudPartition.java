@@ -121,10 +121,22 @@ public class CloudPartition extends Partition {
         LOG.debug("setCachedVisibleVersion use CloudPartition {}, version: {}, old version: {}",
                 super.getId(), version, super.getVisibleVersion());
         lock.lock();
-        if (version > super.getVisibleVersion()) {
-            super.setVisibleVersionAndTime(version, versionUpdateTimeMs, tso);
+        boolean firstLoad = false;
+        try {
+            long oldVersion = super.getVisibleVersion();
+            if (version > oldVersion) {
+                firstLoad = oldVersion <= Partition.PARTITION_INIT_VERSION
+                        && version > Partition.PARTITION_INIT_VERSION;
+                super.setVisibleVersionAndTime(version, versionUpdateTimeMs, tso);
+            }
+        } finally {
+            lock.unlock();
         }
-        lock.unlock();
+        if (firstLoad) {
+            for (MaterializedIndex index : getMaterializedIndices(MaterializedIndex.IndexExtState.ALL, true)) {
+                index.resetRowCountReportedForFirstLoad();
+            }
+        }
 
         // versionUpdateTimeMs is the version mtime in MS, which is unlikely equal to lastVersionCachedTimeMs in FE
         lastVersionCachedTimeMs = System.currentTimeMillis();

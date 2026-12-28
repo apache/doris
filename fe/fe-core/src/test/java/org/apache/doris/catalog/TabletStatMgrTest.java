@@ -17,19 +17,27 @@
 
 package org.apache.doris.catalog;
 
+import org.apache.doris.cloud.catalog.CloudEnv;
+import org.apache.doris.cloud.catalog.CloudFEVersionSynchronizer;
+import org.apache.doris.cloud.catalog.CloudPartition;
 import org.apache.doris.cloud.catalog.CloudReplica;
 import org.apache.doris.cloud.catalog.CloudTablet;
+import org.apache.doris.cloud.proto.Cloud.CommitTxnResponse;
 import org.apache.doris.cloud.proto.Cloud.GetTabletStatsRequest;
 import org.apache.doris.cloud.proto.Cloud.GetTabletStatsResponse;
 import org.apache.doris.cloud.proto.Cloud.MetaServiceCode;
 import org.apache.doris.cloud.proto.Cloud.MetaServiceResponseStatus;
 import org.apache.doris.cloud.proto.Cloud.TabletIndexPB;
 import org.apache.doris.cloud.proto.Cloud.TabletStatsPB;
+import org.apache.doris.cloud.proto.Cloud.TxnInfoPB;
+import org.apache.doris.cloud.transaction.CloudGlobalTransactionMgr;
 import org.apache.doris.common.Config;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.service.FrontendOptions;
 import org.apache.doris.system.SystemInfoService;
+import org.apache.doris.thrift.TCloudVersionInfo;
+import org.apache.doris.thrift.TFrontendSyncCloudVersionRequest;
 
 import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
@@ -43,6 +51,8 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 
 public class TabletStatMgrTest {
     @Test
@@ -337,9 +347,16 @@ public class TabletStatMgrTest {
     @Test
     public void testCloudFirstLoadClearsStaleZeroRowCountReport() throws Exception {
         InternalCatalog catalog = new InternalCatalog();
-        createTable(catalog);
-        OlapTable table = (OlapTable) catalog.getDbNullable(10L).getTableNullable(20L);
-        MaterializedIndex base = table.getPartition(30L).getBaseIndex();
+        Database db = new Database(10L, "cloud_first_load_stats");
+        catalog.unprotectCreateDb(db);
+        OlapTable table = new OlapTable(20L, "orders", Collections.emptyList(), KeysType.DUP_KEYS,
+                Mockito.mock(PartitionInfo.class), null);
+        table.setBaseIndexId(40L);
+        MaterializedIndex base = new MaterializedIndex(40L, MaterializedIndex.IndexState.NORMAL);
+        CloudPartition partition = new CloudPartition(30L, "p1", base, null, 10L, 20L);
+        table.addPartition(partition);
+        db.registerTable(table);
+
         CloudReplica baseReplica = new CloudReplica(100L, -1L, Replica.ReplicaState.NORMAL,
                 1L, 0, 10L, 20L, 30L, 40L, -1L);
         baseReplica.setStatsIntervalIndex(7);
@@ -353,14 +370,21 @@ public class TabletStatMgrTest {
         Mockito.when(invertedIndex.getReplicasByTabletId(100L)).thenReturn(Collections.singletonList(baseReplica));
         Method aggregate = CloudTabletStatMgr.class.getDeclaredMethod("updateStatInfo", List.class);
         aggregate.setAccessible(true);
-        Method update = CloudTabletStatMgr.class.getDeclaredMethod("updateTabletStat",
-                GetTabletStatsResponse.class, boolean.class);
-        update.setAccessible(true);
+        Method updateWithEpoch = CloudTabletStatMgr.class.getDeclaredMethod("updateTabletStat",
+                GetTabletStatsResponse.class, boolean.class, long.class);
+        updateWithEpoch.setAccessible(true);
+        Method updateVersion = CloudGlobalTransactionMgr.class.getDeclaredMethod("updateVersion",
+                CommitTxnResponse.class);
+        updateVersion.setAccessible(true);
         List<GetTabletStatsRequest> requests = new ArrayList<>();
         int oldStatsVersion = Config.cloud_get_tablet_stats_version;
         Config.cloud_get_tablet_stats_version = 2;
+        CloudEnv mockEnv = Mockito.mock(CloudEnv.class);
+        Mockito.when(mockEnv.getInternalCatalog()).thenReturn(catalog);
+        Mockito.when(mockEnv.getCloudFEVersionSynchronizer()).thenReturn(Mockito.mock(CloudFEVersionSynchronizer.class));
         try (MockedStatic<Env> env = Mockito.mockStatic(Env.class);
                 MockedStatic<FrontendOptions> frontend = Mockito.mockStatic(FrontendOptions.class)) {
+            env.when(Env::getCurrentEnv).thenReturn(mockEnv);
             env.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
             env.when(Env::getCurrentInvertedIndex).thenReturn(invertedIndex);
             frontend.when(FrontendOptions::getLocalHostAddressCached).thenReturn("127.0.0.1");
@@ -368,53 +392,175 @@ public class TabletStatMgrTest {
             Mockito.doAnswer(invocation -> {
                 GetTabletStatsRequest request = invocation.getArgument(0);
                 requests.add(request);
-                update.invoke(manager, GetTabletStatsResponse.newBuilder()
-                        .setStatus(MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
-                        .addTabletStats(TabletStatsPB.newBuilder()
-                                .setIdx(TabletIndexPB.newBuilder().setTabletId(100L))
-                                .setNumRows(8L))
-                        .build(), false);
+                updateWithEpoch.invoke(manager, cloudRows(100L, 8L, 3L), false,
+                        Replica.currentFirstLoadInvalidationEpoch());
                 return CompletableFuture.completedFuture(null);
             }).when(manager).submitGetTabletStatsTask(Mockito.any(), Mockito.anyBoolean());
 
-            // Simulate an empty table (version 1) that already reported 0 rows.
-            update.invoke(manager, GetTabletStatsResponse.newBuilder()
-                    .setStatus(MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
-                    .addTabletStats(TabletStatsPB.newBuilder()
-                            .setIdx(TabletIndexPB.newBuilder().setTabletId(100L))
-                            .setNumRows(0L))
-                    .build(), false);
+            // Simulate an empty table (version 1) that already reported 0 rows with version 1.
+            long preCommitEpoch = Replica.currentFirstLoadInvalidationEpoch();
+            updateWithEpoch.invoke(manager, cloudRows(100L, 0L, 1L), false, preCommitEpoch);
             aggregate.invoke(manager, Collections.singletonList(10L));
             Assertions.assertTrue(base.getRowCountReported());
             Assertions.assertEquals(0L, table.getRowCountForIndex(40L, true));
 
-            // First load commits (version 2): clear stale zero report before marking index unreported.
-            base.resetRowCountReportedForFirstLoad();
+            // First commit jumps directly from version 1 to version 3 (e.g. two inserts in one txn).
+            CommitTxnResponse commitResponse = CommitTxnResponse.newBuilder()
+                    .setTxnInfo(TxnInfoPB.newBuilder().setDbId(10L).setTxnId(99L))
+                    .addTableIds(20L)
+                    .addPartitionIds(30L)
+                    .addVersions(3L)
+                    .setVersionUpdateTimeMs(200L)
+                    .build();
+            updateVersion.invoke(new CloudGlobalTransactionMgr(), commitResponse);
+            Assertions.assertEquals(3L, partition.getCachedVisibleVersion());
             Assertions.assertFalse(baseReplica.isRowCountReported());
             Assertions.assertFalse(base.getRowCountReported());
 
-            // An in-flight updateStatInfo before MS refreshes must not re-mark 0 as reported.
+            // A delayed pre-commit v1 reply must be rejected and must not advance backoff.
+            baseReplica.setStatsIntervalIndex(7);
+            updateWithEpoch.invoke(manager, cloudRows(100L, 0L, 1L), false, preCommitEpoch);
+            Assertions.assertFalse(baseReplica.isRowCountReported());
+            Assertions.assertEquals(0, baseReplica.getStatsIntervalIndex());
+
+            // A delayed pre-commit legacy reply (without version) must also be rejected without advancing backoff.
+            baseReplica.setStatsIntervalIndex(7);
+            updateWithEpoch.invoke(manager, GetTabletStatsResponse.newBuilder()
+                    .setStatus(MetaServiceResponseStatus.newBuilder().setCode(MetaServiceCode.OK))
+                    .addTabletStats(TabletStatsPB.newBuilder()
+                            .setIdx(TabletIndexPB.newBuilder().setTabletId(100L))
+                            .setNumRows(0L))
+                    .build(), false, preCommitEpoch);
+            Assertions.assertFalse(baseReplica.isRowCountReported());
+            Assertions.assertEquals(0, baseReplica.getStatsIntervalIndex());
+
+            // An aggregation cycle before MS refreshes must keep the index unreported.
             aggregate.invoke(manager, Collections.singletonList(10L));
             Assertions.assertFalse(base.getRowCountReported());
             Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, table.getRowCountForIndex(40L, true));
 
-            // Next mode-2 cycle bypasses backoff (report == null) and fetches the real row count.
+            // Next mode-2 cycle bypasses backoff (report == null), requests row_count_version, and fetches 8 rows.
             baseReplica.setStatsIntervalIndex(8);
             baseReplica.setLastGetTabletStatsTime(System.currentTimeMillis());
             manager.runAfterCatalogReady();
             Assertions.assertEquals(1, requests.size());
-            Assertions.assertTrue(base.getRowCountReported());
-            Assertions.assertEquals(8L, table.getRowCountForIndex(40L, true));
-
-            // Positive reports already fetched are preserved if reset runs concurrently.
-            base.resetRowCountReportedForFirstLoad();
-            Assertions.assertTrue(baseReplica.isRowCountReported());
-            aggregate.invoke(manager, Collections.singletonList(10L));
+            Assertions.assertEquals(List.of(100L), requests.get(0).getTabletIdsWithRowCountVersionList());
             Assertions.assertTrue(base.getRowCountReported());
             Assertions.assertEquals(8L, table.getRowCountForIndex(40L, true));
         } finally {
             Config.cloud_get_tablet_stats_version = oldStatsVersion;
         }
+    }
+
+    @Test
+    public void testCloudFirstLoadPreservesSparseZeroAndRejectsInFlightOldAggregate() throws Exception {
+        InternalCatalog catalog = new InternalCatalog();
+        Database db = new Database(10L, "cloud_sparse_first_load");
+        catalog.unprotectCreateDb(db);
+        OlapTable table = new OlapTable(20L, "orders", Collections.emptyList(), KeysType.DUP_KEYS,
+                Mockito.mock(PartitionInfo.class), null);
+        table.setBaseIndexId(40L);
+        MaterializedIndex base = new MaterializedIndex(40L, MaterializedIndex.IndexState.NORMAL);
+        CloudPartition partition = new CloudPartition(30L, "p1", base, null, 10L, 20L);
+        table.addPartition(partition);
+        db.registerTable(table);
+
+        CloudReplica replica1 = new CloudReplica(100L, -1L, Replica.ReplicaState.NORMAL,
+                1L, 0, 10L, 20L, 30L, 40L, -1L);
+        CloudReplica replica2 = new CloudReplica(101L, -1L, Replica.ReplicaState.NORMAL,
+                1L, 0, 10L, 20L, 30L, 40L, -1L);
+        CloudTablet tablet1 = new CloudTablet(100L);
+        tablet1.addReplica(replica1, true);
+        CloudTablet tablet2 = new CloudTablet(101L);
+        tablet2.addReplica(replica2, true);
+        base.addTablet(tablet1, null, true);
+        base.addTablet(tablet2, null, true);
+
+        // Sparse first load [8, 0] already sampled at version 2 before setCachedVisibleVersion(2) runs.
+        replica1.updateRowCountReport(8L, 2L);
+        replica2.updateRowCountReport(0L, 2L);
+        Method aggregate = CloudTabletStatMgr.class.getDeclaredMethod("updateStatInfo", List.class);
+        aggregate.setAccessible(true);
+        try (MockedStatic<Env> env = Mockito.mockStatic(Env.class)) {
+            env.when(Env::getCurrentInternalCatalog).thenReturn(catalog);
+            CloudTabletStatMgr manager = new CloudTabletStatMgr();
+            aggregate.invoke(manager, Collections.singletonList(10L));
+            Assertions.assertTrue(base.getRowCountReported());
+            Assertions.assertEquals(8L, table.getRowCountForIndex(40L, true));
+
+            partition.setCachedVisibleVersion(2L, 200L, -1L);
+            // Both v2 reports (including the empty bucket's zero) and the aggregated count 8 are preserved.
+            Assertions.assertTrue(replica1.isRowCountReported());
+            Assertions.assertTrue(replica2.isRowCountReported());
+            Assertions.assertTrue(base.getRowCountReported());
+            Assertions.assertEquals(8L, table.getRowCountForIndex(40L, true));
+        }
+
+        // Barrier-controlled in-flight aggregate must not publish stale 0 captured before reset.
+        MaterializedIndex base2 = new MaterializedIndex(41L, MaterializedIndex.IndexState.NORMAL);
+        CloudPartition partition2 = new CloudPartition(31L, "p2", base2, null, 10L, 20L);
+        CloudReplica staleReplica = new CloudReplica(102L, -1L, Replica.ReplicaState.NORMAL,
+                1L, 0, 10L, 20L, 31L, 41L, -1L);
+        staleReplica.updateRowCountReport(0L, 1L);
+        CloudTablet tablet3 = new CloudTablet(102L);
+        tablet3.addReplica(staleReplica, true);
+        base2.addTablet(tablet3, null, true);
+        base2.setReportedRowCount(0L, true);
+
+        long capturedEpoch = base2.getRowCountResetEpoch();
+        CountDownLatch resetDone = new CountDownLatch(1);
+        Thread commitThread = new Thread(() -> {
+            partition2.setCachedVisibleVersion(2L, 300L, -1L);
+            resetDone.countDown();
+        });
+        commitThread.start();
+        Assertions.assertTrue(resetDone.await(5, TimeUnit.SECONDS));
+        commitThread.join(5000);
+        // Simulate updateStatInfo finishing after the concurrent reset with the pre-reset epoch.
+        base2.setReportedRowCount(0L, true, capturedEpoch);
+        Assertions.assertFalse(base2.getRowCountReported());
+        Assertions.assertFalse(staleReplica.isRowCountReported());
+    }
+
+    @Test
+    public void testCloudFollowerVersionSyncInvalidatesStaleZeroReport() throws Exception {
+        InternalCatalog catalog = new InternalCatalog();
+        Database db = new Database(10L, "cloud_follower_sync");
+        catalog.unprotectCreateDb(db);
+        OlapTable table = new OlapTable(20L, "orders", Collections.emptyList(), KeysType.DUP_KEYS,
+                Mockito.mock(PartitionInfo.class), null);
+        table.setBaseIndexId(40L);
+        MaterializedIndex base = new MaterializedIndex(40L, MaterializedIndex.IndexState.NORMAL);
+        CloudPartition partition = new CloudPartition(30L, "p1", base, null, 10L, 20L);
+        table.addPartition(partition);
+        db.registerTable(table);
+
+        CloudReplica replica = new CloudReplica(100L, -1L, Replica.ReplicaState.NORMAL,
+                1L, 0, 10L, 20L, 30L, 40L, -1L);
+        replica.updateRowCountReport(0L, 1L);
+        replica.setStatsIntervalIndex(8);
+        CloudTablet tablet = new CloudTablet(100L);
+        tablet.addReplica(replica, true);
+        base.addTablet(tablet, null, true);
+        base.setReportedRowCount(0L, true);
+
+        Method syncVersion = CloudFEVersionSynchronizer.class.getDeclaredMethod("syncVersion",
+                Database.class, TFrontendSyncCloudVersionRequest.class);
+        syncVersion.setAccessible(true);
+        TFrontendSyncCloudVersionRequest req = new TFrontendSyncCloudVersionRequest();
+        req.setTableVersionInfos(Collections.emptyList());
+        TCloudVersionInfo partInfo = new TCloudVersionInfo();
+        partInfo.setTableId(20L);
+        partInfo.setPartitionId(30L);
+        partInfo.setVersion(2L);
+        partInfo.setVersionUpdateTime(200L);
+        req.setPartitionVersionInfos(Collections.singletonList(partInfo));
+
+        syncVersion.invoke(new CloudFEVersionSynchronizer(), db, req);
+        Assertions.assertEquals(2L, partition.getCachedVisibleVersion());
+        Assertions.assertFalse(replica.isRowCountReported());
+        Assertions.assertFalse(base.getRowCountReported());
+        Assertions.assertEquals(TableIf.UNKNOWN_ROW_COUNT, table.getRowCountForIndex(40L, true));
     }
 
     private MaterializedIndex createTable(InternalCatalog catalog) {

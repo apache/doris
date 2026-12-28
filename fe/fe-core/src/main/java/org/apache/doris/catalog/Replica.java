@@ -32,6 +32,7 @@ import java.util.Comparator;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * This class represents the olap replica related metadata.
@@ -96,9 +97,13 @@ public abstract class Replica {
     private volatile long dataSize = 0;
     @SerializedName(value = "rc", alternate = {"rowCount"})
     private volatile long rowCount = 0;
+    private static final AtomicLong FIRST_LOAD_INVALIDATION_EPOCH = new AtomicLong(0);
+
     // Keep the count and its coverage together. Replica updates from other paths can change rowCount.
     @Getter
     private transient volatile RowCountReport rowCountReport;
+    private transient volatile long minRowCountVersion = 0;
+    private transient volatile long minRowCountEpoch = 0;
     @SerializedName(value = "st", alternate = {"state"})
     private volatile ReplicaState state;
 
@@ -252,23 +257,59 @@ public abstract class Replica {
     public record RowCountReport(long rows, long version) {
     }
 
+    public static long currentFirstLoadInvalidationEpoch() {
+        return FIRST_LOAD_INVALIDATION_EPOCH.get();
+    }
+
     public boolean isRowCountReported() {
         return rowCountReport != null;
     }
 
-    public synchronized void updateRowCountReport(long rows, long version) {
+    public boolean needsFirstLoadRowCountVersion() {
+        RowCountReport report = rowCountReport;
+        if (report == null) {
+            return rowCount == 0;
+        }
+        return report.rows() == 0 && report.version() <= Partition.PARTITION_INIT_VERSION;
+    }
+
+    public synchronized boolean updateRowCountReport(long rows, long version) {
+        return updateRowCountReport(rows, version, Long.MAX_VALUE);
+    }
+
+    public synchronized boolean updateRowCountReport(long rows, long version, long requestEpoch) {
+        if (minRowCountVersion > 0) {
+            if (version >= 0) {
+                if (version < minRowCountVersion) {
+                    return false;
+                }
+            } else if (rows == 0 && requestEpoch < minRowCountEpoch) {
+                return false;
+            }
+        }
         if (rowCountReport == null || version >= rowCountReport.version()) {
             setRowCount(rows);
             if (rowCountReport == null || rows != rowCountReport.rows() || version != rowCountReport.version()) {
                 rowCountReport = new RowCountReport(rows, version);
             }
         }
+        return true;
     }
 
-    public synchronized void clearZeroRowCountReport() {
-        if (rowCountReport != null && rowCountReport.rows() == 0) {
+    /**
+     * Invalidate any pre-first-load zero report and establish a freshness floor for subsequent reports.
+     *
+     * @return true if this replica already holds a valid post-first-load report
+     */
+    public synchronized boolean invalidatePreFirstLoadZeroReport() {
+        minRowCountVersion = Math.max(minRowCountVersion, Partition.PARTITION_INIT_VERSION + 1);
+        minRowCountEpoch = Math.max(minRowCountEpoch, FIRST_LOAD_INVALIDATION_EPOCH.incrementAndGet());
+        if (rowCountReport != null && rowCountReport.rows() == 0
+                && rowCountReport.version() <= Partition.PARTITION_INIT_VERSION) {
             rowCountReport = null;
         }
+        return rowCountReport != null
+                && (rowCountReport.rows() > 0 || rowCountReport.version() > Partition.PARTITION_INIT_VERSION);
     }
 
 
