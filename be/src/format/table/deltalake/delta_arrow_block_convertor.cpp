@@ -19,7 +19,6 @@
 
 #include <arrow/array/builder_nested.h>
 #include <arrow/array/builder_primitive.h>
-#include <arrow/extension/parquet_variant.h>
 #include <arrow/type.h>
 #include <arrow/util/key_value_metadata.h>
 #include <gen_cpp/ExternalTableSchema_types.h>
@@ -67,7 +66,6 @@ Status arrow_field(const TFieldPtr& ref, bool mapped, const DeltaVariantLayouts&
     }
     const auto& f = *ref.field_ptr;
     std::shared_ptr<arrow::DataType> type;
-    bool shredded = false;
     ColumnPtr sample;
     NullMap combined_nulls;
     // Mask children of null STRUCT rows as well as the child's own SQL nulls. Their
@@ -148,13 +146,12 @@ Status arrow_field(const TFieldPtr& ref, bool mapped, const DeltaVariantLayouts&
             RETURN_IF_ERROR(ParquetVariantShreddingEncoder::infer_schema(*input.column, input.nulls,
                                                                          &type));
         }
-        if (type) {
-            shredded = true;
-            break;
+        // Delta supplies the logical type. Spark 4.0 cannot read the Parquet VARIANT
+        // annotation, even for a two-field metadata/value group.
+        if (!type) {
+            type = arrow::struct_({arrow::field("metadata", arrow::binary(), false),
+                                   arrow::field("value", arrow::binary(), false)});
         }
-        type = arrow::extension::variant(
-                arrow::struct_({arrow::field("metadata", arrow::binary(), false),
-                                arrow::field("value", arrow::binary(), false)}));
         break;
     case TPrimitiveType::STRUCT: {
         arrow::FieldVector children;
@@ -203,11 +200,11 @@ Status arrow_field(const TFieldPtr& ref, bool mapped, const DeltaVariantLayouts&
         }
         metadata = arrow::KeyValueMetadata::Make({"PARQUET:field_id"}, {std::to_string(f.id)});
     }
-    if (shredded) {
+    if (f.type.type == TPrimitiveType::VARIANT) {
         if (!metadata) {
             metadata = std::make_shared<arrow::KeyValueMetadata>();
         }
-        metadata->Append(DeltaArrowBlockConvertor::SHREDDED_VARIANT_KEY, "true");
+        metadata->Append(DeltaArrowBlockConvertor::VARIANT_KEY, "true");
     }
     *out = arrow::field(f.name, std::move(type), f.is_optional, std::move(metadata));
     return Status::OK();
@@ -243,8 +240,6 @@ bool matches_scalar(const IDataType& type, const arrow::DataType& target) {
         return p == TYPE_VARBINARY || is_string_type(p);
     case arrow::Type::DATE32:
         return p == TYPE_DATEV2;
-    case arrow::Type::EXTENSION:
-        return p == TYPE_VARIANT;
     default:
         return false;
     }
@@ -299,8 +294,16 @@ Status write_values(const DataTypePtr& input_type, const DataTypeSerDe& serde, c
         }
         return Status::OK();
     }
-    if (p == TYPE_VARIANT && field->metadata() &&
-        field->metadata()->Contains(DeltaArrowBlockConvertor::SHREDDED_VARIANT_KEY)) {
+    // The marker distinguishes Variant storage from a user struct with the same fields.
+    if (field->metadata() && field->metadata()->Contains(DeltaArrowBlockConvertor::VARIANT_KEY)) {
+        if (p != TYPE_VARIANT) {
+            return Status::InvalidArgument("Expected Variant input for Delta field '{}'",
+                                           field->name());
+        }
+        // Only shredded layouts have a third (typed_value) child.
+        if (target.num_fields() == 2) {
+            return serde.write_column_to_arrow(input, nulls, builder, start, end, tz);
+        }
         const std::span<const uint8_t> sql_nulls =
                 nulls == nullptr ? std::span<const uint8_t> {}
                                  : std::span(nulls->data(), nulls->size());

@@ -675,7 +675,7 @@ TEST_F(VDeltaLakeTableWriterTest, ShreddedVariantLayoutBelongsToEachRolledFile) 
         const auto* schema = reader->metadata()->schema();
         ASSERT_EQ(schema->num_columns(), 6);
         const auto* node = schema->Column(0)->schema_node()->parent();
-        EXPECT_TRUE(node->logical_type()->is_variant());
+        EXPECT_TRUE(node->logical_type()->is_none());
         for (int index : {3, 5}) {
             const auto* member = schema->Column(index)->schema_node()->parent();
             EXPECT_TRUE(member->is_required());

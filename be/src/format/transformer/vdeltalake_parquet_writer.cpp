@@ -21,7 +21,7 @@
 #include <arrow/util/decimal.h>
 #include <arrow/util/key_value_metadata.h>
 #include <parquet/api/reader.h>
-#include <parquet/arrow/schema.h>
+#include <parquet/schema.h>
 #include <unicode/utf8.h>
 
 #include <algorithm>
@@ -35,7 +35,6 @@
 #include "core/column/column_struct.h"
 #include "core/column/column_vector.h"
 #include "format/table/parquet_utils.h"
-#include "runtime/exec_env.h"
 
 namespace doris {
 namespace {
@@ -213,46 +212,38 @@ std::optional<std::string> delta_bound(const ::parquet::Statistics& stats, bool 
     }
 }
 
-bool is_shredded_variant(const arrow::Field& field) {
+bool is_delta_variant(const arrow::Field& field) {
     return field.metadata() &&
-           field.metadata()->Contains(deltalake::DeltaArrowBlockConvertor::SHREDDED_VARIANT_KEY);
+           field.metadata()->Contains(deltalake::DeltaArrowBlockConvertor::VARIANT_KEY);
 }
 
 bool has_shredded_variant(const arrow::FieldVector& fields) {
     return std::ranges::any_of(fields, [](const auto& field) {
-        return is_shredded_variant(*field) || (field->type()->id() == arrow::Type::STRUCT &&
-                                               has_shredded_variant(field->type()->fields()));
+        if (is_delta_variant(*field)) {
+            return field->type()->num_fields() == 3;
+        }
+        return field->type()->id() == arrow::Type::STRUCT &&
+               has_shredded_variant(field->type()->fields());
     });
 }
 
-std::shared_ptr<::parquet::schema::GroupNode> annotate_variants(
-        const ::parquet::schema::GroupNode& group, const arrow::FieldVector& fields,
-        bool variant = false) {
-    ::parquet::schema::NodeVector children;
-    children.reserve(group.field_count());
+using VariantNodes = std::set<const ::parquet::schema::Node*, std::less<>,
+                              CustomStdAllocator<const ::parquet::schema::Node*>>;
+
+// The footer no longer identifies a Variant. Bind by ordinal so a regular STRUCT
+// named "a.b" cannot be confused with a Variant nested at a.b.
+void collect_variant_nodes(const ::parquet::schema::GroupNode& group,
+                           const arrow::FieldVector& fields, VariantNodes& variants) {
     for (int i = 0; i < group.field_count(); ++i) {
-        auto child = group.field(i);
-        if (!variant && fields[i]->type()->id() == arrow::Type::STRUCT) {
-            const auto& nested = static_cast<const ::parquet::schema::GroupNode&>(*child);
-            if (is_shredded_variant(*fields[i])) {
-                child = annotate_variants(nested, {}, true);
-            } else if (has_shredded_variant(fields[i]->type()->fields())) {
-                child = annotate_variants(nested, fields[i]->type()->fields());
-            }
+        const auto& field = *fields[i];
+        if (is_delta_variant(field)) {
+            variants.insert(group.field(i).get());
+        } else if (field.type()->id() == arrow::Type::STRUCT) {
+            // List and map leaves have repetition levels and never contribute row counts.
+            collect_variant_nodes(static_cast<const ::parquet::schema::GroupNode&>(*group.field(i)),
+                                  field.type()->fields(), variants);
         }
-        children.emplace_back(std::move(child));
     }
-    // GroupNode has one parent pointer per child. The old descriptor is used only to
-    // build this replacement tree and discarded before opening the writer.
-    if (variant) {
-        return std::static_pointer_cast<::parquet::schema::GroupNode>(
-                ::parquet::schema::GroupNode::Make(group.name(), group.repetition(), children,
-                                                   ::parquet::LogicalType::Variant(),
-                                                   group.field_id()));
-    }
-    return std::static_pointer_cast<::parquet::schema::GroupNode>(
-            ::parquet::schema::GroupNode::Make(group.name(), group.repetition(), children,
-                                               group.converted_type(), group.field_id()));
 }
 
 } // namespace
@@ -337,30 +328,14 @@ Status VDeltaLakeParquetWriter::close() {
 }
 
 arrow::Status VDeltaLakeParquetWriter::_open_file_writer() {
-    auto schema = _arrow_block_convertor->arrow_schema();
-    if (!has_shredded_variant(schema->fields())) {
-        return VParquetWriter::_open_file_writer();
+    // Shredded decimal4/decimal8 values need physical INT32/INT64 storage.
+    if (has_shredded_variant(_arrow_block_convertor->arrow_schema()->fields())) {
+        _parquet_writer_properties =
+                ::parquet::WriterProperties::Builder(*_parquet_writer_properties)
+                        .enable_store_decimal_as_integer()
+                        ->build();
     }
-    // Variant exact decimals use INT32/INT64 for decimal4/decimal8 and fixed bytes
-    // for decimal16. The same storage choice is legal for ordinary Delta decimals.
-    auto properties = ::parquet::WriterProperties::Builder(*_parquet_writer_properties)
-                              .enable_store_decimal_as_integer()
-                              ->build();
-    std::shared_ptr<::parquet::SchemaDescriptor> descriptor;
-    ARROW_RETURN_NOT_OK(::parquet::arrow::ToParquetSchema(schema.get(), *properties,
-                                                          *_arrow_properties, &descriptor));
-    try {
-        auto group = annotate_variants(*descriptor->group_node(), schema->fields());
-        descriptor.reset();
-        // The physical schema carries VARIANT(1). The three-field Arrow storage type
-        // cannot use Arrow's unshredded extension, so omit the plain struct ARROW:schema.
-        return ::parquet::arrow::FileWriter::Make(
-                ExecEnv::GetInstance()->arrow_memory_pool(),
-                ::parquet::ParquetFileWriter::Open(_outstream, std::move(group), properties),
-                std::move(schema), _arrow_properties, &_writer);
-    } catch (const ::parquet::ParquetException& e) {
-        return arrow::Status::IOError(e.what());
-    }
+    return VParquetWriter::_open_file_writer();
 }
 
 std::unique_ptr<ArrowBlockConvertor> VDeltaLakeParquetWriter::_create_arrow_block_convertor(
@@ -383,6 +358,9 @@ Status VDeltaLakeParquetWriter::collect_file_statistics_after_close(TDeltaLakeCo
     }
     int string_limit =
             _sink.__isset.stats_string_prefix_length ? _sink.stats_string_prefix_length : 32;
+    VariantNodes variants;
+    collect_variant_nodes(*metadata->schema()->group_node(),
+                          _arrow_block_convertor->arrow_schema()->fields(), variants);
     Paths visited;
     for (int col = 0; col < metadata->num_columns(); ++col) {
         const auto* descriptor = metadata->schema()->Column(col);
@@ -393,7 +371,7 @@ Status VDeltaLakeParquetWriter::collect_file_statistics_after_close(TDeltaLakeCo
         const auto& node = descriptor->schema_node();
         const auto* parent = node->parent();
         const ::parquet::schema::Node* variant = parent;
-        while (variant != nullptr && !variant->logical_type()->is_variant()) {
+        while (variant != nullptr && !variants.contains(variant)) {
             variant = variant->parent();
         }
         // Only metadata's definition levels describe the logical Variant's SQL nulls.
