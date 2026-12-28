@@ -24,6 +24,7 @@
 
 #include "core/column/column_decimal.h"
 #include "core/column/column_nothing.h"
+#include "core/column/column_nullable.h"
 #include "core/column/variant_v2/column_variant_v2.h"
 #include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
@@ -1061,6 +1062,43 @@ TEST_F(SchemaUtilTest, TestCastColumnWithExecuteFailure) {
     EXPECT_EQ(result->size(), 2);
     // TODO(lihangyu): ARRAY<IPv4> -> JSONB, the result will throw exception
     // EXPECT_EQ(result->get_data_at(0).size, 26);
+}
+
+TEST_F(SchemaUtilTest, MaterializedScalarKeepsIndependentSqlNulls) {
+    auto leaf = ColumnNullable::create(ColumnInt64::create(2, 42), ColumnUInt8::create(2, 0));
+    leaf->insert_default();
+    ColumnPtr result;
+    ASSERT_TRUE(variant_util::cast_column(
+                        {leaf->get_ptr(), make_nullable(std::make_shared<DataTypeInt64>()), ""},
+                        make_nullable(std::make_shared<DataTypeVariantV2>()), &result)
+                        .ok());
+    const auto& outer = assert_cast<const ColumnNullable&>(*result);
+    const auto& typed = assert_cast<const ColumnVariantV2&>(outer.get_nested_column());
+    EXPECT_EQ(&typed.typed_column(), leaf.get());
+    EXPECT_EQ(outer.get_null_map_data(), (NullMap {0, 0, 1}));
+    const ColumnNullable& input = *leaf;
+    EXPECT_NE(&outer.get_null_map_column(), &input.get_null_map_column());
+}
+
+TEST_F(SchemaUtilTest, MaterializedScalarValidatesVisibleValues) {
+    const auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto check = [&](MutableColumnPtr values, const DataTypePtr& type) {
+        auto leaf = ColumnNullable::create(std::move(values), ColumnUInt8::create(1, 0));
+        ColumnPtr result;
+        auto wrap = [&] {
+            return variant_util::cast_column({leaf->get_ptr(), make_nullable(type), ""}, target,
+                                             &result);
+        };
+        EXPECT_TRUE(wrap().is<ErrorCode::INVALID_ARGUMENT>());
+        leaf->get_null_map_data()[0] = 1;
+        ASSERT_TRUE(wrap().ok());
+        EXPECT_TRUE(result->is_null_at(0));
+    };
+    check(ColumnDateV2::create(1, DateV2Value<DateV2ValueType> {}),
+          std::make_shared<DataTypeDateV2>());
+    auto decimal = ColumnDecimal32::create(0, 2);
+    decimal->insert_value(Decimal32 {1000000000});
+    check(std::move(decimal), std::make_shared<DataTypeDecimal32>(9, 2));
 }
 
 TEST_F(SchemaUtilTest, TestCastColumnPropagatesVariantV2Failure) {
