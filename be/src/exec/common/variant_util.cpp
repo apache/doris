@@ -254,6 +254,21 @@ DataTypePtr get_base_type_of_array(const DataTypePtr& type) {
 }
 
 Status cast_column(const ColumnWithTypeAndName& arg, const DataTypePtr& type, ColumnPtr* result) {
+    // Keep the materialized scalar and its inner nulls. The SQL mask can change independently.
+    const auto primitive = arg.type->get_primitive_type();
+    if (type->get_primitive_type() == TYPE_VARIANT && type->is_nullable() &&
+        !is_string_type(primitive) && is_supported_variant_typed_identity(primitive) &&
+        is_column_nullable(*arg.column)) {
+        const auto& leaf = assert_cast<const ColumnNullable&>(*arg.column);
+        RETURN_IF_CATCH_EXCEPTION({
+            auto typed = ColumnVariantV2::create_typed(arg.column, remove_nullable(arg.type));
+            typed->validate_typed_rows();
+            *result = ColumnNullable::create(std::move(typed),
+                                             leaf.get_null_map_column().clone_resized(leaf.size()));
+        });
+        return Status::OK();
+    }
+
     ColumnsWithTypeAndName arguments {arg, {nullptr, type, type->get_name()}};
 
     auto function = SimpleFunctionFactory::instance().get_function("CAST", arguments, type);
