@@ -160,6 +160,7 @@ public class Backend implements Writable {
     private transient volatile long fileEncryptionHeartbeatTimeMs;
     private transient volatile long lanceApproxModeHeartbeatTimeMs;
     private transient volatile long nativeAvroHeartbeatTimeMs;
+    private transient volatile long icebergResidualHeartbeatTimeMs;
     // from config::pipeline_executor_size , default equal cpuCores
     @SerializedName("pipelineExecutorSize")
     private int pipelineExecutorSize = 1;
@@ -308,6 +309,12 @@ public class Backend implements Writable {
         if (isAlive() && avroHeartbeat >= PROCESS_START_TIME_MS
                 && Math.abs(System.currentTimeMillis() - avroHeartbeat) <= 3_000L * Config.heartbeat_interval_second) {
             capabilities.add("native-avro-reader");
+        }
+        long residualHeartbeat = icebergResidualHeartbeatTimeMs;
+        if (isAlive() && residualHeartbeat >= PROCESS_START_TIME_MS
+                && Math.abs(System.currentTimeMillis() - residualHeartbeat)
+                        <= 3_000L * Config.heartbeat_interval_second) {
+            capabilities.add("iceberg-scan-residual");
         }
         return Collections.unmodifiableSet(capabilities);
     }
@@ -943,6 +950,11 @@ public class Backend implements Writable {
         nativeAvroHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
                 && hbResponse.isNativeAvroReaderSupported() ? hbResponse.getHbTime() : 0;
         isChanged |= previousAvroCapabilityTime != 0 || nativeAvroHeartbeatTimeMs != 0;
+        // A legacy BE ignores the optional residual field, so a stale lease can expose filtered rows.
+        long previousResidualTime = icebergResidualHeartbeatTimeMs;
+        icebergResidualHeartbeatTimeMs = hbResponse.getStatus() == HbStatus.OK
+                && hbResponse.isIcebergScanResidualSupported() ? hbResponse.getHbTime() : 0;
+        isChanged |= previousResidualTime != 0 || icebergResidualHeartbeatTimeMs != 0;
         if (hbResponse.getStatus() == HbStatus.OK) {
             // An absent capability also clears support after a downgrade or legacy heartbeat replay.
             if (supportsPaimonRustReader != hbResponse.isPaimonRustReaderSupported()) {

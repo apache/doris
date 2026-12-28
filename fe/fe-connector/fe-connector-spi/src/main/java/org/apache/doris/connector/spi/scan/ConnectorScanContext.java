@@ -17,6 +17,9 @@
 
 package org.apache.doris.connector.spi.scan;
 
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionStage;
@@ -36,6 +39,20 @@ public final class ConnectorScanContext {
     private final AtomicLong filesEnumerated = new AtomicLong();
     private final AtomicLong splitsGenerated = new AtomicLong();
     private volatile long totalPartitions = -1;
+
+    private volatile Map<String, String> storageCredentialOverrides = Collections.emptyMap();
+
+    /**
+     * Storage credentials returned by synchronous planning, in BE property names. They belong to
+     * this request only. A streaming producer cannot change the already dispatched scan parameters.
+     */
+    public void setStorageCredentialOverrides(Map<String, String> overrides) {
+        storageCredentialOverrides = Collections.unmodifiableMap(new HashMap<>(overrides));
+    }
+
+    public Map<String, String> getStorageCredentialOverrides() {
+        return storageCredentialOverrides;
+    }
 
     public void cancel() {
         cancelled.set(true);

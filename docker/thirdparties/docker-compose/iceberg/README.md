@@ -178,7 +178,7 @@ stack requires the AWS, OSS, COS, and OBS bucket settings.
 ## Server-side scan planning regression
 
 The `iceberg` stack also starts `rest-scan-planning` and `scan-planning-init`.
-These services are required by `test_iceberg_rest_server_planning_guard` whenever
+Both the guard and STS suites require these services whenever
 `enableIcebergTest=true`. The existing `rest` service remains the Spark/Postgres
 baseline; the new REST service has its own disposable SQLite catalog and uses
 the private `scan-planning` bucket in the same MinIO service.
@@ -226,16 +226,30 @@ After starting the stack and FE/BE, run from the repository root:
 ```bash
 bash run-regression-test.sh --run -d external_table_p0/iceberg \
     -s test_iceberg_rest_server_planning_guard
+bash run-regression-test.sh --run -d external_table_p0/iceberg \
+    -s test_iceberg_rest_server_planning_sts
 ```
 
-The regression creates an empty table and a four-row table through a normal
+The guard suite creates an empty table and a four-row table through a normal
 client-planned catalog. It submits a real REST plan, reads a byte from every
 planned data file with restricted credentials, and checks that a manifest HEAD
-fails with HTTP 403. Doris server-planned reads must then report the explicit
-unsupported-mode error, including with restricted storage credentials. `DESC`,
-`SHOW CREATE TABLE`, and `INSERT` are also rejected during metadata acquisition;
-client-planned reads remain unchanged. Both enabled and disabled table caches
-are covered.
+fails with HTTP 403. The restricted reader must still return the expected data
+through server planning. The suite exercises both table cache settings, empty
+tables, COUNT, EXPLAIN, DESC, SHOW CREATE TABLE and historical partition filters
+after column renames. Writes and metadata table scans remain unsupported.
+For v3 tables the server task lacks the file sequence number, so Doris rejects
+requests for `_last_updated_sequence_number` and still supports `_row_id`.
+
+The STS suite obtains temporary credentials from MinIO using AssumeRole. A
+suite-local HTTP proxy forwards requests to the Docker REST service, forces
+server planning for one table and adds credentials and row filters to its real
+file tasks. FE must be able to reach the regression runner at `httpTvfHost`
+(default `externalEnvIp`) on a dynamically allocated port. The suite checks
+that an extra filter on a non-projected column affects the rows and COUNT, that
+a decimal boundary retains its precision and that a plan can supply the entire
+storage configuration. With caches disabled, a missing or mismatched session
+token must cause a 403. A fresh session must work, and removing the credentials
+must restore the denial. No cloud credentials are needed.
 
 An absent service, missing `/plan`, failed storage initialization, or an invalid
 storage-policy control **fails** the enabled suite. There is no capability-based
@@ -258,10 +272,6 @@ Do not share the generated YAML between simultaneously running stacks. Set the
 matching host/ports and `enableIcebergTest=true` in your local regression config.
 The new catalog is ephemeral across container recreation; the suite recreates
 its own tables. The bucket remains in MinIO's existing data volume.
-
-This bug regression does not simulate an additional server row policy. A
-client-supplied filter and a server-imposed policy are different contracts;
-server-forced planning mode is covered separately by real RESTCatalog unit tests.
 
 ## Encrypted HMS metadata regression
 

@@ -286,6 +286,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                         ? null : tracked.retainLease();
                 this.table = loaded;
                 try {
+                    IcebergScanPlanning.rejectServerSideScanPlanning(loaded, db + "." + tableName);
                     IcebergEncryptionRead.checkWrite(loaded);
                     IcebergEncryptionRead.checkRestWrite(loaded, catalogFlavor, context);
                     validateBoundWriteGeneration(ctx, loaded);

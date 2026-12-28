@@ -50,6 +50,15 @@ public final class SchemaAwareDataTableScan extends DataTableScan {
         return new SchemaAwareDataTableScan(table, table.schema(), context);
     }
 
+    /** Keep the SDK's REST implementation and request context, changing only its task parser's table. */
+    public static TableScan withPlanningTable(TableScan scan, Table table) {
+        if (!(scan instanceof DataTableScan)) {
+            return scan;
+        }
+        DataTableScan nativeScan = (DataTableScan) scan;
+        return nativeScan.newRefinedScan(table, nativeScan.tableSchema(), nativeScan.context());
+    }
+
     /**
      * Gives native local manifest planning a request-local FileIO, preserving the complete scan context.
      * Custom tables/scans may implement different planning semantics and must keep their original behavior.

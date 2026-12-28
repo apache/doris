@@ -1250,12 +1250,15 @@ public class IcebergWritePlanProvider implements ConnectorWritePlanProvider {
             }
         };
         try {
-            return resourceTracker == null
+            Table writable = resourceTracker == null
                     ? IcebergStatementScope.sharedWritableTable(
                             session, handle.getDbName(), handle.getTableName(), loader)
                     : IcebergStatementScope.sharedTrackedWritableTable(
                             session, handle.getDbName(), handle.getTableName(), resourceTracker, loader,
                             table -> IcebergConnector.cachedTableCleanup(table, catalogProps.getFlavor())).table();
+            IcebergScanPlanning.rejectServerSideScanPlanning(
+                    writable, handle.getDbName() + "." + handle.getTableName());
+            return writable;
         } catch (RuntimeException failure) {
             throw IcebergExceptionUtils.wrapTableAbsenceFailure(handle, failure);
         }

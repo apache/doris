@@ -35,8 +35,7 @@ final class IcebergScanPlanning {
 
     static void rejectServerSideScanPlanning(Table table, String tableName) {
         if (requiresServerSideScanPlanning(table)) {
-            // Doris cannot consume server tasks/residuals or scan-scoped credentials yet, so reject before
-            // local manifest I/O.
+            // This path cannot enforce server tasks and their residuals. Fail before local manifest I/O.
             throw new DorisConnectorException("Iceberg server-side scan planning is not supported for table "
                     + tableName + "; configure the REST catalog to use client-side scan planning");
         }

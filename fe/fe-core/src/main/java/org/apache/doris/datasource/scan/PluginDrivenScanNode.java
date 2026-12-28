@@ -97,6 +97,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QeProcessorImpl;
 import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.rpc.FileScanEncryption;
+import org.apache.doris.rpc.FileScanRequirements;
 import org.apache.doris.spi.Split;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TBlobReadResource;
@@ -107,6 +108,8 @@ import org.apache.doris.thrift.TFileCompressType;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileTextScanRangeParams;
+import org.apache.doris.thrift.TPlanNode;
+import org.apache.doris.thrift.TPlanNodeType;
 import org.apache.doris.thrift.TPushAggOp;
 import org.apache.doris.thrift.TScanRangeLocations;
 import org.apache.doris.thrift.TTableFormatFileDesc;
@@ -199,6 +202,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
     // -1 / false until computeBatchMode runs.
     private long streamingSplitEstimate = -1;
     private boolean streamingBatch;
+    private boolean hasRangeFilter;
 
     // FIX-E (explain gap): native (ORC/Parquet) vs total scan-range counts accumulated in getSplits()
     // from ConnectorScanRange.isNativeReadRange(), surfaced to the connector's appendExplainInfo for the
@@ -2044,10 +2048,28 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 // Connectors that just list files are unaffected: they never read this.
                 .explainOnly(isExplainOnly())
                 .build();
+        ConnectContext owner = ConnectContext.get();
+        if (owner != null && owner.getExecutor() != null) {
+            owner.getExecutor().registerQueryCancellationCallback(request.getScanContext()::cancel);
+        }
         List<ConnectorScanRange> ranges = executeWithProfileFinalization(
                 () -> readMetadata(() -> onPluginClassLoader(scanProvider,
                         () -> scanProvider.planScan(connectorSession, request))),
                 () -> collectAndAppendConnectorScanProfiles(scanProvider));
+
+        // Eager planning may issue credentials after prepareScanRangeParams populated the table
+        // defaults. Keep this map private to the scan, including on a statement memo hit.
+        Map<String, String> overrides = request.getScanContext().getStorageCredentialOverrides();
+        if (!overrides.isEmpty()) {
+            Map<String, String> storage = params.isSetProperties()
+                    ? new HashMap<>(params.getProperties()) : new HashMap<>();
+            storage.putAll(overrides);
+            // prepareScanRangeParams fingerprinted the table identity before eager planning.
+            if (getFileFormatType() == TFileFormatType.FORMAT_PARQUET) {
+                setNativeS3CacheKey(storage);
+            }
+            params.setProperties(storage);
+        }
 
         if (variantCompatibilityDeferred) {
             checkVariantBackendCompatibility(
@@ -2761,6 +2783,9 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
         // Delegate format-specific Thrift construction to the connector SPI
         scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
+        if (FileScanRequirements.hasRangeFilter(tableFormatFileDesc)) {
+            hasRangeFilter = true;
+        }
         if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())) {
             // Shared protection fences late encrypted files without changing a range's physical reader.
             params.setFormatType(rangeDesc.getFormatType());
@@ -2774,6 +2799,16 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         rangeDesc.setTableFormatParams(tableFormatFileDesc);
     }
 
+
+    @Override
+    protected void toThrift(TPlanNode planNode) {
+        super.toThrift(planNode);
+        if (hasRangeFilter) {
+            // A backend can restart after the capability check. An older reader would ignore
+            // an optional filter field but must reject an unknown execution node.
+            planNode.setNodeType(TPlanNodeType.FILE_SCAN_NODE_WITH_RANGE_FILTERS);
+        }
+    }
 
     @Override
     protected boolean isFileCacheAdmissionApplicable() {

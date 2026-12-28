@@ -55,8 +55,8 @@ under the License.
           of the latter two means bumping this property as well (and fe-extension-spi means bumping
           all five families).
         -->
-        <!-- Carry the target file size on connector rewrite groups. -->
-        <connector.plugin.api.version>55.0</connector.plugin.api.version>
+        <!-- Allow eager scan planning to supply scan-scoped storage credentials. -->
+        <connector.plugin.api.version>56.0</connector.plugin.api.version>
     </properties>
 
     <modules>
