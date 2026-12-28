@@ -935,7 +935,9 @@ public class BindSink implements AnalysisRuleFactory {
         ExternalDatabase database = pair.first;
         PluginDrivenExternalTable table = pair.second;
         LogicalPlan child = ((LogicalPlan) sink.child());
-        PluginDrivenExternalTable.WriteSchemaSnapshot targetMetadata = table.getWriteSchemaSnapshot();
+        PluginDrivenExternalTable.WriteSchemaSnapshot targetMetadata = sink.isRewrite()
+                ? table.getWriteSchemaSnapshot(ctx.cascadesContext.getStatementContext().getSnapshot(table))
+                : table.getWriteSchemaSnapshot();
         List<Column> resolvedTargetSchema = ctx.cascadesContext.getStatementContext()
                 .getConnectorWriteSchema(table.getId())
                 .orElseGet(targetMetadata::getFullSchema);

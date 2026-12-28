@@ -30,7 +30,6 @@ import com.google.common.collect.Maps;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.PartitionSpec;
-import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableScan;
 import org.apache.iceberg.data.GenericRecord;
@@ -80,9 +79,11 @@ public class RewriteDataFilePlanner {
         this.sessionZone = sessionZone;
     }
 
-    /** Plans input files against the operation's read snapshot and bound schema. */
-    public List<RewriteDataGroup> planAndOrganizeTasks(Table icebergTable, Long snapshotId, Schema schema) {
-        try (CloseableIterable<FileScanTask> allTasks = planFileScanTasks(icebergTable, snapshotId, schema)) {
+    /**
+     * Plan and organize file scan tasks into rewrite groups
+     */
+    public List<RewriteDataGroup> planAndOrganizeTasks(Table icebergTable) {
+        try (CloseableIterable<FileScanTask> allTasks = planFileScanTasks(icebergTable)) {
             // Step 1: Plan FileScanTask from Iceberg table
             // Step 2: First layer - Group tasks by partition (without filtering files)
             Map<StructLikeWrapper, List<FileScanTask>> filesByPartition = groupTasksByPartition(allTasks);
@@ -104,11 +105,12 @@ public class RewriteDataFilePlanner {
     /**
      * Plan FileScanTask from Iceberg table
      */
-    CloseableIterable<FileScanTask> planFileScanTasks(Table icebergTable, Long snapshotId, Schema schema) {
-        TableScan tableScan = IcebergScanPlanning.newRewriteScan(icebergTable).project(schema);
-        if (snapshotId != null && snapshotId >= 0) {
-            tableScan = tableScan.useSnapshot(snapshotId);
-        } else if (snapshotId == null && icebergTable.currentSnapshot() != null) {
+    CloseableIterable<FileScanTask> planFileScanTasks(Table icebergTable) {
+        // Create table scan with optional filters
+        TableScan tableScan = IcebergScanPlanning.newRewriteScan(icebergTable).project(icebergTable.schema());
+
+        // Use current snapshot if available
+        if (icebergTable.currentSnapshot() != null) {
             tableScan = tableScan.useSnapshot(icebergTable.currentSnapshot().snapshotId());
         }
 
@@ -123,7 +125,7 @@ public class RewriteDataFilePlanner {
         if (parameters.hasWhereCondition()) {
             ConnectorExpression where = parameters.getWhereCondition().getExpression();
             List<Expression> predicates = IcebergPredicateConverter.forTable(
-                    icebergTable, schema, sessionZone,
+                    icebergTable, icebergTable.schema(), sessionZone,
                     IcebergPredicateConverter.Mode.REWRITE).convert(where);
             if (predicates.size() < countTopLevelConjuncts(where)) {
                 throw new DorisConnectorException(
@@ -137,10 +139,6 @@ public class RewriteDataFilePlanner {
         // Ignore residuals to avoid reading data files unnecessarily
         tableScan = tableScan.ignoreResiduals();
 
-        // A resolved empty read must stay empty if the first append arrived after the operation began.
-        if (snapshotId != null && snapshotId < 0) {
-            return CloseableIterable.empty();
-        }
         return tableScan.planFiles();
     }
 

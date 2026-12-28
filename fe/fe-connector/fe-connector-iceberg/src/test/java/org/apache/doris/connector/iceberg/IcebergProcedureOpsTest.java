@@ -234,65 +234,43 @@ public class IcebergProcedureOpsTest {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db1"));
-        Table table = catalog.createTable(TableIdentifier.of("db1", "t"),
-                new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
-        IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(
-                -1L, null, table.schema().schemaId());
+        TableIdentifier id = TableIdentifier.of("db1", "t");
+        Table table = catalog.createTable(id, new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())));
+        ConnectorSession driver = new ScopeSession(1L, "driver", new TestStatementScope());
+        IcebergStatementScope.sharedTable(driver, "db1", "t", () -> table);
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(-1L, null, 0);
         append(catalog, "first", 1L);
-
-        Assertions.assertTrue(planPinnedRewrite(catalog, handle, null, false).isEmpty());
-    }
-
-    @Test
-    public void planRewriteBindsWhereToTheOperationSchemaAfterARename() {
-        InMemoryCatalog catalog = tableWithThreeSmallFiles();
-        Table table = catalog.loadTable(TableIdentifier.of("db1", "t"));
-        IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(
-                table.currentSnapshot().snapshotId(), null, table.schema().schemaId());
-        table.updateSchema().renameColumn("id", "event_id").commit();
-        ConnectorPredicate where = new ConnectorPredicate(new ConnectorComparison(ConnectorComparison.Operator.EQ,
-                new ConnectorColumnRef("id", ConnectorType.of("INT")),
-                new ConnectorLiteral(ConnectorType.of("INT"), 1L)));
-
-        Assertions.assertEquals(3, planPinnedRewrite(catalog, handle, where, true).size());
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = catalog.loadTable(id);
+        IcebergProcedureOps procedures = new IcebergProcedureOps(Collections.emptyMap(), ops, null);
+        Assertions.assertTrue(procedures.planRewrite(driver, handle, "rewrite_data_files",
+                ImmutableMap.of("rewrite-all", "true"), null, Collections.emptyList()).isEmpty());
     }
 
     @Test
     public void planRewriteKeepsASchemaOnlyGenerationWhenALaterSnapshotArrives() {
         InMemoryCatalog catalog = tableWithThreeSmallFiles();
-        Table table = catalog.loadTable(TableIdentifier.of("db1", "t"));
+        TableIdentifier id = TableIdentifier.of("db1", "t");
+        Table table = catalog.loadTable(id);
         table.updateSchema().renameColumn("id", "event_id").commit();
+        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
+        ops.table = table;
+        ConnectorSession driver = new ScopeSession(1L, "driver", new TestStatementScope());
+        IcebergStatementScope.sharedTable(driver, "db1", "t", () -> table);
         IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(
                 table.currentSnapshot().snapshotId(), null, table.schema().schemaId());
+        table.updateSchema().renameColumn("event_id", "id").commit();
         append(catalog, "later", 1L);
+        ops.table = catalog.loadTable(id);
         ConnectorPredicate where = new ConnectorPredicate(new ConnectorComparison(ConnectorComparison.Operator.EQ,
                 new ConnectorColumnRef("event_id", ConnectorType.of("INT")),
                 new ConnectorLiteral(ConnectorType.of("INT"), 1L)));
-
-        Assertions.assertEquals(3, planPinnedRewrite(catalog, handle, where, true).size());
-    }
-
-    @Test
-    public void planRewriteRejectsAnUnavailableOperationSchema() {
-        InMemoryCatalog catalog = tableWithThreeSmallFiles();
-        Table table = catalog.loadTable(TableIdentifier.of("db1", "t"));
-        IcebergTableHandle handle = new IcebergTableHandle("db1", "t").withSnapshot(
-                table.currentSnapshot().snapshotId(), null, 999L);
-
-        DorisConnectorException exception = Assertions.assertThrows(DorisConnectorException.class,
-                () -> planPinnedRewrite(catalog, handle, null, false));
-        Assertions.assertTrue(exception.getMessage().contains("Rewrite read schema 999 is no longer available"));
-    }
-
-    private static List<ConnectorRewriteGroup> planPinnedRewrite(InMemoryCatalog catalog, IcebergTableHandle handle,
-            ConnectorPredicate where, boolean authenticated) {
-        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
-        ops.table = catalog.loadTable(TableIdentifier.of("db1", "t"));
         IcebergProcedureOps procedures = new IcebergProcedureOps(Collections.emptyMap(), ops,
-                authenticated ? new RecordingConnectorContext() : null);
-        return procedures.planRewrite(SESSION, handle, "rewrite_data_files",
-                ImmutableMap.of("rewrite-all", "true", "max-file-group-size-bytes", "1024"),
-                where, Collections.emptyList());
+                new RecordingConnectorContext());
+        List<ConnectorRewriteGroup> groups = procedures.planRewrite(driver, handle, "rewrite_data_files",
+                ImmutableMap.of("rewrite-all", "true"), where, Collections.emptyList());
+        Assertions.assertEquals(ImmutableSet.of("s3://b/db1/f1.parquet", "s3://b/db1/f2.parquet",
+                "s3://b/db1/f3.parquet"), groups.get(0).getDataFilePaths());
     }
 
     @Test
@@ -358,19 +336,6 @@ public class IcebergProcedureOpsTest {
         Assertions.assertEquals(
                 "min-file-size-bytes must be less than or equal to max-file-size-bytes", e.getMessage());
         Assertions.assertTrue(ops.log.isEmpty(), "validation must fail before the catalog is loaded");
-    }
-
-    @Test
-    public void planRewriteRejectsAnUnresolvedHandleFromAnOlderFrontend() {
-        RecordingIcebergCatalogOps ops = new RecordingIcebergCatalogOps();
-        IcebergProcedureOps procOps = new IcebergProcedureOps(Collections.emptyMap(), ops, null);
-        ConnectorSession session = new ScopeSession(1L, "legacy-fe-rewrite", new TestStatementScope());
-
-        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
-                () -> procOps.planRewrite(session, new IcebergTableHandle("db1", "t"), "rewrite_data_files",
-                        Collections.emptyMap(), null, Collections.emptyList()));
-        Assertions.assertTrue(error.getMessage().contains("Upgrade Doris FE"), error::getMessage);
-        Assertions.assertTrue(ops.log.isEmpty(), "reject the unresolved handle before loading the table");
     }
 
     @Test

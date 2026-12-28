@@ -24,7 +24,6 @@ import org.apache.doris.connector.iceberg.rewrite.RewriteDataFilePlanner;
 import org.apache.doris.connector.iceberg.rewrite.RewriteDataGroup;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
-import org.apache.doris.connector.spi.ConnectorStatementScope;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
@@ -36,7 +35,6 @@ import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.kerberos.HadoopAuthenticator;
 
 import org.apache.iceberg.BaseTable;
-import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
@@ -161,12 +159,6 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             throw new DorisConnectorException("Unsupported distributed iceberg procedure: " + procedureName);
         }
         IcebergTableHandle handle = (IcebergTableHandle) table;
-        // Older frontends pass the unresolved table handle and let each worker pin its own read.
-        if (session != null && session.getStatementScope() != ConnectorStatementScope.NONE
-                && !handle.hasRewriteSnapshot()) {
-            throw new DorisConnectorException(
-                    "The frontend must provide a shared Iceberg rewrite snapshot. Upgrade Doris FE.");
-        }
         IcebergRewriteDataFilesAction action = new IcebergRewriteDataFilesAction(
                 properties, partitionNames, whereCondition);
         action.validate();
@@ -266,18 +258,21 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             checkRestManifestWrite(table, IcebergExecuteActionFactory.REWRITE_DATA_FILES);
             IcebergWriterHelper.validateWriteFormat(table);
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
-            return planRewriteGroups(IcebergScanPlanning.requiresServerSideScanPlanning(table)
-                    ? table : wrapTableForProcedure(table), handle, planner);
+            return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
+                    ? table : wrapTableForProcedure(table));
         };
+        IcebergStatementScope.RewriteRead read = IcebergStatementScope.rewriteRead(session, handle);
+        Supplier<List<RewriteDataGroup>> plan = () -> read == null
+                ? ops.withTable(handle.getDbName(), handle.getTableName(), planTasks)
+                : planTasks.apply(read.table());
         List<RewriteDataGroup> groups;
         if (context == null) {
-            groups = ops.withTable(handle.getDbName(), handle.getTableName(), planTasks);
+            groups = plan.get();
         } else {
             try {
                 // A server-planned table (RESTTable) keeps its own newScan(), which asks the REST server for the
                 // file scan tasks; rebuilding it as a plain BaseTable would plan from local manifests instead.
-                groups = context.executeAuthenticated(() -> ops.withTable(handle.getDbName(), handle.getTableName(),
-                        planTasks));
+                groups = context.executeAuthenticated(plan::get);
             } catch (DorisConnectorException e) {
                 throw e;
             } catch (Exception e) {
@@ -297,13 +292,6 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
             // These maintenance actions can create plaintext manifests even without a native data sink.
             IcebergEncryptionRead.checkRestWrite(table, IcebergCatalogProperties.of(properties).getFlavor(), context);
         }
-    }
-
-    private List<RewriteDataGroup> planRewriteGroups(Table table, IcebergTableHandle handle,
-            RewriteDataFilePlanner planner) {
-        Long snapshotId = handle.isSnapshotResolved() ? Long.valueOf(handle.getSnapshotId()) : null;
-        Schema schema = handle.requireRewriteSchema(table);
-        return planner.planAndOrganizeTasks(table, snapshotId, schema);
     }
 
     /**

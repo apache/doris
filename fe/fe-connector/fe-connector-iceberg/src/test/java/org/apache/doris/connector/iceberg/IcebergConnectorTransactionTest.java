@@ -3119,6 +3119,34 @@ public class IcebergConnectorTransactionTest {
     }
 
     @Test
+    public void rewriteUsesTheReadSchemaAfterAnAppendWithANewPartitionSpec() {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned());
+        String path = "s3://b/db1/t1/old.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), path, 5L)).commit();
+        long snapshot = table.currentSnapshot().snapshotId();
+        table.updateSchema().renameColumn("name", "payload").commit();
+        table.updateSpec().addField("name", Expressions.ref("id")).commit();
+        IcebergTableHandle read = new IcebergTableHandle("db1", "t1")
+                .withSnapshot(snapshot, null, table.schema().schemaId())
+                .withRewriteFileScope(Collections.singleton(path));
+        table.newAppend().appendFile(partitionedDataFile(
+                table.spec(), "s3://b/db1/t1/new.parquet", 1L, "name=1")).commit();
+
+        RecordingIcebergCatalogOps ops = opsReturning(catalog.loadTable(id));
+        IcebergScanPlanProvider scans = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), ops);
+        Assertions.assertEquals(Optional.of(path), scans.planScan(SESSION,
+                ConnectorScanRequest.builder(read, Collections.emptyList()).build()).get(0).getPath());
+        IcebergConnectorTransaction txn = txnFor(ops, new RecordingConnectorContext());
+        txn.beginWrite(SESSION, "db1", "t1", new IcebergWriteContext(WriteOperation.REWRITE,
+                false, Collections.emptyMap(), Optional.empty(), snapshot, true));
+        txn.registerRewriteSourceFiles(Collections.singleton(path));
+        Assertions.assertEquals(1, txn.getFilesToDeleteCount());
+    }
+
+    @Test
     public void registerRewriteSourceFilesRunsRederiveInsideAuthenticator() {
         // The pinned-snapshot re-derive reads the manifest list + manifests (remote IO on kerberized HDFS /
         // lazy-client S3), so it must run under executeAuthenticated like commit()'s manifest scan — a bare

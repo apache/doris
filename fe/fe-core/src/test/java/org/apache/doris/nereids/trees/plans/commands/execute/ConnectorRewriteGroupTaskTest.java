@@ -22,6 +22,7 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.cache.NereidsSqlCacheManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.connector.ConnectorSessionBuilder;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
@@ -214,10 +215,13 @@ public class ConnectorRewriteGroupTaskTest {
         parent.getStatementContext().setSnapshot(new MvccTableInfo(table), snapshot);
         ConnectContext previous = ConnectContext.get();
         try {
+            ConnectorTransaction transaction = Mockito.mock(ConnectorTransaction.class);
             for (int i = 0; i < 2; i++) {
                 ConnectorRewriteGroupTask task = new ConnectorRewriteGroupTask(group, 7L,
-                        Mockito.mock(ConnectorTransaction.class), table, parent, null);
+                        transaction, table, parent, null);
                 ConnectContext context = Deencapsulation.invoke(task, "buildConnectContext");
+                Assertions.assertSame(transaction,
+                        ConnectorSessionBuilder.from(context).build().getCurrentTransaction().orElseThrow());
                 // Each worker loads its own projection from the retained version.
                 context.getStatementContext().loadSnapshots(table, Optional.empty(), Optional.empty());
                 Optional<MvccSnapshot> read = MvccUtil.getSnapshotFromContext(

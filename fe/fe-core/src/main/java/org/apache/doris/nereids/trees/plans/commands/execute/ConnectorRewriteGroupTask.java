@@ -136,7 +136,6 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
             ConnectContext taskConnectContext = buildConnectContext();
             StatementContext stmtCtx = taskConnectContext.getStatementContext();
             stmtCtx.setRewriteSourceFilePaths(new ArrayList<>(group.getDataFilePaths()));
-            stmtCtx.setRewriteSharedTransaction(sharedTransaction);
 
             // Step 2: Build the INSERT-SELECT plan (rewrite-tagged connector sink) for this group.
             RewriteTableCommand taskLogicalPlan = buildRewriteLogicalPlan();
@@ -275,6 +274,7 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
 
         StatementContext statementContext = new StatementContext();
         statementContext.setConnectContext(taskContext);
+        statementContext.setRewriteSharedTransaction(sharedTransaction);
         taskContext.setStatementContext(statementContext);
         operationSnapshot.ifPresent(snapshot ->
                 statementContext.setLatestSnapshotFence(new MvccTableInfo(dorisTable), snapshot));

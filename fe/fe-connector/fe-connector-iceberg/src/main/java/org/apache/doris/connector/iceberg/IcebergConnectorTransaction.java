@@ -144,6 +144,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     private final ConnectorContext context;
     private final IcebergCatalogResourceTracker resourceTracker;
     private final String catalogFlavor;
+    private final IcebergStatementScope.RewriteRead rewriteRead;
     private final List<TIcebergCommitData> commitDataList = new ArrayList<>();
     // The raw data locations the sinks of this write commit their files under, registered by planWrite for
     // every sink it builds (several for a rewrite_data_files whose groups each plan one). Guarded by this,
@@ -219,11 +220,22 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
     IcebergConnectorTransaction(long transactionId, IcebergCatalogOps catalogOps,
             ConnectorContext context, IcebergCatalogResourceTracker resourceTracker, String catalogFlavor) {
+        this(transactionId, catalogOps, context, resourceTracker, catalogFlavor, null);
+    }
+
+    IcebergConnectorTransaction(long transactionId, IcebergCatalogOps catalogOps, ConnectorContext context,
+            IcebergCatalogResourceTracker resourceTracker, String catalogFlavor,
+            IcebergStatementScope.RewriteRead rewriteRead) {
+        this.rewriteRead = rewriteRead;
         this.transactionId = transactionId;
         this.catalogOps = catalogOps;
         this.context = context;
         this.resourceTracker = resourceTracker;
         this.catalogFlavor = catalogFlavor;
+    }
+
+    IcebergStatementScope.RewriteRead getRewriteRead() {
+        return rewriteRead;
     }
 
     /**
