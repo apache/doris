@@ -31,6 +31,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.GenericBlobMetadata;
@@ -185,23 +186,36 @@ class IcebergRestEncryptionTest {
                         fixture.metadata.set(writer.current());
                     }
                 }
-                // A successful statement must not authorize the next one after KMS permission is revoked.
-                FixtureKms.denied.set(true);
-                RuntimeException denied = Assertions.assertThrows(RuntimeException.class,
-                        () -> fixture.connector.getScanPlanProvider().planScan(null, request));
-                Throwable cause = denied;
-                while (cause.getCause() != null) {
-                    cause = cause.getCause();
-                }
-                Assertions.assertEquals("Fixture KMS denied decryption", cause.getMessage());
-                FixtureKms.denied.set(false);
-                Assertions.assertEquals(2, fixture.connector.getScanPlanProvider().planScan(null, request).size());
-                Assertions.assertEquals(etags, fixture.notModifiedResponses.get() > 0,
-                        "Conditional-response cases must exercise the SDK's actual HTTP 304 cache path");
+                fixture.assertReauthorization(request, 2, etags);
             }
         } finally {
             FixtureKms.denied.set(false);
             FixtureKms.wrongKey.set(false);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(ints = {3, 4})
+    void conditionalPositionDeleteScansReauthorizeAfterWarmReads(int version) throws Exception {
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        context.connectorConfig = Map.of("enable_encryption_read", "true");
+        context.nativeFileEncryptionSupported = true;
+        try (MemoryEncryptedTable writer = new MemoryEncryptedTable(version)) {
+            BaseTable table = new BaseTable(writer, "fixture");
+            DataFile data = writer.append();
+            // Planning reads the encrypted delete manifest without opening the Puffin payload.
+            String path = table.location() + "/deletes.puffin";
+            NativeEncryptionOutputFile dv = writer.manager.encrypt(writer.raw.newOutputFile(path));
+            table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                    .withPath(path).withFormat(FileFormat.PUFFIN).withFileSizeInBytes(100).withRecordCount(1)
+                    .withReferencedDataFile(data.location()).withContentOffset(4L).withContentSizeInBytes(40L)
+                    .withEncryptionKeyMetadata(dv.keyMetadata().copyWithLength(100)).build()).commit();
+            try (Fixture fixture = new Fixture(true, writer.current(), true, context, true)) {
+                ConnectorScanRequest request = ConnectorScanRequest.builder(IcebergTableHandle.forSystemTable(
+                        "db", "encrypted", "position_deletes", -1L, null, -1L), List.of()).build();
+                Assertions.assertEquals(1, fixture.connector.getScanPlanProvider().planScan(null, request).size());
+                fixture.assertReauthorization(request, 1, true);
+            }
         }
     }
 
@@ -258,11 +272,12 @@ class IcebergRestEncryptionTest {
     }
 
     @ParameterizedTest
-    @ValueSource(booleans = {false, true})
-    void conditionalLoadsIsolateSnapshotsAndPreserveLazyHistoryAndMetadata(boolean refsOnly) throws Exception {
+    @CsvSource({"3, false", "3, true", "4, false", "4, true"})
+    void conditionalLoadsIsolateSnapshotsAndPreserveLazyHistoryAndMetadata(int version, boolean refsOnly)
+            throws Exception {
         FixtureKms.denied.set(false);
         FixtureKms.wrongKey.set(false);
-        try (MemoryEncryptedTable writer = new MemoryEncryptedTable()) {
+        try (MemoryEncryptedTable writer = new MemoryEncryptedTable(version)) {
             writer.append();
             long historical = writer.current().currentSnapshot().snapshotId();
             writer.append();
@@ -410,12 +425,20 @@ class IcebergRestEncryptionTest {
         private final StandardEncryptionManager manager = new StandardEncryptionManager(
                 List.of(), "fixture-key", 16, new FixtureKms());
         private final FileIO io = EncryptingFileIO.combine(raw, manager);
-        private TableMetadata metadata = TableMetadata.newTableMetadata(
-                new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
-                PartitionSpec.unpartitioned(), SortOrder.unsorted(), "memory://rest-" + UUID.randomUUID(),
-                Map.of("format-version", "3", "encryption.key-id", "fixture-key"));
+        private TableMetadata metadata;
 
-        private void append() throws Exception {
+        private MemoryEncryptedTable() {
+            this(3);
+        }
+
+        private MemoryEncryptedTable(int version) {
+            metadata = TableMetadata.newTableMetadata(
+                    new Schema(Types.NestedField.required(1, "id", Types.IntegerType.get())),
+                    PartitionSpec.unpartitioned(), SortOrder.unsorted(), "memory://rest-" + UUID.randomUUID(),
+                    Map.of("format-version", Integer.toString(version), "encryption.key-id", "fixture-key"));
+        }
+
+        private DataFile append() throws Exception {
             String path = metadata.location() + "/" + UUID.randomUUID() + ".parquet";
             NativeEncryptionOutputFile output = manager.encrypt(raw.newOutputFile(path));
             try (var stream = output.encryptingOutputFile().create()) {
@@ -427,6 +450,7 @@ class IcebergRestEncryptionTest {
                     .withFormat("parquet").withFileSizeInBytes(length).withRecordCount(1)
                     .withEncryptionKeyMetadata(output.keyMetadata().copyWithLength(length)).build();
             new BaseTable(this, "fixture").newFastAppend().appendFile(data).commit();
+            return data;
         }
 
         @Override
@@ -592,6 +616,25 @@ class IcebergRestEncryptionTest {
             Field session = IcebergConnector.class.getDeclaredField("restSessionCatalog");
             session.setAccessible(true);
             catalogIo = IcebergConnector.restCatalogFileIO(session.get(connector));
+        }
+
+        private void assertReauthorization(ConnectorScanRequest request, int expectedRanges, boolean etags) {
+            int before = notModifiedResponses.get();
+            FixtureKms.denied.set(true);
+            try {
+                RuntimeException denied = Assertions.assertThrows(RuntimeException.class,
+                        () -> connector.getScanPlanProvider().planScan(null, request));
+                Throwable cause = denied;
+                while (cause.getCause() != null) {
+                    cause = cause.getCause();
+                }
+                Assertions.assertEquals("Fixture KMS denied decryption", cause.getMessage());
+                Assertions.assertEquals(etags, notModifiedResponses.get() > before,
+                        "Conditional requests must exercise HTTP 304 while KMS access is denied");
+            } finally {
+                FixtureKms.denied.set(false);
+            }
+            Assertions.assertEquals(expectedRanges, connector.getScanPlanProvider().planScan(null, request).size());
         }
 
         private Table load() {
