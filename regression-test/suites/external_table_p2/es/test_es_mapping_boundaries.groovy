@@ -90,11 +90,20 @@ suite("test_es_mapping_boundaries", "p2,external") {
         (3,3,1700000002000,true,'other'),(4,null,null,false,'none')"""
     def expected = "internal.${context.dbName}.es_mapping_boundary_expected"
     def nativeTerm = """esquery(tag, '{"term":{"tag":"ok"}}')"""
-    def predicates = ["amount = 1 or ${nativeTerm}", "not (amount = 1 or ${nativeTerm})",
-        "amount = 1 and ${nativeTerm}", "amount in (1,3) or ${nativeTerm}",
-        "amount > 1 or ${nativeTerm}", "flag = true or ${nativeTerm}",
-        "not (flag = true or ${nativeTerm})", "event_time = 1700000000000 or ${nativeTerm}",
-        "not (event_time = 1700000000000 or ${nativeTerm})", "event_time > 1700000000000 or ${nativeTerm}"]
+    // Source-mode numbers and dates need local evaluation. A mixed OR cannot split, while
+    // NOT (a OR b) rewrites to independent conjuncts and the boolean flag is safe to push.
+    def predicates = [
+        [sql: "amount = 1 or ${nativeTerm}", rejectSource: true],
+        [sql: "not (amount = 1 or ${nativeTerm})"],
+        [sql: "amount = 1 and ${nativeTerm}"],
+        [sql: "amount in (1,3) or ${nativeTerm}", rejectSource: true],
+        [sql: "amount > 1 or ${nativeTerm}", rejectSource: true],
+        [sql: "flag = true or ${nativeTerm}"],
+        [sql: "not (flag = true or ${nativeTerm})"],
+        [sql: "event_time = 1700000000000 or ${nativeTerm}", rejectSource: true],
+        [sql: "not (event_time = 1700000000000 or ${nativeTerm})"],
+        [sql: "event_time > 1700000000000 or ${nativeTerm}", rejectSource: true]
+    ]
     // SHOW prefixes deprecated variable names; scalar access keeps the compatibility name stable.
     def originalV2 = sql("SELECT @@enable_file_scanner_v2")[0][0]
     def originalParallel = sql("show variables like 'enable_es_parallel_scroll'")[0][1]
@@ -113,11 +122,20 @@ suite("test_es_mapping_boundaries", "p2,external") {
                     sql "set enable_es_parallel_scroll = ${parallel}"
                     def prefix = "dv_${docvalues}_v2_${scannerV2}_parallel_${parallel}"
                     predicates.eachWithIndex { predicate, i ->
+                        def localPredicate = predicate.sql.replace(nativeTerm, "tag = 'ok'")
                         def query = "select row_id, amount, event_time, flag from ${populated} " +
-                                "where ${predicate} order by row_id"
+                                "where ${predicate.sql} order by row_id"
+                        if (!docvalues && predicate.rejectSource) {
+                            test {
+                                sql query
+                                exception "Cannot evaluate esquery locally"
+                            }
+                            // Keep checking the same rows with a locally evaluable keyword comparison.
+                            query = query.replace(nativeTerm, "tag = 'ok'")
+                        }
                         quickTest("${prefix}_native_${i}", query,
                                 "select row_id, amount, event_time, flag from ${expected} " +
-                                "where ${predicate.replace(nativeTerm, "tag = 'ok'")} order by row_id")
+                                "where ${localPredicate} order by row_id")
                         quickTest("${prefix}_native_${i}", query)
                     }
                     aliases.eachWithIndex { alias, i ->

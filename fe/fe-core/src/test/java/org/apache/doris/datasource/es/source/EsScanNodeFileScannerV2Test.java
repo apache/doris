@@ -198,7 +198,7 @@ class EsScanNodeFileScannerV2Test {
     @Test
     void mappedDateFormatsReachBothScanProtocols() throws Exception {
         String mapping = "{\"test\":{\"mappings\":{\"properties\":{\"id\":"
-                + "{\"type\":\"date\",\"format\":\"basic_date||epoch_millis\"}}}}}";
+                + "{\"type\":\"date\",\"format\":\"basic_date || yyyy-MM-dd HH:mm:ss || epoch_millis\"}}}}}";
         for (boolean v2 : Arrays.asList(false, true)) {
             TestScanNode node = createNode(v2);
             EsTable table = (EsTable) node.getTupleDesc().getTable();
@@ -208,7 +208,7 @@ class EsScanNodeFileScannerV2Test {
                     ? node.getScanRangeLocations(0).get(0).getScanRange().getExtScanRange()
                             .getFileScanRange().getParams().getEsProperties()
                     : node.serialize().getEsScanNode().getProperties();
-            Assertions.assertEquals("{\"test\":{\"id\":\"basic_date||epoch_millis\"}}",
+            Assertions.assertEquals("{\"test\":{\"id\":\"basic_date||yyyy-MM-dd HH:mm:ss||epoch_millis\"}}",
                     properties.get("date_format_context"));
         }
     }
