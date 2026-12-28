@@ -32,6 +32,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 import org.lance.index.IndexType;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -62,16 +63,23 @@ final class LanceScalarIndexPlanner {
     private LanceScalarIndexPlanner() {
     }
 
+    static Plan plan(LanceTableMetadata metadata, LanceIndexMetadata indexMetadata,
+            LancePredicateConverter converter, List<ConnectorExpression> pushedConjuncts,
+            Map<Long, LanceFragmentInfo> visibleFragments) {
+        return plan(metadata, indexMetadata, converter, pushedConjuncts, visibleFragments, Collections.emptySet());
+    }
+
     /**
      * The index whose segments can each drive the pushed predicate over a disjoint set of fragments, covering
-     * the most rows; null when there is none.
+     * the most rows. An empty plan preserves the non-index fallback when pruning removed every covered
+     * fragment. A null plan leaves index selection to the SDK.
      *
      * @param converter the converter that pushed the conjuncts, which resolves their column names to Lance
      *         fields as it did for the Substrait filter
      */
     static Plan plan(LanceTableMetadata metadata, LanceIndexMetadata indexMetadata,
             LancePredicateConverter converter, List<ConnectorExpression> pushedConjuncts,
-            Map<Long, LanceFragmentInfo> visibleFragments) {
+            Map<Long, LanceFragmentInfo> visibleFragments, Set<Long> prunedFragments) {
         if (!indexMetadata.canPlanIndexSegments() || exceedsExpressionBudget(pushedConjuncts)) {
             return null;
         }
@@ -108,8 +116,9 @@ final class LanceScalarIndexPlanner {
                             .contains(index.getFieldIds().get(0))) {
                 continue;
             }
-            Plan candidate = groupFragments(metadata, segments, visibleFragments);
-            if (candidate != null && (selected == null || candidate.coveredRows > selected.coveredRows)) {
+            Plan candidate = groupFragments(metadata, segments, visibleFragments, prunedFragments);
+            if (candidate != null && (selected == null || candidate.coveredRows > selected.coveredRows
+                    || (selected.splits.isEmpty() && !candidate.splits.isEmpty()))) {
                 selected = candidate;
             }
         }
@@ -322,11 +331,12 @@ final class LanceScalarIndexPlanner {
     }
 
     private static Plan groupFragments(LanceTableMetadata metadata, List<LanceIndexSegmentInfo> segments,
-            Map<Long, LanceFragmentInfo> visibleFragments) {
+            Map<Long, LanceFragmentInfo> visibleFragments, Set<Long> prunedFragments) {
         LanceSplitBuilder splits = new LanceSplitBuilder(
                 metadata.getDatasetUri(), metadata.getVersion(), segments.size());
         Set<Long> coveredFragments = new HashSet<>();
         long coveredRows = 0;
+        boolean prunedCoverage = false;
         for (LanceIndexSegmentInfo segment : segments) {
             if (!segment.getFragmentIds().isPresent()
                     || segment.getIndexType() != segments.get(0).getIndexType()
@@ -338,6 +348,7 @@ final class LanceScalarIndexPlanner {
             for (Long fragmentId : segment.getFragmentIds().get()) {
                 LanceFragmentInfo fragment = visibleFragments.get(fragmentId);
                 if (fragment == null) {
+                    prunedCoverage |= prunedFragments.contains(fragmentId);
                     continue;
                 }
                 // A visible fragment must have one output owner. Reject overlapping
@@ -353,7 +364,11 @@ final class LanceScalarIndexPlanner {
                 splits.addIndexSegmentSplit(segment.getUuid(), fragments, physicalRows);
             }
         }
-        return splits.isEmpty() ? null : new Plan(segments.get(0).getIndexName(), splits, coveredRows);
+        if (splits.isEmpty()) {
+            // Do not report an index group in EXPLAIN or retry the index on every appended fragment.
+            return prunedCoverage ? new Plan(null, splits, 0) : null;
+        }
+        return new Plan(segments.get(0).getIndexName(), splits, coveredRows);
     }
 
     /** The Lance field id of a column reference, resolved to its field as the converter resolved it. */

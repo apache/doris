@@ -243,6 +243,14 @@ suite("test_lance_zonemap_pruning", "p0,external") {
     qt_and_types_indexed(andTypesQuery)
     qt_and_types_unindexed(withoutIndexes(andTypesQuery))
 
+    // The two branches match different fragments. Neither branch alone can produce all nine rows.
+    String orTypesQuery = "SELECT id FROM test_lance_zonemap_pruning.`default`.indexed " +
+            "WHERE i64_value = 17 OR text_value = 'banana' ORDER BY id"
+    checkPruning("or_types_indexed", orTypesQuery, 4, "i64_zonemap, text_zonemap")
+    checkPruning("or_types_unindexed", withoutIndexes(orTypesQuery), 0, "")
+    qt_or_types_indexed(orTypesQuery)
+    qt_or_types_unindexed(withoutIndexes(orTypesQuery))
+
     // Appended fragments have no ZoneMap coverage and must still contribute matching rows.
     String partialAppendQuery = "SELECT id FROM test_lance_zonemap_pruning.`default`.partial " +
             "WHERE i64_value >= 32 ORDER BY id"

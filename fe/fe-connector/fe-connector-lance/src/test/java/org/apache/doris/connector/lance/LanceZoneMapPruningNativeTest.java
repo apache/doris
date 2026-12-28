@@ -36,6 +36,7 @@ import org.apache.arrow.vector.DateDayVector;
 import org.apache.arrow.vector.Float4Vector;
 import org.apache.arrow.vector.Float8Vector;
 import org.apache.arrow.vector.TimeStampVector;
+import org.apache.arrow.vector.UInt4Vector;
 import org.apache.arrow.vector.VarCharVector;
 import org.apache.arrow.vector.VectorSchemaRoot;
 import org.apache.arrow.vector.ipc.ArrowReader;
@@ -285,6 +286,7 @@ class LanceZoneMapPruningNativeTest {
                         Optional.of("value_zonemap"), IndexParams.builder()
                                 .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{\"rows_per_zone\":3}"))
                                 .build(), true);
+                long parentVersion = indexed.version();
                 FragmentMetadata original = indexed.getFragments().get(0).metadata();
                 int controlFragmentId = indexed.getFragments().get(1).getId();
                 List<FragmentMetadata> patch = writeIntegerFragments(uri, allocator, 100L);
@@ -294,7 +296,7 @@ class LanceZoneMapPruningNativeTest {
                         patch.get(0).getFiles().get(0), DataOverlay.OverlayCoverage.shared(offsetOne));
                 DataOverlay.DataOverlayGroup group = new DataOverlay.DataOverlayGroup(original.getId(),
                         Collections.singletonList(overlay));
-                try (Transaction transaction = new Transaction.Builder().readVersion(indexed.version())
+                try (Transaction transaction = new Transaction.Builder().readVersion(parentVersion)
                         .operation(DataOverlay.builder().groups(Collections.singletonList(group)).build()).build();
                         Dataset updated = new CommitBuilder(indexed).execute(transaction)) {
                     FragmentMetadata overlaid = updated.getFragments().get(0).metadata();
@@ -311,20 +313,15 @@ class LanceZoneMapPruningNativeTest {
                         Assertions.assertEquals(30L, zone.getMax());
                     }
                     Assertions.assertEquals(1, updated.countRows("value = 100"));
-                    verifyOverlayScanPlans(updated, original.getId(), controlFragmentId);
+                    verifyOverlayScanPlans(updated, parentVersion, original.getId(), controlFragmentId);
                 }
             }
         }
     }
 
-    private void verifyOverlayScanPlans(Dataset updated, int overlaidFragmentId, int controlFragmentId)
-            throws Exception {
-        Map<String, String> properties = new HashMap<>();
-        properties.put("type", "lance");
-        properties.put("warehouse", warehouse.toString());
-        try (LanceCatalogClient client = new LanceCatalogClient(LanceCatalogProperties.of(properties),
-                Collections::emptyList, () -> LanceConf.DEFAULT_ARROW_MEMORY_LIMIT_BYTES,
-                () -> LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES)) {
+    private void verifyOverlayScanPlans(Dataset updated, long parentVersion, int overlaidFragmentId,
+            int controlFragmentId) throws Exception {
+        try (LanceCatalogClient client = newClient()) {
             LanceTestSession session = new LanceTestSession();
             LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
             LanceTableHandle handle = new LanceTableHandle("default", "overlay").withVersion(updated.version());
@@ -339,10 +336,72 @@ class LanceZoneMapPruningNativeTest {
             Assertions.assertEquals(Collections.singletonList(100L), expected);
 
             session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
-            List<Integer> prunedFragments = scanFragments(provider.planScan(session, request));
+            // Both opens happen after the overlay commit. The old snapshot still has two clean fragments.
+            LanceTableHandle parent = handle.withVersion(parentVersion);
+            ConnectorScanRequest parentRequest = ConnectorScanRequest.builder(parent, Collections.emptyList())
+                    .filter(Optional.of(predicate)).build();
+            Map<String, String> parentProps = provider.getScanNodePropertiesResult(session, parent,
+                    Collections.emptyList(), parentRequest.getFilter()).getProperties();
+            Assertions.assertEquals(String.valueOf(parentVersion), parentProps.get(LanceScanPlanProvider.PROP_VERSION));
+            Assertions.assertEquals("2", parentProps.get(LanceScanPlan.PROP_ZONEMAP_PRUNED_FRAGMENT_COUNT));
+            Assertions.assertTrue(provider.planScan(session, parentRequest).isEmpty());
+
+            Map<String, String> updatedProps = provider.getScanNodePropertiesResult(session, handle,
+                    Collections.emptyList(), request.getFilter()).getProperties();
+            Assertions.assertEquals(String.valueOf(updated.version()),
+                    updatedProps.get(LanceScanPlanProvider.PROP_VERSION));
+            List<ConnectorScanRange> ranges = provider.planScan(session, request);
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals(updated.version(), ((LanceScanRange) ranges.get(0)).getVersion());
+            List<Integer> prunedFragments = scanFragments(ranges);
             Assertions.assertEquals(Collections.singletonList(overlaidFragmentId), prunedFragments,
                     "Keep the updated fragment while still pruning the ordinary control fragment");
             Assertions.assertEquals(expected, scanMatchingValues(updated, prunedFragments));
+        }
+    }
+
+    @Test
+    void unsignedBoundsRetainTheUpperHalfOfUInt32() throws Exception {
+        LanceNativeTestSupport.requireNativeLibraries();
+        String uri = warehouse.resolve("unsigned.lance").toString();
+        Schema schema = new Schema(Collections.singletonList(Field.nullable("value", new ArrowType.Int(32, false))));
+        try (BufferAllocator allocator = new RootAllocator();
+                VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+            UInt4Vector column = (UInt4Vector) root.getVector("value");
+            column.allocateNew(4);
+            for (int row = 0; row < 4; row++) {
+                column.set(row, row == 3 ? -1 : row); // All bits set represents UInt32.MAX_VALUE.
+            }
+            root.setRowCount(4);
+            List<FragmentMetadata> fragments = Fragment.create(uri, allocator, root, new WriteParams.Builder()
+                    .withDataStorageVersion("2.0").withMaxRowsPerFile(2).withMaxRowsPerGroup(2).build());
+            try (Dataset dataset = new FragmentOperation.Overwrite(fragments, schema)
+                    .commit(allocator, uri, Optional.empty(), Collections.emptyMap())) {
+                dataset.createIndex(Collections.singletonList("value"), IndexType.ZONEMAP,
+                        Optional.of("value_zonemap"), IndexParams.builder()
+                                .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{\"rows_per_zone\":2}"))
+                                .build(), true);
+                Assertions.assertEquals(1, dataset.countRows("value = 4294967295"));
+            }
+        }
+        try (LanceCatalogClient client = newClient()) {
+            LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
+            LanceTableHandle handle = new LanceTableHandle("default", "unsigned");
+            ConnectorComparison predicate = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("value", ConnectorType.of("BIGINT")), ConnectorLiteral.ofLong(4294967295L));
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .filter(Optional.of(predicate)).build();
+            LanceTestSession session = new LanceTestSession();
+            String filter = provider.getScanNodePropertiesResult(session, handle, Collections.emptyList(),
+                    request.getFilter()).getProperties().get(LanceScanPlanProvider.PROP_SUBSTRAIT_FILTER);
+            Assertions.assertNotNull(filter);
+            Assertions.assertEquals(Arrays.asList(0, 1), scanFragments(provider.planScan(session, request)));
+            session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+            Map<String, String> props = provider.getScanNodePropertiesResult(session, handle, Collections.emptyList(),
+                    request.getFilter()).getProperties();
+            Assertions.assertEquals(filter, props.get(LanceScanPlanProvider.PROP_SUBSTRAIT_FILTER));
+            Assertions.assertEquals("1", props.get(LanceScanPlan.PROP_ZONEMAP_PRUNED_FRAGMENT_COUNT));
+            Assertions.assertEquals(Collections.singletonList(1), scanFragments(provider.planScan(session, request)));
         }
     }
 

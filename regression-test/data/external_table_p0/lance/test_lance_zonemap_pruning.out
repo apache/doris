@@ -507,6 +507,28 @@
 -- !and_types_unindexed --
 17
 
+-- !or_types_indexed --
+8
+9
+10
+11
+12
+13
+14
+15
+17
+
+-- !or_types_unindexed --
+8
+9
+10
+11
+12
+13
+14
+15
+17
+
 -- !partial_append --
 32
 33

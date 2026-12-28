@@ -100,6 +100,33 @@ class LanceScanPlannerTest {
     }
 
     @Test
+    void pruningAllBtreeFragmentsKeepsAppendedRangesOffTheIndex() {
+        LanceTableMetadata metadata = scalarMetadata();
+        LancePredicateConverter converter = new LancePredicateConverter(metadata.getSchema());
+        List<ConnectorExpression> predicates = Collections.singletonList(scalarPredicate());
+        FragmentPruningResult pruning = new FragmentPruningResult(new HashSet<>(Arrays.asList(1L, 2L)),
+                Collections.singleton("other_zonemap"));
+        LanceScanPlan plan = LanceScanPlanner.plan(metadata, converter, predicates, 0,
+                () -> indexes(segment(FIRST, IndexType.BTREE, Arrays.asList(1L, 2L))), pruning);
+        List<ConnectorScanRange> ranges = plan.ranges(-1);
+        Assertions.assertEquals(2, ranges.size());
+        Assertions.assertEquals(Collections.singletonList(3L), lance(ranges.get(0)).getFragmentIds());
+        Assertions.assertEquals(Collections.singletonList(4L), lance(ranges.get(1)).getFragmentIds());
+        for (ConnectorScanRange range : ranges) {
+            Assertions.assertTrue(params(range).isSetUseScalarIndex());
+            Assertions.assertFalse(params(range).isUseScalarIndex());
+        }
+        Map<String, String> props = new LinkedHashMap<>();
+        plan.addExplainProperties(props);
+        Assertions.assertFalse(props.containsKey(LanceScanPlan.PROP_GROUPING_INDEX));
+
+        // Pruning alone must not disable the SDK's native index selection.
+        LanceScanPlan noIndex = LanceScanPlanner.plan(metadata, converter, predicates, 0,
+                () -> indexes(), pruning);
+        Assertions.assertFalse(params(noIndex.ranges(-1).get(0)).isSetUseScalarIndex());
+    }
+
+    @Test
     void zoneMapIndexNamesFollowPredicateEvaluation() {
         Map<String, ColumnZoneMapStatistics> columnStatisticsByName = new LinkedHashMap<>();
         columnStatisticsByName.put("key", new ColumnZoneMapStatistics("z_key_zonemap", new ArrowType.Int(64, true),

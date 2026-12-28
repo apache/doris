@@ -84,7 +84,7 @@ final class LanceScanPlanner {
         }
         LanceScalarIndexPlanner.Plan scalarIndexPlan = pushedConjuncts.isEmpty() ? null
                 : LanceScalarIndexPlanner.plan(metadata, indexMetadata.get(), converter, pushedConjuncts,
-                        visibleFragments);
+                        visibleFragments, fragmentPruningResult.prunedFragmentIds);
         LanceSplitBuilder splits;
         int indexSegments = 0;
         int indexedFragments = 0;

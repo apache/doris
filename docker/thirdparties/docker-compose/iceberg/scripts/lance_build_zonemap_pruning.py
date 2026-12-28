@@ -109,6 +109,7 @@ def expected_ids():
         "signed_zero": lambda r: r["zero_value"] == 0.0,
         "unsigned_fallback": lambda r: r["u64_value"] == (1 << 63) + 17,
         "and_types": lambda r: r["i64_value"] == 17 and r["flag"] is False,
+        "or_types": lambda r: r["i64_value"] == 17 or r["text_value"] == "banana",
         "partial_append": lambda r: r["i64_value"] >= 32,
     }
     return {name: [r["id"] for r in rows if predicate(r)] for name, predicate in predicates.items()}
