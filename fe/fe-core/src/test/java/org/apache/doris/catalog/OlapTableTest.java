@@ -71,6 +71,49 @@ import java.util.stream.Collectors;
 public class OlapTableTest {
 
     @Test
+    public void testMatchIndexPrefersTokenizedIndex() {
+        Index raw = invertedIndex(1, ImmutableMap.of("parser", "none"));
+        Index english = invertedIndex(2, ImmutableMap.of("parser", "english"));
+        Index custom = invertedIndex(3, ImmutableMap.of("analyzer", "my_analyzer"));
+        Index normalized = invertedIndex(4, ImmutableMap.of("normalizer", "lowercase"));
+        Index plain = invertedIndex(5, ImmutableMap.of());
+        Column column = new Column("s", Type.STRING);
+        for (Index tokenized : ImmutableList.of(english, custom, normalized)) {
+            for (List<Index> indexes : ImmutableList.of(
+                    ImmutableList.of(raw, tokenized), ImmutableList.of(tokenized, raw))) {
+                OlapTable table = new OlapTable();
+                table.setIndexes(indexes);
+                Assertions.assertSame(tokenized, table.getMatchIndex(column, ImmutableList.of(), null));
+                // Other callers keep the first index with a parser or an analyzer.
+                Assertions.assertSame(indexes.get(0), table.getInvertedIndex(column, ImmutableList.of()));
+            }
+        }
+
+        OlapTable table = new OlapTable();
+        table.setIndexes(ImmutableList.of(raw, english));
+        Assertions.assertSame(raw, table.getMatchIndex(column, ImmutableList.of(), "none"));
+        table.setIndexes(ImmutableList.of(plain, raw));
+        Assertions.assertSame(raw, table.getMatchIndex(column, ImmutableList.of(), null));
+        table.setIndexes(ImmutableList.of(raw));
+        Assertions.assertSame(raw, table.getMatchIndex(column, ImmutableList.of(), null));
+    }
+
+    @Test
+    public void testMatchIndexOfVariantKeepsTheFirstIndex() {
+        Index raw = invertedIndex(1, ImmutableMap.of("parser", "none"));
+        Index english = invertedIndex(2, ImmutableMap.of("parser", "english"));
+        Column column = new Column("s", Type.VARIANT);
+        OlapTable table = new OlapTable();
+        table.setIndexes(ImmutableList.of(raw, english));
+        Assertions.assertSame(raw, table.getMatchIndex(column, ImmutableList.of(), null));
+        Assertions.assertSame(raw, table.getMatchIndex(column, ImmutableList.of("a"), null));
+    }
+
+    private static Index invertedIndex(long id, Map<String, String> properties) {
+        return new Index(id, "idx_" + id, ImmutableList.of("s"), IndexDef.IndexType.INVERTED, properties, "");
+    }
+
+    @Test
     public void testGetTableStatusStatsUsesSinglePassSemantics() {
         OlapTable olapTable = new OlapTable();
         MaterializedIndex index = new MaterializedIndex(10, MaterializedIndex.IndexState.NORMAL);

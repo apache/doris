@@ -3890,6 +3890,21 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
         return getInvertedIndex(column, subPath, null);
     }
 
+    /**
+     * Look up the index that MATCH and SEARCH read. Without a named analyzer the backend reads a tokenized index
+     * before an index with parser "none", in any order.
+     */
+    public Index getMatchIndex(Column column, List<String> subPath, String analyzer) {
+        Index index = getInvertedIndex(column, subPath, analyzer);
+        // VARIANT paths can inherit different indexes, so keep the first one for them.
+        if (analyzer != null || index == null || column.getType().isVariantType()) {
+            return index;
+        }
+        return indexes.getIndexes().stream()
+                .filter(other -> other.isTokenizedInvertedIndex() && other.getColumns().equals(index.getColumns()))
+                .findFirst().orElse(index);
+    }
+
     public Index getInvertedIndex(Column column, List<String> subPath, String analyzer) {
         if (indexes == null) {
             return null;

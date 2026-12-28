@@ -397,6 +397,13 @@ public class Index implements Writable {
                 || properties.containsKey(InvertedIndexUtil.INVERTED_INDEX_NORMALIZER_NAME_KEY));
     }
 
+    /** Whether this index splits a value into terms. An index with parser "none" keeps the value whole. */
+    public boolean isTokenizedInvertedIndex() {
+        return indexType == IndexDef.IndexType.INVERTED
+            && (!InvertedIndexUtil.INVERTED_INDEX_PARSER_NONE.equalsIgnoreCase(getInvertedIndexParser())
+                || !InvertedIndexUtil.getPreferredAnalyzer(properties).isEmpty());
+    }
+
     public String getAnalyzerIdentity() {
         if (indexType != IndexDef.IndexType.INVERTED) {
             return "";
