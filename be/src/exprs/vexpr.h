@@ -109,7 +109,7 @@ public:
 
     VExpr(const TExprNode& node);
     VExpr(const VExpr& vexpr);
-    VExpr(DataTypePtr type, bool is_slotref);
+    VExpr(DataTypePtr type, TExprNodeType::type node_type);
     // only used for test
     VExpr() = default;
     virtual ~VExpr() = default;
@@ -127,12 +127,10 @@ public:
     virtual Status prepare(RuntimeState* state, const RowDescriptor& row_desc,
                            VExprContext* context);
 
-    /// Initializes 'context' for execution. If scope if FRAGMENT_LOCAL, both fragment- and
-    /// thread-local state should be initialized. Otherwise, if scope is THREAD_LOCAL, only
-    /// thread-local state should be initialized.
-    //
-    /// Subclasses overriding this function should call VExpr::Open() to recursively call
-    /// Open() on the expr tree
+    /// FRAGMENT_LOCAL initializes both fragment- and thread-local state. Clones open
+    /// only THREAD_LOCAL state and must not modify the shared expression tree.
+    /// Overrides that open children themselves instead of calling VExpr::open() must
+    /// call _mark_open_finished(scope) after all initialization succeeds.
     virtual Status open(RuntimeState* state, VExprContext* context,
                         FunctionContext::FunctionStateScope scope);
 
@@ -455,6 +453,14 @@ public:
     virtual uint64_t get_digest(uint64_t seed) const;
 
 protected:
+    // Clones share the expression tree. A scanner opening its first block can race
+    // with another scanner executing that tree, even if both would write true.
+    void _mark_open_finished(FunctionContext::FunctionStateScope scope) {
+        if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
+            _open_finished = true;
+        }
+    }
+
     TExprNode clone_texpr_node() const;
 
     /// Simple debug string that provides no expr subclass-specific information

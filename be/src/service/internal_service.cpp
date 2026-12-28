@@ -2200,20 +2200,24 @@ void PInternalService::multiget_data_v2(google::protobuf::RpcController* control
     ScannerScheduler* scan_sched = nullptr;
     ScannerScheduler* remote_scan_sched = nullptr;
     wg->get_query_scheduler(&exec_sched, &scan_sched, &remote_scan_sched);
-    DCHECK(remote_scan_sched);
+    auto* scheduler =
+            RowIdStorageReader::select_scan_scheduler(*request, scan_sched, remote_scan_sched);
+    DCHECK(scheduler);
 
-    st = remote_scan_sched->submit_scan_task(
+    const int64_t submit_time_ns = MonotonicNanos();
+    st = scheduler->submit_scan_task(
             SimplifiedScanTask(
-                    [request, response, done]() {
+                    [request, response, done, submit_time_ns]() {
+                        const int64_t start_time_ns = MonotonicNanos();
                         SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
                         signal::set_signal_task_id(request->query_id());
-                        // multi get data by rowid
-                        MonotonicStopWatch watch;
-                        watch.start();
                         brpc::ClosureGuard closure_guard(done);
                         RowIdStorageReader::read_by_rowids_for_rpc(*request, response);
+                        response->set_rowid_fetch_queue_time_ns(start_time_ns - submit_time_ns);
+                        response->set_rowid_fetch_execution_time_ns(MonotonicNanos() -
+                                                                    start_time_ns);
                         LOG(INFO) << "multiget_data finished, cost(us):"
-                                  << watch.elapsed_time() / 1000;
+                                  << response->rowid_fetch_execution_time_ns() / 1000;
                         return true;
                     },
                     nullptr, nullptr),

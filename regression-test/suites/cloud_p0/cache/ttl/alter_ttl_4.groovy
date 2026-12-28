@@ -233,7 +233,7 @@ suite("alter_ttl_4", "nonConcurrent") {
                     try {
                         httpTest {
                             endpoint "${be.Host}:${be.HttpPort}"
-                            uri "/api/meta/header/${id}"
+                            opsUri "/api/meta/header/${id}"
                             op "get"
                             check { code, body ->
                                 if ((code as int) == 200) {

@@ -42,7 +42,9 @@ import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.AssertNumRowsElement;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.Expression;
+import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.WindowExpression;
@@ -131,6 +133,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalRepeat;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSchemaScan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate;
+import org.apache.doris.nereids.trees.plans.physical.PhysicalStorageLayerAggregate.PushDownAggOp;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
@@ -222,13 +225,8 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         StatsCalculator calculator = new StatsCalculator(context);
         double max = -1;
         for (LogicalCatalogRelation scan : scans) {
-            double row;
-            if (scan instanceof LogicalOlapScan) {
-                row = calculator.getOlapTableRowCount((LogicalOlapScan) scan);
-            } else {
-                row = scan.getTable().getRowCount();
-            }
-            max = Math.max(row, max);
+            // Runtime filter sizing must see the same snapshot as the join reorder guard.
+            max = Math.max(calculator.getTableRowCount(scan), max);
         }
         return max;
     }
@@ -249,8 +247,9 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         boolean enableDebugLog = LOG.isDebugEnabled();
         for (CatalogRelation scan : scans) {
             double rowCount = calculator.getTableRowCount(scan);
-            // row count not available
-            if (rowCount == -1) {
+            // Snapshot counts can fall below -1 when position deletes outnumber live records.
+            // Never reorder joins using the one-row fallback for an unknown count.
+            if (rowCount < 0) {
                 if (enableDebugLog) {
                     LOG.debug("disable join reorder since row count not available: "
                             + scan.getTable().getNameWithFullQualifiers());
@@ -466,7 +465,7 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         if (scan instanceof OlapScan) {
             return getOlapTableRowCount((OlapScan) scan);
         } else {
-            return scan.getTable().getRowCount();
+            return FileScanStats.resolve(scan).rowCount();
         }
     }
 
@@ -1199,8 +1198,15 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
     public Statistics visitPhysicalStorageLayerAggregate(
             PhysicalStorageLayerAggregate storageLayerAggregate, Void context) {
         PhysicalRelation relation = storageLayerAggregate.getRelation();
-        return relation.accept(this, context);
-
+        Statistics scanStats = relation.accept(this, context);
+        if (storageLayerAggregate.getAggOp() == PushDownAggOp.MIN_MAX && relation instanceof PhysicalOlapScan) {
+            List<Slot> slots = ((PhysicalOlapScan) relation).getOperativeSlots();
+            if (slots.size() == 1 && slots.get(0).nullable()) {
+                // Use the same estimate of effective input rows as a scan with the redundant NOT NULL filter.
+                return new FilterEstimation().estimate(new Not(new IsNull(slots.get(0))), scanStats);
+            }
+        }
+        return scanStats;
     }
 
     @Override
@@ -1343,7 +1349,12 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
      * computeFilter
      */
     public Statistics computeFilter(Filter filter, Statistics inputStats) {
-        return new FilterEstimation().estimate(filter.getPredicate(), inputStats);
+        Statistics result = new FilterEstimation().estimate(filter.getPredicate(), inputStats);
+        // A filter cannot turn the planner minimum into a measured population.
+        if (inputStats.hasUnknownSnapshotRowCount()) {
+            result.markUnknownSnapshotRowCount();
+        }
+        return result;
     }
 
     private ColumnStatistic getColumnStatistic(TableIf table, String colName, long idxId) {
@@ -1433,12 +1444,11 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
      */
     public Statistics computeCatalogRelation(CatalogRelation catalogRelation) {
         StatisticsBuilder builder = new StatisticsBuilder();
-        double tableRowCount = catalogRelation.getTable().getRowCount();
         // for FeUt, use ColumnStatistic.UNKNOWN
         if (!FeConstants.enableInternalSchemaDb
                 || ConnectContext.get() == null
                 || ConnectContext.get().getState().isInternal()) {
-            builder.setRowCount(Math.max(1, tableRowCount));
+            builder.setRowCount(Math.max(1, catalogRelation.getTable().getRowCount()));
             for (Slot slot : catalogRelation.getOutput()) {
                 builder.putColumnStatistics(slot, ColumnStatistic.UNKNOWN);
             }
@@ -1446,6 +1456,8 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             return builder.build();
         }
 
+        FileScanStats scan = FileScanStats.resolve(catalogRelation);
+        double tableRowCount = scan.rowCount();
         List<Slot> output = catalogRelation.getOutput();
         ImmutableSet.Builder<SlotReference> slotSetBuilder = ImmutableSet.builderWithExpectedSize(output.size());
         for (Slot slot : output) {
@@ -1454,26 +1466,24 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             }
         }
         Set<SlotReference> slotSet = slotSetBuilder.build();
-        if (tableRowCount <= 0) {
-            tableRowCount = 1;
-            // try to get row count from col stats
+        // Disabling column estimates still permits row-count recovery for ordinary table scans.
+        if (tableRowCount <= 0 && scan.snapshot().columnNdvs().isEmpty()) {
             for (SlotReference slot : slotSet) {
-                ColumnStatistic cache = getColumnStatsFromTableCache(catalogRelation, slot);
-                tableRowCount = Math.max(cache.count, tableRowCount);
+                tableRowCount = Math.max(getColumnStatsFromTableCache(catalogRelation, slot).count, tableRowCount);
             }
         }
+        tableRowCount = Math.max(1, tableRowCount);
         for (SlotReference slot : slotSet) {
-            ColumnStatistic cache;
-            if (ConnectContext.get() != null && ! ConnectContext.get().getSessionVariable().enableStats) {
-                cache = ColumnStatistic.UNKNOWN;
-            } else {
-                cache = getColumnStatsFromTableCache(catalogRelation, slot);
-            }
-            ColumnStatisticBuilder colStatsBuilder = new ColumnStatisticBuilder(cache, tableRowCount);
-            builder.putColumnStatistics(slot, colStatsBuilder.build());
+            ColumnStatistic cache = scan.useColumnCache() ? getColumnStatsFromTableCache(catalogRelation, slot)
+                    : ColumnStatistic.UNKNOWN;
+            builder.putColumnStatistics(slot, scan.column(slot, cache, tableRowCount));
         }
         checkIfUnknownStatsUsedAsKey(builder);
-        return builder.setRowCount(tableRowCount).build();
+        Statistics result = builder.setRowCount(tableRowCount).build();
+        if (scan.rowCount() < 0 && !scan.snapshot().columnNdvs().isEmpty()) {
+            result.markUnknownSnapshotRowCount();
+        }
+        return result;
     }
 
     /**
@@ -1615,7 +1625,8 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
                     ColumnStatistic stats = kv.getValue();
                     ColumnStatisticBuilder columnStatisticBuilder = new ColumnStatisticBuilder(stats);
                     columnStatisticBuilder
-                            .setNumNulls(stats.numNulls < 0 ? stats.numNulls : stats.numNulls * groupingSetNum)
+                            .setDerivedNullCount(stats.numNulls < 0 ? stats.numNulls : stats.numNulls * groupingSetNum,
+                                    stats.nullCountUnknown)
                             .setDataSize(stats.dataSize < 0 ? stats.dataSize : stats.dataSize * groupingSetNum);
                     return Pair.of(kv.getKey(), columnStatisticBuilder.build());
                 }).collect(Collectors.toMap(Pair::key, Pair::value, (item1, item2) -> item1));
@@ -1632,7 +1643,12 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
             ColumnStatistic columnStatistic = ExpressionEstimation.estimate(projection, childStats);
             projectionStats.putIfAbsent(projection.toSlot(), columnStatistic);
         }
-        return new Statistics(childStats.getRowCount(), childStats.getWidthInJoinCluster(), projectionStats);
+        Statistics result = new Statistics(childStats.getRowCount(),
+                childStats.getWidthInJoinCluster(), projectionStats);
+        if (childStats.hasUnknownSnapshotRowCount()) {
+            result.markUnknownSnapshotRowCount();
+        }
+        return result;
     }
 
     /**
@@ -1961,17 +1977,26 @@ public class StatsCalculator extends DefaultPlanVisitor<Statistics, Void> {
         StatisticRange rightRange = StatisticRange.from(rightStats, dataType);
         StatisticRange newRange = leftRange.union(rightRange);
         double newRowCount = leftRowCount + rightRowCount;
-        double leftSize = (leftRowCount - leftStatsBuilder.getNumNulls()) * leftStatsBuilder.getAvgSizeByte();
-        double rightSize = (rightRowCount - rightStats.numNulls) * rightStats.avgSizeByte;
-        double newNullFraction = (leftStatsBuilder.getNumNulls() + rightStats.numNulls)
-                / StatsMathUtil.maxNonNaN(1, newRowCount);
+        // UNION inputs are disjoint. Apply the fallback only to the side without a null estimate.
+        double leftNulls = leftStatsBuilder.getNumNulls();
+        double rightNulls = rightStats.numNulls;
+        if (leftStatsBuilder.isNullCountUnknown() && leftNulls == 0) {
+            leftNulls = leftRowCount * FilterEstimation.DEFAULT_ISNULL_SELECTIVITY;
+        }
+        if (rightStats.nullCountUnknown && rightNulls == 0) {
+            rightNulls = rightRowCount * FilterEstimation.DEFAULT_ISNULL_SELECTIVITY;
+        }
+        double leftSize = (leftRowCount - leftNulls) * leftStatsBuilder.getAvgSizeByte();
+        double rightSize = (rightRowCount - rightNulls) * rightStats.avgSizeByte;
+        double newNullFraction = (leftNulls + rightNulls) / StatsMathUtil.maxNonNaN(1, newRowCount);
         double newNonNullRowCount = newRowCount * (1 - newNullFraction);
 
         double newAverageRowSize = newNonNullRowCount == 0 ? 0 : (leftSize + rightSize) / newNonNullRowCount;
         columnStatisticBuilder.setMinValue(newRange.getLow())
                 .setMaxValue(newRange.getHigh())
                 .setNdv(newRange.getDistinctValues())
-                .setNumNulls(leftStatsBuilder.getNumNulls() + rightStats.numNulls)
+                .setDerivedNullCount(leftNulls + rightNulls,
+                        leftStatsBuilder.isNullCountUnknown() || rightStats.nullCountUnknown)
                 .setAvgSizeByte(newAverageRowSize);
         return columnStatisticBuilder;
     }

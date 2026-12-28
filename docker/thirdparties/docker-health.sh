@@ -41,41 +41,24 @@ docker_containers_ready() {
     done
 }
 
-docker_hive_container_name() {
-    local container_uid="$1"
-    local service_name="$2"
-    echo "${container_uid}${service_name}"
-}
-
 docker_hive_stack_healthy() {
     local container_uid="$1"
     local hive_version="$2"
-    local containers=()
-
+    local hadoop_version="${hive_version/hive/hadoop}"
+    local service state
     case "${hive_version}" in
-    hive2)
-        containers=(
-            "$(docker_hive_container_name "${container_uid}" "hadoop2-namenode")"
-            "$(docker_hive_container_name "${container_uid}" "hadoop2-datanode")"
-            "$(docker_hive_container_name "${container_uid}" "hive2-server")"
-            "$(docker_hive_container_name "${container_uid}" "hive2-metastore")"
-            "$(docker_hive_container_name "${container_uid}" "hive2-metastore-postgresql")"
-        )
-        ;;
-    hive3)
-        containers=(
-            "$(docker_hive_container_name "${container_uid}" "hadoop3-namenode")"
-            "$(docker_hive_container_name "${container_uid}" "hadoop3-datanode")"
-            "$(docker_hive_container_name "${container_uid}" "hive3-server")"
-            "$(docker_hive_container_name "${container_uid}" "hive3-metastore")"
-            "$(docker_hive_container_name "${container_uid}" "hive3-metastore-postgresql")"
-        )
-        ;;
+    hive2|hive3) ;;
     *)
         echo "Unsupported hive version: ${hive_version}" >&2
         return 1
         ;;
     esac
 
-    docker_containers_ready "${containers[@]}"
+    # All five services define a health check. A running process alone is
+    # insufficient to skip Compose readiness checks in fast mode.
+    for service in "${hadoop_version}-namenode" "${hadoop_version}-datanode" \
+        "${hive_version}-server" "${hive_version}-metastore" "${hive_version}-metastore-postgresql"; do
+        state="$(docker_container_state_cmd "${container_uid}${service}" 2>/dev/null)" || return 1
+        [[ "${state}" == "running|healthy" ]] || return 1
+    done
 }

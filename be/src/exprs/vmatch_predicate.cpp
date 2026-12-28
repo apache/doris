@@ -50,7 +50,9 @@
 #include "storage/index/inverted/inverted_index_reader.h"
 #include "storage/schema.h"
 #include "storage/segment/segment.h"
+#include "util/hash_util.hpp"
 #include "util/json/path_in_data.h"
+#include "util/thrift_util.h"
 
 namespace doris {
 class RowDescriptor;
@@ -86,11 +88,12 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
     _analyzer_ctx->analyzer_name = resolved.provider_name;
     _analyzer_ctx->parser_type = resolved.parser_type;
 
+    int64_t policy_id = 0;
     if (_analyzer_ctx->requires_analysis()) {
         std::string bound_name;
         std::string legacy_name;
         _analyzer_provider = inverted_index::InvertedIndexAnalyzer::create_analyzer_provider(
-                &config, &bound_name, &legacy_name);
+                &config, &bound_name, &legacy_name, &policy_id);
         _analyzer = _analyzer_provider->get_analyzer();
         if (!legacy_name.empty() && legacy_name != bound_name) {
             _analyzer_ctx->legacy_analyzer_key =
@@ -115,9 +118,32 @@ VMatchPredicate::VMatchPredicate(const TExprNode& node) : VExpr(node) {
     _analyzer_ctx->char_filter_map = std::move(config.char_filter_map);
     _analyzer_ctx->analyzer = _analyzer;
     _analyzer_ctx->analyzer_provider = _analyzer_provider;
+
+    // MATCH children identify the column and text. USING ANALYZER and settings such as
+    // lower_case live in TMatchPredicate and can change which row groups contain matches.
+    ThriftSerializer serializer(false, 256);
+    Status st = serializer.serialize(&node.match_predicate, &_match_predicate_key);
+    if (!st.ok()) {
+        // An incomplete key could let one analyzer prune another's matches.
+        LOG(WARNING) << "Cannot serialize MATCH predicate, condition cache disabled: " << st;
+        _match_predicate_key.clear();
+    } else if (policy_id != 0) {
+        // A light index change can leave old segments in place across a same-name policy
+        // recreation. Use the ID captured with the provider, not a second lookup by name.
+        _match_predicate_key.append(reinterpret_cast<const char*>(&policy_id), sizeof(policy_id));
+    }
 }
 
 VMatchPredicate::~VMatchPredicate() = default;
+
+uint64_t VMatchPredicate::get_digest(uint64_t seed) const {
+    const auto digest = VExpr::get_digest(seed);
+    // A virtual column can disable caching by returning zero. Preserve that decision.
+    if (digest == 0 || _match_predicate_key.empty()) {
+        return 0;
+    }
+    return HashUtil::hash64(_match_predicate_key.data(), _match_predicate_key.size(), digest);
+}
 
 Status VMatchPredicate::prepare(RuntimeState* state, const RowDescriptor& desc,
                                 VExprContext* context) {
@@ -165,7 +191,7 @@ Status VMatchPredicate::open(RuntimeState* state, VExprContext* context,
     if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
         RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
     }
-    _open_finished = true;
+    _mark_open_finished(scope);
     return Status::OK();
 }
 

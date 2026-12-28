@@ -380,6 +380,10 @@ public final class IcebergSchemaUtils {
             tField.setNameMapping(new ArrayList<>(
                     nameMapping.getOrDefault(field.fieldId(), Collections.emptyList())));
             tField.setNameMappingIsAuthoritative(true);
+        } else if (nameOverride == null || !field.name().equals(tField.getName())) {
+            // Doris normalizes struct children. Preserve the Iceberg spelling for ID-less
+            // named files without enabling an explicit mapping on positional Parquet files.
+            tField.setNameMapping(Collections.singletonList(field.name()));
         }
 
         // #65502: carry each field's iceberg initial default so BE can materialize an equality-delete key

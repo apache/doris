@@ -37,6 +37,16 @@ Status DictSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& info) {
     return Status::OK();
 }
 
+Status DictSinkLocalState::close(RuntimeState* state, Status exec_status) {
+    // Cancellation can leave buffered columns here before load_dict consumes them.
+    if (_dict_input_block.columns() != 0) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(
+                ExecEnv::GetInstance()->dict_factory()->mem_tracker());
+        _dict_input_block.clear();
+    }
+    return Base::close(state, exec_status);
+}
+
 Status DictSinkLocalState::load_dict(RuntimeState* state) {
     const auto& p = _parent->cast<DictSinkOperatorX>();
 

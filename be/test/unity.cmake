@@ -103,6 +103,7 @@ set(BE_UT_UNITY_SKIP
     storage/variant/index_storage_variant_expr_pushdown_test.cpp
     storage/variant/index_storage_variant_io_context_test.cpp
     storage/variant/variant_doc_mode_compaction_test.cpp
+    util/threadpool_test.cpp
     util/variant/variant_field_test.cpp
     util/variant/variant_golden_vector_test.cpp
     util/variant/variant_string_parse_test.cpp

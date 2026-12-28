@@ -529,11 +529,11 @@ TEST(FunctionMatchTest, array_match_uses_tokens_from_all_elements) {
     check_match(match_all, "alpha alpha", {1, 0, 0, 1, 0});
     check_match(match_regexp, "^alpha$", {1, 0, 0, 1, 0});
     check_match(match_phrase, "alpha token", {1, 0, 0, 1, 0});
-    check_match(match_phrase, "token tail", {1, 0, 0, 0, 0});
+    check_match(match_phrase, "token tail", {0, 0, 0, 0, 0});
     check_match(match_phrase_prefix, "alpha tok", {1, 0, 0, 1, 0});
-    check_match(match_phrase_prefix, "token tai", {1, 0, 0, 0, 0});
+    check_match(match_phrase_prefix, "token tai", {0, 0, 0, 0, 0});
     check_match(match_phrase_edge, "pha tok", {1, 0, 0, 1, 0});
-    check_match(match_phrase_edge, "ken tai", {1, 0, 0, 0, 0});
+    check_match(match_phrase_edge, "ken tai", {0, 0, 0, 0, 0});
 
     segment_v2::inverted_index::CustomAnalyzerConfig::Builder builder;
     builder.with_tokenizer_config("keyword", {});
@@ -556,7 +556,7 @@ TEST(FunctionMatchTest, array_match_uses_tokens_from_all_elements) {
     check_match(match_any, "", {0, 0, 0, 1, 0});
 }
 
-TEST(FunctionMatchTest, array_phrase_spans_non_null_elements) {
+TEST(FunctionMatchTest, array_phrase_does_not_span_elements) {
     TQueryOptions query_options;
     query_options.__set_enable_match_without_inverted_index(true);
     RuntimeState runtime_state(query_options, TQueryGlobals {});
@@ -565,11 +565,12 @@ TEST(FunctionMatchTest, array_phrase_spans_non_null_elements) {
 
     auto string_col = ColumnString::create();
     for (const std::string value :
-         {"hello", "world", "hello", "hidden", "world", "hello", "there", "world"}) {
+         {"hello", "world", "hello", "hidden", "world", "hello", "", "world", "prefix",
+          "hello world", "hello world", "hidden", "tail"}) {
         string_col->insert_data(value.data(), value.size());
     }
-    ColumnArray::Offsets64 offsets = {2, 5, 8};
-    ColumnUInt8::Container null_map = {0, 0, 0, 1, 0, 0, 0, 0};
+    ColumnArray::Offsets64 offsets = {2, 5, 8, 10, 13};
+    ColumnUInt8::Container null_map = {0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 1, 0};
 
     auto check_match = [&](const FunctionMatchBase& function, const std::string& query,
                            const std::vector<uint8_t>& expected) {
@@ -583,10 +584,10 @@ TEST(FunctionMatchTest, array_phrase_spans_non_null_elements) {
             EXPECT_EQ(result[row], expected[row]) << "row: " << row;
         }
     };
-    check_match(FunctionMatchPhrase {}, "hello world", {1, 1, 0});
-    check_match(FunctionMatchPhrasePrefix {}, "hello wor", {1, 1, 0});
-    check_match(FunctionMatchPhraseEdge {}, "llo wor", {1, 1, 0});
-    check_match(FunctionMatchPhrase {}, "hello hidden world", {0, 0, 0});
+    check_match(FunctionMatchPhrase {}, "hello world", {0, 0, 0, 1, 1});
+    check_match(FunctionMatchPhrasePrefix {}, "hello wor", {0, 0, 0, 1, 1});
+    check_match(FunctionMatchPhraseEdge {}, "llo wor", {0, 0, 0, 1, 1});
+    check_match(FunctionMatchPhrase {}, "hello hidden world", {0, 0, 0, 0, 0});
 }
 
 TEST(FunctionMatchTest, array_phrase_respects_analyzer_positions) {
@@ -610,31 +611,43 @@ TEST(FunctionMatchTest, array_phrase_respects_analyzer_positions) {
     ctx->analyzer = provider->get_analyzer();
 
     auto string_col = ColumnString::create();
+    string_col->insert_data("foo-bar baz", 11);
     string_col->insert_data("foo-bar", 7);
     string_col->insert_data("baz", 3);
-    ColumnArray::Offsets64 offsets = {2};
+    ColumnArray::Offsets64 offsets = {1, 3};
 
     FunctionMatchPhrase match_phrase;
     int32_t unused_offset = 0;
     auto data_tokens = data_tokens_of(match_phrase, "tags", ctx.get(), string_col.get(), 0, nullptr,
                                       unused_offset);
-    ASSERT_EQ(data_tokens.size(), 3);
+    ASSERT_EQ(data_tokens.size(), 4);
     EXPECT_EQ(data_tokens[0].position, data_tokens[1].position);
     auto query_tokens = match_phrase.analyse_query_str_token(ctx.get(), "foo-bar baz", "tags");
     ASSERT_EQ(query_tokens.size(), 4);
 
-    ColumnUInt8::Container result(1, 0);
+    ColumnUInt8::Container result(2, 0);
     ASSERT_TRUE(match_phrase
-                        .execute_match(context.get(), "tags", "foo-bar baz", 1, string_col.get(),
+                        .execute_match(context.get(), "tags", "foo-bar baz", 2, string_col.get(),
                                        ctx.get(), &offsets, result)
                         .ok());
     EXPECT_EQ(result[0], 0);
-    result[0] = 0;
+    EXPECT_EQ(result[1], 0);
+
+    std::fill(result.begin(), result.end(), 0);
     ASSERT_TRUE(match_phrase
-                        .execute_match(context.get(), "tags", "foo bar baz", 1, string_col.get(),
+                        .execute_match(context.get(), "tags", "foo bar baz", 2, string_col.get(),
                                        ctx.get(), &offsets, result)
                         .ok());
     EXPECT_EQ(result[0], 1);
+    EXPECT_EQ(result[1], 0);
+
+    std::fill(result.begin(), result.end(), 0);
+    ASSERT_TRUE(match_phrase
+                        .execute_match(context.get(), "tags", "foo bar", 2, string_col.get(),
+                                       ctx.get(), &offsets, result)
+                        .ok());
+    EXPECT_EQ(result[0], 1);
+    EXPECT_EQ(result[1], 1);
 }
 
 TEST(FunctionMatchTest, array_phrase_preserves_leading_analyzer_gap) {
@@ -673,6 +686,12 @@ TEST(FunctionMatchTest, array_phrase_preserves_leading_analyzer_gap) {
                                        ctx.get(), &offsets, result)
                         .ok());
     EXPECT_EQ(result[0], 0);
+    result[0] = 0;
+    ASSERT_TRUE(match_phrase
+                        .execute_match(context.get(), "tags", "world", 1, string_col.get(),
+                                       ctx.get(), &offsets, result)
+                        .ok());
+    EXPECT_EQ(result[0], 1);
 }
 
 TEST(FunctionMatchTest, long_unrelated_phrase_miss) {

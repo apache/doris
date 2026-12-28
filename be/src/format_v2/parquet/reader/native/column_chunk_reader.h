@@ -24,6 +24,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -31,6 +32,7 @@
 #include "common/status.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type_serde/parquet_decode_source.h"
 #include "exprs/vexpr_fwd.h"
@@ -45,6 +47,7 @@
 namespace doris {
 class BlockCompressionCodec;
 class DataTypeSerDe;
+struct RawFixedComparisonOperands;
 namespace io {
 class BufferedStreamReader;
 struct IOContext;
@@ -84,6 +87,11 @@ Status validate_dictionary_page_size(const tparquet::PageHeader& header, int32_t
 Status validate_compressed_page_size(tparquet::CompressionCodec::type codec,
                                      const Slice& compressed_data,
                                      size_t expected_uncompressed_size);
+
+// Bind once per reader consumer so each decoded span can reuse the same operands.
+std::optional<RawFixedComparisonOperands> bind_raw_fixed_comparison(const VExpr& expr,
+                                                                    const DataTypePtr& data_type,
+                                                                    int column_id);
 
 struct ColumnChunkReaderStatistics {
     int64_t decompress_time = 0;
@@ -179,6 +187,11 @@ public:
                               ParquetDecodeContext& context, ParquetMaterializationState& state,
                               ColumnSelectVector& select_vector);
 
+    Status materialize_flat_numeric(IColumn& values, const DataTypeSerDe& serde,
+                                    ParquetDecodeContext& context,
+                                    ParquetMaterializationState& state, const uint8_t* nulls,
+                                    size_t num_values, size_t num_nulls);
+
     bool supports_fused_nullable_selection(IColumn& column) const;
 
     Status materialize_fused_nullable_values(MutableColumnPtr& doris_column,
@@ -260,7 +273,7 @@ public:
     // Get page decoder
     Decoder* get_page_decoder() { return _page_decoder; }
 
-    void release_decoder_scratch(size_t max_retained_bytes) {
+    void release_decoder_scratch(size_t max_retained_bytes, bool release_decompress = true) {
         _page_reader->release_scratch(max_retained_bytes);
         for (auto& [encoding, decoder] : _decoders) {
             decoder->release_scratch(max_retained_bytes);
@@ -269,7 +282,7 @@ public:
         _rep_level_decoder.release_scratch(max_retained_bytes);
         _def_level_decoder.release_scratch(max_retained_bytes);
         if (_selected_dictionary_indices.capacity() * sizeof(uint32_t) > max_retained_bytes) {
-            std::vector<uint32_t>().swap(_selected_dictionary_indices);
+            DorisVector<uint32_t>().swap(_selected_dictionary_indices);
         }
         if (_binary_predicate_refs.capacity() * sizeof(StringRef) > max_retained_bytes) {
             std::vector<StringRef>().swap(_binary_predicate_refs);
@@ -277,6 +290,12 @@ public:
         if (_binary_projected_refs.capacity() * sizeof(StringRef) > max_retained_bytes) {
             std::vector<StringRef>().swap(_binary_projected_refs);
         }
+        if (release_decompress) {
+            release_decompression_scratch(max_retained_bytes);
+        }
+    }
+
+    void release_decompression_scratch(size_t max_retained_bytes) {
         if (_decompress_buf_size > max_retained_bytes) {
             if (_page_uses_decompress_buf) {
                 // Keep the request until the page boundary because decoders still point into this
@@ -399,7 +418,7 @@ private:
 
     void _reserve_decompress_buf(size_t size);
     int32_t _get_type_length();
-    void _insert_page_into_cache(const std::vector<uint8_t>& level_bytes, const Slice& payload);
+    void _try_cache_page(const Slice& level_bytes, const Slice& payload, bool decompressed);
 
     Status _get_uncompressed_levels(const tparquet::DataPageHeaderV2& page_v2, Slice& page_data);
     Status _skip_nested_rows_in_page(size_t num_rows);
@@ -471,7 +490,9 @@ private:
     // Plain or Dictionary encoding. If the dictionary grows too big, the encoding will fall back to the plain encoding
     std::unordered_map<int, std::unique_ptr<Decoder>> _decoders;
     NullMap _nullable_selection_nulls;
-    std::vector<uint32_t> _selected_dictionary_indices;
+    // The non-NULL path can retain a full decoded fragment even after compacting a sparse mask.
+    // Charge that allocation to the scan's query rather than the process's untracked heap.
+    DorisVector<uint32_t> _selected_dictionary_indices;
     std::vector<StringRef> _binary_predicate_refs;
     std::vector<StringRef> _binary_projected_refs;
     ColumnChunkReaderStatistics _chunk_statistics;

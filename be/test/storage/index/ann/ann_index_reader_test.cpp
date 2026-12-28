@@ -22,6 +22,7 @@
 #include <gtest/gtest.h>
 
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -134,6 +135,88 @@ protected:
 
 DORIS_TEST_SUITE_CONFIG(AnnIndexReaderTest) {
     doris::declare_vector_search_test_config();
+}
+
+TEST(AnnTopNLimitTest, BoundsWideLimitsBeforeSearchingRealIndexes) {
+    using namespace segment_v2;
+    // Inspect the real reader's k before allocating Faiss buffers. A reverted fix must
+    // fail the test without trying to allocate INT_MAX entries or a negative-size array.
+    class CheckedFaissIndex : public FaissVectorIndex {
+    public:
+        int expected_limit = 0;
+        Status ann_topn_search(const float* query, int k, const IndexSearchParameters& params,
+                               IndexSearchResult& result) override {
+            EXPECT_EQ(k, expected_limit);
+            if (k != expected_limit) {
+                return Status::InternalError("Unexpected ANN limit {}", k);
+            }
+            return FaissVectorIndex::ann_topn_search(query, k, params, result);
+        }
+    };
+
+    constexpr size_t rows = 64;
+    const size_t int_max = std::numeric_limits<int>::max();
+    const std::vector<size_t> limits = {
+            1, rows, rows + 1, int_max, int_max + 1, size_t {1} << 32, (size_t {1} << 32) + 1};
+    std::vector<float> vectors;
+    for (size_t i = 0; i < rows; ++i) {
+        vectors.insert(vectors.end(), {static_cast<float>(i + 1), 0.0f});
+    }
+    const float query[] = {0, 0};
+    for (auto type : {FaissBuildParameter::IndexType::HNSW, FaissBuildParameter::IndexType::IVF,
+                      FaissBuildParameter::IndexType::IVF_ON_DISK}) {
+        SCOPED_TRACE(static_cast<int>(type));
+        FaissBuildParameter build;
+        build.dim = 2;
+        build.max_degree = 128;
+        build.ivf_nlist = 1;
+        build.index_type = type;
+        build.metric_type = FaissBuildParameter::MetricType::L2;
+        auto index = std::make_unique<CheckedFaissIndex>();
+        index->build(build);
+        ASSERT_TRUE(index->train(rows, vectors.data()).ok());
+        ASSERT_TRUE(index->add(rows, vectors.data()).ok());
+        auto* checked_index = index.get();
+        TabletIndex meta;
+        meta._properties = {{"index_type", "hnsw"}, {"metric_type", "l2_distance"}, {"dim", "2"}};
+        AnnIndexReader reader(&meta, nullptr);
+        reader._vector_index = std::move(index);
+        reader._index_type = type == FaissBuildParameter::IndexType::HNSW ? AnnIndexType::HNSW
+                             : type == FaissBuildParameter::IndexType::IVF
+                                     ? AnnIndexType::IVF
+                                     : AnnIndexType::IVF_ON_DISK;
+        for (bool filtered : {false, true}) {
+            for (size_t limit : limits) {
+                SCOPED_TRACE(limit);
+                SCOPED_TRACE(filtered);
+                roaring::Roaring candidates;
+                candidates.addRange(0, rows);
+                if (filtered) {
+                    candidates = roaring::Roaring::bitmapOf(3, 0, 2, 63);
+                }
+                const std::vector<uint64_t> filtered_ids = {0, 2, 63};
+                checked_index->expected_limit = limit == 1 ? 1 : (filtered ? 3 : rows);
+                AnnTopNParam params {.query_value = query,
+                                     .query_value_size = 2,
+                                     .limit = limit,
+                                     ._user_params = VectorSearchUserParams {.hnsw_ef_search = 128},
+                                     .roaring = &candidates,
+                                     .rows_of_segment = rows,
+                                     .enable_result_cache = false};
+                AnnIndexStats stats;
+                ASSERT_TRUE(reader.query(nullptr, &params, &stats).ok());
+                ASSERT_NE(params.row_ids, nullptr);
+                ASSERT_EQ(params.row_ids->size(), checked_index->expected_limit);
+                EXPECT_EQ(candidates.cardinality(), checked_index->expected_limit);
+                EXPECT_EQ(params.limit, limit); // Keep the original request for cache keys.
+                for (size_t i = 0; i < params.row_ids->size(); ++i) {
+                    const uint64_t expected_id = filtered ? filtered_ids[i] : i;
+                    EXPECT_EQ((*params.row_ids)[i], expected_id);
+                    EXPECT_FLOAT_EQ(params.distance[i], static_cast<float>(expected_id + 1));
+                }
+            }
+        }
+    }
 }
 
 TEST_F(AnnIndexReaderTest, AllEmptyRangeResultsRespectDistanceContract) {

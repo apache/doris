@@ -18,6 +18,8 @@
 #include "runtime/workload_management/query_task_controller.h"
 
 #include <algorithm>
+#include <exception>
+#include <mutex>
 
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "runtime/query_context.h"
@@ -28,7 +30,11 @@ namespace doris {
 
 std::unique_ptr<TaskController> QueryTaskController::create(
         std::shared_ptr<QueryContext> query_ctx) {
-    return QueryTaskController::create_unique(query_ctx);
+    auto controller = QueryTaskController::create_unique(query_ctx);
+    controller->set_task_id(query_ctx->query_id());
+    controller->set_fe_addr(query_ctx->current_connect_fe);
+    controller->set_query_type(query_ctx->query_options().query_type);
+    return controller;
 }
 
 bool QueryTaskController::is_cancelled() const {
@@ -138,7 +144,7 @@ Status QueryTaskController::revoke_memory() {
     }
     std::vector<std::pair<size_t, PipelineTask*>> tasks;
     std::vector<std::shared_ptr<PipelineFragmentContext>> fragments;
-    std::lock_guard<std::mutex> lock(query_ctx->_pipeline_map_write_lock);
+    std::unique_lock lock(query_ctx->_pipeline_map_write_lock);
     for (auto&& [fragment_id, fragment_wptr] : query_ctx->_fragment_id_to_pipeline_ctx) {
         auto fragment_ctx = fragment_wptr.lock();
         if (!fragment_ctx) {
@@ -151,6 +157,9 @@ Status QueryTaskController::revoke_memory() {
         }
         fragments.emplace_back(std::move(fragment_ctx));
     }
+    // The retained fragments keep the tasks alive. Releasing a revocation during
+    // submission can wake the query and re-enter this lock through cancellation.
+    lock.unlock();
 
     if (tasks.empty()) {
         LOG(INFO) << fmt::format(
@@ -195,7 +204,12 @@ Status QueryTaskController::revoke_memory() {
 
                 LOG(INFO) << debug_string() << ", context: " << ((void*)context)
                           << " all spill tasks done, resume it.";
-                query_context->set_memory_sufficient(true);
+                try {
+                    query_context->set_memory_sufficient(true);
+                } catch (const std::exception& e) {
+                    query_context->cancel(Status::InternalError(
+                            "Failed to resume query after memory revocation: {}", e.what()));
+                }
             });
 
     LOG(INFO) << fmt::format(

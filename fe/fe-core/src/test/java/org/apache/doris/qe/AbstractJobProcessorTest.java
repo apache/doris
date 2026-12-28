@@ -102,10 +102,6 @@ class AbstractJobProcessorTest {
         }
 
         @Override
-        protected void doProcessReportExecStatus(
-                TReportExecStatusParams params, SingleFragmentPipelineTask fragmentTask) {}
-
-        @Override
         public void cancel(Status cancelReason) {}
     }
 }

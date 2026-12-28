@@ -65,7 +65,6 @@
 #include "util/client_cache.h"
 #include "util/client_connection_provider.h"
 #include "util/debug/leak_annotations.h"
-#include "util/debug/leakcheck_disabler.h"
 #include "util/defer_op.h"
 #include "util/dns_cache.h"
 #include "util/private_rpc_tls.h"
@@ -78,6 +77,18 @@ extern char** environ;
 
 namespace doris {
 namespace {
+
+int start_internal_rpc_tls_test_server(brpc::Server& server,
+                                       const brpc::ServerOptions* options = nullptr) {
+    const int result = server.Start("127.0.0.1:0", options);
+#if defined(DORIS_LSAN_ENABLED) && (defined(__linux__) || defined(__APPLE__))
+    if (result == 0) {
+        // After Join, brpc 1.4 retains the pool so late bthreads can still use its mutex.
+        __lsan_ignore_object(server._keytable_pool);
+    }
+#endif
+    return result;
+}
 
 class InternalRpcTlsTest : public testing::Test {
 protected:
@@ -551,7 +562,7 @@ TEST_F(InternalRpcTlsTest, BrpcListenerRejectsPlaintextAndMissingOrUntrustedClie
     ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
     brpc::ServerOptions server_options;
     ASSERT_TRUE(rpc_tls::configure_server(&server_options).ok());
-    ASSERT_EQ(server.Start("127.0.0.1:0", &server_options), 0);
+    ASSERT_EQ(start_internal_rpc_tls_test_server(server, &server_options), 0);
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -582,7 +593,7 @@ TEST_F(InternalRpcTlsTest, BrpcCacheReturnsNullForTlsConfigurationFailuresAndRec
     ASSERT_EQ(server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE), 0);
     brpc::ServerOptions server_options;
     ASSERT_TRUE(rpc_tls::configure_server(&server_options).ok());
-    ASSERT_EQ(server.Start("127.0.0.1:0", &server_options), 0);
+    ASSERT_EQ(start_internal_rpc_tls_test_server(server, &server_options), 0);
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -1041,11 +1052,7 @@ TEST_F(InternalRpcTlsTest, RemoteDorisStreamingWritesOpenPlaintextStreamsWithPri
     RemoteStreamService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    {
-        // BRPC 1.4 retains its bthread keytable pool after Join; keep stream/client allocations checked.
-        debug::ScopedLeakCheckDisabler disable_lsan;
-        ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
-    }
+    ASSERT_EQ(0, start_internal_rpc_tls_test_server(server));
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -1071,7 +1078,7 @@ TEST_F(InternalRpcTlsTest, RemoteDorisBackendDoesNotUseTheLocalPrivateTlsPolicy)
     TlsEchoService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
+    ASSERT_EQ(0, start_internal_rpc_tls_test_server(server));
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();
@@ -1127,10 +1134,7 @@ TEST_F(InternalRpcTlsTest, ExternalFunctionCacheRetainsPlaintextWhilePrivateTlsI
     PlainFunctionService service;
     brpc::Server server;
     ASSERT_EQ(0, server.AddService(&service, brpc::SERVER_DOESNT_OWN_SERVICE));
-    ASSERT_EQ(0, server.Start("127.0.0.1:0", nullptr));
-    // BRPC 1.4 retains this pool after Join because late bthreads still use its mutex.
-    // Annotate only that object so startup, client and RPC allocations remain leak-checked.
-    ANNOTATE_LEAKING_OBJECT_PTR(server._keytable_pool);
+    ASSERT_EQ(0, start_internal_rpc_tls_test_server(server));
     Defer shutdown {[&] {
         server.Stop(0);
         server.Join();

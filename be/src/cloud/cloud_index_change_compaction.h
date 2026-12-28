@@ -68,13 +68,14 @@ protected:
 
     Status garbage_collection() override;
 
-    int32_t _schema_version;
+    int32_t _schema_version = 0;
 
     std::vector<TOlapTableIndex>& _index_list;
 
     std::vector<TColumn>& _columns;
 
-    cloud::TabletCompactionJobPB::CompactionType _compact_type;
+    cloud::TabletCompactionJobPB::CompactionType _compact_type =
+            cloud::TabletCompactionJobPB::UNKOWN;
 
     int64_t _base_compaction_cnt {0};
     int64_t _cumulative_compaction_cnt {0};

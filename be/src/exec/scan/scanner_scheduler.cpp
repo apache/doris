@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <list>
 #include <memory>
@@ -192,11 +193,15 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
         }
     };
 
-    ASSIGN_STATUS_IF_CATCH_EXCEPTION(
-            RuntimeState* state = ctx->state(); DCHECK(nullptr != state);
+    try {
+        auto scan = [&] {
+            RuntimeState* state = ctx->state();
+            DCHECK(nullptr != state);
             // scanner->open may alloc plenty amount of memory(read blocks of data),
             // so better to also check low memory and clear free blocks here.
-            if (ctx->low_memory_mode()) { ctx->clear_free_blocks(); }
+            if (ctx->low_memory_mode()) {
+                ctx->clear_free_blocks();
+            }
 
             if (scanner->is_pruned_by_runtime_filter()) {
                 if (!scanner->is_open()) {
@@ -230,10 +235,14 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                 scanner->set_opened();
             }
 
-            if (!eos) { append_late_arrival_runtime_filter(); }
+            if (!eos) {
+                append_late_arrival_runtime_filter();
+            }
 
             // After processing late RFs, check whether this scanner's scan range was pruned.
-            if (!eos && scanner->is_pruned_by_runtime_filter()) { eos = true; }
+            if (!eos && scanner->is_pruned_by_runtime_filter()) {
+                eos = true;
+            }
 
             size_t raw_bytes_threshold = config::doris_scanner_row_bytes;
             if (ctx->low_memory_mode()) {
@@ -245,7 +254,9 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
 
             bool first_read = true;
             int64_t limit = scanner->limit();
-            if (UNLIKELY(ctx->done())) { eos = true; } else if (!eos) {
+            if (UNLIKELY(ctx->done())) {
+                eos = true;
+            } else if (!eos) {
                 do {
                     DEFER_RELEASE_RESERVED();
                     BlockUPtr free_block;
@@ -315,12 +326,13 @@ void ScannerScheduler::_scanner_scan(std::shared_ptr<ScannerContext> ctx,
                     }
                 } while (false);
             }
-
-            if (UNLIKELY(!status.ok())) {
-                scan_task->set_status(status);
-                eos = true;
-            },
-            status);
+        };
+        ASSIGN_STATUS_IF_CATCH_EXCEPTION(scan(), status);
+    } catch (const std::exception& e) {
+        // The macro only handles doris::Exception. Deferred expression cloning can
+        // throw std::bad_alloc, e.g. when resizing the projection vector.
+        status = Status::InternalError("Catch std::exception: {}", e.what());
+    }
 
     if (UNLIKELY(!status.ok())) {
         scan_task->set_status(status);

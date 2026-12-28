@@ -28,12 +28,12 @@ MaxCompute P2 suites, including writes that construct their own runtime tables.
 Project names are globally unique. Create new names and map these roles through a
 private regression config:
 
-| Role | Config key | Existing suite default | Preloaded data |
+| Role | Config key | Example project name | Preloaded data |
 | --- | --- | --- | --- |
 | base | `mcDefaultProject` | `mc_datalake` | 21 tables |
 | cross | `mcCrossProject` | `other_mc_datalake_test` | 2 tables |
 | schema | `mcSchemaProject` | `mc_datalake_schema` | 5 tables in three schemas |
-| write | `mcWriteProject` | `mc_doris_test_write` | No seed rows; the write suites create/drop their own objects |
+| write | `mcWriteProject` | `mc_doris_test_write` | No seed rows. The write, IN-predicate and materialized-view suites create their own objects |
 
 Create the projects in the chosen region with data type system 2.0 and timezone
 `Asia/Shanghai`, as used by the current fixtures. Enable project-level Schema
@@ -49,11 +49,11 @@ permissions, the test identity needs tenant-role `odps:List` and `odps:Usage` on
 to the test user are separate operations. Verify real Storage API read and
 write/commit/readback, not just SQL job execution.
 
-Set `enableMaxComputeTest=true`, `ak`, `sk`, the four project keys, and `mcEndpoint`
-to a nonblank endpoint reachable from Doris. Service suites fail before executing
-SQL if `mcEndpoint` is missing or blank; they do not fall back to a region-specific
-endpoint. Keep credentials outside source. A writer running outside the VPC can
-need a different endpoint from the Doris catalog.
+Set `enableMaxComputeTest=true`, the four project keys, `mcAccessKey`,
+`mcSecretKey`, and the assigned Storage API quota in `mcStorageQuota`. Set
+`mcEndpoint` to an endpoint reachable from Doris. Missing required settings fail
+when the suite reads them. Keep credentials outside source. A writer running
+outside the VPC can need a different endpoint from the Doris catalog.
 
 ## Extract the current seed SQL
 

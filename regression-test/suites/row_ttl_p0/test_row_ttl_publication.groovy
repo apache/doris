@@ -53,7 +53,7 @@ suite("test_row_ttl_publication", "nonConcurrent") {
     if (!isCloudMode()) {
         def tablets = sql_return_maparray("SHOW TABLETS FROM row_ttl_publication")
         def counts = tablets.collect { tablet ->
-            def (code, out, err) = curl("GET", tablet.MetaUrl)
+            def (code, out, err) = opsGet(tablet.MetaUrl)
             assertEquals(0, code)
             def meta = parseJson(out.trim())
             [meta.row_ttl_config.duration_us, meta.row_ttl_config.config_version,

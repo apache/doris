@@ -55,13 +55,8 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
     // DDL. spark.sql.timestampType=TIMESTAMP_NTZ makes the TIMESTAMP '...'
     // literals parse as NTZ civil times too.
     //
-    // The predicate literals are millisecond-aligned on purpose: FE truncates
-    // plan-time pushed-down timestamp predicates to 3 fractional digits, so a
-    // 6-digit literal would reach the readers truncated to milliseconds and
-    // the exact residual conjunct would then drop every row it kept — for the
-    // JNI, Rust and native readers alike. Literal conversion in the BE retains
-    // microseconds, but timestamp predicates remain
-    // residual because a DATETIMEV2 slot cannot reveal source nanosecond precision.
+    // FE retains microseconds. The Rust converter keeps timestamp predicates residual
+    // because a DATETIMEV2 slot cannot reveal source nanosecond precision.
     // ---- NaN differential on DOUBLE (total-ordering semantics) ----
     // t_nan is created below: Doris defines NaN as equal to itself and
     // greater than every finite value, but the pinned rust evaluator compares
@@ -122,6 +117,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             'primary-key' = 'id',
             'merge-engine' = 'deduplicate',
             'deduplicate.ignore-delete' = 'true',
+            'bucket' = '1',
+            'write-only' = 'true',
+            'deletion-vectors.enabled' = 'false',
             'file.format' = 'parquet'
         );
         INSERT INTO paimon.${dbName}.t_dedup_ignore_del VALUES (1, 11), (2, 22);
@@ -134,6 +132,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             'primary-key' = 'id',
             'merge-engine' = 'partial-update',
             'partial-update.remove-record-on-delete' = 'true',
+            'bucket' = '1',
+            'write-only' = 'true',
+            'deletion-vectors.enabled' = 'false',
             'file.format' = 'parquet'
         );
         INSERT INTO paimon.${dbName}.t_pu_remove_record_del VALUES (1, 11), (2, 22);
@@ -219,6 +220,15 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         // Declared VARCHAR(3) bounds and decimal scale must both survive schema evolution.
         assertEquals([[1, "abc", "1.23"], [2, "xyz", "2.35"]].toString(),
                 sql("select id,v,cast(amount as string) from t_narrowed order by id").toString())
+        checkPaimonReaders { check ->
+            check("select id,v from t_narrowed order by id", [[1,"abc"],[2,"xyz"]], ["jni"], ["jni"])
+            check("select id from t_narrowed where v='abc'", [[1]], ["jni"], ["jni"])
+            check("select id from t_narrowed where v <=> 'xyz'", [[2]])
+            check("select id from t_narrowed where v in ('abc','xyz') order by id", [[1],[2]])
+            check("select id from t_narrowed where v like 'ab%' and id=1", [[1]])
+            check("select id from t_narrowed where v='abcdef'", [])
+            check("select min(v),max(v),count(v) from t_narrowed", [["abc","xyz",2]])
+        }
         // Profile capture for the reader-path verification below.
         sql """set enable_profile=true"""
         // The join leg must receive its IN runtime filter before the split
@@ -332,19 +342,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
                 """select id from t_nan where d > 1.0 order by id""",
                 """select id from t_nan where d < 2.0 order by id""",
                 """select id from t_nan where d = cast('NaN' as double) order by id""",
-                // deduplicate.ignore-delete=true: the DELETE of (1, 11) writes a
-                // retract record into a new, uncompacted file, and Java's
-                // DeduplicateMergeFunction skips it — the row must survive. The
-                // pinned rust deduplicate merge has no option channel and would
-                // pick the retract as the latest row, silently dropping the key,
-                // so the FE gate keeps this table on JNI (verified through the
-                // profile below).
+                // The deduplicate writer discards the delete, so both keys survive.
                 """select id, v from t_dedup_ignore_del order by id""",
-                // partial-update.remove-record-on-delete (non-DV): Java honors
-                // it — the delete removes the whole (1, 11) record — but the
-                // pinned rust PartialUpdateConfig read validation returns
-                // Unsupported for the key, so the FE gate keeps the table on
-                // JNI (verified through the profile below).
+                // Partial update persists the delete and removes the entire first row during the merge.
                 """select id, v from t_pu_remove_record_del order by id""",
                 // Nested schema evolution: ALTER ADD COLUMN s.c landed after
                 // rows 1-2 were written, so their files predate the child. The
@@ -420,19 +420,12 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         def rustNullAwareJoinProfile = profileTextOf(testQueries[5])
         assertTrue(rustNullAwareJoinProfile.contains("PaimonRustReader"),
                 "rust null-safe join leg must use the rust reader (profile timer missing)")
-        // The deduplicate ignore-delete table rides the JNI fallback when
-        // rust is enabled (the FE gate): its profile must not carry the rust
-        // reader's timer, while the differential above still expects the JNI
-        // semantics — the retract of (1, 11) is skipped, so the row survives.
-        def rustDedupIgnoreDeleteProfile = profileTextOf(testQueries[9], false)
-        assertFalse(rustDedupIgnoreDeleteProfile.contains("PaimonRustReader"),
-                "deduplicate.ignore-delete table must fall back to JNI")
-        // The partial-update remove-record-on-delete table rides the JNI
-        // fallback for the same reason: the rust read validation rejects the
-        // option key outright.
-        def rustPuRemoveRecordProfile = profileTextOf(testQueries[10], false)
-        assertFalse(rustPuRemoveRecordProfile.contains("PaimonRustReader"),
-                "partial-update.remove-record-on-delete table must fall back to JNI")
+        // Ignore-delete is safe for Rust when every file reports zero persisted deletes.
+        assertTrue(profileTextOf(testQueries[9]).contains("PaimonRustReader"),
+                "deduplicate without persisted deletes must use Rust")
+        // Keep both partial-update files uncompacted to exercise Rust's delete handling.
+        assertTrue(profileTextOf(testQueries[10]).contains("PaimonRustReader"),
+                "partial-update.remove-record-on-delete must use Rust for this bounded merge")
         // Append-only inputs keep nested reconciliation independent of the multi-file
         // primary-key merge fallback; this leg must still exercise the Rust reader.
         def rustNestedEvoProfile = profileTextOf(testQueries[11])
@@ -453,9 +446,6 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
                 .contains("PaimonRustReader"))
         // Runtime filters are built from current-domain values. Historical file
         // values/statistics must not reject them before schema reconciliation.
-        // Do not use the narrowed VARCHAR in this differential: when Rust rejects
-        // the split, master's existing native raw-file path still wins over JNI
-        // and exposes the historical untruncated VARCHAR bytes.
         def lossyJoins = [
                 """select p.id from t_narrowed p join
                     (select amount from t_narrowed_dim limit 10) d on p.amount = d.amount order by p.id""",
@@ -463,7 +453,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
                 // filter is not known to the predicate converter, so it stays residual.
                 """select p.id from t_frac_ts p join
                     (select ts from t_frac_ts_dim limit 10) d
-                    on p.ts = d.ts order by p.id"""
+                    on p.ts = d.ts order by p.id""",
+                """select p.id from t_narrowed p join
+                    (select v from t_narrowed_dim limit 10) d on p.v = d.v order by p.id"""
         ]
         lossyJoins.eachWithIndex { String query, int index ->
             def plan = sql("explain verbose " + query).flatten().join("\n")
@@ -471,9 +463,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             useJniReader()
             def expected = sql(query)
             assertFalse(expected.isEmpty(), query)
-            if (index == 0) {
-                assertEquals([[1]].toString(), expected.toString(), query)
-            }
+            assertEquals((index == 1 ? [[1], [3]] : [[1]]).toString(), expected.toString(), query)
+            sql "set force_jni_scanner=false"
+            assertEquals(expected.toString(), sql(query).toString(), query)
             useRustReader()
             assertEquals(expected.toString(), sql(query).toString())
             if (index == 1) {

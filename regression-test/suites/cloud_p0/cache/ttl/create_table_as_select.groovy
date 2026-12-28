@@ -48,7 +48,7 @@ suite("create_table_as_select") {
 def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func

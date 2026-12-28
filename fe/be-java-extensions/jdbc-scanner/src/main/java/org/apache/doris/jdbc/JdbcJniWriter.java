@@ -46,13 +46,13 @@ import java.util.Map;
  *
  * <p>Lifecycle (managed by C++ VJniFormatTransformer):
  * <pre>
- *   open() -> write() [repeated] -> close()
+ *   open() -> write() [repeated] -> close(succeeded)
  * </pre>
  *
  * <p>A transaction, when asked for, lives entirely inside that lifecycle: {@code openInternal}
- * turns auto-commit off and {@code closeInternal} commits, or rolls back if the commit fails.
- * There is no way for BE to drive it from outside - BE resolves its method ids on
- * {@link JniWriter} itself, so a method a writer adds of its own is not reachable from C++.
+ * turns auto-commit off and BE passes its terminal outcome to {@code close(boolean)}.
+ * Success commits; failure or cancellation rolls back. The legacy no-argument close retains
+ * successful finalization for callers that do not supply an outcome.
  *
  * <p>Parameters (passed via constructor params map):
  * <ul>
@@ -95,7 +95,7 @@ public class JdbcJniWriter extends JniWriter {
     private Connection conn = null;
     private PreparedStatement preparedStatement = null;
     private ClassLoader classLoader = null;
-    private boolean commitPending = false;
+    private boolean transactionActive = false;
     private boolean connectionUnusable = false;
 
     // Statistics
@@ -127,7 +127,6 @@ public class JdbcJniWriter extends JniWriter {
     @Override
     protected void openInternal() throws IOException {
         ClassLoader oldClassLoader = Thread.currentThread().getContextClassLoader();
-        boolean transactionStarted = false;
         try {
             initializeClassLoaderAndDataSource();
 
@@ -137,18 +136,15 @@ public class JdbcJniWriter extends JniWriter {
 
             if (useTransaction) {
                 conn.setAutoCommit(false);
-                transactionStarted = true;
+                transactionActive = true;
             }
 
             LOG.debug("JdbcJniWriter: Preparing insert statement: " + insertSql);
             preparedStatement = conn.prepareStatement(insertSql);
-            commitPending = useTransaction;
         } catch (Exception e) {
             // Initialization must release resources without committing an incomplete open.
-            if (transactionStarted) {
-                JdbcCleanup.attempt(e, conn::rollback);
-            }
-            throw new JdbcIOException("JdbcJniWriter open failed", closeResources(e), jdbcPassword, jdbcUrl);
+            throw new JdbcIOException("JdbcJniWriter open failed",
+                    closeResources(finalizeTransaction(false, e)), jdbcPassword, jdbcUrl);
         } finally {
             Thread.currentThread().setContextClassLoader(oldClassLoader);
         }
@@ -179,20 +175,35 @@ public class JdbcJniWriter extends JniWriter {
 
     @Override
     protected void closeInternal() throws IOException {
-        // Consume commitPending before commit: a failed attempt must never be committed again.
-        Exception failure = null;
-        if (commitPending) {
-            commitPending = false;
-            try {
-                conn.commit();
-            } catch (Exception e) {
-                failure = JdbcCleanup.attempt(e, conn::rollback);
-            }
-        }
-        failure = closeResources(failure);
+        closeInternal(true);
+    }
+
+    @Override
+    protected void closeInternal(boolean succeeded) throws IOException {
+        Exception failure = closeResources(finalizeTransaction(succeeded, null));
         if (failure != null) {
             throw new JdbcIOException("JdbcJniWriter close failed", failure, jdbcPassword, jdbcUrl);
         }
+    }
+
+    private Exception finalizeTransaction(boolean succeeded, Exception failure) {
+        if (transactionActive) {
+            // Consume the transaction before finalizing: a repeated close must never retry commit.
+            transactionActive = false;
+            boolean rollback = !succeeded;
+            if (succeeded) {
+                try {
+                    conn.commit();
+                } catch (Exception e) {
+                    failure = e;
+                    rollback = true;
+                }
+            }
+            if (rollback) {
+                failure = JdbcCleanup.attempt(failure, conn::rollback);
+            }
+        }
+        return failure;
     }
 
     private Exception closeResources(Exception failure) {

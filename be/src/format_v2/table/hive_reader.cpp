@@ -477,17 +477,17 @@ Status HiveReader::validate_avro_reader_schema() const {
     if (_scan_params->__isset.properties) {
         const auto literal = _scan_params->properties.find("avro.schema.literal");
         if (literal != _scan_params->properties.end()) {
-            return _data_reader.reader->validate_read_schema(literal->second, implicit_schema);
+            return _data_reader.reader->validate_reader_schema(literal->second, implicit_schema);
         }
     }
     if (_scan_params->__isset.hdfs_params) {
         for (const auto& conf : _scan_params->hdfs_params.hdfs_conf) {
             if (conf.key == "avro.schema.literal") {
-                return _data_reader.reader->validate_read_schema(conf.value, implicit_schema);
+                return _data_reader.reader->validate_reader_schema(conf.value, implicit_schema);
             }
         }
     }
-    return _data_reader.reader->validate_read_schema(implicit_schema);
+    return _data_reader.reader->validate_reader_schema(implicit_schema);
 }
 
 Status HiveReader::annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema) {
@@ -515,6 +515,11 @@ Status HiveReader::annotate_file_schema(std::vector<format::ColumnDefinition>* f
                 "Hive ORC Hive1-style name mapping is missing positional column indexes");
     }
 
+    // Hive 1 placeholder names can also be real table names. Only the aliases assigned
+    // by position below may match, even when the placeholder's column is not projected.
+    for (auto& column : *file_schema) {
+        column.has_name_mapping = true;
+    }
     size_t next_file_column_idx = 0;
     for (const auto& table_column : _projected_columns) {
         if (!is_hive_data_column(table_column)) {

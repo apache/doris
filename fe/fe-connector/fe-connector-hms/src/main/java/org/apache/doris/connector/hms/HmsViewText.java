@@ -29,6 +29,7 @@ import org.apache.logging.log4j.Logger;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.stream.Stream;
 
 /** Decodes the traditional view text stored in Hive Metastore. */
 public final class HmsViewText {
@@ -56,7 +57,7 @@ public final class HmsViewText {
 
     /**
      * The definition of a traditional Hive view: its {@link #resolveViewText resolved SQL} under {@code dialect}, with
-     * {@code columns}. A view without definition text fails here rather than producing an empty body.
+     * the data columns followed by the partition keys. A missing or blank definition fails here.
      */
     public static ConnectorViewDefinition toViewDefinition(HmsTableInfo tableInfo, String dialect,
             List<ConnectorColumn> columns) {
@@ -65,7 +66,9 @@ public final class HmsViewText {
             throw new DorisConnectorException("Hive view " + tableInfo.getDbName() + "." + tableInfo.getTableName()
                     + " has no view definition text");
         }
-        return new ConnectorViewDefinition(sql, dialect, columns);
+        // Hive stores the trailing PARTITIONED ON columns separately from the data columns.
+        return new ConnectorViewDefinition(sql, dialect,
+                Stream.concat(columns.stream(), tableInfo.getPartitionKeys().stream()).toList());
     }
 
     /**

@@ -23,11 +23,14 @@
 #include <string>
 #include <string_view>
 
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "cpp/sync_point.h"
+#include "runtime/thread_context.h"
 #include "storage/index/indexed_column_reader.h"
+#include "util/faststring.h"
 #include "util/json/path_in_data.h"
 
 namespace doris::segment_v2 {
@@ -59,15 +62,15 @@ Status VariantExternalMetaReader::init_from_footer(std::shared_ptr<const Segment
                                                    const io::FileReaderSPtr& file_reader,
                                                    int32_t root_uid, OlapReaderStatistics* stats,
                                                    const io::IOContext* source_io_ctx) {
-    _footer = std::move(footer);
-    _file_reader = file_reader;
-
     const MetadataPairPB* keys_meta_pair = nullptr;
-    RETURN_IF_ERROR(_find_key_meta(*_footer, root_uid, &keys_meta_pair));
+    RETURN_IF_ERROR(_find_key_meta(*footer, root_uid, &keys_meta_pair));
     // If keys meta is absent, external meta is considered unavailable.
     if (!keys_meta_pair) {
         return Status::OK();
     }
+
+    _footer = std::move(footer);
+    _file_reader = file_reader;
 
     // Parse external Column Meta Region pointers and uid->col_id map.
     RETURN_IF_ERROR(ExternalColMetaUtil::parse_external_meta_pointers(*_footer, &_meta_ptrs));
@@ -140,30 +143,57 @@ Status VariantExternalMetaReader::lookup_meta_by_path(const std::string& rel_pat
 Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tree,
                                            VariantStatistics* out_stats,
                                            OlapReaderStatistics* stats,
-                                           const io::IOContext* source_io_ctx) {
+                                           const io::IOContext* source_io_ctx,
+                                           bool* merge_started) {
     DCHECK(available());
-    auto key_it = segment_v2::IndexedColumnIterator(_key_reader.get(), stats, source_io_ctx);
-    RETURN_IF_ERROR(key_it.seek_to_ordinal(0));
-    auto total = static_cast<size_t>(_key_reader->num_values());
-    size_t built = 0;
+    if (merge_started) {
+        *merge_started = false;
+    }
+    // VariantExtMetaWriter puts the subcolumns immediately after their root in key
+    // ordinal order. The path is in ColumnMetaPB, so we only need the key count.
+    const auto total = _key_reader->num_values();
+    const uint32_t first = _root_col_id + 1;
+    if (total < 0 || total > static_cast<int64_t>(_meta_ptrs.num_columns) - first) {
+        return Status::Corruption("invalid variant meta count {} for root {}", total, _root_col_id);
+    }
+    const uint32_t end = first + static_cast<uint32_t>(total);
+    uint64_t pos = _meta_ptrs.region_start;
+    for (uint32_t i = 0; i < first; ++i) {
+        pos += _footer->column_meta_entries(i).length();
+    }
 
-    while (built < total) {
-        size_t n = total - built;
-        auto col = ColumnString::create();
-        MutableColumnPtr dst = std::move(col);
-        RETURN_IF_ERROR(key_it.next_batch(&n, dst));
-        if (n == 0) {
-            break;
+    // Bound temporary memory without splitting a single oversized protobuf.
+    constexpr uint64_t max_batch_bytes = 1 << 20;
+    faststring buf;
+    for (uint32_t col_id = first; col_id < end;) {
+        uint32_t next = col_id;
+        uint64_t bytes = 0;
+        while (next < end) {
+            const auto& entry = _footer->column_meta_entries(next);
+            if (bytes != 0 && bytes + entry.length() > max_batch_bytes) {
+                break;
+            }
+            bytes += entry.length();
+            ++next;
         }
-        for (size_t i = 0; i < n; ++i) {
-            // Derive column id for this key by its global ordinal.
-            auto ordinal = static_cast<uint32_t>(built + i);
-            auto col_id = _root_col_id + 1 + ordinal;
-
+        // Drop oversized storage and avoid faststring's 1.5x growth on a larger batch.
+        if (buf.capacity() > max_batch_bytes || (bytes > buf.capacity() && buf.size() != 0)) {
+            buf.clear();
+            buf.shrink_to_fit();
+            // Publish the release before the next allocation checks the query limit.
+            thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+        }
+        RETURN_IF_CATCH_EXCEPTION(RETURN_IF_ERROR(ExternalColMetaUtil::read_meta_range(
+                _file_reader, _meta_ptrs, col_id, pos, bytes, &buf, stats, source_io_ctx)));
+        pos += bytes;
+        size_t offset = 0;
+        for (; col_id < next; ++col_id) {
+            const auto length = _footer->column_meta_entries(col_id).length();
             ColumnMetaPB meta;
-            RETURN_IF_ERROR(ExternalColMetaUtil::read_col_meta(
-                    _file_reader, *_footer, _meta_ptrs, col_id, &meta, stats, source_io_ctx));
-
+            if (!meta.ParseFromArray(buf.data() + offset, static_cast<int>(length))) {
+                return Status::Corruption("failed to parse ColumnMetaPB, col_id={}", col_id);
+            }
+            offset += length;
             if (!meta.has_column_path_info()) {
                 continue;
             }
@@ -176,6 +206,9 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
             if (out_meta_tree->find_leaf(relative_path)) {
                 continue; // already exists
             }
+            if (merge_started) {
+                *merge_started = true;
+            }
             if (meta.has_none_null_size() && out_stats != nullptr) {
                 out_stats->subcolumns_non_null_size.emplace(relative_path.get_path(),
                                                             meta.none_null_size());
@@ -184,7 +217,6 @@ Status VariantExternalMetaReader::load_all(SubcolumnColumnMetaInfo* out_meta_tre
             out_meta_tree->add(relative_path,
                                SubcolumnMeta {.file_column_type = file_type, .footer_ordinal = -1});
         }
-        built += n;
     }
     return Status::OK();
 }

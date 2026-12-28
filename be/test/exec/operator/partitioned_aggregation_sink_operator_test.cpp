@@ -150,7 +150,7 @@ TEST_F(PartitionedAggregationSinkOperatorTest, Sink) {
     ASSERT_GT(sink_operator->get_reserve_mem_size(_helper.runtime_state.get(), true), 0);
     st = sink_operator->sink(_helper.runtime_state.get(), &block, true);
     ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
-    ASSERT_FALSE(dep->is_blocked_by());
+    ASSERT_TRUE(dep->ready());
 
     st = sink_operator->close(_helper.runtime_state.get(), st);
     ASSERT_TRUE(st.ok()) << "close failed: " << st.to_string();
@@ -201,7 +201,7 @@ TEST_F(PartitionedAggregationSinkOperatorTest, SinkWithEmptyEOS) {
     block.clear_column_data();
     st = sink_operator->sink(_helper.runtime_state.get(), &block, true);
     ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
-    ASSERT_FALSE(dep->is_blocked_by());
+    ASSERT_TRUE(dep->ready());
 
     st = sink_operator->close(_helper.runtime_state.get(), st);
     ASSERT_TRUE(st.ok()) << "close failed: " << st.to_string();
@@ -260,7 +260,7 @@ TEST_F(PartitionedAggregationSinkOperatorTest, SinkWithSpill) {
     st = sink_operator->sink(_helper.runtime_state.get(), &block, true);
     ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
 
-    ASSERT_FALSE(dep->is_blocked_by());
+    ASSERT_TRUE(dep->ready());
 
     st = sink_operator->close(_helper.runtime_state.get(), st);
     ASSERT_TRUE(st.ok()) << "close failed: " << st.to_string();
@@ -319,7 +319,7 @@ TEST_F(PartitionedAggregationSinkOperatorTest, SinkWithSpillAndEmptyEOS) {
     block.clear_column_data();
     st = sink_operator->sink(_helper.runtime_state.get(), &block, true);
     ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
-    ASSERT_FALSE(dep->is_blocked_by());
+    ASSERT_TRUE(dep->ready());
 
     st = sink_operator->close(_helper.runtime_state.get(), st);
     ASSERT_TRUE(st.ok()) << "close failed: " << st.to_string();
@@ -391,7 +391,7 @@ TEST_F(PartitionedAggregationSinkOperatorTest, SinkWithSpillLargeData) {
     block.clear_column_data();
     st = sink_operator->sink(_helper.runtime_state.get(), &block, true);
     ASSERT_TRUE(st.ok()) << "sink failed: " << st.to_string();
-    ASSERT_FALSE(dep->is_blocked_by());
+    ASSERT_TRUE(dep->ready());
 
     st = sink_operator->close(_helper.runtime_state.get(), st);
     ASSERT_EQ(spill_write_rows_counter->value(), 1048576 + 4);
@@ -725,7 +725,7 @@ TEST_F(PartitionedAggregationNullableKeySinkTest, SinkEOSFlushNullKeyOnly) {
 
     // Hash table must be empty after EOS flush.
     ASSERT_EQ(inner_sink_local_state->get_hash_table_size(), 0);
-    ASSERT_FALSE(dep->is_blocked_by());
+    ASSERT_TRUE(dep->ready());
 
     // Two NULL key aggregated rows were spilled (one per revoke/flush cycle).
     ASSERT_EQ(spill_write_rows_counter->value(), 2);

@@ -298,9 +298,9 @@ private:
     // to string by 'EnumToString(TPrimitiveType, tcolumn.column_type.type, data_type);' (reference: TabletMeta::init_column_from_tcolumn)
     // to FieldType by 'TabletColumn::get_field_type_by_string' (reference: TabletColumn::init_from_pb).
     // And the _type in columnPB is string and it changed from FieldType by 'get_string_by_field_type' (reference: TabletColumn::to_schema_pb).
-    FieldType _type;
+    FieldType _type = FieldType::OLAP_FIELD_TYPE_NONE;
     bool _is_key = false;
-    FieldAggregationMethod _aggregation;
+    FieldAggregationMethod _aggregation = FieldAggregationMethod::OLAP_FIELD_AGGREGATION_NONE;
     std::string _aggregation_name;
     bool _is_nullable = false;
     bool _is_auto_increment = false;

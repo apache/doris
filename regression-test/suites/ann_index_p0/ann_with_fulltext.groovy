@@ -16,6 +16,7 @@
 // under the License.
 
 suite("ann_with_fulltext") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "drop table if exists ann_with_fulltext"
     sql "set profile_level=2;"
     sql "set enable_segment_limit_pushdown=true;"

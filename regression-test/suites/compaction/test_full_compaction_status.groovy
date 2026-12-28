@@ -45,7 +45,7 @@ suite("test_full_compaction_status") {
         
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Initial compaction status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())
@@ -109,7 +109,7 @@ suite("test_full_compaction_status") {
             }
             assert checkCount < 10, "Full compaction didn't complete within expected time"
 
-            (code, out, err) = curl("GET", tablet.CompactionStatus)
+            (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Detailed compaction status: code=" + code + ", out=" + out + ", err=" + err)
             
             assertTrue(out.contains("last cumulative failure time"))
@@ -133,7 +133,7 @@ suite("test_full_compaction_status") {
 
         for (def tablet in tablets) {
             String tablet_id = tablet.TabletId
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Final compaction status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())

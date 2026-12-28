@@ -23,6 +23,7 @@
 
 #include <utility>
 
+#include "common/cast_set.h"
 #include "core/block/block.h"
 #include "exprs/vexpr_context.h"
 #include "runtime/query_context.h"
@@ -53,10 +54,16 @@ Status GetArrowResultBatchCtx::on_data(const std::shared_ptr<Block>& block,
         size_t uncompressed_bytes = 0, compressed_bytes = 0;
         int64_t compressed_time = 0;
         SCOPED_TIMER(arrow_buffer->_serialize_batch_ns_timer);
-        RETURN_IF_ERROR(block->serialize(arrow_buffer->_be_exec_version, _result->mutable_block(),
-                                         &uncompressed_bytes, &compressed_bytes, &compressed_time,
-                                         arrow_buffer->_fragment_transmission_compression_type,
-                                         false));
+        auto status =
+                block->serialize(arrow_buffer->_be_exec_version, _result->mutable_block(),
+                                 &uncompressed_bytes, &compressed_bytes, &compressed_time,
+                                 arrow_buffer->_fragment_transmission_compression_type, false);
+        // The waiter is no longer queued. A failed serialization must still complete this RPC.
+        if (!status.ok()) {
+            _result->clear_block();
+            on_failure(status);
+            return status;
+        }
         COUNTER_UPDATE(arrow_buffer->_uncompressed_bytes_counter, uncompressed_bytes);
         COUNTER_UPDATE(arrow_buffer->_compressed_bytes_counter, compressed_bytes);
         _result->set_packet_seq(packet_seq);
@@ -209,6 +216,12 @@ Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) 
     RETURN_IF_ERROR(VExprContext::get_output_block_after_execute_exprs(_output_vexpr_ctxs,
                                                                        input_block, &block));
 
+    // Evaluate expressions in a dry run, but do not materialize an unsent result.
+    if (_is_dry_run) {
+        _written_rows += cast_set<int64_t>(block.rows());
+        return Status::OK();
+    }
+
     {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(_sinker->mem_tracker());
         std::unique_ptr<MutableBlock> mutable_block =
@@ -222,15 +235,10 @@ Status VArrowFlightResultWriter::write(RuntimeState* state, Block& input_block) 
         uint64_t bytes_sent = output_block->bytes();
         {
             SCOPED_TIMER(_result_send_timer);
-            // If this is a dry run task, no need to send data block
-            if (!_is_dry_run) {
-                status = _sinker->add_batch(state, output_block);
-            }
+            status = _sinker->add_batch(state, output_block);
             if (status.ok()) {
                 _written_rows += num_rows;
-                if (!_is_dry_run) {
-                    _bytes_sent += bytes_sent;
-                }
+                _bytes_sent += bytes_sent;
             } else {
                 LOG(WARNING) << "append result batch to sink failed.";
             }

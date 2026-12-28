@@ -77,9 +77,11 @@ public class CreateTableInfoToConnectorRequestConverterTest {
                 ImmutableMap.of("k", "v"),
                 true);
 
+        Mockito.when(info.getEngineName()).thenReturn("paimon");
         ConnectorCreateTableRequest req = CreateTableInfoToConnectorRequestConverter
                 .convert(info, "sales");
 
+        Assertions.assertEquals("paimon", req.getEngineName());
         Assertions.assertEquals("sales", req.getDbName());
         Assertions.assertEquals("orders", req.getTableName());
         Assertions.assertEquals("an orders table", req.getComment());

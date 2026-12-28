@@ -19,6 +19,7 @@
 // Includes range search, topn search, and compound search
 
 suite ("ann_index_basic") {
+		sql "set ann_index_max_distance_computations = 0;"
 		sql "set enable_segment_limit_pushdown=true;"
 
 		// 1) Basic L2 ANN table: dim=3
@@ -112,10 +113,10 @@ suite ("ann_index_basic") {
         }
         sql "INSERT INTO tbl_ann_l2_large VALUES ${values.join(',')};"
 
-        // topn with small predicate (id < 5) -> selects 4/50 = 8% (<30%), should exercise "will not use ann index" path
+        // LIMIT 5 covers all four rows selected by id < 5, forcing scalar evaluation.
         qt_sql_l2_small_pred "select id from tbl_ann_l2_large where id < 5 order by l2_distance_approximate(embedding, [1.0,2.0,3.0]) limit 5;"
 
-        // topn with large predicate (id < 40) -> selects 39/50 = 78% (>30%), more likely to use ann index
+        // With 39 selected rows, TopN can prune candidates using the index.
         qt_sql_l2_large_pred "select id from tbl_ann_l2_large where id < 40 order by l2_distance_approximate(embedding, [1.0,2.0,3.0]) limit 5;"
 
         // 7) Compound search: inverted index + ann index

@@ -154,6 +154,8 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     public static final String IS_STATIC_LOAD = "static_load";
     public static final String EXPIRATION_TIME = "expiration_time";
     public static final String RUNTIME_VERSION = "runtime_version";
+    public static final String POOL_SIZE = "pool_size";
+    public static final String AUTO_SUSPEND = "auto_suspend";
     public static final String VOLATILITY = "volatility";
 
     private static final Pattern PYTHON_VERSION_PATTERN = Pattern.compile("^3\\.\\d{1,2}(?:\\.\\d{1,2})?$");
@@ -188,6 +190,8 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
     // Keep IMMUTABLE as the UDAF/UDTF default for compatibility with previous behavior.
     private FunctionVolatility volatility = FunctionVolatility.IMMUTABLE;
     private String runtimeVersion;
+    private int poolSize = 3;
+    private long autoSuspend = Function.DEFAULT_AUTO_SUSPEND_SECONDS;
     private String functionCode;
 
     /**
@@ -326,6 +330,14 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
             throw new AnalysisException("do not support 'NATIVE' udf type after doris version 1.2.0,"
                     + "please use JAVA_UDF or RPC instead");
         }
+        if (binaryType != Function.BinaryType.PYTHON_UDF) {
+            if (properties.containsKey(POOL_SIZE)) {
+                throw new AnalysisException("pool_size property only supports PYTHON_UDF");
+            }
+            if (properties.containsKey(AUTO_SUSPEND)) {
+                throw new AnalysisException("auto_suspend property only supports PYTHON_UDF");
+            }
+        }
         if (binaryType == Function.BinaryType.JAVA_UDF) {
             FunctionUtil.checkEnableJavaUdf();
             checkUdfSupportedTypes();
@@ -362,6 +374,26 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
                         + "'3.X.X' or '3.XX.XX' (e.g. '3.10.2').", runtimeVersionString));
             }
             runtimeVersion = runtimeVersionString;
+            if (properties.containsKey(AUTO_SUSPEND)) {
+                try {
+                    autoSuspend = Long.parseLong(properties.get(AUTO_SUSPEND));
+                } catch (NumberFormatException e) {
+                    throw new AnalysisException("Python UDF auto_suspend must be an integer number of seconds");
+                }
+                if (autoSuspend < -1) {
+                    throw new AnalysisException("Python UDF auto_suspend must be -1 or a non-negative integer");
+                }
+            }
+            if (properties.containsKey(POOL_SIZE)) {
+                try {
+                    poolSize = Integer.parseInt(properties.get(POOL_SIZE));
+                } catch (NumberFormatException e) {
+                    throw new AnalysisException("Python UDF pool_size must be a positive integer");
+                }
+                if (poolSize <= 0) {
+                    throw new AnalysisException("Python UDF pool_size must be a positive integer");
+                }
+            }
         } else if (properties.containsKey(VOLATILITY)) {
             throw new AnalysisException("volatility property only supports JAVA_UDF and PYTHON_UDF");
         }
@@ -548,6 +580,8 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
         function.setExpirationTime(expirationTime);
         function.setUDTFunction(true);
         function.setRuntimeVersion(runtimeVersion);
+        function.setPoolSize(poolSize);
+        function.setAutoSuspend(autoSuspend);
         function.setFunctionCode(functionCode);
         function.setVolatility(volatility);
         // Todo: maybe in create tables function, need register two function, one is
@@ -623,6 +657,8 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
         function.setStaticLoad(isStaticLoad);
         function.setExpirationTime(expirationTime);
         function.setRuntimeVersion(runtimeVersion);
+        function.setPoolSize(poolSize);
+        function.setAutoSuspend(autoSuspend);
         function.setFunctionCode(functionCode);
         function.setVolatility(volatility);
     }
@@ -661,6 +697,8 @@ public class CreateFunctionCommand extends Command implements ForwardWithSync {
         function.setStaticLoad(isStaticLoad);
         function.setExpirationTime(expirationTime);
         function.setRuntimeVersion(runtimeVersion);
+        function.setPoolSize(poolSize);
+        function.setAutoSuspend(autoSuspend);
         function.setFunctionCode(functionCode);
         function.setVolatility(volatility);
     }

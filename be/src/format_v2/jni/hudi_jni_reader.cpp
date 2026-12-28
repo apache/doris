@@ -20,6 +20,11 @@
 #include <string_view>
 
 #include "core/block/block.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
+#include "core/data_type/data_type_nullable.h"
+#include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_uuid.h"
 #include "exprs/vexpr_context.h"
 #include "format_v2/column_mapper.h"
 #include "util/string_util.h"
@@ -30,6 +35,36 @@ namespace {
 
 constexpr std::string_view HOODIE_CONF_PREFIX = "hoodie.";
 constexpr std::string_view HADOOP_CONF_PREFIX = "hadoop_conf.";
+
+// JNI must retain physical NULL bits until table-schema validation, including required children.
+DataTypePtr nullable_transfer_type(const DataTypePtr& type) {
+    const auto nested = remove_nullable(type);
+    DataTypePtr result = nested;
+    if (const auto* array = typeid_cast<const DataTypeArray*>(nested.get())) {
+        const auto element = nullable_transfer_type(array->get_nested_type());
+        if (element != array->get_nested_type()) {
+            result = std::make_shared<DataTypeArray>(element);
+        }
+    } else if (const auto* map = typeid_cast<const DataTypeMap*>(nested.get())) {
+        const auto key = nullable_transfer_type(map->get_key_type());
+        const auto value = nullable_transfer_type(map->get_value_type());
+        if (key != map->get_key_type() || value != map->get_value_type()) {
+            result = std::make_shared<DataTypeMap>(key, value);
+        }
+    } else if (const auto* structure = typeid_cast<const DataTypeStruct*>(nested.get())) {
+        auto elements = structure->get_elements();
+        bool changed = false;
+        for (auto& element : elements) {
+            auto nullable = nullable_transfer_type(element);
+            changed |= nullable != element;
+            element = std::move(nullable);
+        }
+        if (changed) {
+            result = std::make_shared<DataTypeStruct>(elements, structure->get_element_names());
+        }
+    }
+    return result == nested ? make_nullable(type) : make_nullable(result);
+}
 
 } // namespace
 
@@ -76,6 +111,13 @@ Status HudiJniReader::validate_scan_range(const TFileRangeDesc& range) const {
 }
 
 Jni::PluginRef HudiJniReader::plugin_ref() const {
+    // A retained scanner can share the JNI API major but write BINARY offsets instead of inline UUIDs.
+    // Resolve a versioned factory before opening any batch that actually transfers UUID values.
+    for (const auto& column : jni_columns()) {
+        if (contains_uuid_type(column.transfer_type)) {
+            return Jni::plugin::HUDI_UUID_SCANNER;
+        }
+    }
     return Jni::plugin::HUDI_SCANNER;
 }
 
@@ -95,6 +137,7 @@ Status HudiJniReader::build_scanner_params(std::map<std::string, std::string>* p
     (*params)["serde"] = hudi_params.serde;
     (*params)["input_format"] = hudi_params.input_format;
     if (_runtime_state != nullptr) {
+        (*params)["enable_strict_cast"] = _runtime_state->enable_strict_mode() ? "true" : "false";
         (*params)["query_id"] = print_id(_runtime_state->query_id());
     }
 
@@ -123,7 +166,7 @@ Status HudiJniReader::build_jni_columns(
                 .java_name = table_column.name,
                 .output_index = i,
                 .output_type = table_column.type,
-                .transfer_type = table_column.type,
+                .transfer_type = nullable_transfer_type(table_column.type),
                 .replace_type = "not_replace",
         });
     }
@@ -141,9 +184,11 @@ Status HudiJniReader::finalize_jni_block(Block* jni_block, Block* output_block, 
     for (size_t i = 0; i < columns.size(); ++i) {
         const auto& column = columns[i];
         DORIS_CHECK(column.output_index < output_block->columns());
+        ColumnPtr value = jni_block->get_by_position(i).column;
+        // A predicate must not hide an invalid required value or turn its NULL payload into nil UUID.
+        RETURN_IF_ERROR(_align_column_nullability(&value, column.output_type));
         output_block->get_by_position(column.output_index).type = column.output_type;
-        output_block->replace_by_position(column.output_index,
-                                          jni_block->get_by_position(i).column);
+        output_block->replace_by_position(column.output_index, std::move(value));
     }
 
     for (size_t i = 0; i < _projected_columns.size(); ++i) {

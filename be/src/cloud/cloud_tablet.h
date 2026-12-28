@@ -276,8 +276,10 @@ public:
 
     std::string get_last_full_compaction_status() { return _last_full_compaction_status; }
 
-    int64_t alter_version() const { return _alter_version; }
-    void set_alter_version(int64_t alter_version) { _alter_version = alter_version; }
+    int64_t alter_version() const { return _alter_version.load(std::memory_order_relaxed); }
+    void set_alter_version(int64_t alter_version) {
+        _alter_version.store(alter_version, std::memory_order_relaxed);
+    }
 
     // Whether this tablet still has an active alter (schema change) job registered
     // in meta-service. Only meaningful for NOT_READY tablets; refreshed on each
@@ -546,7 +548,7 @@ private:
     int64_t _full_compaction_cnt = 0;
     int64_t _max_version = -1;
     int64_t _base_size = 0;
-    int64_t _alter_version = -1;
+    std::atomic<int64_t> _alter_version {-1};
     std::atomic<bool> _has_active_alter_job {true};
 
     std::mutex _base_compaction_lock;

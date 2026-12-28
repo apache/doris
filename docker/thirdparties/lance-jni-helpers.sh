@@ -32,10 +32,10 @@ LANCE_JNI_LIBRARY_SHA256="72f26651b5500bf1483da1cd35130887274a42c2e8505fcfdcd846
 # the Doris toolchain and static C++ runtimes, rather than ship its newer upstream libstdc++ dependency.
 # Keep this version in sync with arrow.version in fe/pom.xml. Release builds targeting glibc 2.17
 # must use the same glibc 2.17 build environment as the rest of Doris.
-LANCE_ARROW_VERSION="19.0.0"
+LANCE_ARROW_VERSION="20.0.0"
 LANCE_ARROW_SOURCE_ASSET="arrow-java-${LANCE_ARROW_VERSION}.tar.gz"
 LANCE_ARROW_SOURCE_URL="https://codeload.github.com/apache/arrow-java/legacy.tar.gz/refs/tags/v${LANCE_ARROW_VERSION}"
-LANCE_ARROW_SOURCE_SHA256="97911185dca02df15010b67737125a925417439dbc2dbf84a83c605d21d733ea"
+LANCE_ARROW_SOURCE_SHA256="2f1d3e82a1f71128ad36a254a9ca14e6e2347439cf8fd74bc05c1ffc2b962390"
 
 lance_native_download() (
     set -eo pipefail

@@ -21,8 +21,10 @@ import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TFileCompressType;
+import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRangeParams;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
@@ -310,6 +312,11 @@ public interface ConnectorScanPlanProvider {
         return false;
     }
 
+    /** Opt into {@link ConnectorScanRange#getPartitionEnforcedConjuncts}. */
+    default boolean supportsPartitionEnforcedFilters() {
+        return false;
+    }
+
     /**
      * The number of DISTINCT native partitions among the just-planned scan ranges — the count the
      * connector's SDK actually resolved after ITS full manifest/residual/transform/bucket pruning.
@@ -517,8 +524,10 @@ public interface ConnectorScanPlanProvider {
      * index 0 refers to that whole expression.</p>
      *
      * <p>The default wraps {@link #getScanNodeProperties} in a result WITHOUT conjunct tracking, which makes
-     * {@code PluginDrivenScanNode.pruneConjunctsFromNodeProperties} remove nothing: every conjunct is still
-     * evaluated on BE. That is the safe default — it is NOT "all conjuncts are assumed pushed". Reporting an
+     * {@code PluginDrivenScanNode.pruneConjunctsFromNodeProperties} remove nothing on the basis of properties.
+     * Providers opting into {@link #supportsPartitionEnforcedFilters()} separately let eager scans
+     * remove indices proven by every range. A not-pushed index means keep, whereas a range proof
+     * means remove only after intersection across all ranges. Reporting an
      * empty not-pushed set through {@link ScanNodePropertiesResult#withPushdownTracking} is the opposite
      * claim (everything was pushed, prune them all), so use it only when the pushdown was exact.</p>
      *
@@ -554,6 +563,17 @@ public interface ConnectorScanPlanProvider {
     default void populateScanLevelParams(TFileScanRangeParams params,
             Map<String, String> nodeProperties) {
         // Default: no scan-level params needed
+    }
+
+    /**
+     * Binds a range to query-wide FILE resource IDs after FE has assigned them.
+     * Called before dispatch for both initially planned ranges and lazily fetched batches.
+     * The range already carries its final file-cache admission policy. Resource definitions
+     * are shared across dispatch threads and must not be modified here.
+     */
+    default void bindBlobReadResources(TFileRangeDesc range,
+            Map<String, TBlobReadResource> resources) {
+        // Most connectors do not bind FILE content resources per range.
     }
 
     /**

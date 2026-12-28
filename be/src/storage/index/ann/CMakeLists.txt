@@ -26,7 +26,13 @@ file(GLOB VECTOR_LIB_SRC CONFIGURE_DEPENDS
 find_package(OpenMP REQUIRED)
 
 add_library(ann_index STATIC ${VECTOR_LIB_SRC})
-target_link_libraries(ann_index PUBLIC faiss OpenMP::OpenMP_CXX)
+# Faiss gates AVX2 scalar quantizer kernels on F16C, enabled by its faiss_avx2 target.
+if (ARCH_AMD64 AND USE_AVX2)
+    set(FAISS_TARGET faiss_avx2)
+else()
+    set(FAISS_TARGET faiss)
+endif()
+target_link_libraries(ann_index PUBLIC ${FAISS_TARGET} OpenMP::OpenMP_CXX)
 
 # Some header files from faiss are used by doris, they will break compile check.
 target_compile_options(ann_index PRIVATE -Wno-shadow-field)

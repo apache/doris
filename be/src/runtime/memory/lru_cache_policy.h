@@ -147,6 +147,8 @@ public:
 
     size_t get_capacity() override { return _cache->get_capacity(); }
 
+    size_t max_entry_charge(const CacheKey& key) { return _cache->max_entry_charge(key); }
+
     uint64_t new_id() { return _cache->new_id(); };
 
     // Subclass can override this method to determine whether to do the minor or full gc

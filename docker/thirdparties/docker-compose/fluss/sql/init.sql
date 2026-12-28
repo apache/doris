@@ -15,6 +15,8 @@
 -- specific language governing permissions and limitations
 -- under the License.
 
+-- Disable time-based log deletion on the persistent fixtures so restoring
+-- them weeks later preserves the log-only reads and post-tiering tails.
 -- Regression fixtures for the fluss catalog. Data is static: the suites read
 -- it, they never write. __FLUSS_BOOTSTRAP_SERVERS__ is substituted by
 -- scripts/run-init-sql.sh.
@@ -51,6 +53,7 @@ CREATE TABLE log_basic (
     price DECIMAL(10, 2)
 ) COMMENT 'fluss log table for regression'
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '3'
 );
 
@@ -85,6 +88,7 @@ CREATE TABLE log_types (
     f_map MAP<STRING, INT>,
     f_row ROW<r_int INT, r_string STRING>
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1'
 );
 
@@ -163,6 +167,7 @@ CREATE TABLE log_part (
     dt STRING
 ) PARTITIONED BY (dt)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '2'
 );
 
@@ -181,6 +186,7 @@ CREATE TABLE log_comma_part (
     id INT
 ) PARTITIONED BY (`region,code`)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'bucket.key' = 'region'
 );
@@ -195,6 +201,7 @@ CREATE TABLE log_empty (
     id INT,
     name STRING
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '2'
 );
 
@@ -217,6 +224,7 @@ CREATE TABLE log_nested (
     f_row_deep ROW<r_int INT, r_arr ARRAY<INT>, r_map MAP<STRING, INT>, r_row ROW<x INT, y STRING>>,
     f_arr_arr_arr ARRAY<ARRAY<ARRAY<INT>>>
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1'
 );
 
@@ -269,6 +277,7 @@ CREATE TABLE pk_nested (
     f_row_deep ROW<r_int INT, r_arr ARRAY<INT>, r_map MAP<STRING, INT>, r_row ROW<x INT, y STRING>>,
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1'
 );
 
@@ -332,6 +341,7 @@ CREATE TABLE part_types (
     p_bin BINARY(2)
 ) PARTITIONED BY (p_str, p_char, p_bool, p_tiny, p_small, p_int, p_big, p_date, p_bin)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '2'
 );
 
@@ -354,6 +364,7 @@ CREATE TABLE part_ts (
     p_ts TIMESTAMP(3)
 ) PARTITIONED BY (p_ts)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1'
 );
 
@@ -372,6 +383,7 @@ CREATE TABLE log_time (
     name STRING,
     f_time TIME(0)
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1'
 );
 
@@ -389,6 +401,7 @@ CREATE TABLE pk_basic (
     score DOUBLE,
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '3'
 );
 
@@ -431,6 +444,7 @@ CREATE TABLE pk_types (
     f_row ROW<r_int INT, r_string STRING>,
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1'
 );
 
@@ -492,6 +506,7 @@ CREATE TABLE pk_part (
     PRIMARY KEY (id, dt) NOT ENFORCED
 ) PARTITIONED BY (dt)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '2'
 );
 
@@ -519,6 +534,7 @@ CREATE TABLE pk_empty (
     name STRING,
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '2'
 );
 
@@ -544,6 +560,7 @@ CREATE TABLE lake_log (
     price DECIMAL(10, 2)
 ) COMMENT 'fluss log table tiered into paimon'
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '3',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -564,6 +581,7 @@ CREATE TABLE lake_cold (
     id INT,
     name STRING
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -603,6 +621,7 @@ CREATE TABLE lake_types (
     f_map MAP<STRING, INT>,
     f_row ROW<r_int INT, r_string STRING>
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -642,6 +661,7 @@ CREATE TABLE lake_part (
     dt STRING
 ) PARTITIONED BY (dt)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -664,6 +684,7 @@ CREATE TABLE lake_pk (
     name STRING,
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -692,6 +713,7 @@ CREATE TABLE lake_pk_comma (
     name STRING,
     PRIMARY KEY (`region,code`, region, code) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'bucket.key' = 'region,code',
     'table.datalake.enabled' = 'true',
@@ -709,6 +731,7 @@ CREATE TABLE lake_pk_ltz (
     name STRING,
     PRIMARY KEY (event_time) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -737,6 +760,7 @@ CREATE TABLE lake_pk_multi (
     name STRING,
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '3',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -771,6 +795,7 @@ CREATE TABLE lake_pk_part (
     PRIMARY KEY (id, dt) NOT ENFORCED
 ) PARTITIONED BY (dt)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '2',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -794,6 +819,7 @@ CREATE TABLE lake_pk_cold (
     name STRING,
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '2',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -820,6 +846,7 @@ CREATE TABLE lake_nested (
     f_map_row MAP<STRING, ROW<a INT, b STRING>>,
     f_row_deep ROW<r_int INT, r_arr ARRAY<INT>, r_map MAP<STRING, INT>, r_row ROW<x INT, y STRING>>
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -846,6 +873,7 @@ CREATE TABLE lake_empty (
     id INT,
     name STRING
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -864,6 +892,7 @@ CREATE TABLE lake_part_int (
     p_int INT
 ) PARTITIONED BY (p_int)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '1',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -890,6 +919,7 @@ CREATE TABLE lake_pk_part_int (
     PRIMARY KEY (id, p_int) NOT ENFORCED
 ) PARTITIONED BY (p_int)
 WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '2',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -923,6 +953,7 @@ INSERT INTO lake_pk_part_int VALUES
 
 CREATE TEMPORARY TABLE big_seq (id INT) WITH (
     'connector' = 'datagen',
+    'rows-per-second' = '200000',
     'fields.id.kind' = 'sequence',
     'fields.id.start' = '1',
     'fields.id.end' = '100000'
@@ -939,6 +970,7 @@ CREATE TABLE big_log (
     price DECIMAL(10, 2),
     grp INT
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '3',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'
@@ -961,6 +993,7 @@ CREATE TABLE big_pk (
     grp INT,
     PRIMARY KEY (id) NOT ENFORCED
 ) WITH (
+    'table.log.ttl' = '0ms',
     'bucket.num' = '3',
     'table.datalake.enabled' = 'true',
     'table.datalake.freshness' = '30s'

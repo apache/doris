@@ -37,6 +37,7 @@
 #include "common/config.h"
 #include "common/configbase.h"
 #include "common/encryption_util.h"
+#include "common/http_token_manager.h"
 #include "common/logging.h"
 #include "common/network_util.h"
 #include "common/thread_name.h"
@@ -202,12 +203,15 @@ int main(int argc, char** argv) {
     if (config::custom_conf_path.empty()) {
         config::custom_conf_path = conf_file;
     }
+    config::set_base_conf_path(conf_file);
+    config::set_custom_conf_path(config::custom_conf_path);
     if (!std::filesystem::equivalent(conf_file, config::custom_conf_path) &&
         !config::init(config::custom_conf_path.c_str(), true, false, false)) {
         std::cerr << "failed to init custom config file, conf=" << config::custom_conf_path
                   << std::endl;
         return -1;
     }
+    HttpTokenManager::instance().init(config::http_token);
 
     if (auto ret = prepare_extra_conf_file(); !ret.empty()) {
         std::cerr << "failed to prepare extra conf file, err=" << ret << std::endl;
