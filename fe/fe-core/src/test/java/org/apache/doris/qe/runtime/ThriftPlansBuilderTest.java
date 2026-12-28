@@ -40,6 +40,7 @@ import org.apache.doris.planner.SortNode;
 import org.apache.doris.system.Backend;
 import org.apache.doris.thrift.TExpr;
 import org.apache.doris.thrift.TPipelineFragmentParamsList;
+import org.apache.doris.thrift.TQueryOptions;
 import org.apache.doris.thrift.TRecCTETarget;
 import org.apache.doris.thrift.TRuntimeFilterDesc;
 import org.apache.doris.thrift.TRuntimeFilterParams;
@@ -131,6 +132,22 @@ public class ThriftPlansBuilderTest {
 
         Mockito.when(secondPlan.getInstanceJobs()).thenReturn(ImmutableList.of(remoteJob));
         assertRfMergeParams(ImmutableList.of(firstPlan, secondPlan), filters, true);
+    }
+
+    @Test
+    public void testLocalExchangeWithRemoteDorisWorkers() {
+        BackendWorker internal = newBackendWorker(0, 1, "127.0.0.1");
+        BackendWorker catalog = newBackendWorker(1, 1, "127.0.0.1");
+        TQueryOptions options = new TQueryOptions().setEnableLocalExchange(true);
+
+        ThriftPlansBuilder.disableLocalExchangeForRemoteWorkers(options, ImmutableList.of(internal));
+        Assertions.assertTrue(options.isEnableLocalExchange());
+
+        ThriftPlansBuilder.disableLocalExchangeForRemoteWorkers(options, ImmutableList.of(internal, catalog));
+        Assertions.assertFalse(options.isEnableLocalExchange());
+
+        ThriftPlansBuilder.disableLocalExchangeForRemoteWorkers(options, ImmutableList.of(internal));
+        Assertions.assertFalse(options.isEnableLocalExchange());
     }
 
     private BackendWorker newBackendWorker(long catalogId, long backendId, String host) {
