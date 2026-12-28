@@ -27,6 +27,7 @@
 #include <functional>
 #include <map>
 #include <memory> // for unique_ptr
+#include <optional>
 #include <string>
 #include <unordered_map>
 
@@ -159,12 +160,13 @@ public:
 
     // if variant_sparse_column_cache is nullptr, means the sparse column cache is not used
     // Optionally returns the physical raw-byte hint from the resolved reader on success.
-    // Schema defaults and dynamic VARIANT paths have no physical hint and return zero.
+    // Schema defaults and dynamic VARIANT paths have no physical hint, and neither have segments
+    // written before the size was recorded.
     Status new_column_iterator(const TabletColumn& tablet_column,
                                std::unique_ptr<ColumnIterator>* iter, const StorageReadOptions* opt,
                                const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>*
                                        variant_sparse_column_cache = nullptr,
-                               uint64_t* column_raw_data_bytes = nullptr);
+                               std::optional<uint64_t>* column_raw_data_bytes = nullptr);
 
     Status new_index_iterator(const TabletColumn& tablet_column, const TabletIndex* index_meta,
                               const StorageReadOptions& read_options,

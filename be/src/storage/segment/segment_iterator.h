@@ -23,6 +23,7 @@
 #include <cstdint>
 #include <map>
 #include <memory>
+#include <optional>
 #include <roaring/roaring.hh>
 #include <set>
 #include <string>
@@ -122,7 +123,7 @@ private:
     [[nodiscard]] Status _lazy_init(Block* block);
     [[nodiscard]] Status _init_impl(const StorageReadOptions& opts);
     // Bind shared query services before initializing the per-column read-ahead controllers.
-    [[nodiscard]] Status _init_column_iterators(uint64_t* total_raw_bytes);
+    [[nodiscard]] Status _init_column_iterators(std::optional<uint64_t>* total_raw_bytes);
     [[nodiscard]] Status _init_index_iterators();
     // Pass the pruned row selection and dependency role to every independently planned column.
     void _prepare_scan_read_ahead();

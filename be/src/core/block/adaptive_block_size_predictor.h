@@ -55,12 +55,13 @@ public:
 
     // Read the first batch in smaller steps, because the metadata does not tell the whole row width.
     // The first step has at most |first_step_rows| rows. The next steps use the width measured so
-    // far. Once the steps cover the first batch, later batches are sized as without this call.
+    // far, and end where the first batch would end without this call, so no step is larger than that
+    // batch. All steps together count as its measurement for the later batches.
     void split_first_batch(size_t first_step_rows);
 
     // Call this instead of update() after a batch whose rows were all filtered out. Only matters while
-    // a split first batch is read: it doubles the first step, so that a long filtered range is not
-    // read in tiny batches, and counts the rows of the later steps as read.
+    // a split first batch is read: it counts the rows as read, and doubles the first step so that a
+    // long filtered range is not read in tiny batches.
     void skip_batch();
 
     // Predict how many rows the next batch should read.
@@ -75,6 +76,9 @@ public:
     void seed_history(double bytes_per_row);
 
 private:
+    // Count the rows of a step. After the last one, the first batch is measured.
+    void _finish_step(size_t requested_rows);
+
     // EWMA weight for historical estimate (0.9) and current sample (0.1).
     static constexpr double kAlpha = 0.9;
     static constexpr double kBeta = 0.1;

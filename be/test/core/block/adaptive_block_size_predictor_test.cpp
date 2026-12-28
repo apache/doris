@@ -195,52 +195,46 @@ static std::vector<size_t> string_lengths(
     return lengths;
 }
 
-// Splitting the first batch must not change much after it, whatever the first rows look like.
-TEST_F(AdaptiveBlockSizePredictorTest, SplitFirstBatchCountsAsOneMeasurement) {
+// Splitting the first batch only adds borders between batches. Every batch then lies within a batch of
+// the unsplit read, so no block gets larger, and later batches are the same.
+TEST_F(AdaptiveBlockSizePredictorTest, SplitFirstBatchOnlyAddsBorders) {
     constexpr size_t kTargetBytes = 64 * 1024;
     constexpr size_t kBatchRows = 992;
-    auto read = [&](bool split, double recorded_width, const std::vector<size_t>& lengths) {
+    auto borders = [&](bool split, double recorded_width, const std::vector<size_t>& lengths) {
         AdaptiveBlockSizePredictor predictor(kTargetBytes, recorded_width, 4096, kBatchRows);
         if (split) {
             predictor.split_first_batch(32);
         }
-        return read_batches(predictor, lengths);
-    };
-    auto max_bytes = [](const std::vector<std::pair<size_t, size_t>>& batches) {
-        size_t bytes = 0;
-        for (const auto& batch : batches) {
-            bytes = std::max(bytes, batch.second);
+        std::vector<size_t> ends;
+        for (const auto& [rows, bytes] : read_batches(predictor, lengths)) {
+            ends.push_back(rows + (ends.empty() ? 0 : ends.back()));
         }
-        return bytes;
+        return ends;
+    };
+    // Returns the number of borders that the split adds.
+    auto check = [&](const char* layout, double recorded_width,
+                     const std::vector<std::pair<size_t, size_t>>& rows_and_length) {
+        SCOPED_TRACE(layout);
+        const auto lengths = string_lengths(rows_and_length);
+        const auto whole = borders(false, recorded_width, lengths);
+        const auto split = borders(true, recorded_width, lengths);
+        EXPECT_THAT(split, testing::IsSupersetOf(whole));
+        return split.size() - whole.size();
     };
 
-    {
-        SCOPED_TRACE("wide first step, narrow rows behind it");
-        const auto lengths = string_lengths({{32, 800}, {3000, 1}});
-        EXPECT_LE(read(true, 0, lengths).size(), read(false, 0, lengths).size() + 3);
-    }
-    {
-        SCOPED_TRACE("narrow first step, the metadata knows the wide rows behind it");
-        const auto lengths = string_lengths({{80, 1}, {1000, 256}});
-        const double recorded_width = 80.0 * 1 / 1080 + 1000.0 * 256 / 1080;
-        EXPECT_LE(max_bytes(read(true, recorded_width, lengths)), 2 * kTargetBytes);
-    }
-    {
-        SCOPED_TRACE("narrow rows, then wide rows within the first batch");
-        const auto lengths = string_lengths({{500, 1}, {2500, 750}});
-        EXPECT_LE(max_bytes(read(true, 0, lengths)), max_bytes(read(false, 0, lengths)) * 5 / 4);
-    }
-    {
-        SCOPED_TRACE("the metadata already allows fewer rows than the first step");
-        const auto lengths = string_lengths({{16, 1920}, {16, 1}, {968, 4000}});
-        EXPECT_EQ(read(true, 3900, lengths), read(false, 3900, lengths));
-    }
-    {
-        SCOPED_TRACE("filtered rows behind the first step belong to the first batch");
-        const auto lengths =
-                string_lengths({{1, 8000}, {2047, kFilteredRow}, {400, 1}, {1000, 8000}});
-        EXPECT_LE(max_bytes(read(true, 0, lengths)), max_bytes(read(false, 0, lengths)) * 5 / 4);
-    }
+    EXPECT_LE(check("wide first rows", 0, {{32, 800}, {3000, 1}}), 4);
+    EXPECT_LE(check("narrow first rows", 0, {{500, 1}, {2500, 750}}), 1);
+    EXPECT_LE(check("wide rows on both sides of the end of the first batch", 0,
+                    {{32, 1}, {960, 64}, {32, 2000}}),
+              1);
+    check("the metadata knows the wide rows", 80.0 / 1080 + 256000.0 / 1080,
+          {{80, 1}, {1000, 256}});
+    EXPECT_EQ(check("the metadata allows fewer rows than the first step", 3900,
+                    {{16, 1920}, {16, 1}, {968, 4000}}),
+              0);
+    check("filtered rows behind the first row", 0,
+          {{1, 8000}, {2047, kFilteredRow}, {400, 1}, {1000, 8000}});
+    check("no rows left in the first batch", 0, {{1952, kFilteredRow}, {64, 2000}, {500, 1}});
 }
 
 // ── Test 5: disabled when preferred_block_size_bytes == 0 ────────────────────

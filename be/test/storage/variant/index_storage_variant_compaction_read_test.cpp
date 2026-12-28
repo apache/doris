@@ -85,6 +85,8 @@ protected:
     static constexpr size_t kMemoryLimit = 8UL * 1024 * 1024;
     // The size that a block of the segment reader aims at.
     static constexpr size_t kBlockBytes = 8UL * 1024 * 1024;
+    // The rows of a first block when the row width is unknown.
+    static constexpr size_t kFirstRows = 32;
     static constexpr size_t kPayloadBytes = 8UL * 1024;
     // The first path of the last column group, see document_with_last_path().
     static constexpr std::string_view kLastGroup = "v.a4";
@@ -280,6 +282,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, FirstCompactionOfWideVariantKeepsB
     ASSERT_NO_FATAL_FAILURE(compact_documents(
             0, 500, [&](int row) { return document_with_last_path(row, "z_payload", payload); }));
     ASSERT_EQ(blocks.group(), kLastGroup);
+    EXPECT_EQ(blocks.first_rows(), kFirstRows);
     EXPECT_GT(blocks.max_bytes(), payload.size());
     EXPECT_LE(blocks.max_bytes(), kBlockBytes);
 }
@@ -297,6 +300,7 @@ TEST_F(IndexStorageVariantCompactionReadTest, SampleOfOtherVariantPathDoesNotSiz
         return document_with_last_path(row, "z_payload", payload);
     }));
     ASSERT_EQ(blocks.group(), kLastGroup);
+    EXPECT_EQ(blocks.first_rows(), kFirstRows);
     EXPECT_GT(blocks.max_bytes(), payload.size());
     EXPECT_LE(blocks.max_bytes(), kBlockBytes);
 }

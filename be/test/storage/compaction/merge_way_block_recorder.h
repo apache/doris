@@ -52,6 +52,8 @@ public:
     const std::string& group() const { return _group; }
     // All loaded blocks, also those whose rows were all deleted.
     size_t loads() const { return _loads; }
+    // The rows of the first block that has any.
+    size_t first_rows() const { return _first_rows; }
     size_t max_rows() const { return _max_rows; }
     size_t max_bytes() const { return _max_bytes; }
 
@@ -60,10 +62,14 @@ private:
         if (block.get_by_position(0).name != _group) {
             _group = block.get_by_position(0).name;
             _loads = 0;
+            _first_rows = 0;
             _max_rows = 0;
             _max_bytes = 0;
         }
         ++_loads;
+        if (_first_rows == 0) {
+            _first_rows = block.rows();
+        }
         _max_rows = std::max(_max_rows, block.rows());
         _max_bytes = std::max(_max_bytes, block.bytes());
     }
@@ -72,6 +78,7 @@ private:
     SyncPoint::CallbackGuard _guard;
     std::string _group;
     size_t _loads = 0;
+    size_t _first_rows = 0;
     size_t _max_rows = 0;
     size_t _max_bytes = 0;
 };

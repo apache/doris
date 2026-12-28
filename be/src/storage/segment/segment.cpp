@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <cstring>
 #include <memory>
+#include <optional>
 #include <set>
 #include <utility>
 
@@ -926,7 +927,7 @@ Status Segment::new_column_iterator(
         const TabletColumn& tablet_column, std::unique_ptr<ColumnIterator>* iter,
         const StorageReadOptions* opt,
         const std::unordered_map<int32_t, PathToBinaryColumnCacheUPtr>* variant_sparse_column_cache,
-        uint64_t* column_raw_data_bytes) {
+        std::optional<uint64_t>* column_raw_data_bytes) {
     if (opt->runtime_state != nullptr) {
         _be_exec_version = opt->runtime_state->be_exec_version();
     }
@@ -991,7 +992,8 @@ Status Segment::new_column_iterator(
     // Dynamic paths such as v.a and v.b both resolve through the root reader, but must
     // not each count the root's bytes. Only columns with their own physical uid contribute.
     if (column_raw_data_bytes != nullptr) {
-        *column_raw_data_bytes = tablet_column.unique_id() >= 0 ? reader->raw_data_bytes() : 0;
+        *column_raw_data_bytes =
+                tablet_column.unique_id() >= 0 ? reader->raw_data_bytes() : std::nullopt;
     }
 
     return Status::OK();

@@ -549,9 +549,10 @@ ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& 
           _opts(opts),
           _num_rows(num_rows),
           // The protobuf UID is unsigned and represents the invalid -1 UID as UINT32_MAX.
-          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() != static_cast<uint32_t>(-1)
-                                  ? meta.raw_data_bytes()
-                                  : 0),
+          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() != static_cast<uint32_t>(-1) &&
+                                          meta.has_raw_data_bytes()
+                                  ? std::optional<uint64_t>(meta.raw_data_bytes())
+                                  : std::nullopt),
           _file_reader(std::move(file_reader)),
           _dict_encoding_type(DictEncodingType::UNKNOWN_DICT_ENCODING) {
     _meta_length = meta.length();

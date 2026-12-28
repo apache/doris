@@ -40,12 +40,12 @@ void AdaptiveBlockSizePredictor::update(const Block& block) {
 
     if (!_has_history) {
         // All steps of a split first batch count as one measurement.
-        _requested_rows += predict_next_rows();
+        const size_t requested_rows = predict_next_rows();
         _first_step_rows = std::numeric_limits<size_t>::max();
         _measured_rows += rows;
         _measured_bytes += block.bytes();
         _bytes_per_row = static_cast<double>(_measured_bytes) / static_cast<double>(_measured_rows);
-        _has_history = _requested_rows >= _split_batch_rows;
+        _finish_step(requested_rows);
     } else {
         double cur = static_cast<double>(block.bytes()) / static_cast<double>(rows);
         _bytes_per_row = kAlpha * _bytes_per_row + kBeta * cur;
@@ -67,11 +67,19 @@ void AdaptiveBlockSizePredictor::skip_batch() {
     if (_has_history) {
         return;
     }
-    if (_measured_rows > 0) {
-        _requested_rows += predict_next_rows();
-        _has_history = _requested_rows >= _split_batch_rows;
-    } else if (_first_step_rows < kMaxFirstStepRows) {
+    const size_t requested_rows = predict_next_rows();
+    if (_first_step_rows < kMaxFirstStepRows) {
         _first_step_rows = std::min(_first_step_rows * 2, kMaxFirstStepRows);
+    }
+    _finish_step(requested_rows);
+}
+
+void AdaptiveBlockSizePredictor::_finish_step(size_t requested_rows) {
+    _requested_rows += requested_rows;
+    if (_requested_rows >= _split_batch_rows) {
+        // If no row survived, the next batch is a first batch again.
+        _requested_rows = 0;
+        _has_history = _measured_rows > 0;
     }
 }
 
@@ -84,16 +92,16 @@ size_t AdaptiveBlockSizePredictor::predict_next_rows() const {
         size_t clamped_rows = std::min(predicted_rows, _block_size_rows);
         if (!_has_history) {
             clamped_rows = std::min({clamped_rows, _initial_probe_rows, _first_step_rows});
+            if (_split_batch_rows > 0) {
+                clamped_rows = std::min(clamped_rows, _split_batch_rows - _requested_rows);
+            }
         }
         return std::max(size_t(1), clamped_rows);
     };
 
-    double estimated_bytes_per_row = _bytes_per_row;
-    if (!_has_history) {
-        // The steps of a split first batch may not have seen the wide rows yet that the metadata
-        // knows about.
-        estimated_bytes_per_row = std::max(_bytes_per_row, _metadata_hint_bytes_per_row);
-    }
+    // The steps of a split first batch already use the width measured so far.
+    const double estimated_bytes_per_row =
+            _has_history || _measured_rows > 0 ? _bytes_per_row : _metadata_hint_bytes_per_row;
 
     if (estimated_bytes_per_row <= 0.0) {
         return clamp_predicted_rows(_block_size_rows);
