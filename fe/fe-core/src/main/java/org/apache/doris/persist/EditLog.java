@@ -1153,20 +1153,18 @@ public class EditLog {
                     env.getSqlBlockRuleMgr().replayDrop(log.getRuleNames());
                     break;
                 }
-                case OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION: {
-                    AuthenticationIntegrationMeta log = (AuthenticationIntegrationMeta) journal.getData();
-                    env.getAuthenticationIntegrationMgr().replayCreateAuthenticationIntegration(log);
-                    break;
-                }
+                case OperationType.OP_CREATE_AUTHENTICATION_INTEGRATION:
                 case OperationType.OP_ALTER_AUTHENTICATION_INTEGRATION: {
                     AuthenticationIntegrationMeta log = (AuthenticationIntegrationMeta) journal.getData();
-                    env.getAuthenticationIntegrationMgr().replayAlterAuthenticationIntegration(log);
+                    env.getAuthenticationIntegrationMgr().replayUpsertAuthenticationIntegration(
+                            log, env.getAuthenticationIntegrationRuntime());
                     break;
                 }
                 case OperationType.OP_DROP_AUTHENTICATION_INTEGRATION: {
                     DropAuthenticationIntegrationOperationLog log =
                             (DropAuthenticationIntegrationOperationLog) journal.getData();
-                    env.getAuthenticationIntegrationMgr().replayDropAuthenticationIntegration(log);
+                    env.getAuthenticationIntegrationMgr().replayDropAuthenticationIntegration(
+                            log, env.getAuthenticationIntegrationRuntime());
                     break;
                 }
                 case OperationType.OP_CREATE_ROLE_MAPPING: {
