@@ -819,7 +819,9 @@ Status CloudMetaMgr::sync_tablet_rowsets_unlocked(CloudTablet* tablet,
         }
         if (VLOG_DEBUG_IS_ON) {
             GetRowsetRequest req_for_log = req;
-            req_for_log.clear_cloud_unique_id();
+            if (!req_for_log.cloud_unique_id().empty()) {
+                req_for_log.set_cloud_unique_id("******");
+            }
             VLOG_DEBUG << "send GetRowsetRequest: " << req_for_log.ShortDebugString();
         }
 
@@ -1090,7 +1092,9 @@ Status CloudMetaMgr::_get_delete_bitmap_from_ms(GetDeleteBitmapRequest& req,
                                                 GetDeleteBitmapResponse& res) {
     if (VLOG_DEBUG_IS_ON) {
         GetDeleteBitmapRequest req_for_log = req;
-        req_for_log.clear_cloud_unique_id();
+        if (!req_for_log.cloud_unique_id().empty()) {
+            req_for_log.set_cloud_unique_id("******");
+        }
         VLOG_DEBUG << "send GetDeleteBitmapRequest: " << req_for_log.ShortDebugString();
     }
     TEST_SYNC_POINT_CALLBACK("CloudMetaMgr::_get_delete_bitmap_from_ms", &req, &res);

@@ -31,7 +31,6 @@ import org.apache.doris.catalog.TabletMeta;
 import org.apache.doris.cloud.CacheHotspotManager;
 import org.apache.doris.cloud.CloudWarmUpJob;
 import org.apache.doris.cloud.CloudWarmUpJob.JobState;
-import org.apache.doris.cloud.common.util.CloudLogSanitizer;
 import org.apache.doris.cloud.datasource.CloudInternalCatalog;
 import org.apache.doris.cloud.persist.UpdateCloudReplicaInfo;
 import org.apache.doris.cloud.proto.Cloud;
@@ -41,6 +40,7 @@ import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
 import org.apache.doris.common.ErrorCode;
+import org.apache.doris.common.LogUtils;
 import org.apache.doris.common.MetaNotFoundException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.io.CountingDataOutputStream;
@@ -176,11 +176,12 @@ public class CloudEnv extends Env {
 
         if (Strings.isNullOrEmpty(Config.cloud_unique_id) && !Strings.isNullOrEmpty(cloudInstanceId)) {
             Config.cloud_unique_id = "1:" + cloudInstanceId + ":fe";
-            LOG.info("cloud_unique_id is empty, generated from cloudInstanceId: {}", cloudInstanceId);
+            LOG.info("cloud_unique_id is empty, setting it to: {}",
+                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id));
         }
 
-        LOG.info("Initializing CloudEnv with cluster_id: {}, cloudInstanceId: {}",
-                Config.cluster_id, cloudInstanceId);
+        LOG.info("Initializing CloudEnv with cloud_unique_id: {}, cluster_id: {}, cloudInstanceId: {}",
+                LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cluster_id, cloudInstanceId);
 
         super.initialize(args);
         this.cloudSnapshotHandler.initialize();
@@ -231,16 +232,18 @@ public class CloudEnv extends Env {
         if (!response.hasStatus() || !response.getStatus().hasCode()
                 || response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
             LOG.warn("failed to get cloud cluster due to incomplete response, "
-                    + "clusterId={}, response={}",
-                    Config.cloud_sql_server_cluster_id, CloudLogSanitizer.sanitize(response));
+                    + "cloud_unique_id={}, clusterId={}, response={}",
+                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
+                    LogUtils.maskCloudUniqueIdInLog(response));
             return null;
         }
-        LOG.info("get cluster response from meta service {}", CloudLogSanitizer.sanitize(response));
+        LOG.info("get cluster response from meta service {}", LogUtils.maskCloudUniqueIdInLog(response));
         // Note: get_cluster interface cluster(option -> repeated), so it has at least one cluster.
         if (response.getClusterCount() == 0) {
             LOG.warn("meta service error , return cluster zero, plz check it, "
-                    + "clusterId={}, response={}",
-                    Config.cloud_sql_server_cluster_id, CloudLogSanitizer.sanitize(response));
+                    + "cloud_unique_id={}, clusterId={}, response={}",
+                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id), Config.cloud_sql_server_cluster_id,
+                    LogUtils.maskCloudUniqueIdInLog(response));
             return null;
         }
         this.enableStorageVault = response.getEnableStorageVault();
@@ -318,7 +321,8 @@ public class CloudEnv extends Env {
             instanceId = getCloudSystemInfoService().getInstanceId(Config.cloud_unique_id);
             setCloudInstanceId(instanceId);
         } catch (IOException e) {
-            LOG.error("Failed to get instance ID from cloud_unique_id", e);
+            LOG.error("Failed to get instance ID from cloud_unique_id: {}",
+                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id), e);
             throw e;
         }
 

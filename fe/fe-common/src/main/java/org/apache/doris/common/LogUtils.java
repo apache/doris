@@ -31,13 +31,36 @@ import java.io.PrintWriter;
 import java.nio.charset.Charset;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
+import java.util.regex.Pattern;
 
 public class LogUtils {
 
     public static final String STDOUT_LOG_MARKER = "StdoutLogger ";
     public static final String STDERR_LOG_MARKER = "StderrLogger ";
+    public static final String CLOUD_UNIQUE_ID_MASK = "******";
 
     private static final DateTimeFormatter TIME_FORMATTER = DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss,SSS");
+    private static final Pattern PROTO_CLOUD_UNIQUE_ID_PATTERN = Pattern.compile(
+            "((?:previous_)?cloud_unique_ids?\\s*:\\s*\")(?:\\\\.|[^\"\\\\])+(\")");
+    private static final Pattern PROTO_PROPERTY_CLOUD_UNIQUE_ID_PATTERN = Pattern.compile(
+            "(key\\s*:\\s*\"(?:cloud_unique_id|cloud_unique_ids|cloudUniqueId|cloudUniqueIds)\""
+                    + "\\s+value\\s*:\\s*\")(?:\\\\.|[^\"\\\\])+(\")");
+
+    public static String maskCloudUniqueId(String cloudUniqueId) {
+        return (cloudUniqueId == null || cloudUniqueId.isEmpty()) ? cloudUniqueId : CLOUD_UNIQUE_ID_MASK;
+    }
+
+    public static String maskCloudUniqueIdInLog(Object obj) {
+        if (obj == null) {
+            return null;
+        }
+        String text = obj.toString();
+        if (!text.contains("cloud_unique_id") && !text.contains("cloudUniqueId")) {
+            return text;
+        }
+        text = PROTO_CLOUD_UNIQUE_ID_PATTERN.matcher(text).replaceAll("$1" + CLOUD_UNIQUE_ID_MASK + "$2");
+        return PROTO_PROPERTY_CLOUD_UNIQUE_ID_PATTERN.matcher(text).replaceAll("$1" + CLOUD_UNIQUE_ID_MASK + "$2");
+    }
 
     private static String formattedTime() {
         LocalDateTime dateTime = LocalDateTime.now();

@@ -593,7 +593,9 @@ public class DorisFE {
         }
 
         if (Config.isCloudMode()) {
-            LogUtils.stdout("Run FE in the cloud mode, meta_service_endpoint: " + Config.meta_service_endpoint);
+            LogUtils.stdout("Run FE in the cloud mode, cloud_unique_id: "
+                    + LogUtils.maskCloudUniqueId(Config.cloud_unique_id)
+                    + ", meta_service_endpoint: " + Config.meta_service_endpoint);
         } else {
             LogUtils.stdout("Run FE in the local mode");
         }

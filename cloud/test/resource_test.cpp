@@ -293,6 +293,11 @@ protected:
             if (!node.cloud_unique_id().empty()) {
                 EXPECT_EQ(resp.status().msg().find(node.cloud_unique_id()), std::string::npos)
                         << resp.status().msg();
+                if (resp.status().msg().find("failed to find node to update:") !=
+                    std::string::npos) {
+                    EXPECT_NE(resp.status().msg().find("******"), std::string::npos)
+                            << resp.status().msg();
+                }
             }
         }
     }

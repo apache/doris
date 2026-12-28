@@ -24,6 +24,7 @@ import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
+import org.apache.doris.common.LogUtils;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.DatasourcePrintableMap;
@@ -912,12 +913,13 @@ public class Backend implements Writable {
     }
 
     private Map<String, String> getTagMapForLog() {
-        if (!tagMap.containsKey(Tag.CLOUD_UNIQUE_ID)) {
+        String cloudUniqueId = tagMap.get(Tag.CLOUD_UNIQUE_ID);
+        if (cloudUniqueId == null || cloudUniqueId.isEmpty()) {
             return tagMap;
         }
-        Map<String, String> sanitized = Maps.newHashMap(tagMap);
-        sanitized.remove(Tag.CLOUD_UNIQUE_ID);
-        return sanitized;
+        Map<String, String> masked = Maps.newHashMap(tagMap);
+        masked.put(Tag.CLOUD_UNIQUE_ID, LogUtils.CLOUD_UNIQUE_ID_MASK);
+        return masked;
     }
 
     @Override

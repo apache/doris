@@ -20,12 +20,12 @@ package org.apache.doris.cloud.catalog;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.cloud.CacheHotspotManager;
 import org.apache.doris.cloud.CloudWarmUpJob;
-import org.apache.doris.cloud.common.util.CloudLogSanitizer;
 import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.cloud.system.CloudSystemInfoService;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.DdlException;
+import org.apache.doris.common.LogUtils;
 import org.apache.doris.common.Pair;
 import org.apache.doris.common.util.DebugPointUtil;
 import org.apache.doris.common.util.MasterDaemon;
@@ -98,8 +98,9 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
     private boolean isResponseValid(Cloud.GetInstanceResponse response) {
         if (response == null || !response.hasStatus() || !response.getStatus().hasCode()
                 || response.getStatus().getCode() != Cloud.MetaServiceCode.OK) {
-            LOG.warn("failed to get cloud instance due to incomplete response, response={}",
-                    CloudLogSanitizer.sanitize(response));
+            LOG.warn("failed to get cloud instance due to incomplete response, "
+                    + "cloud_unique_id={}, response={}",
+                    LogUtils.maskCloudUniqueId(Config.cloud_unique_id), LogUtils.maskCloudUniqueIdInLog(response));
             return false;
         }
         return true;
@@ -144,7 +145,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
                 // cluster checker will sync it
                 LOG.info("found compute cluster {} in ms, but not in fe mem, "
                         + "it may be wait cluster checker to sync, ignore it",
-                        CloudLogSanitizer.sanitize(computeClusterInMs));
+                        LogUtils.maskCloudUniqueIdInLog(computeClusterInMs));
             } else {
                 // exist compute group, resync properties from the authoritative MS snapshot
                 computeGroupInFe.setProperties(computeClusterInMs.getPropertiesMap());
@@ -156,7 +157,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
                                     List<Cloud.ClusterPB> virtualClusters, List<Cloud.ClusterPB> computeClusters) {
         for (Cloud.ClusterPB cluster : clusters) {
             if (!cluster.hasType()) {
-                LOG.warn("found a cluster {} which has no type", CloudLogSanitizer.sanitize(cluster));
+                LOG.warn("found a cluster {} which has no type", LogUtils.maskCloudUniqueIdInLog(cluster));
                 continue;
             }
             if (Cloud.ClusterPB.Type.COMPUTE == cluster.getType()) {
@@ -195,7 +196,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
                     .getComputeGroupById(virtualGroupInMs.getClusterId());
                 if (virtualGroupInFe == null) {
                     LOG.info("virtual compute can not find virtual group {} after handle, may be a empty vcg",
-                            CloudLogSanitizer.sanitize(virtualGroupInMs));
+                            LogUtils.maskCloudUniqueIdInLog(virtualGroupInMs));
                     continue;
                 }
                 syncFileCacheTasksForVirtualGroup(virtualGroupInMs, virtualGroupInFe);
@@ -277,7 +278,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
             Cloud.ClusterPB virtualGroupInMs, CloudComputeGroupMeta virtualGroupInFe) {
         if (!virtualGroupInMs.hasClusterPolicy()) {
             LOG.warn("virtual compute err, clusterName {}, no cluster policy {}",
-                    virtualGroupInFe.getName(), CloudLogSanitizer.sanitize(virtualGroupInMs));
+                    virtualGroupInFe.getName(), LogUtils.maskCloudUniqueIdInLog(virtualGroupInMs));
             return;
         }
         CacheHotspotManager cacheHotspotManager = ((CloudEnv) Env.getCurrentEnv()).getCacheHotspotMgr();
@@ -384,7 +385,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
 
     private boolean isClusterPolicyValid(Cloud.ClusterPB cluster) {
         if (!cluster.hasClusterPolicy()) {
-            LOG.warn("virtual compute err, no cluster policy {}", CloudLogSanitizer.sanitize(cluster));
+            LOG.warn("virtual compute err, no cluster policy {}", LogUtils.maskCloudUniqueIdInLog(cluster));
         }
         if (!cluster.getClusterPolicy().hasType()
                 || cluster.getClusterPolicy().getType() != Cloud.ClusterPolicy.PolicyType.ActiveStandby) {
@@ -393,7 +394,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
         }
         if (cluster.getClusterPolicy().getStandbyClusterNamesList().size() != 1) {
             LOG.warn("virtual compute err, current just support one Standby compute group policy ActiveStandby,"
-                    + " verbose {}", CloudLogSanitizer.sanitize(cluster));
+                    + " verbose {}", LogUtils.maskCloudUniqueIdInLog(cluster));
             return false;
         }
         return true;
@@ -490,7 +491,7 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
         List<String> subComputeGroups = cluster.getClusterNamesList();
         if (subComputeGroups.isEmpty()) {
             LOG.info("found virtual cluster {} which has no sub clusters, skip empty virtual cluster",
-                    CloudLogSanitizer.sanitize(cluster));
+                    LogUtils.maskCloudUniqueIdInLog(cluster));
             return false;
         }
         if (subComputeGroups.size() != 2) {
@@ -498,16 +499,16 @@ public class CloudInstanceStatusChecker extends MasterDaemon {
             return false;
         }
         if (!cluster.hasClusterPolicy()) {
-            LOG.warn("virtual compute err, no cluster policy {}", CloudLogSanitizer.sanitize(cluster));
+            LOG.warn("virtual compute err, no cluster policy {}", LogUtils.maskCloudUniqueIdInLog(cluster));
             return false;
         }
         if (!cluster.getClusterPolicy().hasActiveClusterName()) {
-            LOG.warn("virtual compute err, active cluster empty in ms {}", CloudLogSanitizer.sanitize(cluster));
+            LOG.warn("virtual compute err, active cluster empty in ms {}", LogUtils.maskCloudUniqueIdInLog(cluster));
             return false;
         }
         if (cluster.getClusterPolicy().getStandbyClusterNamesList().size() != 1) {
             LOG.warn("virtual compute err, standby cluster size not eq 1 in ms {}",
-                    CloudLogSanitizer.sanitize(cluster));
+                    LogUtils.maskCloudUniqueIdInLog(cluster));
             return false;
         }
         checkSubClusters(subComputeGroups, cluster, computeClustersByName, computeClusterIdsByNameInFe);
