@@ -247,6 +247,7 @@ public:
 
         std::atomic<int64_t> _value;
         TUnit::type _type;
+        bool _pending_root = false; // Guarded by the owning profile's _counter_map_lock.
         int64_t _level;
     };
 
@@ -700,7 +701,8 @@ private:
     // Map from parent counter name to a set of child counter name.
     // All top level counters are the child of RuntimeProfile::ROOT_COUNTER (root).
     using ChildCounterMap = std::map<std::string, std::set<std::string>>;
-    ChildCounterMap _child_counter_map;
+    mutable ChildCounterMap _child_counter_map;
+    const ChildCounterMap& _child_counters_locked() const;
 
     // protects _counter_map, _counter_child_map and _bucketing_counters
     mutable std::mutex _counter_map_lock;
