@@ -168,7 +168,8 @@ protected:
     virtual std::optional<TFileEncryptionInfo> take_file_encryption() {
         return std::move(_current_file_encryption);
     }
-    void release_remote_range();
+    TFileEncryptionInfo take_range_encryption(TFileEncryptionInfo& info);
+    virtual void release_remote_range();
     // The prepared resource remains owned by the scan task. Table-format readers mark it when their
     // snapshot protocol guarantees that a file path is never overwritten with different bytes.
     // This guarantee lets readers safely build cache keys without mtime; it must not be used for
@@ -451,6 +452,7 @@ protected:
     TFileCompressType::type _current_range_compress_type = TFileCompressType::UNKNOWN;
     std::optional<TUniqueId> _current_range_load_id;
     std::shared_ptr<SplitPayloadCharge> _range_charge;
+    std::unique_ptr<SplitPayloadCharge> _opening_key_charge;
     TFileRangeDesc _current_file_range_desc;
     std::shared_ptr<io::FileSystemProperties> _system_properties;
     // Predicates built from scan conjuncts before file-level localization.

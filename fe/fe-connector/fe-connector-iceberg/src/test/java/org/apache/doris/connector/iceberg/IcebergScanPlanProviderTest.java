@@ -414,12 +414,12 @@ public class IcebergScanPlanProviderTest {
 
     @Test
     public void oneEagerEncryptedFileFitsTheRetainedKeyBudget() {
-        exerciseEagerKeyBudget(1, false);
+        exerciseEagerKeyBudget(1, true, false, 1024);
     }
 
     @Test
     public void eagerKeyBudgetAccumulatesAcrossDistinctFiles() {
-        exerciseEagerKeyBudget(8, false);
+        exerciseEagerKeyBudget(8, true, false, 1024);
     }
 
     @Test
@@ -470,19 +470,40 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
-    public void eagerBudgetIncludesDeletionVectorKeysOnPlaintextData() {
-        exerciseEagerKeyBudget(1, true);
-        exerciseEagerKeyBudget(8, true);
+    public void eagerBudgetCountsSharedKeyIdentityOnlyOnce() {
+        byte[] metadata = testKeyMetadata();
+        IcebergFileEncryption shared = IcebergFileEncryption.fromMetadata(ByteBuffer.wrap(metadata));
+        IcebergEncryptionPlanBudget budget = new IcebergEncryptionPlanBudget(shared.cacheWeight(), false);
+        budget.addRetainedEncryption(shared);
+        budget.addRetainedEncryption(shared);
+        // A reload owns separate buffers even when the bytes match the original key.
+        IcebergFileEncryption reloaded = IcebergFileEncryption.fromMetadata(ByteBuffer.wrap(metadata));
+        Assertions.assertNotSame(shared, reloaded);
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> budget.addRetainedEncryption(reloaded));
+        Assertions.assertTrue(error.getMessage().contains("ENCRYPTION_PLAN_TOO_LARGE"));
     }
 
-    private void exerciseEagerKeyBudget(int files, boolean encryptedDeletes) {
-        String name = "eager_key_budget_" + files + "_" + encryptedDeletes;
+    @Test
+    public void eagerBudgetIncludesDeletionVectorKeysOnPlaintextData() {
+        exerciseEagerKeyBudget(1, false, true, 1024);
+        exerciseEagerKeyBudget(8, false, true, 1024);
+    }
+
+    @Test
+    public void eagerBudgetCombinesDataAndDeletionVectorKeys() {
+        // Each class of four keys fits in 2 KiB alone, but the scan retains all eight together.
+        exerciseEagerKeyBudget(4, true, true, 2048);
+    }
+
+    private void exerciseEagerKeyBudget(int files, boolean encryptedData, boolean encryptedDeletes, int limit) {
+        String name = "eager_key_budget_" + files + "_" + encryptedData + "_" + encryptedDeletes;
         Table table = createTable(name, SCHEMA, PartitionSpec.unpartitioned(), Map.of("format-version", "3"));
         org.apache.iceberg.AppendFiles append = table.newAppend();
         for (int index = 0; index < files; index++) {
             DataFiles.Builder data = DataFiles.builder(table.spec()).withPath("s3://bucket/key-" + index + ".parquet")
                     .withFileSizeInBytes(128L << 20).withRecordCount(4).withFormat("parquet");
-            if (!encryptedDeletes) {
+            if (encryptedData) {
                 data.withEncryptionKeyMetadata(ByteBuffer.wrap(testKeyMetadata()));
             }
             append.appendFile(data.build());
@@ -508,7 +529,7 @@ public class IcebergScanPlanProviderTest {
                     opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext()) {
                 @Override
                 IcebergEncryptionPlanBudget newEncryptionPlanBudget(boolean encryptedFiles) {
-                    return new IcebergEncryptionPlanBudget(1024, encryptedFiles);
+                    return new IcebergEncryptionPlanBudget(limit, encryptedFiles);
                 }
             };
             ConnectorScanRequest request = ConnectorScanRequest.builder(

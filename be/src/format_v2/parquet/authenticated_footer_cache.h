@@ -15,9 +15,11 @@
 
 #pragma once
 
+#include <functional>
 #include <list>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -41,6 +43,9 @@ public:
     };
 
     using Metadata = std::shared_ptr<const NativeParquetMetadata>;
+#ifdef BE_TEST
+    std::function<void()> on_pending_claim;
+#endif
 
     Metadata get(const std::string& identity) {
         std::lock_guard lock(_mutex);
@@ -73,6 +78,11 @@ public:
         }};
         // Serialize authentication and charging only for identical files. Even an oversized
         // result can be handed directly to waiters without retaining it in the LRU.
+#ifdef BE_TEST
+        if (on_pending_claim) {
+            on_pending_claim();
+        }
+#endif
         std::lock_guard load_lock(pending->mutex);
         if (!pending->metadata) {
             RETURN_IF_ERROR(load(&pending->metadata));
@@ -81,20 +91,28 @@ public:
         return Status::OK();
     }
 
-    bool evict_idle() {
-        // Release only cache-owned footers. Active readers keep their original query charge.
-        std::list<Entry> idle;
-        std::lock_guard lock(_mutex);
-        for (auto it = _lru.begin(); it != _lru.end();) {
-            if (it->metadata.use_count() == 1) {
-                _bytes -= it->bytes;
-                _entries.erase(it->identity);
-                idle.splice(idle.end(), _lru, it++);
-            } else {
-                ++it;
+    template <typename Charge>
+    bool try_charge(Charge&& charge) {
+        if (charge()) {
+            return true;
+        }
+        // Another miss may already have detached the idle entries. Wait for their
+        // destructors to return the bytes, then retry even if this caller found none.
+        std::unique_lock reclaim(_reclamation);
+        {
+            std::list<Entry> idle;
+            std::lock_guard lock(_mutex);
+            for (auto it = _lru.begin(); it != _lru.end();) {
+                if (it->metadata.use_count() == 1) {
+                    _bytes -= it->bytes;
+                    _entries.erase(it->identity);
+                    idle.splice(idle.end(), _lru, it++);
+                } else {
+                    ++it;
+                }
             }
         }
-        return !idle.empty();
+        return charge();
     }
 
     std::shared_ptr<const NativeParquetMetadata> put(
@@ -106,6 +124,9 @@ public:
         }
         // The last owner may free a large schema and its key owners. Destroy victims only
         // after unlocking so unrelated opens do not wait for that teardown.
+        // Regular insertions may tear down victims concurrently. Only a failed
+        // admission needs to wait for all of those releases.
+        std::shared_lock reclaim(_reclamation);
         std::list<Entry> evicted;
         std::lock_guard<std::mutex> lock(_mutex);
         auto found = _entries.find(identity);
@@ -146,6 +167,7 @@ private:
         return found->second->metadata;
     }
 
+    std::shared_mutex _reclamation;
     std::mutex _mutex;
     std::unordered_map<std::string, std::shared_ptr<Pending>> _loads;
     std::list<Entry> _lru;

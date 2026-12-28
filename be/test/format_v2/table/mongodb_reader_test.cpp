@@ -226,17 +226,36 @@ protected:
 
 TEST_F(MongoReaderTest, RemoteRangeChargeFollowsCursorDescriptor) {
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "mongo-cursor");
-    std::shared_ptr<SplitPayloadCharge> charge;
-    ASSERT_TRUE(SplitPayloadCharge::acquire(_range, tracker, &charge).ok());
-    auto props = std::make_shared<io::FileSystemProperties>();
-    auto file = std::make_unique<io::FileDescription>();
-    {
-        MongoFileReader cursor(props, file, _io, &_profile, _range, _slots, MongoStreamFactory {},
-                               0, std::move(charge));
-        ASSERT_TRUE(cursor.close().ok());
-        EXPECT_GT(tracker->consumption(), 0);
-    }
-    EXPECT_EQ(tracker->consumption(), 0);
+    TFileScanRangeParams params;
+    MongoReader scan;
+    ASSERT_TRUE(scan.init({.projected_columns = {},
+                           .conjuncts = {},
+                           .format = FileFormat::MONGODB,
+                           .scan_params = &params,
+                           .io_ctx = _io,
+                           .runtime_state = &_state,
+                           .scanner_profile = &_profile,
+                           .file_slot_descs = &_slots})
+                        .ok());
+    SplitReadOptions split;
+    split.current_range = _range;
+    split.current_split_format = FileFormat::MONGODB;
+    ASSERT_TRUE(SplitPayloadCharge::acquire(_range, tracker, &split.payload_charge).ok());
+    const auto bytes = tracker->consumption();
+    ASSERT_TRUE(scan.prepare_split(split).ok());
+    EXPECT_EQ(tracker->consumption(), 2 * bytes);
+    std::unique_ptr<FileReader> cursor;
+    tracker->set_limit(2 * bytes);
+    EXPECT_TRUE(scan.create_file_reader(&cursor).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(cursor, nullptr);
+    tracker->set_limit(3 * bytes);
+    ASSERT_TRUE(scan.create_file_reader(&cursor).ok());
+    ASSERT_TRUE(cursor->close().ok());
+    EXPECT_EQ(tracker->consumption(), 3 * bytes);
+    cursor.reset();
+    EXPECT_EQ(tracker->consumption(), 2 * bytes);
+    ASSERT_TRUE(scan.close().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
 }
 
 TEST_F(MongoReaderTest, BatchesAndProjectionOrderUseNativeBson) {

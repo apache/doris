@@ -1648,7 +1648,7 @@ Status NativeTableReader::create_file_reader(std::unique_ptr<FileReader>* reader
                                               ? nullptr
                                               : _file_reader_services->parquet_profile_cache,
              .encrypted_file_cache = _encrypted_file_cache,
-             .footer_tracker = _range_charge ? _range_charge->tracker() : nullptr},
+             .footer_charge = _range_charge},
             decode,
             {.params = _scan_params,
              .slots = _file_slot_descs,
@@ -1737,8 +1737,16 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     return Status::OK();
 }
 
+TFileEncryptionInfo NativeTableReader::take_range_encryption(TFileEncryptionInfo& info) {
+    if (_range_charge) {
+        _opening_key_charge = _range_charge->detach_keys(info);
+    }
+    return std::move(info);
+}
+
 void NativeTableReader::release_remote_range() {
     release_partition_values();
+    _opening_key_charge.reset();
     if (_range_charge) {
         // Destroy nested string buffers before releasing their query charge.
         static_cast<void>(std::exchange(_current_file_range_desc, {}));
@@ -2543,6 +2551,9 @@ Status NativeTableReader::_prepare_file_block(const FileScanRequest& request) {
 
 Status NativeTableReader::open_reader() {
     SCOPED_TIMER(_profile.open_reader_timer);
+    // Both planning and direct reads reach here after init has discarded the wire keys,
+    // including on a footer cache hit. The authenticated metadata has its own owner.
+    _opening_key_charge.reset();
     RETURN_IF_ERROR(_prepare_file_mapping());
     auto file_request = std::make_shared<FileScanRequest>();
     RETURN_IF_ERROR(_build_file_scan_request(file_request.get()));

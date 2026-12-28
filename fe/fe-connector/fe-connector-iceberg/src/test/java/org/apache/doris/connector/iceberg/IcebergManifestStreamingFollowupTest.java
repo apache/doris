@@ -63,12 +63,14 @@ class IcebergManifestStreamingFollowupTest {
             Table writerTable = new BaseTable(fixture, "writer");
             AppendFiles append = writerTable.newFastAppend();
             Random random = new Random(7319);
+            Set<String> expectedPaths = new HashSet<>();
             for (int index = 0; index < 512; index++) {
                 StringBuilder path = new StringBuilder(writerTable.location()).append("/manifest-").append(index);
                 for (int part = 0; part < 128; part++) {
                     path.append(new UUID(random.nextLong(), random.nextLong()));
                 }
                 path.append(".avro");
+                expectedPaths.add(path.toString());
                 ManifestWriter<DataFile> manifest = ManifestFiles.write(
                         3, writerTable.spec(), fixture.io().newOutputFile(path.toString()), null);
                 try (ManifestWriter<DataFile> output = manifest) {
@@ -132,7 +134,8 @@ class IcebergManifestStreamingFollowupTest {
                     collectPaths(source.next(), paths);
                 }
             }
-            Assertions.assertEquals(512, paths.size(), "Streaming must preserve every distinct manifest row");
+            // Unique prefixes alone would allow a truncated projection to pass.
+            Assertions.assertEquals(expectedPaths, paths, "Streaming must preserve complete manifest paths");
             Assertions.assertEquals(opens.get(), closes.get());
             bytesRead.set(0);
             long firstBatchBytes;
@@ -141,6 +144,7 @@ class IcebergManifestStreamingFollowupTest {
                 Set<String> prefix = new HashSet<>();
                 collectPaths(early.next(), prefix);
                 Assertions.assertTrue(!prefix.isEmpty() && prefix.size() < paths.size());
+                Assertions.assertTrue(expectedPaths.containsAll(prefix), "Early close must return complete paths");
                 Assertions.assertTrue(opens.get() > closes.get(), "The unread stream must still be open");
                 firstBatchBytes = bytesRead.get();
             }

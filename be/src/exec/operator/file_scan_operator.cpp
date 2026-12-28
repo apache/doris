@@ -222,7 +222,7 @@ void FileScanLocalState::set_scan_ranges(RuntimeState* state,
             _max_scanners = calc_max_scanners(p.parallelism(state));
             _split_source = std::make_shared<RemoteSplitSourceConnector>(
                     state, get_split_timer, split_source.split_source_id, split_source.num_splits,
-                    _max_scanners);
+                    _max_scanners, p._kv_cache.get());
         }
     }
 

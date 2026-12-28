@@ -751,11 +751,11 @@ ParquetReader::ParquetReader(std::shared_ptr<io::FileSystemProperties>& system_p
                              std::shared_ptr<const FileContext> file_context,
                              int64_t format_split_id, int64_t format_split_id_end,
                              bool spatial_annotations_as_bytes, ShardedKVCache* scan_cache,
-                             std::shared_ptr<MemTrackerLimiter> footer_tracker)
+                             std::shared_ptr<SplitPayloadCharge> footer_charge)
         : FileReader(system_properties, file_description, io_ctx, profile),
           _profile_cache(profile_cache),
           _scan_cache(scan_cache),
-          _footer_tracker(std::move(footer_tracker)),
+          _footer_charge(std::move(footer_charge)),
           _global_rowid_context(global_rowid_context),
           _enable_mapping_timestamp_tz(enable_mapping_timestamp_tz),
           _preserve_binary_uuid(preserve_binary_uuid),
@@ -837,7 +837,7 @@ Status ParquetReader::init(RuntimeState* state) {
                 _tracing_file_reader, _io_ctx.get(), _state->enable_page_cache, *_file_description,
                 _enable_mapping_timestamp_tz, _preserve_binary_uuid,
                 _encryption_info.has_value() ? &*_encryption_info : nullptr, _file_context,
-                _spatial_annotations_as_bytes, _scan_cache, _footer_tracker);
+                _spatial_annotations_as_bytes, _scan_cache, _footer_charge);
         // The file context owns a SecureString after opening; discard the temporary wire copy
         // on success and failure, before any scan request can retain it.
         _clear_decryption_parameters();

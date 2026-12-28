@@ -70,7 +70,8 @@ public:
 
     Status charge_encrypted_footer(const TFileEncryptionInfo& info,
                                    AuthenticatedFooterCache* cache = nullptr,
-                                   std::shared_ptr<MemTrackerLimiter> tracker = nullptr);
+                                   std::shared_ptr<MemTrackerLimiter> tracker = nullptr,
+                                   const SplitPayloadCharge::FooterCache& reclaim = {});
 
     Status init_schema(bool enable_mapping_timestamp_tz, bool preserve_binary_uuid = false,
                        bool spatial_annotations_as_bytes = false);
@@ -190,7 +191,7 @@ struct ParquetFileContext {
                 const TFileEncryptionInfo* encryption_info = nullptr,
                 std::shared_ptr<const FileContext> file_context = nullptr,
                 bool spatial_annotations_as_bytes = false, ShardedKVCache* scan_cache = nullptr,
-                std::shared_ptr<MemTrackerLimiter> footer_tracker = nullptr);
+                std::shared_ptr<SplitPayloadCharge> footer_charge = nullptr);
     bool can_refine_physical_splits() const;
     Status load_native_offset_indexes(
             int row_group_id, const std::unordered_set<int>& leaf_column_ids,

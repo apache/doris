@@ -77,9 +77,10 @@ NativeParquetMetadata::~NativeParquetMetadata() {
     }
 }
 
-Status NativeParquetMetadata::charge_encrypted_footer(const TFileEncryptionInfo& info,
-                                                      AuthenticatedFooterCache* cache,
-                                                      std::shared_ptr<MemTrackerLimiter> tracker) {
+Status NativeParquetMetadata::charge_encrypted_footer(
+        const TFileEncryptionInfo& info, AuthenticatedFooterCache* cache,
+        std::shared_ptr<MemTrackerLimiter> tracker,
+        const SplitPayloadCharge::FooterCache& reclaim) {
     // TopN reopens the file on an RPC worker whose own tracker outlives the query.
     if (!tracker) {
         SCOPED_INIT_THREAD_CONTEXT();
@@ -97,8 +98,9 @@ Status NativeParquetMetadata::charge_encrypted_footer(const TFileEncryptionInfo&
         _query_bytes += entry.second.size();
     }
     // Waiting until insertion to reclaim the previous file can reject a serial scan.
-    if (!tracker->try_consume(_query_bytes) &&
-        (!cache || !cache->evict_idle() || !tracker->try_consume(_query_bytes))) {
+    auto charge = [&] { return tracker->try_consume(_query_bytes); };
+    if (!(cache ? cache->try_charge(charge)
+                : SplitPayloadCharge::try_consume(tracker, _query_bytes, reclaim))) {
         return Status::MemoryLimitExceeded("Cannot retain {} bytes of encrypted Parquet metadata",
                                            _query_bytes);
     }
@@ -474,7 +476,7 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
                                 const TFileEncryptionInfo* encryption_info,
                                 std::shared_ptr<const FileContext> file_context,
                                 bool spatial_annotations_as_bytes, ShardedKVCache* scan_cache,
-                                std::shared_ptr<MemTrackerLimiter> footer_tracker) {
+                                std::shared_ptr<SplitPayloadCharge> footer_charge) {
     DORIS_CHECK(input_file_reader != nullptr);
     contains_variant = false;
     if (detail::should_stage_small_http_file(input_file_reader->path().native(),
@@ -550,15 +552,15 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
             }
             ++native_footer_read_calls;
             if (encryption_info) {
-                RETURN_IF_ERROR((*parsed)->charge_encrypted_footer(*encryption_info, cache,
-                                                                   footer_tracker));
+                RETURN_IF_ERROR((*parsed)->charge_encrypted_footer(
+                        *encryption_info, cache, footer_charge ? footer_charge->tracker() : nullptr,
+                        footer_charge ? footer_charge->footer_cache()
+                                      : SplitPayloadCharge::FooterCache {}));
             }
             return Status::OK();
         };
         if (encryption_info != nullptr && scan_cache != nullptr && !physical_cache_key.empty()) {
-            auto cache = scan_cache->get<AuthenticatedFooterCache>(
-                    "parquet-authenticated-footers",
-                    [] { return std::make_shared<AuthenticatedFooterCache>(); });
+            auto cache = scan_footer_cache(scan_cache);
             bool cold = false;
             RETURN_IF_ERROR(cache->get_or_load(
                     file_identity, &loaded->metadata_owner,
@@ -580,7 +582,10 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
             ++native_footer_cache_hits;
         } else {
             std::unique_ptr<NativeParquetMetadata> parsed;
-            RETURN_IF_ERROR(parse(&parsed, nullptr));
+            // A phase-two fetch has no reuse cache. Its mapping may still refer weakly
+            // to idle scan metadata that can be reclaimed before refusing admission.
+            auto reclaim = encryption_info ? scan_footer_cache(scan_cache) : nullptr;
+            RETURN_IF_ERROR(parse(&parsed, reclaim.get()));
             if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled()) {
                 meta_cache->insert(meta_cache_key, parsed.release(),
                                    &loaded->metadata_cache_handle);

@@ -510,7 +510,6 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
             assertTrue((fixture("/kms/access", "GET").decryptRequests as Long) > before)
             String dvQuery = "SELECT pos FROM ${dvTable}\$position_deletes ORDER BY pos"
             assertEquals([0L, 1L], (sql dvQuery).collect { it[0] as Long })
-            long beforeDeniedNotModified = fixture("/rest/access", "GET").encryptedNotModifiedResponses as Long
             try {
                 fixture("/kms/access/deny", "POST")
                 // A warm v3 table can mask a fresh v4 response in the aggregate 304 counter.
@@ -531,6 +530,9 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                         exception "Fixture decrypt permission revoked (Service: Kms, Status Code: 403"
                     }
                 }
+                // Only the warmed v3 table is queried between these samples. Its 304 cannot be
+                // satisfied by the v4 deletion vector or an independently encrypted delete table.
+                long beforeV3 = fixture("/rest/access", "GET").encryptedNotModifiedResponses as Long
                 // SQL exposes the KMS service message/status rather than its Java exception type.
                 for (int attempt = 0; attempt < 2; attempt++) {
                     test {
@@ -542,17 +544,15 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                         exception "Fixture decrypt permission revoked (Service: Kms, Status Code: 403"
                     }
                 }
+                if (flavor == "rest") {
+                    assertTrue((fixture("/rest/access", "GET").encryptedNotModifiedResponses as Long) > beforeV3)
+                }
                 for (String query : ["SELECT path FROM ${manifests} LIMIT 1",
                                      "SELECT id FROM ${encrypted} FOR VERSION AS OF ${reference.snapshotIds[0]} ORDER BY id"]) {
                     test {
                         sql query
                         exception "Fixture decrypt permission revoked (Service: Kms, Status Code: 403"
                     }
-                }
-                if (flavor == "rest") {
-                    // Count only encrypted 304 responses during denial, rather than earlier plaintext cache hits.
-                    assertTrue((fixture("/rest/access", "GET").encryptedNotModifiedResponses as Long)
-                            > beforeDeniedNotModified)
                 }
             } finally {
                 fixture("/kms/access/allow", "POST")

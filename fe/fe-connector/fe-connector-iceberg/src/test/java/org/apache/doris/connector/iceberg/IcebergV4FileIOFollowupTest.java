@@ -19,8 +19,10 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DorisReadTableMetadata;
+import org.apache.iceberg.DorisRelocatedFiles;
 import org.apache.iceberg.GenericManifestFile;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestListFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.exceptions.NotFoundException;
@@ -126,6 +128,47 @@ class IcebergV4FileIOFollowupTest {
         } else {
             Assertions.assertEquals(false, invoke(probe, io, missing.location()),
                     "Do not reopen a candidate that disappeared during the header probe");
+            verifyRootedFallback(missing);
+        }
+    }
+
+    private static void verifyRootedFallback(InputFile missing) throws IOException {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            Table table = fixture.rootedLegacyManifestList(new byte[0], true);
+            ManifestListFile list = DorisRelocatedFiles.manifestList(table.currentSnapshot());
+            Assertions.assertNotNull(list.encryptionKeyID());
+            AtomicInteger probes = new AtomicInteger();
+            AtomicInteger rootedReads = new AtomicInteger();
+            FileIO observed = new FileIO() {
+                @Override
+                public InputFile newInputFile(String path) {
+                    Assertions.assertEquals(table.location() + "/" + list.location(), path);
+                    probes.incrementAndGet();
+                    return missing;
+                }
+
+                @Override
+                public InputFile newInputFile(ManifestListFile file) {
+                    // Reopening the vanished relative spelling must fail even if the legacy object exists.
+                    Assertions.assertEquals(list.location(), file.location());
+                    rootedReads.incrementAndGet();
+                    return table.io().newInputFile(file);
+                }
+
+                @Override
+                public OutputFile newOutputFile(String path) {
+                    throw new UnsupportedOperationException();
+                }
+
+                @Override
+                public void deleteFile(String path) {
+                    throw new UnsupportedOperationException();
+                }
+            };
+            new IcebergV4FileIO(observed, table.location())
+                    .forManifestList(list, table.currentSnapshot().snapshotId());
+            Assertions.assertEquals(1, probes.get());
+            Assertions.assertEquals(1, rootedReads.get());
         }
     }
 
@@ -158,11 +201,19 @@ class IcebergV4FileIOFollowupTest {
                     OutputStream output = table.io().newOutputFile(table.location() + "/" + relative).create()) {
                 input.transferTo(output);
             }
+            // Equal lengths make the producer's namespace necessary even when both paths exist.
+            try (OutputStream rooted = table.io().newOutputFile(relative).create()) {
+                rooted.write(new byte[Math.toIntExact(inherited.length())]);
+            }
             inherited.put(0, relative);
             TableMetadata metadata = DorisReadTableMetadata.copy(((BaseTable) table).operations().current());
             IcebergV4FileIO io = new IcebergV4FileIO(table.io(), table.location(), metadata);
             Method resolve = IcebergV4FileIO.class.getDeclaredMethod("metadataLocation", ManifestFile.class);
             resolve.setAccessible(true);
+            IcebergV4FileIO unbound = new IcebergV4FileIO(table.io(), table.location());
+            IllegalArgumentException ambiguous = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> invoke(resolve, unbound, inherited));
+            Assertions.assertTrue(ambiguous.getMessage().contains("Ambiguous legacy and V4 manifest"));
             Assertions.assertEquals(table.location() + "/" + relative, invoke(resolve, io, inherited));
             java.lang.reflect.Field loaded = TableMetadata.class.getDeclaredField("snapshotsLoaded");
             loaded.setAccessible(true);

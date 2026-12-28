@@ -3309,27 +3309,46 @@ TEST(FileScannerV2Test, OrcScannerResidualFilterRetainsNextBatchContext) {
 }
 
 TEST(FileScannerV2Test, RemotePartitionAdmissionPrecedesDecoding) {
-    RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    RuntimeProfile profile("partition_memory");
-    FileScannerV2 scanner(&state, &profile, nullptr);
-    scanner._partition_slot_descs["part"].canonical_name = "part";
-    auto& range = scanner._current_range;
+    TFileRangeDesc range;
+    range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    range.__set_path("partition-input");
     range.__set_columns_from_path_keys({"part"});
     range.__set_columns_from_path({std::string(64 * 1024, 'x')});
-    auto tracker =
-            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "partition-values");
-    ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker, &scanner._current_split.payload_charge)
-                        .ok());
-    const auto baseline = tracker->consumption();
-    std::shared_ptr<SplitPayloadCharge> decoded;
-    tracker->set_limit(baseline + 1024);
-    EXPECT_TRUE(
-            scanner._reserve_partition_values(range, &decoded).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
-    tracker->set_limit(baseline + 128 * 1024);
-    ASSERT_TRUE(scanner._reserve_partition_values(range, &decoded).ok());
-    EXPECT_GE(tracker->consumption(), baseline + 64 * 1024);
-    decoded.reset();
-    EXPECT_EQ(tracker->consumption(), baseline);
+    SlotDescriptor slot;
+    slot._type = std::make_shared<DataTypeString>();
+    auto reader = std::make_unique<format::NativeTableReader>();
+    auto* native = reader.get();
+    with_test_scanner(
+            std::move(reader), range, "partition-input", 1, false,
+            [&](FileScannerV2& scanner, RuntimeState&) {
+                scanner._partition_slot_descs["part"] = {&slot, "part"};
+                scanner._current_range = range;
+                scanner._current_split.is_source_split = false;
+                auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                                "partition-values");
+                ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker,
+                                                        &scanner._current_split.payload_charge)
+                                    .ok());
+                const auto baseline = tracker->consumption();
+                tracker->set_limit(baseline + 1024);
+                EXPECT_TRUE(scanner._prepare_current_split().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+                EXPECT_EQ(tracker->consumption(), baseline);
+                // Allow all three descriptors and just one decoded copy. The native reader must
+                // also reserve its own Field while the scanner still holds the first copy.
+                tracker->set_limit(3 * baseline + 96 * 1024);
+                EXPECT_TRUE(scanner._prepare_current_split().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+                EXPECT_GE(tracker->consumption(), baseline + 64 * 1024);
+                ASSERT_TRUE(native->abort_split().ok());
+                EXPECT_EQ(tracker->consumption(), baseline);
+                tracker->set_limit(3 * baseline + 192 * 1024);
+                const auto status = scanner._prepare_current_split();
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_GE(tracker->consumption(), 2 * baseline + 64 * 1024);
+                EXPECT_EQ(native->_partition_values.at("part").get<TYPE_STRING>(),
+                          range.columns_from_path[0]);
+                ASSERT_TRUE(native->abort_split().ok());
+                EXPECT_EQ(tracker->consumption(), baseline);
+            });
 }
 
 TEST(FileScannerV2Test, RejectMismatchedPartitionValues) {

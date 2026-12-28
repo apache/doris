@@ -33,31 +33,47 @@ namespace doris {
 struct ConditionCacheSplitContext;
 class Status;
 class MemTrackerLimiter;
+class ShardedKVCache;
+namespace format::parquet {
+class AuthenticatedFooterCache;
+}
+std::shared_ptr<format::parquet::AuthenticatedFooterCache> scan_footer_cache(ShardedKVCache* cache);
 
 class SplitPayloadCharge {
 public:
+    using FooterCache = std::weak_ptr<format::parquet::AuthenticatedFooterCache>;
     static Status acquire(const TFileRangeDesc& range,
                           const std::shared_ptr<MemTrackerLimiter>& tracker,
-                          std::shared_ptr<SplitPayloadCharge>* charge);
+                          std::shared_ptr<SplitPayloadCharge>* charge,
+                          const FooterCache& cache = {});
     static Status reserve_keys(const TFileEncryptionInfo& info,
-                               const std::shared_ptr<MemTrackerLimiter>& tracker,
+                               const std::shared_ptr<SplitPayloadCharge>& source,
                                std::shared_ptr<SplitPayloadCharge>* charge);
     // A descriptor copy owns its nested strings independently of the original.
     static Status duplicate(const std::shared_ptr<SplitPayloadCharge>& source,
                             std::shared_ptr<SplitPayloadCharge>* charge);
-    // Only the private, unpublished fetch copy can discard part of its reservation.
+    // Only private, unpublished copies can transfer or discard part of their reservation.
+    std::unique_ptr<SplitPayloadCharge> detach_keys(const TFileEncryptionInfo& info);
+    static bool try_consume(const std::shared_ptr<MemTrackerLimiter>& tracker, int64_t bytes,
+                            const FooterCache& cache);
+    int64_t bytes() const { return _bytes; }
+    Status grow(int64_t bytes);
     void shrink_to(const TFileRangeDesc& range);
+    const FooterCache& footer_cache() const { return _footer_cache; }
     const std::shared_ptr<MemTrackerLimiter>& tracker() const { return _tracker; }
     ~SplitPayloadCharge();
     SplitPayloadCharge(const SplitPayloadCharge&) = delete;
     SplitPayloadCharge& operator=(const SplitPayloadCharge&) = delete;
 
     static Status reserve(int64_t bytes, const std::shared_ptr<MemTrackerLimiter>& tracker,
-                          std::shared_ptr<SplitPayloadCharge>* charge);
+                          std::shared_ptr<SplitPayloadCharge>* charge,
+                          const FooterCache& cache = {});
 
 private:
     SplitPayloadCharge() = default;
     std::shared_ptr<MemTrackerLimiter> _tracker;
+    // TopN mappings can outlive the operator and must not keep its cache alive.
+    FooterCache _footer_cache;
     int64_t _bytes = 0;
 };
 

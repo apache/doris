@@ -31,6 +31,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -1336,13 +1337,15 @@ TEST(ParquetEncryptionTest, QueryChargeFollowsLastAuthenticatedFooterOwner) {
 TEST(ParquetEncryptionTest, ReopenedFooterUsesOriginalQueryBudgetOnRpcWorker) {
     auto query =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fetch-footer", 1);
+    std::shared_ptr<SplitPayloadCharge> charge;
+    ASSERT_TRUE(SplitPayloadCharge::reserve(0, query, &charge).ok());
     auto info = parameters();
     auto bytes = encrypted_file();
     io::FileDescription description;
     ParquetFileContext context;
     auto open = [&] {
         return context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
-                            description, false, false, &info, nullptr, false, nullptr, query);
+                            description, false, false, &info, nullptr, false, nullptr, charge);
     };
     EXPECT_TRUE(open().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
     EXPECT_EQ(query->consumption(), 0);
@@ -1351,6 +1354,35 @@ TEST(ParquetEncryptionTest, ReopenedFooterUsesOriginalQueryBudgetOnRpcWorker) {
     EXPECT_GT(query->consumption(), 0);
     ASSERT_TRUE(context.close().ok());
     EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, ColdOpenReclaimsIdleFootersButRespectsPinnedReaders) {
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "cold-open");
+    std::shared_ptr<SplitPayloadCharge> charge;
+    ASSERT_TRUE(SplitPayloadCharge::reserve(0, query, &charge).ok());
+    ShardedKVCache cache(1);
+    const auto info = parameters();
+    const auto bytes = encrypted_file();
+    auto open = [&](ParquetFileContext& context, const std::string& storage) {
+        io::FileDescription description;
+        description.fs_name = storage;
+        return context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                            description, false, false, &info, nullptr, false, &cache, charge);
+    };
+    ParquetFileContext first;
+    ASSERT_TRUE(open(first, "storage-a").ok());
+    const auto limit = query->consumption();
+    ASSERT_GT(limit, 0);
+    query->set_limit(limit);
+    ParquetFileContext next;
+    EXPECT_TRUE(open(next, "storage-b").is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(next.native_footer_read_calls, 1);
+    ASSERT_TRUE(first.close().ok());
+    EXPECT_EQ(query->consumption(), limit);
+    ASSERT_TRUE(open(next, "storage-b").ok());
+    EXPECT_EQ(next.native_footer_read_calls, 2);
+    EXPECT_EQ(query->consumption(), limit);
+    ASSERT_TRUE(next.close().ok());
 }
 
 TEST(ParquetEncryptionTest, ColdFooterAdmissionReclaimsOnlyIdleOwners) {
@@ -1371,6 +1403,93 @@ TEST(ParquetEncryptionTest, ColdFooterAdmissionReclaimsOnlyIdleOwners) {
     ASSERT_TRUE(next->charge_encrypted_footer(info, &cache).ok());
     EXPECT_EQ(cache.get("first"), nullptr);
     EXPECT_EQ(tracker->consumption(), limit);
+}
+
+TEST(ParquetEncryptionTest, RangeAdmissionReclaimsIdleFootersBeforeOpeningTheNextFile) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "range-pressure");
+    TFileRangeDesc range;
+    range.__set_path("next.avro");
+    std::shared_ptr<SplitPayloadCharge> source;
+    {
+        bool released_on_query = false;
+        ShardedKVCache scan(1);
+        auto cache = scan_footer_cache(&scan);
+        auto idle = std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 64 * 1024);
+        ASSERT_TRUE(idle->charge_encrypted_footer(parameters(), cache.get(), tracker).ok());
+        cache->put("previous", idle, idle->estimated_cache_bytes());
+        tracker->set_limit(tracker->consumption());
+        EXPECT_TRUE(SplitPayloadCharge::acquire(range, tracker, &source, cache)
+                            .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        idle.reset();
+        ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker, &source, cache).ok());
+        EXPECT_EQ(cache->get("previous"), nullptr);
+        const auto bytes = tracker->consumption();
+        tracker->set_limit(-1);
+        auto other = std::shared_ptr<NativeParquetMetadata>(
+                new NativeParquetMetadata(tparquet::FileMetaData {}, 64 * 1024),
+                [&](NativeParquetMetadata* footer) {
+                    released_on_query =
+                            thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr() ==
+                            tracker;
+                    delete footer;
+                });
+        ASSERT_TRUE(other->charge_encrypted_footer(parameters(), cache.get(), tracker).ok());
+        cache->put("other", other, other->estimated_cache_bytes());
+        tracker->set_limit(tracker->consumption());
+        other.reset();
+        std::shared_ptr<SplitPayloadCharge> copy;
+        auto worker =
+                MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fetch-worker");
+        SCOPED_ATTACH_TASK(worker);
+        ASSERT_TRUE(SplitPayloadCharge::duplicate(source, &copy).ok());
+        EXPECT_TRUE(released_on_query);
+        EXPECT_EQ(thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr(), worker);
+        EXPECT_EQ(tracker->consumption(), 2 * bytes);
+    }
+    EXPECT_TRUE(source->footer_cache().expired());
+    source.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, DistinctColdOpensRetryAfterSharedReclamation) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "concurrent-pressure");
+    AuthenticatedFooterCache cache;
+    for (const auto* name : {"first", "second"}) {
+        auto owner = std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 1024);
+        ASSERT_TRUE(owner->charge_encrypted_footer(parameters(), &cache, tracker).ok());
+        cache.put(name, owner, owner->estimated_cache_bytes());
+    }
+    const auto limit = tracker->consumption();
+    ASSERT_GT(limit, 0);
+    tracker->set_limit(limit);
+    std::barrier failed(2);
+    auto open = [&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        bool initial = true;
+        return cache.try_charge([&] {
+            const bool admitted = tracker->try_consume(limit / 2);
+            // Both misses must see the full cache before either is allowed to evict.
+            if (std::exchange(initial, false)) {
+                EXPECT_FALSE(admitted);
+                failed.arrive_and_wait();
+            }
+            return admitted;
+        });
+    };
+    auto first = std::async(std::launch::async, open);
+    const bool second = open();
+    const bool first_ok = first.get();
+    EXPECT_TRUE(first_ok);
+    EXPECT_TRUE(second);
+    EXPECT_EQ(tracker->consumption(), limit);
+    if (first_ok) {
+        tracker->release(limit / 2);
+    }
+    if (second) {
+        tracker->release(limit / 2);
+    }
 }
 
 TEST(ParquetEncryptionTest, ScanCacheChargesParsedChunkAndNestedVectorCapacity) {
@@ -1397,6 +1516,16 @@ TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata)
     const auto info = parameters();
     ShardedKVCache cache(1);
     std::atomic<int64_t> reads = 0;
+    std::atomic<int> claims = 0;
+    std::promise<void> joined;
+    auto ready = joined.get_future().share();
+    // No loader can publish a warm hit until all callers hold the same pending entry.
+    scan_footer_cache(&cache)->on_pending_claim = [&] {
+        if (++claims == 8) {
+            joined.set_value();
+        }
+        EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    };
     std::vector<std::future<std::shared_ptr<const ParquetSharedFileContext>>> workers;
     for (int index = 0; index < 8; ++index) {
         workers.push_back(std::async(std::launch::async, [&] {
@@ -1416,6 +1545,7 @@ TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata)
     for (auto& worker : workers) {
         ASSERT_EQ(worker.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     }
+    EXPECT_EQ(claims.load(), 8);
     EXPECT_EQ(reads.load(), 1);
     auto first = workers.front().get();
     ASSERT_NE(first, nullptr);

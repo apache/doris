@@ -1241,8 +1241,25 @@ Status IcebergTableReader::PositionDeleteRowsCollector::collect(const Block& blo
             assert_cast<const ColumnString&>(*remove_nullable(file_path_column_ptr));
     const auto& pos_column = assert_cast<const ColumnInt64&>(*remove_nullable(pos_column_ptr));
     for (size_t row = 0; row < read_rows; ++row) {
-        const auto file_path = file_path_column.get_data_at(row).to_string();
-        (*_rows_by_data_file)[file_path].push_back(pos_column.get_element(row));
+        const auto path = file_path_column.get_data_at(row);
+        const auto position = pos_column.get_element(row);
+        if (_rows_by_data_file) {
+            (*_rows_by_data_file)[path.to_string()].push_back(position);
+            continue;
+        }
+        if (std::string_view(path.data, path.size) != *_target ||
+            (_file->__isset.position_lower_bound && position < _file->position_lower_bound) ||
+            (_file->__isset.position_upper_bound && position > _file->position_upper_bound)) {
+            continue;
+        }
+        // Append straight into the split's output. A second per-file vector can be much
+        // larger than the descriptor, even when only one path matches.
+        if (_rows->size() == _rows->capacity()) {
+            const size_t extra = std::max<size_t>(1, _rows->capacity());
+            RETURN_IF_ERROR(_charge->grow(cast_set<int64_t>(extra * sizeof(int64_t))));
+            _rows->reserve(_rows->capacity() + extra);
+        }
+        _rows->push_back(position);
     }
     return Status::OK();
 }
@@ -1252,7 +1269,7 @@ std::optional<TFileEncryptionInfo> IcebergTableReader::take_file_encryption() {
     if (!iceberg_params_for(_current_file_range_desc) || !params.__isset.encryption_info) {
         return std::nullopt;
     }
-    return std::move(params.encryption_info);
+    return take_range_encryption(params.encryption_info);
 }
 
 Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options) {
@@ -1524,6 +1541,19 @@ Status IcebergTableReader::_parse_deletion_vector_file(const TTableFormatFileDes
     return Status::OK();
 }
 
+void IcebergTableReader::release_remote_range() {
+    if (_range_charge) {
+        // Even small descriptors can pin large encrypted equality blocks. Release them
+        // before the next remote batch competes for the same query budget.
+        _delete_rows = nullptr;
+        _deletion_vector.reset();
+        format::DeleteRows().swap(_position_delete_rows_storage);
+        std::vector<EqualityDeleteFilter>().swap(_equality_delete_filters);
+        _delete_charge.reset();
+    }
+    NativeTableReader::release_remote_range();
+}
+
 Status IcebergTableReader::_init_delete_predicates(const TTableFormatFileDesc& t_desc) {
     if (!t_desc.__isset.iceberg_params || _delete_predicates_initialized) {
         _delete_predicates_initialized = true;
@@ -1546,6 +1576,13 @@ Status IcebergTableReader::_init_delete_predicates(const TTableFormatFileDesc& t
             has_position = has_position || file.content == POSITION_DELETE;
             has_equality = has_equality || file.content == EQUALITY_DELETE;
         }
+    }
+    // Partition values alone can exceed the FE staging target. Use the entire range
+    // to keep oversized splits from leaving delete paths and indexes in the scan cache.
+    constexpr int64_t MAX_CACHED_RANGE_BYTES = 8LL << 20;
+    if (_range_charge && _range_charge->bytes() > MAX_CACHED_RANGE_BYTES) {
+        RETURN_IF_ERROR(SplitPayloadCharge::reserve(0, _range_charge->tracker(), &_delete_charge,
+                                                    _range_charge->footer_cache()));
     }
     // A deletion vector supersedes position deletes but not equality deletes.
     if (has_position && _deletion_vector == nullptr) {
@@ -2090,7 +2127,26 @@ Status IcebergTableReader::_build_converted_equality_delete_filter(
         result->keys[index].delete_type = key.type;
         result->delete_block.insert(std::move(key));
     }
-    result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
+    return _build_equality_index(result);
+}
+
+Status IcebergTableReader::_build_equality_index(EqualityDeleteFilter* result) const {
+    if (!_delete_charge) {
+        result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
+        return Status::OK();
+    }
+    // Refreshing predicates can replace a converted index before EOF. Tie the charge
+    // for its std::vector to the last index owner. The column allocator tracks the block.
+    struct OwnedIndex {
+        std::shared_ptr<SplitPayloadCharge> charge;
+        std::shared_ptr<const EqualityDeleteHashIndex> index;
+    };
+    auto owner = std::make_shared<OwnedIndex>();
+    const auto bytes = result->delete_block.rows() * sizeof(EqualityDeleteHashIndex::Entry);
+    RETURN_IF_ERROR(SplitPayloadCharge::reserve(cast_set<int64_t>(bytes), _delete_charge->tracker(),
+                                                &owner->charge, _delete_charge->footer_cache()));
+    owner->index = EqualityDeletePredicate::build_hash_index(result->delete_block);
+    result->hash_index = std::shared_ptr<const EqualityDeleteHashIndex>(owner, owner->index.get());
     return Status::OK();
 }
 
@@ -2128,8 +2184,8 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
     // until init has consumed it, including any wait for a concurrent footer load.
     std::shared_ptr<SplitPayloadCharge> key_charge;
     if (delete_file.__isset.encryption_info && _range_charge) {
-        RETURN_IF_ERROR(SplitPayloadCharge::reserve_keys(delete_file.encryption_info,
-                                                         _range_charge->tracker(), &key_charge));
+        RETURN_IF_ERROR(SplitPayloadCharge::reserve_keys(delete_file.encryption_info, _range_charge,
+                                                         &key_charge));
     }
     // Each delete resource carries its own key, backend and namespace; data-file metadata
     // must not leak into a position/equality delete on another storage backend.
@@ -2217,10 +2273,18 @@ Status IcebergTableReader::_init_position_delete_rows(
     DORIS_CHECK(_split_cache != nullptr);
     TFileScanRangeParams delete_scan_params =
             _scan_params == nullptr ? TFileScanRangeParams() : *_scan_params;
-    format::DeleteRows position_delete_rows;
+    const auto data_path = _data_file_path();
+    auto& position_delete_rows = _position_delete_rows_storage;
     IcebergDeleteFileIOContext delete_io_ctx(_runtime_state);
     for (const auto& delete_file : delete_files) {
         if (!delete_file.__isset.content || delete_file.content != POSITION_DELETE) {
+            continue;
+        }
+        if (_delete_charge) {
+            PositionDeleteRowsCollector collector(data_path, delete_file, position_delete_rows,
+                                                  *_delete_charge);
+            RETURN_IF_ERROR(_read_position_delete_file(delete_file, delete_scan_params,
+                                                       &delete_io_ctx, &collector));
             continue;
         }
         Status read_status = Status::OK();
@@ -2252,7 +2316,7 @@ Status IcebergTableReader::_init_position_delete_rows(
         }
         RETURN_IF_ERROR(read_status);
         DORIS_CHECK(rows_by_data_file != nullptr);
-        const auto rows_it = rows_by_data_file->find(_data_file_path());
+        const auto rows_it = rows_by_data_file->find(data_path);
         if (rows_it == rows_by_data_file->end()) {
             continue;
         }
@@ -2274,8 +2338,6 @@ Status IcebergTableReader::_init_position_delete_rows(
     // Position delete files and deletion vectors both become row-position deletes for the
     // common NativeTableReader DeletePredicate path. Keep the merged rows in a member vector because
     // DeletePredicate stores a reference to the vector used by _delete_rows.
-    _position_delete_rows_storage.insert(_position_delete_rows_storage.end(),
-                                         position_delete_rows.begin(), position_delete_rows.end());
     std::sort(_position_delete_rows_storage.begin(), _position_delete_rows_storage.end());
     _position_delete_rows_storage.erase(
             std::unique(_position_delete_rows_storage.begin(), _position_delete_rows_storage.end()),
@@ -2419,8 +2481,7 @@ Status IcebergTableReader::_read_equality_delete_keys(
     }
     RETURN_IF_ERROR(reader.close());
     result->delete_block = mutable_delete_block.to_block();
-    result->hash_index = EqualityDeletePredicate::build_hash_index(result->delete_block);
-    return Status::OK();
+    return _build_equality_index(result);
 }
 
 Status IcebergTableReader::_load_equality_delete_file(const TIcebergDeleteFileDesc& delete_file,
@@ -2468,10 +2529,17 @@ Status IcebergTableReader::_read_equality_delete_file(const TIcebergDeleteFileDe
     if (!delete_file.__isset.field_ids || delete_file.field_ids.empty()) {
         return Status::InternalError("Iceberg equality delete file is missing field ids");
     }
-    if (delete_file.__isset.encryption_info) {
+    if (_delete_charge || delete_file.__isset.encryption_info) {
         EqualityDeleteFilter filter;
         RETURN_IF_ERROR(
                 _load_equality_delete_file(delete_file, scan_params, delete_io_ctx, &filter));
+        if (_delete_charge) {
+            size_t bytes = sizeof(filter) + filter.keys.capacity() * sizeof(EqualityDeleteKey);
+            for (const auto& key : filter.keys) {
+                bytes += key.field_name.size();
+            }
+            RETURN_IF_ERROR(_delete_charge->grow(cast_set<int64_t>(bytes)));
+        }
         // Leaving cache_key empty also prevents type-converted equality keys from being shared.
         COUNTER_UPDATE(_profile.equality_delete_index_cache_miss_count, 1);
         COUNTER_UPDATE(_profile.equality_delete_hash_index_memory,

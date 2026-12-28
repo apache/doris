@@ -179,8 +179,9 @@ protected:
     std::optional<TFileEncryptionInfo> take_file_encryption() override {
         auto& file =
                 _current_file_range_desc.table_format_params.iceberg_params.delete_files.front();
-        return file.__isset.encryption_info ? std::optional(std::move(file.encryption_info))
-                                            : std::nullopt;
+        return file.__isset.encryption_info
+                       ? std::optional(take_range_encryption(file.encryption_info))
+                       : std::nullopt;
     }
 
 private:

@@ -21,7 +21,10 @@
 
 #include "common/cast_set.h"
 #include "common/status.h"
+#include "format/format_common.h"
+#include "format_v2/parquet/authenticated_footer_cache.h"
 #include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/thread_context.h"
 
 namespace doris {
 namespace {
@@ -37,6 +40,15 @@ size_t key_nodes(const TFileEncryptionInfo& info) {
     // Estimate each ordered-map node including its links and color/alignment.
     return info.column_keys.size() *
            (sizeof(decltype(info.column_keys)::value_type) + 4 * sizeof(void*));
+}
+
+int64_t key_storage_bytes(const TFileEncryptionInfo& info) {
+    size_t bytes = info.key.size() + info.aad_prefix.size() + key_nodes(info);
+    for (const auto& entry : info.column_keys) {
+        // Each binary map entry also carries an ordinal and a string length.
+        bytes += 2 * sizeof(int32_t) + entry.second.size();
+    }
+    return cast_set<int64_t>(bytes);
 }
 
 int64_t retained_range_bytes(const TFileRangeDesc& range) {
@@ -61,20 +73,39 @@ int64_t retained_range_bytes(const TFileRangeDesc& range) {
 }
 } // namespace
 
+std::shared_ptr<format::parquet::AuthenticatedFooterCache> scan_footer_cache(
+        ShardedKVCache* cache) {
+    using format::parquet::AuthenticatedFooterCache;
+    return cache == nullptr
+                   ? nullptr
+                   : cache->get<AuthenticatedFooterCache>("parquet-authenticated-footers", [] {
+                         return std::make_shared<AuthenticatedFooterCache>();
+                     });
+}
+
 Status SplitPayloadCharge::acquire(const TFileRangeDesc& range,
                                    const std::shared_ptr<MemTrackerLimiter>& tracker,
-                                   std::shared_ptr<SplitPayloadCharge>* charge) {
-    return reserve(retained_range_bytes(range), tracker, charge);
+                                   std::shared_ptr<SplitPayloadCharge>* charge,
+                                   const FooterCache& cache) {
+    return reserve(retained_range_bytes(range), tracker, charge, cache);
 }
 
 Status SplitPayloadCharge::reserve_keys(const TFileEncryptionInfo& info,
-                                        const std::shared_ptr<MemTrackerLimiter>& tracker,
+                                        const std::shared_ptr<SplitPayloadCharge>& source,
                                         std::shared_ptr<SplitPayloadCharge>* charge) {
-    size_t bytes = info.key.size() + info.aad_prefix.size() + key_nodes(info);
-    for (const auto& entry : info.column_keys) {
-        bytes += entry.second.size();
-    }
-    return reserve(cast_set<int64_t>(bytes), tracker, charge);
+    return reserve(key_storage_bytes(info), source->_tracker, charge, source->_footer_cache);
+}
+
+std::unique_ptr<SplitPayloadCharge> SplitPayloadCharge::detach_keys(
+        const TFileEncryptionInfo& info) {
+    // The private range already paid for these buffers. Split its reservation without
+    // remeasuring unrelated partition strings or potentially large delete lists.
+    auto keys = std::unique_ptr<SplitPayloadCharge>(new SplitPayloadCharge());
+    keys->_bytes = key_storage_bytes(info);
+    DORIS_CHECK_LE(keys->_bytes, _bytes);
+    keys->_tracker = _tracker;
+    _bytes -= keys->_bytes;
+    return keys;
 }
 
 void SplitPayloadCharge::shrink_to(const TFileRangeDesc& range) {
@@ -92,19 +123,38 @@ Status SplitPayloadCharge::duplicate(const std::shared_ptr<SplitPayloadCharge>& 
         charge->reset();
         return Status::OK();
     }
-    return reserve(source->_bytes, source->_tracker, charge);
+    return reserve(source->_bytes, source->_tracker, charge, source->_footer_cache);
 }
 
 Status SplitPayloadCharge::reserve(int64_t bytes, const std::shared_ptr<MemTrackerLimiter>& tracker,
-                                   std::shared_ptr<SplitPayloadCharge>* charge) {
+                                   std::shared_ptr<SplitPayloadCharge>* charge,
+                                   const FooterCache& cache) {
     auto owner = std::shared_ptr<SplitPayloadCharge>(new SplitPayloadCharge());
+    owner->_footer_cache = cache;
+    owner->_tracker = tracker;
+    RETURN_IF_ERROR(owner->grow(bytes));
+    *charge = std::move(owner);
+    return Status::OK();
+}
+
+bool SplitPayloadCharge::try_consume(const std::shared_ptr<MemTrackerLimiter>& tracker,
+                                     int64_t bytes, const FooterCache& cache) {
+    if (tracker->try_consume(bytes)) {
+        return true;
+    }
+    // A TopN RPC worker can release the last scan-cache handle. Free allocator-backed
+    // crypto map nodes on the originating query, without moving result blocks there.
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto active = cache.lock();
+    return active && active->try_charge([&] { return tracker->try_consume(bytes); });
+}
+
+Status SplitPayloadCharge::grow(int64_t bytes) {
     // A single large partition can exhaust the query limit even in a one-split batch.
-    if (!tracker->try_consume(bytes)) {
+    if (!try_consume(_tracker, bytes, _footer_cache)) {
         return Status::MemoryLimitExceeded("Cannot retain {} bytes of remote scan range", bytes);
     }
-    owner->_tracker = tracker;
-    owner->_bytes = bytes;
-    *charge = std::move(owner);
+    _bytes += bytes;
     return Status::OK();
 }
 
