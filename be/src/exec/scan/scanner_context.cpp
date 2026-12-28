@@ -679,13 +679,7 @@ bool ScannerContext::can_admit_scan_task(const std::unique_lock<std::mutex>& tra
                                                 _scanner_mem_limiter->reservation_size());
     }
 
-    // Only fixed-count admission observes the per-context and scheduler thresholds.
-    if (occupied >= _max_scan_concurrency) {
-        return false;
-    }
-    return occupied < _min_scan_concurrency ||
-           _scanner_scheduler->get_active_threads() + _scanner_scheduler->get_queue_size() <
-                   _min_scan_concurrency_of_scan_scheduler;
+    return occupied < _max_scan_concurrency;
 }
 
 std::shared_ptr<ScanTask> ScannerContext::try_get_next_scan_task(
@@ -705,7 +699,7 @@ std::shared_ptr<ScanTask> ScannerContext::try_get_next_scan_task(
     if (_enable_adaptive_scanners) {
         auto& task = *_pending_tasks.back();
         const int64_t estimate = _scanner_mem_limiter->reservation_size();
-        if (_in_flight_tasks_num == 0 && _completed_tasks.empty()) {
+        if (!has_outstanding_scan_tasks(transfer_lock)) {
             _resize_scan_charge(task, estimate);
         } else {
             if (!_scanner_mem_limiter->try_charge(*_mem_share_arb, estimate)) {

@@ -268,11 +268,11 @@ public:
     // last available concurrency slot.
     std::mutex& transfer_lock() { return _transfer_lock; }
 
-    // Only a context with an outstanding adaptive attempt or result can defer submission
-    // and rely on operator consumption to retry.
-    bool has_adaptive_scan_charge(const std::unique_lock<std::mutex>& transfer_lock) const {
+    // A running task will publish a result, and consuming a result retries scheduling.
+    // Pending scanners alone cannot wake the operator.
+    bool has_outstanding_scan_tasks(const std::unique_lock<std::mutex>& transfer_lock) const {
         DORIS_CHECK(transfer_lock.owns_lock());
-        return _charged_scan_bytes > 0;
+        return _in_flight_tasks_num > 0 || !_completed_tasks.empty();
     }
 
     // One Context submission represents many pending scanners in the ThreadPool scheduler.

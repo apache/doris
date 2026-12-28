@@ -76,11 +76,11 @@ Status ThreadPoolSimplifiedScanScheduler::schedule_scan_task(
                    << scanner_ctx->debug_string();
         return Status::OK();
     }
-    // ThreadPool rejects a full queue before retaining the callback. A speculative adaptive
-    // successor can wait for consumption of the outstanding task to retry. Initial submissions,
-    // shutdown and thread creation failures (which can retain the callback) remain terminal.
+    // A full pool rejects the callback without retaining it. In either scan mode, consuming
+    // an outstanding result can retry the submission. Without that wakeup the query would
+    // stall, so an initial submission or a retry after the last result must fail immediately.
     if (status.is<ErrorCode::SERVICE_UNAVAILABLE>() && !_is_stop &&
-        scanner_ctx->has_adaptive_scan_charge(transfer_lock)) {
+        scanner_ctx->has_outstanding_scan_tasks(transfer_lock)) {
         scanner_ctx->set_context_queued(false, transfer_lock);
         return Status::OK();
     }
