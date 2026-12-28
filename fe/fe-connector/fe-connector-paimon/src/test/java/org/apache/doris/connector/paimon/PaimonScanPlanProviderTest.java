@@ -71,6 +71,7 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -97,6 +98,7 @@ import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
+import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.Split;
 import org.apache.paimon.table.system.ReadOptimizedTable;
@@ -108,6 +110,7 @@ import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.Range;
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 import org.junit.jupiter.api.Assertions;
@@ -1866,6 +1869,14 @@ public class PaimonScanPlanProviderTest {
             DataSplit split = (DataSplit) pair.newSnapshotReader().read().splits().get(0);
             Assertions.assertFalse(split instanceof FallbackReadFileStoreTable.FallbackSplit);
             Assertions.assertSame(main, PaimonScanPlanProvider.legacyOrcSplitTable(pair, split));
+            IndexedSplit indexed = new IndexedSplit(split, List.of(new Range(0, 0)), null);
+            for (boolean other : List.of(false, true)) {
+                Split wrapped = FallbackReadFileStoreTable.toFallbackSplit(new QueryAuthSplit(indexed, null), other);
+                Assertions.assertSame(other ? fallback : main,
+                        PaimonScanPlanProvider.legacyOrcSplitTable(pair, wrapped));
+                Assertions.assertSame(other ? fallback : main,
+                        PaimonScanPlanProvider.legacyOrcSplitTable(pair, new QueryAuthSplit(wrapped, null)));
+            }
         }
     }
 
@@ -2205,6 +2216,21 @@ public class PaimonScanPlanProviderTest {
                 Assertions.assertEquals(1, ranges.size());
                 Assertions.assertEquals(Boolean.parseBoolean(force) ? "PAIMON_JNI" : "PAIMON_RUST",
                         ranges.get(0).getProperties().get("paimon.reader_type"));
+                if (Boolean.parseBoolean(force)) {
+                    try (RecordReader<InternalRow> reader = ops.table.newReadBuilder()
+                            .withReadType(ops.table.rowType().project(new int[] {1})).newRead()
+                            .createReader(deserializeJniSplits(ranges))) {
+                        List<Integer> sizes = new ArrayList<>();
+                        reader.forEachRemaining(row -> {
+                            sizes.add(row.getArray(0).size());
+                            for (int index = 0; index < row.getArray(0).size(); index++) {
+                                Assertions.assertFalse(row.getArray(0).isNullAt(index));
+                                Assertions.assertTrue(row.getArray(0).getRow(index, 1).isNullAt(0));
+                            }
+                        });
+                        Assertions.assertEquals(List.of(2), sizes);
+                    }
+                }
                 continue;
             }
             DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
@@ -2214,6 +2240,36 @@ public class PaimonScanPlanProviderTest {
                     List.of(new PaimonColumnHandle("rowkind", 0), new PaimonColumnHandle("events", 2))).build();
             Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
                     () -> provider.planScan(session, audit)).getMessage().contains("no common child"));
+        }
+        if (evolution && !anchored) {
+            FileStoreTable evolved = (FileStoreTable) ops.table;
+            DataSplit original = (DataSplit) evolved.newReadBuilder().newScan().plan().splits().get(0);
+            long firstRow = original.dataFiles().get(0).nonNullFirstRowId();
+            BatchWriteBuilder update = evolved.newBatchWriteBuilder();
+            try (BatchTableWrite write = update.newWrite().withWriteType(evolved.rowType().project(new int[] {1}));
+                    BatchTableCommit commit = update.newCommit()) {
+                write.write(GenericRow.of(new org.apache.paimon.data.GenericArray(new Object[] {GenericRow.of(33)})));
+                List<CommitMessage> messages = new ArrayList<>();
+                for (CommitMessage message : write.prepareCommit()) {
+                    CommitMessageImpl saved = (CommitMessageImpl) message;
+                    DataIncrement increment = saved.newFilesIncrement();
+                    DataFileMeta replacement = increment.newFiles().get(0).assignFirstRowId(firstRow);
+                    messages.add(new CommitMessageImpl(saved.partition(), saved.bucket(), saved.totalBuckets(),
+                            new DataIncrement(List.of(replacement), increment.deletedFiles(), increment.changelogFiles()),
+                            saved.compactIncrement()));
+                }
+                commit.commit(messages);
+            }
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")),
+                    ConnectorScanRequest.builder(handle, List.of(new PaimonColumnHandle("id", 0),
+                            new PaimonColumnHandle("events", 1))).build());
+            List<List<Integer>> values = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = evolved.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> values.add(List.of(row.getInt(0), row.getArray(1).size(),
+                        row.getArray(1).getRow(0, 1).getInt(0))));
+            }
+            Assertions.assertEquals(List.of(List.of(1, 1, 33)), values);
         }
     }
 

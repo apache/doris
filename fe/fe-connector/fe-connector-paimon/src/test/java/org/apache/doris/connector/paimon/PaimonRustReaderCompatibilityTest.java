@@ -924,7 +924,50 @@ public class PaimonRustReaderCompatibilityTest {
         FileStoreTable map = table(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), aggregate("merge_map"));
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 11))));
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 33, 2, 22))));
-        assertRead(map, true, row -> row.getMap(1).size(), Collections.singletonList(2));
+        assertRead(map, false, row -> row.getMap(1).size(), Collections.singletonList(2));
+        for (int batch = 0; batch < 5; batch++) {
+            Map<Integer, Integer> entries = new HashMap<>();
+            for (int i = 0; i < 10000; i++) {
+                entries.put(batch * 10000 + i, 1);
+            }
+            commit(map, GenericRow.of(2, new GenericMap(entries)));
+        }
+        assertRead(map, false, row -> row.getMap(1).size(), List.of(2, 50000));
+    }
+
+    @Test
+    public void partialUpdateRetractsRespectSequenceAndHistoricalDeletes() throws Exception {
+        for (String group : List.of("v", "v,seq")) {
+            FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("v", DataTypes.INT()).column("seq", DataTypes.INT()).primaryKey("id"),
+                    Map.of("merge-engine", "partial-update", "fields.seq.sequence-group", group));
+            for (int i = 1; i <= 4; i++) {
+                commit(table, GenericRow.of(1, i, i));
+            }
+            commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 4, 5));
+            assertRead(table, group.equals("v"), row -> Arrays.asList(row.isNullAt(1), row.getInt(2)),
+                    List.of(Arrays.asList(true, 5)));
+        }
+        for (String option : List.of("ignore-delete", "partial-update.ignore-delete")) {
+            FileStoreTable table = table(DataTypes.INT(), Map.of("merge-engine", "partial-update"));
+            commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 41));
+            table.schemaManager().commitChanges(List.of(SchemaChange.setOption(option, "true")));
+            table = FileStoreTableFactory.create(table.fileIO(), table.location());
+            for (int i = 0; i < 4; i++) {
+                commit(table, GenericRow.of(1, null));
+            }
+            assertRead(table, false, row -> row.getInt(1), List.of(41));
+        }
+    }
+
+    @Test
+    public void overwrittenNanDoesNotAbortDecimalMerge() throws Exception {
+        FileStoreTable table = table(DataTypes.DOUBLE(), Map.of());
+        commit(table, GenericRow.of(1, Double.NaN));
+        commit(table, GenericRow.of(1, 1.25));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.DECIMAL(3, 2), true)));
+        table = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(table, false, row -> row.getDecimal(1, 3, 2).toBigDecimal().toPlainString(), List.of("1.25"));
     }
 
     @Test

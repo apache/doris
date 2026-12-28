@@ -105,7 +105,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         List<Slot> output = generate.getGeneratorOutput();
 
         AccessPathExpressionCollector exprCollector
-                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
+                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
         for (int i = 0; i < output.size(); i++) {
             Slot generatorOutput = output.get(i);
             Function function = generators.get(i);
@@ -113,10 +113,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                     generatorOutput.getExprId().asInt());
             if (function instanceof Explode || function instanceof ExplodeOuter) {
                 if (accessPaths.isEmpty()) {
-                    // use the whole column
-                    for (Expression child : function.children()) {
-                        exprCollector.collect(child);
-                    }
+                    function.children().forEach(exprCollector::collectGeneratorCardinality);
                 } else if (function.arity() == 1
                         && function.child(0).getDataType().isVariantType()
                         && !isNestedGroupVariant(function.child(0))) {
@@ -178,10 +175,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 }
             } else if (function instanceof ExplodeMap || function instanceof ExplodeMapOuter) {
                 if (accessPaths.isEmpty()) {
-                    // use the whole column
-                    for (Expression child : function.children()) {
-                        exprCollector.collect(child);
-                    }
+                    function.children().forEach(exprCollector::collectGeneratorCardinality);
                 } else {
                     for (CollectAccessPathResult accessPath : accessPaths) {
                         List<String> path = accessPath.getPath();
@@ -216,10 +210,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 }
             } else if (function instanceof PosExplode || function instanceof PosExplodeOuter) {
                 if (accessPaths.isEmpty()) {
-                    // use the whole column
-                    for (Expression child : function.children()) {
-                        exprCollector.collect(child);
-                    }
+                    function.children().forEach(exprCollector::collectGeneratorCardinality);
                 } else {
                     boolean useWholeItem = false;
                     Set<Integer> prunedChildIndex = new TreeSet<>();
@@ -254,7 +245,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                     } else {
                         for (int j = 0; j < function.arity(); j++) {
                             if (!prunedChildIndex.contains(j)) {
-                                exprCollector.collect(function.child(j));
+                                exprCollector.collectGeneratorCardinality(function.child(j));
                             }
                         }
                     }
@@ -280,7 +271,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
     @Override
     public Void visitLogicalProject(LogicalProject<? extends Plan> project, StatementContext context) {
         AccessPathExpressionCollector exprCollector
-                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
+                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
         for (NamedExpression output : project.getProjects()) {
             // e.g. select element_at(s, 'city') from (select s from tbl)a;
             // we will not treat the inner `s` access all path
@@ -480,7 +471,8 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     private void collectByExpressions(Plan plan, StatementContext context, boolean bottomPredicate) {
         AccessPathExpressionCollector exprCollector
-                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, bottomPredicate, skipMetaPath);
+                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, bottomPredicate,
+                        skipMetaPath, logicalOnly);
         for (Expression expression : plan.getExpressions()) {
             exprCollector.collect(expression);
         }

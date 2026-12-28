@@ -65,7 +65,6 @@ final class PaimonRustReaderSelector {
     private final boolean scanCompatible;
     private final boolean incrementalRead;
     private final boolean projectedVariant;
-    private final boolean deduplicateIgnoreDelete;
     private final boolean partialUpdateOrAggregateWithDeletionVectors;
     private final boolean deletionVectorsMergeOnRead;
 
@@ -95,8 +94,6 @@ final class PaimonRustReaderSelector {
         boolean unsupportedMergeOption = (mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || mergeEngine == CoreOptions.MergeEngine.AGGREGATE)
                 && hasRustUnsupportedMergeOption(schema.options(), mergeEngine);
-        deduplicateIgnoreDelete = mergeEngine == CoreOptions.MergeEngine.DEDUPLICATE
-                && options.ignoreDelete();
         String scanMode = PaimonScanParams.withoutTimeTravelSelectors(schema)
                 .options().get(CoreOptions.SCAN_MODE.key());
         boolean scanModeSupported = scanMode == null || "default".equalsIgnoreCase(scanMode)
@@ -116,18 +113,12 @@ final class PaimonRustReaderSelector {
     }
 
     boolean canPlanVectorSearch() {
-        return scanCompatible && !incrementalRead && !projectedVariant && !deduplicateIgnoreDelete;
+        return scanCompatible && !incrementalRead && !projectedVariant && !capabilities.requiresDeleteCounts();
     }
 
     boolean canRead(DataSplit split) {
         // Delta and changelog scans pin streaming files. Diff scans need both snapshots.
         if (!scanCompatible || (incrementalRead && !split.isStreaming()) || !canOpenFiles(split)) {
-            return false;
-        }
-        // With no persisted retracts the write-time ignore-delete filter cannot
-        // change the result. Historical files may predate that table option.
-        if (deduplicateIgnoreDelete && split.dataFiles().stream()
-                .anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L)) {
             return false;
         }
         if (splitHasOrcFile(split) && (projectedVariant || table.schema().fields().stream()

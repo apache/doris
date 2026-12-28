@@ -212,14 +212,21 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
 
                 // A newer delete wins for (1,1), while the stale delete of (1,2) must lose.
                 String keys = "key_history_${fmt}"
-                check("select k,sub_id,v from ${keys} order by k,sub_id", [[1,1,12],[1,2,21]], ["jni"], ["rust"])
-                check("select k,sub_id,v from ${keys} for version as of 2 order by k,sub_id", [[1,2,20],[2,1,30]])
-                check("select k,sub_id,v from ${keys} for version as of 3 order by k,sub_id", [[1,2,20],[2,1,null]])
-                check("select v from ${keys} for version as of 4 where k=1 order by sub_id", [[12],[20]])
-                check("select sub_id from ${keys} where k=1 and v=21", [[2]])
-                check("select k from ${keys} where seq in (1,9,10,19,20,30,31)", [])
-                check("select k from ${keys} where sub_id=1 order by k", [[1]])
-                check("select v from ${keys} order by k,sub_id limit 1 offset 1", [[21]])
+                // The BE sets the SDK batch limit from the session, overriding read.batch-size.
+                def savedBatch = sql("select @@batch_size")[0][0]
+                try {
+                    sql "set batch_size=1"
+                    check("select k,sub_id,v from ${keys} order by k,sub_id", [[1,1,12],[1,2,21]], ["jni"], ["rust"])
+                    check("select k,sub_id,v from ${keys} for version as of 2 order by k,sub_id", [[1,2,20],[2,1,30]])
+                    check("select k,sub_id,v from ${keys} for version as of 3 order by k,sub_id", [[1,2,20],[2,1,null]])
+                    check("select v from ${keys} for version as of 4 where k=1 order by sub_id", [[12],[20]])
+                    check("select sub_id from ${keys} where k=1 and v=21", [[2]])
+                    check("select k from ${keys} where seq in (1,9,10,19,20,30,31)", [])
+                    check("select k from ${keys} where sub_id=1 order by k", [[1]])
+                    check("select v from ${keys} order by k,sub_id limit 1 offset 1", [[21]])
+                } finally {
+                    sql "set batch_size=${savedBatch}"
+                }
 
                 // Start with a delete in a single file, empty the table, then reinsert after widening v.
                 String gone = "gone_${fmt}"
@@ -265,7 +272,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             }
             check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
             check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["jni"])
-            check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["rust"])
+            check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["jni"])
             // Key 2 distinguishes Java's UTF-16 timestamp ordering from Rust's UTF-8 ordering.
             check("""select struct_element(v[1],'ts'),struct_element(v[1],'x'),struct_element(v[2],'x')
                     from agg_merge_map_with_keytime""", [["2025",1,3]], ["jni"], ["jni"])

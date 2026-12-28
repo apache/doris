@@ -32,6 +32,7 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.TryCast;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayCount;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExists;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
@@ -91,12 +92,20 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     private StatementContext statementContext;
     private boolean bottomPredicate;
     private boolean skipMetaPath;
+    private final boolean logicalOnly;
     private Multimap<Integer, CollectAccessPathResult> slotToAccessPaths;
     private Stack<Map<ExprId, Expression>> exprIdToLambdaArguments = new Stack<>();
 
     public AccessPathExpressionCollector(
             StatementContext statementContext, Multimap<Integer, CollectAccessPathResult> slotToAccessPaths,
             boolean bottomPredicate, boolean skipMetaPath) {
+        this(statementContext, slotToAccessPaths, bottomPredicate, skipMetaPath, false);
+    }
+
+    AccessPathExpressionCollector(
+            StatementContext statementContext, Multimap<Integer, CollectAccessPathResult> slotToAccessPaths,
+            boolean bottomPredicate, boolean skipMetaPath, boolean logicalOnly) {
+        this.logicalOnly = logicalOnly;
         this.statementContext = statementContext;
         this.slotToAccessPaths = slotToAccessPaths;
         this.bottomPredicate = bottomPredicate;
@@ -107,12 +116,33 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         expression.accept(this, new CollectorContext(statementContext, bottomPredicate));
     }
 
+    void collectGeneratorCardinality(Expression input) {
+        // Unused explode outputs (including position-only projections) need offsets.
+        // Physical pruning still requires a readable element type.
+        if (logicalOnly && (input.getDataType().isArrayType() || input.getDataType().isMapType())) {
+            collectOffsets(input, new CollectorContext(statementContext, bottomPredicate));
+        } else {
+            collect(input);
+        }
+    }
+
+    private void collectOffsets(Expression input, CollectorContext context) {
+        context.accessPathBuilder.addSuffix(AccessPathInfo.ACCESS_OFFSET);
+        context.setType(ColumnAccessPathType.META);
+        normalizeMapArrayProducer(input).accept(this, context);
+    }
+
     private Void continueCollectAccessPath(Expression expr, CollectorContext context) {
         return expr.accept(this, context);
     }
 
     @Override
     public Void visit(Expression expr, CollectorContext context) {
+        // A unary, non-distinct COUNT reads only the slot's validity bitmap.
+        if (logicalOnly && expr instanceof Count count && !count.isDistinct() && count.arity() == 1
+                && count.child(0) instanceof SlotReference slot && slot.nullable()) {
+            return visitIsNull(new IsNull(slot), context);
+        }
         for (Expression child : expr.children()) {
             child.accept(this, new CollectorContext(context.statementContext, context.bottomFilter));
         }
@@ -156,10 +186,11 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             // Check the physical column's nullability (via getOriginalColumn), NOT the slot's
             // nullability which may be synthetic (e.g. from outer join). If the physical column
             // has no null map or is unknown, suppress this path.
+            // Logical paths must survive synthetic UNION slots until mapped to their inputs.
             // (Field-level null paths like [s, field, NULL] were already validated upstream.)
             if (context.type == ColumnAccessPathType.META
                     && isUnderIsNull(context.accessPathBuilder.accessPath)
-                    && !hasPhysicalNullMap(slotReference)) {
+                    && !logicalOnly && !hasPhysicalNullMap(slotReference)) {
                 return null;
             }
             context.accessPathBuilder.addPrefix(slotReference.getName().toLowerCase(Locale.ROOT));
@@ -176,7 +207,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 // For META NULL paths, suppress when the physical column has no null map.
                 if (context.type == ColumnAccessPathType.META
                         && isUnderIsNull(context.accessPathBuilder.accessPath)
-                        && !hasPhysicalNullMap(slotReference)) {
+                        && !logicalOnly && !hasPhysicalNullMap(slotReference)) {
                     return null;
                 }
                 context.accessPathBuilder.addPrefix(slotReference.getName());
@@ -200,7 +231,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         // Only NULL paths need the null-map check; OFFSET paths don't depend on nullability.
         if (!(dataType instanceof NestedColumnPrunable) && !dataType.isStringLikeType()
                 && isUnderIsNull(context.accessPathBuilder.accessPath)
-                && hasPhysicalNullMap(slotReference)) {
+                && (logicalOnly || hasPhysicalNullMap(slotReference))) {
             context.accessPathBuilder.addPrefix(slotReference.getName());
             ImmutableList<String> path = ImmutableList.copyOf(context.accessPathBuilder.accessPath);
             int slotId = slotReference.getExprId().asInt();
@@ -608,14 +639,14 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                         copyContext(context));
             }
             return collectArrayPathInLambda(lambda,
-                    new CollectorContext(context.statementContext, context.bottomFilter));
+                    new CollectorContext(context.statementContext, context.bottomFilter), logicalOnly);
         }
         // Only a root request is routed to the input containers. A prefixed request such as the
         // `[*, OFFSET]` of cardinality(element_at(array_map(...), 1)) addresses an element of the
         // ARRAY_MAP result, whose shape is produced by the lambda and is unrelated to the input
         // array's containers. Keep the lambda traversal for it: the unrepresentable metadata is
         // dropped and the element data the lambda reads is preserved.
-        return collectArrayPathInLambda(lambda, context);
+        return collectArrayPathInLambda(lambda, context, logicalOnly);
     }
 
     /**
@@ -853,6 +884,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     }
 
     private Void collectArrayPathInLambda(Lambda lambda, CollectorContext context) {
+        return collectArrayPathInLambda(lambda, context, false);
+    }
+
+    private Void collectArrayPathInLambda(Lambda lambda, CollectorContext context, boolean offsetsForUnused) {
         List<Expression> arguments = lambda.getArguments();
         Map<ExprId, Expression> exprIdToArray = Maps.newLinkedHashMap();
         for (Expression argument : arguments) {
@@ -904,6 +939,12 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                     Expression boundArray = argument.child(0);
                     CollectorContext fullAccessCtx = new CollectorContext(
                             context.statementContext, context.bottomFilter);
+                    // ARRAY_MAP returns the lambda result. An unused input supplies only
+                    // shape, unlike functions that return elements from the input array.
+                    if (offsetsForUnused) {
+                        collectOffsets(boundArray, fullAccessCtx);
+                        continue;
+                    }
                     fullAccessCtx.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
                     continueCollectAccessPath(boundArray, fullAccessCtx);
                 }

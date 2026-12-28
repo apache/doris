@@ -56,7 +56,7 @@ public class PaimonRustReaderCapabilitiesTest {
         assertAggregate("collect", DataTypes.ARRAY(DataTypes.INT()), true);
         assertAggregate("collect", DataTypes.INT(), false);
         assertAggregate("collect", DataTypes.ARRAY(DataTypes.STRING()), true);
-        assertAggregate("merge_map", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), true);
+        assertAggregate("merge_map", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), false);
         assertAggregate("merge_map_with_keytime", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), false);
         DataType row = DataTypes.ROW(DataTypes.FIELD(2, "value", DataTypes.INT()),
                 DataTypes.FIELD(3, "ts", DataTypes.BIGINT()));
@@ -132,6 +132,11 @@ public class PaimonRustReaderCapabilitiesTest {
                 new DataField(1, "v", DataTypes.INT()), new DataField(2, "seq", DataTypes.INT()),
                 new DataField(3, "seq2", DataTypes.INT()));
         Assertions.assertTrue(PaimonRustReaderCapabilities.hasCompatibleAggregates(schema(fields, options)));
+        options.remove("fields.seq,seq2.sequence-group");
+        options.put("fields.seq.sequence-group", "v");
+        options.put("fields.seq2.sequence-group", "seq");
+        Assertions.assertFalse(PaimonRustReaderCapabilities.hasCompatibleAggregates(schema(fields, options)));
+        options.remove("fields.seq2.sequence-group");
         options.put("fields.seq.aggregate-function", "unknown_function");
         Assertions.assertFalse(PaimonRustReaderCapabilities.hasCompatibleAggregates(schema(fields, options)));
     }

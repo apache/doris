@@ -244,14 +244,15 @@ public class PaimonRustReaderSelectorTest {
                 false, false, false).canRead(split(file("data.parquet", timestamp6.schema().id(), null))));
     }
 
-    @Test
-    public void deduplicateIgnoreDeleteRequiresZeroDeletesInEveryFile() throws Exception {
-        Path location = new Path(fileLocation("ignore-delete"));
+    @ParameterizedTest
+    @ValueSource(strings = {"deduplicate", "partial-update"})
+    public void ignoreDeleteRequiresZeroDeletesInEveryFile(String engine) throws Exception {
+        Path location = new Path(fileLocation("ignore-delete-" + engine));
         LocalFileIO fileIO = LocalFileIO.create();
         new FileSystemSchemaManager(fileIO, location).createTable(Schema.newBuilder()
                 .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
                 .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
-                .option("deduplicate.ignore-delete", "true").build());
+                .option("merge-engine", engine).option(engine + ".ignore-delete", "true").build());
         FileStoreTable table = FileStoreTableFactory.create(fileIO, location);
         PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Collections.emptyMap(),
                 false, false, false);

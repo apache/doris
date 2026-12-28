@@ -77,6 +77,7 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
+import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.rest.RESTToken;
@@ -94,6 +95,7 @@ import org.apache.paimon.table.source.BucketVectorSearchSplit;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.InnerTableScan;
+import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.RawFile;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.ScanMode;
@@ -1232,7 +1234,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             // for execution so its index predicate and authorization cannot be lost.
             if (!nestedIds.isEmpty() && Splits.underlying(split) instanceof DataSplit underlying
                     && physicalSource.get() instanceof FileStoreTable schemaSource) {
-                checksFor.apply(legacyOrcSplitTable(schemaSource, underlying))
+                checksFor.apply(legacyOrcSplitTable(schemaSource, split))
                         .validateNestedProjection(underlying, logicalPaths, pathDepth);
             }
             if (split instanceof IndexedSplit indexed) {
@@ -2778,10 +2780,15 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         return new RowType(fields);
     }
 
-    static FileStoreTable legacyOrcSplitTable(FileStoreTable table, DataSplit split) {
+    static FileStoreTable legacyOrcSplitTable(FileStoreTable table, Split split) {
         FileStoreTable base = PaimonTableDecorators.unwrapToFallbackOrBase(table);
         if (base instanceof FallbackReadFileStoreTable) {
             FallbackReadFileStoreTable pair = (FallbackReadFileStoreTable) base;
+            // The outer wrapper selects the branch. Unwrapping an index all the way
+            // to its files would lose that marker and use unrelated schema IDs.
+            while (split instanceof QueryAuthSplit auth) {
+                split = auth.split();
+            }
             if (!(split instanceof FallbackReadFileStoreTable.FallbackSplit)) {
                 // A split planned through the pair's SnapshotReader (a file-creation-time read) comes from its
                 // wrapped branch.
@@ -2972,7 +2979,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final Supplier<Set<Integer>> fieldIds;
         private final Map<Long, Boolean> casts;
         private final Map<Long, Boolean> orcTimestamps = new HashMap<>();
-        private final Set<Long> checkedNestedSchemas = new HashSet<>();
+        private final Set<Long> checkedFullSchemas = new HashSet<>();
+        private final Map<Long, RowType> nestedSchemas = new HashMap<>();
+        private final Map<Long, Set<Integer>> checkedNestedFields = new HashMap<>();
 
         NativeCastChecks(PaimonTableHandle handle, FileStoreTable branch, Map<Long, Boolean> casts,
                 Supplier<RowType> projection) {
@@ -2988,29 +2997,55 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         void validateNestedProjection(DataSplit split,
                 Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
             // These tables already read a hidden physical child to anchor the parent.
-            if (branch.coreOptions().dataEvolutionNestedFieldEnabled()) {
+            if (branch.coreOptions().dataEvolutionNestedFieldEnabled()
+                    || split.dataFiles().stream().allMatch(file -> file.schemaId() == currentSchemaId)) {
                 return;
             }
-            // Even an unpruned projection loses parent validity and offsets in both SDKs
-            // if all the original children have been dropped. Never return fabricated NULLs.
-            for (DataFileMeta file : split.dataFiles()) {
-                long id = file.schemaId();
-                if (id == currentSchemaId || !checkedNestedSchemas.add(id)) {
+            if (branch.coreOptions().dataEvolutionEnabled() && split.dataFiles().size() > 1
+                    && split.dataFiles().stream().allMatch(file -> file.firstRowId() != null)) {
+                // Data evolution picks the newest writer of each column independently
+                // in each row range. An obsolete field cannot invalidate its replacement.
+                for (List<DataFileMeta> group : DataEvolutionSplitRead.mergeRangesAndSort(split.dataFiles())) {
+                    Set<Integer> supplied = new HashSet<>();
+                    for (DataFileMeta file : group) {
+                        validateNestedFile(file, supplied, logicalPaths, pathDepth);
+                    }
+                }
+            } else {
+                for (DataFileMeta file : split.dataFiles()) {
+                    validateNestedFile(file, null, logicalPaths, pathDepth);
+                }
+            }
+        }
+
+        private void validateNestedFile(DataFileMeta file, Set<Integer> supplied,
+                Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
+            long id = file.schemaId();
+            // A full file outside a merge checks the entire projection once per schema.
+            if (supplied == null && (id == currentSchemaId
+                    || (file.writeCols() == null && !checkedFullSchemas.add(id)))) {
+                return;
+            }
+            RowType old = id == currentSchemaId ? branch.rowType() : nestedSchemas.computeIfAbsent(id,
+                    key -> withSchemaHistoryAuthentication(() -> historicalType(handle, branch, key)));
+            Set<Integer> checked = checkedNestedFields.computeIfAbsent(id, key -> new HashSet<>());
+            for (DataField field : projection.get().getFields()) {
+                if (!field.type().is(DataTypeFamily.CONSTRUCTED) || !old.containsField(field.id())) {
                     continue;
                 }
-                RowType old = withSchemaHistoryAuthentication(() -> historicalType(handle, branch, id));
-                for (DataField field : projection.get().getFields()) {
-                    if (!old.containsField(field.id()) || !field.type().is(DataTypeFamily.CONSTRUCTED)) {
-                        continue;
-                    }
-                    Map<List<String>, Boolean> paths = logicalPaths.getOrDefault(
-                            field.name().toLowerCase(Locale.ROOT), Map.of(List.of(), true));
-                    for (Map.Entry<List<String>, Boolean> path : paths.entrySet()) {
-                        if (missingPhysicalChild(old.getField(field.id()).type(), field.type(),
-                                path.getKey(), pathDepth, path.getValue())) {
-                            throw new DorisConnectorException("Cannot read Paimon column " + field.name()
-                                    + " because a nested struct has no common child with file schema " + id);
-                        }
+                DataField source = old.getField(field.id());
+                if ((file.writeCols() != null && !file.writeCols().contains(source.name()))
+                        || (supplied != null && !supplied.add(field.id()))
+                        || id == currentSchemaId || !checked.add(field.id())) {
+                    continue;
+                }
+                // Dropping all original children loses parent validity and offsets in both SDKs.
+                Map<List<String>, Boolean> paths = logicalPaths.getOrDefault(
+                        field.name().toLowerCase(Locale.ROOT), Map.of(List.of(), true));
+                for (Map.Entry<List<String>, Boolean> path : paths.entrySet()) {
+                    if (missingPhysicalChild(source.type(), field.type(), path.getKey(), pathDepth, path.getValue())) {
+                        throw new DorisConnectorException("Cannot read Paimon column " + field.name()
+                                + " because a nested struct has no common child with file schema " + id);
                     }
                 }
             }

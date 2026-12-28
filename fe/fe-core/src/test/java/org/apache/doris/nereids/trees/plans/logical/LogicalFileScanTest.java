@@ -42,12 +42,15 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan.SelectedPartitions;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalFileScan;
+import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StructField;
@@ -99,6 +102,18 @@ public class LogicalFileScanTest {
                     statement.getConnectorReadPaths(payload.getExprId()));
             statement.resetConnectorStatementScope();
             Assertions.assertTrue(statement.getConnectorReadPaths(payload.getExprId()).isEmpty());
+            LogicalProject<?> count = new LogicalProject<>(List.of(new Alias(new Count(payload))), scan);
+            new NestedColumnPruning().rewriteRoot(count, job);
+            Assertions.assertEquals(ImmutableMap.of(List.of("payload"), false),
+                    statement.getConnectorReadPaths(payload.getExprId()));
+            statement.resetConnectorStatementScope();
+            SlotReference events = new SlotReference("events", ArrayType.of(type), true);
+            LogicalGenerate<?> generate = new LogicalGenerate<>(List.of(new Explode(events)), List.of(payload),
+                    scan.withCachedOutput(List.of(events)));
+            new NestedColumnPruning().rewriteRoot(generate, job);
+            Assertions.assertEquals(ImmutableMap.of(List.of("events"), false),
+                    statement.getConnectorReadPaths(events.getExprId()));
+            statement.resetConnectorStatementScope();
         }
     }
 
@@ -110,7 +125,7 @@ public class LogicalFileScanTest {
                 new StructField("detail", IntegerType.INSTANCE, true, "")));
         SlotReference left = new SlotReference("payload", type);
         SlotReference right = new SlotReference("other", type);
-        SlotReference output = new SlotReference("payload", type);
+        SlotReference output = new SlotReference("payload", type, true);
         LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, List.of("db"), List.of(),
                 Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
         ConnectContext context = new ConnectContext();
@@ -129,6 +144,14 @@ public class LogicalFileScanTest {
             for (SlotReference input : List.of(left, right)) {
                 Assertions.assertEquals(qualifier == Qualifier.ALL
                                 ? ImmutableMap.of(List.of("payload", "keep"), true) : ImmutableMap.of(),
+                        statement.getConnectorReadPaths(input.getExprId()));
+            }
+            statement.resetConnectorStatementScope();
+            new NestedColumnPruning().rewriteRoot(
+                    new LogicalProject<>(List.of(new Alias(new IsNull(output))), union), job);
+            for (SlotReference input : List.of(left, right)) {
+                Assertions.assertEquals(qualifier == Qualifier.ALL
+                                ? ImmutableMap.of(List.of("payload"), false) : ImmutableMap.of(),
                         statement.getConnectorReadPaths(input.getExprId()));
             }
             statement.resetConnectorStatementScope();

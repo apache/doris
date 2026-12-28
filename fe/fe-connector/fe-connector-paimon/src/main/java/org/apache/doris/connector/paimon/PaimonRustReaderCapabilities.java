@@ -63,6 +63,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean deletionVectors;
     private final boolean requiresReduction;
     private final boolean snapshotOrdering;
+    private final boolean ignorePersistedDeletes;
     private final Map<FileRead, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
@@ -71,11 +72,18 @@ final class PaimonRustReaderCapabilities {
         CoreOptions options = table.coreOptions();
         deletionVectors = options.deletionVectorsEnabled();
         snapshotOrdering = options.snapshotSequenceOrdering();
+        ignorePersistedDeletes = options.ignoreDelete()
+                && (options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
+                        || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE);
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema);
+    }
+
+    boolean requiresDeleteCounts() {
+        return ignorePersistedDeletes;
     }
 
     boolean canRead(DataSplit split) {
@@ -97,6 +105,11 @@ final class PaimonRustReaderCapabilities {
         long bytes = 0;
         boolean retracts = false;
         for (DataFileMeta file : split.dataFiles()) {
+            // Historical retracts can predate ignore-delete. Java seeds sparse updates
+            // from the first such row, while Rust drops it before initializing the merge.
+            if (ignorePersistedDeletes && file.deleteRowCount().orElse(-1L) != 0L) {
+                return false;
+            }
             if (merge) {
                 if (file.rowCount() <= 0 || file.rowCount() > MAX_MERGE_ROWS - rows
                         || file.fileSize() <= 0 || file.fileSize() > MAX_MERGE_BYTES - bytes) {
@@ -196,6 +209,10 @@ final class PaimonRustReaderCapabilities {
         }
         // Rust parses every input batch before merging. Java can discard an overwritten
         // malformed value without ever parsing it, so the same query can succeed there.
+        // A discarded NaN or infinity also fails Rust's eager decimal conversion.
+        if (merge && oldType.is(DataTypeFamily.APPROXIMATE_NUMERIC) && newType.is(DataTypeRoot.DECIMAL)) {
+            return true;
+        }
         if (merge && oldType.is(DataTypeFamily.CHARACTER_STRING)
                 && !newType.isAnyOf(DataTypeFamily.CHARACTER_STRING, DataTypeFamily.BINARY_STRING)) {
             return true;
@@ -273,6 +290,7 @@ final class PaimonRustReaderCapabilities {
                     || !compatibleNames(options.get("partial-update.remove-record-on-sequence-group"))) {
                 return false;
             }
+            Set<String> protectedFields = new HashSet<>();
             for (String key : options.keySet()) {
                 if (!key.startsWith("fields.")) {
                     continue;
@@ -287,12 +305,18 @@ final class PaimonRustReaderCapabilities {
                     if (!compatibleNames(names) || !compatibleNames(options.get(key))) {
                         return false;
                     }
+                    protectedFields.addAll(List.of(options.get(key).split(",")));
                     for (String name : names.split(",")) {
                         if (!sequenceFields.add(name)) {
                             return false;
                         }
                     }
                 }
+            }
+            // A retract clears protected values in Rust, including the ordering field
+            // itself if it appears in any group's value list. Java retains its sequence.
+            if (sequenceFields.stream().anyMatch(protectedFields::contains)) {
+                return false;
             }
         }
         // An accepted function name can still be invalid for the effective field type.
@@ -334,7 +358,8 @@ final class PaimonRustReaderCapabilities {
                 return type instanceof ArrayType && !options.containsKey(prefix + ".count-limit")
                         && !Boolean.parseBoolean(options.get(prefix + ".distinct"));
             case "merge_map":
-                return type instanceof MapType;
+                // Rust scans the accumulated keys for each new entry, even for disjoint maps.
+                return false;
             case "merge_map_with_keytime":
                 // Java compares timestamps as UTF-16 strings. Rust compares UTF-8 bytes, which
                 // can reverse the winner for supplementary characters even with a named ts-field.

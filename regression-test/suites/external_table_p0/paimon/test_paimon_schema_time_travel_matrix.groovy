@@ -199,6 +199,25 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         createTag(topTable, "top_cp_promote", topCpPromote)
 
         spark_paimon_multi """
+            DROP TABLE IF EXISTS paimon.${dbName}.shape_history;
+            CREATE TABLE paimon.${dbName}.shape_history (
+                id INT, events ARRAY<STRUCT<keep: INT, detail: STRUCT<a: INT>>>
+            ) USING paimon;
+            INSERT INTO paimon.${dbName}.shape_history VALUES
+                (1, array(named_struct('keep', 7, 'detail', named_struct('a', 11)),
+                          named_struct('keep', 8, 'detail', named_struct('a', 22))));
+            ALTER TABLE paimon.${dbName}.shape_history ADD COLUMN events.element.detail.b INT;
+            ALTER TABLE paimon.${dbName}.shape_history DROP COLUMN events.element.detail.a;
+
+            DROP TABLE IF EXISTS paimon.${dbName}.anchored_history;
+            CREATE TABLE paimon.${dbName}.anchored_history (id INT, events ARRAY<STRUCT<a: INT>>)
+            USING paimon TBLPROPERTIES ('bucket'='-1', 'row-tracking.enabled'='true',
+                'data-evolution.enabled'='true', 'data-evolution.nested-field.enabled'='true');
+            INSERT INTO paimon.${dbName}.anchored_history VALUES
+                (1, array(named_struct('a', 11), named_struct('a', 22)));
+            ALTER TABLE paimon.${dbName}.anchored_history ADD COLUMN events.element.b INT;
+            ALTER TABLE paimon.${dbName}.anchored_history DROP COLUMN events.element.a;
+
             DROP TABLE IF EXISTS paimon.${dbName}.sibling_history;
             CREATE TABLE paimon.${dbName}.sibling_history (
                 id INT, payload STRUCT<keep: INT, detail: STRUCT<a: INT>>
@@ -595,6 +614,22 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         [true, false].each { prune ->
             sql "set enable_prune_nested_column=${prune}"
             checkPaimonReaders { check ->
+                check("""select if(u.payload is null,1,0) from
+                        (select payload from sibling_history union all select payload from sibling_history) u""",
+                        [[0],[0],[0],[0]])
+                check("select count(payload) from sibling_history", [[2]])
+                check("""select size(events), if(events[1] is null,1,0), events[1].b,
+                                if(events[2] is null,1,0), events[2].b from anchored_history""",
+                        [[2,0,null,0,null]], ["jni"], ["rust"])
+                ["explode", "explode_outer"].each { generator ->
+                    check("select id from shape_history lateral view ${generator}(events) x as e", [[1],[1]])
+                }
+                check("""select size(array_map(x -> 1,events)), array_map(x -> 1,events)[2]
+                        from shape_history""", [[2,1]])
+                test {
+                    sql "select array_map(x -> struct_element(struct_element(x,'detail'),'b'), events) from shape_history"
+                    exception "no common child"
+                }
                 check("""select struct_element(u.payload,'keep') from
                         (select payload from sibling_history union all select payload from sibling_history) u
                         order by 1""", [[7],[7],[8],[8]])
