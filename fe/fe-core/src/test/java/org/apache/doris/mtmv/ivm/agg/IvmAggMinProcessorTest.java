@@ -24,7 +24,6 @@ import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
-import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CountAtMin;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.MinTopK;
@@ -34,7 +33,6 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortedMerge;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
@@ -199,51 +197,6 @@ class IvmAggMinProcessorTest extends IvmAggProcessorTestBase {
         Expression state = finalByName.get(target.getHiddenStateSlot(IvmAggStateKey.MIN_TOPK).getName());
         Assertions.assertTrue(state.anyMatch(node -> node instanceof ArraySortedMerge),
                 "K = 1 keeps the top-K merge logic");
-    }
-
-    @Test
-    void testMinUsesNonNullEmptyValueWhenVisibleSlotNotNull() {
-        IvmAggMinProcessor processor = new IvmAggMinProcessor();
-        ArrayType stateType = TopKFunction.resultType(IntegerType.INSTANCE);
-        SlotReference nonNullVisible = new SlotReference("min_v", IntegerType.INSTANCE, false);
-        IvmAggTarget target = new IvmAggTarget(2, IvmAggFunctionKind.MIN, nonNullVisible,
-                ImmutableMap.of(
-                        IvmAggStateKey.COUNT, slot("__ivm_count", BigIntType.INSTANCE),
-                        IvmAggStateKey.MIN_TOPK,
-                        slot(IvmUtil.ivmAggHiddenColumnName(2, "MIN_TOPK"), stateType),
-                        IvmAggStateKey.MIN_TOPK_BOUND,
-                        slot(IvmUtil.ivmAggHiddenColumnName(2, "MIN_TOPK_BOUND"), IntegerType.INSTANCE)),
-                null, false, valueArg(), IvmUtil.DEFAULT_MINMAX_TOP_K);
-        Map<String, Slot> deltaOutputsByName = new HashMap<>();
-        for (NamedExpression output : deltaOutputs(processor, target)) {
-            deltaOutputsByName.put(output.getName(), output.toSlot());
-        }
-        List<NamedExpression> topOutputs = new ArrayList<>();
-        processor.appendDeltaTopProjectOutputs(target, deltaOutputsByName, topOutputs,
-                IvmAggExpressionBuilder.INSTANCE);
-        for (NamedExpression output : topOutputs) {
-            deltaOutputsByName.put(output.getName(), output.toSlot());
-        }
-
-        Map<String, Expression> finalByName = apply(processor, target,
-                ImmutableList.of(nonNullVisible,
-                        target.getHiddenStateSlot(IvmAggStateKey.COUNT),
-                        target.getHiddenStateSlot(IvmAggStateKey.MIN_TOPK),
-                        target.getHiddenStateSlot(IvmAggStateKey.MIN_TOPK_BOUND)),
-                mappedDeltaSlots(processor, target, deltaOutputsByName),
-                slot("delta_group_count", BigIntType.INSTANCE));
-        Expression minExpr = finalByName.get("min_v");
-        Assertions.assertInstanceOf(If.class, minExpr);
-        If ifExpr = (If) minExpr;
-        Assertions.assertInstanceOf(GreaterThan.class, ifExpr.getCondition());
-        Assertions.assertInstanceOf(Coalesce.class, ifExpr.getFalseValue(),
-                "non-null visible MIN slot must retain prior value with typed zero fallback on empty group");
-        Coalesce emptyFallback = (Coalesce) ifExpr.getFalseValue();
-        Assertions.assertEquals(2, emptyFallback.arity());
-        Assertions.assertInstanceOf(ElementAt.class, emptyFallback.child(0));
-        Assertions.assertEquals(IntegerType.INSTANCE, emptyFallback.child(1).getDataType());
-        Assertions.assertFalse(emptyFallback.child(1).nullable());
-        Assertions.assertFalse(emptyFallback.child(1).isNullLiteral());
     }
 
     private Expression derivedOutput(IvmAggTargetSpec spec, IvmAggStateKey stateKey) {

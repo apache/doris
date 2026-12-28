@@ -22,7 +22,6 @@ import org.apache.doris.nereids.trees.expressions.Divide;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.functions.agg.AggregateFunction;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
-import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Truncate;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -60,22 +59,14 @@ class IvmAggAvgProcessor extends IvmAggSumLikeProcessor {
     @Override
     public void appendApplyExpressions(IvmAggTarget target, IvmAggApplyContext applyContext) {
         IvmAggExpressionBuilder ctx = applyContext.expressions();
-        Expression oldSum = applyContext.oldMvSlotZeroIfNull(target.getHiddenStateSlot(IvmAggStateKey.SUM).getName());
-        Expression oldCount = applyContext.oldMvSlotZeroIfNull(
-                target.getHiddenStateSlot(IvmAggStateKey.COUNT).getName());
-        Expression newSum = new Add(oldSum, applyContext.deltaSlotValue(target, IvmAggFunctionKind.SUM));
+        Expression newSum = new Add(
+                applyContext.oldMvSlotZeroIfNull(target.getHiddenStateSlot(IvmAggStateKey.SUM).getName()),
+                applyContext.deltaSlotValue(target, IvmAggFunctionKind.SUM));
         Expression newCount = applyContext.buildNewHiddenCount(target);
         applyContext.putFinalExpression(target, target.getHiddenStateSlot(IvmAggStateKey.SUM).getName(), newSum);
         applyContext.putFinalExpression(target, target.getHiddenStateSlot(IvmAggStateKey.COUNT).getName(), newCount);
-        boolean nonNullVisible = !target.getVisibleSlot().nullable();
-        Expression effectiveSum = nonNullVisible
-                ? new If(ctx.isPositive(newCount), newSum, oldSum)
-                : newSum;
-        Expression effectiveCount = nonNullVisible
-                ? new If(ctx.isPositive(newCount), newCount, oldCount)
-                : newCount;
-        Divide coercedDivide = (Divide) TypeCoercionUtils.processDivide(new Divide(effectiveSum, effectiveCount));
-        Expression guardedCount = new If(ctx.isPositive(effectiveCount), coercedDivide.right(),
+        Divide coercedDivide = (Divide) TypeCoercionUtils.processDivide(new Divide(newSum, newCount));
+        Expression guardedCount = new If(ctx.isPositive(newCount), coercedDivide.right(),
                 new NullLiteral(coercedDivide.right().getDataType()));
         Expression average = coercedDivide.withChildren(coercedDivide.left(), guardedCount);
         if (target.getVisibleSlot().getDataType() instanceof DecimalV3Type) {
@@ -86,8 +77,6 @@ class IvmAggAvgProcessor extends IvmAggSumLikeProcessor {
         Expression visibleValue = TypeCoercionUtils.castIfNotMatchType(average,
                 target.getVisibleSlot().getDataType());
         applyContext.putFinalExpression(target, target.getVisibleSlot().getName(),
-                nonNullVisible
-                        ? new Coalesce(visibleValue, ctx.emptyAggValue(target.getVisibleSlot()))
-                        : visibleValue);
+                visibleValue);
     }
 }

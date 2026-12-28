@@ -43,6 +43,7 @@ import org.apache.doris.mtmv.MTMVPartitionUtil;
 import org.apache.doris.mtmv.MTMVRelatedTableIf;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.jobs.JobContext;
+import org.apache.doris.nereids.rules.analysis.CheckAfterRewrite;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
@@ -52,6 +53,7 @@ import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
@@ -1605,6 +1607,44 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         Assertions.assertEquals(1, nonStrictJoin.getHashJoinConjuncts().size(),
                 "non-strict mode must skip VARCHAR visible MV key conjunct: " + nonStrictJoin.getHashJoinConjuncts());
         Assertions.assertTrue(nonStrictJoin.getHashJoinConjuncts().get(0).toSql().contains(Column.IVM_ROW_ID_COL));
+    }
+
+    @Test
+    void testGroupedAggReusesOldMvForNotNullNonKeyColumnsOnDeleteRows() {
+        AggRewriteResult result = rewriteAgg(buildGroupedAgg(buildScan()));
+
+        // Grouped agg must pass through __doris_ivm_old_mv_* for every non-key NOT NULL column,
+        // and finalProject must guard them with If(dml_factor < 0, oldMvSlot, liveExpr) while
+        // dropping all transient __doris_ivm_old_mv_* columns from the sink output.
+        for (String colName : result.mtmv.getInsertedColumnNames()) {
+            Column col = result.mtmv.getColumn(colName);
+            NamedExpression projExpr = result.finalProject.getProjects().stream()
+                    .filter(e -> colName.equals(e.getName()))
+                    .findFirst()
+                    .orElseThrow(() -> new AssertionError("missing final project output: " + colName));
+            if (!col.isKey() && !col.isAllowNull()) {
+                Assertions.assertInstanceOf(Alias.class, projExpr,
+                        "non-key NOT NULL column must be wrapped with old_mv delete fallback: " + colName);
+                Expression expr = ((Alias) projExpr).child();
+                Assertions.assertInstanceOf(If.class, expr);
+                If ifExpr = (If) expr;
+                Assertions.assertInstanceOf(LessThan.class, ifExpr.child(0));
+                Assertions.assertInstanceOf(Slot.class, ifExpr.child(1));
+                Assertions.assertEquals("__doris_ivm_old_mv_" + colName, ((Slot) ifExpr.child(1)).getName());
+            } else {
+                Assertions.assertInstanceOf(Slot.class, projExpr,
+                        "key or nullable column should stay unwrapped: " + colName);
+            }
+        }
+        Assertions.assertTrue(result.finalProject.getOutput().stream()
+                .noneMatch(s -> s.getName().startsWith("__doris_ivm_old_mv_")),
+                "transient old_mv fallback slots must not leak into finalProject output");
+        new CheckAfterRewrite().checkTreeAllSlotReferenceFromChildren(result.finalProject);
+
+        // Scalar agg never emits delete rows and must not pass through old_mv fallback slots.
+        AggRewriteResult scalarResult = rewriteAgg(buildScalarAgg(buildScan()));
+        Assertions.assertTrue(getApplyProject(scalarResult).getOutput().stream()
+                .noneMatch(s -> s.getName().startsWith("__doris_ivm_old_mv_")));
     }
 
     private static final class AggRewriteResult {

@@ -76,6 +76,7 @@ import org.apache.doris.nereids.trees.plans.visitor.PlanVisitor;
 import org.apache.doris.nereids.types.DataType;
 import org.apache.doris.nereids.types.VarcharType;
 
+import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import org.apache.commons.collections4.CollectionUtils;
@@ -120,6 +121,8 @@ import java.util.stream.Collectors;
  * delta + apply. Projects above the aggregate are then handled by the linear handler like other normalized projects.
  */
 class IvmAggDeltaHandler {
+
+    private static final String OLD_MV_FALLBACK_COL_PREFIX = "__doris_ivm_old_mv_";
 
     private final IvmDeltaRewriteHelper helper = IvmDeltaRewriteHelper.INSTANCE;
     private final IvmAggFunctionRegistry aggFunctionRegistry = IvmAggFunctionRegistry.INSTANCE;
@@ -185,8 +188,10 @@ class IvmAggDeltaHandler {
                     "IVM agg delta rewrite requires aggregate metadata");
         }
         DeltaPlanParts delta = buildDeltaSubPlan(agg, childResult.get(), aggMeta);
+        Map<String, Slot> oldMvDeleteFallbackSlots = new LinkedHashMap<>();
         LogicalProject<?> applyProject = buildApplyPlan(
-                agg, delta, aggMeta, context, visitor.getRewriteState(), childResult.get().maxDeltaIndex);
+                agg, delta, aggMeta, context, visitor.getRewriteState(), childResult.get().maxDeltaIndex,
+                oldMvDeleteFallbackSlots);
         Slot dmlFactorSlot = helper.findSlotByName(applyProject.getOutput(), Column.IVM_DML_FACTOR_COL);
         Slot sequenceSlot = helper.findSlotByName(applyProject.getOutput(), Column.SEQUENCE_COL);
         // The states the apply computes but the aggregate schema does not carry (the derived
@@ -200,7 +205,7 @@ class IvmAggDeltaHandler {
                 .filter(name -> !aggregateOutputNames.contains(name))
                 .collect(Collectors.toSet());
         return Optional.of(new IvmDeltaRewriteResult(applyProject, dmlFactorSlot, sequenceSlot,
-                childResult.get().maxDeltaIndex, ownedHiddenStateNames));
+                childResult.get().maxDeltaIndex, ownedHiddenStateNames, oldMvDeleteFallbackSlots));
     }
 
     /**
@@ -349,7 +354,8 @@ class IvmAggDeltaHandler {
      */
     LogicalProject<?> buildApplyPlan(LogicalAggregate<?> normalizedAgg,
             DeltaPlanParts delta, IvmAggMeta aggMeta, IvmIncrRefreshContext ctx,
-            IvmDeltaRewriteState rewriteState, int maxDeltaIndex) {
+            IvmDeltaRewriteState rewriteState, int maxDeltaIndex,
+            Map<String, Slot> oldMvDeleteFallbackSlots) {
         LogicalOlapScan rawMvScan = buildMvScan(ctx.getMtmv(), ctx);
         boolean isDryRun = ctx.getConnectContext() != null
                 && ctx.getConnectContext().getStatementContext() != null
@@ -456,6 +462,23 @@ class IvmAggDeltaHandler {
                 }
                 emittedColumnNames.add(name);
                 finalOutputs.add(new Alias(hiddenSlot.getExprId(), expr, name));
+            }
+        }
+        // For grouped aggregates, pass through the matched old_mv values of non-key NOT NULL
+        // columns so makeDeleteSignProject can reuse the existing MV row on emptied-group deletes
+        // (dml_factor < 0) without relying on pre-AdjustNullable slot nullability or zero placeholders.
+        if (!aggMeta.isScalarAgg()) {
+            MTMV mtmv = ctx.getMtmv();
+            for (String colName : mtmv.getInsertedColumnNames()) {
+                Column col = mtmv.getColumn(colName);
+                Preconditions.checkNotNull(col, "inserted column not found on MTMV: %s", colName);
+                if (col.isKey() || col.isAllowNull()) {
+                    continue;
+                }
+                Slot mvSlot = helper.findSlotByName(rawMvScan.getOutput(), colName);
+                Alias fallbackAlias = new Alias(mvSlot, OLD_MV_FALLBACK_COL_PREFIX + colName);
+                finalOutputs.add(fallbackAlias);
+                oldMvDeleteFallbackSlots.put(colName, fallbackAlias.toSlot());
             }
         }
         finalOutputs.add(new Alias(dmlFactor, Column.IVM_DML_FACTOR_COL));

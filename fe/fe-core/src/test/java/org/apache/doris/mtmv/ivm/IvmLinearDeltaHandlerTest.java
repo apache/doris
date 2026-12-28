@@ -119,12 +119,6 @@ class IvmLinearDeltaHandlerTest extends IvmDeltaTestBase {
         Mockito.when(mtmv.getQualifiedDbName()).thenReturn("test_db");
         Mockito.when(mtmv.getName()).thenReturn("test_mv");
         Mockito.when(mtmv.getInsertedColumnNames()).thenReturn(ImmutableList.of(Column.IVM_ROW_ID_COL, "id", "name"));
-        // Every inserted column exists in the MV schema; the delete-row guard resolves each of them.
-        Mockito.when(mtmv.getColumn(Column.IVM_ROW_ID_COL)).thenReturn(
-                new Column(Column.IVM_ROW_ID_COL, Type.LARGEINT, true, null, false, null, ""));
-        Mockito.when(mtmv.getColumn("id")).thenReturn(new Column("id", Type.INT, true, null, false, null, ""));
-        Mockito.when(mtmv.getColumn("name")).thenReturn(
-                new Column("name", Type.VARCHAR, false, null, true, null, ""));
         Column sequenceColumn = Mockito.mock(Column.class);
         Mockito.when(sequenceColumn.getType()).thenReturn(Type.BIGINT);
         Mockito.when(mtmv.getColumn(Column.SEQUENCE_COL)).thenReturn(sequenceColumn);

@@ -18,18 +18,15 @@
 package org.apache.doris.mtmv.ivm;
 
 import org.apache.doris.catalog.Column;
-import org.apache.doris.catalog.MTMV;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.rules.analysis.BindSink;
 import org.apache.doris.nereids.trees.copier.DeepCopierContext;
 import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.Cast;
-import org.apache.doris.nereids.trees.expressions.And;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThanEqual;
-import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
@@ -57,7 +54,6 @@ import org.apache.doris.nereids.types.coercion.CharacterType;
 import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.nereids.util.TypeCoercionUtils;
 
-import com.google.common.base.Preconditions;
 import com.google.common.collect.ImmutableList;
 
 import java.util.Collections;
@@ -137,7 +133,8 @@ public class IvmDeltaRewriteHelper {
                 .orElseThrow(() -> new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
                         "IVM: lost dml_factor after non-det guard"));
         Slot newSequenceSlot = findSlotByName(guardProject.getOutput(), Column.SEQUENCE_COL);
-        return new IvmDeltaRewriteResult(guardProject, newDmlFactorSlot, newSequenceSlot, result.maxDeltaIndex);
+        return new IvmDeltaRewriteResult(guardProject, newDmlFactorSlot, newSequenceSlot, result.maxDeltaIndex,
+                result.ownedHiddenStateNames, result.oldMvDeleteFallbackSlots);
     }
 
     Optional<IvmDeltaRewriteResult> combineDeltaResults(List<IvmDeltaRewriteResult> children,
@@ -295,20 +292,29 @@ public class IvmDeltaRewriteHelper {
             IvmIncrRefreshContext ctx, Map<String, Expression> columnMapping, boolean applyTargetCoercion) {
         List<Slot> rootOutputs = rootPlan.getOutput();
         List<Slot> output = result.plan.getOutput();
-        MTMV mtmv = ctx.getMtmv();
-        List<String> insertedColumns = mtmv.getInsertedColumnNames();
+        List<String> insertedColumns = ctx.getMtmv().getInsertedColumnNames();
         Expression isDeleteRow = new LessThan(result.dmlFactorSlot, new TinyIntLiteral((byte) 0));
         ImmutableList.Builder<NamedExpression> outputs = ImmutableList.builderWithExpectedSize(
                 insertedColumns.size() + 2);
         for (String colName : insertedColumns) {
             Slot slot = resolveInsertedColumnOutput(
                     colName, columnMapping.get(colName), rootOutputs, output, ctx, applyTargetCoercion);
-            outputs.add(guardDeleteRowNotNullColumn(slot, mtmv.getColumn(colName), isDeleteRow));
+            Slot oldMvSlot = result.oldMvDeleteFallbackSlots.get(colName);
+            if (oldMvSlot != null) {
+                DataType commonType = TypeCoercionUtils.findWiderTypeForTwo(
+                        oldMvSlot.getDataType(), slot.getDataType(), false, false)
+                        .orElse(slot.getDataType());
+                Expression deleteExpr = TypeCoercionUtils.castIfNotMatchType(oldMvSlot, commonType);
+                Expression liveExpr = TypeCoercionUtils.castIfNotMatchType(slot, commonType);
+                outputs.add(new Alias(new If(isDeleteRow, deleteExpr, liveExpr), colName));
+            } else {
+                outputs.add(slot);
+            }
         }
         Slot sequenceSlot = findSlotByNameOrNull(output, Column.SEQUENCE_COL);
         outputs.add(sequenceSlot != null ? sequenceSlot
                 : new Alias(IvmUtil.getCommonHiddenSlotDefault(Column.SEQUENCE_COL,
-                        DataType.fromCatalogType(mtmv.getColumn(Column.SEQUENCE_COL).getType())),
+                        DataType.fromCatalogType(ctx.getMtmv().getColumn(Column.SEQUENCE_COL).getType())),
                         Column.SEQUENCE_COL));
         outputs.add(new Alias(
                 new If(isDeleteRow, new TinyIntLiteral((byte) 1), new TinyIntLiteral((byte) 0)),
