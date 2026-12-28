@@ -364,8 +364,7 @@ private:
     std::unordered_map<int, tparquet::OffsetIndex> _col_offsets;
 
     std::vector<std::string> _missing_cols;
-    // _table_column_names = _missing_cols + _read_table_columns
-    const std::vector<std::string>* _table_column_names = nullptr;
+    std::vector<std::string> _unresolved_columns;
 
     ReaderStatistics _reader_statistics;
     ParquetColumnReader::ColumnStatistics _column_statistics;
