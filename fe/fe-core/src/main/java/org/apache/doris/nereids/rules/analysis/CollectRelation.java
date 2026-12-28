@@ -32,6 +32,7 @@ import org.apache.doris.nereids.StatementContext.TableFrom;
 import org.apache.doris.nereids.analyzer.UnboundDictionarySink;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
 import org.apache.doris.nereids.analyzer.UnboundResultSink;
+import org.apache.doris.nereids.analyzer.UnboundTVFRelation;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -50,6 +51,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalSubQueryAlias;
 import org.apache.doris.nereids.trees.plans.logical.UnboundLogicalSink;
 import org.apache.doris.nereids.util.RelationUtil;
 import org.apache.doris.qe.AutoCloseSessionVariable;
+import org.apache.doris.tablefunction.QueryTableValueFunction;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -122,6 +124,12 @@ public class CollectRelation implements AnalysisRuleFactory {
     }
 
     private Plan collectFromAny(MatchingContext<Plan> ctx) {
+        if (ctx.root instanceof UnboundTVFRelation) {
+            UnboundTVFRelation tvf = (UnboundTVFRelation) ctx.root;
+            if (QueryTableValueFunction.NAME.equalsIgnoreCase(tvf.getFunctionName())) {
+                ctx.statementContext.registerQueryTableFunction(tvf.getProperties());
+            }
+        }
         for (Expression expression : ctx.root.getExpressions()) {
             expression.foreach(e -> {
                 if (e instanceof SubqueryExpr) {
@@ -211,8 +219,13 @@ public class CollectRelation implements AnalysisRuleFactory {
             if (!cascadesContext.getStatementContext().getInsertTargetSchema().isEmpty()) {
                 LOG.warn("collect insert target table '{}' more than once.", tableQualifier);
             }
-            cascadesContext.getStatementContext().getInsertTargetSchema().clear();
-            cascadesContext.getStatementContext().getInsertTargetSchema().addAll(table.getFullSchema());
+            table.readLock();
+            try {
+                cascadesContext.getStatementContext().getInsertTargetSchema().clear();
+                cascadesContext.getStatementContext().getInsertTargetSchema().addAll(table.getFullSchema());
+            } finally {
+                table.readUnlock();
+            }
         }
         if (table instanceof View) {
             parseAndCollectFromView(tableQualifier, (View) table, cascadesContext);

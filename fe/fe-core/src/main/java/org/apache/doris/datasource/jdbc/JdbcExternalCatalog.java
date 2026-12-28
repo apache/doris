@@ -76,7 +76,7 @@ public class JdbcExternalCatalog extends ExternalCatalog {
 
     // Must add "transient" for Gson to ignore this field,
     // or Gson will throw exception with HikariCP
-    private transient JdbcClient jdbcClient;
+    private transient volatile JdbcClient jdbcClient;
     private IdentifierMapping identifierMapping;
     private ExternalFunctionRules functionRules;
 
