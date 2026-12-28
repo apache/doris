@@ -1429,7 +1429,9 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         if (output instanceof Alias) {
             Alias alias = (Alias) output;
             rewriteResult.recordIdentityKeyOrigin(alias.getExprId(), ivmHiddenSlot.getExprId());
-            Expression coerced = TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
+            Expression coerced = Column.IVM_ROW_ID_COL.equals(alias.getName())
+                    ? ivmHiddenSlot
+                    : TypeCoercionUtils.castIfNotSameType(ivmHiddenSlot, alias.getDataType());
             return new Alias(alias.getExprId(), ImmutableList.of(coerced), alias.getName(),
                 alias.getQualifier(), alias.isNameFromChild());
         }
