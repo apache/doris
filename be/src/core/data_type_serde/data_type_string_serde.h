@@ -31,6 +31,8 @@
 #include "storage/field_type.h"
 
 namespace doris {
+
+struct FixedObjectLayout;
 class PValues;
 struct JsonbValue;
 
@@ -94,8 +96,9 @@ class DataTypeStringSerDeBase : public DataTypeSerDe {
     using ColumnStrType = ColumnType;
 
 public:
-    DataTypeStringSerDeBase(PrimitiveType type, int nesting_level = 1, int len = -1)
-            : DataTypeSerDe(nesting_level), _type(type), _len(len) {}
+    DataTypeStringSerDeBase(PrimitiveType type, int nesting_level = 1, int len = -1,
+                            const FixedObjectLayout* layout = nullptr)
+            : DataTypeSerDe(nesting_level), _type(type), _len(len), _layout(layout) {}
 
     Status decode_bson_value(IColumn& column, const BsonValueView& value,
                              const BsonDecodeContext& context) const override;
@@ -288,6 +291,7 @@ protected:
 private:
     const PrimitiveType _type;
     const int _len = -1;
+    const FixedObjectLayout* const _layout;
 };
 
 using DataTypeStringSerDe = DataTypeStringSerDeBase<ColumnString>;

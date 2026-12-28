@@ -30,6 +30,7 @@
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/fixed_object_layout.h"
 #include "core/data_type_serde/arrow_validation.h"
 #include "core/data_type_serde/bson_value_view.h"
 #include "core/data_type_serde/decoded_column_view.h"
@@ -128,8 +129,34 @@ Status decode_string_orc_values(const DataTypeSerDe& serde, IColumn& column,
     return Status::OK();
 }
 
+// Unlike a segment page, a scalar binary value carries its own width. Normalize
+// historical AGG_STATE values before handing them to the fixed-width column.
 template <typename ColumnType>
-Status read_string_decoded_values(IColumn& column, const DecodedColumnView& view) {
+Status insert_binary_value(ColumnType& column, const char* data, size_t size,
+                           const FixedObjectLayout* layout) {
+    if constexpr (std::is_same_v<ColumnType, ColumnFixedLengthObject>) {
+        if (layout && size != layout->packed_size) {
+            if (size != layout->legacy_size) {
+                return Status::InvalidArgument("Invalid fixed state width {}, expected {} or {}",
+                                               size, layout->packed_size, layout->legacy_size);
+            }
+            DORIS_CHECK_EQ(column.item_size(), layout->packed_size);
+            const auto row = column.size();
+            column.resize(row + 1);
+            layout->to_packed(
+                    data,
+                    reinterpret_cast<char*>(column.get_data().data()) + row * layout->packed_size,
+                    1);
+            return Status::OK();
+        }
+    }
+    column.insert_data(data, size);
+    return Status::OK();
+}
+
+template <typename ColumnType>
+Status read_string_decoded_values(IColumn& column, const DecodedColumnView& view,
+                                  const FixedObjectLayout* layout) {
     if (view.binary_values == nullptr && decoded_column_view_has_non_null_value(view)) {
         return Status::Corruption("Decoded binary values are null for {}", column.get_name());
     }
@@ -148,7 +175,7 @@ Status read_string_decoded_values(IColumn& column, const DecodedColumnView& view
             return Status::Corruption("Decoded string binary value is null for {} at row {}",
                                       column.get_name(), row);
         }
-        string_column.insert_data(value.data, value.size);
+        RETURN_IF_ERROR(insert_binary_value(string_column, value.data, value.size, layout));
     }
     return Status::OK();
 }
@@ -157,7 +184,8 @@ template <typename ColumnType>
 class StringParquetConsumer final : public ParquetFixedValueConsumer,
                                     public ParquetBinaryValueConsumer {
 public:
-    explicit StringParquetConsumer(IColumn& column) : _column(assert_cast<ColumnType&>(column)) {}
+    StringParquetConsumer(IColumn& column, const FixedObjectLayout* layout)
+            : _column(assert_cast<ColumnType&>(column)), _layout(layout) {}
 
     Status consume(const uint8_t* values, size_t num_values, size_t value_width) override {
         if constexpr (requires(ColumnType& column) {
@@ -179,7 +207,7 @@ public:
                             reinterpret_cast<const char*>(values + (offset + row) * value_width),
                             value_width);
                 }
-                _column.insert_many_strings(refs.data(), batch_size);
+                RETURN_IF_ERROR(consume(refs.data(), batch_size));
                 offset += batch_size;
             }
         }
@@ -187,7 +215,14 @@ public:
     }
 
     Status consume(const StringRef* values, size_t num_values) override {
-        _column.insert_many_strings(values, num_values);
+        if constexpr (std::is_same_v<ColumnType, ColumnFixedLengthObject>) {
+            for (size_t i = 0; i < num_values; ++i) {
+                RETURN_IF_ERROR(
+                        insert_binary_value(_column, values[i].data, values[i].size, _layout));
+            }
+        } else {
+            _column.insert_many_strings(values, num_values);
+        }
         return Status::OK();
     }
 
@@ -210,6 +245,7 @@ public:
 
 private:
     ColumnType& _column;
+    const FixedObjectLayout* const _layout;
 };
 
 } // namespace
@@ -384,8 +420,7 @@ Status DataTypeStringSerDeBase<ColumnType>::deserialize_one_cell_from_json(
     if (options.escape_char != 0) {
         escape_string(slice.data, &slice.size, options.escape_char);
     }
-    assert_cast<ColumnType&>(column).insert_data(slice.data, slice.size);
-    return Status::OK();
+    return insert_binary_value(assert_cast<ColumnType&>(column), slice.data, slice.size, _layout);
 }
 
 template <typename ColumnType>
@@ -394,8 +429,7 @@ Status DataTypeStringSerDeBase<ColumnType>::deserialize_one_cell_from_csv(
     if (options.escape_char != 0) {
         escape_string_for_csv(slice.data, &slice.size, options.escape_char, options.quote_char);
     }
-    assert_cast<ColumnType&>(column).insert_data(slice.data, slice.size);
-    return Status::OK();
+    return insert_binary_value(assert_cast<ColumnType&>(column), slice.data, slice.size, _layout);
 }
 
 template <typename ColumnType>
@@ -405,8 +439,7 @@ Status DataTypeStringSerDeBase<ColumnType>::deserialize_one_cell_from_hive_text(
     if (options.escape_char != 0) {
         escape_string(slice.data, &slice.size, options.escape_char);
     }
-    assert_cast<ColumnType&>(column).insert_data(slice.data, slice.size);
-    return Status::OK();
+    return insert_binary_value(assert_cast<ColumnType&>(column), slice.data, slice.size, _layout);
 }
 
 template <typename ColumnType>
@@ -454,7 +487,7 @@ void DataTypeStringSerDeBase<ColumnType>::insert_column_last_value_multiple_time
     if (times < 1) [[unlikely]] {
         return;
     }
-    auto& col = static_cast<ColumnString&>(column);
+    auto& col = assert_cast<ColumnType&>(column);
     auto sz = col.size();
 
     StringRef ref = col.get_data_at(sz - 1);
@@ -470,7 +503,8 @@ Status DataTypeStringSerDeBase<ColumnType>::read_column_from_pb(IColumn& column,
     auto& column_dest = assert_cast<ColumnType&>(column);
     column_dest.reserve(column_dest.size() + arg.string_value_size());
     for (int i = 0; i < arg.string_value_size(); ++i) {
-        column_dest.insert_data(arg.string_value(i).c_str(), arg.string_value(i).size());
+        RETURN_IF_ERROR(insert_binary_value(column_dest, arg.string_value(i).data(),
+                                            arg.string_value(i).size(), _layout));
     }
     return Status::OK();
 }
@@ -491,7 +525,8 @@ void DataTypeStringSerDeBase<ColumnType>::read_one_cell_from_jsonb(IColumn& colu
                                                                    const JsonbValue* arg) const {
     assert(arg->isBinary());
     const auto* blob = arg->unpack<JsonbBinaryVal>();
-    assert_cast<ColumnType&>(column).insert_data(blob->getBlob(), blob->getBlobLen());
+    THROW_IF_ERROR(insert_binary_value(assert_cast<ColumnType&>(column), blob->getBlob(),
+                                       blob->getBlobLen(), _layout));
 }
 
 template <typename ColumnType>
@@ -677,7 +712,8 @@ Status DataTypeStringSerDeBase<ColumnType>::read_column_from_arrow(
                 }
                 // insert_data() does not read the input pointer when length is zero.
                 const auto* raw_data = reinterpret_cast<const char*>(buffer->data() + start_offset);
-                assert_cast<ColumnType&>(column).insert_data(raw_data, length);
+                RETURN_IF_ERROR(insert_binary_value(assert_cast<ColumnType&>(column), raw_data,
+                                                    length, _layout));
             } else {
                 assert_cast<ColumnType&>(column).insert_default();
             }
@@ -693,7 +729,9 @@ Status DataTypeStringSerDeBase<ColumnType>::read_column_from_arrow(
         for (auto offset_i = start; offset_i < end; ++offset_i) {
             if (!concrete_array->IsNull(offset_i)) {
                 const auto* raw_data = concrete_array->GetValue(offset_i);
-                assert_cast<ColumnType&>(column).insert_data((char*)raw_data, width);
+                RETURN_IF_ERROR(insert_binary_value(assert_cast<ColumnType&>(column),
+                                                    reinterpret_cast<const char*>(raw_data), width,
+                                                    _layout));
             } else {
                 assert_cast<ColumnType&>(column).insert_default();
             }
@@ -718,7 +756,8 @@ Status DataTypeStringSerDeBase<ColumnType>::read_column_from_arrow(
                 }
                 // insert_data() does not read the input pointer when length is zero.
                 const auto* raw_data = reinterpret_cast<const char*>(buffer->data() + value_offset);
-                assert_cast<ColumnType&>(column).insert_data(raw_data, value_length);
+                RETURN_IF_ERROR(insert_binary_value(assert_cast<ColumnType&>(column), raw_data,
+                                                    value_length, _layout));
             } else {
                 assert_cast<ColumnType&>(column).insert_default();
             }
@@ -740,13 +779,13 @@ Status DataTypeStringSerDeBase<ColumnType>::read_column_from_decoded_values(
                 Status::NotSupported("Unsupported decoded values for {} from source kind {}",
                                      get_name(), static_cast<int>(view.value_kind)));
     }
-    return read_string_decoded_values<ColumnType>(column, view);
+    return read_string_decoded_values<ColumnType>(column, view, _layout);
 }
 
 template <typename ColumnType>
 Status DataTypeStringSerDeBase<ColumnType>::read_parquet_dictionary(
         IColumn& column, ParquetDecodeSource& source, const ParquetDecodeContext& context) const {
-    StringParquetConsumer<ColumnType> consumer(column);
+    StringParquetConsumer<ColumnType> consumer(column, _layout);
     return source.decode_dictionary(consumer, consumer);
 }
 
@@ -773,7 +812,7 @@ Status DataTypeStringSerDeBase<ColumnType>::read_column_from_parquet(
         }
         return Status::OK();
     }
-    StringParquetConsumer<ColumnType> consumer(column);
+    StringParquetConsumer<ColumnType> consumer(column, _layout);
     if (context.encoding != ParquetValueEncoding::DICTIONARY) {
         if (context.physical_type == ParquetPhysicalType::BYTE_ARRAY) {
             return source.decode_binary_values(num_values, consumer);
@@ -1002,8 +1041,7 @@ Status DataTypeStringSerDeBase<ColumnType>::decode_bson_value(
     if (!bson_utf8_validate(v.str, v.len, true)) {
         return Status::InvalidArgument("BSON string contains invalid UTF-8");
     }
-    assert_cast<ColumnType&>(column).insert_data(v.str, v.len);
-    return Status::OK();
+    return insert_binary_value(assert_cast<ColumnType&>(column), v.str, v.len, _layout);
 }
 
 template class DataTypeStringSerDeBase<ColumnString>;

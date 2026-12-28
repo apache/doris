@@ -2148,8 +2148,11 @@ public class Config extends ConfigBase {
     // Version 21 unifies the native protocol for unary and variadic nullable aggregation.
     public static final int UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION = 21;
 
+    // Version 22 carries packed fixed-width aggregation states between backends.
+    public static final int PACKED_AGG_STATE_MIN_BE_EXEC_VERSION = 22;
+
     @ConfField(mutable = false)
-    public static int max_be_exec_version = UNIFIED_NULLABLE_AGGREGATION_MIN_BE_EXEC_VERSION;
+    public static int max_be_exec_version = PACKED_AGG_STATE_MIN_BE_EXEC_VERSION;
 
     /**
      * Min data version of backends serialize block.

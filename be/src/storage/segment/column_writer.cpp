@@ -34,6 +34,8 @@
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_fixed_length_object.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/types.h"
 #include "io/fs/file_writer.h"
 #include "storage/index/bloom_filter/bloom_filter_index_writer.h"
@@ -313,7 +315,8 @@ Status ColumnWriter::create_agg_state_writer(const ColumnWriterOptions& opts,
                                              io::FileWriter* file_writer,
                                              std::unique_ptr<ColumnWriter>* writer) {
     auto data_type = DataTypeFactory::instance().create_data_type(*column);
-    const auto* agg_state_type = assert_cast<const DataTypeAggState*>(data_type.get());
+    const auto* agg_state_type =
+            assert_cast<const DataTypeAggState*>(remove_nullable(data_type).get());
     auto type = agg_state_type->get_serialized_type()->get_primitive_type();
     // INVALID_TYPE has no storage conversion and is refused below with the other unsupported
     // serialised types.
@@ -418,9 +421,10 @@ ScalarColumnWriter::ScalarColumnWriter(const ColumnWriterOptions& opts, TabletCo
     // bitmaps as BITMAP and fixed-length objects through AGG_STATE's own layout.
     if (_storage_type == FieldType::OLAP_FIELD_TYPE_AGG_STATE) {
         const auto data_type = DataTypeFactory::instance().create_data_type(*get_column());
-        const auto type = assert_cast<const DataTypeAggState*>(data_type.get())
-                                  ->get_serialized_type()
-                                  ->get_primitive_type();
+        const auto serialized =
+                assert_cast<const DataTypeAggState*>(remove_nullable(data_type).get())
+                        ->get_serialized_type();
+        const auto type = serialized->get_primitive_type();
         if (type == PrimitiveType::TYPE_STRING) {
             _storage_type = FieldType::OLAP_FIELD_TYPE_VARCHAR;
         } else if (type == PrimitiveType::TYPE_BITMAP) {
@@ -428,6 +432,12 @@ ScalarColumnWriter::ScalarColumnWriter(const ColumnWriterOptions& opts, TabletCo
         } else {
             // create_agg_state_writer gives a scalar writer only these three serialised types.
             DORIS_CHECK(type == PrimitiveType::TYPE_FIXED_LENGTH_OBJECT);
+            // Snapshot the gate once. A config change between two appends must not
+            // change the width of a column already being written (even across pages).
+            if (!config::enable_write_packed_agg_state) {
+                _legacy_layout =
+                        assert_cast<const DataTypeFixedLengthObject&>(*serialized).layout();
+            }
         }
     }
 }
@@ -616,6 +626,9 @@ Status ScalarColumnWriter::append_values(const IColumn& values, size_t row_pos, 
             cells = StorageLayout<FieldType::OLAP_FIELD_TYPE_CHAR>::column_to_storage(
                     values, row_pos, num_rows, get_column()->length(), /*null_map=*/nullptr,
                     _buffers);
+        } else if (_legacy_layout) {
+            cells = StorageLayout<FieldType::OLAP_FIELD_TYPE_AGG_STATE>::column_to_storage(
+                    values, row_pos, num_rows, _buffers, _legacy_layout);
         } else {
             cells = column_to_storage(_storage_type, values, row_pos, num_rows, _buffers);
         }

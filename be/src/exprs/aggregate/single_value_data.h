@@ -28,6 +28,7 @@
 #include "core/column/column_string.h"
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type.h"
+#include "core/data_type/fixed_object_layout.h"
 #include "core/data_type/primitive_type.h"
 #include "core/string_buffer.hpp"
 #include "core/string_ref.h"
@@ -52,26 +53,29 @@ private:
 
     // AggregateFunctionIf and state merging must distinguish an empty state from a default value.
     bool has_value = false;
-    ValueType value {};
+    PackedStateField<ValueType> value;
 
 public:
     using ColVecType = typename PrimitiveTypeTraits<T>::ColumnType;
     static constexpr bool NeedCheckColumnType = true;
 
+    static const FixedObjectLayout* layout() {
+        return FixedObjectLayout::get<bool, ValueType, Self>();
+    }
     SingleValueDataFixed() = default;
     bool has() const { return has_value; }
 
     static constexpr bool UsesFixedLengthStateSerialization = true;
 
-    void set_value_to_min() { value = Compare::min_value<ValueType>(); }
+    void set_value_to_min() { value.store(Compare::min_value<ValueType>()); }
 
-    void set_value_to_max() { value = Compare::max_value<ValueType>(); }
+    void set_value_to_max() { value.store(Compare::max_value<ValueType>()); }
 
     void insert_result_into(IColumn& to) const {
         if (has()) {
             assert_cast<typename PrimitiveTypeTraits<T>::ColumnType&, TypeCheckOnRelease::DISABLE>(
                     to)
-                    .insert_value(value);
+                    .insert_value(value.load());
         } else {
             assert_cast<typename PrimitiveTypeTraits<T>::ColumnType&, TypeCheckOnRelease::DISABLE>(
                     to)
@@ -84,20 +88,22 @@ public:
     void write(BufferWritable& buf, const DataTypePtr&, int) const {
         buf.write_binary(has());
         if (has()) {
-            buf.write_binary(value);
+            buf.write_binary(value.load());
         }
     }
 
     void read(BufferReadable& buf, const DataTypePtr&, int, Arena&) {
         buf.read_binary(has_value);
         if (has()) {
-            buf.read_binary(value);
+            ValueType v;
+            buf.read_binary(v);
+            value.store(v);
         }
     }
 
     void set(const IColumn& column, size_t row_num, Arena&) {
         has_value = true;
-        value = _value_at(column, row_num);
+        value.store(_value_at(column, row_num));
     }
 
     void set(const Self& to, Arena&) {
@@ -107,7 +113,7 @@ public:
     }
 
     bool set_if_smaller(const IColumn& column, size_t row_num, Arena& arena) {
-        if (!has() || Compare::less(_value_at(column, row_num), value)) {
+        if (!has() || Compare::less(_value_at(column, row_num), value.load())) {
             set(column, row_num, arena);
             return true;
         }
@@ -115,7 +121,7 @@ public:
     }
 
     bool set_if_smaller(const Self& to, Arena& arena) {
-        if (to.has() && (!has() || Compare::less(to.value, value))) {
+        if (to.has() && (!has() || Compare::less(to.value.load(), value.load()))) {
             set(to, arena);
             return true;
         }
@@ -123,7 +129,7 @@ public:
     }
 
     bool set_if_greater(const IColumn& column, size_t row_num, Arena& arena) {
-        if (!has() || Compare::greater(_value_at(column, row_num), value)) {
+        if (!has() || Compare::greater(_value_at(column, row_num), value.load())) {
             set(column, row_num, arena);
             return true;
         }
@@ -134,15 +140,15 @@ public:
         if (!has()) {
             return false;
         }
-        return Compare::equal(_value_at(column, row_num), value);
+        return Compare::equal(_value_at(column, row_num), value.load());
     }
 
     bool is_equal_to(const Self& to) const {
-        return has() && to.has() && Compare::equal(value, to.value);
+        return has() && to.has() && Compare::equal(value.load(), to.value.load());
     }
 
     bool set_if_greater(const Self& to, Arena& arena) {
-        if (to.has() && (!has() || Compare::greater(to.value, value))) {
+        if (to.has() && (!has() || Compare::greater(to.value.load(), value.load()))) {
             set(to, arena);
             return true;
         }

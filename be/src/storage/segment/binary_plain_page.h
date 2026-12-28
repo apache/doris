@@ -28,6 +28,8 @@
 
 #pragma once
 
+#include <span>
+
 #include "common/logging.h"
 #include "core/column/column_complex.h"
 #include "storage/olap_common.h"
@@ -293,6 +295,12 @@ public:
 
         *n = read_count;
         return Status::OK();
+    }
+
+    // Borrowed until the owning page is released. Excludes offsets and the count trailer.
+    std::span<const char> binary_payload() const {
+        DCHECK(_parsed);
+        return {_data.data, _offsets_pos};
     }
 
     size_t count() const override {

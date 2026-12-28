@@ -43,6 +43,7 @@
 namespace doris {
 
 class IColumn;
+struct FixedObjectLayout;
 
 // How a compute-layer value becomes what a segment stores for FieldType FT:
 // 1. Unchanged (BitCast): BOOL, TINYINT, SMALLINT, INT, BIGINT, LARGEINT, UNSIGNED_INT,
@@ -341,12 +342,13 @@ struct StorageLayout<FieldType::OLAP_FIELD_TYPE_QUANTILE_STATE> {
 };
 
 // The fixed-length objects an AGG_STATE column holds when its aggregate function serialises
-// to them, each borrowed through a Slice descriptor. String and bitmap states are stored
-// through the VARCHAR and BITMAP layouts, which the column writer is given when it is created.
+// to them. Slices borrow the packed column or the writer's legacy conversion buffer.
+// String and bitmap states use the VARCHAR and BITMAP layouts instead.
 template <>
 struct StorageLayout<FieldType::OLAP_FIELD_TYPE_AGG_STATE> {
     static const uint8_t* column_to_storage(const IColumn& column, size_t row_pos, size_t n,
-                                            StorageBuffers& buffers);
+                                            StorageBuffers& buffers,
+                                            const FixedObjectLayout* legacy_layout = nullptr);
 };
 
 // The batch conversion of a FieldType known only at run time: the column_to_storage of

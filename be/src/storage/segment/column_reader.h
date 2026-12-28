@@ -61,6 +61,7 @@
 #include "storage/utils.h"
 
 namespace doris {
+struct FixedObjectLayout;
 
 class BlockCompressionCodec;
 class AndBlockColumnPredicate;
@@ -155,7 +156,7 @@ public:
     Status new_array_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_struct_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
     Status new_map_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
-    Status new_agg_state_iterator(ColumnIteratorUPtr* iterator);
+    Status new_agg_state_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column);
 
     virtual Status new_index_iterator(const std::shared_ptr<IndexFileReader>& index_file_reader,
                                       const TabletIndex* index_meta, const std::string& rowset_id,
@@ -573,7 +574,8 @@ protected:
 // for scalar type
 class FileColumnIterator : public ColumnIterator {
 public:
-    explicit FileColumnIterator(std::shared_ptr<ColumnReader> reader);
+    explicit FileColumnIterator(std::shared_ptr<ColumnReader> reader,
+                                const FixedObjectLayout* layout = nullptr);
     ~FileColumnIterator() override;
 
     Status init(const ColumnIteratorOptions& opts) override;
@@ -639,6 +641,14 @@ private:
     Status _load_next_page(bool* eos);
     Status _read_data_page(const OrdinalPageIndexIterator& iter);
     Status _read_dict_data();
+
+    enum class FixedObjectFormat { UNKNOWN, LEGACY, PACKED };
+    const FixedObjectLayout* const _fixed_layout;
+    FixedObjectFormat _fixed_format = FixedObjectFormat::UNKNOWN;
+    Status _check_fixed_page();
+    Status _read_values(size_t* n, MutableColumnPtr& dst);
+    Status _read_values_by_rowids(const rowid_t* rowids, ordinal_t first, size_t* n,
+                                  MutableColumnPtr& dst);
     void _trigger_prefetch_if_eligible(ordinal_t ord);
 
     std::shared_ptr<ColumnReader> _reader = nullptr;

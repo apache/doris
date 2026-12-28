@@ -715,9 +715,11 @@ TEST(NullableAggregationV2Test, NativeSumAndAvgStreamingUseOptionalNullMaps) {
                 const auto& state = function.data(
                         reinterpret_cast<ConstAggregateDataPtr>(states.get_data().data()) +
                         row * states.item_size());
-                EXPECT_EQ(state.sum, test.sums[row]);
                 if constexpr (requires { state.count; }) {
-                    EXPECT_EQ(state.count, test.counts[row]);
+                    EXPECT_EQ(state.sum.load(), test.sums[row]);
+                    EXPECT_EQ(state.count.load(), test.counts[row]);
+                } else {
+                    EXPECT_EQ(state.sum, test.sums[row]);
                 }
             }
             // Both map choices must resize a reused output to zero for an empty batch.

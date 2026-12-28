@@ -35,14 +35,18 @@
 namespace doris {
 
 class IColumn;
+struct FixedObjectLayout;
 class DataTypeFixedLengthObject final : public IDataType {
 public:
     using ColumnType = ColumnFixedLengthObject;
     static constexpr PrimitiveType PType = TYPE_FIXED_LENGTH_OBJECT;
 
-    DataTypeFixedLengthObject() = default;
+    explicit DataTypeFixedLengthObject(const FixedObjectLayout* layout = nullptr)
+            : _layout(layout) {}
 
-    DataTypeFixedLengthObject(const DataTypeFixedLengthObject& other) {}
+    DataTypeFixedLengthObject(const DataTypeFixedLengthObject& other) : _layout(other._layout) {}
+
+    const FixedObjectLayout* layout() const { return _layout; }
 
     const std::string get_family_name() const override { return "DataTypeFixedLengthObject"; }
 
@@ -70,8 +74,11 @@ public:
 
     using SerDeType = DataTypeFixedLengthObjectSerDe;
     DataTypeSerDeSPtr get_serde(int nesting_level = 1) const override {
-        return std::make_shared<SerDeType>(PType, nesting_level);
+        return std::make_shared<SerDeType>(PType, nesting_level, -1, _layout);
     };
+
+private:
+    const FixedObjectLayout* const _layout;
 };
 
 } // namespace doris

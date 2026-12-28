@@ -38,6 +38,7 @@
 #include "core/binary_cast.hpp"
 #include "core/column/column.h"
 #include "core/column/column_array.h"
+#include "core/column/column_fixed_length_object.h"
 #include "core/column/column_map.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_struct.h"
@@ -45,10 +46,13 @@
 #include "core/custom_allocator.h"
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
+#include "core/data_type/data_type_fixed_length_object.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/define_primitive_type.h"
+#include "core/data_type/fixed_object_layout.h"
 #include "core/decimal12.h"
 #include "core/string_ref.h"
+#include "core/typeid_cast.h"
 #include "core/types.h"
 #include "core/value/decimalv2_value.h"
 #include "core/value/vdatetime_value.h" //for VecDateTime
@@ -469,7 +473,8 @@ Status ColumnReader::create_agg_state(const ColumnReaderOptions& opts, const Col
     }
 
     auto data_type = DataTypeFactory::instance().create_data_type(meta);
-    const auto* agg_state_type = assert_cast<const DataTypeAggState*>(data_type.get());
+    const auto* agg_state_type =
+            assert_cast<const DataTypeAggState*>(remove_nullable(data_type).get());
     agg_state_type->check_function_compatibility(opts.be_exec_version);
     auto type = agg_state_type->get_serialized_type()->get_primitive_type();
 
@@ -557,7 +562,11 @@ ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& 
     if (_meta_type == FieldType::OLAP_FIELD_TYPE_ARRAY) {
         _meta_children_column_type = (FieldType)meta.children_columns(0).type();
     }
-    _data_type = DataTypeFactory::instance().create_data_type(meta);
+    // Pre-signature AGG_STATE segments need the tablet column to reconstruct
+    // the function. The iterator receives it; the shared reader does not.
+    if (_meta_type != FieldType::OLAP_FIELD_TYPE_AGG_STATE || meta.has_function_name()) {
+        _data_type = DataTypeFactory::instance().create_data_type(meta);
+    }
     _meta_is_nullable = meta.is_nullable();
     _meta_dict_page = meta.dict_page();
     _meta_compression = meta.compression();
@@ -1169,7 +1178,7 @@ Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColu
         auto type = _meta_type;
         switch (type) {
         case FieldType::OLAP_FIELD_TYPE_AGG_STATE: {
-            return new_agg_state_iterator(iterator);
+            return new_agg_state_iterator(iterator, tablet_column);
         }
         case FieldType::OLAP_FIELD_TYPE_STRUCT: {
             return new_struct_iterator(iterator, tablet_column);
@@ -1187,8 +1196,20 @@ Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColu
     }
 }
 
-Status ColumnReader::new_agg_state_iterator(ColumnIteratorUPtr* iterator) {
-    *iterator = std::make_unique<FileColumnIterator>(shared_from_this());
+Status ColumnReader::new_agg_state_iterator(ColumnIteratorUPtr* iterator,
+                                            const TabletColumn* tablet_column) {
+    auto type = _data_type;
+    if (!type) {
+        if (tablet_column == nullptr) {
+            return Status::InvalidArgument("Missing tablet schema for legacy AGG_STATE column");
+        }
+        type = DataTypeFactory::instance().create_data_type(*tablet_column);
+    }
+    const auto serialized =
+            assert_cast<const DataTypeAggState&>(*remove_nullable(type)).get_serialized_type();
+    const auto* fixed = typeid_cast<const DataTypeFixedLengthObject*>(serialized.get());
+    *iterator = std::make_unique<FileColumnIterator>(shared_from_this(),
+                                                     fixed ? fixed->layout() : nullptr);
     return Status::OK();
 }
 
@@ -2881,7 +2902,9 @@ Status FileColumnIterator::set_access_paths(const TColumnAccessPaths& all_access
     return _check_and_set_meta_read_mode(requirement_before_access_path, all_split);
 }
 
-FileColumnIterator::FileColumnIterator(std::shared_ptr<ColumnReader> reader) : _reader(reader) {}
+FileColumnIterator::FileColumnIterator(std::shared_ptr<ColumnReader> reader,
+                                       const FixedObjectLayout* layout)
+        : _fixed_layout(layout), _reader(std::move(reader)) {}
 
 Status ColumnIterator::_check_and_set_meta_read_mode(ReadRequirement requirement_before_access_path,
                                                      const AccessPathSplit& all_access_paths) {
@@ -3046,6 +3069,78 @@ Status decode_values(MutableColumnPtr& dst, const Decode& decode) {
 
 } // namespace
 
+// All three binary plain encodings expose the same payload after pre-decoding.
+// A writer fixes its width for the whole segment column. Use physical values,
+// not logical rows: a NULL has no bytes and an all-NULL page tells us nothing.
+using AggStatePage = BinaryPlainPageDecoder<FieldType::OLAP_FIELD_TYPE_AGG_STATE>;
+
+Status FileColumnIterator::_check_fixed_page() {
+    const auto* page = dynamic_cast<const AggStatePage*>(_page.data_decoder.get());
+    DORIS_CHECK(page != nullptr);
+    const size_t rows = page->count();
+    if (rows == 0) {
+        return Status::OK();
+    }
+    const auto bytes = page->binary_payload().size();
+    if (_fixed_format == FixedObjectFormat::UNKNOWN) {
+        _fixed_format = bytes == rows * _fixed_layout->packed_size ? FixedObjectFormat::PACKED
+                                                                   : FixedObjectFormat::LEGACY;
+    }
+    const auto width = _fixed_format == FixedObjectFormat::PACKED ? _fixed_layout->packed_size
+                                                                  : _fixed_layout->legacy_size;
+    if (bytes != rows * width) {
+        return Status::Corruption("AGG_STATE page has {} bytes for {} values of width {}", bytes,
+                                  rows, width);
+    }
+    return Status::OK();
+}
+
+Status FileColumnIterator::_read_values(size_t* n, MutableColumnPtr& dst) {
+    if (_fixed_format != FixedObjectFormat::LEGACY) {
+        return _page.data_decoder->next_batch(n, dst);
+    }
+
+    auto& page = static_cast<AggStatePage&>(*_page.data_decoder);
+    const auto start = page.current_index();
+    const auto count = std::min(*n, page.count() - start);
+    auto& out = assert_cast<ColumnFixedLengthObject&>(*dst);
+    DORIS_CHECK_EQ(out.item_size(), _fixed_layout->packed_size);
+    const auto old_size = out.size();
+    out.resize(old_size + count);
+    _fixed_layout->to_packed(
+            page.binary_payload().data() + start * _fixed_layout->legacy_size,
+            reinterpret_cast<char*>(out.get_data().data()) + old_size * out.item_size(), count);
+    *n = count;
+    return page.seek_to_position_in_page(start + count);
+}
+
+Status FileColumnIterator::_read_values_by_rowids(const rowid_t* rowids, ordinal_t first, size_t* n,
+                                                  MutableColumnPtr& dst) {
+    if (_fixed_format != FixedObjectFormat::LEGACY) {
+        return _page.data_decoder->read_by_rowids(rowids, first, n, dst);
+    }
+
+    // first already accounts for the null runs. Like BinaryPlainPageDecoder's
+    // gather, do not advance the sequential cursor: the caller seeks after a run.
+    const auto& page = static_cast<const AggStatePage&>(*_page.data_decoder);
+    size_t count = 0;
+    while (count < *n && rowids[count] - first < page.count()) {
+        ++count;
+    }
+    auto& out = assert_cast<ColumnFixedLengthObject&>(*dst);
+    DORIS_CHECK_EQ(out.item_size(), _fixed_layout->packed_size);
+    const auto old_size = out.size();
+    out.resize(old_size + count);
+    auto* data = reinterpret_cast<char*>(out.get_data().data()) + old_size * out.item_size();
+    const auto* src = page.binary_payload().data();
+    for (size_t i = 0; i < count; ++i) {
+        _fixed_layout->to_packed(src + (rowids[i] - first) * _fixed_layout->legacy_size,
+                                 data + i * out.item_size(), 1);
+    }
+    *n = count;
+    return Status::OK();
+}
+
 Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* has_null) {
     if (!need_to_read()) {
         DLOG(INFO) << "File column iterator column " << _column_name << " skip reading.";
@@ -3127,7 +3222,7 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
                 size_t num_rows = this_run;
                 if (!is_null) {
                     RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                        return _page.data_decoder->next_batch(&num_rows, values);
+                        return _read_values(&num_rows, values);
                     }));
                     DCHECK_EQ(this_run, num_rows);
                 } else {
@@ -3146,7 +3241,7 @@ Status FileColumnIterator::next_batch(size_t* n, MutableColumnPtr& dst, bool* ha
             }
         } else {
             RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                return _page.data_decoder->next_batch(&nrows_to_read, values);
+                return _read_values(&nrows_to_read, values);
             }));
             DCHECK_EQ(nrows_to_read, nrows_in_page);
 
@@ -3295,9 +3390,9 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
                         size_t page_start_off_in_decoder =
                                 _page.first_ordinal + _page.offset_in_page - origin_index;
                         RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                            return _page.data_decoder->read_by_rowids(&rowids[offset],
-                                                                      page_start_off_in_decoder,
-                                                                      &read_count, values);
+                            return _read_values_by_rowids(&rowids[offset],
+                                                          page_start_off_in_decoder, &read_count,
+                                                          values);
                         }));
                         DCHECK_EQ(read_count, this_read_count);
                     }
@@ -3318,8 +3413,8 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
             remaining -= nrows_to_read;
         } else {
             RETURN_IF_ERROR(decode_values(dst, [&](MutableColumnPtr& values) {
-                return _page.data_decoder->read_by_rowids(
-                        &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values);
+                return _read_values_by_rowids(&rowids[total_read_count], _page.first_ordinal,
+                                              &nrows_to_read, values);
             }));
             _page.offset_in_page = cast_set<ordinal_t>(_page.data_decoder->current_index());
             total_read_count += nrows_to_read;
@@ -3398,6 +3493,10 @@ Status FileColumnIterator::_read_data_page(const OrdinalPageIndexIterator& iter)
                      << ", page_offset=" << iter.page().offset << ", page_size=" << iter.page().size
                      << ", page_index=" << iter.page_index() << ", error=" << st;
         return st;
+    }
+
+    if (_fixed_layout) {
+        RETURN_IF_ERROR(_check_fixed_page());
     }
 
     // dictionary page is read when the first data page that uses it is read,
