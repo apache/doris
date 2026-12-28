@@ -96,9 +96,12 @@ suite("test_iceberg_update_multiple_matches",
             """
             order_qt_single_and_empty_matches "SELECT * FROM update_multiple_matches WHERE id <> 1"
             sql """
-                WITH matches AS (SELECT 3 AS id UNION ALL SELECT 3)
                 UPDATE update_multiple_matches t SET b = t.b + 1
-                FROM matches s WHERE t.id = s.id
+                FROM (
+                    WITH matches AS (SELECT 3 AS id UNION ALL SELECT 3)
+                    SELECT id FROM matches
+                ) s
+                WHERE t.id = s.id
             """
             order_qt_cte_multiple_matches "SELECT * FROM update_multiple_matches WHERE id <> 1"
             // FROM UNNEST expands the target through a generator rather than a join.
