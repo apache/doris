@@ -45,6 +45,7 @@
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
 #include "core/value/time_value.h"
+#include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
 #include "exprs/vslot_ref.h"
 #include "format/format_common.h"
@@ -633,6 +634,8 @@ public:
     }
 
     const std::string& expr_name() const override { return _expr_name; }
+
+    size_t path_bytes() const { return _child_indexes.capacity() * sizeof(size_t); }
 
     Status clone_node(VExprSPtr* cloned_expr) const override {
         DORIS_CHECK(cloned_expr != nullptr);
@@ -2040,6 +2043,41 @@ static size_t equality_block_header_bytes(const Block& block) {
     return bytes;
 }
 
+static size_t equality_key_expr_bytes(const VExpr& expr) {
+    // The binder creates a bounded tree of slots, casts and default-value wrappers.
+    // Each node owns its name independently of the corresponding delete block.
+    constexpr auto max_node =
+            std::max({sizeof(VSlotRef), sizeof(VLiteral), sizeof(EvolutionCast),
+                      sizeof(NestedStructFieldExpr), sizeof(AncestorNullDefaultExpr),
+                      sizeof(IcebergTimeMicrosExpr)});
+    size_t bytes = max_node + 2 * sizeof(void*) + expr.expr_name().capacity() +
+                   expr.children().capacity() * sizeof(VExprSPtr);
+    if (const auto* nested = dynamic_cast<const NestedStructFieldExpr*>(&expr)) {
+        bytes += nested->path_bytes();
+    } else if (dynamic_cast<const EvolutionCast*>(&expr)) {
+        // Cast::prepare allocates a function context and formats a scalar type
+        // description after binding. Allow for that name and its argument vector.
+        bytes += sizeof(FunctionContext) + 128;
+    }
+    for (const auto& child : expr.children()) {
+        bytes += equality_key_expr_bytes(*child);
+    }
+    return bytes;
+}
+
+size_t IcebergTableReader::_equality_predicate_bytes(const Block& block,
+                                                     const std::vector<VExprSPtr>& keys) {
+    // Include the expression context and shared ownership of the predicate and charge.
+    constexpr size_t owner_bytes = 128;
+    size_t bytes = sizeof(EqualityDeletePredicate) + sizeof(VExprContext) + owner_bytes +
+                   equality_block_header_bytes(block) + keys.size() * sizeof(int) +
+                   keys.capacity() * sizeof(VExprSPtr);
+    for (const auto& key : keys) {
+        bytes += equality_key_expr_bytes(*key);
+    }
+    return bytes;
+}
+
 Status IcebergTableReader::_append_equality_delete_predicate(
         const EqualityDeleteFilter& filter, const std::vector<EqualityDeleteKeyBinding>& bindings,
         const std::vector<format::ColumnDefinition>& projected_schema,
@@ -2047,6 +2085,8 @@ Status IcebergTableReader::_append_equality_delete_predicate(
     VExprSPtrs key_exprs;
     DataTypes comparison_types;
     std::vector<int> field_ids;
+    field_ids.reserve(bindings.size());
+    key_exprs.reserve(bindings.size());
     bool needs_conversion = false;
     for (const auto& binding : bindings) {
         const auto& key = binding.key;
@@ -2063,19 +2103,29 @@ Status IcebergTableReader::_append_equality_delete_predicate(
         RETURN_IF_ERROR(_convert_equality_delete_filter(filter, comparison_types, &converted));
     }
     const auto& compared = needs_conversion ? converted : filter;
-    std::shared_ptr<SplitPayloadCharge> header_charge;
+    auto make_predicate = [&] {
+        auto predicate = std::make_shared<EqualityDeletePredicate>(
+                compared.delete_block, std::move(field_ids), compared.hash_index);
+        predicate->set_children(std::move(key_exprs));
+        return predicate;
+    };
+    std::shared_ptr<EqualityDeletePredicate> delete_predicate;
     if (_delete_charge) {
-        const auto bytes = equality_block_header_bytes(compared.delete_block) +
-                           field_ids.capacity() * sizeof(int);
+        // VExpr owns the children in a base class. An external owner keeps the
+        // reservation until the entire predicate, including its base, has unwound.
+        struct OwnedPredicate {
+            std::shared_ptr<SplitPayloadCharge> charge;
+            std::shared_ptr<EqualityDeletePredicate> predicate;
+        };
+        auto owner = std::make_shared<OwnedPredicate>();
+        const auto bytes = _equality_predicate_bytes(compared.delete_block, key_exprs);
         RETURN_IF_ERROR(SplitPayloadCharge::reserve(cast_set<int64_t>(bytes),
-                                                    _delete_charge->tracker(), &header_charge,
+                                                    _delete_charge->tracker(), &owner->charge,
                                                     _delete_charge->footer_cache()));
-    }
-    auto delete_predicate = std::make_shared<EqualityDeletePredicate>(
-            compared.delete_block, std::move(field_ids), compared.hash_index,
-            std::move(header_charge));
-    for (auto& key_expr : key_exprs) {
-        delete_predicate->add_child(key_expr);
+        owner->predicate = make_predicate();
+        delete_predicate = std::shared_ptr<EqualityDeletePredicate>(owner, owner->predicate.get());
+    } else {
+        delete_predicate = make_predicate();
     }
     request->delete_conjuncts.push_back(VExprContext::create_shared(std::move(delete_predicate)));
     return Status::OK();

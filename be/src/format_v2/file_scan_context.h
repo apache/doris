@@ -55,7 +55,8 @@ public:
     // Only private, unpublished copies can transfer or discard part of their reservation.
     std::unique_ptr<SplitPayloadCharge> detach_keys(const TFileEncryptionInfo& info);
     static bool try_consume(const std::shared_ptr<MemTrackerLimiter>& tracker, int64_t bytes,
-                            const FooterCache& cache);
+                            const FooterCache& cache,
+                            format::parquet::AuthenticatedFooterCache* local = nullptr);
     int64_t bytes() const { return _bytes; }
     Status grow(int64_t bytes);
     void shrink_to(const TFileRangeDesc& range);

@@ -117,17 +117,19 @@ Status NativeParquetMetadata::charge_encrypted_footer(
                      tracker->type() != MemTrackerLimiter::Type::LOAD)) {
         return Status::OK();
     }
-    // A phase-two worker allocates the map on its own limiter. Include those nodes
-    // in the query reservation only when its allocator has not already counted them.
-    if (tracker == allocator_tracker && !info.column_keys.empty()) {
+    // Publish the previous split's buffered frees even for a footer without column keys.
+    if (tracker == allocator_tracker) {
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
     }
+    // A phase-two worker allocates the map on its own limiter. Include those nodes
+    // in the query reservation only when its allocator has not already counted them.
     _query_charge.bytes =
             estimated_cache_bytes() + retained_key_bytes(info, tracker != allocator_tracker);
     // Waiting until insertion to reclaim the previous file can reject a serial scan.
-    auto charge = [&] { return tracker->try_consume(_query_charge.bytes); };
-    if (!(cache ? cache->try_charge(charge)
-                : SplitPayloadCharge::try_consume(tracker, _query_charge.bytes, reclaim))) {
+    if (cache) {
+        cache->register_tracker(tracker);
+    }
+    if (!SplitPayloadCharge::try_consume(tracker, _query_charge.bytes, reclaim, cache)) {
         return Status::MemoryLimitExceeded("Cannot retain {} bytes of encrypted Parquet metadata",
                                            _query_charge.bytes);
     }

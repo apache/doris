@@ -91,10 +91,8 @@ void update_varbinary_hashes(const ColumnWithTypeAndName& entry, uint64_t* hashe
 
 EqualityDeletePredicate::EqualityDeletePredicate(
         Block delete_block, std::vector<int> field_ids,
-        std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index,
-        std::shared_ptr<SplitPayloadCharge> header_charge)
-        : _header_charge(std::move(header_charge)),
-          _delete_block(std::move(delete_block)),
+        std::shared_ptr<const EqualityDeleteHashIndex> delete_hash_index)
+        : _delete_block(std::move(delete_block)),
           _field_ids(std::move(field_ids)),
           _delete_hash_index(std::move(delete_hash_index)) {
     _node_type = TExprNodeType::PREDICATE;

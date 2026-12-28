@@ -27,12 +27,16 @@
 #include "common/status.h"
 #include "util/defer_op.h"
 
+namespace doris {
+class MemTrackerLimiter;
+}
+
 namespace doris::format::parquet {
 class NativeParquetMetadata;
 
 // One fixed scan-cache slot bounds both metadata and index overhead. A scan with many files
 // must not leave one unbounded outer-cache entry per authenticated footer.
-class AuthenticatedFooterCache {
+class AuthenticatedFooterCache : public std::enable_shared_from_this<AuthenticatedFooterCache> {
 public:
     static constexpr size_t MAX_BYTES = 64ULL << 20;
     static constexpr size_t MAX_ENTRIES = 8;
@@ -90,6 +94,8 @@ public:
         *result = pending->metadata;
         return Status::OK();
     }
+
+    void register_tracker(const std::shared_ptr<MemTrackerLimiter>& tracker);
 
     template <typename Charge>
     bool try_charge(Charge&& charge) {
@@ -167,6 +173,9 @@ private:
         return found->second->metadata;
     }
 
+    struct Registration;
+    std::once_flag _register_once;
+    std::shared_ptr<Registration> _registration;
     std::shared_mutex _reclamation;
     std::mutex _mutex;
     std::unordered_map<std::string, std::shared_ptr<Pending>> _loads;

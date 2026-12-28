@@ -10718,7 +10718,8 @@ TEST(IcebergEncryptionTest, OversizedRemoteDeleteListDoesNotPopulateScanCache) {
     const auto path = (directory.path() / "data.parquet").string();
     const auto pos = (directory.path() / "pos.parquet").string();
     const auto eq = (directory.path() / "eq.parquet").string();
-    write_single_int_parquet_file(path, "id", {1, 2, 3, 4, 5}, 0);
+    const std::string data_name(256, 'k');
+    write_single_int_parquet_file(path, data_name, {1, 2, 3, 4, 5}, 0);
     // The foreign position is in bounds and would remove ID 4 if the path were ignored.
     write_position_delete_parquet_file(pos, {path, path, path, "other.parquet"}, {0, 1, 4, 3});
     write_iceberg_equality_delete_parquet_file(eq, 0, 3);
@@ -10744,7 +10745,7 @@ TEST(IcebergEncryptionTest, OversizedRemoteDeleteListDoesNotPopulateScanCache) {
     io::FileCacheStatistics cache_stats;
     auto io_ctx = make_io_context(&io_stats, &cache_stats);
     const std::vector<ColumnDefinition> columns {
-            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+            make_table_column(0, data_name, std::make_shared<DataTypeInt32>())};
     ShardedKVCache cache(1);
     split.cache = &cache;
     iceberg::IcebergTableReader reader;
@@ -10770,7 +10771,15 @@ TEST(IcebergEncryptionTest, OversizedRemoteDeleteListDoesNotPopulateScanCache) {
     bool eof = false;
     ASSERT_TRUE(reader.create_next_reader(&eof).ok());
     ASSERT_FALSE(eof);
-    EXPECT_GE(tracker->consumption(), active + cast_set<int64_t>(header_bytes));
+    // The data slot owns the long name even though the matching delete field is short.
+    const auto short_slot =
+            VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt32>(), "id");
+    const auto short_bytes = iceberg::IcebergTableReader::_equality_predicate_bytes(
+            filter.delete_block, {short_slot});
+    EXPECT_GE(short_bytes, header_bytes + sizeof(VSlotRef) + sizeof(VExprSPtr));
+    EXPECT_GE(tracker->consumption(),
+              active + cast_set<int64_t>(short_bytes + data_name.size() -
+                                         short_slot->expr_name().capacity()));
     EXPECT_EQ(read_iceberg_ids(&reader, columns), (std::vector<int32_t> {1, 4, 5}));
     EXPECT_EQ(tracker->consumption(), bytes);
     ASSERT_TRUE(std::filesystem::remove(pos));
@@ -10965,16 +10974,19 @@ TEST(IcebergEncryptionTest, ConvertedEqualityDeletesDoNotShareDecryptedCacheEntr
                     SplitPayloadCharge::acquire(split.current_range, query, &split.payload_charge)
                             .ok());
             ASSERT_TRUE(reader.prepare_split(split).ok());
-            // Leave room for the copied predicate headers, but not the BIGINT indexes.
+            // Leave room for both bound predicates, but not the BIGINT indexes.
             // Omitting the converted-index charge would let this open succeed.
             ASSERT_EQ(reader._equality_delete_filters.size(), 2);
-            int64_t headers = 0;
+            const std::vector<VExprSPtr> keys {
+                    VSlotRef::create_shared(0, 0, -1, std::make_shared<DataTypeInt64>(), "id")};
+            int64_t predicates = 0;
             for (const auto& filter : reader._equality_delete_filters) {
                 ASSERT_EQ(filter.delete_block.columns(), 1);
-                headers += cast_set<int64_t>(sizeof(ColumnWithTypeAndName) + sizeof(int) +
-                                             filter.delete_block.get_by_position(0).name.size());
+                predicates +=
+                        cast_set<int64_t>(iceberg::IcebergTableReader::_equality_predicate_bytes(
+                                filter.delete_block, keys));
             }
-            query->set_limit(query->consumption() + headers);
+            query->set_limit(query->consumption() + predicates);
             bool eof = false;
             EXPECT_TRUE(reader.create_next_reader(&eof).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
             ASSERT_TRUE(reader.abort_split().ok());

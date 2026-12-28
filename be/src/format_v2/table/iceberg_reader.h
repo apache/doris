@@ -227,6 +227,7 @@ private:
         Status build_expr(const std::vector<format::ColumnDefinition>& projected_schema,
                           const format::FileScanRequest& request, VExprSPtr* result) const;
     };
+    static size_t _equality_predicate_bytes(const Block& block, const std::vector<VExprSPtr>& keys);
     Status _append_equality_delete_predicates(format::FileScanRequest* request);
     Status _append_equality_delete_predicate(
             const EqualityDeleteFilter& filter,

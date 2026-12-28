@@ -1454,6 +1454,40 @@ TEST(ParquetEncryptionTest, IdleColumnKeyMapReturnsBufferedCreditsBeforeRetry) {
     ASSERT_NO_FATAL_FAILURE(verify_idle_column_key_refund(4096));
 }
 
+TEST(ParquetEncryptionTest, NextSplitSeesDeferredColumnRefundAcrossScannerTasks) {
+    constexpr int64_t limit = 512 * 1024;
+    for (bool footer : {false, true}) {
+        auto query =
+                MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "split-refund");
+        query->set_limit(limit);
+        {
+            SCOPED_ATTACH_TASK(query);
+            thread_context()->thread_mem_tracker_mgr->consume(limit);
+        }
+        ASSERT_EQ(query->consumption(), limit);
+        {
+            SCOPED_ATTACH_TASK(query);
+            AuthenticatedFooterCache cache;
+            const auto info = parameters();
+            ASSERT_TRUE(info.column_keys.empty());
+            auto admit = [&] {
+                if (footer) {
+                    NativeParquetMetadata metadata(tparquet::FileMetaData {}, 1024, nullptr);
+                    return metadata.charge_encrypted_footer(info, &cache, query);
+                }
+                std::shared_ptr<SplitPayloadCharge> charge;
+                return SplitPayloadCharge::reserve(limit, query, &charge);
+            };
+            EXPECT_TRUE(admit().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+            // A private delete column freed at EOF can stay in the scanner's
+            // thread-local delta until the scheduler detaches the second task.
+            thread_context()->thread_mem_tracker_mgr->consume(-limit);
+            EXPECT_TRUE(admit().ok()) << "footer=" << footer;
+            EXPECT_EQ(query->consumption(), 0);
+        }
+    }
+}
+
 TEST(ParquetEncryptionTest, ColdOpenReclaimsIdleFootersButRespectsPinnedReaders) {
     auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "cold-open");
     std::shared_ptr<SplitPayloadCharge> charge;
@@ -1548,6 +1582,47 @@ TEST(ParquetEncryptionTest, RangeAdmissionReclaimsIdleFootersBeforeOpeningTheNex
     EXPECT_TRUE(source->footer_cache().expired());
     source.reset();
     EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, SharedLimitReclaimsOnlyIdleFootersOfSiblingScans) {
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "shared-limit");
+    auto unrelated =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "shared-limit");
+    ShardedKVCache first(1);
+    ShardedKVCache second(1);
+    ShardedKVCache foreign(1);
+    const auto cache = scan_footer_cache(&first);
+    const auto sibling = scan_footer_cache(&second);
+    const auto other = scan_footer_cache(&foreign);
+    const auto info = parameters();
+    auto publish = [&](const auto& target, const auto& tracker) {
+        auto footer = std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 64 * 1024);
+        EXPECT_TRUE(footer->charge_encrypted_footer(info, target.get(), tracker).ok());
+        target->put("file", footer, footer->estimated_cache_bytes());
+        return footer;
+    };
+    publish(other, unrelated);
+    auto pinned = publish(cache, query);
+    const auto limit = query->consumption();
+    query->set_limit(limit);
+    EXPECT_EQ(sibling->get("file"), nullptr);
+    std::shared_ptr<SplitPayloadCharge> charge;
+    EXPECT_TRUE(SplitPayloadCharge::reserve(limit, query, &charge, sibling)
+                        .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(cache->get("file"), pinned);
+    pinned.reset();
+    ASSERT_TRUE(SplitPayloadCharge::reserve(limit, query, &charge, sibling).ok());
+    EXPECT_EQ(cache->get("file"), nullptr);
+    charge.reset();
+    publish(cache, query);
+    publish(sibling, query);
+    EXPECT_EQ(cache->get("file"), nullptr);
+    // A fetch can outlive its own scan cache and still need the sibling's idle bytes.
+    ASSERT_TRUE(SplitPayloadCharge::reserve(limit, query, &charge).ok());
+    EXPECT_EQ(sibling->get("file"), nullptr);
+    EXPECT_NE(other->get("file"), nullptr);
+    charge.reset();
+    EXPECT_EQ(query->consumption(), 0);
 }
 
 TEST(ParquetEncryptionTest, AdmissionWaitsForOrdinaryFooterReplacement) {
