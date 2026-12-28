@@ -96,6 +96,7 @@ public:
     void register_tracker(const std::shared_ptr<MemTrackerLimiter>& tracker) {
         std::call_once(_register_once, [&] {
             if (auto self = weak_from_this().lock()) {
+                _owner = tracker;
                 tracker->register_cache(self);
             }
         });
@@ -106,28 +107,11 @@ public:
         if (charge()) {
             return true;
         }
-        release_idle();
+        _evict_idle();
         return charge();
     }
 
-    void release_idle() override {
-        // Another miss may already have detached the idle entries. Wait for their
-        // destructors to return the bytes, then retry even if this caller found none.
-        std::unique_lock reclaim(_reclamation);
-        {
-            std::list<Entry> idle;
-            std::lock_guard lock(_mutex);
-            for (auto it = _lru.begin(); it != _lru.end();) {
-                if (it->metadata.use_count() == 1) {
-                    _bytes -= it->bytes;
-                    _entries.erase(it->identity);
-                    idle.splice(idle.end(), _lru, it++);
-                } else {
-                    ++it;
-                }
-            }
-        }
-    }
+    void release_idle() override;
 
     std::shared_ptr<const NativeParquetMetadata> put(
             const std::string& identity, std::shared_ptr<const NativeParquetMetadata> metadata,
@@ -167,6 +151,25 @@ public:
     }
 
 private:
+    void _evict_idle() {
+        // Another miss may already have detached the idle entries. Wait for their
+        // destructors to return the bytes, then retry even if this caller found none.
+        std::unique_lock reclaim(_reclamation);
+        {
+            std::list<Entry> idle;
+            std::lock_guard lock(_mutex);
+            for (auto it = _lru.begin(); it != _lru.end();) {
+                if (it->metadata.use_count() == 1) {
+                    _bytes -= it->bytes;
+                    _entries.erase(it->identity);
+                    idle.splice(idle.end(), _lru, it++);
+                } else {
+                    ++it;
+                }
+            }
+        }
+    }
+
     struct Pending {
         std::mutex mutex;
         Metadata metadata;
@@ -182,6 +185,7 @@ private:
     }
 
     std::once_flag _register_once;
+    std::weak_ptr<MemTrackerLimiter> _owner;
     std::shared_mutex _reclamation;
     std::mutex _mutex;
     std::unordered_map<std::string, std::shared_ptr<Pending>> _loads;

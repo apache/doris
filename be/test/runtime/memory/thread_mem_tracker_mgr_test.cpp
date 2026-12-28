@@ -20,12 +20,16 @@
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
 
+#include <utility>
+
 #include "gtest/gtest_pred_impl.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
 #include "runtime/workload_group/workload_group_manager.h"
 #include "runtime/workload_management/resource_context.h"
+#include "util/defer_op.h"
+#include "util/mem_info.h"
 
 namespace doris {
 
@@ -541,6 +545,80 @@ TEST_F(ThreadMemTrackerMgrTest, ReserveMemoryFailed) {
         EXPECT_EQ(wg->wg_refresh_interval_memory_growth(), 0);
         EXPECT_EQ(doris::GlobalMemoryArbitrator::process_reserved_memory(), 0);
     }
+}
+
+namespace {
+struct TestScanCache final : MemTrackerLimiter::Reclaimable {
+    explicit TestScanCache(MemTrackerLimiter& owner) : tracker(owner) {}
+    void release_idle() override {
+        reserved_at_release = tracker.reserved_consumption();
+        if (!pinned) {
+            tracker.release(std::exchange(idle, 0));
+        }
+    }
+    MemTrackerLimiter& tracker;
+    bool pinned = true;
+    int64_t idle = 40LL << 20;
+    int64_t reserved_at_release = -1;
+};
+
+void verify_external_pressure(WorkloadGroupMgr& groups, bool group_pressure) {
+    constexpr int64_t mib = 1 << 20;
+    const auto original_limit = MemInfo::mem_limit();
+    const auto original_soft_limit = MemInfo::soft_mem_limit();
+    Defer restore {[&] {
+        MemInfo::set_mem_limit_for_test(original_limit);
+        MemInfo::set_soft_mem_limit_for_test(original_soft_limit);
+    }};
+    MemInfo::set_mem_limit_for_test(100 * mib);
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "scan", 100 * mib);
+    auto cache = std::make_shared<TestScanCache>(*tracker);
+    tracker->register_cache(cache);
+    tracker->consume(43 * mib + cache->idle);
+    WorkloadGroupInfo info {.id = group_pressure ? 1UL : 2UL,
+                            .memory_limit = 100 * mib,
+                            .memory_high_watermark = group_pressure ? 85 : 100};
+    auto wg = groups.get_or_create_workload_group(info);
+    auto resource = ResourceContext::create_shared();
+    resource->memory_context()->set_mem_tracker(tracker);
+    resource->set_workload_group(wg);
+    ASSERT_TRUE(wg->add_resource_ctx({}, resource).ok());
+    ASSERT_EQ(wg->refresh_memory_usage(), 83 * mib);
+    ThreadContext context;
+    context.attach_task(resource);
+    auto& manager = *context.thread_mem_tracker_mgr;
+    using Check = ThreadMemTrackerMgr::TryReserveChecker;
+    if (group_pressure) {
+        auto pinned = manager.try_reserve(4 * mib, Check::CHECK_TASK_AND_WORKLOAD_GROUP);
+        EXPECT_TRUE(pinned.is<ErrorCode::WORKLOAD_GROUP_MEMORY_EXCEEDED>());
+        EXPECT_EQ(wg->refresh_memory_usage(), 83 * mib);
+    } else {
+        MemInfo::set_soft_mem_limit_for_test(1);
+    }
+    cache->pinned = false;
+    cache->reserved_at_release = -1;
+    auto status = manager.try_reserve(
+            4 * mib, group_pressure ? Check::CHECK_TASK_AND_WORKLOAD_GROUP
+                                    : Check::CHECK_TASK_AND_WORKLOAD_GROUP_AND_PROCESS);
+    EXPECT_EQ(status.code(), group_pressure ? ErrorCode::WORKLOAD_GROUP_MEMORY_EXCEEDED
+                                            : ErrorCode::PROCESS_MEMORY_EXCEEDED);
+    EXPECT_EQ(cache->reserved_at_release, 0);
+    EXPECT_EQ(wg->wg_refresh_interval_memory_growth(), 0);
+    EXPECT_EQ(GlobalMemoryArbitrator::process_reserved_memory(), 0);
+    // Only the next refresh can safely publish the lower group usage.
+    EXPECT_EQ(wg->refresh_memory_usage(), 43 * mib);
+    EXPECT_TRUE(manager.try_reserve(4 * mib, Check::CHECK_TASK_AND_WORKLOAD_GROUP).ok());
+    manager.shrink_reserved();
+    context.detach_task();
+    tracker->release(tracker->consumption());
+}
+
+} // namespace
+
+TEST_F(ThreadMemTrackerMgrTest, ExternalPressureReclaimsIdleBytesAfterRollback) {
+    ASSERT_NO_FATAL_FAILURE(verify_external_pressure(*_wg_manager, true));
+    ASSERT_NO_FATAL_FAILURE(verify_external_pressure(*_wg_manager, false));
 }
 
 TEST_F(ThreadMemTrackerMgrTest, NestedLimiterSwitchMovesConsumerStackWithoutCopying) {

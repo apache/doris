@@ -73,6 +73,15 @@ int64_t retained_range_bytes(const TFileRangeDesc& range) {
 }
 } // namespace
 
+void format::parquet::AuthenticatedFooterCache::release_idle() {
+    // A sink or a fetch worker may be charging the query from a different
+    // allocator context. Return the scan's map-node credits to their owner.
+    if (auto owner = _owner.lock()) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        _evict_idle();
+    }
+}
+
 std::shared_ptr<format::parquet::AuthenticatedFooterCache> scan_footer_cache(
         ShardedKVCache* cache) {
     using format::parquet::AuthenticatedFooterCache;
@@ -140,7 +149,7 @@ Status SplitPayloadCharge::reserve(int64_t bytes, const std::shared_ptr<MemTrack
 bool SplitPayloadCharge::try_consume(const std::shared_ptr<MemTrackerLimiter>& tracker,
                                      int64_t bytes, const FooterCache& cache,
                                      format::parquet::AuthenticatedFooterCache* local) {
-    if (tracker->try_consume(bytes)) {
+    if (tracker->try_consume_without_reclaim(bytes)) {
         return true;
     }
     // A TopN RPC worker can release the last scan-cache handle. Free allocator-backed
@@ -150,7 +159,7 @@ bool SplitPayloadCharge::try_consume(const std::shared_ptr<MemTrackerLimiter>& t
     // Publish them even if the scan cache is gone. Active batch reservations stay intact.
     thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
     auto active = cache.lock();
-    auto retry = [&] { return tracker->try_consume(bytes); };
+    auto retry = [&] { return tracker->try_consume_without_reclaim(bytes); };
     if (!local) {
         local = active.get();
     }
@@ -158,7 +167,7 @@ bool SplitPayloadCharge::try_consume(const std::shared_ptr<MemTrackerLimiter>& t
         return true;
     }
     // A TopN mapping can lose its own scan cache while sibling scans still retain idle bytes.
-    return tracker->try_consume_after_reclaim(bytes);
+    return tracker->try_consume(bytes);
 }
 
 Status SplitPayloadCharge::grow(int64_t bytes) {

@@ -570,9 +570,22 @@ private:
                 --rust_active_writers;
             }
         });
-        if (_budget >= MemInfo::soft_mem_limit() - GlobalMemoryArbitrator::process_memory_usage() ||
-            GlobalMemoryArbitrator::sys_mem_available() - _budget <
-                    MemInfo::sys_mem_available_warning_water_mark()) {
+        // Keep all existing credits during the retry. An idle scan can yield
+        // query memory, but only fresh group or process readings can grant admission.
+        auto still_over_limit = [&](auto&& exceeded) {
+            if (!exceeded()) {
+                return false;
+            }
+            _tracker->release_idle_caches();
+            return exceeded();
+        };
+        auto under_process_pressure = [&] {
+            return _budget >= MemInfo::soft_mem_limit() -
+                                      GlobalMemoryArbitrator::process_memory_usage() ||
+                   GlobalMemoryArbitrator::sys_mem_available() - _budget <
+                           MemInfo::sys_mem_available_warning_water_mark();
+        };
+        if (still_over_limit(under_process_pressure)) {
             return Status::Error<ErrorCode::PROCESS_MEMORY_EXCEEDED>(
                     "Insufficient process memory for Paimon Rust fixed budget");
         }
@@ -589,11 +602,14 @@ private:
         if (group) {
             // Include this fixed credit in the group snapshot. Refreshing may
             // visit other queries, so keep it outside the writer admission lock.
-            group->refresh_memory_usage();
-            bool low = false;
-            bool high = false;
-            group->check_mem_used(&low, &high);
-            if (high) {
+            auto above_watermark = [&] {
+                group->refresh_memory_usage();
+                bool low = false;
+                bool high = false;
+                group->check_mem_used(&low, &high);
+                return high;
+            };
+            if (still_over_limit(above_watermark)) {
                 return Status::Error<ErrorCode::WORKLOAD_GROUP_MEMORY_EXCEEDED>(
                         "Insufficient workload group memory for Paimon Rust fixed budget");
             }

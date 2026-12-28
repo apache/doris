@@ -47,7 +47,9 @@
 
 #include "common/config.h"
 #include "core/block/block.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/partitioner/external/paimon_fixed_bucket_partition_function.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -73,10 +75,13 @@
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "storage/index/zone_map/zonemap_eval_context.h"
+#include "storage/segment/condition_cache.h"
+#include "testutil/mock/mock_slot_ref.h"
 #include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/coding.h"
 #include "util/defer_op.h"
+#include "util/mem_info.h"
 #include "util/thrift_util.h"
 
 namespace doris::format::parquet {
@@ -1443,7 +1448,7 @@ void verify_idle_column_key_refund(int64_t reserved) {
     }
     DEFER_RELEASE_RESERVED();
     query->set_limit(limit + reserved);
-    ASSERT_TRUE(cache->try_charge([&] { return query->try_consume(limit); }));
+    ASSERT_TRUE(cache->try_charge([&] { return query->try_consume_without_reclaim(limit); }));
     query->release(limit);
     EXPECT_EQ(manager->reserved_mem(), reserved);
     EXPECT_EQ(query->consumption(), reserved);
@@ -1595,6 +1600,78 @@ TEST(ParquetEncryptionTest, PageAllocationReclaimsOnlyIdleFootersAfterOpen) {
     scan_footer_cache(&scan.cache)->release_idle();
     thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
     EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, SystemPressureReleasesIdleFootersWithoutGrantingMemory) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "system");
+    SCOPED_ATTACH_TASK(tracker);
+    CheckedFooterScan scan;
+    ParquetFileContext first;
+    ASSERT_TRUE(scan.open(first, "storage").ok());
+    std::weak_ptr<const NativeParquetMetadata> idle = first.shared_file_context->metadata_owner;
+    ASSERT_TRUE(first.close().ok());
+    ASSERT_FALSE(idle.expired());
+    auto& manager = *thread_context()->thread_mem_tracker_mgr;
+    const auto original_limit = MemInfo::mem_limit();
+    const auto wait = manager.wait_gc();
+    Defer restore {[&] {
+        MemInfo::set_mem_limit_for_test(original_limit);
+        if (wait) {
+            manager.enable_wait_gc();
+        }
+    }};
+    manager.disable_wait_gc();
+    MemInfo::set_mem_limit_for_test(1);
+    DorisVector<uint8_t> page;
+    const auto status = CheckedFooterScan::allocate_page(&page, 4096);
+    EXPECT_TRUE(status.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << status;
+    EXPECT_TRUE(idle.expired());
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+Status route_load_key(const std::shared_ptr<MemTrackerLimiter>& tracker,
+                      std::vector<uint32_t>* channels) {
+    auto key = ColumnInt32::create();
+    key->insert_value(1);
+    Block input;
+    input.insert({std::move(key), std::make_shared<DataTypeInt32>(), "id"});
+    PaimonFixedBucketPartitionFunction router(8, 4, {}, {0});
+    RETURN_IF_ERROR(router._init_router(MockSlotRef::create_mock_contexts(input.get_data_types())));
+    RuntimeState state;
+    state.set_query_mem_tracker(tracker);
+    return router.get_partitions(&state, &input, 8, *channels);
+}
+
+TEST(ParquetEncryptionTest, DirectLoadChargeReclaimsIdleFootersButOptionalHintsDoNot) {
+    auto load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "source-and-sink");
+    auto worker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "sink-worker");
+    SCOPED_ATTACH_TASK(worker);
+    bool released_on_load = false;
+    ShardedKVCache scan(1);
+    auto cache = scan_footer_cache(&scan);
+    auto metadata = std::shared_ptr<NativeParquetMetadata>(
+            new NativeParquetMetadata(tparquet::FileMetaData {}, 4096),
+            [&](NativeParquetMetadata* footer) {
+                released_on_load =
+                        thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr() ==
+                        load;
+                delete footer;
+            });
+    ASSERT_TRUE(metadata->charge_encrypted_footer(parameters(), cache.get(), load).ok());
+    cache->put("source", metadata, metadata->estimated_cache_bytes());
+    const auto limit = load->consumption();
+    load->set_limit(limit);
+    std::vector<uint32_t> channels;
+    EXPECT_TRUE(route_load_key(load, &channels).is<ErrorCode::QUERY_MEMORY_EXCEEDED>());
+    metadata.reset();
+    // The optional filter should fall back, whereas a sink budget is mandatory.
+    EXPECT_EQ(FineFilter::create(0, 1, load), nullptr);
+    EXPECT_NE(cache->get("source"), nullptr);
+    ASSERT_TRUE(route_load_key(load, &channels).ok());
+    EXPECT_EQ(channels, (std::vector<uint32_t> {5}));
+    EXPECT_TRUE(released_on_load);
+    EXPECT_EQ(thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr(), worker);
+    EXPECT_EQ(load->consumption(), 0);
 }
 
 TEST(ParquetEncryptionTest, ColdFooterAdmissionReclaimsOnlyIdleOwners) {

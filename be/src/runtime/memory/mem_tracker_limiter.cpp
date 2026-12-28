@@ -45,11 +45,14 @@ std::atomic<long> mem_tracker_limiter_group_counter(0);
 
 void MemTrackerLimiter::register_cache(const std::shared_ptr<Reclaimable>& cache) {
     std::lock_guard lock(_caches_mutex);
-    std::erase_if(_caches, [](const auto& weak) { return weak.expired(); });
-    _caches.emplace_back(cache);
+    // Publish an immutable snapshot so pressure handling never needs to allocate a list.
+    auto next = _caches ? std::make_shared<CacheList>(*_caches) : std::make_shared<CacheList>();
+    std::erase_if(*next, [](const auto& weak) { return weak.expired(); });
+    next->emplace_back(cache);
+    _caches = std::move(next);
 }
 
-bool MemTrackerLimiter::_try_reclaim(int64_t bytes, bool charge) {
+bool MemTrackerLimiter::_try_reclaim(int64_t bytes, ReclaimMode mode) {
     // Releasing a cached object can itself allocate. Do not re-enter its eviction
     // lock, and never run a destructor while holding the registry mutex.
     static thread_local bool reclaiming = false;
@@ -58,10 +61,10 @@ bool MemTrackerLimiter::_try_reclaim(int64_t bytes, bool charge) {
     }
     reclaiming = true;
     Defer reset {[&] { reclaiming = false; }};
-    std::vector<std::weak_ptr<Reclaimable>> caches;
+    std::shared_ptr<const CacheList> caches;
     {
         std::lock_guard lock(_caches_mutex);
-        if (_caches.empty()) {
+        if (!_caches) {
             return false;
         }
         caches = _caches;
@@ -69,13 +72,17 @@ bool MemTrackerLimiter::_try_reclaim(int64_t bytes, bool charge) {
     // Two scanners can race for the first refund. A consuming caller must win
     // the atomic charge before it stops, or continue to the next idle cache.
     auto retry = [&] {
-        if (charge) {
-            return try_consume(bytes);
+        // Group and process pressure can exist with ample room under the query cap.
+        if (mode == ReclaimMode::RELEASE_ALL) {
+            return false;
+        }
+        if (mode == ReclaimMode::CHARGE) {
+            return try_consume_without_reclaim(bytes);
         }
         const auto cap = limit();
         return cap < 0 || consumption() <= cap - bytes;
     };
-    for (const auto& weak : caches) {
+    for (const auto& weak : *caches) {
         if (retry()) {
             return true;
         }
