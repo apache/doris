@@ -841,6 +841,7 @@ public class SessionVariable implements Serializable, Writable {
 
     public static final String FORCE_JNI_SCANNER = "force_jni_scanner";
 
+    public static final String ENABLE_PAIMON_WRITE_CHAR_PADDING = "enable_paimon_write_char_padding";
     public static final String ENABLE_PAIMON_RUST_READER = "enable_paimon_rust_reader";
 
     public static final String ENABLE_COUNT_PUSH_DOWN_FOR_EXTERNAL_TABLE = "enable_count_push_down_for_external_table";
@@ -3293,6 +3294,12 @@ public class SessionVariable implements Serializable, Writable {
             fuzzy = true,
             description = {"强制使用 jni 方式读取外表", "Force the use of jni mode to read external table"})
     private boolean forceJniScanner = false;
+
+    @VariableMgr.VarAttr(name = ENABLE_PAIMON_WRITE_CHAR_PADDING, needForward = true,
+            description = {"写入 Paimon 时是否将 CHAR(n) 值用空格补齐到 n 个字符。旧表使用未补齐的键时可关闭。",
+                    "Pad Paimon CHAR(n) writes to n characters with spaces as Spark and Flink do. "
+                            + "Disable for tables with unpadded keys written by older Doris versions."})
+    public boolean enablePaimonWriteCharPadding = true;
 
     @VariableMgr.VarAttr(name = ENABLE_PAIMON_RUST_READER,
             fuzzy = true,

@@ -62,6 +62,7 @@ import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 
 /**
  * JNI entry point for Paimon write operations.
@@ -177,8 +178,10 @@ public class PaimonJniWriter {
                     this.bucketMode = table.bucketMode();
 
                     CoreOptions coreOptions = CoreOptions.fromMap(table.options());
-                    this.writeSchema = PaimonWriteSchema.create(
-                            table.rowType(), columnNames, changelogWrite);
+                    this.writeSchema = PaimonWriteSchema.create(table.rowType(), columnNames, changelogWrite,
+                            PaimonWriteSchema.charPadding(table.options()), coreOptions.rowkindField().orElse(null),
+                            table.primaryKeys(), table.partitionKeys(), PaimonWriteSchema.orcFiles(table.options()),
+                            overwrite);
                     this.arrowAdapter = new PaimonArrowBatchAdapter(
                             writeSchema.inputType(), ZoneId.of(timeZone), allocator);
                     validateWriteColumnsForMergeEngine(
@@ -439,8 +442,10 @@ public class PaimonJniWriter {
     private void openKeyDynamicBucketAssigner(FileStoreTable table) throws Exception {
         globalIndexAssigner = new GlobalIndexAssigner(table);
         globalIndexAssigner.open(1, 0, this::writeAssignedRow);
+        // ORC strips trailing spaces on read. The global index must use the keys the writer stores.
+        UnaryOperator<InternalRow> bootstrapKeyPadder = writeSchema.bootstrapKeyPadder(table.schema());
         new IndexBootstrap(table).bootstrap(
-                1, 0, this::bootstrapGlobalIndexKey);
+                1, 0, row -> bootstrapGlobalIndexKey(bootstrapKeyPadder.apply(row)));
         globalIndexAssigner.finishBootstrap();
     }
 
