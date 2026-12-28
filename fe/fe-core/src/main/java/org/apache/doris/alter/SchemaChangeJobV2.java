@@ -461,8 +461,11 @@ public class SchemaChangeJobV2 extends AlterJobV2 implements GsonPostProcessable
                     indexSchemaVersionAndHashMap.get(shadowIdxId).schemaHash,
                     indexShortKeyMap.get(shadowIdxId), TStorageType.COLUMN,
                     tbl.getKeysTypeByIndexId(indexIdMap.get(shadowIdxId)), originalIndexMeta.getDefineStmt(),
-                    indexChange ? indexes : originalIndexMeta.getIndexes(), null);
+                    originalIndexMeta.getIndexes(), null);
             MaterializedIndexMeta shadowIndexMeta = tbl.getIndexMetaByIndexId(shadowIdxId);
+            if (indexChange) {
+                shadowIndexMeta.setIndexes(indexes);
+            }
             shadowIndexMeta.setWhereClause(originalIndexMeta.getWhereClause());
         }
 

@@ -33,6 +33,7 @@ import org.apache.doris.thrift.TStorageType;
 import com.google.common.base.Preconditions;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import com.google.common.collect.Sets;
 import com.google.gson.annotations.SerializedName;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
@@ -42,6 +43,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.stream.Collectors;
 
 public class MaterializedIndexMeta implements GsonPostProcessable {
@@ -149,8 +151,12 @@ public class MaterializedIndexMeta implements GsonPostProcessable {
         return indexes != null ? indexes : Lists.newArrayList();
     }
 
+    /** Sets those of the table's indexes whose columns this schema has. A rollup may not have all columns. */
     public void setIndexes(List<Index> newIndexes) {
-        this.indexes = newIndexes;
+        Set<String> columnNames = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        schema.forEach(column -> columnNames.add(column.getNonShadowName()));
+        this.indexes = newIndexes == null ? Lists.newArrayList() : newIndexes.stream()
+                .filter(index -> columnNames.containsAll(index.getColumns())).collect(Collectors.toList());
     }
 
     public String getDbName() {
