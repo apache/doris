@@ -32,6 +32,7 @@ import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.types.DataField;
+import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.VectorType;
 import org.apache.paimon.utils.JsonSerdeUtil;
@@ -64,6 +65,100 @@ public class PaimonRustWriteSupportTest {
 
     private static Optional<String> reason(FileStoreTable table) {
         return PaimonRustWriteSupport.unsupportedReason(table, table.schema().fieldNames(), Map.of());
+    }
+
+    @Test
+    public void testRowAndAvroRoutes() {
+        List<DataField> fields = List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull()),
+                DataTypes.FIELD(1, "v", DataTypes.ARRAY(DataTypes.DECIMAL(18, 2))));
+        for (String format : List.of("avro", "row")) {
+            Assertions.assertEquals(Optional.empty(), reason(writeTable(fields, List.of(), List.of(),
+                    Map.of("file.format", format, "bucket", "-1"))));
+            FileStoreTable pk = writeTable(fields, List.of(), List.of("id"),
+                    Map.of("file.format", format, "bucket", "1", "write-only", "true"));
+            Assertions.assertEquals(Optional.empty(), reason(pk));
+            pk.options().put("write-only", "false");
+            Assertions.assertEquals(Optional.of("automatic_compaction"), reason(pk));
+            pk.options().put("write-only", "true");
+            pk.options().put("changelog-producer", "input");
+            Assertions.assertEquals(Optional.empty(), reason(pk));
+            pk.options().put("changelog-file.format", "orc");
+            pk.options().put("changelog-file.compression", "none");
+            Assertions.assertEquals(Optional.of("column_type:ARRAY"), reason(pk));
+        }
+    }
+
+    @Test
+    public void testAvroAndOrcCompression() {
+        FileStoreTable table = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                List.of(), List.of("id"), Map.of("bucket", "1", "write-only", "true"));
+        Map<String, String> options = table.options();
+        options.put("file.format", "avro");
+        for (String codec : List.of("zstd", "zstandard", "snappy", "deflate", "null")) {
+            options.put("file.compression", codec);
+            Assertions.assertEquals(Optional.empty(), reason(table), codec);
+        }
+        for (String codec : List.of("bzip2", "xz", "none", "uncompressed")) {
+            options.put("file.compression", codec);
+            Assertions.assertEquals(Optional.of("file_format"), reason(table), codec);
+        }
+        options.put("avro.codec", "snappy");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("avro.row-name-mapping", "v:nested");
+        Assertions.assertEquals(Optional.of("table_option:avro.row-name-mapping"), reason(table));
+        options.remove("avro.row-name-mapping");
+        options.put("file.format", "parquet");
+        options.put("changelog-producer", "input");
+        options.put("changelog-file.format", "avro");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("avro.codec", "bzip2");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"), reason(table));
+        options.remove("avro.codec");
+        options.put("changelog-file.compression", "deflate");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("changelog-file.format", "orc");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"), reason(table));
+        options.put("changelog-file.compression", "none");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("orc.compress", "ZLIB");
+        Assertions.assertEquals(Optional.of("table_option:changelog-producer"), reason(table));
+    }
+
+    @Test
+    public void testFormatSpecificFallbacks() {
+        for (String format : List.of("avro", "row")) {
+            for (DataType type : List.of(DataTypes.VARIANT(), DataTypes.VECTOR(2, DataTypes.FLOAT()),
+                    DataTypes.TIMESTAMP(9), DataTypes.ARRAY(DataTypes.CHAR(3)))) {
+                FileStoreTable table = table("file:/warehouse/events", DataTypes.FIELD(0, "v", type));
+                table.options().put("file.format", format);
+                Assertions.assertTrue(reason(table).isPresent(), format + " " + type);
+            }
+        }
+        FileStoreTable pending = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                List.of(), List.of("id"), Map.of("bucket", "-2", "file.format", "avro", "avro.codec", "snappy"));
+        Assertions.assertEquals(Optional.of("file_format"), reason(pending));
+    }
+
+    @Test
+    public void testInactiveCompactionSettings() {
+        FileStoreTable table = writeTable(List.of(DataTypes.FIELD(0, "id", DataTypes.INT().notNull())),
+                List.of(), List.of("id"), Map.of("bucket", "1", "commit.force-compact", "false"));
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        Map<String, String> options = table.options();
+        options.put("write-only", "true");
+        options.put("compaction.min.file-num", "2");
+        options.put("num-sorted-run.compaction-trigger", "4");
+        options.put("file.format.per.level", "1:orc");
+        options.put("file.compression.per.level.2", "zstd");
+        Assertions.assertEquals(Optional.empty(), reason(table));
+        options.put("commit.force-compact", "true");
+        Assertions.assertEquals(Optional.of("table_option:commit.force-compact"), reason(table));
+        options.remove("commit.force-compact");
+        options.put("file.compression.per.level.0", "snappy");
+        Assertions.assertEquals(Optional.of("table_option:file.compression.per.level"), reason(table));
+        options.remove("file.compression.per.level.0");
+        options.put("write-only", "false");
+        Assertions.assertEquals(Optional.of("table_option:file.format.per.level"), reason(table));
     }
 
     @Test

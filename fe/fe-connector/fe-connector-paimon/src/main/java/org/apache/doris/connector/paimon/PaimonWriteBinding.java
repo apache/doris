@@ -298,11 +298,13 @@ final class PaimonWriteBinding {
         Map<String, String> options = new HashMap<>(backendTable.schema().options());
         if (rust) {
             options.put("write.parquet-buffer-size", "8 mb");
+            CoreOptions core = CoreOptions.fromMap(options);
+            applyRustOrcCompression(options, core);
             if (!backendTable.primaryKeys().isEmpty()) {
                 // The SDK's default 256 MiB key-value buffer cannot reach its flush
                 // threshold under the default 64 MiB writer budget. Retain smaller
                 // table settings and flush larger buffers before exhausting that budget.
-                long writeBufferSize = Math.min(CoreOptions.fromMap(options).writeBufferSize(), 8L * 1024 * 1024);
+                long writeBufferSize = Math.min(core.writeBufferSize(), 8L * 1024 * 1024);
                 options.put(CoreOptions.WRITE_BUFFER_SIZE.key(), writeBufferSize + " b");
             }
         } else {
@@ -322,6 +324,25 @@ final class PaimonWriteBinding {
                     backendTable.catalogEnvironment().supportsVersionManagement());
         }
         return descriptor;
+    }
+
+    private static void applyRustOrcCompression(Map<String, String> options, CoreOptions core) {
+        // Rust ignores orc.compress. Set the generic codec only for ORC and preserve
+        // the original default for a changelog written in a different format.
+        if (!"none".equalsIgnoreCase(options.get("orc.compress")) || options.containsKey("file.compression")) {
+            return;
+        }
+        boolean orc = "orc".equals(core.formatType());
+        if (orc) {
+            options.put("file.compression", "none");
+        }
+        if ("input".equals(options.get("changelog-producer")) && core.changelogFileFormat() != null) {
+            if ("orc".equals(core.changelogFileFormat())) {
+                options.putIfAbsent("changelog-file.compression", "none");
+            } else if (orc) {
+                options.putIfAbsent("changelog-file.compression", core.fileCompression());
+            }
+        }
     }
 
     private Map<String, String> javaWriterOptions(Map<String, String> options) {

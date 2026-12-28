@@ -456,6 +456,31 @@ public class PaimonBackendBoundTableTest {
     }
 
     @Test
+    public void rustOrcOverridePreservesIndependentChangelogCodec(@TempDir Path warehouse) {
+        for (String format : List.of("orc", "parquet")) {
+            for (String log : List.of("orc", "avro")) {
+                Map<String, String> options = Map.of("bucket", "1", "write-only", "true", "file.format", format,
+                        "orc.compress", "NONE", "changelog-producer", "input", "changelog-file.format", log);
+                FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(),
+                        new org.apache.paimon.fs.Path(warehouse.toUri()), new TableSchema(0,
+                                List.of(new DataField(0, "id", DataTypes.INT().notNull())),
+                                0, List.of(), List.of("id"), options, null));
+                PaimonWriteBinding binding = PaimonWriteBinding.create(dataHandle(), table, Map.of(),
+                        writeHandle(false, Map.of(), Set.of()), false);
+                Assertions.assertTrue(PaimonRustWriteSupport.isSupported(table, List.of("id"), Map.of()));
+                TableSchema rust = org.apache.paimon.utils.JsonSerdeUtil.fromJson(
+                        binding.getTableDescriptor(Map.of(), true).getSchemaJson(), TableSchema.class);
+                CoreOptions core = CoreOptions.fromMap(rust.options());
+                String logCodec = rust.options().getOrDefault("changelog-file.compression", core.fileCompression());
+                Assertions.assertEquals("orc".equals(format) ? "none" : "zstd", core.fileCompression());
+                Assertions.assertEquals("orc".equals(log) ? "none" : "zstd", logCodec);
+                Assertions.assertFalse(table.options().containsKey("file.compression"));
+                Assertions.assertFalse(table.options().containsKey("changelog-file.compression"));
+            }
+        }
+    }
+
+    @Test
     public void rustPrimaryKeyBufferFlushesWithinTheDefaultBudget(@TempDir Path warehouse) {
         for (String buffer : Arrays.asList("1 mb", "256 mb")) {
             Map<String, String> options = new HashMap<>();

@@ -109,6 +109,33 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='2',
             'merge-engine'='aggregation', 'fields.total.aggregate-function'='sum', 'file.format'='parquet');
     """
+    ["avro", "row"].each { fmt ->
+        spark_paimon_multi """
+            DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_pk_${fmt};
+            CREATE TABLE paimon.test_paimon_rust_tables_db.t_pk_${fmt} (id INT, v INT)
+            USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                'file.format'='${fmt}', 'commit.force-compact'='false', 'num-sorted-run.compaction-trigger'='5',
+                'file.compression.per.level'='1:zstd');
+            DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_append_${fmt};
+            CREATE TABLE paimon.test_paimon_rust_tables_db.t_append_${fmt}
+                (id INT, label STRING, amount DECIMAL(18,2), items ARRAY<INT>)
+            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}');
+        """
+    }
+    [avro: "snappy", row: "zstd", orc: "none"].each { fmt, codec ->
+        spark_paimon_multi """
+            DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_log_${fmt};
+            CREATE TABLE paimon.test_paimon_rust_tables_db.t_log_${fmt} (id INT, v INT)
+            USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                'file.format'='parquet', 'changelog-producer'='input', 'changelog-file.format'='${fmt}',
+                'changelog-file.compression'='${codec}', 'sequence.field'='v');
+        """
+    }
+    spark_paimon_multi """
+        DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_orc_none;
+        CREATE TABLE paimon.test_paimon_rust_tables_db.t_orc_none (id INT, v INT)
+        USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'orc.compress'='NONE');
+    """
     sql "DROP CATALOG IF EXISTS test_paimon_rust_tables_catalog"
     sql """CREATE CATALOG test_paimon_rust_tables_catalog PROPERTIES (
         'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='s3://warehouse/wh',
@@ -147,6 +174,54 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             CAST('1969-12-31 23:59:59.999999' AS DATETIMEV2(6)), 'java-negative'"""
         checkWriter("Java JNI", "rust_writer_disabled")
         sql "SET enable_paimon_rust_writer=true"
+        ["avro", "row"].each { fmt ->
+            def append = "t_append_${fmt}"
+            sql """INSERT OVERWRITE TABLE ${append}
+                SELECT 1, 'abc', CAST(123.45 AS DECIMAL(18,2)), array(7, CAST(NULL AS INT))
+                UNION ALL SELECT 2, NULL, NULL, NULL"""
+            checkWriter("Rust FFI", "supported_overwrite")
+            assertEquals([[fmt]], sql("SELECT DISTINCT file_format FROM ${append}\$files"))
+            assertEquals([[1, "abc", 123.45, 7, null], [2, null, null, null, null]],
+                    sql("SELECT id,label,amount,items[1],items[2] FROM ${append} ORDER BY id"))
+
+            def pk = "t_pk_${fmt}"
+            def checkValues = { expected ->
+                [true, false].each { force ->
+                    def hint = "/*+ SET_VAR(force_jni_scanner=${force}, enable_paimon_rust_reader=true) */"
+                    assertEquals(expected, sql("SELECT ${hint} id,v FROM ${pk} ORDER BY id"))
+                    assertEquals([[null]], sql("SELECT ${hint} v FROM ${pk} WHERE id=2"))
+                }
+            }
+            sql "INSERT INTO ${pk} SELECT 1,101 UNION ALL SELECT 2,NULL"
+            checkWriter()
+            checkValues([[1, 101], [2, null]])
+            sql "INSERT INTO ${pk} SELECT 1,303 UNION ALL SELECT 3,404"
+            checkWriter()
+            checkValues([[1, 303], [2, null], [3, 404]])
+            spark_paimon """CALL paimon.sys.compact(
+                    table => 'test_paimon_rust_tables_db.${pk}', compact_strategy => 'full')"""
+            sql "REFRESH TABLE ${pk}"
+            assertTrue((sql("SELECT MIN(level) FROM ${pk}\$files")[0][0] as int) > 0)
+            checkValues([[1, 303], [2, null], [3, 404]])
+        }
+        sql "INSERT INTO t_orc_none SELECT 1, 17"
+        checkWriter()
+        compareWithSpark("t_orc_none")
+
+        ["avro", "row", "orc"].each { fmt ->
+            def name = "t_log_${fmt}"
+            sql "INSERT INTO ${name} SELECT 1,11"
+            checkWriter()
+            def start = sql("SELECT MAX(snapshot_id) FROM ${name}\$snapshots")[0][0]
+            sql "INSERT INTO ${name} SELECT 1,44 UNION ALL SELECT 1,33"
+            checkWriter()
+            def end = sql("SELECT MAX(snapshot_id) FROM ${name}\$snapshots")[0][0]
+            assertEquals([[1, 44]], sql("SELECT id,v FROM ${name}"))
+            assertEquals([["+I", 1, 33], ["+I", 1, 44]], sql("""SELECT rowkind,id,v FROM ${name}\$audit_log
+                    @incr('startSnapshotId'=${start}, 'endSnapshotId'=${end},
+                          'incrementalBetweenScanMode'='changelog') ORDER BY v"""))
+        }
+
 
         ["t_pk_orc", "t_mor"].each { name ->
             [10, 3].each { v ->

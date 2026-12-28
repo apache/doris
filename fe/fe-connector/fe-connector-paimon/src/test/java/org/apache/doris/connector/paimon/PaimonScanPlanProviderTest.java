@@ -58,6 +58,7 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
@@ -2073,6 +2074,56 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertEquals(unlimited.size(), oversized.size(),
                     "a Doris limit wider than Paimon's int must not be narrowed during split planning");
         }
+    }
+
+    @Test
+    public void primaryKeyRowProjectionUsesKeyValueSchema(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "row_projection");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT()).column("v", DataTypes.INT())
+                    .primaryKey("id").option("bucket", "1").option("file.format", "row")
+                    .option("deletion-vectors.enabled", "false").build(), false);
+            Table table = catalog.getTable(id);
+            for (int batch = 0; batch < 2; batch++) {
+                BatchWriteBuilder builder = table.copy(Map.of("write-only", "true")).newBatchWriteBuilder();
+                try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                    write.write(GenericRow.of(1, batch == 0 ? 101 : 303));
+                    write.write(batch == 0 ? GenericRow.of(2, null) : GenericRow.of(3, 404));
+                    commit.commit(write.prepareCommit());
+                }
+                if (batch == 0) {
+                    assertRowProjection(table, Arrays.asList(101, null));
+                }
+            }
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (IOManager io = new IOManagerImpl(warehouse.toString());
+                    BatchTableWrite write = builder.newWrite().withIOManager(io);
+                    BatchTableCommit commit = builder.newCommit()) {
+                write.compact(BinaryRow.EMPTY_ROW, 0, true);
+                commit.commit(write.prepareCommit());
+            }
+            assertRowProjection(table, Arrays.asList(303, null, 404));
+        }
+    }
+
+    private static void assertRowProjection(Table table, List<Integer> expected) throws Exception {
+        DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertTrue(original.rawConvertible());
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = table;
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle("db", "row_projection", List.of(), List.of());
+        List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")),
+                ConnectorScanRequest.builder(handle, List.of(new PaimonColumnHandle("v", 1))).build());
+        List<Integer> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = table.newReadBuilder()
+                .withReadType(table.rowType().project(new int[] {1})).newRead()
+                .createReader(deserializeJniSplits(ranges))) {
+            reader.forEachRemaining(row -> values.add(row.isNullAt(0) ? null : row.getInt(0)));
+        }
+        Assertions.assertEquals(expected, values);
     }
 
     @Test

@@ -1343,15 +1343,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:483).
                     continue;
                 }
+                DataSplit jniSplit = jniDataSplit(table, dataSplit);
                 // Schema evolution fallbacks can expose metadata through the SDK's physical iterator.
                 // Raw convertibility alone does not select the SDK raw reader: historical primary-key
                 // files without delete counts require merging and lose physical file/row positions.
                 if (requiresMetadataColumns && (!(needsSdkCast || needsNanosecondReader)
                         || !supportsJniPhysicalMetadata(
-                        legacyOrcSchemaTable.get(), dataSplit))) {
+                        legacyOrcSchemaTable.get(), jniSplit))) {
                     validateMetadataColumnReader(true, false);
                 }
-                ranges.add(buildJniScanRange(dataSplit, defaultFileFormat,
+                ranges.add(buildJniScanRange(jniSplit, defaultFileFormat,
                         partitionValues, true, weightDenominator));
             }
         }
@@ -1373,6 +1374,21 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // Companion-file planning bypasses convertToRawFiles, but the anchor has the same casts.
         return anchor.schemaId() == table.schema().id() || !schemaCasts.computeIfAbsent(anchor.schemaId(),
                 id -> needsSdkCast(historicalType(handle, table, id), readType));
+    }
+
+    private static DataSplit jniDataSplit(Table table, DataSplit split) {
+        if (!split.rawConvertible() || split.isStreaming() || table.primaryKeys().isEmpty()
+                || split.dataFiles().stream().noneMatch(file -> "row".equalsIgnoreCase(file.fileFormat()))) {
+            return split;
+        }
+        // Paimon 2.1 projects Row by position. Its raw reader skips the key-value
+        // schema and can return the internal sequence number as a user column.
+        DataSplit.Builder builder = DataSplit.builder()
+                .withSnapshot(split.snapshotId()).withPartition(split.partition())
+                .withBucket(split.bucket()).withBucketPath(split.bucketPath()).withTotalBuckets(split.totalBuckets())
+                .withDataFiles(split.dataFiles()).rawConvertible(false);
+        split.deletionFiles().ifPresent(builder::withDataDeletionFiles);
+        return builder.build();
     }
 
     private static boolean supportsJniPhysicalMetadata(Table table, DataSplit split) {
