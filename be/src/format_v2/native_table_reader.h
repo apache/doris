@@ -163,8 +163,11 @@ public:
     std::string debug_string() const override;
 
 protected:
-    Status prepare_split_with_encryption(const SplitReadOptions& options,
-                                         const std::optional<TFileEncryptionInfo>& encryption);
+    // A prepared split opens one physical reader, including when planning reuses it.
+    // Hand off the private map so a pending footer load never retains a second copy.
+    virtual std::optional<TFileEncryptionInfo> take_file_encryption() {
+        return std::move(_current_file_encryption);
+    }
     void release_remote_range();
     // The prepared resource remains owned by the scan task. Table-format readers mark it when their
     // snapshot protocol guarantees that a file path is never overwritten with different bytes.

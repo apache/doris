@@ -17,23 +17,19 @@
 
 package org.apache.iceberg;
 
+import org.apache.doris.connector.iceberg.IcebergV4FileIO;
+
 import java.util.List;
 import java.util.stream.Collectors;
 
 /** Uses the pinned SDK's package-private constructor to isolate mutable snapshot caches for read-only operations. */
-public final class DorisReadTableMetadata {
-    private DorisReadTableMetadata() {
-    }
+public final class DorisReadTableMetadata extends TableMetadata implements IcebergV4FileIO.ManifestListLookup {
+    private final transient TableMetadata source;
 
-    /** Copies trusted catalog metadata without sharing decrypted snapshot state or eagerly fetching history. */
-    public static TableMetadata copy(TableMetadata metadata) {
-        List<Snapshot> references = metadata.refs().values().stream().map(SnapshotRef::snapshotId).distinct()
-                .map(metadata::snapshot).map(DorisReadTableMetadata::copySnapshot)
-                .collect(Collectors.toUnmodifiableList());
-        Snapshot current = metadata.currentSnapshot();
+    private DorisReadTableMetadata(TableMetadata metadata, List<Snapshot> references, Snapshot current) {
         // buildFrom/toJson eagerly fetch all snapshots; suppressHistoricalSnapshots also drops their statistics.
         // Copy only referenced snapshot records now and preserve the catalog's lazy history supplier and metadata.
-        return new TableMetadata(metadata.metadataFileLocation(), metadata.formatVersion(), metadata.uuid(),
+        super(metadata.metadataFileLocation(), metadata.formatVersion(), metadata.uuid(),
                 metadata.location(), metadata.lastSequenceNumber(), metadata.lastUpdatedMillis(),
                 metadata.lastColumnId(),
                 metadata.currentSchemaId(), metadata.schemas(), metadata.defaultSpecId(), metadata.specs(),
@@ -43,6 +39,24 @@ public final class DorisReadTableMetadata {
                         .collect(Collectors.toUnmodifiableList()),
                 metadata.snapshotLog(), metadata.previousFiles(), metadata.refs(), metadata.statisticsFiles(),
                 metadata.partitionStatisticsFiles(), metadata.nextRowId(), metadata.encryptionKeys(), List.of());
+        this.source = metadata;
+    }
+
+    /** Copies trusted catalog metadata without sharing decrypted snapshot state or eagerly fetching history. */
+    public static TableMetadata copy(TableMetadata metadata) {
+        List<Snapshot> references = metadata.refs().values().stream().map(SnapshotRef::snapshotId).distinct()
+                .map(metadata::snapshot).map(DorisReadTableMetadata::copySnapshot)
+                .collect(Collectors.toUnmodifiableList());
+        return new DorisReadTableMetadata(metadata, references, metadata.currentSnapshot());
+    }
+
+    @Override
+    public ManifestListFile manifestList(long snapshotId) {
+        // Inherited files often predate every ref. Only the producer's list path and key ID are needed,
+        // so a single lookup must not trigger a private JSON copy of the entire retained history.
+        Snapshot producer = (source == null ? this : source).snapshot(snapshotId);
+        return producer == null || producer.manifestListLocation() == null
+                ? null : DorisRelocatedFiles.manifestList(producer);
     }
 
     private static Snapshot copySnapshot(Snapshot snapshot) {

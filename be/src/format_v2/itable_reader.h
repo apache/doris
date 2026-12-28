@@ -16,6 +16,7 @@
 // under the License.
 
 #pragma once
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -85,6 +86,7 @@ struct TableReadOptions {
 
 struct SplitReadOptions {
     // Split-level information for reader initialization, which may include file path, partition values, delete file info, etc. The content is table format specific and opaque to table reader base class; it's the responsibility of the concrete table reader implementation to parse necessary information for reader initialization and filter pushdown.
+    std::shared_ptr<SplitPayloadCharge> partition_charge = nullptr;
     std::map<std::string, Field> partition_values;
     // Latest scanner conjuncts rewritten to table/global column indices. Runtime filters may
     // arrive after NativeTableReader::init(), so scanner-driven splits replace the initial snapshot.
@@ -115,6 +117,8 @@ struct SplitReadOptions {
     int64_t format_split_id = -1;
     int64_t format_split_id_end = -1;
     std::optional<GlobalRowIdContext> global_rowid_context;
+    // Invoked synchronously after partition pruning, before any reader opens the split.
+    std::function<Status(std::optional<GlobalRowIdContext>*)> init_global_rowid_context = nullptr;
     // Optional absolute file-row selection used by TopN two-phase materialization. NativeTableReader
     // carries it unchanged into the format-neutral FileScanRequest.
     std::optional<std::vector<int64_t>> row_ids = std::nullopt;
@@ -168,6 +172,8 @@ public:
     // Discard an incomplete or failed split without publishing partial cache results. Successful
     // abort leaves the reader reusable by the next prepare_split(); cleanup errors are propagated.
     virtual Status abort_split() = 0;
+    // A reused reader must drop decoded constants before admission of the next remote batch.
+    virtual void release_partition_values() {}
 
     // Fill the caller's output schema and report split completion through eos. An empty block
     // alone is not EOF: filters and load rejection can discard an entire nonterminal batch.

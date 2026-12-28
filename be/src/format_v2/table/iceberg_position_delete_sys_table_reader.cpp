@@ -138,17 +138,12 @@ void set_iceberg_delete_field_id(ColumnDefinition* column) {
 
 class PositionDeleteFileTableReader final : public format::NativeTableReader {
 public:
-    explicit PositionDeleteFileTableReader(const TFileEncryptionInfo* encryption)
-            : NativeTableReader(format::FileReadSemantics::iceberg()) {
-        if (encryption != nullptr) {
-            _resource_encryption = *encryption;
-        }
-    }
+    PositionDeleteFileTableReader() : NativeTableReader(format::FileReadSemantics::iceberg()) {}
     Status prepare_split(const format::SplitReadOptions& options) override {
-        RETURN_IF_ERROR(prepare_split_with_encryption(options, _resource_encryption));
+        RETURN_IF_ERROR(NativeTableReader::prepare_split(options));
         // Only authenticated siblings reuse a scan-local footer without mtime. Plaintext S3
         // keys can collide across endpoints with the same bucket, path and file size.
-        if (_resource_encryption.has_value()) {
+        if (delete_file().__isset.encryption_info) {
             mark_current_data_file_immutable();
         }
         return Status::OK();
@@ -181,8 +176,18 @@ protected:
                 _format == format::FileFormat::PARQUET;
     }
 
+    std::optional<TFileEncryptionInfo> take_file_encryption() override {
+        auto& file =
+                _current_file_range_desc.table_format_params.iceberg_params.delete_files.front();
+        return file.__isset.encryption_info ? std::optional(std::move(file.encryption_info))
+                                            : std::nullopt;
+    }
+
 private:
-    std::optional<TFileEncryptionInfo> _resource_encryption;
+    const TIcebergDeleteFileDesc& delete_file() const {
+        // The outer reader validates this singleton before preparing its physical reader.
+        return _current_file_range_desc.table_format_params.iceberg_params.delete_files.front();
+    }
 };
 
 } // namespace
@@ -386,9 +391,7 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
         }
     }
     // The metadata table scans the delete file itself; a data-file descriptor is unrelated.
-    _position_reader = std::make_unique<PositionDeleteFileTableReader>(
-            _delete_file_desc->__isset.encryption_info ? &_delete_file_desc->encryption_info
-                                                       : nullptr);
+    _position_reader = std::make_unique<PositionDeleteFileTableReader>();
     RETURN_IF_ERROR(_position_reader->init({
             .projected_columns = std::move(projected_columns),
             .conjuncts = {},

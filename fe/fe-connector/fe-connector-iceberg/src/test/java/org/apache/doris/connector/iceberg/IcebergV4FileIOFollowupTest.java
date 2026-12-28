@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DorisReadTableMetadata;
 import org.apache.iceberg.GenericManifestFile;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.exceptions.NotFoundException;
@@ -35,12 +36,15 @@ import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.FileNotFoundException;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -142,6 +146,31 @@ class IcebergV4FileIOFollowupTest {
     }
 
     @Test
+    void inheritedManifestDoesNotMaterializePrivateHistory() throws Exception {
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture(4)) {
+            long producer = fixture.current().currentSnapshot().snapshotId();
+            fixture.appendPlainFile("next");
+            Table table = fixture.queryTable();
+            GenericManifestFile inherited = (GenericManifestFile) table.currentSnapshot().allManifests(table.io())
+                    .stream().filter(file -> file.snapshotId() == producer).findFirst().orElseThrow().copy();
+            String relative = "/metadata/inherited.avro";
+            try (SeekableInputStream input = table.io().newInputFile(inherited.path()).newStream();
+                    OutputStream output = table.io().newOutputFile(table.location() + "/" + relative).create()) {
+                input.transferTo(output);
+            }
+            inherited.put(0, relative);
+            TableMetadata metadata = DorisReadTableMetadata.copy(((BaseTable) table).operations().current());
+            IcebergV4FileIO io = new IcebergV4FileIO(table.io(), table.location(), metadata);
+            Method resolve = IcebergV4FileIO.class.getDeclaredMethod("metadataLocation", ManifestFile.class);
+            resolve.setAccessible(true);
+            Assertions.assertEquals(table.location() + "/" + relative, invoke(resolve, io, inherited));
+            java.lang.reflect.Field loaded = TableMetadata.class.getDeclaredField("snapshotsLoaded");
+            loaded.setAccessible(true);
+            Assertions.assertFalse(loaded.getBoolean(metadata));
+        }
+    }
+
+    @Test
     void unrelatedProvenanceUpdateDoesNotWaitForRemoteHeader() throws Exception {
         CountDownLatch reading = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
@@ -189,6 +218,20 @@ class IcebergV4FileIOFollowupTest {
                     .allManifests(table.io()).get(0).copy();
             manifest.put(0, "Aa.avro");
             Assertions.assertNotNull(manifest.keyMetadata());
+            CountDownLatch joined = new CountDownLatch(1);
+            java.lang.reflect.Field reads = IcebergV4FileIO.class.getDeclaredField("manifestReads");
+            reads.setAccessible(true);
+            reads.set(io, new ConcurrentHashMap<String, FutureTask<Void>>() {
+                @Override
+                public FutureTask<Void> putIfAbsent(String path, FutureTask<Void> task) {
+                    FutureTask<Void> active = super.putIfAbsent(path, task);
+                    // Only a waiter holding the shared task is guaranteed to observe this exact failure.
+                    if (active != null) {
+                        joined.countDown();
+                    }
+                    return active;
+                }
+            });
             IcebergV4FileIO first = io.withDelegate(fileIO(blocked));
             IcebergV4FileIO second = io.withDelegate(fileIO(blocked));
             Future<?> header = workers.submit(() -> first.prepareManifest(manifest));
@@ -199,14 +242,8 @@ class IcebergV4FileIOFollowupTest {
                 Assertions.assertEquals("memory://table/BB.avro",
                         Assertions.assertDoesNotThrow(() -> publication.get(5, TimeUnit.SECONDS),
                                 "Remote header IO must not hold the provenance map's hash-bin lock"));
-                CountDownLatch started = new CountDownLatch(1);
-                Future<?> waiter = workers.submit(() -> {
-                    started.countDown();
-                    second.prepareManifest(manifest);
-                });
-                Assertions.assertTrue(started.await(5, TimeUnit.SECONDS));
-                Assertions.assertThrows(java.util.concurrent.TimeoutException.class,
-                        () -> waiter.get(250, TimeUnit.MILLISECONDS));
+                Future<?> waiter = workers.submit(() -> second.prepareManifest(manifest));
+                Assertions.assertTrue(joined.await(5, TimeUnit.SECONDS));
                 Assertions.assertEquals(1, attempts.get());
                 release.countDown();
                 Assertions.assertInstanceOf(NotFoundException.class,

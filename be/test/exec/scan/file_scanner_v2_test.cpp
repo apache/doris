@@ -3308,6 +3308,30 @@ TEST(FileScannerV2Test, OrcScannerResidualFilterRetainsNextBatchContext) {
     EXPECT_EQ(status.to_string().find("nextBatch failed"), std::string::npos) << status;
 }
 
+TEST(FileScannerV2Test, RemotePartitionAdmissionPrecedesDecoding) {
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    RuntimeProfile profile("partition_memory");
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    scanner._partition_slot_descs["part"].canonical_name = "part";
+    auto& range = scanner._current_range;
+    range.__set_columns_from_path_keys({"part"});
+    range.__set_columns_from_path({std::string(64 * 1024, 'x')});
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "partition-values");
+    ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker, &scanner._current_split.payload_charge)
+                        .ok());
+    const auto baseline = tracker->consumption();
+    std::shared_ptr<SplitPayloadCharge> decoded;
+    tracker->set_limit(baseline + 1024);
+    EXPECT_TRUE(
+            scanner._reserve_partition_values(range, &decoded).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    tracker->set_limit(baseline + 128 * 1024);
+    ASSERT_TRUE(scanner._reserve_partition_values(range, &decoded).ok());
+    EXPECT_GE(tracker->consumption(), baseline + 64 * 1024);
+    decoded.reset();
+    EXPECT_EQ(tracker->consumption(), baseline);
+}
+
 TEST(FileScannerV2Test, RejectMismatchedPartitionValues) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("partition_metadata");
@@ -3832,6 +3856,31 @@ TEST(FileScannerV2Test, PhysicalChildrenDoNotChangeFileNumber) {
     EXPECT_EQ(file_counter->value(), 1);
 }
 
+TEST(FileScannerV2Test, EagerEncryptedMappingCarriesQueryBudgetToFetch) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "eager-topn");
+    FileScanSplit source;
+    source.range.__set_path("encrypted.parquet");
+    TIcebergFileDesc iceberg;
+    iceberg.__set_encryption_info(TFileEncryptionInfo {});
+    TTableFormatFileDesc table;
+    table.__set_iceberg_params(iceberg);
+    source.range.__set_table_format_params(table);
+    {
+        IdFileMap mappings(0);
+        uint32_t id = 0;
+        ASSERT_TRUE(
+                FileScannerV2::_register_external_range(mappings, 7, source, false, &id, tracker)
+                        .ok());
+        auto mapping = mappings.get_file_mapping(id);
+        ASSERT_NE(mapping, nullptr);
+        const auto& charge = mapping->get_external_file_info().payload_charge;
+        ASSERT_NE(charge, nullptr);
+        EXPECT_EQ(charge->tracker(), tracker);
+        EXPECT_GT(tracker->consumption(), 0);
+    }
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
 TEST(FileScannerV2Test, TopNMappingOwnsRemotePayloadUntilLastFetch) {
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "remote-topn",
                                                     128 * 1024);
@@ -3849,18 +3898,22 @@ TEST(FileScannerV2Test, TopNMappingOwnsRemotePayloadUntilLastFetch) {
                 SplitPayloadCharge::acquire(source.range, tracker, &source.payload_charge).ok());
         const auto bytes = tracker->consumption();
         uint32_t id = 0;
-        EXPECT_TRUE(FileScannerV2::_register_external_range(mappings, 7, source, false, &id)
-                            .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        EXPECT_TRUE(
+                FileScannerV2::_register_external_range(mappings, 7, source, false, &id, tracker)
+                        .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
         EXPECT_EQ(mappings.get_file_mapping(id), nullptr);
         tracker->set_limit(2 * bytes);
-        ASSERT_TRUE(FileScannerV2::_register_external_range(mappings, 7, source, false, &id).ok());
+        ASSERT_TRUE(
+                FileScannerV2::_register_external_range(mappings, 7, source, false, &id, tracker)
+                        .ok());
         FileScanSplit child;
         child.source_range = std::make_shared<TFileRangeDesc>(std::move(source.range));
         child.payload_charge = std::move(source.payload_charge);
         child.start_offset = 1024;
         uint32_t child_id = 0;
-        ASSERT_TRUE(
-                FileScannerV2::_register_external_range(mappings, 7, child, false, &child_id).ok());
+        ASSERT_TRUE(FileScannerV2::_register_external_range(mappings, 7, child, false, &child_id,
+                                                            tracker)
+                            .ok());
         EXPECT_EQ(child_id, id);
         EXPECT_EQ(tracker->consumption(), 2 * bytes);
         fetch = mappings.get_file_mapping(id);

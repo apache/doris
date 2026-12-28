@@ -172,8 +172,11 @@ private:
     Status _init_table_reader(const TFileRangeDesc& range);
     Status _create_table_reader_for_format(const TFileRangeDesc& range,
                                            std::unique_ptr<format::ITableReader>* reader) const;
-    Status _prepare_table_reader_split(const TFileRangeDesc& range,
-                                       std::map<std::string, Field> partition_values);
+    Status _prepare_table_reader_split(
+            const TFileRangeDesc& range, std::map<std::string, Field> partition_values,
+            std::shared_ptr<SplitPayloadCharge> partition_charge = nullptr);
+    Status _reserve_partition_values(const TFileRangeDesc& range,
+                                     std::shared_ptr<SplitPayloadCharge>* charge) const;
     // On success the failed split has been skipped and the caller can fetch the next one.
     Status _handle_split_error(const Status& status);
     void _observe_not_found(const Status& status, bool ignored) const;
@@ -187,7 +190,8 @@ private:
     bool _should_enable_file_meta_cache() const;
     static Status _register_external_range(IdFileMap& mappings, int plan_node_id,
                                            const FileScanSplit& split, bool enable_file_meta_cache,
-                                           uint32_t* file_id);
+                                           uint32_t* file_id,
+                                           const std::shared_ptr<MemTrackerLimiter>& tracker);
     Status _create_global_rowid_context(std::optional<format::GlobalRowIdContext>* context) const;
     Status _generate_partition_values(const TFileRangeDesc& range,
                                       std::map<std::string, Field>* partition_values) const;

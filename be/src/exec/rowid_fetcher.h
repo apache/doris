@@ -38,6 +38,7 @@
 namespace doris {
 
 class RuntimeProfile;
+class SplitPayloadCharge;
 class RuntimeState;
 class TQueryOptions;
 class TupleDescriptor;
@@ -147,7 +148,8 @@ private:
             const std::unordered_map<std::string, int>& colname_to_slot_id,
             std::counting_semaphore<>& semaphore, TupleDescriptor& tuple_desc);
 
-    static TFileRangeDesc build_external_fetch_range(const TFileRangeDesc& source_range);
+    static TFileRangeDesc build_external_fetch_range(const TFileRangeDesc& source_range,
+                                                     SplitPayloadCharge* fetch_charge);
 
     static TFileScanRangeParams build_external_scan_params(
             const TFileScanRangeParams& source_params, const TFileRangeDesc& range,

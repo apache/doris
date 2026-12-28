@@ -77,10 +77,14 @@ NativeParquetMetadata::~NativeParquetMetadata() {
     }
 }
 
-Status NativeParquetMetadata::charge_encrypted_footer(const TFileEncryptionInfo& info) {
-    // Standalone footer inspection can run on a worker without an attached task.
-    SCOPED_INIT_THREAD_CONTEXT();
-    auto tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
+Status NativeParquetMetadata::charge_encrypted_footer(const TFileEncryptionInfo& info,
+                                                      AuthenticatedFooterCache* cache,
+                                                      std::shared_ptr<MemTrackerLimiter> tracker) {
+    // TopN reopens the file on an RPC worker whose own tracker outlives the query.
+    if (!tracker) {
+        SCOPED_INIT_THREAD_CONTEXT();
+        tracker = thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
+    }
     // INSERT SELECT scans use the load limiter even when reading the same encrypted source.
     if (!tracker || (tracker->type() != MemTrackerLimiter::Type::QUERY &&
                      tracker->type() != MemTrackerLimiter::Type::LOAD)) {
@@ -92,7 +96,9 @@ Status NativeParquetMetadata::charge_encrypted_footer(const TFileEncryptionInfo&
     for (const auto& entry : info.column_keys) {
         _query_bytes += entry.second.size();
     }
-    if (!tracker->try_consume(_query_bytes)) {
+    // Waiting until insertion to reclaim the previous file can reject a serial scan.
+    if (!tracker->try_consume(_query_bytes) &&
+        (!cache || !cache->evict_idle() || !tracker->try_consume(_query_bytes))) {
         return Status::MemoryLimitExceeded("Cannot retain {} bytes of encrypted Parquet metadata",
                                            _query_bytes);
     }
@@ -392,10 +398,6 @@ Status parse_native_parquet_footer(io::FileReaderSPtr file,
                                                           serialized_size, std::move(crypto));
     RETURN_IF_ERROR(parsed->init_schema(enable_mapping_timestamp_tz, preserve_binary_uuid,
                                         spatial_annotations_as_bytes));
-    // Charge cold opens once, including footers too large to enter the scan cache.
-    if (encryption_info != nullptr) {
-        RETURN_IF_ERROR(parsed->charge_encrypted_footer(*encryption_info));
-    }
     *footer_size = V2_PARQUET_FOOTER_SIZE + serialized_size;
     *metadata = std::move(parsed);
     return Status::OK();
@@ -471,7 +473,8 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
                                 bool enable_mapping_timestamp_tz, bool preserve_binary_uuid,
                                 const TFileEncryptionInfo* encryption_info,
                                 std::shared_ptr<const FileContext> file_context,
-                                bool spatial_annotations_as_bytes, ShardedKVCache* scan_cache) {
+                                bool spatial_annotations_as_bytes, ShardedKVCache* scan_cache,
+                                std::shared_ptr<MemTrackerLimiter> footer_tracker) {
     DORIS_CHECK(input_file_reader != nullptr);
     contains_variant = false;
     if (detail::should_stage_small_http_file(input_file_reader->path().native(),
@@ -535,16 +538,41 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
         // Keep encrypted parents out of row-group refinement: each child would otherwise
         // copy and hash the full per-file column-key map. Scan-local reuse is independent.
         loaded->has_stable_identity = has_stable_meta_cache_identity;
-        std::shared_ptr<AuthenticatedFooterCache> authenticated_cache;
+        auto parse = [&](std::unique_ptr<NativeParquetMetadata>* parsed,
+                         AuthenticatedFooterCache* cache) -> Status {
+            size_t native_footer_size = 0;
+            auto footer_status = parse_native_parquet_footer(
+                    native_file, parsed, &native_footer_size, io_ctx, enable_mapping_timestamp_tz,
+                    preserve_binary_uuid, encryption_info, spatial_annotations_as_bytes);
+            if (!footer_status.ok()) {
+                return footer_status.prepend(fmt::format("Failed to read Parquet footer for '{}': ",
+                                                         native_file->path().native()));
+            }
+            ++native_footer_read_calls;
+            if (encryption_info) {
+                RETURN_IF_ERROR((*parsed)->charge_encrypted_footer(*encryption_info, cache,
+                                                                   footer_tracker));
+            }
+            return Status::OK();
+        };
         if (encryption_info != nullptr && scan_cache != nullptr && !physical_cache_key.empty()) {
-            authenticated_cache = scan_cache->get<AuthenticatedFooterCache>(
+            auto cache = scan_cache->get<AuthenticatedFooterCache>(
                     "parquet-authenticated-footers",
                     [] { return std::make_shared<AuthenticatedFooterCache>(); });
-            loaded->metadata_owner = authenticated_cache->get(file_identity);
-        }
-        if (loaded->metadata_owner != nullptr) {
+            bool cold = false;
+            RETURN_IF_ERROR(cache->get_or_load(
+                    file_identity, &loaded->metadata_owner,
+                    [&](AuthenticatedFooterCache::Metadata* owner) -> Status {
+                        cold = true;
+                        std::unique_ptr<NativeParquetMetadata> parsed;
+                        RETURN_IF_ERROR(parse(&parsed, cache.get()));
+                        auto charge = authenticated_footer_charge(*parsed, file_identity,
+                                                                  *encryption_info);
+                        *owner = cache->put(file_identity, std::move(parsed), charge);
+                        return Status::OK();
+                    }));
             loaded->metadata = loaded->metadata_owner.get();
-            ++native_footer_cache_hits;
+            native_footer_cache_hits += !cold;
         } else if (has_stable_meta_cache_identity && meta_cache != nullptr &&
                    meta_cache->enabled() &&
                    meta_cache->lookup(meta_cache_key, &loaded->metadata_cache_handle)) {
@@ -552,29 +580,13 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
             ++native_footer_cache_hits;
         } else {
             std::unique_ptr<NativeParquetMetadata> parsed;
-            size_t native_footer_size = 0;
-            auto footer_status = parse_native_parquet_footer(
-                    native_file, &parsed, &native_footer_size, io_ctx, enable_mapping_timestamp_tz,
-                    preserve_binary_uuid, encryption_info, spatial_annotations_as_bytes);
-            if (!footer_status.ok()) {
-                return footer_status.prepend(fmt::format("Failed to read Parquet footer for '{}': ",
-                                                         native_file->path().native()));
-            }
-            ++native_footer_read_calls;
+            RETURN_IF_ERROR(parse(&parsed, nullptr));
             if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled()) {
                 meta_cache->insert(meta_cache_key, parsed.release(),
                                    &loaded->metadata_cache_handle);
                 loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
             } else {
-                if (authenticated_cache != nullptr) {
-                    // Authenticate outside the lock. Only fully validated footers can be shared.
-                    const auto charge =
-                            authenticated_footer_charge(*parsed, file_identity, *encryption_info);
-                    loaded->metadata_owner =
-                            authenticated_cache->put(file_identity, std::move(parsed), charge);
-                } else {
-                    loaded->metadata_owner = std::move(parsed);
-                }
+                loaded->metadata_owner = std::move(parsed);
                 loaded->metadata = loaded->metadata_owner.get();
             }
         }

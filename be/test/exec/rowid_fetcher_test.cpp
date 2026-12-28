@@ -34,12 +34,14 @@
 #include "exec/scan/file_scanner_v2.h"
 #include "exec/scan/scanner_scheduler.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/file_scan_context.h"
 #include "format_v2/table/hive_reader.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "load/channel/load_stream_mgr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "runtime/workload_group/workload_group.h"
@@ -116,11 +118,25 @@ TEST_F(RowIdStorageReaderTest, ExternalFetchPreservesIcebergFileMetadata) {
     iceberg.__set_first_row_id(128);
     iceberg.__set_last_updated_sequence_number(7);
     TIcebergDeleteFileDesc deletes;
-    deletes.__set_path("s3://bucket/deletes.parquet");
+    deletes.__set_path(std::string(64 * 1024, 'd'));
     iceberg.__set_delete_files({deletes});
     range.table_format_params.__set_iceberg_params(iceberg);
 
-    const auto fetch_range = RowIdStorageReader::build_external_fetch_range(range);
+    range.__isset.table_format_params = true;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "trim-fetch");
+    std::shared_ptr<SplitPayloadCharge> charge;
+    ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker, &charge).ok());
+    auto before = tracker->consumption();
+    tracker->set_limit(before);
+    const auto fetch_range = RowIdStorageReader::build_external_fetch_range(range, charge.get());
+    EXPECT_LE(tracker->consumption(), before - 64 * 1024);
+    const auto trimmed = tracker->consumption();
+    std::shared_ptr<SplitPayloadCharge> scanner;
+    ASSERT_TRUE(SplitPayloadCharge::acquire(fetch_range, tracker, &scanner).ok());
+    EXPECT_EQ(tracker->consumption(), 2 * trimmed);
+    scanner.reset();
+    charge.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
     const auto& fetch_iceberg = fetch_range.table_format_params.iceberg_params;
     EXPECT_TRUE(fetch_iceberg.__isset.original_file_path);
     EXPECT_EQ(fetch_iceberg.original_file_path, iceberg.original_file_path);

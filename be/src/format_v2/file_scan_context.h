@@ -39,17 +39,23 @@ public:
     static Status acquire(const TFileRangeDesc& range,
                           const std::shared_ptr<MemTrackerLimiter>& tracker,
                           std::shared_ptr<SplitPayloadCharge>* charge);
+    static Status reserve_keys(const TFileEncryptionInfo& info,
+                               const std::shared_ptr<MemTrackerLimiter>& tracker,
+                               std::shared_ptr<SplitPayloadCharge>* charge);
     // A descriptor copy owns its nested strings independently of the original.
     static Status duplicate(const std::shared_ptr<SplitPayloadCharge>& source,
                             std::shared_ptr<SplitPayloadCharge>* charge);
+    // Only the private, unpublished fetch copy can discard part of its reservation.
+    void shrink_to(const TFileRangeDesc& range);
     const std::shared_ptr<MemTrackerLimiter>& tracker() const { return _tracker; }
     ~SplitPayloadCharge();
     SplitPayloadCharge(const SplitPayloadCharge&) = delete;
     SplitPayloadCharge& operator=(const SplitPayloadCharge&) = delete;
 
-private:
     static Status reserve(int64_t bytes, const std::shared_ptr<MemTrackerLimiter>& tracker,
                           std::shared_ptr<SplitPayloadCharge>* charge);
+
+private:
     SplitPayloadCharge() = default;
     std::shared_ptr<MemTrackerLimiter> _tracker;
     int64_t _bytes = 0;

@@ -1305,7 +1305,7 @@ Status NativeTableReader::refresh_conjuncts(
     auto refreshed_mapper = _data_reader.reader->create_column_mapper(_mapper_options);
     DORIS_CHECK(refreshed_mapper != nullptr);
     RETURN_IF_ERROR(refreshed_mapper->create_mapping(_projected_columns, _partition_values,
-                                                     _data_reader.file_schema));
+                                                     _data_reader.file_schema, _partition_charge));
     auto refreshed_request = std::make_shared<FileScanRequest>();
     RETURN_IF_ERROR(refreshed_mapper->create_scan_request(
             _table_filters, _projected_columns, refreshed_request.get(), _runtime_state,
@@ -1637,7 +1637,7 @@ Status NativeTableReader::create_file_reader(std::unique_ptr<FileReader>* reader
             _format,
             {.properties = _system_properties,
              .file = *_current_task->data_file,
-             .encryption = _current_file_encryption,
+             .encryption = take_file_encryption(),
              .context = _current_task->file_context,
              .split_begin = _current_task->format_split_id,
              .split_end = _current_task->format_split_id_end},
@@ -1647,7 +1647,8 @@ Status NativeTableReader::create_file_reader(std::unique_ptr<FileReader>* reader
              .parquet_profile_cache = _file_reader_services == nullptr
                                               ? nullptr
                                               : _file_reader_services->parquet_profile_cache,
-             .encrypted_file_cache = _encrypted_file_cache},
+             .encrypted_file_cache = _encrypted_file_cache,
+             .footer_tracker = _range_charge ? _range_charge->tracker() : nullptr},
             decode,
             {.params = _scan_params,
              .slots = _file_slot_descs,
@@ -1696,8 +1697,10 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     }
     // Update to current split format to handle ORC/PARQUET files in one table.
     _format = options.current_split_format;
+    release_partition_values();
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(options.partition_charge, &_partition_charge));
     _partition_values = options.partition_values;
-    _global_rowid_context = options.global_rowid_context;
+    _global_rowid_context.reset();
     _row_ids = options.row_ids;
     _remaining_table_level_count = -1;
     _current_split_uses_aggregate_pushdown = false;
@@ -1705,8 +1708,13 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
     RETURN_IF_ERROR(
             _evaluate_partition_prune_conjuncts(options.partition_prune_conjuncts, &pruned));
     if (pruned) {
+        release_partition_values();
         COUNTER_UPDATE(_profile.runtime_filter_partition_pruned_range_counter, 1);
         return Status::SplitPruned();
+    }
+    _global_rowid_context = options.global_rowid_context;
+    if (options.init_global_rowid_context) {
+        RETURN_IF_ERROR(options.init_global_rowid_context(&_global_rowid_context));
     }
     // A table-level row count is only equivalent to scanning the split when no row predicate is
     // active and no predicate can arrive later. The metadata path can return several batches for
@@ -1730,6 +1738,7 @@ Status TableReaderRuntime::prepare_split(const SplitReadOptions& options) {
 }
 
 void NativeTableReader::release_remote_range() {
+    release_partition_values();
     if (_range_charge) {
         // Destroy nested string buffers before releasing their query charge.
         static_cast<void>(std::exchange(_current_file_range_desc, {}));
@@ -1738,11 +1747,6 @@ void NativeTableReader::release_remote_range() {
 }
 
 Status NativeTableReader::prepare_split(const SplitReadOptions& options) {
-    return prepare_split_with_encryption(options, options.file_encryption);
-}
-
-Status NativeTableReader::prepare_split_with_encryption(
-        const SplitReadOptions& options, const std::optional<TFileEncryptionInfo>& encryption) {
     {
         SCOPED_TIMER(_profile.total_timer);
         SCOPED_TIMER(_profile.prepare_split_timer);
@@ -1750,7 +1754,7 @@ Status NativeTableReader::prepare_split_with_encryption(
             RETURN_IF_ERROR(close_current_reader());
         }
         _current_task.reset();
-        _current_file_encryption = encryption;
+        _current_file_encryption.reset();
         _encrypted_file_cache = options.cache;
         _condition_cache_source_range = options.condition_cache_source_range;
         _condition_cache_split_context = options.condition_cache_split_context;
@@ -1758,8 +1762,6 @@ Status NativeTableReader::prepare_split_with_encryption(
         _condition_cache_split_invalid = false;
         _condition_cache_initialized = false;
         release_remote_range();
-        RETURN_IF_ERROR(SplitPayloadCharge::duplicate(options.payload_charge, &_range_charge));
-        _current_file_range_desc = options.current_range;
         _current_range_compress_type = options.current_range.__isset.compress_type
                                                ? options.current_range.compress_type
                                                : TFileCompressType::UNKNOWN;
@@ -1776,6 +1778,10 @@ Status NativeTableReader::prepare_split_with_encryption(
     RETURN_IF_ERROR(TableReaderRuntime::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
+    // A pruned split skips reader cleanup before the scanner admits its next RPC batch.
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(options.payload_charge, &_range_charge));
+    _current_file_range_desc = options.current_range;
+    _current_file_encryption = options.file_encryption;
     auto system_type = TFileType::FILE_LOCAL;
     if (_scan_params != nullptr && _scan_params->__isset.file_type) {
         system_type = _scan_params->file_type;
@@ -2208,6 +2214,7 @@ void TableReaderRuntime::set_batch_size(size_t batch_size) {
     _batch_size = std::max<size_t>(1, batch_size);
 }
 Status TableReaderRuntime::abort_split() {
+    release_partition_values();
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.close_timer);
     _remaining_table_level_count = -1;
@@ -2425,7 +2432,7 @@ Status NativeTableReader::_prepare_file_mapping() {
     }
     DORIS_CHECK(_data_reader.column_mapper != nullptr);
     RETURN_IF_ERROR(_data_reader.column_mapper->create_mapping(
-            _projected_columns, _partition_values, _data_reader.file_schema));
+            _projected_columns, _partition_values, _data_reader.file_schema, _partition_charge));
     DORIS_CHECK(_data_reader.column_mapper->mappings().size() == _projected_columns.size());
 
     // 2. Build table filters based on conjuncts and column predicates.

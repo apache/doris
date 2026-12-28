@@ -133,7 +133,7 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
             if "SHOW BACKENDS" in command[-1]:
                 probes.append(command[-1])
                 return subprocess.CompletedProcess(command, 0,
-                        stdout="BackendId\tHost\tHeartbeatPort\n1\t127.0.0.1\t9051\n")
+                        stdout="BackendId\tHost\tHeartbeatPort\n1\t127.0.0.1\t9051\n2\t127.0.0.2\t9050\n")
             adds.append(command[-1])
             raise subprocess.TimeoutExpired(command, 10)
 

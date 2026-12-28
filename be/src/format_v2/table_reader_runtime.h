@@ -63,6 +63,10 @@ struct ReadProfile {
 // It remains abstract: each execution model supplies get_block() and its resource lifecycle.
 class TableReaderRuntime : public ITableReader {
 public:
+    void release_partition_values() override {
+        _partition_values.clear();
+        _partition_charge.reset();
+    }
     // Store query-scoped options and establish counters before derived initialization is timed.
     Status init(TableReadOptions&& options) override;
     // Normalize and retain the size hint; derived readers forward it to their active children.
@@ -224,6 +228,7 @@ protected:
     }
 
     std::vector<ColumnDefinition> _projected_columns;
+    std::shared_ptr<SplitPayloadCharge> _partition_charge;
     std::map<std::string, Field> _partition_values;
     VExprContextSPtrs _conjuncts;
     ReadProfile _profile;

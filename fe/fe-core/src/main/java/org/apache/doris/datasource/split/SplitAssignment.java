@@ -596,6 +596,8 @@ public class SplitAssignment {
     public void finishSchedule() {
         synchronized (readinessLock) {
             scheduleFinished.set(true);
+            // The demand callback captures the source and its final file even while consumers drain the queue.
+            moreSplitsRequestedCallback = () -> {};
             readinessLock.notifyAll();
         }
         notifyAssignment();
@@ -631,7 +633,7 @@ public class SplitAssignment {
     /** Registered by the streaming producer before publishing its first split. */
     public void setMoreSplitsRequestedCallback(Runnable callback) {
         synchronized (readinessLock) {
-            if (!isStopped.get()) {
+            if (needMoreSplit()) {
                 moreSplitsRequestedCallback = callback;
             }
         }

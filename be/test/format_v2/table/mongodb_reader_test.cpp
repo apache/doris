@@ -37,6 +37,7 @@
 #include "core/data_type/data_type_varbinary.h"
 #include "core/data_type_serde/bson_value_view.h"
 #include "format_v2/column_mapper.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
 #include "testutil/desc_tbl_builder.h"
 #include "util/defer_op.h"
@@ -222,6 +223,21 @@ protected:
     std::shared_ptr<StreamState> _responses = std::make_shared<StreamState>();
 };
 } // namespace
+
+TEST_F(MongoReaderTest, RemoteRangeChargeFollowsCursorDescriptor) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "mongo-cursor");
+    std::shared_ptr<SplitPayloadCharge> charge;
+    ASSERT_TRUE(SplitPayloadCharge::acquire(_range, tracker, &charge).ok());
+    auto props = std::make_shared<io::FileSystemProperties>();
+    auto file = std::make_unique<io::FileDescription>();
+    {
+        MongoFileReader cursor(props, file, _io, &_profile, _range, _slots, MongoStreamFactory {},
+                               0, std::move(charge));
+        ASSERT_TRUE(cursor.close().ok());
+        EXPECT_GT(tracker->consumption(), 0);
+    }
+    EXPECT_EQ(tracker->consumption(), 0);
+}
 
 TEST_F(MongoReaderTest, BatchesAndProjectionOrderUseNativeBson) {
     auto scan = reader();

@@ -1247,6 +1247,14 @@ Status IcebergTableReader::PositionDeleteRowsCollector::collect(const Block& blo
     return Status::OK();
 }
 
+std::optional<TFileEncryptionInfo> IcebergTableReader::take_file_encryption() {
+    auto& params = _current_file_range_desc.table_format_params.iceberg_params;
+    if (!iceberg_params_for(_current_file_range_desc) || !params.__isset.encryption_info) {
+        return std::nullopt;
+    }
+    return std::move(params.encryption_info);
+}
+
 Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options) {
     const auto* params = iceberg_params_for(options.current_range);
     {
@@ -1268,10 +1276,7 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
                     params->last_updated_sequence_number;
         }
     }
-    const auto encryption = params != nullptr && params->__isset.encryption_info
-                                    ? std::optional(params->encryption_info)
-                                    : std::nullopt;
-    bool encrypted = encryption.has_value();
+    bool encrypted = params != nullptr && params->__isset.encryption_info;
     if (params != nullptr && params->__isset.delete_files) {
         for (const auto& delete_file : params->delete_files) {
             if (!delete_file.__isset.encryption_info) {
@@ -1290,7 +1295,7 @@ Status IcebergTableReader::prepare_split(const format::SplitReadOptions& options
         // Metadata COUNT must not bypass a delete file's independent key or authentication.
         return Status::NotSupported("File encryption [AGGREGATE_UNAVAILABLE]");
     }
-    RETURN_IF_ERROR(prepare_split_with_encryption(options, encryption));
+    RETURN_IF_ERROR(NativeTableReader::prepare_split(options));
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
     // Iceberg data files are immutable once referenced by a snapshot; updates create new data files
@@ -2119,6 +2124,13 @@ Status IcebergTableReader::_create_delete_file_reader(const TIcebergDeleteFileDe
     system_properties->system_type = delete_range.file_type;
     auto file_description = _delete_file_description(delete_range);
     std::shared_ptr<io::IOContext> io_ctx(&delete_io_ctx->io_ctx, [](io::IOContext*) {});
+    // Sibling data files can share the delete descriptor. Reserve its private key copy
+    // until init has consumed it, including any wait for a concurrent footer load.
+    std::shared_ptr<SplitPayloadCharge> key_charge;
+    if (delete_file.__isset.encryption_info && _range_charge) {
+        RETURN_IF_ERROR(SplitPayloadCharge::reserve_keys(delete_file.encryption_info,
+                                                         _range_charge->tracker(), &key_charge));
+    }
     // Each delete resource carries its own key, backend and namespace; data-file metadata
     // must not leak into a position/equality delete on another storage backend.
     RETURN_IF_ERROR(format::FileReaderFactory::create(

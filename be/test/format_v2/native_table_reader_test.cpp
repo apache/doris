@@ -1951,7 +1951,20 @@ TEST(NativeTableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     pruned_split.partition_values.emplace("part", Field::create_field<TYPE_INT>(7));
     pruned_split.partition_prune_conjuncts.push_back(VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 10))));
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "pruned-split");
+    ASSERT_TRUE(SplitPayloadCharge::acquire(pruned_split.current_range, tracker,
+                                            &pruned_split.payload_charge)
+                        .ok());
+    tracker->set_limit(tracker->consumption());
+    int mappings = 0;
+    pruned_split.init_global_rowid_context = [&](auto*) {
+        ++mappings;
+        return Status::OK();
+    };
     EXPECT_TRUE(reader.prepare_split(pruned_split).is<ErrorCode::SPLIT_PRUNED>());
+    EXPECT_EQ(mappings, 0);
+    pruned_split.payload_charge.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
     ASSERT_NE(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum"), nullptr);
     EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 1);
 
@@ -1960,8 +1973,53 @@ TEST(NativeTableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
     retained_split.partition_values.emplace("part", Field::create_field<TYPE_INT>(11));
     retained_split.partition_prune_conjuncts.push_back(VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 10))));
+    retained_split.init_global_rowid_context = pruned_split.init_global_rowid_context;
     ASSERT_TRUE(reader.prepare_split(retained_split).ok());
+    EXPECT_EQ(mappings, 1);
     EXPECT_EQ(profile.get_counter("RuntimeFilterPartitionPrunedRangeNum")->value(), 1);
+}
+
+TEST(NativeTableReaderTest, DecodedPartitionChargesEndAtFileEof) {
+    auto partition = make_table_column(0, "part", std::make_shared<DataTypeString>());
+    partition.is_partition_key = true;
+    std::vector<ColumnDefinition> columns {partition};
+    set_name_identifiers(&columns);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "decoded-partition");
+    auto file = std::make_shared<FakeFileReaderState>();
+    file->eof_with_first_batch = false;
+    FakeTableReader reader({}, file);
+    ASSERT_TRUE(reader.init({.projected_columns = columns,
+                             .conjuncts = {},
+                             .format = FileFormat::PARQUET,
+                             .scan_params = nullptr,
+                             .io_ctx = nullptr,
+                             .runtime_state = &state,
+                             .scanner_profile = nullptr})
+                        .ok());
+    constexpr int64_t bytes = 64 * 1024;
+    SplitReadOptions split;
+    split.current_range.__set_path("fake-table-reader-input");
+    split.partition_values.emplace("part",
+                                   Field::create_field<TYPE_STRING>(std::string(bytes, 'x')));
+    ASSERT_TRUE(SplitPayloadCharge::reserve(bytes, tracker, &split.partition_charge).ok());
+    tracker->set_limit(bytes);
+    EXPECT_TRUE(reader.prepare_split(split).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    tracker->set_limit(3 * bytes);
+    ASSERT_TRUE(reader.prepare_split(split).ok());
+    EXPECT_EQ(tracker->consumption(), 2 * bytes);
+    bool eos = false;
+    Block block = build_table_block(columns);
+    ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    ASSERT_FALSE(eos);
+    EXPECT_EQ(tracker->consumption(), 3 * bytes);
+    block = build_table_block(columns);
+    ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+    ASSERT_TRUE(eos);
+    // A later batch can now use the memory held by both the runtime and its mapper.
+    EXPECT_EQ(tracker->consumption(), bytes);
+    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST(NativeTableReaderTest, PrepareSplitDoesNotEvaluateNonDeterministicPartitionPredicate) {
@@ -2656,10 +2714,23 @@ TEST(NativeTableReaderTest, PhysicalSplitsUseFeTargetAndMergeSmallTail) {
     FileScanSplit source_split;
     source_split.range = split_options.current_range;
     source_split.is_source_split = true;
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "shared-source");
+    ASSERT_TRUE(
+            SplitPayloadCharge::acquire(source_split.range, tracker, &source_split.payload_charge)
+                    .ok());
+    const auto source_bytes = tracker->consumption();
     const auto plan = TEST_TRY(reader.build_physical_splits(source_split));
     ASSERT_TRUE(plan.has_value());
     const auto& children = *plan;
     ASSERT_EQ(children.size(), 2);
+    // Refinement creates exactly one additional descriptor shared by all physical children.
+    ASSERT_NE(children[0].payload_charge, nullptr);
+    EXPECT_EQ(children[0].payload_charge, children[1].payload_charge);
+    EXPECT_NE(children[0].payload_charge, source_split.payload_charge);
+    EXPECT_EQ(tracker->consumption(), 2 * source_bytes);
+    source_split.payload_charge.reset();
+    EXPECT_EQ(tracker->consumption(), source_bytes);
     EXPECT_EQ(children[0].start_offset, 0);
     EXPECT_EQ(children[0].size, 200);
     EXPECT_EQ(children[0].format_split_id, 0);

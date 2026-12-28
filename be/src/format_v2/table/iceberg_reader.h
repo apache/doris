@@ -71,6 +71,7 @@ public:
     }
 
 protected:
+    std::optional<TFileEncryptionInfo> take_file_encryption() override;
     Status plan_file_mapping(format::TableFileMappingPlan* plan) override {
         RETURN_IF_ERROR(annotate_file_schema(&plan->schema));
         plan->options.mode = _mapping_mode(plan->schema);

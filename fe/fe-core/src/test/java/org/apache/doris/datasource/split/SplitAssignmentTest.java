@@ -202,6 +202,19 @@ public class SplitAssignmentTest {
     }
 
     @Test
+    void finishReleasesDemandCallbackBeforeQueueDrain() throws Exception {
+        Runnable demand = () -> Assertions.fail("Finished assignments cannot request more splits");
+        java.lang.reflect.Field field = SplitAssignment.class.getDeclaredField("moreSplitsRequestedCallback");
+        field.setAccessible(true);
+        splitAssignment.setMoreSplitsRequestedCallback(demand);
+        Assertions.assertSame(demand, field.get(splitAssignment));
+        splitAssignment.finishSchedule();
+        Assertions.assertNotSame(demand, field.get(splitAssignment));
+        splitAssignment.setMoreSplitsRequestedCallback(demand);
+        Assertions.assertNotSame(demand, field.get(splitAssignment));
+    }
+
+    @Test
     void demandCallbackStopsWithTheAssignment() {
         java.util.concurrent.atomic.AtomicInteger requested = new java.util.concurrent.atomic.AtomicInteger();
         splitAssignment.setMoreSplitsRequestedCallback(requested::incrementAndGet);

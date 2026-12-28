@@ -178,7 +178,12 @@ void write_mixed_id_position_delete_parquet(
                               .ValueOrDie();
         PARQUET_THROW_NOT_OK(writer->WriteTable(*table, 1));
         *group_boundary = (*output)->Tell().ValueOrDie();
-        PARQUET_THROW_NOT_OK(writer->WriteTable(*table, 1));
+        // A warm footer hit must decode the second slice instead of replaying the first one.
+        auto second_row =
+                arrow::StructArray::Make({int32_array(43), int32_array(99)}, {legacy_a, idless_b})
+                        .ValueOrDie();
+        auto second = arrow::Table::Make(schema, {*path_array, *pos_array, second_row});
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*second, 1));
         PARQUET_THROW_NOT_OK(writer->Close());
         return;
     }
@@ -295,11 +300,11 @@ TFileRangeDesc native_position_delete_range(const std::string& path,
     return range;
 }
 
-void verify_mixed_id_position_delete_row(const Block& block, bool eos) {
+void verify_mixed_id_position_delete_row(const Block& block, bool eos, int expected) {
     ASSERT_FALSE(eos);
     ASSERT_EQ(1, block.rows());
     ASSERT_FALSE(struct_child_is_null_at(block, "row", 0, 0));
-    EXPECT_EQ(42, struct_int_at(block, "row", 0, 0));
+    EXPECT_EQ(expected, struct_int_at(block, "row", 0, 0));
     // Once any file field has an Iceberg id, the id-less sibling is absent rather than name-bound.
     EXPECT_TRUE(struct_child_is_null_at(block, "row", 1, 0));
 }
@@ -393,7 +398,7 @@ void run_mixed_id_position_delete_test(
             const auto read_status = reader.get_block(&block, &eos);
             ASSERT_TRUE(read_status.ok()) << read_status;
             if (block.rows() != 0) {
-                verify_mixed_id_position_delete_row(block, eos);
+                verify_mixed_id_position_delete_row(block, eos, 42 + slice);
                 rows += block.rows();
             }
         }

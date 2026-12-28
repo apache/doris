@@ -22,6 +22,9 @@
 #include <unordered_map>
 #include <utility>
 
+#include "common/status.h"
+#include "util/defer_op.h"
+
 namespace doris::format::parquet {
 class NativeParquetMetadata;
 
@@ -37,15 +40,61 @@ public:
         size_t bytes;
     };
 
-    std::shared_ptr<const NativeParquetMetadata> get(const std::string& identity) {
-        std::lock_guard<std::mutex> lock(_mutex);
-        auto found = _entries.find(identity);
-        // For example, a different column DEK must take the cold authentication path.
-        if (found == _entries.end()) {
-            return nullptr;
+    using Metadata = std::shared_ptr<const NativeParquetMetadata>;
+
+    Metadata get(const std::string& identity) {
+        std::lock_guard lock(_mutex);
+        return lookup(identity);
+    }
+
+    template <typename Loader>
+    Status get_or_load(const std::string& identity, Metadata* result, Loader&& load) {
+        std::shared_ptr<Pending> pending;
+        {
+            std::lock_guard lock(_mutex);
+            *result = lookup(identity);
+            if (*result) {
+                return Status::OK();
+            }
+            auto it = _loads.find(identity);
+            if (it == _loads.end()) {
+                it = _loads.emplace(identity, std::make_shared<Pending>()).first;
+            }
+            pending = it->second;
         }
-        _lru.splice(_lru.begin(), _lru, found->second);
-        return found->second->metadata;
+        Defer retire {[&] {
+            std::lock_guard lock(_mutex);
+            // Only the map and this caller remain. Keep a failed load retryable by a waiting reader.
+            if (pending.use_count() == 2) {
+                _loads.erase(identity);
+            } else {
+                pending.reset();
+            }
+        }};
+        // Serialize authentication and charging only for identical files. Even an oversized
+        // result can be handed directly to waiters without retaining it in the LRU.
+        std::lock_guard load_lock(pending->mutex);
+        if (!pending->metadata) {
+            RETURN_IF_ERROR(load(&pending->metadata));
+        }
+        *result = pending->metadata;
+        return Status::OK();
+    }
+
+    bool evict_idle() {
+        // Release only cache-owned footers. Active readers keep their original query charge.
+        std::list<Entry> idle;
+        std::lock_guard lock(_mutex);
+        for (auto it = _lru.begin(); it != _lru.end();) {
+            if (it->metadata.use_count() == 1) {
+                _bytes -= it->bytes;
+                _entries.erase(it->identity);
+                idle.splice(idle.end(), _lru, it++);
+            } else {
+                ++it;
+            }
+        }
+        return !idle.empty();
     }
 
     std::shared_ptr<const NativeParquetMetadata> put(
@@ -60,7 +109,6 @@ public:
         std::list<Entry> evicted;
         std::lock_guard<std::mutex> lock(_mutex);
         auto found = _entries.find(identity);
-        // Concurrent cold readers authenticate outside the mutex; keep one successful result.
         if (found != _entries.end()) {
             _lru.splice(_lru.begin(), _lru, found->second);
             return found->second->metadata;
@@ -84,7 +132,22 @@ public:
     }
 
 private:
+    struct Pending {
+        std::mutex mutex;
+        Metadata metadata;
+    };
+
+    Metadata lookup(const std::string& identity) {
+        auto found = _entries.find(identity);
+        if (found == _entries.end()) {
+            return nullptr;
+        }
+        _lru.splice(_lru.begin(), _lru, found->second);
+        return found->second->metadata;
+    }
+
     std::mutex _mutex;
+    std::unordered_map<std::string, std::shared_ptr<Pending>> _loads;
     std::list<Entry> _lru;
     std::unordered_map<std::string, std::list<Entry>::iterator> _entries;
     size_t _bytes = 0;

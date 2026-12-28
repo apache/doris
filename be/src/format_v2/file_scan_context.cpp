@@ -32,22 +32,20 @@ public:
     void write_virt(const uint8_t*, uint32_t length) override { bytes += length; }
     int64_t bytes = 0;
 };
-} // namespace
 
-Status SplitPayloadCharge::acquire(const TFileRangeDesc& range,
-                                   const std::shared_ptr<MemTrackerLimiter>& tracker,
-                                   std::shared_ptr<SplitPayloadCharge>* charge) {
+size_t key_nodes(const TFileEncryptionInfo& info) {
+    // Estimate each ordered-map node including its links and color/alignment.
+    return info.column_keys.size() *
+           (sizeof(decltype(info.column_keys)::value_type) + 4 * sizeof(void*));
+}
+
+int64_t retained_range_bytes(const TFileRangeDesc& range) {
     auto sink = std::make_shared<SplitSizeSink>();
     apache::thrift::protocol::TBinaryProtocol protocol(sink);
     range.write(&protocol);
     // Wire bytes cover variable-length values but omit the native objects in repeated
     // fields. Short delete paths can otherwise hide most of a large descriptor vector.
     const auto& iceberg = range.table_format_params.iceberg_params;
-    auto key_nodes = [](const TFileEncryptionInfo& info) {
-        // Estimate each ordered-map node including its links and color/alignment.
-        return info.column_keys.size() *
-               (sizeof(decltype(info.column_keys)::value_type) + 4 * sizeof(void*));
-    };
     size_t storage =
             sizeof(TFileRangeDesc) +
             (range.columns_from_path.capacity() + range.columns_from_path_keys.capacity()) *
@@ -59,7 +57,33 @@ Status SplitPayloadCharge::acquire(const TFileRangeDesc& range,
         storage += (file.field_ids.capacity() - file.field_ids.size()) * sizeof(int32_t) +
                    key_nodes(file.encryption_info);
     }
-    return reserve(sink->bytes + cast_set<int64_t>(storage), tracker, charge);
+    return sink->bytes + cast_set<int64_t>(storage);
+}
+} // namespace
+
+Status SplitPayloadCharge::acquire(const TFileRangeDesc& range,
+                                   const std::shared_ptr<MemTrackerLimiter>& tracker,
+                                   std::shared_ptr<SplitPayloadCharge>* charge) {
+    return reserve(retained_range_bytes(range), tracker, charge);
+}
+
+Status SplitPayloadCharge::reserve_keys(const TFileEncryptionInfo& info,
+                                        const std::shared_ptr<MemTrackerLimiter>& tracker,
+                                        std::shared_ptr<SplitPayloadCharge>* charge) {
+    size_t bytes = info.key.size() + info.aad_prefix.size() + key_nodes(info);
+    for (const auto& entry : info.column_keys) {
+        bytes += entry.second.size();
+    }
+    return reserve(cast_set<int64_t>(bytes), tracker, charge);
+}
+
+void SplitPayloadCharge::shrink_to(const TFileRangeDesc& range) {
+    const auto bytes = retained_range_bytes(range);
+    if (bytes < _bytes) {
+        // Keep the surviving range charged continuously while returning the discarded payload.
+        _tracker->release(_bytes - bytes);
+        _bytes = bytes;
+    }
 }
 
 Status SplitPayloadCharge::duplicate(const std::shared_ptr<SplitPayloadCharge>& source,

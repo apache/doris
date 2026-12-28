@@ -292,9 +292,18 @@ public final class IcebergV4FileIO implements FileIO {
         return location;
     }
 
+    /** Resolve producer provenance without exposing a catalog snapshot's cached manifest descriptors. */
+    public interface ManifestListLookup {
+        ManifestListFile manifestList(long snapshotId);
+    }
+
     private synchronized LoadingCache<Long, MetadataHeader> snapshots() {
         if (snapshotHeaders == null) {
             snapshotHeaders = Caffeine.newBuilder().maximumSize(256).build(id -> {
+                if (metadata instanceof ManifestListLookup) {
+                    ManifestListFile list = ((ManifestListLookup) metadata).manifestList(id);
+                    return list == null ? null : snapshotHeader(list, id);
+                }
                 Snapshot snapshot = metadata == null ? null : metadata.snapshot(id);
                 String path = snapshot == null ? null : snapshot.manifestListLocation();
                 return path == null ? null : snapshotHeader(DorisRelocatedFiles.manifestList(snapshot), id);

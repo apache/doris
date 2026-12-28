@@ -521,7 +521,8 @@ const std::string RowIdStorageReader::TopNLazyMaterializationSecondPhaseRowsRead
 const std::string RowIdStorageReader::TopNLazyMaterializationSecondPhaseSegmentsRead =
         "TopNLazyMaterializationSecondPhaseSegmentsRead";
 
-TFileRangeDesc RowIdStorageReader::build_external_fetch_range(const TFileRangeDesc& source_range) {
+TFileRangeDesc RowIdStorageReader::build_external_fetch_range(const TFileRangeDesc& source_range,
+                                                              SplitPayloadCharge* fetch_charge) {
     // Rows were selected after delete filtering. Preserve the original path and row lineage
     // needed by virtual columns, and do not mutate the FileMapping shared by other fetches.
     auto range = source_range;
@@ -530,6 +531,9 @@ TFileRangeDesc RowIdStorageReader::build_external_fetch_range(const TFileRangeDe
     auto& iceberg = range.table_format_params.iceberg_params;
     std::vector<TIcebergDeleteFileDesc>().swap(iceberg.delete_files);
     iceberg.__isset.delete_files = true;
+    if (fetch_charge && !source_range.table_format_params.iceberg_params.delete_files.empty()) {
+        fetch_charge->shrink_to(range);
+    }
     return range;
 }
 
@@ -601,6 +605,9 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
         const TFileScanRangeParams& rpc_scan_params,
         const std::unordered_map<std::string, int>& colname_to_slot_id,
         std::counting_semaphore<>& semaphore, TupleDescriptor& tuple_desc) {
+    auto& external_info = file_mapping->get_external_file_info();
+    // Result blocks outlive the worker and are freed on the RPC tracker. Only the
+    // retained split and its reopened footer use the originating query's budget.
     SCOPED_ATTACH_TASK(ExecEnv::GetInstance()->rowid_storage_reader_tracker());
     signal::set_signal_task_id(query_id);
 
@@ -620,11 +627,11 @@ Status RowIdStorageReader::read_external_row_from_file_mapping(
 
     scan_blocks[idx] = Block(scan_slots, read_ids.size());
 
-    auto& external_info = file_mapping->get_external_file_info();
     // The fetch range is a private copy so concurrent readers keep the original mapping intact.
     std::shared_ptr<SplitPayloadCharge> fetch_charge;
     RETURN_IF_ERROR(SplitPayloadCharge::duplicate(external_info.payload_charge, &fetch_charge));
-    auto scan_range_desc = build_external_fetch_range(external_info.scan_range_desc);
+    auto scan_range_desc =
+            build_external_fetch_range(external_info.scan_range_desc, fetch_charge.get());
 
     std::unique_ptr<RuntimeProfile> sub_runtime_profile =
             std::make_unique<RuntimeProfile>("ExternalRowIDFetcher");

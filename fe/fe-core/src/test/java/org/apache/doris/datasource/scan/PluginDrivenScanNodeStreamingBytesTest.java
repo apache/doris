@@ -19,6 +19,7 @@ package org.apache.doris.datasource.scan;
 
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.profile.SummaryProfile;
+import org.apache.doris.connector.iceberg.IcebergScanRange;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
@@ -118,18 +119,7 @@ class PluginDrivenScanNodeStreamingBytesTest {
                             .setScanRange(new TScanRange().setExtScanRange(new TExternalScanRange()
                                     .setFileScanRange(new TFileScanRange().setRanges(List.of(range)))));
                 }, Map.of(), List.of(), true, 1024, 1024);
-        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
-        Deencapsulation.setField(node, "metadataRead", Optional.empty());
-        Deencapsulation.setField(node, "sessionVariable", new SessionVariable());
-        Deencapsulation.setField(node, "connectorSession", Mockito.mock(ConnectorSession.class));
-        Deencapsulation.setField(node, "splitAssignment", assignment);
-        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
-        Mockito.when(provider.streamSplits(Mockito.any(), Mockito.any())).thenReturn(input);
-        ConnectorScanRequest request = ConnectorScanRequest.builder(Mockito.mock(ConnectorTableHandle.class),
-                List.of()).build();
-        // The reflection helper infers parameter types from values and rejects null arguments.
-        SplitProducer.BatchSource source = Deencapsulation.invoke(node, "createStreamingBatchSource",
-                provider, request, new SummaryProfile());
+        SplitProducer.BatchSource source = streamingSource(input, assignment);
         Queue<Runnable> tasks = new ArrayDeque<>();
         new SplitProducer(assignment, tasks::add, source, failure -> {
             if (failure != null) {
@@ -160,6 +150,42 @@ class PluginDrivenScanNodeStreamingBytesTest {
             assignment.stop();
             runUntilIdle(tasks);
         }
+    }
+
+    @Test
+    void largeIcebergPartitionEndsStagingBeforeReadingTheNextFile() throws Exception {
+        SplitAssignment assignment = Mockito.mock(SplitAssignment.class);
+        Mockito.when(assignment.getSplitBatchSize()).thenReturn(8);
+        Mockito.when(assignment.needMoreSplit()).thenReturn(true);
+        ConnectorSplitSource input = Mockito.mock(ConnectorSplitSource.class);
+        AtomicInteger generated = new AtomicInteger();
+        Mockito.when(input.hasNext()).thenAnswer(ignored -> generated.get() < 2);
+        Mockito.when(input.next()).thenAnswer(ignored -> new IcebergScanRange.Builder()
+                .path("data-" + generated.incrementAndGet() + ".parquet")
+                .partitionDataJson("a".repeat(4 << 20)).build());
+        try (SplitProducer.BatchSource source = streamingSource(input, assignment)) {
+            // Queue backpressure starts only after this batch has been materialized.
+            Assertions.assertEquals(1, source.getNextBatch().size());
+            Assertions.assertEquals(1, generated.get());
+            Assertions.assertEquals(1, source.getNextBatch().size());
+            Assertions.assertTrue(source.getNextBatch().isEmpty());
+        }
+    }
+
+    private static SplitProducer.BatchSource streamingSource(ConnectorSplitSource input, SplitAssignment assignment)
+            throws Exception {
+        PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
+        Deencapsulation.setField(node, "metadataRead", Optional.empty());
+        Deencapsulation.setField(node, "sessionVariable", new SessionVariable());
+        Deencapsulation.setField(node, "connectorSession", Mockito.mock(ConnectorSession.class));
+        Deencapsulation.setField(node, "splitAssignment", assignment);
+        ConnectorScanPlanProvider provider = Mockito.mock(ConnectorScanPlanProvider.class);
+        Mockito.when(provider.streamSplits(Mockito.any(), Mockito.any())).thenReturn(input);
+        ConnectorScanRequest request = ConnectorScanRequest.builder(Mockito.mock(ConnectorTableHandle.class),
+                List.of()).build();
+        // The reflection helper infers parameter types from values and rejects null arguments.
+        return Deencapsulation.invoke(node, "createStreamingBatchSource",
+                provider, request, new SummaryProfile());
     }
 
     private static void runUntilIdle(Queue<Runnable> tasks) {

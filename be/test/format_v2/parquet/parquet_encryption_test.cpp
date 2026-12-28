@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <filesystem>
@@ -1332,15 +1333,59 @@ TEST(ParquetEncryptionTest, QueryChargeFollowsLastAuthenticatedFooterOwner) {
     }
 }
 
+TEST(ParquetEncryptionTest, ReopenedFooterUsesOriginalQueryBudgetOnRpcWorker) {
+    auto query =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fetch-footer", 1);
+    auto info = parameters();
+    auto bytes = encrypted_file();
+    io::FileDescription description;
+    ParquetFileContext context;
+    auto open = [&] {
+        return context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
+                            description, false, false, &info, nullptr, false, nullptr, query);
+    };
+    EXPECT_TRUE(open().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(query->consumption(), 0);
+    query->set_limit(1 << 20);
+    ASSERT_TRUE(open().ok());
+    EXPECT_GT(query->consumption(), 0);
+    ASSERT_TRUE(context.close().ok());
+    EXPECT_EQ(query->consumption(), 0);
+}
+
+TEST(ParquetEncryptionTest, ColdFooterAdmissionReclaimsOnlyIdleOwners) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "footer-pressure");
+    SCOPED_ATTACH_TASK(tracker);
+    auto info = parameters();
+    AuthenticatedFooterCache cache;
+    auto first = std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 1024);
+    auto next = std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 1024);
+    ASSERT_TRUE(first->charge_encrypted_footer(info, &cache).ok());
+    cache.put("first", first, first->estimated_cache_bytes());
+    auto limit = tracker->consumption();
+    tracker->set_limit(limit);
+    EXPECT_FALSE(next->charge_encrypted_footer(info, &cache).ok());
+    EXPECT_EQ(cache.get("first"), first);
+    first.reset();
+    ASSERT_TRUE(next->charge_encrypted_footer(info, &cache).ok());
+    EXPECT_EQ(cache.get("first"), nullptr);
+    EXPECT_EQ(tracker->consumption(), limit);
+}
+
 TEST(ParquetEncryptionTest, ScanCacheChargesParsedChunkAndNestedVectorCapacity) {
     tparquet::FileMetaData footer;
     footer.schema.resize(16);
     footer.row_groups.resize(1);
     auto& group = footer.row_groups.front();
     group.columns.resize(16);
-    group.columns.front().meta_data.path_in_schema.resize(128);
     group.columns.back().meta_data.size_statistics.definition_level_histogram.resize(4096);
+    NativeParquetMetadata without_path(footer, 1024);
+    group.columns.front().meta_data.path_in_schema.resize(128);
     NativeParquetMetadata metadata(std::move(footer), 1024);
+    // A fixed schema allowance must not hide a missing nested path allocation.
+    EXPECT_GE(metadata.estimated_cache_bytes(),
+              without_path.estimated_cache_bytes() + 128 * sizeof(std::string));
     EXPECT_GE(metadata.estimated_cache_bytes(),
               metadata.get_mem_size() +
                       16 * (sizeof(NativeFieldSchema) + sizeof(tparquet::ColumnChunk)) +
@@ -1351,6 +1396,7 @@ TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata)
     const auto bytes = encrypted_file();
     const auto info = parameters();
     ShardedKVCache cache(1);
+    std::atomic<int64_t> reads = 0;
     std::vector<std::future<std::shared_ptr<const ParquetSharedFileContext>>> workers;
     for (int index = 0; index < 8; ++index) {
         workers.push_back(std::async(std::launch::async, [&] {
@@ -1361,6 +1407,7 @@ TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata)
                     context.open(std::make_shared<EncryptionMemoryReader>(bytes), nullptr, false,
                                  description, false, false, &info, nullptr, false, &cache);
             EXPECT_TRUE(status.ok()) << status;
+            reads += context.native_footer_read_calls;
             auto shared = context.shared_file_context;
             EXPECT_TRUE(context.close().ok());
             return shared;
@@ -1369,6 +1416,7 @@ TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata)
     for (auto& worker : workers) {
         ASSERT_EQ(worker.wait_for(std::chrono::seconds(10)), std::future_status::ready);
     }
+    EXPECT_EQ(reads.load(), 1);
     auto first = workers.front().get();
     ASSERT_NE(first, nullptr);
     for (size_t index = 1; index < workers.size(); ++index) {

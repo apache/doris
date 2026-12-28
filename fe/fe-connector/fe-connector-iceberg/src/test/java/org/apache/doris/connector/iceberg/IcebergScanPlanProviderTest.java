@@ -414,12 +414,12 @@ public class IcebergScanPlanProviderTest {
 
     @Test
     public void oneEagerEncryptedFileFitsTheRetainedKeyBudget() {
-        exerciseEagerKeyBudget(1);
+        exerciseEagerKeyBudget(1, false);
     }
 
     @Test
     public void eagerKeyBudgetAccumulatesAcrossDistinctFiles() {
-        exerciseEagerKeyBudget(8);
+        exerciseEagerKeyBudget(8, false);
     }
 
     @Test
@@ -437,17 +437,11 @@ public class IcebergScanPlanProviderTest {
         Table table = createTable(name, SCHEMA, PartitionSpec.unpartitioned());
         table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath("s3://bucket/data.parquet")
                 .withFileSizeInBytes(128).withRecordCount(8).withFormat("parquet").build()).commit();
-        byte[] metadata = new byte[22];
-        metadata[0] = 1;
-        metadata[1] = 32;
-        Arrays.fill(metadata, 2, 18, (byte) 7);
-        metadata[18] = 2;
-        metadata[19] = 2;
-        metadata[20] = 9;
+        byte[] metadata = testKeyMetadata();
         org.apache.iceberg.RowDelta delta = table.newRowDelta();
         for (int index = 0; index < files; index++) {
             delta.addDeletes(org.apache.iceberg.FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
-                    .withPath("s3://bucket/delete-" + index + ".parquet").withFileSizeInBytes(96L << 20)
+                    .withPath("s3://bucket/delete-" + index + ".parquet").withFileSizeInBytes(128L << 20)
                     .withRecordCount(1).withFormat(org.apache.iceberg.FileFormat.PARQUET)
                     .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build());
         }
@@ -464,7 +458,8 @@ public class IcebergScanPlanProviderTest {
             ConnectorScanRequest request = ConnectorScanRequest.builder(IcebergTableHandle.forSystemTable(
                     "db1", name, "position_deletes", -1L, null, -1L), List.of()).build();
             if (files == 1) {
-                Assertions.assertTrue(provider.planScan(null, request).size() > 1,
+                // Four independent 273-byte charges would exceed 1 KiB.
+                Assertions.assertTrue(provider.planScan(null, request).size() >= 4,
                         "Slices of one parent retain one shared key carrier");
             } else {
                 IllegalArgumentException failure = Assertions.assertThrows(
@@ -474,22 +469,39 @@ public class IcebergScanPlanProviderTest {
         }
     }
 
-    private void exerciseEagerKeyBudget(int files) {
-        Table table = createTable("eager_key_budget_" + files, SCHEMA, PartitionSpec.unpartitioned());
-        byte[] metadata = new byte[22];
-        metadata[0] = 1;
-        metadata[1] = 32;
-        Arrays.fill(metadata, 2, 18, (byte) 7);
-        metadata[18] = 2;
-        metadata[19] = 2;
-        metadata[20] = 9;
+    @Test
+    public void eagerBudgetIncludesDeletionVectorKeysOnPlaintextData() {
+        exerciseEagerKeyBudget(1, true);
+        exerciseEagerKeyBudget(8, true);
+    }
+
+    private void exerciseEagerKeyBudget(int files, boolean encryptedDeletes) {
+        String name = "eager_key_budget_" + files + "_" + encryptedDeletes;
+        Table table = createTable(name, SCHEMA, PartitionSpec.unpartitioned(), Map.of("format-version", "3"));
         org.apache.iceberg.AppendFiles append = table.newAppend();
         for (int index = 0; index < files; index++) {
-            append.appendFile(DataFiles.builder(table.spec()).withPath("s3://bucket/key-" + index + ".parquet")
-                    .withFileSizeInBytes(96L << 20).withRecordCount(1).withFormat("parquet")
-                    .withEncryptionKeyMetadata(ByteBuffer.wrap(metadata)).build());
+            DataFiles.Builder data = DataFiles.builder(table.spec()).withPath("s3://bucket/key-" + index + ".parquet")
+                    .withFileSizeInBytes(128L << 20).withRecordCount(4).withFormat("parquet");
+            if (!encryptedDeletes) {
+                data.withEncryptionKeyMetadata(ByteBuffer.wrap(testKeyMetadata()));
+            }
+            append.appendFile(data.build());
         }
         append.commit();
+        if (encryptedDeletes) {
+            // Each parent fits by itself. Only accounting for attached deletes can exceed the scan limit.
+            org.apache.iceberg.RowDelta delta = table.newRowDelta();
+            for (int index = 0; index < files; index++) {
+                byte[] key = testKeyMetadata();
+                key[2] = (byte) index;
+                delta.addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                        .withReferencedDataFile("s3://bucket/key-" + index + ".parquet")
+                        .withPath("s3://bucket/dv-" + index + ".puffin").withFormat(FileFormat.PUFFIN)
+                        .withFileSizeInBytes(100).withRecordCount(1).withContentOffset(4L).withContentSizeInBytes(40L)
+                        .withEncryptionKeyMetadata(ByteBuffer.wrap(key)).build());
+            }
+            delta.commit();
+        }
         try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
             IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
                     IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
@@ -500,9 +512,10 @@ public class IcebergScanPlanProviderTest {
                 }
             };
             ConnectorScanRequest request = ConnectorScanRequest.builder(
-                    new IcebergTableHandle("db1", "eager_key_budget_" + files), List.of()).build();
+                    new IcebergTableHandle("db1", name), List.of()).build();
             if (files == 1) {
-                Assertions.assertTrue(provider.planScan(null, request).size() > 1,
+                // Four independent 273-byte charges would exceed 1 KiB.
+                Assertions.assertTrue(provider.planScan(null, request).size() >= 4,
                         "Slices of one parent retain one shared key carrier");
             } else {
                 IllegalArgumentException failure = Assertions.assertThrows(

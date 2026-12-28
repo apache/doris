@@ -417,11 +417,11 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                     def expected = sql "${summary} FROM ${plain}\$manifests ORDER BY partition_spec_id"
                     assertEquals([0, 1], expected.collect { it[0] as Integer })
                     assertEquals(expected, sql("${summary} FROM ${rich}\$manifests ORDER BY partition_spec_id"))
-                    // The second phase must bind renamed fields and defaults by field ID.
+                    // Include a non-null pre-rename payload so a missed field-ID lookup cannot look correct.
                     for (int threshold : [-1, 10]) {
                         String top = "SELECT /*+ SET_VAR(topn_lazy_materialization_threshold=${threshold}) */ " +
                                 "renamed_payload, added_text, record_id FROM ${rich} " +
-                                "WHERE record_id BETWEEN 2 AND 5 ORDER BY record_id DESC LIMIT 3"
+                                "WHERE record_id BETWEEN 2 AND 5 ORDER BY record_id DESC LIMIT 4"
                         explain {
                             sql(top)
                             if (threshold > 0) {
@@ -431,7 +431,7 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                             }
                         }
                         assertEquals([["payload-5", "added-5", 5L], ["payload-4", "added-4", 4L],
-                                      [null, "initial-default", 3L]], sql(top))
+                                      [null, "initial-default", 3L], ["payload-2", "initial-default", 2L]], sql(top))
                     }
                 }
             }
@@ -508,9 +508,20 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
             long before = fixture("/kms/access", "GET").decryptRequests as Long
             assertEquals([1, 2, 3, 4], (sql "SELECT id FROM ${encrypted} ORDER BY id").collect { it[0] as Integer })
             assertTrue((fixture("/kms/access", "GET").decryptRequests as Long) > before)
+            String dvQuery = "SELECT pos FROM ${dvTable}\$position_deletes ORDER BY pos"
+            assertEquals([0L, 1L], (sql dvQuery).collect { it[0] as Long })
             long beforeDeniedNotModified = fixture("/rest/access", "GET").encryptedNotModifiedResponses as Long
             try {
                 fixture("/kms/access/deny", "POST")
+                // A warm v3 table can mask a fresh v4 response in the aggregate 304 counter.
+                long beforeDv = fixture("/rest/access", "GET").encryptedDvNotModifiedResponses as Long
+                test {
+                    sql dvQuery
+                    exception "Fixture decrypt permission revoked (Service: Kms, Status Code: 403"
+                }
+                if (flavor == "rest") {
+                    assertTrue((fixture("/rest/access", "GET").encryptedDvNotModifiedResponses as Long) > beforeDv)
+                }
                 // A cached count or TopN must not bypass key checks on data with independent delete keys.
                 String protectedRows = "${catalog}.iceberg_encryption_delete_db.native_deletes_7_v3"
                 ["SELECT COUNT(*) FROM ${protectedRows}",
@@ -532,7 +543,6 @@ suite("test_iceberg_encryption_native_read_integration", "p0,external,nonConcurr
                     }
                 }
                 for (String query : ["SELECT path FROM ${manifests} LIMIT 1",
-                                     "SELECT pos FROM ${dvTable}\$position_deletes ORDER BY pos",
                                      "SELECT id FROM ${encrypted} FOR VERSION AS OF ${reference.snapshotIds[0]} ORDER BY id"]) {
                     test {
                         sql query
