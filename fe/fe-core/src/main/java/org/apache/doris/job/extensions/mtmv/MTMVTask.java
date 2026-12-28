@@ -1689,11 +1689,33 @@ public class MTMVTask extends AbstractTask {
             Database mvDb = (Database) mtmv.getDatabase();
             Set<TableNameInfo> excluded = mtmv.getExcludedTriggerTables();
             for (BaseTableInfo baseTableInfo : relation.getBaseTables()) {
-                OlapTable baseTable = (OlapTable) MTMVUtil.getTable(baseTableInfo);
+                // Resolve the live table first so the exclusion check uses its current qualifiers
+                // (required for legacy ID-only entries and lower_case_table_names=2 casing changes).
+                // Only fall back to recorded qualifiers if lookup fails for an excluded table.
+                TableIf table;
+                try {
+                    table = MTMVUtil.getTable(baseTableInfo);
+                } catch (AnalysisException e) {
+                    if (!Strings.isNullOrEmpty(baseTableInfo.getCtlName())
+                            && !Strings.isNullOrEmpty(baseTableInfo.getDbName())
+                            && !Strings.isNullOrEmpty(baseTableInfo.getTableName())
+                            && MTMVPartitionUtil.isTableExcluded(excluded,
+                                    new TableNameInfo(baseTableInfo.getCtlName(),
+                                            baseTableInfo.getDbName(), baseTableInfo.getTableName()))) {
+                        continue;
+                    }
+                    throw e;
+                }
                 if (MTMVPartitionUtil.isTableExcluded(excluded,
-                        new TableNameInfo(baseTable.getFullQualifiers()))) {
+                        new TableNameInfo(table.getFullQualifiers()))) {
                     continue;
                 }
+                if (!(table instanceof OlapTable)) {
+                    throw new JobException("Failed to reconcile IVM streams for mv=" + mtmv.getName()
+                            + ": base table " + table.getName() + " is not an OlapTable (type="
+                            + table.getType() + ")");
+                }
+                OlapTable baseTable = (OlapTable) table;
                 if (usableIvmStream(mvDb, baseTable) != null) {
                     continue;
                 }
