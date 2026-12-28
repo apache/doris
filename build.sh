@@ -517,19 +517,6 @@ if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib/${LAST_THIRDPARTY_LIB}" ||
     fi
 fi
 
-# The patched reader has the same C ABI. Refresh just Paimon on pre-patch installs.
-if [[ ( "${BUILD_BE}" -eq 1 || "${COMPILE_BENCH}" -eq 1 ) &&
-      ! -f "${DORIS_THIRDPARTY}/installed/lib64/.paimon-merge-v1" ]]; then
-    if [[ -f "${DORIS_THIRDPARTY}/patches/paimon-rust-merge.patch" &&
-          -f "${DORIS_THIRDPARTY}/build-thirdparty.sh" ]]; then
-        bash "${DORIS_THIRDPARTY}/build-thirdparty.sh" -j "${PARALLEL}" paimon_rust
-    fi
-    if [[ ! -f "${DORIS_THIRDPARTY}/installed/lib64/.paimon-merge-v1" ]]; then
-        echo "Refresh the compilation image with the patched Paimon Rust reader." >&2
-        exit 1
-    fi
-fi
-
 update_submodule() {
     local submodule_path=$1
     local submodule_name=$2
