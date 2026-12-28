@@ -203,7 +203,7 @@ struct RefreshFSVaultVisitor {
 };
 
 Status CloudStorageEngine::open() {
-    sync_storage_vault();
+    sync_storage_vault(/*bootstrap=*/true);
 
     // Intermediate rowsets of sorting schema change are written to file cache paths, remove the
     // ones left by previous BE processes, e.g. BE crashed during schema change.
@@ -454,7 +454,7 @@ Status CloudStorageEngine::start_bg_threads(std::shared_ptr<WorkloadGroup> wg_sp
     return Status::OK();
 }
 
-void CloudStorageEngine::sync_storage_vault() {
+void CloudStorageEngine::sync_storage_vault(bool bootstrap) {
     // The periodic refresh and a lookup for a missing vault can overlap. Serialize the fetch as
     // well as publication, so an older metadata snapshot cannot overwrite newer credentials.
     // Missing-vault lookups also run in bthreads; waiters must yield while the owner awaits RPC.
@@ -462,7 +462,7 @@ void CloudStorageEngine::sync_storage_vault() {
     cloud::StorageVaultInfos vault_infos;
     bool enable_storage_vault = false;
 
-    auto st = _meta_mgr->get_storage_vault_info(&vault_infos, &enable_storage_vault);
+    auto st = _meta_mgr->get_storage_vault_info(&vault_infos, &enable_storage_vault, bootstrap);
     if (!st.ok()) {
         LOG(WARNING) << "failed to get storage vault info. err=" << st;
         return;

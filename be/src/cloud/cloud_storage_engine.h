@@ -166,7 +166,7 @@ public:
     std::shared_ptr<CloudCumulativeCompactionPolicy> cumu_compaction_policy(
             std::string_view compaction_policy, int64_t tablet_id);
 
-    void sync_storage_vault();
+    void sync_storage_vault(bool bootstrap = false);
 
     io::FileCacheBlockDownloader& file_cache_block_downloader() const {
         return *_file_cache_block_downloader;

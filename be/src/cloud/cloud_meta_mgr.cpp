@@ -1899,16 +1899,18 @@ Status CloudMetaMgr::finish_restore_job(const int64_t tablet_id, bool is_complet
                      });
 }
 
-Status CloudMetaMgr::get_storage_vault_info(StorageVaultInfos* vault_infos, bool* is_vault_mode) {
+Status CloudMetaMgr::get_storage_vault_info(StorageVaultInfos* vault_infos, bool* is_vault_mode,
+                                            bool bootstrap) {
     GetObjStoreInfoRequest req;
     GetObjStoreInfoResponse resp;
     req.set_cloud_unique_id(config::cloud_unique_id);
+    // The synchronous open() fetch must not consume the first business upgrade cooldown.
+    RpcRateLimitCtx ctx {.host_limiters = host_level_ms_rpc_rate_limiters_,
+                         .backpressure_handler = bootstrap ? nullptr : ms_backpressure_handler_};
+    TEST_SYNC_POINT_RETURN_WITH_VALUE("CloudMetaMgr::get_storage_vault_info.before_rpc",
+                                      Status::OK(), ctx.host_limiters, ctx.backpressure_handler);
     Status s = retry_rpc(MetaServiceRPC::GET_OBJ_STORE_INFO, req, &resp,
-                         &MetaService_Stub::get_obj_store_info,
-                         {
-                                 .host_limiters = host_level_ms_rpc_rate_limiters_,
-                                 .backpressure_handler = ms_backpressure_handler_,
-                         });
+                         &MetaService_Stub::get_obj_store_info, ctx);
     if (!s.ok()) {
         return s;
     }

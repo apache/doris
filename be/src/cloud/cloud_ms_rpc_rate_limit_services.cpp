@@ -31,6 +31,13 @@ MSRpcRateLimitServices::MSRpcRateLimitServices()
 
 MSRpcRateLimitServices::~MSRpcRateLimitServices() = default;
 
+void MSRpcRateLimitServices::start_background_threads() {
+    WARN_IF_ERROR(_table_rpc_qps_registry->start_cleanup_thread(),
+                  "[ms-throttle] failed to create table QPS registry cleanup thread");
+    WARN_IF_ERROR(_ms_backpressure_handler->start_tick_thread(),
+                  "[ms-throttle] failed to create tick thread");
+}
+
 void MSRpcRateLimitServices::reset_host_level_rate_limiters() {
     _host_level_ms_rpc_rate_limiters->reset_all();
 }

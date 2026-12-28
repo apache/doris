@@ -44,6 +44,7 @@ public:
         return _ms_backpressure_handler.get();
     }
 
+    void start_background_threads();
     void reset_host_level_rate_limiters();
     void update_backpressure_throttle_params(int top_k, double ratio, double floor_qps);
     void update_backpressure_coordinator_params(int upgrade_cooldown_ticks,

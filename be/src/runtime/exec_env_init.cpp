@@ -495,6 +495,9 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
 
         // Start cluster info background worker for compaction read-write separation
         static_cast<CloudClusterInfo*>(_cluster_info)->start_bg_worker();
+
+        // Publish before open(), but keep worker creation at its original startup phase.
+        _ms_rpc_rate_limit_services->start_background_threads();
     }
 
     _index_policy_mgr = new IndexPolicyMgr();
