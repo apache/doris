@@ -26,10 +26,16 @@
 30
 50
 
+-- !decimal --
+2
+
 -- !zero --
 2
 
 -- !zero_in --
+2
+
+-- !decimal_disabled --
 2
 
 -- !zero_disabled --

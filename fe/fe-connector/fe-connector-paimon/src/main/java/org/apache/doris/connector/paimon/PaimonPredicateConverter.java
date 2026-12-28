@@ -37,10 +37,12 @@ import org.apache.paimon.predicate.PredicateBuilder;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeRoot;
+import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
 
 import java.math.BigDecimal;
+import java.math.RoundingMode;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
@@ -388,11 +390,18 @@ public class PaimonPredicateConverter {
                 return value instanceof Number && ((Number) value).doubleValue() != 0.0d
                         ? ((Number) value).doubleValue() : null;
             case DECIMAL:
-                if (value instanceof BigDecimal) {
-                    BigDecimal bd = (BigDecimal) value;
-                    return Decimal.fromBigDecimal(bd, bd.precision(), bd.scale());
+                if (!(value instanceof BigDecimal)) {
+                    return null;
                 }
-                return null;
+                // Range bitmaps compare unscaled keys. For DECIMAL(3, 0), 1E2 must probe 100.
+                // Paimon's factory rounds HALF_UP, so require an exact scale change first.
+                DecimalType decimal = (DecimalType) paimonType;
+                try {
+                    BigDecimal exact = ((BigDecimal) value).setScale(decimal.getScale(), RoundingMode.UNNECESSARY);
+                    return Decimal.fromBigDecimal(exact, decimal.getPrecision(), decimal.getScale());
+                } catch (ArithmeticException e) {
+                    return null;
+                }
             case VARCHAR:
                 return BinaryString.fromString(value.toString());
             case CHAR:

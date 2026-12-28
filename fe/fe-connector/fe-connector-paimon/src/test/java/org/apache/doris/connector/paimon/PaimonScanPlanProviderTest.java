@@ -61,6 +61,7 @@ import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.Blob;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.deletionvectors.Bitmap64DeletionVector;
@@ -120,6 +121,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.lang.reflect.Proxy;
+import java.math.BigDecimal;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -205,6 +207,35 @@ public class PaimonScanPlanProviderTest {
             Map<String, String> metrics = new HashMap<>();
             renamed.appendMetrics(metrics);
             Assertions.assertEquals("2", metrics.get("file_index_read_failures"));
+        }
+    }
+
+    @Test
+    public void standaloneRangeBitmapUsesColumnScaleForScientificNotation(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "decimal_index");
+            catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.DECIMAL(3, 0))
+                    .option("bucket", "-1").option("file.format", "parquet").option("write-only", "true")
+                    .option("file-index.range-bitmap.columns", "id")
+                    .option("file-index.in-manifest-threshold", "0 B").build(), false);
+            Table table = catalog.getTable(id);
+            // Both manifest ranges include 100, but only the first file has the matching key.
+            GenericRow low = GenericRow.of(Decimal.fromUnscaledLong(99, 3, 0));
+            GenericRow high = GenericRow.of(Decimal.fromUnscaledLong(101, 3, 0));
+            commitRows(table, low, GenericRow.of(Decimal.fromUnscaledLong(100, 3, 0)), high);
+            commitRows(table, low, high);
+            ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                    new ConnectorColumnRef("id", ConnectorType.of("DECIMALV3", 3, 0)),
+                    ConnectorLiteral.ofDecimal(new BigDecimal("1E2"), 3, 0));
+            Map<String, String> disabled = planIndexedScan(
+                    table.copy(Collections.singletonMap("file-index.read.enabled", "false")), 2, null, filter);
+            Assertions.assertFalse(disabled.containsKey("file_index_evaluated_files"));
+            Map<String, String> enabled = planIndexedScan(table, 1, null, filter);
+            Assertions.assertEquals("2", enabled.get("file_index_evaluated_files"));
+            Assertions.assertEquals("1", enabled.get("file_index_skipped_files"));
+            Assertions.assertEquals("0", enabled.get("file_index_read_failures"));
         }
     }
 
@@ -311,6 +342,13 @@ public class PaimonScanPlanProviderTest {
 
     private static Map<String, String> planIndexedScan(Table table, int expectedRanges,
             RecordingConnectorContext context) {
+        ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(5));
+        return planIndexedScan(table, expectedRanges, context, filter);
+    }
+
+    private static Map<String, String> planIndexedScan(Table table, int expectedRanges,
+            RecordingConnectorContext context, ConnectorExpression filter) {
         RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
         ops.table = table;
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
@@ -318,8 +356,6 @@ public class PaimonScanPlanProviderTest {
         ConnectorSession session = sessionWithProps(Collections.emptyMap(), new TestStatementScope());
         PaimonTableHandle handle = new PaimonTableHandle("db", table.name(),
                 Collections.emptyList(), Collections.emptyList());
-        ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
-                new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(5));
         ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
                 Collections.singletonList(new PaimonColumnHandle("id", 0))).filter(Optional.of(filter)).build();
         Assertions.assertEquals(expectedRanges, provider.planScan(session, request).size());

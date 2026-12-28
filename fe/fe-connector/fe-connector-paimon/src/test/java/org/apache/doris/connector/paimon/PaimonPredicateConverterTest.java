@@ -28,6 +28,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.predicate.Equal;
@@ -69,6 +70,26 @@ public class PaimonPredicateConverterTest {
                 new ConnectorColumnRef(colName, ANY),
                 new ConnectorLiteral(ANY, literalValue));
         return converter.convert(cmp);
+    }
+
+    @Test
+    public void decimalPredicatesRequireExactColumnScale() {
+        RowType type = RowType.builder().field("d", DataTypes.DECIMAL(5, 2)).build();
+        for (String literal : Arrays.asList("12.3", "12.300")) {
+            LeafPredicate eq = (LeafPredicate) single(convertEq(type, "d", new BigDecimal(literal)));
+            Decimal value = (Decimal) eq.literals().get(0);
+            Assertions.assertEquals(5, value.precision());
+            Assertions.assertEquals(2, value.scale());
+            Assertions.assertEquals(1230L, value.toUnscaledLong());
+        }
+        Assertions.assertTrue(convertEq(type, "d", new BigDecimal("1000")).isEmpty());
+        ConnectorColumnRef column = new ConnectorColumnRef("d", ConnectorType.of("DECIMALV3", 5, 2));
+        ConnectorLiteral inexact = ConnectorLiteral.ofDecimal(new BigDecimal("12.345"), 5, 3);
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(type);
+        Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                ConnectorComparison.Operator.LT, column, inexact)).isEmpty());
+        Assertions.assertTrue(converter.convert(new ConnectorIn(column, Arrays.asList(
+                ConnectorLiteral.ofDecimal(new BigDecimal("12.3"), 3, 1), inexact), false)).isEmpty());
     }
 
     @Test

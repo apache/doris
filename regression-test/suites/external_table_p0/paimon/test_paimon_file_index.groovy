@@ -40,6 +40,16 @@ suite("test_paimon_file_index", "p0,external") {
             SELECT /*+ COALESCE(1) */ * FROM VALUES (1, 10), (3, 30), (9, 90);
         INSERT INTO paimon.file_index_db.idx_bitmap
             SELECT /*+ COALESCE(1) */ * FROM VALUES (1, 11), (5, 50), (5, 51), (9, 91);
+        DROP TABLE IF EXISTS paimon.file_index_db.idx_decimal;
+        CREATE TABLE paimon.file_index_db.idx_decimal (d DECIMAL(3,0), payload INT)
+            USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='parquet', 'write-only'='true',
+                'file-index.range-bitmap.columns'='d', 'file-index.in-manifest-threshold'='0 B');
+        INSERT INTO paimon.file_index_db.idx_decimal
+            SELECT /*+ COALESCE(1) */ CAST(d AS DECIMAL(3,0)), payload
+            FROM VALUES (99, 1), (100, 2), (101, 3) AS t(d, payload);
+        INSERT INTO paimon.file_index_db.idx_decimal
+            SELECT /*+ COALESCE(1) */ CAST(d AS DECIMAL(3,0)), payload
+            FROM VALUES (99, 4), (101, 5) AS t(d, payload);
         DROP TABLE IF EXISTS paimon.file_index_db.idx_range;
         CREATE TABLE paimon.file_index_db.idx_range (id INT, payload INT)
             USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc',
@@ -107,16 +117,30 @@ suite("test_paimon_file_index", "p0,external") {
     qt_unindexed "SELECT payload FROM idx_bitmap WHERE payload >= 30 ORDER BY payload"
     qt_or "SELECT payload FROM idx_bitmap WHERE id = 5 OR payload = 30 ORDER BY payload"
 
+    // Both files span 100. The range bitmap must probe unscaled 100 for 1E2.
+    explain {
+        sql "SELECT payload FROM idx_decimal WHERE d = 1E2"
+        contains "paimonNativeReadSplits=1/1"
+    }
+    qt_decimal "SELECT payload FROM idx_decimal WHERE d = 1E2 ORDER BY payload"
+
     qt_zero "SELECT payload FROM idx_zero WHERE d = 0.0"
     qt_zero_in "SELECT payload FROM idx_zero WHERE d IN (0.0, 0.5) ORDER BY payload"
 
     // Only the read option changes. The files and the deletion vector stay the same.
     spark_paimon_multi """
+        ALTER TABLE paimon.file_index_db.idx_decimal SET TBLPROPERTIES ('file-index.read.enabled'='false');
         ALTER TABLE paimon.file_index_db.idx_zero SET TBLPROPERTIES ('file-index.read.enabled'='false');
         ALTER TABLE paimon.file_index_db.idx_bitmap SET TBLPROPERTIES ('file-index.read.enabled'='false');
         ALTER TABLE paimon.file_index_db.idx_range SET TBLPROPERTIES ('file-index.read.enabled'='false');
         ALTER TABLE paimon.file_index_db.idx_bloom SET TBLPROPERTIES ('file-index.read.enabled'='false');
     """
+    sql "REFRESH TABLE idx_decimal"
+    explain {
+        sql "SELECT payload FROM idx_decimal WHERE d = 1E2"
+        contains "paimonNativeReadSplits=2/2"
+    }
+    qt_decimal_disabled "SELECT payload FROM idx_decimal WHERE d = 1E2 ORDER BY payload"
     sql "REFRESH TABLE idx_zero"
     qt_zero_disabled "SELECT payload FROM idx_zero WHERE d = 0.0"
     qt_zero_in_disabled "SELECT payload FROM idx_zero WHERE d IN (0.0, 0.5) ORDER BY payload"
