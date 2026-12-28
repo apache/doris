@@ -21,6 +21,7 @@
 
 #include <cstdint>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "common/status.h"
@@ -28,6 +29,7 @@
 #include "storage/index/inverted/snii/bkd/bkd_types.h"
 #include "storage/index/inverted/snii/common/slice.h"
 #include "storage/index/inverted/snii/encoding/byte_sink.h"
+#include "storage/index/inverted/snii/encoding/byte_source.h"
 #include "storage/index/inverted/snii/encoding/section_framer.h"
 #include "storage/olap_common.h"
 
@@ -162,13 +164,17 @@ bool bytes_equal(Slice actual, const std::vector<uint8_t>& expected) {
            std::memcmp(actual.data(), expected.data(), expected.size()) == 0;
 }
 
-// Malformed disk bytes must return Status without crashing or reading past the buffer.
+// Malformed disk bytes must return Status without crashing or reading past the buffer. The message
+// names the sub-file once.
 ::testing::AssertionResult IsCorrupted(const Status& status) {
-    if (status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>()) {
+    const std::string message = status.to_string();
+    const size_t name = message.find("bkd_index: ");
+    if (status.is<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED>() && name != std::string::npos &&
+        name == message.rfind("bkd_index: ")) {
         return ::testing::AssertionSuccess();
     }
     return ::testing::AssertionFailure()
-           << "expected INVERTED_INDEX_FILE_CORRUPTED, got " << status;
+           << "expected INVERTED_INDEX_FILE_CORRUPTED in bkd_index, got " << message;
 }
 
 Status open_raw(const RawIndexBlock& raw, BkdIndexBlockReader* reader,
@@ -386,6 +392,22 @@ TEST(SniiBkdIndexBlock, TruncationAtAnyLengthIsRejected) {
         const Status status =
                 BkdIndexBlockReader::open(Slice(bytes.data(), len), kDataLength, &reader);
         EXPECT_TRUE(IsCorrupted(status)) << "truncation to " << len << " bytes";
+    }
+}
+
+// The frame is intact, so only the payload decoder can notice the missing bytes.
+TEST(SniiBkdIndexBlock, PayloadTruncatedAtAnyLengthIsCorrupted) {
+    const std::vector<uint8_t> bytes = frame(valid_three_leaf_block());
+    ByteSource src {Slice(bytes)};
+    FramedSection section;
+    ASSERT_TRUE(SectionFramer::read(src, &section).ok());
+
+    for (size_t len = 0; len < section.payload.size(); ++len) {
+        ByteSink framed;
+        SectionFramer::write(framed, kBkdIndexSectionType, section.payload.subslice(0, len));
+        BkdIndexBlockReader reader;
+        EXPECT_TRUE(IsCorrupted(BkdIndexBlockReader::open(framed.view(), kDataLength, &reader)))
+                << "payload truncated to " << len << " bytes";
     }
 }
 

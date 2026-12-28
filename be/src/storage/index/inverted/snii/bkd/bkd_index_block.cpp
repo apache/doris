@@ -22,7 +22,6 @@
 #include <algorithm>
 #include <cstring>
 #include <limits>
-#include <utility>
 
 #include "storage/index/inverted/snii/bkd/bkd_format.h"
 #include "storage/index/inverted/snii/encoding/byte_source.h"
@@ -65,22 +64,28 @@ bool resolve_field_type(uint32_t raw, FieldType* type, uint32_t* bytes_per_dim) 
 }
 
 // Report invalid disk bytes as corruption so the caller can fall back safely.
-Status corrupted(std::string_view what, std::string_view sub_file = kBkdIndexFileName) {
-    return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>("{}: {}", sub_file, what);
+Status corrupted(std::string_view what) {
+    return Status::Error<ErrorCode::INVERTED_INDEX_FILE_CORRUPTED, false>("{}", what);
+}
+
+// Puts the name of the sub-file in front of an error.
+Status in_sub_file(std::string_view sub_file, Status status) {
+    if (!status.ok()) {
+        status.prepend(fmt::format("{}: ", sub_file));
+    }
+    return status;
 }
 
 // Unwraps a sub-file that is exactly one framed section of `type`.
-Status read_section(Slice framed, std::string_view sub_file, uint8_t type, Slice* payload) {
+Status read_section(Slice framed, uint8_t type, Slice* payload) {
     ByteSource src(framed);
     FramedSection section;
-    if (Status status = SectionFramer::read(src, &section); !status.ok()) {
-        return std::move(status.prepend(fmt::format("{}: ", sub_file)));
-    }
+    RETURN_IF_ERROR(SectionFramer::read(src, &section));
     if (!src.eof()) {
-        return corrupted("trailing bytes after the framed section", sub_file);
+        return corrupted("trailing bytes after the framed section");
     }
     if (section.type != type) {
-        return corrupted("unexpected section type", sub_file);
+        return corrupted("unexpected section type");
     }
     *payload = section.payload;
     return Status::OK();
@@ -107,8 +112,7 @@ Status decode_header(ByteSource* src, BkdIndexHeader* header) {
     if (format_version > kSupportedVersion) {
         // An unsupported version requires a scan fallback.
         return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED, false>(
-                "bkd_index: format_version {} is above the supported {}", format_version,
-                kSupportedVersion);
+                "format_version {} is above the supported {}", format_version, kSupportedVersion);
     }
     if (format_version == 0) {
         // No binary ever wrote version 0, so this is damage rather than a format
@@ -294,8 +298,9 @@ Status BkdIndexBlockReader::open(Slice framed, uint64_t data_length, BkdIndexBlo
     DORIS_CHECK(out != nullptr);
 
     Slice payload;
-    RETURN_IF_ERROR(read_section(framed, kBkdIndexFileName, kBkdIndexSectionType, &payload));
-    RETURN_IF_ERROR(out->decode_payload(payload, data_length));
+    RETURN_IF_ERROR(
+            in_sub_file(kBkdIndexFileName, read_section(framed, kBkdIndexSectionType, &payload)));
+    RETURN_IF_ERROR(in_sub_file(kBkdIndexFileName, out->decode_payload(payload, data_length)));
     // The new leaves have no checksums until read_leaf_crcs() loads them.
     out->has_leaf_crcs_ = false;
     return Status::OK();
@@ -303,9 +308,10 @@ Status BkdIndexBlockReader::open(Slice framed, uint64_t data_length, BkdIndexBlo
 
 Status BkdIndexBlockReader::read_leaf_crcs(Slice framed) {
     Slice payload;
-    RETURN_IF_ERROR(read_section(framed, kBkdLeafCrcFileName, kBkdLeafCrcSectionType, &payload));
+    RETURN_IF_ERROR(in_sub_file(kBkdLeafCrcFileName,
+                                read_section(framed, kBkdLeafCrcSectionType, &payload)));
     if (payload.size() != leaves_.size() * sizeof(uint32_t)) {
-        return corrupted("not one checksum per leaf", kBkdLeafCrcFileName);
+        return in_sub_file(kBkdLeafCrcFileName, corrupted("not one checksum per leaf"));
     }
     const uint8_t* next = payload.data();
     for (LeafRef& leaf : leaves_) {
