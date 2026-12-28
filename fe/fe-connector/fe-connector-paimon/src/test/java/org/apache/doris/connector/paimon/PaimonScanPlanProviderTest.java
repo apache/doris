@@ -2111,6 +2111,14 @@ public class PaimonScanPlanProviderTest {
     private static void assertRowProjection(Table table, List<Integer> expected) throws Exception {
         DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
         Assertions.assertTrue(original.rawConvertible());
+        for (boolean fallback : List.of(false, true)) {
+            DataSplit wrapped = (DataSplit) FallbackReadFileStoreTable.toFallbackSplit(original, fallback);
+            DataSplit converted = PaimonScanPlanProvider.jniDataSplit(table, wrapped);
+            DataSplit decoded = InstantiationUtil.deserializeObject(InstantiationUtil.serializeObject(converted),
+                    PaimonScanPlanProviderTest.class.getClassLoader());
+            Assertions.assertFalse(decoded.rawConvertible());
+            Assertions.assertEquals(fallback, ((FallbackReadFileStoreTable.FallbackSplit) decoded).isFallback());
+        }
         RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
         ops.table = table;
         PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);

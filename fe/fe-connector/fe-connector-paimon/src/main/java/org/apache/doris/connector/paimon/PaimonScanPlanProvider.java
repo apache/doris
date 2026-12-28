@@ -1376,7 +1376,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 id -> needsSdkCast(historicalType(handle, table, id), readType));
     }
 
-    private static DataSplit jniDataSplit(Table table, DataSplit split) {
+    static DataSplit jniDataSplit(Table table, DataSplit split) {
         if (!split.rawConvertible() || split.isStreaming() || table.primaryKeys().isEmpty()
                 || split.dataFiles().stream().noneMatch(file -> "row".equalsIgnoreCase(file.fileFormat()))) {
             return split;
@@ -1388,7 +1388,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 .withBucket(split.bucket()).withBucketPath(split.bucketPath()).withTotalBuckets(split.totalBuckets())
                 .withDataFiles(split.dataFiles()).rawConvertible(false);
         split.deletionFiles().ifPresent(builder::withDataDeletionFiles);
-        return builder.build();
+        // Fallback reads select the branch from the split wrapper, including after serialization.
+        DataSplit converted = builder.build();
+        return split instanceof FallbackReadFileStoreTable.FallbackSplit fallback
+                ? (DataSplit) FallbackReadFileStoreTable.toFallbackSplit(converted, fallback.isFallback())
+                : converted;
     }
 
     private static boolean supportsJniPhysicalMetadata(Table table, DataSplit split) {

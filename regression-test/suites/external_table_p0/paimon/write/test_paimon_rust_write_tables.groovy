@@ -122,20 +122,56 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
             USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='${fmt}');
         """
     }
-    [avro: "snappy", row: "zstd", orc: "none"].each { fmt, codec ->
-        spark_paimon_multi """
-            DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_log_${fmt};
-            CREATE TABLE paimon.test_paimon_rust_tables_db.t_log_${fmt} (id INT, v INT)
-            USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
-                'file.format'='parquet', 'changelog-producer'='input', 'changelog-file.format'='${fmt}',
-                'changelog-file.compression'='${codec}', 'sequence.field'='v');
-        """
-    }
     spark_paimon_multi """
         DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.t_orc_none;
         CREATE TABLE paimon.test_paimon_rust_tables_db.t_orc_none (id INT, v INT)
         USING paimon TBLPROPERTIES ('bucket'='-1', 'file.format'='orc', 'orc.compress'='NONE');
     """
+    def dataOptions = [parquet: "'file.compression'='snappy'", orc: "'orc.compress'='NONE'",
+                       avro: "'avro.codec'='deflate'", row: "'file.compression'='zstd'"]
+    def logCodecs = [parquet: "snappy", avro: "snappy", row: "zstd", orc: "none"]
+    def createPk = { name, columns, options ->
+        """DROP TABLE IF EXISTS paimon.test_paimon_rust_tables_db.${name};
+           CREATE TABLE paimon.test_paimon_rust_tables_db.${name} (id INT, ${columns})
+           USING paimon TBLPROPERTIES ('primary-key'='id', ${options});"""
+    }
+    dataOptions.each { data, options ->
+        spark_paimon_multi(logCodecs.collect { log, codec ->
+            createPk("log_${data}_${log}", "v INT", """'bucket'='1', 'write-only'='true',
+                'file.format'='${data}', ${options}, 'sequence.field'='v',
+                'changelog-producer'='input', 'changelog-file.format'='${log}',
+                'changelog-file.compression'='${codec}'""")
+        }.join("\n"))
+    }
+    ["avro", "row"].each { fmt ->
+        def fixed = "'bucket'='1', 'write-only'='true', 'file.format'='${fmt}'"
+        spark_paimon_multi([
+            createPk("delta_${fmt}", "v INT, op STRING", "${fixed}, 'rowkind.field'='op'"),
+            createPk("partial_${fmt}", "label STRING, score INT", "${fixed}, 'merge-engine'='partial-update'"),
+            createPk("sum_${fmt}", "v INT", """${fixed}, 'merge-engine'='aggregation',
+                'fields.v.aggregate-function'='sum', 'deletion-vectors.enabled'='true',
+                'deletion-vectors.merge-on-read'='true'"""),
+            createPk("dyn_${fmt}", "v INT, label STRING", """'file.format'='${fmt}', 'write-only'='true',
+                'bucket'='-1', 'sequence.field'='v'""")
+        ].join("\n"))
+    }
+    // Keep valid Java tables on both sides of the format, compaction and codec checks.
+    def fallbackCases = [
+        avro_codec: ["'file.format'='avro', 'avro.codec'='bzip2'", "file_format"],
+        orc_codec: ["'file.format'='orc', 'orc.compress'='ZLIB'", "file_format"],
+        log_codec: ["""'file.format'='row', 'changelog-producer'='input',
+            'changelog-file.format'='orc', 'changelog-file.compression'='zstd'""", "table_option:changelog-producer"],
+        level_format: ["'file.format.per.level'='0:avro'", "table_option:file.format.per.level"],
+        level_codec: ["'file.compression.per.level'='0:snappy'", "table_option:file.compression.per.level"],
+        compact: ["'file.format'='row', 'commit.force-compact'='true'", "table_option:commit.force-compact"],
+        auto_avro: ["'file.format'='avro'", "automatic_compaction"],
+        auto_row: ["'file.format'='row'", "automatic_compaction"]
+    ]
+    spark_paimon_multi(fallbackCases.collect { name, spec ->
+        def writeOnly = !name.startsWith("auto_") && name != "compact"
+        createPk("fallback_${name}", "v INT", "'bucket'='1', 'write-only'='${writeOnly}', ${spec[0]}")
+    }.join("\n"))
+
     sql "DROP CATALOG IF EXISTS test_paimon_rust_tables_catalog"
     sql """CREATE CATALOG test_paimon_rust_tables_catalog PROPERTIES (
         'type'='paimon', 'paimon.catalog.type'='filesystem', 'warehouse'='s3://warehouse/wh',
@@ -208,20 +244,95 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         checkWriter()
         compareWithSpark("t_orc_none")
 
-        ["avro", "row", "orc"].each { fmt ->
-            def name = "t_log_${fmt}"
-            sql "INSERT INTO ${name} SELECT 1,11"
-            checkWriter()
-            def start = sql("SELECT MAX(snapshot_id) FROM ${name}\$snapshots")[0][0]
-            sql "INSERT INTO ${name} SELECT 1,44 UNION ALL SELECT 1,33"
-            checkWriter()
-            def end = sql("SELECT MAX(snapshot_id) FROM ${name}\$snapshots")[0][0]
-            assertEquals([[1, 44]], sql("SELECT id,v FROM ${name}"))
-            assertEquals([["+I", 1, 33], ["+I", 1, 44]], sql("""SELECT rowkind,id,v FROM ${name}\$audit_log
-                    @incr('startSnapshotId'=${start}, 'endSnapshotId'=${end},
-                          'incrementalBetweenScanMode'='changelog') ORDER BY v"""))
+        def snapshotIds = { name ->
+            sql("SELECT snapshot_id FROM ${name}\$snapshots ORDER BY snapshot_id").collect { it[0] }
+        }
+        // A snapshot keeps the greatest sequence per key. The input log must also contain
+        // superseded rows, including a sequence older than the previous commit.
+        dataOptions.keySet().each { data ->
+            logCodecs.keySet().each { log ->
+                def name = "log_${data}_${log}"
+                sql "INSERT INTO ${name} SELECT 1,11 UNION ALL SELECT 2,22"
+                checkWriter()
+                def start = snapshotIds(name).last()
+                sql """INSERT INTO ${name} SELECT 1,44 UNION ALL SELECT 1,33
+                        UNION ALL SELECT 2,12 UNION ALL SELECT 3,55"""
+                checkWriter()
+                def end = snapshotIds(name).last()
+                assertEquals([[data]], sql("SELECT DISTINCT file_format FROM ${name}\$files"))
+                assertEquals([[1,44],[2,22],[3,55]], sql("SELECT id,v FROM ${name} ORDER BY id"))
+                assertEquals([[1,11],[2,22]], sql("SELECT id,v FROM ${name} FOR VERSION AS OF ${start} ORDER BY id"))
+                assertEquals([["+I",2,12],["+I",1,33],["+I",1,44],["+I",3,55]],
+                        sql("""SELECT rowkind,id,v FROM ${name}\$audit_log
+                            @incr('startSnapshotId'=${start}, 'endSnapshotId'=${end},
+                                  'incrementalBetweenScanMode'='changelog') ORDER BY v"""))
+            }
         }
 
+        ["avro", "row"].each { fmt ->
+            def delta = "delta_${fmt}"
+            sql "INSERT INTO ${delta} SELECT 1,10,'+I' UNION ALL SELECT 2,20,'+I'"
+            checkWriter()
+            sql "INSERT INTO ${delta} SELECT 1,11,'+U' UNION ALL SELECT 2,20,'-D'"
+            checkWriter()
+            assertEquals([[1,11,"+U"]], sql("SELECT id,v,op FROM ${delta}"))
+            assertEquals([[1L]], sql("SELECT count(*) FROM ${delta}"))
+            sql "INSERT INTO ${delta} SELECT 2,99,'+I'"
+            checkWriter()
+            assertEquals([[1,11],[2,99]], sql("SELECT id,v FROM ${delta} ORDER BY id"))
+
+            def partial = "partial_${fmt}"
+            sql "INSERT INTO ${partial} SELECT 1,'first',10 UNION ALL SELECT 2,'second',20"
+            checkWriter()
+            sql "INSERT INTO ${partial} (score,id) SELECT 11,1 UNION ALL SELECT 33,3"
+            checkWriter()
+            sql "INSERT INTO ${partial} (id,label) SELECT 2,'updated'"
+            checkWriter()
+            assertEquals([[1,"first",11],[2,"updated",20],[3,null,33]],
+                    sql("SELECT id,label,score FROM ${partial} ORDER BY id"))
+
+            def sumTable = "sum_${fmt}"
+            sql "INSERT INTO ${sumTable} SELECT 1,10 UNION ALL SELECT 2,-5"
+            checkWriter()
+            sql "INSERT INTO ${sumTable} SELECT 1,7 UNION ALL SELECT 2,5 UNION ALL SELECT 1,-3"
+            checkWriter()
+            assertEquals([[1,14],[2,0]], sql("SELECT id,v FROM ${sumTable} ORDER BY id"))
+
+            // Reuse the dynamic bucket index across writers, an aborted commit and a full overwrite.
+            def dyn = "dyn_${fmt}"
+            sql "SET enable_paimon_rust_writer=false"
+            sql "INSERT INTO ${dyn} SELECT 1,20,'java' UNION ALL SELECT 2,10,NULL"
+            checkWriter("Java JNI", "rust_writer_disabled")
+            sql "SET enable_paimon_rust_writer=true"
+            sql "INSERT INTO ${dyn} SELECT 1,15,'stale' UNION ALL SELECT 2,30,'rust'"
+            checkWriter()
+            def before = snapshotIds(dyn)
+            def expected = [[1,20,"java"],[2,30,"rust"]]
+            assertEquals(expected, sql("SELECT * FROM ${dyn} ORDER BY id"))
+            test {
+                sql "INSERT INTO ${dyn} VALUES (1,50,'uncommitted'),(NULL,60,'invalid')"
+                exception "Paimon Rust write failed, SDK error code=4"
+            }
+            assertEquals(before, snapshotIds(dyn))
+            assertEquals(expected, sql("SELECT * FROM ${dyn} ORDER BY id"))
+            sql "SET enable_paimon_rust_writer=false"
+            sql "INSERT INTO ${dyn} SELECT 2,40,'java-next'"
+            checkWriter("Java JNI", "rust_writer_disabled")
+            sql "SET enable_paimon_rust_writer=true"
+            assertEquals([[1,20,"java"],[2,40,"java-next"]], sql("SELECT * FROM ${dyn} ORDER BY id"))
+            sql "INSERT OVERWRITE TABLE ${dyn} SELECT 1,1,'replacement'"
+            checkWriter("Rust FFI", "supported_overwrite")
+            sql "INSERT INTO ${dyn} SELECT 1,2,'next' UNION ALL SELECT 2,1,'reused'"
+            checkWriter()
+            assertEquals([[1,2,"next"],[2,1,"reused"]], sql("SELECT * FROM ${dyn} ORDER BY id"))
+            assertEquals(expected, sql("SELECT * FROM ${dyn} FOR VERSION AS OF ${before.last()} ORDER BY id"))
+        }
+
+        fallbackCases.each { name, spec ->
+            sql "INSERT INTO fallback_${name} SELECT 1,101 UNION ALL SELECT 2,202"
+            checkWriter("Java JNI", spec[1])
+            assertEquals([[1,101],[2,202]], sql("SELECT id,v FROM fallback_${name} ORDER BY id"))
+        }
 
         ["t_pk_orc", "t_mor"].each { name ->
             [10, 3].each { v ->
