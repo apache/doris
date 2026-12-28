@@ -22,6 +22,7 @@
 #include <arrow/c/bridge.h>
 #include <arrow/extension_type.h>
 #include <arrow/type.h>
+#include <arrow/util/bit_run_reader.h>
 #include <arrow/util/decimal.h>
 #include <arrow/util/key_value_metadata.h>
 #include <fmt/format.h>
@@ -345,49 +346,6 @@ Status convert_bfloat16_array(const std::shared_ptr<arrow::Array>& array,
     return Status::OK();
 }
 
-Status narrow_decimal256_array(const arrow::Decimal256Array& array, std::string_view field_name,
-                               arrow::MemoryPool* memory_pool,
-                               std::shared_ptr<arrow::Array>* normalized) {
-    const auto validation = array.Validate();
-    if (!validation.ok()) {
-        return Status::InvalidArgument("invalid Lance decimal array for field '{}': {}", field_name,
-                                       validation.message());
-    }
-    const auto& decimal = static_cast<const arrow::Decimal256Type&>(*array.type());
-    const auto target_type = arrow::decimal128(decimal.precision(), decimal.scale());
-    const auto max_value = arrow::Decimal256::GetMaxValue(decimal.precision());
-    const auto min_value = -max_value;
-    arrow::Decimal128Builder builder(target_type, memory_pool);
-    const auto reserved = builder.Reserve(array.length());
-    if (!reserved.ok()) {
-        return Status::InternalError("reserve Lance decimal field '{}' failed: {}", field_name,
-                                     reserved.message());
-    }
-    for (int64_t row = 0; row < array.length(); ++row) {
-        if (array.IsNull(row)) {
-            builder.UnsafeAppendNull();
-            continue;
-        }
-        const arrow::Decimal256 value(array.GetValue(row));
-        // Compare signed bounds directly. Taking the absolute value of -2^255 wraps around.
-        if (value < min_value || value > max_value) {
-            return Status::InvalidArgument(
-                    "Lance decimal field '{}' value at row {} is out of "
-                    "range for {}",
-                    field_name, row, target_type->ToString());
-        }
-        const auto words = value.little_endian_array();
-        builder.UnsafeAppend(
-                arrow::Decimal128(arrow::Decimal128::LittleEndianArray, {words[0], words[1]}));
-    }
-    const auto finished = builder.Finish(normalized);
-    if (!finished.ok()) {
-        return Status::InternalError("finish Lance decimal field '{}' failed: {}", field_name,
-                                     finished.message());
-    }
-    return Status::OK();
-}
-
 // Rebuild a nested Arrow type after one or more child arrays changed physical type.
 Status set_lance_nested_type(std::string_view field_name,
                              const std::shared_ptr<arrow::DataType>& source_type,
@@ -544,6 +502,111 @@ Status compact_lance_array_if_needed(const std::shared_ptr<arrow::Array>& array,
 
 } // namespace
 
+Status LanceArrowArrayNormalizer::_narrow_decimal256_array(
+        const arrow::Decimal256Array& array, std::span<const RowRange> visible_rows,
+        arrow::MemoryPool* memory_pool, std::shared_ptr<arrow::Array>* normalized) const {
+    const auto& decimal = static_cast<const arrow::Decimal256Type&>(*array.type());
+    const auto target_type = arrow::decimal128(decimal.precision(), decimal.scale());
+    const auto max_value = arrow::Decimal256::GetMaxValue(decimal.precision());
+    const auto min_value = -max_value;
+    arrow::Decimal128Builder builder(target_type, memory_pool);
+    const auto reserved = builder.Reserve(array.length());
+    if (!reserved.ok()) {
+        return Status::InternalError("reserve Lance decimal field '{}' failed: {}", _field_name,
+                                     reserved.message());
+    }
+    auto visible = visible_rows.begin();
+    for (int64_t row = 0; row < array.length(); ++row) {
+        if (array.IsNull(row)) {
+            builder.UnsafeAppendNull();
+            continue;
+        }
+        while (visible != visible_rows.end() && row >= visible->end) {
+            ++visible;
+        }
+        if (visible == visible_rows.end() || row < visible->begin) {
+            // Keep the slot valid for required children, including Map keys.
+            builder.UnsafeAppend(arrow::Decimal128(0));
+            continue;
+        }
+        const arrow::Decimal256 value(array.GetValue(row));
+        // Compare signed bounds directly. Taking the absolute value of -2^255 wraps around.
+        if (value < min_value || value > max_value) {
+            return Status::InvalidArgument(
+                    "Lance decimal field '{}' value at row {} is out of "
+                    "range for {}",
+                    _field_name, row, target_type->ToString());
+        }
+        const auto words = value.little_endian_array();
+        builder.UnsafeAppend(
+                arrow::Decimal128(arrow::Decimal128::LittleEndianArray, {words[0], words[1]}));
+    }
+    const auto finished = builder.Finish(normalized);
+    if (!finished.ok()) {
+        return Status::InternalError("finish Lance decimal field '{}' failed: {}", _field_name,
+                                     finished.message());
+    }
+    return Status::OK();
+}
+
+// Map sorted, disjoint ranges in the parent's logical rows to the child's logical rows.
+Status LanceArrowArrayNormalizer::_get_visible_child_rows(const arrow::Array& parent,
+                                                          int64_t child_length,
+                                                          std::span<const RowRange> visible_rows,
+                                                          std::vector<RowRange>* child_rows) {
+    const auto append_child_rows = [&](auto child_offset) -> Status {
+        for (const auto& range : visible_rows) {
+            const auto status = arrow::internal::VisitSetBitRuns(
+                    parent.null_bitmap_data(), parent.offset() + range.begin,
+                    range.end - range.begin, [&](int64_t start, int64_t length) {
+                        const int64_t begin = child_offset(range.begin + start);
+                        const int64_t end = child_offset(range.begin + start + length);
+                        if (begin < 0 || end < begin || end > child_length ||
+                            (!child_rows->empty() && begin < child_rows->back().end)) {
+                            return arrow::Status::Invalid("invalid visible child range");
+                        }
+                        if (begin != end) {
+                            if (!child_rows->empty() && begin == child_rows->back().end) {
+                                child_rows->back().end = end;
+                            } else {
+                                child_rows->push_back({begin, end});
+                            }
+                        }
+                        return arrow::Status::OK();
+                    });
+            if (!status.ok()) {
+                return Status::InvalidArgument("invalid Lance {} child range: {}",
+                                               parent.type()->ToString(), status.message());
+            }
+        }
+        return Status::OK();
+    };
+    switch (parent.type_id()) {
+    case arrow::Type::STRUCT:
+        return append_child_rows([&](int64_t row) { return parent.offset() + row; });
+    case arrow::Type::FIXED_SIZE_LIST: {
+        const auto& list = static_cast<const arrow::FixedSizeListArray&>(parent);
+        const int64_t width = list.list_type()->list_size();
+        if (width < 0 || (width > 0 && parent.offset() + parent.length() > child_length / width)) {
+            return Status::InvalidArgument("invalid Lance fixed-size list child range");
+        }
+        return append_child_rows([&](int64_t row) { return list.value_offset(row); });
+    }
+    case arrow::Type::LIST:
+    case arrow::Type::MAP: {
+        const auto& list = static_cast<const arrow::ListArray&>(parent);
+        return append_child_rows([&](int64_t row) { return list.value_offset(row); });
+    }
+    case arrow::Type::LARGE_LIST: {
+        const auto& list = static_cast<const arrow::LargeListArray&>(parent);
+        return append_child_rows([&](int64_t row) { return list.value_offset(row); });
+    }
+    default:
+        return Status::InvalidArgument("unexpected Lance decimal parent type {}",
+                                       parent.type()->ToString());
+    }
+}
+
 Status LanceArrowArrayNormalizer::create(const std::shared_ptr<arrow::Field>& field,
                                          LanceArrowArrayNormalizer* normalizer) {
     DORIS_CHECK(field != nullptr);
@@ -558,14 +621,15 @@ Status LanceArrowArrayNormalizer::create(const std::shared_ptr<arrow::Field>& fi
     result._storage_type = std::move(storage_type);
     result._unwrap_registered_extension = field->type()->id() == arrow::Type::EXTENSION;
     result._convert_bfloat16 = extension_kind == LanceExtensionKind::BFLOAT16;
+    result._contains_narrow_decimal = needs_decimal128(*result._storage_type);
     result._requires_special_handling = result._unwrap_registered_extension ||
-                                        result._convert_bfloat16 ||
-                                        needs_decimal128(*result._storage_type);
+                                        result._convert_bfloat16 || result._contains_narrow_decimal;
     result._child_normalizers.reserve(result._storage_type->num_fields());
     for (const auto& child_field : result._storage_type->fields()) {
         LanceArrowArrayNormalizer child_normalizer;
         RETURN_IF_ERROR(create(child_field, &child_normalizer));
         result._requires_special_handling |= child_normalizer._requires_special_handling;
+        result._contains_narrow_decimal |= child_normalizer._contains_narrow_decimal;
         result._child_normalizers.emplace_back(std::move(child_normalizer));
     }
     *normalizer = std::move(result);
@@ -579,6 +643,24 @@ Status LanceArrowArrayNormalizer::normalize_for_doris(
     DORIS_CHECK(memory_pool != nullptr);
     DORIS_CHECK(normalized != nullptr);
 
+    if (_contains_narrow_decimal) {
+        // Validate the buffer layout before reading offsets and bitmaps. Precision is checked
+        // only for decimal values that are visible through every parent.
+        const auto validation = array->Validate();
+        if (!validation.ok()) {
+            return Status::InvalidArgument("invalid Lance Arrow array for field '{}': {}",
+                                           _field_name, validation.message());
+        }
+    }
+    const RowRange all_rows {0, array->length()};
+    const auto visible_rows = std::span(&all_rows, array->length() == 0 ? 0 : 1);
+    return _normalize(array, visible_rows, memory_pool, normalized);
+}
+
+Status LanceArrowArrayNormalizer::_normalize(const std::shared_ptr<arrow::Array>& array,
+                                             std::span<const RowRange> visible_rows,
+                                             arrow::MemoryPool* memory_pool,
+                                             std::shared_ptr<arrow::Array>* normalized) const {
     // The schema binding already resolved extension metadata and nested special types. For common
     // arrays, runtime work is limited to checking whether the visible slice needs compaction.
     if (!_requires_special_handling) {
@@ -605,8 +687,8 @@ Status LanceArrowArrayNormalizer::normalize_for_doris(
     if (needs_decimal128(*_storage_type)) {
         // Doris chooses decimal storage width from precision. Its narrow decimal SerDes
         // consume Arrow Decimal128 even when Lance stores the value in Decimal256.
-        return narrow_decimal256_array(static_cast<const arrow::Decimal256Array&>(*storage_array),
-                                       _field_name, memory_pool, normalized);
+        return _narrow_decimal256_array(static_cast<const arrow::Decimal256Array&>(*storage_array),
+                                        visible_rows, memory_pool, normalized);
     }
 
     // Normalize special children before compacting the parent. Arrow cannot create a builder
@@ -627,9 +709,14 @@ Status LanceArrowArrayNormalizer::normalize_for_doris(
             continue;
         }
         auto child_array = arrow::MakeArray(child_data[child_idx]);
+        std::vector<RowRange> child_rows;
+        if (child_normalizer._contains_narrow_decimal) {
+            RETURN_IF_ERROR(_get_visible_child_rows(*storage_array, child_array->length(),
+                                                    visible_rows, &child_rows));
+        }
         std::shared_ptr<arrow::Array> normalized_child;
-        RETURN_IF_ERROR(
-                child_normalizer.normalize_for_doris(child_array, memory_pool, &normalized_child));
+        RETURN_IF_ERROR(child_normalizer._normalize(child_array, child_rows, memory_pool,
+                                                    &normalized_child));
         if (normalized_child.get() == child_array.get()) {
             continue;
         }
