@@ -23,7 +23,9 @@
 #include "common/config.h"
 #include "core/block/columns_with_type_and_name.h"
 #include "core/column/column_string.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
+#include "core/data_type/data_type_quantilestate.h"
 #include "core/data_type/data_type_string.h"
 #include "exec/operator/dict_sink_operator.h"
 #include "exprs/function/complex_hash_map_dictionary.h"
@@ -31,11 +33,52 @@
 #include "exprs/function/dictionary_factory.h"
 #include "runtime/thread_context.h"
 #include "testutil/mock/mock_descriptors.h"
+#include "testutil/mock/mock_operators.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 namespace doris {
+
+TEST(DictSinkTest, RejectsUnsupportedValuesBeforeStaging) {
+    auto prepare = [](const DataTypePtr& last_type) -> Status {
+        MockRuntimeState state;
+        ObjectPool pool;
+        const DataTypes types {std::make_shared<DataTypeString>(),
+                               std::make_shared<DataTypeInt32>(), last_type};
+        MockRowDescriptor desc(types, &pool);
+        std::vector<TExpr> expressions(types.size());
+        for (size_t i = 0; i < types.size(); ++i) {
+            desc.tuple_descriptors()[0]->slots()[i]->_id = i;
+            state._mock_desc_tbl->add_slot_descriptor(i, i);
+            auto& node = expressions[i].nodes.emplace_back();
+            node.__set_node_type(TExprNodeType::SLOT_REF);
+            node.__set_type(types[i]->to_thrift());
+            node.__set_is_nullable(types[i]->is_nullable());
+            node.slot_ref.__set_slot_id(i);
+        }
+
+        TDictionarySink dict;
+        dict.dictionary_name = "refresh";
+        dict.key_output_expr_slots = {0};
+        dict.value_output_expr_slots = {1, 2};
+        dict.value_names = {"count", "value"};
+        DictSinkOperatorX sink(0, desc, expressions, dict);
+        auto child = std::make_shared<MockChildOperator>();
+        child->set_parallel_tasks(1);
+        RETURN_IF_ERROR(sink.set_child(child));
+        return sink.prepare(&state);
+    };
+
+    EXPECT_TRUE(prepare(make_nullable(std::make_shared<DataTypeString>())).ok());
+    DataTypePtr quantile = std::make_shared<DataTypeQuantileState>();
+    for (const auto& type : {quantile, make_nullable(quantile)}) {
+        auto st = prepare(type);
+        EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << st;
+        EXPECT_NE(std::string::npos, st.to_string().find("value")) << st;
+        EXPECT_NE(std::string::npos, st.to_string().find(type->get_name())) << st;
+    }
+}
 
 DORIS_TEST_CONFIG(DictSinkTest, CancelDropsBufferedInputUnderDictTracker) {
     config::mem_tracker_consume_min_size_bytes = 1;

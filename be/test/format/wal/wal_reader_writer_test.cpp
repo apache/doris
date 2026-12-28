@@ -494,6 +494,54 @@ static std::shared_ptr<Block> make_wal_quantile_block(int samples) {
     return block;
 }
 
+TEST_F(WalReaderWriterTest, SkipsDigestPreparationForTerminalQueues) {
+    ScopedInitThreadContext context;
+    RuntimeState state;
+    std::string label = "digest_rejected";
+    std::vector<TSlotDescriptor> slots;
+    auto make_queue = [&] {
+        return wal_reader_writer_test::make_wal_queue(
+                _s_test_data_path, label, slots,
+                std::make_unique<wal_reader_writer_test::FakeWalFile>(nullptr));
+    };
+    UniqueId id(0, 1);
+    int compressions = 0;
+    wal_reader_writer_test::ScopedSyncPointProcessing sp;
+    SyncPoint::CallbackGuard guard;
+    sp->set_call_back(
+            "QuantileState::before_compress", [&](auto&&) { ++compressions; }, &guard);
+
+    // Prove that the input reaches the compression hook when preparation is allowed.
+    ASSERT_TRUE(QuantileState::prepare_for_serialization(*make_wal_quantile_block(4096)).ok());
+    ASSERT_EQ(1, compressions);
+    compressions = 0;
+
+    auto check_rejected = [&](LoadBlockQueue& queue, const std::string& reason) {
+        auto pending = make_wal_quantile_block(4096);
+        size_t end = 0;
+        auto st = queue.add_block(&state, pending, true, id, &end);
+        EXPECT_TRUE(st.is<ErrorCode::CANCELLED>()) << st;
+        EXPECT_NE(std::string::npos, st.to_string().find(reason)) << st;
+        EXPECT_EQ(0, end);
+        EXPECT_TRUE(queue._block_queue.empty());
+        EXPECT_EQ(0, compressions);
+    };
+
+    auto failed = make_queue();
+    failed->cancel(Status::IOError("earlier WAL error"));
+    check_rejected(*failed, "earlier WAL error");
+    ASSERT_TRUE(failed->close_wal().ok());
+
+    auto closed = make_queue();
+    ASSERT_TRUE(closed->close_wal().ok());
+    check_rejected(*closed, "WAL is closing");
+
+    auto active = make_queue();
+    state.cancel(Status::Cancelled("producer stopped"));
+    check_rejected(*active, "producer stopped");
+    ASSERT_TRUE(active->close_wal().ok());
+}
+
 static void check_wal_progress_during_compression(bool prior_block) {
     ScopedInitThreadContext context;
     RuntimeState state;

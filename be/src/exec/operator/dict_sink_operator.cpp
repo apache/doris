@@ -20,7 +20,10 @@
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
+#include "core/data_type/data_type_nullable.h"
+#include "exec/common/util.hpp"
 #include "exprs/function/complex_hash_map_dictionary.h"
+#include "exprs/function/dictionary.h"
 #include "exprs/function/dictionary_factory.h"
 #include "exprs/function/dictionary_util.h"
 #include "exprs/function/ip_address_dictionary.h"
@@ -156,12 +159,21 @@ Status DictSinkOperatorX::prepare(RuntimeState* state) {
         }
     }
 
-    for (auto value_expr_id : _value_output_expr_slots) {
-        auto value_expr = _output_vexpr_ctxs[value_expr_id]->root();
+    // Resolve slot types against the same input schema as load_dict. Staging an
+    // unsupported QUANTILE_STATE could release a load's digest on the dictionary tracker.
+    const Block input_schema(VectorizedUtils::create_columns_with_type_and_name(_row_desc));
+    for (size_t i = 0; i < _value_output_expr_slots.size(); ++i) {
+        auto value_expr = _output_vexpr_ctxs[_value_output_expr_slots[i]]->root();
         if (!value_expr->is_slot_ref()) {
             return Status::InvalidArgument(
                     "DictSinkOperatorX expr must be slot ref , but now is {}",
                     value_expr->expr_name());
+        }
+        const auto type = value_expr->execute_type(&input_schema);
+        if (!IDictionary::cast_type(remove_nullable(type).get(),
+                                    [](const auto&) { return true; })) {
+            return Status::InvalidArgument("Dictionary({}) attribute {} has unsupported type {}",
+                                           _dictionary_name, _value_names[i], type->get_name());
         }
     }
 

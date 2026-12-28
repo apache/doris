@@ -83,23 +83,26 @@ Status LoadBlockQueue::add_block(RuntimeState* runtime_state, std::shared_ptr<Bl
                       << ", load_id=" << load_id.to_string() << ", waited_ms=" << waited_ms;
         }
     });
+    std::unique_lock l(mutex);
+    auto check_can_append = [&]() -> Status {
+        RETURN_IF_ERROR(status);
+        if (_wal_closing) {
+            return Status::Cancelled("group commit WAL is closing");
+        }
+        RETURN_IF_CANCELLED(runtime_state);
+        return Status::OK();
+    };
+    // A producer woken by cancellation should not wait for GC compressing a rejected batch.
+    RETURN_IF_ERROR(check_can_append());
     const bool needs_wal = write_wal || config::group_commit_wait_replay_wal_finish;
     Status prepare_status;
     if (needs_wal && block->rows() > 0) {
-        // Sizing any WAL record can compress pending centroids and wait for memory.
         // Keep the queue available for reads and completed fsync acknowledgements.
+        l.unlock();
         prepare_status = QuantileState::prepare_for_serialization(*block);
-    }
-
-    // Cancellation or WAL close can race preparation. Check under the publication
-    // lock before acting on its result or changing either queue or WAL offsets.
-    std::unique_lock l(mutex);
-    RETURN_IF_ERROR(status);
-    if (_wal_closing) {
-        return Status::Cancelled("group commit WAL is closing");
-    }
-    if (UNLIKELY(runtime_state->is_cancelled())) {
-        return runtime_state->cancel_reason();
+        l.lock();
+        // Cancellation or WAL close during preparation must win over its result.
+        RETURN_IF_ERROR(check_can_append());
     }
     LOG(INFO) << "query_id: " << print_id(runtime_state->query_id())
               << ", add block rows=" << block->rows() << ", use group_commit label=" << label;
