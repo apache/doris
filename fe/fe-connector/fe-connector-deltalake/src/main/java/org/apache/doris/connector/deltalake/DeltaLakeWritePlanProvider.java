@@ -307,8 +307,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
 
     private ConnectorSinkPlan planRowChange(ConnectorSession session, ConnectorWriteHandle handle) {
         WriteOperation operation = handle.getWriteOperation();
-        // UPDATE and MERGE require file distribution in the planner even in relaxed mode.
-        // Keep the DELETE check for the original position-delete contract.
+        // Row-level DELETE needs one writer per source file. With strict consistency disabled,
+        // the planner may omit the exchange that groups matching positions by file.
         if (operation == WriteOperation.DELETE
                 && !"true".equalsIgnoreCase(session.getSessionProperties().get("enable_strict_consistency_dml"))) {
             throw new DorisConnectorException("Delta Lake row-level DELETE requires enable_strict_consistency_dml=true"
