@@ -483,6 +483,7 @@ public class NereidsPlanner extends Planner {
         // are taken. The preload rule above warms it too when its session variable is enabled; this call is the
         // unconditional one, so the default configuration gets the same lock scope.
         statementContext.preloadDeferredScanPartitionViewsBeforeLock(willFinalizePhysicalPlan);
+        statementContext.preloadQueryTableFunctionsBeforeLock();
         if (waitForChangeVisible) {
             waitForTimeBasedChangeVisibleBeforeLock();
         }
