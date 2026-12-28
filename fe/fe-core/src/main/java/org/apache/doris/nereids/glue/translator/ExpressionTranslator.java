@@ -298,8 +298,11 @@ public class ExpressionTranslator extends DefaultExpressionVisitor<Expr, PlanTra
         if (!collectBranchColumns(match.left(), columns) || columns.contains(first)) {
             return first;
         }
-        return columns.stream().filter(slot -> analyzer == null || hasAnalyzer(slot, analyzer))
-                .findFirst().orElse(first);
+        if (analyzer == null) {
+            // With several returned columns, no single one describes the text.
+            return columns.stream().distinct().count() == 1 ? columns.get(0) : first;
+        }
+        return columns.stream().filter(slot -> hasAnalyzer(slot, analyzer)).findFirst().orElse(first);
     }
 
     private boolean hasAnalyzer(SlotReference slot, String analyzer) {

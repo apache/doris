@@ -133,12 +133,11 @@ public class ExpressionTranslatorTest {
         Expression text = new Cast(standard, StringType.INSTANCE);
         ArrayItemReference item = new ArrayItemReference("x", array);
 
-        // Every branch is a text column or a literal, so the first returned column decides.
+        // The branches return one text column and literals, so that column decides.
         Map<Expression, String> returned = Map.ofEntries(
                 Map.entry(english, "english"),
                 Map.entry(new If(noEnglish, text, none), "standard"),
                 Map.entry(new If(noEnglish, literal, unicode), "unicode"),
-                Map.entry(new If(noEnglish, text, unicode), "standard"),
                 Map.entry(new If(new IsNull(number), text, none), "standard"),
                 Map.entry(new If(noEnglish, array, new NullLiteral(array.getDataType())), "none"),
                 Map.entry(new CaseWhen(List.of(new WhenClause(noEnglish, none)), text), "standard"),
@@ -148,14 +147,15 @@ public class ExpressionTranslatorTest {
                 Map.entry(new If(noEnglish, new Cast(new If(new IsNull(unicode), standard, standard),
                         StringType.INSTANCE), none), "standard"),
                 Map.entry(new SessionVarGuardExpr(new If(noEnglish, text, none), Map.of("enable_decimal256", "true")),
-                        "standard"),
-                Map.entry(new If(noEnglish, text, english), "english"));
+                        "standard"));
         returned.forEach((left, parser) -> Assertions.assertEquals(parser,
                 translateMatch(left, null, context).getInvertedIndexParser(), left.toSql()));
 
-        // Any other branch keeps the first column.
+        // Any other branch or a second returned column keeps the first column.
         List<Expression> kept = List.of(
                 new Concat(english, text),
+                new If(noEnglish, text, unicode),
+                new If(noEnglish, text, english),
                 new If(noEnglish, literal, none),
                 new If(noEnglish, computed, unicode),
                 new If(noEnglish, new Concat(text, literal), none),
@@ -170,6 +170,16 @@ public class ExpressionTranslatorTest {
             Assertions.assertEquals("english", translateMatch(left, null, context).getInvertedIndexParser(),
                     left.toSql());
         }
+
+        // The condition was computed earlier, so the first column is unknown. Two returned columns keep the default.
+        SlotReference condition = new SlotReference("condition", BooleanType.INSTANCE, true);
+        context.addExprIdSlotRefPair(condition.getExprId(), new SlotRef(Type.BOOLEAN, true));
+        String noIndex = translateMatch(computed, null, context).getInvertedIndexParser();
+        Assertions.assertEquals("standard",
+                translateMatch(new If(condition, text, none), null, context).getInvertedIndexParser());
+        Assertions.assertNotEquals("standard", noIndex);
+        Assertions.assertEquals(noIndex,
+                translateMatch(new If(condition, text, english), null, context).getInvertedIndexParser());
     }
 
     @Test
@@ -189,6 +199,11 @@ public class ExpressionTranslatorTest {
         Assertions.assertFalse(translateMatch(text, "english", context).getInvertedIndexParserLowercase());
         Assertions.assertEquals("standard", translateMatch(left, "standard", context).getInvertedIndexParser());
         Assertions.assertThrows(AnalysisException.class, () -> translateMatch(left, "unicode", context));
+        // The first returned column does not have the analyzer, but the second one does.
+        SlotReference other = matchSlot("other_text", Type.STRING, "unicode", table, indexes, context);
+        table.setIndexes(indexes);
+        Assertions.assertEquals("unicode",
+                translateMatch(new If(new IsNull(first), text, other), "unicode", context).getInvertedIndexParser());
 
         // The condition was computed earlier, so the first column is unknown and the settings of text do not apply.
         SlotReference computed = new SlotReference("computed", BooleanType.INSTANCE, true);

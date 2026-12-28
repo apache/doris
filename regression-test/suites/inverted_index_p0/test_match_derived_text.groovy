@@ -54,9 +54,17 @@ suite("test_match_derived_text", "p0") {
         SELECT id, v, v MATCH 'foo', v MATCH 'foo.bar'
         FROM (SELECT id, CASE WHEN a = 'foo.bar' THEN NULL WHEN d = 'unused' THEN b ELSE 'unused' END AS v
               FROM test_match_derived_text) t"""
-    // CASE casts the inner IF from VARCHAR to the type of d.
+    // CASE casts the inner IF from VARCHAR to STRING.
     order_qt_nested """
-        SELECT id, CASE WHEN a IS NULL THEN IF(c IS NULL, b, NULL) ELSE d END MATCH 'foo'
+        SELECT id, CASE WHEN a IS NULL THEN IF(c IS NULL, b, NULL) ELSE CAST('unused' AS STRING) END MATCH 'foo'
+        FROM test_match_derived_text"""
+    // The limit and the second text keep the IF in the filter. foo.bar in row 1 is one term in the index of b.
+    order_qt_where """
+        SELECT id FROM (SELECT id, a, b FROM test_match_derived_text ORDER BY id LIMIT 3) t
+        WHERE NOT (IF(a IS NULL, b, 'unused') MATCH 'foo')"""
+    // The index of e keeps upper case.
+    order_qt_settings """
+        SELECT id, IF(a IS NULL, e, NULL) MATCH 'foo', IF(a IS NULL, e, NULL) MATCH 'FOO'
         FROM test_match_derived_text"""
     order_qt_array "SELECT id, IF(a IS NULL, texts, NULL) MATCH 'foo' FROM test_match_derived_text"
 
@@ -68,6 +76,12 @@ suite("test_match_derived_text", "p0") {
     order_qt_view "SELECT * FROM test_match_derived_text_view"
     sql "SET enable_decimal256 = true"
     order_qt_view_other_settings "SELECT * FROM test_match_derived_text_view"
+
+    // Two columns can be returned, so nothing changes, also when the condition is computed once.
+    order_qt_two_columns """
+        SELECT id, CAST((IF(a IS NULL, b, a) MATCH 'foo') AS INT) FROM test_match_derived_text"""
+    order_qt_two_columns_repeated """
+        SELECT id, a IS NULL, CAST((IF(a IS NULL, b, a) MATCH 'foo') AS INT) FROM test_match_derived_text"""
 
     // Other branches keep the first column. NULLIF only compares with c.
     order_qt_nullif """
