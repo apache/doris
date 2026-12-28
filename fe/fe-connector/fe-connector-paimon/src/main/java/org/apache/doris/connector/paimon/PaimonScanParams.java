@@ -113,6 +113,9 @@ public final class PaimonScanParams {
             .build();
 
     private static final Set<String> TIME_TRAVEL_SELECTOR_KEYS = ImmutableSet.of(
+            CoreOptions.INCREMENTAL_BETWEEN.key(),
+            CoreOptions.INCREMENTAL_BETWEEN_TIMESTAMP.key(),
+            CoreOptions.INCREMENTAL_BETWEEN_SCAN_MODE.key(),
             CoreOptions.SCAN_TIMESTAMP_MILLIS.key(),
             CoreOptions.SCAN_WATERMARK.key(),
             CoreOptions.SCAN_VERSION.key(),
@@ -120,6 +123,7 @@ public final class PaimonScanParams {
             CoreOptions.SCAN_TAG_NAME.key());
 
     private static final Set<String> SELECTOR_DEPENDENT_SCAN_MODES = ImmutableSet.of(
+            "incremental",
             "from-snapshot",
             "from-snapshot-full",
             "from-timestamp",

@@ -19,60 +19,41 @@ package org.apache.doris.connector.iceberg.catalog;
 
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Table;
-import org.apache.iceberg.TableScan;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.io.CloseableIterable;
+import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import software.amazon.s3tables.iceberg.S3TablesCatalog;
 
-import java.util.HashMap;
-import java.util.List;
+import java.io.IOException;
 import java.util.Map;
 
 public class S3TablesTest {
 
     @Test
-    public void testS3TablesCatalog() {
-        S3TablesCatalog s3TablesCatalog = new S3TablesCatalog();
-        Map<String, String> s3Properties = new HashMap<>();
-
-        s3Properties.put("client.region", "us-east-1");
-
-        String warehouse = "arn:aws:s3tables:us-east-1:169698404049:bucket/yy-s3-table-bucket";
-        s3Properties.put("warehouse", warehouse);
-
-        try {
-            s3TablesCatalog.initialize("s3tables", s3Properties);
-            System.out.println("Successfully initialized S3 Tables catalog!");
-
-            try {
-                // 1. list namespaces
-                List<Namespace> namespaces = s3TablesCatalog.listNamespaces();
-                System.out.println("Successfully listed namespaces:");
-                for (Namespace namespace : namespaces) {
-                    System.out.println(namespace);
-                    // 2. list tables
-                    List<TableIdentifier> tblIdentifiers = s3TablesCatalog.listTables(namespace);
-                    for (TableIdentifier tblId : tblIdentifiers) {
-                        // 3. load table and list files
-                        System.out.println(tblId);
-                        Table tbl = s3TablesCatalog.loadTable(tblId);
-                        System.out.println(tbl.schema());
-                        TableScan scan = tbl.newScan();
-                        CloseableIterable<FileScanTask> fileScanTasks = scan.planFiles();
-                        for (FileScanTask task : fileScanTasks) {
-                            System.out.println(task.file());
-                        }
-                    }
-                }
-            } catch (Exception e) {
-                e.printStackTrace();
-                System.out.println("Note: Could not list namespaces - " + e.getMessage());
+    @EnabledIfEnvironmentVariable(named = "DORIS_TEST_S3_TABLES_WAREHOUSE", matches = ".+")
+    public void testS3TablesCatalog() throws IOException {
+        // An opted-in run must reach a known nonempty table. An empty listing can also mean wrong permissions.
+        Namespace namespace = Namespace.of(required("DORIS_TEST_S3_TABLES_NAMESPACE"));
+        TableIdentifier id = TableIdentifier.of(namespace, required("DORIS_TEST_S3_TABLES_TABLE"));
+        try (S3TablesCatalog catalog = new S3TablesCatalog()) {
+            catalog.initialize("s3tables", Map.of("client.region", required("DORIS_TEST_S3_TABLES_REGION"),
+                    "warehouse", required("DORIS_TEST_S3_TABLES_WAREHOUSE")));
+            Assertions.assertTrue(catalog.listNamespaces().contains(namespace));
+            Assertions.assertTrue(catalog.listTables(namespace).contains(id));
+            Table table = catalog.loadTable(id);
+            Assertions.assertNotNull(table.currentSnapshot());
+            try (CloseableIterable<FileScanTask> files = table.newScan().planFiles()) {
+                Assertions.assertTrue(files.iterator().hasNext(), "Expected at least one data file");
             }
-        } catch (Exception e) {
-            System.err.println("Error connecting to S3 Tables: " + e.getMessage());
-            e.printStackTrace();
         }
+    }
+
+    private static String required(String variable) {
+        String value = System.getenv(variable);
+        Assertions.assertTrue(value != null && !value.isBlank(), "Missing " + variable);
+        return value;
     }
 }

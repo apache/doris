@@ -17,6 +17,7 @@
 
 #include "format_v2/table/paimon_rust_table_reader.h"
 
+#include <arrow/api.h>
 #include <gtest/gtest.h>
 
 #include <chrono>
@@ -34,9 +35,15 @@
 #include "core/block/block.h"
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
+#include "core/column/variant_v2/column_variant_v2.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_variant_v2.h"
+#include "core/data_type_serde/data_type_serde.h"
 #include "core/field.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/vliteral.h"
@@ -94,6 +101,35 @@ protected:
         _runtime_state = RuntimeState::create_unique(_query_options, _query_globals);
     }
 
+    void load_batch_fixture(SplitReadOptions& options) {
+        const auto fixture = std::filesystem::path("be/test/exec/test_data/paimon_rust_batch_size");
+        const auto read_file = [](const std::filesystem::path& path) {
+            std::ifstream input(path, std::ios::binary);
+            return std::string(std::istreambuf_iterator<char>(input),
+                               std::istreambuf_iterator<char>());
+        };
+        auto split = read_file(fixture / "split.bin");
+        const auto placeholder = split.find("__BUCKET__");
+        ASSERT_NE(placeholder, std::string::npos);
+        ASSERT_GE(placeholder, 2);
+        const auto bucket = std::filesystem::canonical(fixture / "bucket-0").string();
+        ASSERT_LT(bucket.size(), 65536);
+        // The Java DataSplit fixture uses a neutral bucket path, encoded with writeUTF.
+        const std::string length = {static_cast<char>(bucket.size() >> 8),
+                                    static_cast<char>(bucket.size() & 0xff)};
+        split.replace(placeholder - 2, 2 + std::string("__BUCKET__").size(), length + bucket);
+        std::string encoded;
+        base64_encode(split, &encoded);
+        options.current_range = make_rust_range();
+        options.current_split_format = FileFormat::JNI;
+        options.all_runtime_filters_applied = true;
+        auto& params = options.current_range.table_format_params.paimon_params;
+        _scan_params.paimon_table_desc.__set_table_path(
+                std::filesystem::canonical(fixture).string());
+        _scan_params.paimon_table_desc.__set_schema_json(read_file(fixture / "schema/schema-0"));
+        params.__set_paimon_split(encoded);
+    }
+
     Status init_reader_with_count(PaimonRustTableReader* reader,
                                   std::vector<GlobalIndex> count_columns) {
         return reader->init({.projected_columns = {_projected_column},
@@ -113,6 +149,62 @@ protected:
     std::unique_ptr<RuntimeState> _runtime_state;
     ColumnDefinition _projected_column = make_column("k", std::make_shared<DataTypeInt32>());
 };
+
+TEST_F(PaimonRustTableReaderTest, StructuredProjectionPreservesIdsAndSlotOrder) {
+    auto number = std::make_shared<DataTypeInt32>();
+    auto row = std::make_shared<DataTypeStruct>(DataTypes {make_nullable(number)}, Strings {"b"});
+    auto array = std::make_shared<DataTypeArray>(make_nullable(row));
+    auto map = std::make_shared<DataTypeMap>(number, array);
+    const std::string schema = R"({"fields":[{"id":0,"name":"k","type":"INT"},
+        {"id":7,"name":"M","type":{"type":"MAP","key":"INT NOT NULL",
+        "value":{"type":"ARRAY","element":{"type":"ROW","fields":[
+        {"id":8,"name":"a","type":"INT"},{"id":12,"name":"B","type":"INT"}]}}}}]})";
+    std::string result;
+    auto status = PaimonRustTableReader::build_read_type_json(
+            schema, {make_column("m", map), make_column("pt", number, true), _projected_column},
+            &result);
+    ASSERT_TRUE(status.ok()) << status;
+    EXPECT_EQ(R"([{"id":7,"name":"M","type":{"type":"MAP","key":"INT NOT NULL",)"
+              R"("value":{"type":"ARRAY","element":{"type":"ROW","fields":[)"
+              R"({"id":12,"name":"B","type":"INT"}]}}}},{"id":0,"name":"k","type":"INT"}])",
+              result);
+}
+
+TEST_F(PaimonRustTableReaderTest, StructuredProjectionUsesRootLocaleAndPreservesSiblingOrder) {
+    const std::string schema = R"({"fields":[{"id":1,"name":"Öbj","type":{"type":"ROW","fields":[
+        {"id":8,"name":"Écho","type":"INT"},{"id":12,"name":"B","type":"INT"}]}}]})";
+    const std::string first = R"({"id":8,"name":"Écho","type":"INT"})";
+    const std::string second = R"({"id":12,"name":"B","type":"INT"})";
+    auto check = [&](const Strings& names, const std::string& children) {
+        auto number = make_nullable(std::make_shared<DataTypeInt32>());
+        auto row = std::make_shared<DataTypeStruct>(DataTypes(names.size(), number), names);
+        std::string result;
+        auto status = PaimonRustTableReader::build_read_type_json(schema, {make_column("öbj", row)},
+                                                                  &result);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(R"([{"id":1,"name":"Öbj","type":{"type":"ROW","fields":[)" + children + "]}}]",
+                  result);
+    };
+    check({"écho", "b"}, first + "," + second);
+    check({"écho"}, first);
+    check({"b", "écho"}, second + "," + first);
+}
+
+TEST_F(PaimonRustTableReaderTest, StructuredProjectionRejectsMissingOrAmbiguousChildren) {
+    auto row = std::make_shared<DataTypeStruct>(
+            DataTypes {make_nullable(std::make_shared<DataTypeInt32>())}, Strings {"b"});
+    for (const auto* children :
+         {R"([{"id":2,"name":"a","type":"INT"}])",
+          R"([{"id":2,"name":"b","type":"INT"},{"id":3,"name":"B","type":"INT"}])"}) {
+        std::string schema = R"({"fields":[{"id":1,"name":"v","type":{"type":"ROW","fields":)";
+        schema += children;
+        schema += "}}]}";
+        std::string result;
+        EXPECT_FALSE(PaimonRustTableReader::build_read_type_json(schema, {make_column("v", row)},
+                                                                 &result)
+                             .ok());
+    }
+}
 
 TEST_F(PaimonRustTableReaderTest, ValidatesRustSplit) {
     PaimonRustTableReader reader;
@@ -173,33 +265,73 @@ TEST_F(PaimonRustTableReaderTest, ValidatesRustSplit) {
     EXPECT_TRUE(reader.TEST_validate_rust_split(make_rust_range()).ok());
 }
 
-TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
-    const auto fixture = std::filesystem::path("be/test/exec/test_data/paimon_rust_batch_size");
-    const auto read_file = [](const std::filesystem::path& path) {
-        std::ifstream input(path, std::ios::binary);
-        return std::string(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
-    };
-    auto split = read_file(fixture / "split.bin");
-    const auto placeholder = split.find("__BUCKET__");
-    ASSERT_NE(placeholder, std::string::npos);
-    ASSERT_GE(placeholder, 2);
-    const auto bucket = std::filesystem::canonical(fixture / "bucket-0").string();
-    ASSERT_LT(bucket.size(), 65536);
-    // The Java DataSplit fixture uses a neutral bucket path, encoded with writeUTF.
-    const std::string length = {static_cast<char>(bucket.size() >> 8),
-                                static_cast<char>(bucket.size() & 0xff)};
-    split.replace(placeholder - 2, 2 + std::string("__BUCKET__").size(), length + bucket);
-    std::string encoded;
-    base64_encode(split, &encoded);
-    SplitReadOptions options;
-    options.current_range = make_rust_range();
-    options.current_split_format = FileFormat::JNI;
-    options.all_runtime_filters_applied = true;
-    auto& params = options.current_range.table_format_params.paimon_params;
-    _scan_params.paimon_table_desc.__set_table_path(std::filesystem::canonical(fixture).string());
-    _scan_params.paimon_table_desc.__set_schema_json(read_file(fixture / "schema/schema-0"));
-    params.__set_paimon_split(encoded);
+TEST_F(PaimonRustTableReaderTest, VariantReadsValueFirstAndPreservesSlices) {
+    arrow::BinaryBuilder values;
+    arrow::BinaryBuilder metadata;
+    for (int i = 0; i < 3; ++i) {
+        ASSERT_TRUE(values.Append("\x0c\x07", 2).ok());
+        ASSERT_TRUE(metadata.Append("\x01\x00\x00", 3).ok());
+    }
+    auto v = values.Finish().ValueOrDie();
+    auto m = metadata.Finish().ValueOrDie();
+    auto validity = arrow::AllocateBitmap(3).ValueOrDie();
+    validity->mutable_data()[0] = 0x03;
+    auto array = arrow::StructArray::Make({v, m}, std::vector<std::string> {"value", "metadata"},
+                                          validity, 1)
+                         .ValueOrDie();
+    auto type = std::make_shared<DataTypeVariantV2>();
+    auto column = type->create_column();
+    auto serde = type->get_serde();
+    auto status = serde->read_column_from_arrow(*column, array.get(), 1, 3, cctz::utc_time_zone());
+    ASSERT_TRUE(status.ok()) << status;
+    const auto& result = assert_cast<const ColumnVariantV2&>(*column);
+    ASSERT_EQ(result.size(), 2);
+    EXPECT_EQ(result.get_value_ref(0).get_int(), 7);
+    EXPECT_TRUE(result.get_value_ref(1).is_null());
+    auto invalid = arrow::StructArray::Make({v, m}, std::vector<std::string> {"value", "other"})
+                           .ValueOrDie();
+    EXPECT_FALSE(serde->read_column_from_arrow(*column, invalid.get(), 0, 1, cctz::utc_time_zone())
+                         .ok());
+    EXPECT_EQ(result.size(), 2);
+}
 
+TEST_F(PaimonRustTableReaderTest, AuditReadsRowKindWithoutPhysicalColumns) {
+    SplitReadOptions options;
+    ASSERT_NO_FATAL_FAILURE(load_batch_fixture(options));
+    options.current_range.table_format_params.paimon_params.__set_reader_type(
+            TPaimonReaderType::PAIMON_RUST_AUDIT);
+    const auto kind = make_column("rowkind", std::make_shared<DataTypeString>());
+    PaimonRustTableReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {kind},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = &_scan_params,
+                             .io_ctx = nullptr,
+                             .runtime_state = _runtime_state.get(),
+                             .scanner_profile = nullptr})
+                        .ok());
+    auto status = reader.prepare_split(options);
+    ASSERT_TRUE(status.ok()) << status;
+    Block block({ColumnWithTypeAndName(kind.type->create_column(), kind.type, kind.name)});
+    bool eos = false;
+    size_t total = 0;
+    while (!eos) {
+        status = reader.get_block(&block, &eos);
+        ASSERT_TRUE(status.ok()) << status;
+        const auto& values = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
+        for (size_t row = 0; row < block.rows(); ++row) {
+            ASSERT_FALSE(values.is_null_at(row));
+            EXPECT_EQ("+I", values.get_nested_column().get_data_at(row).to_string());
+        }
+        total += block.rows();
+    }
+    EXPECT_EQ(65, total);
+    ASSERT_TRUE(reader.close().ok());
+}
+
+TEST_F(PaimonRustTableReaderTest, AdaptiveBatchSizeBoundsWideStringReads) {
+    SplitReadOptions options;
+    ASSERT_NO_FATAL_FAILURE(load_batch_fixture(options));
     const auto value_column = make_column("v", std::make_shared<DataTypeString>());
     PaimonRustTableReader reader;
     ASSERT_TRUE(reader.init({.projected_columns = {_projected_column, value_column},
@@ -634,6 +766,7 @@ TEST_F(PaimonRustTableReaderTest, ArrowFieldToBlockColumnLowercasesOtherFields) 
     // case-insensitively and returns the table's canonical casing, while block
     // columns are FE-normalized to lowercase.
     EXPECT_EQ("is_qt", PaimonRustTableReader::arrow_field_to_block_column("is_QT"));
+    EXPECT_EQ("öbj", PaimonRustTableReader::arrow_field_to_block_column("Öbj"));
     EXPECT_EQ("id", PaimonRustTableReader::arrow_field_to_block_column("id"));
     // Not the score field, so it must NOT be rewritten to the distance column.
     EXPECT_EQ("__paimon_search_score_extra",

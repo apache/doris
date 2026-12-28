@@ -396,7 +396,7 @@ CONF_Bool(enable_loopback_address_for_ms, "false");
 // delete_bitmap_lock_v2_white_list = instance1;instance2
 // 2. If all instance use v2, config should be
 // delete_bitmap_lock_v2_white_list = *
-CONF_mString(delete_bitmap_lock_v2_white_list, "");
+CONF_mString(delete_bitmap_lock_v2_white_list, "*");
 // FOR DEBUGGING
 CONF_mBool(use_delete_bitmap_lock_random_version, "false");
 

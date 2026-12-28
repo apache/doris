@@ -62,7 +62,7 @@ trap 'rm -f "${tmp_output}"' EXIT
 # Mount all 4 volumes read-only into a single alpine container and tar them
 # in one pass. Copy only the small state volume to ephemeral container storage
 # so legacy baseline.version files can be dropped from newly exported tarballs.
-docker_cli run --rm --network none --security-opt no-new-privileges \
+docker_run_ephemeral --network none --security-opt no-new-privileges \
     -v "${VOLUME_PREFIX}-namenode:/work/namenode:ro" \
     -v "${VOLUME_PREFIX}-datanode:/work/datanode:ro" \
     -v "${VOLUME_PREFIX}-pgdata:/work/pgdata:ro" \

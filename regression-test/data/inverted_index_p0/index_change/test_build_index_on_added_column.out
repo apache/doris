@@ -9,6 +9,10 @@
 1
 2
 
+-- !V2_search_default_int --
+1
+2
+
 -- !V2_match_default --
 1
 2
@@ -37,6 +41,10 @@
 3
 
 -- !SNII_search_default --
+1
+2
+
+-- !SNII_search_default_int --
 1
 2
 

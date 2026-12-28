@@ -30,10 +30,9 @@ under the License.
     <artifactId>fluss-client-patch</artifactId>
     <name>Doris BE fluss client patch</name>
     <description>
-        Doris's copies of the two fluss-client classes that end the process when a client thread
-        dies: org.apache.fluss.utils.FatalExitExceptionHandler and
-        org.apache.fluss.utils.concurrent.ShutdownableThread (their headers say why). Not a plugin:
-        the fluss plugin declares this artifact, so its jar lands in the plugin directory beside
+        Overrides for fluss-client 1.0.0 prevent process exits on client thread failure and
+        normalize pre-epoch Arrow timestamps. This is a dependency of the Fluss plugin, not a
+        standalone plugin. The plugin directory contains this jar alongside
         fluss-client, and the jar's Doris-Shadows-Classes manifest entry is what makes PluginRuntime
         search it ahead of fluss-client's copies.
 
@@ -90,7 +89,7 @@ under the License.
                     <archive>
                         <!-- Merged with the parent's Doris-Jni-Plugin-Api-Version entry, not replacing it. -->
                         <manifestEntries>
-                            <Doris-Shadows-Classes>org.apache.fluss.utils.FatalExitExceptionHandler,org.apache.fluss.utils.concurrent.ShutdownableThread</Doris-Shadows-Classes>
+                            <Doris-Shadows-Classes>org.apache.fluss.utils.FatalExitExceptionHandler,org.apache.fluss.utils.concurrent.ShutdownableThread,org.apache.fluss.row.arrow.vectors.ArrowTimestampNtzColumnVector,org.apache.fluss.row.arrow.vectors.ArrowTimestampLtzColumnVector</Doris-Shadows-Classes>
                         </manifestEntries>
                     </archive>
                 </configuration>

@@ -21,7 +21,20 @@ set -euo pipefail
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../docker-compose/fluss" && pwd)"
 tmp=$(mktemp -d)
 trap 'if [[ -n ${pid:-} ]]; then kill "$pid" 2>/dev/null || true; wait "$pid" || true; fi; rm -rf "$tmp"' EXIT
-export ZK_CLI="$tmp/zkCli.sh" PROBE_TEST="$tmp"
+read -r table_count first_table second_table last_table < <(
+    python3 - "$root/scripts/run-zookeeper-probe.sh" <<'PY'
+from pathlib import Path
+import re
+import sys
+
+match = re.search(r"^TABLES=\((.*?)\)", Path(sys.argv[1]).read_text(), re.M | re.S)
+assert match
+tables = match.group(1).split()
+assert len(tables) >= 2
+print(len(tables), tables[0], tables[1], tables[-1])
+PY
+)
+export ZK_CLI="$tmp/zkCli.sh" PROBE_TEST="$tmp" EXPECTED_TABLES="$table_count"
 cat >"$ZK_CLI" <<'CLI'
 #!/usr/bin/env bash
 set -eu
@@ -47,7 +60,7 @@ while read -r cmd path; do
         *) exit 1 ;;
     esac
 done
-[[ $i == 15 ]]
+[[ $i == "$EXPECTED_TABLES" ]]
 CLI
 chmod +x "$ZK_CLI"
 sed "s|^CONTROL_DIR=.*|CONTROL_DIR=$tmp/control|" "$root/scripts/run-zookeeper-probe.sh" >"$tmp/probe"
@@ -70,11 +83,11 @@ wait_for_file "$tmp/control/READY"
 request 1-2-3
 reply="$tmp/control/SNAPSHOTS.1-2-3"
 wait_for_file "$reply"
-[[ $(wc -l <"$tmp/calls") -eq 2 && $(wc -l <"$reply") -eq 16 ]]
+[[ $(wc -l <"$tmp/calls") -eq 2 && $(wc -l <"$reply") -eq $((table_count + 1)) ]]
 grep -qx 'generation=1-2-3' "$reply"
-grep -qx 'lake_log=100' "$reply"
-grep -qx 'lake_cold=2' "$reply"
-grep -qx 'big_pk=15' "$reply"
+grep -qx "${first_table}=100" "$reply"
+grep -qx "${second_table}=2" "$reply"
+grep -qx "${last_table}=${table_count}" "$reply"
 
 touch "$tmp/missing"
 request 4-5-6

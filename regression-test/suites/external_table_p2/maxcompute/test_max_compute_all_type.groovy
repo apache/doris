@@ -315,15 +315,13 @@ select * from mc_all_types;
 suite("test_max_compute_all_type", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableMaxComputeTest")
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
-        String endpoint = context.config.otherConfigs.get("mcEndpoint")
-        assertTrue(endpoint != null && !endpoint.trim().isEmpty(),
-                "Configure mcEndpoint before enabling MaxCompute suites")
-        String ak = context.config.otherConfigs.get("ak")
-        String sk = context.config.otherConfigs.get("sk")
+        String endpoint = requireConf("mcEndpoint")
+        String ak = requireConf("mcAccessKey")
+        String sk = requireConf("mcSecretKey")
         String mc_catalog_name = "test_max_compute_all_type"
         sql """drop catalog if exists ${mc_catalog_name} """
         
-        String defaultProject = context.config.otherConfigs.get("mcDefaultProject") ?: "mc_datalake"
+        String defaultProject = requireConf("mcDefaultProject")
         sql """
         CREATE CATALOG IF NOT EXISTS ${mc_catalog_name} PROPERTIES (
                 "type" = "max_compute",
@@ -331,7 +329,7 @@ suite("test_max_compute_all_type", "p2,external") {
                 "mc.access_key" = "${ak}",
                 "mc.secret_key" = "${sk}",
                 "mc.endpoint" = "${endpoint}",
-                "mc.quota" = "pay-as-you-go"
+                "mc.quota" = "${requireConf("mcStorageQuota")}"
         );
         """
 

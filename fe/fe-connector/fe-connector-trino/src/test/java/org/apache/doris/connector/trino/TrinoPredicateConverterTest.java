@@ -37,12 +37,16 @@ import io.trino.spi.predicate.TupleDomain;
 import io.trino.spi.predicate.ValueSet;
 import io.trino.spi.type.BigintType;
 import io.trino.spi.type.BooleanType;
+import io.trino.spi.type.CharType;
+import io.trino.spi.type.DecimalType;
+import io.trino.spi.type.Int128;
 import io.trino.spi.type.IntegerType;
 import io.trino.spi.type.Type;
 import io.trino.spi.type.VarcharType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.Arrays;
 import java.util.Map;
@@ -105,6 +109,32 @@ public class TrinoPredicateConverterTest {
 
     private static TupleDomain<ColumnHandle> expect(String colName, Domain domain) {
         return TupleDomain.withColumnDomains(ImmutableMap.of(HANDLES.get(colName), domain));
+    }
+
+    private TupleDomain<ColumnHandle> compare(Type type, ConnectorComparison.Operator op, ConnectorLiteral value) {
+        TrinoPredicateConverter converter = new TrinoPredicateConverter(HANDLES,
+                ImmutableMap.of("c_int", new ColumnMetadata("c_int", type)));
+        return converter.convert(new ConnectorComparison(op, col("c_int"), value));
+    }
+
+    @Test
+    public void testDecimalUsesColumnScaleWithoutRounding() {
+        Type shortType = DecimalType.createDecimalType(8, 3);
+        ConnectorLiteral value = ConnectorLiteral.ofDecimal(new BigDecimal("1.2"), 2, 1);
+        Assertions.assertEquals(expect("c_int", Domain.singleValue(shortType, 1200L)),
+                compare(shortType, ConnectorComparison.Operator.EQ, value));
+        Type longType = DecimalType.createDecimalType(25, 24);
+        Assertions.assertEquals(expect("c_int", Domain.singleValue(longType,
+                Int128.valueOf("1200000000000000000000000"))),
+                compare(longType, ConnectorComparison.Operator.EQ, value));
+        Assertions.assertTrue(compare(shortType, ConnectorComparison.Operator.EQ,
+                ConnectorLiteral.ofDecimal(new BigDecimal("1.2345"), 5, 4)).isAll());
+    }
+
+    @Test
+    public void testCharOrderingStaysLocal() {
+        Assertions.assertTrue(compare(CharType.createCharType(4), ConnectorComparison.Operator.LT,
+                ConnectorLiteral.ofString("abc\0")).isAll());
     }
 
     @Test
@@ -175,14 +205,12 @@ public class TrinoPredicateConverterTest {
     }
 
     @Test
-    public void testAndSkipsIncompatibleVarcharDatetimeComparison() {
-        // An incompatible conjunct widens the pushed predicate by being omitted, while compatible conjuncts
-        // remain useful. Doris keeps and re-evaluates the original filter after the source scan.
+    public void testAndFallsBackOnIncompatibleVarcharDatetimeComparison() {
         ConnectorAnd and = new ConnectorAnd(Arrays.asList(
                 new ConnectorComparison(ConnectorComparison.Operator.EQ, col("c_int"), ConnectorLiteral.ofInt(5)),
                 new ConnectorComparison(ConnectorComparison.Operator.GE, col("c_str"),
                         ConnectorLiteral.ofDatetime(LocalDateTime.of(2026, 8, 24, 0, 0)))));
-        Assertions.assertEquals(expect("c_int", singleValue("c_int", 5L)), CONVERTER.convert(and));
+        Assertions.assertTrue(CONVERTER.convert(and).isAll());
     }
 
     @Test
@@ -308,8 +336,7 @@ public class TrinoPredicateConverterTest {
         // c_int = 1 OR c_int = 2 OR <bare column ref, which the converter cannot translate>.
         // OR is all-or-nothing: swallowing the failing arm would leave `c_int IN (1, 2)`, which is
         // NARROWER than the user's predicate and loses rows. Dropping the whole pushdown is the only
-        // safe degradation. This is the opposite policy from AND, where skipping a conjunct only
-        // widens what is pushed and BE re-evaluation recovers exactness.
+        // safe degradation.
         ConnectorOr or = new ConnectorOr(Arrays.asList(
                 new ConnectorComparison(ConnectorComparison.Operator.EQ, col("c_int"), ConnectorLiteral.ofInt(1)),
                 new ConnectorComparison(ConnectorComparison.Operator.EQ, col("c_int"), ConnectorLiteral.ofInt(2)),

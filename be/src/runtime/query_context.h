@@ -263,8 +263,9 @@ public:
 
     std::shared_ptr<ResourceContext> resource_ctx() { return _resource_ctx; }
 
-    io::RemoteScanCacheWriteLimiter* remote_scan_cache_write_limiter() const {
-        return _remote_scan_cache_write_limiter.get();
+    const std::shared_ptr<io::RemoteScanCacheWriteLimiter>& remote_scan_cache_write_limiter()
+            const {
+        return _io_context->remote_scan_cache_write_limiter;
     }
 
     const io::IOContext& io_context() const;
@@ -430,7 +431,6 @@ private:
     std::map<std::pair<TUniqueId, int>, RecCTEScanLocalState*> _cte_scan;
     std::mutex _cte_scan_lock;
     std::shared_ptr<MemShareArbitrator> _mem_arb = nullptr;
-    std::unique_ptr<io::RemoteScanCacheWriteLimiter> _remote_scan_cache_write_limiter;
     std::unique_ptr<io::IOContext> _io_context;
 
 public:

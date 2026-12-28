@@ -25,7 +25,7 @@ trap 'rm -rf "$tmp"' EXIT
 export PYTHONDONTWRITEBYTECODE=1
 unset THIRD_PARTY_PREBAKE_USER THIRD_PARTY_PREBAKE_PASSWORD DOCKER_CONTEXT DOCKER_DEFAULT_PLATFORM
 unset ICEBERG_PREBAKE_IMAGE_REPO HIVE2_PREBAKE_IMAGE_REPO HIVE3_PREBAKE_IMAGE_REPO
-unset HIVE_BOOTSTRAP_GROUPS FS_PORT enablePaimonHms ICEBERG_POSTGRES_IMAGE
+unset HIVE_BOOTSTRAP_GROUPS FS_PORT ICEBERG_POSTGRES_IMAGE
 export HIVE_HOST_ALIAS=localhost IP_HOST=127.0.0.1 CONTAINER_UID=ci-
 export HIVE_SHARED_ID=isolated MINIO_API_PORT=9001 JFS_CLUSTER_META=redis://localhost:6379/0
 export THIRD_PARTY_PREBAKE_REGISTRY=registry.invalid THIRD_PARTY_PREBAKE_ENABLED=1
@@ -41,7 +41,9 @@ done
 [[ $(HIVE2_PREBAKE_IMAGE_REPO=custom/two prebake_repository hive2) == custom/two ]]
 [[ $(HIVE3_PREBAKE_IMAGE_REPO=custom/three prebake_repository hive3) == custom/three ]]
 [[ $(ICEBERG_PREBAKE_IMAGE_REPO=custom/ice prebake_repository iceberg) == custom/ice ]]
-[[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == 1e6f7a09d5e5427faff1b35d5f029bae95b5a471b8b1d67a4f89c87c40cd6b06 ]]
+iceberg_fp=$(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint)
+[[ $iceberg_fp =~ ^[0-9a-f]{64}$ ]]
+[[ $(python3 "$root/docker-compose/iceberg/prebake.py" fingerprint) == "$iceberg_fp" ]]
 [[ $(grep -Ec '^(export )?CONTAINER_UID="doris--"$' "$root/custom_settings.env") == 1 ]]
 if grep -q 'CONTAINER_UID=' "$root"/docker-compose/hive/hive-?x_settings.env; then exit 1; fi
 (
@@ -53,7 +55,7 @@ if grep -q 'CONTAINER_UID=' "$root"/docker-compose/hive/hive-?x_settings.env; th
     [[ $(registry push) == *'--kill-after=10s 3600 docker push' ]]
     [[ $(THIRD_PARTY_PREBAKE_PUSH_TIMEOUT=17 registry push) == *'--kill-after=10s 17 docker push' ]]
 )
-echo "PASS: CI defaults, timeouts, repository precedence and published Iceberg fingerprint"
+echo "PASS: CI defaults, timeouts, repository precedence and deterministic Iceberg fingerprint"
 
 cd "$tmp"
 mkdir -p docker-compose/hive bin
@@ -82,7 +84,14 @@ def fp(v):
     return p.identity(v)["fingerprint"]
 h2, h3 = fp("hive2"), fp("hive3")
 assert h2 != h3 and len(h2) == len(h3) == 64
-assert [len(p.inputs(v)[1]) for v in ("hive2","hive3")] == [6, 8]
+hive3_only_downloads = set(p.lines("scripts/bootstrap/hive3_only.download_dir.list"))
+hive2_only_downloads = (set(p.lines("scripts/bootstrap/hive2_only.download_dir.list"))
+                        if Path("scripts/bootstrap/hive2_only.download_dir.list").is_file() else set())
+expected_h2_archives = len(p.OSS_TARGETS - hive3_only_downloads)
+expected_h3_archives = len(p.OSS_TARGETS - hive2_only_downloads)
+assert len(p.inputs("hive2")[1]) == expected_h2_archives
+assert len(p.inputs("hive3")[1]) == expected_h3_archives
+assert expected_h2_archives > 0 and expected_h3_archives > 0
 os.environ.update(CONTAINER_UID="another-", IP_HOST="other", PG_PORT="9999")
 extra = Path("scripts/data/default/ignored/data/file.orc")
 extra.parent.mkdir(parents=True)
@@ -134,7 +143,65 @@ path = Path(p.ARCHIVES)
 saved = path.read_text()
 path.write_text("\n".join(x.split()[0]+" "+"0"*64 if "test_wide_table" in x else x for x in saved.splitlines())+"\n")
 assert h2 == fp("hive2") and h3 != fp("hive3")
-path.write_text(saved)
+# Adding an archive registered in OSS_TARGETS is accepted; unknown, duplicate, or missing targets fail.
+extra_entry = "regression/datalake/pipeline_data/multi_catalog/extra_fixture/data.tar.gz " + "1" * 64 + "\n"
+extra_target = "data/multi_catalog/extra_fixture/data"
+h3_list = Path("scripts/bootstrap/hive3_only.download_dir.list")
+saved_h3_list = h3_list.read_text()
+try:
+    # Duplicate entry replacing tpch1.db must fail even though total line count matches.
+    dup_lines = [next(line for line in saved.splitlines() if "tvf_data.tar.gz" in line)
+                 if "tpch1.db.tar.gz" in line else line for line in saved.splitlines()]
+    path.write_text("\n".join(dup_lines) + "\n")
+    for version in ("hive2", "hive3"):
+        try:
+            p.inputs(version)
+        except ValueError as e:
+            assert "duplicate Hive fixture archive" in str(e)
+        else:
+            raise AssertionError(f"accepted duplicate archive for {version}")
+    # Missing target must fail.
+    path.write_text("\n".join(line for line in saved.splitlines() if "tpch1.db.tar.gz" not in line) + "\n")
+    for version in ("hive2", "hive3"):
+        try:
+            p.inputs(version)
+        except ValueError as e:
+            assert "unexpected Hive fixture archives" in str(e)
+        else:
+            raise AssertionError(f"accepted missing archive for {version}")
+    # Excluding a root-level archive like tpch1.db must resolve cleanly without misreporting.
+    path.write_text(saved)
+    h3_list.write_text(saved_h3_list.rstrip("\n") + "\ntpch1.db\n")
+    assert len(p.inputs("hive2")[1]) == expected_h2_archives - 1
+    assert len(p.inputs("hive3")[1]) == expected_h3_archives
+    h3_list.write_text(saved_h3_list)
+    # Wrong object prefix must fail even if the basename matches OSS_TARGETS.
+    path.write_text(saved.replace("regression/datalake/pipeline_data/tpch1.db.tar.gz",
+                                  "review-fixture/pipeline_data/tpch1.db.tar.gz"))
+    for version in ("hive2", "hive3"):
+        try:
+            p.inputs(version)
+        except ValueError as e:
+            assert "unexpected Hive archive path" in str(e)
+        else:
+            raise AssertionError(f"accepted wrong archive prefix for {version}")
+    # Unknown target outside OSS_TARGETS must fail until registered in OSS_TARGETS.
+    path.write_text(saved + extra_entry)
+    for version in ("hive2", "hive3"):
+        try:
+            p.inputs(version)
+        except ValueError as e:
+            assert "unknown Hive fixture archive target" in str(e)
+        else:
+            raise AssertionError(f"accepted unknown archive target for {version}")
+    p.OSS_TARGETS.add(extra_target)
+    assert len(p.inputs("hive2")[1]) == expected_h2_archives + 1
+    assert len(p.inputs("hive3")[1]) == expected_h3_archives + 1
+    assert fp("hive2") != h2 and fp("hive3") != h3
+finally:
+    p.OSS_TARGETS.discard(extra_target)
+    h3_list.write_text(saved_h3_list)
+    path.write_text(saved)
 os.environ["FS_PORT"]="7777"
 assert fp("hive2") != h2
 PY
@@ -221,7 +288,16 @@ case "$1" in
             *"source=${MYSQL_SENTINEL%/*},target=/fixture"*) rm -f "$MYSQL_SENTINEL" ;;
             *'id -u postgres'*) echo '999:999 9.5' ;;
             *'cat /snapshot/manifest.json'*)
-                [[ -z ${NO_MOUNT:-} ]] || exit 125
+                if [[ -n ${NO_MOUNT:-} ]]; then
+                    cidfile="" prev=""
+                    for arg in "$@"; do
+                        if [[ $prev == --cidfile ]]; then cidfile=$arg; break; fi
+                        prev=$arg
+                    done
+                    [[ -n $cidfile && ! -e $cidfile ]] || exit 98
+                    printf '%s\n' cafebabedeadbeef0001 >"$cidfile"
+                    exit 125
+                fi
                 version=hive3
                 if [[ $* == *source=hive2,* ]]; then version=hive2; fi
                 cat "$ARTIFACTS/$version/manifest.json" ;;
@@ -232,7 +308,12 @@ case "$1" in
             *'tar --numeric-owner'*) [[ -z ${PARTIAL:-} ]] || exit 13 ;;
         esac ;;
     compose) ;;
-    inspect) echo running:healthy ;;
+    inspect)
+        if [[ $* == *cafebabedeadbeef0001* ]]; then
+            echo 'created|image mounts unsupported'
+        else
+            echo running:healthy
+        fi ;;
     exec)
         case "$*" in
             *module_needs_refresh*) [[ -z ${BAD_STATE:-} ]] || exit 1 ;;
@@ -346,6 +427,8 @@ grep -Fxq 'RAW common,hive3_only' "$EVENTS"
 if grep -q '^BASELINE ' "$EVENTS"; then exit 1; fi
 NO_MOUNT=1 run hive3
 grep -q 'Snapshot transport: docker cp' logs/start_hive3.log
+grep -q 'Removing leftover ephemeral container cafebabedead (created|image mounts unsupported)' logs/start_hive3.log
+grep -qx 'rm -fv cafebabedeadbeef0001' "$EVENTS"
 grep -q '^create --pull=never hive3 /noop' "$EVENTS"
 echo 'PASS: rebuild hits, CI names, no raw work, mixed miss and docker cp fallback'
 

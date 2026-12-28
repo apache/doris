@@ -841,7 +841,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // SELECT * / DESCRIBE unless explicitly requested. They are synthesized by the native BE
         // reader and are not part of the Iceberg schema or physical file projection.
         if (appendDataFileMetadataColumns) {
-            rejectReservedMetadataColumns(schema);
+            rejectReservedMetadataColumns(table, schema);
             columns.add(new ConnectorColumn(ICEBERG_FILE_PATH_COL, ConnectorType.of("STRING"),
                     "Iceberg data file path", false, null, false).invisible());
             columns.add(new ConnectorColumn(ICEBERG_ROW_POSITION_COL, ConnectorType.of("BIGINT"),
@@ -1103,10 +1103,10 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         // metadata-table columns (t$snapshots -> committed_at/...) so the generic scan node can look up
         // its pruned sys-table slots by name; a data handle resolves the base table's columns.
         if (IcebergLabelsSysTable.isLabels(iceHandle)) {
-            return buildColumnHandles(IcebergLabelsSysTable.SCHEMA, false);
+            return buildColumnHandles(IcebergLabelsSysTable.SCHEMA, null);
         }
         Table table = iceHandle.isSystemTable() ? loadSysTable(session, iceHandle) : loadTable(session, iceHandle);
-        return buildColumnHandles(table.schema(), !iceHandle.isSystemTable());
+        return buildColumnHandles(table.schema(), iceHandle.isSystemTable() ? null : table);
     }
 
     @Override
@@ -1121,7 +1121,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         Schema schema = table.currentSnapshot() == null
                 ? table.schema() : table.schemas().get((int) snapshot.getSchemaId());
         // Keep the handle-schema fallback identical to getTableSchema so slots and handles cannot diverge.
-        return buildColumnHandles(schema == null ? table.schema() : schema, true);
+        return buildColumnHandles(schema == null ? table.schema() : schema, table);
     }
 
     @Override
@@ -1130,10 +1130,11 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     }
 
     private static Map<String, ConnectorColumnHandle> buildColumnHandles(
-            Schema schema, boolean appendDataFileMetadataColumns) {
+            Schema schema, Table dataTable) {
+        boolean appendDataFileMetadataColumns = dataTable != null;
         List<Types.NestedField> fields = schema.columns();
         if (appendDataFileMetadataColumns) {
-            rejectReservedMetadataColumns(schema);
+            rejectReservedMetadataColumns(dataTable, schema);
         }
         Map<String, ConnectorColumnHandle> handles = new LinkedHashMap<>(
                 fields.size() + (appendDataFileMetadataColumns ? 3 : 0));
@@ -1512,7 +1513,9 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         }
     }
 
-    private static void rejectReservedMetadataColumns(Schema schema) {
+    private static void rejectReservedMetadataColumns(Table table, Schema schema) {
+        // External upgrades bypass Doris DDL. The selected snapshot can still contain a pre-rename field.
+        IcebergWriterHelper.validateRowLineageSchema(schema, getFormatVersion(table), "read");
         for (Types.NestedField field : schema.columns()) {
             rejectReservedMetadataColumn(field.name());
         }
@@ -1651,9 +1654,14 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 if (IcebergSpatialSchemaValidator.containsFormatProperty(properties)) {
                     // The preflight owns its load even when spatial format validation rejects it.
                     catalogOps.withTable(iceHandle.getDbName(), iceHandle.getTableName(), table -> {
+                        int version = getEffectiveFormatVersion(table, properties);
+                        if (properties.containsKey(TableProperties.FORMAT_VERSION)) {
+                            // Reject the whole property update before a V2 user field becomes ambiguous.
+                            IcebergWriterHelper.validateRowLineageSchema(table.schema(), version, "upgrade to");
+                        }
                         if (IcebergSpatialSchemaValidator.containsSpatial(table.schema())) {
                             IcebergSpatialSchemaValidator.validateTable(
-                                    getEffectiveFormatVersion(table, properties),
+                                    version,
                                     getEffectiveFileFormat(table, properties));
                         }
                         return null;
@@ -1901,9 +1909,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     // flat ops above); modifyColumnComment is the sole entrypoint for MODIFY COLUMN ... COMMENT and receives both
     // flat and nested paths. The neutral column is turned into an iceberg type PURELY (outside auth), then the
     // whole resolve + UpdateSchema commit runs through the seam inside ONE auth context (no partial commit).
-    // NOTE (parity gap, deliberate): like the connector's existing flat column ops, these do NOT enforce the
-    // legacy row-lineage-column mutation guard (validateRowLineageColumnMutation) — the connector guards v3
-    // reserved columns only at CREATE (rejectReservedRowLineageColumns) and on the schema read path.
+    // A nested field does not conflict with top-level row lineage. Flat ADD and RENAME check the loaded table.
 
     /**
      * Adds a nested field at {@code path}, mirroring legacy {@code IcebergMetadataOps.addColumn(ColumnPath,...)}:
