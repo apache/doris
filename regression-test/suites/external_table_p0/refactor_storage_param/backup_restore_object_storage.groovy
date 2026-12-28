@@ -14,6 +14,8 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+
+import org.apache.doris.regression.StorageConfig
 import org.awaitility.Awaitility;
 import static java.util.concurrent.TimeUnit.SECONDS;
 import static groovy.test.GroovyAssert.shouldFail
@@ -153,12 +155,15 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external,external_do
     }
 
     def test_backup_restore= {String ak,String sk,String s3_endpoint,String region,String bucket,String objPrefix ->
-        def s3repoName1 = "${objPrefix}_repo_1"
-        createRepository("${s3repoName1}", "s3.endpoint", s3_endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "true", "s3://${bucket}/test_" + System.currentTimeMillis())
+        boolean supportsPathStyle = !StorageConfig.requiresVirtualHostedStyle(objPrefix)
+        if (supportsPathStyle) {
+            def s3repoName1 = "${objPrefix}_repo_1"
+            createRepository("${s3repoName1}", "s3.endpoint", s3_endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "true", "s3://${bucket}/test_" + System.currentTimeMillis())
 
-        def dbName1 = currentDBName + "${objPrefix}_1"
-        createDBAndTbl("${dbName1}")
-        backupAndRestore("${s3repoName1}", dbName1, s3table, "backup_${s3repoName1}_test")
+            def dbName1 = currentDBName + "${objPrefix}_1"
+            createDBAndTbl("${dbName1}")
+            backupAndRestore("${s3repoName1}", dbName1, s3table, "backup_${s3repoName1}_test")
+        }
         def s3repoName2 = "${objPrefix}_repo_2"
         createRepository("${s3repoName2}", "s3.endpoint", s3_endpoint, "s3.region", region, "s3.access_key", ak, "s3.secret_key", sk, "false", "s3://${bucket}/test_" + System.currentTimeMillis())
         def dbName2 = currentDBName + "${objPrefix}_2"
@@ -171,11 +176,13 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external,external_do
         createDBAndTbl("${dbName3}")
         backupAndRestore("${s3repoName3}", dbName3, s3table, "backup_${s3repoName3}_test")
 
-        def s3repoName4 = "${objPrefix}_s3_repo_4"
-        createRepository("${s3repoName4}", "s3.endpoint", s3_endpoint, "s3.region", region, "AWS_ACCESS_KEY", ak, "AWS_SECRET_KEY", sk, "true", "s3://${bucket}/test_" + System.currentTimeMillis())
-        def dbName4 = currentDBName + "${objPrefix}_4"
-        createDBAndTbl("${dbName4}")
-        backupAndRestore("${s3repoName4}", dbName4, s3table, "backup_${s3repoName4}_test")
+        if (supportsPathStyle) {
+            def s3repoName4 = "${objPrefix}_s3_repo_4"
+            createRepository("${s3repoName4}", "s3.endpoint", s3_endpoint, "s3.region", region, "AWS_ACCESS_KEY", ak, "AWS_SECRET_KEY", sk, "true", "s3://${bucket}/test_" + System.currentTimeMillis())
+            def dbName4 = currentDBName + "${objPrefix}_4"
+            createDBAndTbl("${dbName4}")
+            backupAndRestore("${s3repoName4}", dbName4, s3table, "backup_${s3repoName4}_test")
+        }
         def s3repoName5 = "${objPrefix}_s3_repo_5"
         createRepository("${s3repoName5}", "s3.endpoint", s3_endpoint, "s3.region", region, "AWS_ACCESS_KEY", ak, "AWS_SECRET_KEY", sk, "false", "s3://${bucket}/test_" + System.currentTimeMillis())
         def dbName5 = currentDBName + "${objPrefix}_5"
@@ -195,7 +202,7 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external,external_do
         def failedRepoName = "s3_repo_failed"
         // wrong address
         shouldFail {
-            createRepository("${failedRepoName}", "s3.endpoint", s3_endpoint, "s3.region", region, "AWS_ACCESS_KEY", ak, "AWS_SECRET_KEY", sk, "true", "s3://ck/" + System.currentTimeMillis())
+            createRepository("${failedRepoName}", "s3.endpoint", s3_endpoint, "s3.region", region, "AWS_ACCESS_KEY", ak, "AWS_SECRET_KEY", sk, supportsPathStyle.toString(), "s3://ck/" + System.currentTimeMillis())
         }
         //region is empty
         shouldFail {
@@ -233,8 +240,7 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external,external_do
     createDBAndTbl("${cosDbName1}")
     backupAndRestore("${cos_repoName1}", cosDbName1, s3table, "backup_${cos_repoName1}_test")
     def cos_repoName2 = "${objPrefix}_repo_cos_prefix_2"
-    // url is : cos://bucket/prefix/
-    createRepository("${cos_repoName2}", "cos.endpoint", s3_endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "false", "https://${bucket}.${s3_endpoint}/test_" + System.currentTimeMillis())
+    createRepository("${cos_repoName2}", "cos.endpoint", s3_endpoint, "cos.region", region, "cos.access_key", ak, "cos.secret_key", sk, "false", "https://${bucket}.${StorageConfig.endpointAuthority(s3_endpoint)}/test_" + System.currentTimeMillis())
 
     def cosDbName2 = currentDBName + "${objPrefix}_cos_2"
     createDBAndTbl("${cosDbName2}")
@@ -251,15 +257,13 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external,external_do
     objPrefix="obs"
     test_backup_restore(ak,sk,s3_endpoint,region,bucket,objPrefix)
     def obs_repoName1 = "${objPrefix}_repo_obs_prefix_1"
-    // url is : cos://bucket/prefix/
-    createRepository("${obs_repoName1}", "obs.endpoint", s3_endpoint, "obs.region", region, "obs.access_key", ak, "obs.secret_key", sk, "true", "obs://${bucket}/test_" + System.currentTimeMillis())
+    createRepository("${obs_repoName1}", "obs.endpoint", s3_endpoint, "obs.region", region, "obs.access_key", ak, "obs.secret_key", sk, "false", "obs://${bucket}/test_" + System.currentTimeMillis())
 
     def obsDbName1 = currentDBName + "${objPrefix}_obs_1"
     createDBAndTbl("${obsDbName1}")
     backupAndRestore("${obs_repoName1}", obsDbName1, s3table, "backup_${obs_repoName1}_test")
     def obs_repoName2 = "${objPrefix}_repo_obs_prefix_2"
-    // url is : cos://bucket/prefix/
-    createRepository("${obs_repoName2}", "obs.endpoint", s3_endpoint, "obs.region", region, "obs.access_key", ak, "obs.secret_key", sk, "false", "https://${bucket}.${s3_endpoint}/test_" + System.currentTimeMillis())
+    createRepository("${obs_repoName2}", "obs.endpoint", s3_endpoint, "obs.region", region, "obs.access_key", ak, "obs.secret_key", sk, "false", "https://${bucket}.${StorageConfig.endpointAuthority(s3_endpoint)}/test_" + System.currentTimeMillis())
 
     def obsDbName2 = currentDBName + "${objPrefix}_obs_2"
     createDBAndTbl("${obsDbName2}")
@@ -283,8 +287,7 @@ suite("refactor_storage_backup_restore_object_storage", "p0,external,external_do
     createDBAndTbl("${ossDbName1}")
     backupAndRestore("${oss_repoName1}", ossDbName1, s3table, "backup_${oss_repoName1}_test")
     def oss_repoName2 = "${objPrefix}_repo_oss_prefix_2"
-    // url is : cos://bucket/prefix/
-    createRepository("${oss_repoName2}", "oss.endpoint", s3_endpoint, "oss.region", region, "oss.access_key", ak, "oss.secret_key", sk, "false", "https://${bucket}.${s3_endpoint}/test_" + System.currentTimeMillis())
+    createRepository("${oss_repoName2}", "oss.endpoint", s3_endpoint, "oss.region", region, "oss.access_key", ak, "oss.secret_key", sk, "false", "https://${bucket}.${StorageConfig.endpointAuthority(s3_endpoint)}/test_" + System.currentTimeMillis())
 
     def ossDbName2 = currentDBName + "${objPrefix}_oss_2"
     createDBAndTbl("${ossDbName2}")

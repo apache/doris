@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.StorageConfig
+
 // Parquet and ORC both store DATE as days since 1970-01-01 in the proleptic Gregorian calendar,
 // which differs from Doris's MySQL-calendar day number for 0000-01-01 .. 0000-02-28. The writer
 // (which shares the Arrow date32 encoder) and the reader must therefore agree, otherwise a table
@@ -26,6 +28,7 @@ suite("test_outfile_date_year_zero", "p0") {
     String s3_endpoint = getS3Endpoint()
     String region = getS3Region()
     String bucket = context.config.otherConfigs.get("s3BucketName")
+    String pathStyle = StorageConfig.requiresVirtualHostedStyle(getS3Provider()) ? "false" : "true"
 
     def outFilePath = "${bucket}/outfile/date_year_zero/exp_"
 
@@ -62,19 +65,22 @@ suite("test_outfile_date_year_zero", "p0") {
                 "s3.endpoint" = "${s3_endpoint}",
                 "s3.region" = "${region}",
                 "s3.secret_key"="${sk}",
-                "s3.access_key" = "${ak}"
+                "s3.access_key" = "${ak}",
+                "use_path_style" = "${pathStyle}"
             );
         """
         def outfile_url = res[0][3]
-        def uri = "http://${bucket}.${s3_endpoint}" +
-                outfile_url.substring(5 + bucket.length(), outfile_url.length() - 1) + "0." + format
+        // Keep the returned object URI independent of virtual-hosted versus path-style endpoints.
+        def uri = outfile_url.substring(0, outfile_url.length() - 1) + "0." + format
         return """
             SELECT CAST(id AS STRING), CAST(d AS STRING) FROM S3 (
                 "uri" = "${uri}",
                 "ACCESS_KEY" = "${ak}",
                 "SECRET_KEY" = "${sk}",
                 "format" = "${format}",
-                "region" = "${region}"
+                "region" = "${region}",
+                "s3.endpoint" = "${s3_endpoint}",
+                "use_path_style" = "${pathStyle}"
             )
         """
     }
