@@ -37,6 +37,7 @@ import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeArithmetic;
 import org.apache.doris.nereids.trees.expressions.functions.executable.DateTimeExtractAndTransform;
 import org.apache.doris.nereids.trees.expressions.functions.executable.TimeRoundSeries;
@@ -144,6 +145,7 @@ import org.apache.doris.nereids.types.TinyIntType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.MemoTestUtils;
+import org.apache.doris.nereids.util.TypeCoercionUtils;
 import org.apache.doris.qe.SessionVariable;
 
 import com.google.common.collect.ImmutableList;
@@ -835,6 +837,24 @@ class FoldConstantTest extends ExpressionRewriteTestHelper {
             Soundex soundexThrow = new Soundex(new StringLiteral("Doris你好"));
             executor.rewrite(soundexThrow, context);
         }, "soundex only supports ASCII");
+    }
+
+    @Test
+    void testFloatingRoundingRejectsInvalidConstantScaleDuringAnalysis() {
+        DoubleLiteral value = new DoubleLiteral(1.0);
+        for (int scale : new int[] {Short.MIN_VALUE - 1, Short.MAX_VALUE + 1}) {
+            IntegerLiteral literal = new IntegerLiteral(scale);
+            for (BoundFunction call : ImmutableList.of(
+                    new Round(value, literal), new Ceil(value, literal), new Floor(value, literal))) {
+                AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                        () -> TypeCoercionUtils.processBoundFunction(call));
+                Assertions.assertTrue(error.getMessage().contains("out of bound: " + scale));
+            }
+        }
+        Assertions.assertThrows(AnalysisException.class, () -> TypeCoercionUtils.processBoundFunction(
+                new Round(value, new Cast(new StringLiteral("-32769"), IntegerType.INSTANCE))));
+        Assertions.assertDoesNotThrow(() -> TypeCoercionUtils.processBoundFunction(
+                new Round(value, new SlotReference("scale", IntegerType.INSTANCE))));
     }
 
     @Test

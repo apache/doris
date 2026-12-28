@@ -45,9 +45,12 @@ import org.apache.doris.nereids.trees.expressions.Multiply;
 import org.apache.doris.nereids.trees.expressions.SubqueryExpr;
 import org.apache.doris.nereids.trees.expressions.Subtract;
 import org.apache.doris.nereids.trees.expressions.functions.BoundFunction;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Ceil;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Floor;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.GreatestLeast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.NullIf;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Round;
 import org.apache.doris.nereids.trees.expressions.literal.BigIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.DateLiteral;
@@ -932,8 +935,19 @@ public class TypeCoercionUtils {
             return new MapLiteral();
         }
 
-        // type coercion
-        return implicitCastInputTypes(boundFunction, boundFunction.expectedInputTypes());
+        Expression coerced = implicitCastInputTypes(boundFunction, boundFunction.expectedInputTypes());
+        if ((coerced instanceof Round || coerced instanceof Ceil || coerced instanceof Floor)
+                && coerced.arity() == 2 && coerced.child(0).getDataType().isDoubleType()) {
+            Expression scale = ExpressionUtils.foldConstantArgument(coerced.child(1));
+            if (scale instanceof IntegerLiteral) {
+                int value = ((IntegerLiteral) scale).getValue();
+                if (value < Short.MIN_VALUE || value > Short.MAX_VALUE) {
+                    throw new AnalysisException("Scale argument for function " + boundFunction.getName()
+                            + " is out of bound: " + value);
+                }
+            }
+        }
+        return coerced;
     }
 
     /**
