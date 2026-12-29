@@ -19,7 +19,6 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.EvaluationContext;
-import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -106,36 +105,36 @@ class LanceZoneMapPrunerTest {
             zones.put(id, Collections.singletonList(new ZoneStats((int) id, 0, 10, 0L, 0L, 0)));
             fragments.add(new LanceFragmentInfo(id, 10, 10));
         }
-        ZoneMapStatistics statistics = new ZoneMapStatistics(Collections.singletonMap("value",
+        LanceZoneMapPruner pruner = new LanceZoneMapPruner(Collections.singletonMap("value",
                 new ColumnZoneMapStatistics("value_zonemap", INTEGER, zones)));
         List<ConnectorExpression> predicates = Collections.singletonList(
                 comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(7)));
-        Assertions.assertTrue(statistics.pruneFragments(fragments, predicates, 0).prunedFragmentIds.isEmpty());
-        Assertions.assertTrue(statistics.pruneFragments(fragments, predicates, 2).prunedFragmentIds.isEmpty());
+        Assertions.assertTrue(pruner.pruneFragments(fragments, predicates, 0).prunedFragmentIds.isEmpty());
+        Assertions.assertTrue(pruner.pruneFragments(fragments, predicates, 2).prunedFragmentIds.isEmpty());
         Assertions.assertEquals(Collections.singleton(1L),
-                statistics.pruneFragments(fragments, predicates, 3).prunedFragmentIds);
+                pruner.pruneFragments(fragments, predicates, 3).prunedFragmentIds);
         Assertions.assertEquals(Collections.singleton(1L),
-                statistics.pruneFragments(fragments, predicates, 3).prunedFragmentIds);
+                pruner.pruneFragments(fragments, predicates, 3).prunedFragmentIds);
         ConnectorExpression or = new ConnectorOr(Arrays.asList(predicates.get(0),
                 comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(8))));
-        Assertions.assertTrue(statistics.pruneFragments(fragments, Collections.singletonList(or), 4)
+        Assertions.assertTrue(pruner.pruneFragments(fragments, Collections.singletonList(or), 4)
                 .prunedFragmentIds.isEmpty(), "A failed OR arm cannot prove that the unfinished arm is false");
         Assertions.assertEquals(new HashSet<>(Arrays.asList(1L, 2L, 3L)),
-                statistics.pruneFragments(fragments, predicates, 9).prunedFragmentIds);
+                pruner.pruneFragments(fragments, predicates, 9).prunedFragmentIds);
     }
 
     @Test
     void evaluationBudgetChargesEveryInOptionAndZoneVisit() {
-        ZoneMapStatistics statistics = new ZoneMapStatistics(Collections.singletonMap("value",
+        LanceZoneMapPruner pruner = new LanceZoneMapPruner(Collections.singletonMap("value",
                 new ColumnZoneMapStatistics("value_zonemap", INTEGER,
                         Collections.singletonMap(1L, Collections.singletonList(zone(0L, 0L, 0))))));
         ConnectorExpression predicate = new ConnectorIn(COLUMN, Arrays.asList(ConnectorLiteral.ofLong(1),
                 ConnectorLiteral.ofLong(2), ConnectorLiteral.ofLong(3)), false);
         List<LanceFragmentInfo> fragments = Collections.singletonList(new LanceFragmentInfo(1, 10, 10));
-        Assertions.assertTrue(statistics.pruneFragments(fragments, Collections.singletonList(predicate), 4)
+        Assertions.assertTrue(pruner.pruneFragments(fragments, Collections.singletonList(predicate), 4)
                 .prunedFragmentIds.isEmpty());
         Assertions.assertEquals(Collections.singleton(1L),
-                statistics.pruneFragments(fragments, Collections.singletonList(predicate), 5).prunedFragmentIds);
+                pruner.pruneFragments(fragments, Collections.singletonList(predicate), 5).prunedFragmentIds);
 
         int[] visits = {0};
         List<ZoneStats> manyZones = new AbstractList<ZoneStats>() {
@@ -150,7 +149,7 @@ class LanceZoneMapPrunerTest {
                 return 100_000;
             }
         };
-        ZoneMapStatistics many = new ZoneMapStatistics(Collections.singletonMap("value",
+        LanceZoneMapPruner many = new LanceZoneMapPruner(Collections.singletonMap("value",
                 new ColumnZoneMapStatistics("value_zonemap", INTEGER, Collections.singletonMap(1L, manyZones))));
         Assertions.assertTrue(many.pruneFragments(fragments, Collections.singletonList(
                 comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(7))), 10)
@@ -172,7 +171,7 @@ class LanceZoneMapPrunerTest {
             }
         };
         Assertions.assertSame(LanceZoneMapPruner.FragmentPruningResult.EMPTY,
-                ZoneMapStatistics.EMPTY.pruneFragments(fragments,
+                new LanceZoneMapPruner(Collections.emptyMap()).pruneFragments(fragments,
                         Collections.singletonList(comparison(ConnectorComparison.Operator.EQ,
                                 ConnectorLiteral.ofLong(1)))));
     }
@@ -252,14 +251,16 @@ class LanceZoneMapPrunerTest {
             ids.put(fields.get(i).getName(), i);
             if (i < indexedColumns) {
                 indexes.add(new LanceIndexSegmentInfo(new UUID(0, i + 1), fields.get(i).getName() + "_zonemap",
-                        Collections.singletonList(i), Collections.singletonList(1L), IndexType.ZONEMAP));
+                        Collections.singletonList(i), Collections.singletonList(1L), IndexType.ZONEMAP, null, 100));
             }
         }
         LanceTableMetadata metadata = new LanceTableMetadata(
                 new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 1, new Schema(fields),
                 Collections.singletonList(new LanceFragmentInfo(1, 10, 10)), Collections.emptyList());
-        return LanceZoneMapPruner.selectPruningColumns(metadata, new LanceIndexMetadata(ids, indexes),
-                Collections.singletonList(predicate));
+        return new LanceZoneMapPlanner(metadata, new LanceIndexMetadata(ids, indexes),
+                new LancePredicateConverter(metadata.getSchema()),
+                LanceStatementScope.zoneMapCache(null, new LanceTableHandle("default", "t"), metadata),
+                LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES).plan(Collections.singletonList(predicate)).keySet();
     }
 
     @Test
@@ -479,16 +480,16 @@ class LanceZoneMapPrunerTest {
 
     @Test
     void inWith64ValuesStillPrunesAndKeepsTheLastMatchingValue() {
-        ZoneMapStatistics statistics = integerStatistics();
+        LanceZoneMapPruner pruner = integerPruner();
         List<LanceFragmentInfo> fragments = Arrays.asList(new LanceFragmentInfo(1, 10, 10),
                 new LanceFragmentInfo(2, 10, 10));
-        Assertions.assertEquals(Collections.singleton(1L), statistics.pruneFragments(fragments,
+        Assertions.assertEquals(Collections.singleton(1L), pruner.pruneFragments(fragments,
                 Collections.singletonList(inWithValues(64))).prunedFragmentIds);
     }
 
     @Test
     void inWith65ValuesRetainsFragmentsEvenWhenStatisticsAreAvailable() {
-        LanceZoneMapPruner.FragmentPruningResult result = integerStatistics().pruneFragments(
+        LanceZoneMapPruner.FragmentPruningResult result = integerPruner().pruneFragments(
                 Collections.singletonList(new LanceFragmentInfo(1, 10, 10)),
                 Collections.singletonList(inWithValues(65)));
         Assertions.assertTrue(result.prunedFragmentIds.isEmpty());
@@ -497,13 +498,13 @@ class LanceZoneMapPrunerTest {
 
     @Test
     void oversizedInKeepsAndOrSemanticsWithUsefulPredicateOnTheSameColumn() {
-        ZoneMapStatistics statistics = integerStatistics();
+        LanceZoneMapPruner pruner = integerPruner();
         List<LanceFragmentInfo> fragments = Collections.singletonList(new LanceFragmentInfo(1, 10, 10));
         ConnectorExpression missingValue = comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofLong(1));
         ConnectorIn oversized = inWithValues(65);
-        Assertions.assertEquals(Collections.singleton(1L), statistics.pruneFragments(fragments,
+        Assertions.assertEquals(Collections.singleton(1L), pruner.pruneFragments(fragments,
                 Collections.singletonList(new ConnectorAnd(Arrays.asList(oversized, missingValue)))).prunedFragmentIds);
-        Assertions.assertTrue(statistics.pruneFragments(fragments,
+        Assertions.assertTrue(pruner.pruneFragments(fragments,
                 Collections.singletonList(new ConnectorOr(Arrays.asList(oversized, missingValue))))
                 .prunedFragmentIds.isEmpty());
     }
@@ -516,11 +517,11 @@ class LanceZoneMapPrunerTest {
         return new ConnectorIn(COLUMN, values, false);
     }
 
-    private static ZoneMapStatistics integerStatistics() {
+    private static LanceZoneMapPruner integerPruner() {
         Map<Long, List<ZoneStats>> zonesByFragmentId = new HashMap<>();
         zonesByFragmentId.put(1L, Collections.singletonList(zone(100L, 110L, 0)));
         zonesByFragmentId.put(2L, Collections.singletonList(zone(64L, 64L, 0)));
-        return new ZoneMapStatistics(Collections.singletonMap("value",
+        return new LanceZoneMapPruner(Collections.singletonMap("value",
                 new ColumnZoneMapStatistics("value_zonemap", INTEGER, zonesByFragmentId)));
     }
 
@@ -531,16 +532,16 @@ class LanceZoneMapPrunerTest {
                 Collections.singletonMap(1L, Arrays.asList(zone("a", "c", 0), zone("x", "z", 0)))));
         columns.put("day", new ColumnZoneMapStatistics("day_zonemap", new ArrowType.Date(DateUnit.DAY),
                 Collections.singletonMap(1L, Collections.singletonList(zone(0L, 1L, 0)))));
-        ZoneMapStatistics statistics = new ZoneMapStatistics(columns);
+        LanceZoneMapPruner pruner = new LanceZoneMapPruner(columns);
         List<LanceFragmentInfo> fragments = Arrays.asList(new LanceFragmentInfo(1, 20, 20),
                 new LanceFragmentInfo(2, 20, 20));
         ConnectorExpression absentText = comparison(ConnectorComparison.Operator.EQ, ConnectorLiteral.ofString("m"));
         ConnectorExpression matchingDay = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                 new ConnectorColumnRef("day", ConnectorType.of("DATEV2")),
                 ConnectorLiteral.ofDate(LocalDate.of(1970, 1, 1)));
-        Assertions.assertEquals(Collections.singleton(1L), statistics.pruneFragments(fragments,
+        Assertions.assertEquals(Collections.singleton(1L), pruner.pruneFragments(fragments,
                 Collections.singletonList(new ConnectorAnd(Arrays.asList(absentText, matchingDay)))).prunedFragmentIds);
-        Assertions.assertTrue(statistics.pruneFragments(fragments,
+        Assertions.assertTrue(pruner.pruneFragments(fragments,
                 Collections.singletonList(new ConnectorOr(Arrays.asList(absentText, matchingDay))))
                 .prunedFragmentIds.isEmpty());
     }
@@ -612,14 +613,7 @@ class LanceZoneMapPrunerTest {
     }
 
     private static Set<String> selectColumn(ArrowType type) {
-        Schema schema = new Schema(Collections.singletonList(Field.nullable("value", type)));
-        LanceTableMetadata metadata = new LanceTableMetadata(
-                new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 1, schema,
-                Collections.singletonList(new LanceFragmentInfo(1, 10, 10)), Collections.emptyList());
-        LanceIndexMetadata indexes = new LanceIndexMetadata(Collections.singletonMap("value", 7),
-                Collections.singletonList(new LanceIndexSegmentInfo(new UUID(0, 1), "value_zonemap",
-                        Collections.singletonList(7), Collections.singletonList(1L), IndexType.ZONEMAP)));
-        return LanceZoneMapPruner.selectPruningColumns(metadata, indexes,
-                Collections.singletonList(new ConnectorIsNull(COLUMN, false)));
+        return selectColumns(Collections.singletonList(Field.nullable("value", type)), 1,
+                new ConnectorIsNull(COLUMN, false));
     }
 }

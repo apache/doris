@@ -18,7 +18,6 @@
 package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
-import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
@@ -60,7 +59,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
@@ -810,8 +808,8 @@ class LanceScanPlanProviderTest {
         Map<Long, List<ZoneStats>> zonesByFragmentId = new HashMap<>();
         zonesByFragmentId.put(0L, Collections.singletonList(new ZoneStats(0, 0, 10, 1L, 10L, 0)));
         zonesByFragmentId.put(1L, Collections.singletonList(new ZoneStats(1, 0, 10, 20L, 29L, 0)));
-        ZoneMapStatistics zoneMapStatistics = new ZoneMapStatistics(Collections.singletonMap("id",
-                new ColumnZoneMapStatistics("id_zonemap", new ArrowType.Int(64, true), zonesByFragmentId)));
+        Map<String, ColumnZoneMapStatistics> zoneMapStatistics = Collections.singletonMap("id",
+                new ColumnZoneMapStatistics("id_zonemap", new ArrowType.Int(64, true), zonesByFragmentId));
         LanceScanPlanProvider provider = new LanceScanPlanProvider(new LanceScanPlanProvider.ScanSource() {
             @Override
             public LanceMetadataMetrics metrics(ConnectorSession current,
@@ -834,9 +832,9 @@ class LanceScanPlanProviderTest {
             }
 
             @Override
-            public ZoneMapStatistics zoneMapStatistics(ConnectorSession current,
-                    ConnectorTableHandle table, LanceTableMetadata snapshot,
-                    LanceIndexMetadata indexes, Set<String> columns, LanceMetadataMetrics metrics,
+            public Map<String, ColumnZoneMapStatistics> zoneMapStatistics(ConnectorSession current,
+                    ConnectorTableHandle table, LanceTableMetadata snapshot, LanceIndexMetadata indexes,
+                    LanceMetadataMetrics metrics, LancePredicateConverter converter,
                     List<ConnectorExpression> predicates) {
                 return zoneMapStatistics;
             }

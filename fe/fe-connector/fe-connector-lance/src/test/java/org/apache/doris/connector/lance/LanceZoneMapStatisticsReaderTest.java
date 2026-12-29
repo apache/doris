@@ -17,10 +17,10 @@
 
 package org.apache.doris.connector.lance;
 
+import org.apache.doris.connector.lance.LanceStatementScope.ZoneMapCache;
+import org.apache.doris.connector.lance.LanceZoneMapPlanner.ColumnRead;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.FragmentPruningResult;
-import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
-import org.apache.doris.connector.lance.LanceZoneMapStatisticsReader.ZoneMapIndexReadPlan;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -45,119 +45,139 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 
 class LanceZoneMapStatisticsReaderTest {
+    private final LanceTableMetadata table = table(admissionSchema(),
+            Collections.singletonList(new LanceFragmentInfo(0, 10, 10)));
+    private final ZoneMapCache cache = LanceStatementScope.zoneMapCache(new LanceTestSession(),
+            new LanceTableHandle("default", "t"), table);
+
+    private static LanceTableMetadata table(Schema schema, List<LanceFragmentInfo> fragments) {
+        return new LanceTableMetadata(new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false),
+                3, schema, fragments, Collections.emptyList());
+    }
+
+    private LanceZoneMapPlanner planner(LanceTableMetadata snapshot, LanceIndexMetadata indexes, long maxBytes) {
+        return new LanceZoneMapPlanner(snapshot, indexes, new LancePredicateConverter(snapshot.getSchema()), cache,
+                maxBytes);
+    }
+
+    private Map<String, ColumnRead> plan(long maxBytes, ConnectorExpression... predicates) {
+        return planner(table, admissionMetadata(false), maxBytes).plan(Arrays.asList(predicates));
+    }
+
     @Test
     void fragmentReuseRejectsOtherwisePrunableRawOffsetsBeforeLoadingStatistics() {
-        LanceTableMetadata table = new LanceTableMetadata(
-                new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 3, admissionSchema(),
-                Collections.singletonList(new LanceFragmentInfo(0, 10, 10)), Collections.emptyList());
         List<ConnectorExpression> predicates = Collections.singletonList(equalsOne("a"));
         Assertions.assertEquals(Collections.singleton("a"),
-                LanceZoneMapPruner.selectPruningColumns(table, admissionMetadata(false), predicates));
-        Assertions.assertTrue(LanceZoneMapPruner.selectPruningColumns(table, admissionMetadata(true),
-                predicates).isEmpty());
+                planner(table, admissionMetadata(false), 100).plan(predicates).keySet());
+        Assertions.assertTrue(planner(table, admissionMetadata(true), 100).plan(predicates).isEmpty());
+    }
+
+    @Test
+    void oversizedColumnLeavesAllFourSlotsForAffordableConjuncts() {
+        List<Field> fields = new ArrayList<>();
+        List<LanceIndexSegmentInfo> segments = new ArrayList<>();
+        Map<String, Integer> ids = new LinkedHashMap<>();
+        List<ConnectorExpression> predicates = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            String name = "c" + i;
+            fields.add(Field.nullable(name, new ArrowType.Int(64, true)));
+            ids.put(name, i);
+            segments.add(new LanceIndexSegmentInfo(new UUID(0, i), name + "_zonemap",
+                    Collections.singletonList(i), Collections.singletonList(0L), IndexType.ZONEMAP, null,
+                    i == 0 ? 401 : 100));
+            predicates.add(equalsOne(name));
+        }
+        LanceIndexMetadata indexes = new LanceIndexMetadata(ids, segments);
+        LanceTableMetadata snapshot = table(new Schema(fields), table.getFragments());
+        Assertions.assertEquals(new HashSet<>(Arrays.asList("c1", "c2", "c3", "c4")),
+                planner(snapshot, indexes, 400).plan(predicates).keySet());
     }
 
     @Test
     void byteAdmissionDropsPartialOrAndKeepsIndependentAndBeforeLoading() {
-        Map<Long, Long> candidates = Collections.singletonMap(0L, 10L);
         ConnectorExpression or = new ConnectorOr(Arrays.asList(equalsOne("a"), equalsOne("b")));
-        Map<String, ZoneMapIndexReadPlan> plans = planIndexReads(
-                new LinkedHashSet<>(Arrays.asList("a", "b", "c")), candidates, 150,
-                Collections.singletonList(new ConnectorAnd(Arrays.asList(or, equalsOne("c")))));
-        Assertions.assertEquals(Collections.singleton("c"), plans.keySet());
+        Map<String, ColumnRead> columns = plan(150, new ConnectorAnd(Arrays.asList(or, equalsOne("c"))));
+        Assertions.assertEquals(Collections.singleton("c"), columns.keySet());
         List<String> reads = new ArrayList<>();
-        LanceZoneMapStatisticsReader.readPlannedStatistics(admissionSchema(), plans, candidates, name -> {
+        new LanceZoneMapStatisticsReader(columns, cache).read(name -> {
             reads.add(name);
             return Collections.singletonList(zone(0, 0, 10));
-        }, (name, loader) -> loader.get());
+        }, Assertions::fail);
         Assertions.assertEquals(Collections.singletonList("c"), reads);
-        Assertions.assertEquals(new HashSet<>(Arrays.asList("a", "b")),
-                planIndexReads(
-                        new LinkedHashSet<>(Arrays.asList("a", "b")), candidates, 200,
-                        Collections.singletonList(or)).keySet());
-        Assertions.assertTrue(planIndexReads(
-                new LinkedHashSet<>(Arrays.asList("a", "b")), candidates, 199,
-                Collections.singletonList(or)).isEmpty());
+        Assertions.assertEquals(new HashSet<>(Arrays.asList("a", "b")), plan(200, or).keySet());
+        Assertions.assertTrue(plan(199, or).isEmpty());
     }
 
     @Test
     void noEligibleCoverageNeverLoadsOrCachesStatistics() {
-        Map<String, ZoneMapIndexReadPlan> plans = planIndexReads(Collections.singleton("a"),
-                Collections.singletonMap(2L, 10L), 100,
-                Collections.singletonList(equalsOne("a")));
-        Assertions.assertTrue(plans.isEmpty(), "The bitmap covers only fragment 0, which has an overlay");
-        Assertions.assertSame(ZoneMapStatistics.EMPTY, LanceZoneMapStatisticsReader.readPlannedStatistics(
-                admissionSchema(), plans, Collections.singletonMap(2L, 10L),
-                name -> Assertions.fail("No eligible fragments must mean no SDK statistics call"),
-                (name, loader) -> Assertions.fail("No admitted column must mean no cache lookup")));
+        LanceTableMetadata snapshot = table(admissionSchema(), Arrays.asList(new LanceFragmentInfo(0, 10, 10, true),
+                new LanceFragmentInfo(2, 10, 10)));
+        Map<String, ColumnRead> columns = planner(snapshot, admissionMetadata(false), 100)
+                .plan(Collections.singletonList(equalsOne("a")));
+        Assertions.assertTrue(columns.isEmpty(), "The bitmap covers only fragment 0, which has an overlay");
+        Assertions.assertFalse(new LanceZoneMapStatisticsReader(columns, cache).needsRead());
+        Assertions.assertTrue(cache.needsRead("a"));
     }
 
     @Test
     void incompleteCoverageDoesNotPublishAnEmptyColumn() {
-        Map<Long, Long> candidates = Collections.singletonMap(0L, 10L);
-        Map<String, ZoneMapIndexReadPlan> plans = planIndexReads(Collections.singleton("a"), candidates, 100,
-                Collections.singletonList(equalsOne("a")));
-        Assertions.assertSame(ZoneMapStatistics.EMPTY, LanceZoneMapStatisticsReader.readPlannedStatistics(
-                admissionSchema(), plans, candidates, name -> Collections.singletonList(zone(0, 0, 9)),
-                (name, loader) -> loader.get()));
+        LanceZoneMapStatisticsReader reader = new LanceZoneMapStatisticsReader(plan(100, equalsOne("a")), cache);
+        Assertions.assertTrue(reader.read(name -> Collections.singletonList(zone(0, 0, 9)),
+                Assertions::fail).isEmpty());
+        Assertions.assertFalse(reader.needsRead());
     }
 
     @Test
     void overlappingScansShareColumnLoadsWithoutBypassingByteAdmission() {
-        LanceTestSession session = new LanceTestSession();
-        LanceTableHandle handle = new LanceTableHandle("default", "t");
-        LanceTableMetadata metadata = new LanceTableMetadata(
-                new LanceTableAccess("file:///unused.lance", Collections.emptyMap(), false), 3, admissionSchema(),
-                Collections.singletonList(new LanceFragmentInfo(0, 10, 10)), Collections.emptyList());
-        LanceStatementScope.ZoneMapCache cache = LanceStatementScope.zoneMapCache(session, handle, metadata);
         Map<String, Integer> reads = new HashMap<>();
-        Map<Long, Long> candidates = Collections.singletonMap(0L, 10L);
-        for (Set<String> columns : Arrays.asList(Collections.singleton("a"),
-                new LinkedHashSet<>(Arrays.asList("a", "b")))) {
-            List<ConnectorExpression> predicates = new ArrayList<>();
-            columns.forEach(name -> predicates.add(equalsOne(name)));
-            Map<String, ZoneMapIndexReadPlan> plans = LanceZoneMapStatisticsReader.selectPlans(
-                    LanceZoneMapStatisticsReader.planIndexReads(admissionMetadata(false), columns, 200,
-                            cache::needsRead),
-                    candidates, 200, predicates);
-            ZoneMapStatistics stats = LanceZoneMapStatisticsReader.readPlannedStatistics(admissionSchema(), plans,
-                    candidates, name -> {
-                        reads.merge(name, 1, Integer::sum);
-                        return Collections.singletonList(new ZoneStats(0, 0, 10, "a".equals(name) ? 2L : 0L, 9L, 0));
-                    }, cache::getOrLoad);
-            Assertions.assertEquals(Collections.singleton(0L),
-                    stats.pruneFragments(metadata.getFragments(), predicates).prunedFragmentIds);
+        for (List<ConnectorExpression> predicates : Arrays.asList(Collections.singletonList(equalsOne("a")),
+                Arrays.asList(equalsOne("a"), equalsOne("b")))) {
+            Map<String, ColumnRead> columns = planner(table, admissionMetadata(false), 200).plan(predicates);
+            LanceZoneMapStatisticsReader reader = new LanceZoneMapStatisticsReader(columns, cache);
+            Map<String, ColumnZoneMapStatistics> statistics = reader.read(name -> {
+                reads.merge(name, 1, Integer::sum);
+                return Collections.singletonList(new ZoneStats(0, 0, 10, "a".equals(name) ? 2L : 0L, 9L, 0));
+            }, Assertions::fail);
+            Assertions.assertEquals(Collections.singleton(0L), new LanceZoneMapPruner(statistics)
+                    .pruneFragments(table.getFragments(), predicates).prunedFragmentIds);
         }
         Assertions.assertEquals(Integer.valueOf(1), reads.get("a"));
         Assertions.assertEquals(Integer.valueOf(1), reads.get("b"));
-        Map<String, ZoneMapIndexReadPlan> cached = LanceZoneMapStatisticsReader.planIndexReads(
-                admissionMetadata(false), new LinkedHashSet<>(Arrays.asList("a", "b")), 150, cache::needsRead);
-        Assertions.assertEquals(2, cached.size());
-        Assertions.assertTrue(cached.values().stream().allMatch(plan -> plan.coveredFragmentIds.isEmpty()));
-        Assertions.assertSame(ZoneMapStatistics.EMPTY, LanceZoneMapStatisticsReader.readCachedStatistics(
-                cached, 150, Collections.singletonList(new ConnectorOr(Arrays.asList(equalsOne("a"), equalsOne("b")))),
-                cache));
+        ConnectorExpression or = new ConnectorOr(Arrays.asList(equalsOne("a"), equalsOne("b")));
+        LanceZoneMapStatisticsReader cached = new LanceZoneMapStatisticsReader(plan(200, or), cache);
+        Assertions.assertFalse(cached.needsRead());
+        Assertions.assertEquals(2, cached.cachedStatistics().size());
+        Assertions.assertTrue(plan(150, or).isEmpty(), "Cached columns must still pay the combined cost");
+    }
+
+    @Test
+    void repeatedReferencesResolveToOnePhysicalColumnAndOneCharge() {
+        Map<String, ColumnRead> columns = plan(200, equalsOne("A"), equalsOne("a"), equalsOne("b"));
+        Assertions.assertEquals(Arrays.asList("a", "b"), new ArrayList<>(columns.keySet()));
+    }
+
+    @Test
+    void optionalOpenFailureKeepsCachedColumnsAndRecordsOnlyAdmittedMisses() {
+        LanceZoneMapStatisticsReader first = new LanceZoneMapStatisticsReader(plan(100, equalsOne("a")), cache);
+        first.read(name -> Collections.singletonList(zone(0, 0, 10)), Assertions::fail);
+        LanceZoneMapStatisticsReader mixed = new LanceZoneMapStatisticsReader(
+                plan(200, equalsOne("a"), equalsOne("b"), equalsOne("c")), cache);
+        Assertions.assertTrue(mixed.needsRead());
+        Assertions.assertEquals(Collections.singleton("a"), mixed.cachedStatistics().keySet());
+        Assertions.assertFalse(mixed.needsRead());
+        Assertions.assertTrue(cache.needsRead("c"), "The over-budget column was never attempted");
     }
 
     private static Schema admissionSchema() {
         return new Schema(Arrays.asList(Field.nullable("a", new ArrowType.Int(64, true)),
                 Field.nullable("b", new ArrowType.Int(64, true)), Field.nullable("c", new ArrowType.Int(64, true))));
-    }
-
-    private static Map<String, ZoneMapIndexReadPlan> planIndexReads(Set<String> columns, Map<Long, Long> candidates,
-            long maxBytes, List<ConnectorExpression> predicates) {
-        Map<String, ZoneMapIndexReadPlan> plans = LanceZoneMapStatisticsReader.planIndexReads(
-                admissionMetadata(false), columns, maxBytes, name -> true);
-        return LanceZoneMapStatisticsReader.selectPlans(plans, candidates, maxBytes, predicates);
     }
 
     private static LanceIndexMetadata admissionMetadata(boolean fragmentReuse) {
@@ -179,10 +199,12 @@ class LanceZoneMapStatisticsReaderTest {
                 .collect(Collectors.toList());
     }
 
-    private static Optional<ZoneMapIndexReadPlan> planColumnIndexRead(List<Index> indexes, int fieldId, long limit) {
-        return LanceZoneMapStatisticsReader.planColumnIndexRead(
-                new LanceIndexMetadata(Collections.emptyMap(), segments(indexes)),
-                fieldId, limit, true);
+    private Optional<ColumnRead> planColumnIndexRead(List<Index> indexes, int fieldId, long limit) {
+        LanceIndexMetadata metadata = new LanceIndexMetadata(Collections.singletonMap("a", fieldId), segments(indexes));
+        LanceTableMetadata snapshot = table(admissionSchema(), Arrays.asList(new LanceFragmentInfo(0, 10, 10),
+                new LanceFragmentInfo(1, 10, 10), new LanceFragmentInfo(4_294_967_295L, 10, 10)));
+        return Optional.ofNullable(planner(snapshot, metadata, limit)
+                .plan(Collections.singletonList(equalsOne("a"))).get("a"));
     }
 
     private static ConnectorExpression equalsOne(String name) {
@@ -195,13 +217,13 @@ class LanceZoneMapStatisticsReaderTest {
         List<Index> indexSegments = Arrays.asList(
                 indexSegment("id_zonemap", Collections.singletonList(0), 100).build(),
                 indexSegment("id_zonemap", Arrays.asList(1, -1), 200).build());
-        Optional<ZoneMapIndexReadPlan> readPlan = planColumnIndexRead(indexSegments,
+        Optional<ColumnRead> readPlan = planColumnIndexRead(indexSegments,
                 7, 300);
         Assertions.assertTrue(readPlan.isPresent());
         Assertions.assertEquals("id_zonemap", readPlan.get().logicalIndexName);
         Assertions.assertEquals(300, readPlan.get().encodedFileBytes);
         Assertions.assertEquals(new HashSet<>(Arrays.asList(0L, 1L, 4_294_967_295L)),
-                readPlan.get().coveredFragmentIds);
+                readPlan.get().coveredRows.keySet());
         Assertions.assertFalse(planColumnIndexRead(indexSegments, 7, 299).isPresent());
     }
 
@@ -216,7 +238,7 @@ class LanceZoneMapStatisticsReaderTest {
                 .indexType(IndexType.BTREE).build();
         Index differentColumn = indexSegment("another_column_zonemap", Collections.singletonList(0), 100)
                 .fields(Collections.singletonList(8)).build();
-        Optional<ZoneMapIndexReadPlan> readPlan = planColumnIndexRead(
+        Optional<ColumnRead> readPlan = planColumnIndexRead(
                 Arrays.asList(first, btree, differentColumn), 7, 100);
         Assertions.assertTrue(readPlan.isPresent());
         Assertions.assertEquals("id_zonemap", readPlan.get().logicalIndexName);
@@ -259,11 +281,11 @@ class LanceZoneMapStatisticsReaderTest {
         List<ZoneStats> columnZones = Arrays.asList(zone(0, 0, 10), zone(1, 0, 4), zone(1, 5, 5),
                 zone(2, 0, 10), zone(3, 0, 10), zone(-1, 0, 10));
         Map<Long, Long> candidateFragmentPhysicalRows = new HashMap<>();
-        for (long fragmentId : new long[] {0, 1, 2, 4_294_967_295L}) {
+        for (long fragmentId : new long[] {0, 1, 4_294_967_295L}) {
             candidateFragmentPhysicalRows.put(fragmentId, 10L);
         }
         Map<Long, List<ZoneStats>> zonesByFragmentId = LanceZoneMapStatisticsReader.collectCompleteFragmentZones(
-                columnZones, new HashSet<>(Arrays.asList(0L, 1L, 3L, 4_294_967_295L)), candidateFragmentPhysicalRows);
+                columnZones, candidateFragmentPhysicalRows);
         Assertions.assertEquals(new HashSet<>(Arrays.asList(0L, 4_294_967_295L)), zonesByFragmentId.keySet());
     }
 
@@ -272,15 +294,14 @@ class LanceZoneMapStatisticsReaderTest {
         Map<Long, Long> candidateFragmentPhysicalRows = new HashMap<>();
         candidateFragmentPhysicalRows.put(0L, 10L);
         candidateFragmentPhysicalRows.put(1L, 10L);
-        candidateFragmentPhysicalRows.put(2L, 10L);
         Map<Long, List<ZoneStats>> zonesByFragmentId = LanceZoneMapStatisticsReader.collectCompleteFragmentZones(
                 Arrays.asList(zone(0, 0, 10), zone(1, 0, 4), zone(1, 5, 5)),
-                new HashSet<>(Arrays.asList(0L, 1L)), candidateFragmentPhysicalRows);
-        ZoneMapStatistics statistics = new ZoneMapStatistics(Collections.singletonMap("id",
+                candidateFragmentPhysicalRows);
+        LanceZoneMapPruner pruner = new LanceZoneMapPruner(Collections.singletonMap("id",
                 new ColumnZoneMapStatistics("id_zonemap", new ArrowType.Int(64, true), zonesByFragmentId)));
         ConnectorComparison filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                 new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofLong(200));
-        FragmentPruningResult result = statistics.pruneFragments(Arrays.asList(new LanceFragmentInfo(0, 10, 10),
+        FragmentPruningResult result = pruner.pruneFragments(Arrays.asList(new LanceFragmentInfo(0, 10, 10),
                 new LanceFragmentInfo(1, 10, 10), new LanceFragmentInfo(2, 10, 10)), Collections.singletonList(filter));
         Assertions.assertEquals(Collections.singleton(0L), result.prunedFragmentIds);
         Assertions.assertEquals(Collections.singleton("id_zonemap"), result.evaluatedIndexNames);

@@ -19,14 +19,9 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Stage;
-import org.apache.doris.connector.lance.LanceStatementScope.ZoneMapCache;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
-import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
-import org.apache.doris.connector.lance.LanceZoneMapStatisticsReader.ZoneMapIndexReadPlan;
-import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.index.ConnectorIndex;
-import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
 import com.github.benmanes.caffeine.cache.Ticker;
@@ -66,7 +61,6 @@ import java.util.NavigableSet;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
-import java.util.Set;
 import java.util.TreeSet;
 import java.util.concurrent.CancellationException;
 import java.util.function.Function;
@@ -309,12 +303,7 @@ final class LanceCatalogClient implements AutoCloseable {
      */
     LanceIndexMetadata loadIndexMetadata(String dbName, String tableName, LanceTableMetadata metadata,
             LanceMetadataMetrics metrics) {
-        ReadState state = new ReadState(LanceRefSelector.version(metadata.getBranch(), metadata.getVersion()),
-                dbName + "." + tableName);
-        state.access = metadata.getAccess();
-        state.version = OptionalLong.of(metadata.getVersion());
-        // The version was selected on this branch already: a failure now is not a missing branch.
-        state.branchExists = true;
+        ReadState state = pinnedReadState(dbName, tableName, metadata);
         return readTable(state, metrics, (generation, readAllocator, timer) -> {
             try (Dataset dataset = openDataset(generation, readAllocator, state.access, state.version, timer)) {
                 return LanceIndexMetadata.read(dataset, timer);
@@ -322,32 +311,30 @@ final class LanceCatalogClient implements AutoCloseable {
         });
     }
 
-    ZoneMapStatistics loadZoneMapStatistics(ConnectorSession session, LanceTableHandle handle,
-            LanceTableMetadata metadata, LanceIndexMetadata indexMetadata, Set<String> pruningColumnNames,
-            LanceMetadataMetrics metrics, List<ConnectorExpression> predicates) {
-        long maxIndexReadBytes = zoneMapPruningMaxBytes.getAsLong();
-        if (maxIndexReadBytes == 0) {
-            return ZoneMapStatistics.EMPTY;
-        }
-        ZoneMapCache cache = LanceStatementScope.zoneMapCache(session, handle, metadata);
-        Map<String, ZoneMapIndexReadPlan> plans = LanceZoneMapStatisticsReader.planIndexReads(
-                indexMetadata, pruningColumnNames, maxIndexReadBytes, cache::needsRead);
-        if (plans.values().stream().noneMatch(plan -> plan.needsRead)) {
-            return LanceZoneMapStatisticsReader.readCachedStatistics(plans, maxIndexReadBytes, predicates, cache);
-        }
-        ReadState readState = new ReadState(LanceRefSelector.version(metadata.getBranch(), metadata.getVersion()),
-                handle.getDbName() + "." + handle.getTableName());
-        readState.access = metadata.getAccess();
-        readState.version = OptionalLong.of(metadata.getVersion());
-        readState.branchExists = true;
+    private static ReadState pinnedReadState(String dbName, String tableName, LanceTableMetadata metadata) {
+        ReadState state = new ReadState(LanceRefSelector.version(metadata.getBranch(), metadata.getVersion()),
+                dbName + "." + tableName);
+        state.access = metadata.getAccess();
+        state.version = OptionalLong.of(metadata.getVersion());
+        // The version was selected on this branch already: a failure now is not a missing branch.
+        state.branchExists = true;
+        return state;
+    }
+
+    long zoneMapPruningMaxBytes() {
+        return zoneMapPruningMaxBytes.getAsLong();
+    }
+
+    /** Batch all uncached columns in a single optional open of the already resolved version. */
+    Map<String, ColumnZoneMapStatistics> loadZoneMapStatistics(LanceTableHandle handle,
+            LanceTableMetadata metadata, LanceMetadataMetrics metrics, LanceZoneMapStatisticsReader reader) {
+        ReadState readState = pinnedReadState(handle.getDbName(), handle.getTableName(), metadata);
         try {
             return readTable(readState, metrics, (generation, readAllocator, timer) -> {
                 try (Dataset dataset = openDataset(generation, readAllocator, readState.access,
                         readState.version, timer)) {
-                    return timer.measure(Stage.ZONEMAP_STATISTICS,
-                            () -> LanceZoneMapStatisticsReader.readZoneMapStatistics(dataset, metadata.getSchema(),
-                                    plans, maxIndexReadBytes, predicates, (name, loader) -> cache.getOrLoad(name,
-                                            () -> loadZoneMapColumn(readState, metadata, loader))));
+                    return timer.measure(Stage.ZONEMAP_STATISTICS, () -> reader.read(dataset::getZonemapStats,
+                            e -> handleZoneMapFailure(readState, metadata, e)));
                 } catch (Exception e) {
                     // Preserve cancellation before the general metadata read sanitizes provider exceptions.
                     if (isZoneMapCancellation(e)) {
@@ -360,18 +347,7 @@ final class LanceCatalogClient implements AutoCloseable {
         } catch (DorisConnectorException e) {
             // Includes retirement before readTable enters the callback.
             handleZoneMapFailure(readState, metadata, e);
-            return LanceZoneMapStatisticsReader.readCachedStatistics(plans, maxIndexReadBytes, predicates, cache);
-        }
-    }
-
-    private Optional<ColumnZoneMapStatistics> loadZoneMapColumn(ReadState state, LanceTableMetadata metadata,
-            Supplier<Optional<ColumnZoneMapStatistics>> loader) {
-        try {
-            return loader.get();
-        } catch (Exception e) {
-            // Cache the miss so node properties and scan ranges use the same statistics.
-            handleZoneMapFailure(state, metadata, e);
-            return Optional.empty();
+            return reader.cachedStatistics();
         }
     }
 
@@ -513,7 +489,8 @@ final class LanceCatalogClient implements AutoCloseable {
             List<LanceFragmentInfo> infos = new ArrayList<>();
             for (Fragment fragment : dataset.getFragments()) {
                 infos.add(new LanceFragmentInfo(Integer.toUnsignedLong(fragment.getId()),
-                        fragment.metadata().getNumRows(), fragment.metadata().getPhysicalRows()));
+                        fragment.metadata().getNumRows(), fragment.metadata().getPhysicalRows(),
+                        !fragment.metadata().getFiles().equals(fragment.metadata().getReferencedLanceFiles())));
             }
             return infos;
         });

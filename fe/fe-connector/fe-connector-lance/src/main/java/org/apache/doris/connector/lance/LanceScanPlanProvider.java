@@ -18,8 +18,9 @@
 package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
+import org.apache.doris.connector.lance.LanceStatementScope.ZoneMapCache;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.FragmentPruningResult;
-import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
@@ -355,12 +356,10 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
                     () -> source.indexMetadata(session, handle, metadata, metrics));
         }
         LanceIndexMetadata indexMetadata = source.indexMetadata(session, handle, metadata, metrics);
-        Set<String> pruningColumnNames = LanceZoneMapPruner.selectPruningColumns(metadata, indexMetadata,
-                pushedConjuncts);
-        FragmentPruningResult fragmentPruningResult = pruningColumnNames.isEmpty() ? FragmentPruningResult.EMPTY
-                : source.zoneMapStatistics(session, handle, metadata, indexMetadata, pruningColumnNames, metrics,
-                        pushedConjuncts)
-                        .pruneFragments(metadata.getFragments(), pushedConjuncts);
+        Map<String, ColumnZoneMapStatistics> statistics = source.zoneMapStatistics(session, handle, metadata,
+                indexMetadata, metrics, converter, pushedConjuncts);
+        FragmentPruningResult fragmentPruningResult = new LanceZoneMapPruner(statistics)
+                .pruneFragments(metadata.getFragments(), pushedConjuncts);
         return LanceScanPlanner.plan(metadata, converter, pushedConjuncts, 0, () -> indexMetadata,
                 fragmentPruningResult);
     }
@@ -439,10 +438,10 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
         LanceIndexMetadata indexMetadata(ConnectorSession session, ConnectorTableHandle handle,
                 LanceTableMetadata metadata, LanceMetadataMetrics metrics);
 
-        default ZoneMapStatistics zoneMapStatistics(ConnectorSession session, ConnectorTableHandle handle,
-                LanceTableMetadata metadata, LanceIndexMetadata indexMetadata, Set<String> pruningColumnNames,
-                LanceMetadataMetrics metrics, List<ConnectorExpression> predicates) {
-            return ZoneMapStatistics.EMPTY;
+        default Map<String, ColumnZoneMapStatistics> zoneMapStatistics(ConnectorSession session,
+                ConnectorTableHandle handle, LanceTableMetadata metadata, LanceIndexMetadata indexMetadata,
+                LanceMetadataMetrics metrics, LancePredicateConverter converter, List<ConnectorExpression> predicates) {
+            return Collections.emptyMap();
         }
 
         /** The options the BE opens the dataset with. */
@@ -472,11 +471,19 @@ final class LanceScanPlanProvider implements ConnectorScanPlanProvider {
         }
 
         @Override
-        public ZoneMapStatistics zoneMapStatistics(ConnectorSession session, ConnectorTableHandle handle,
-                LanceTableMetadata metadata, LanceIndexMetadata indexMetadata, Set<String> pruningColumnNames,
-                LanceMetadataMetrics metrics, List<ConnectorExpression> predicates) {
-            return client.loadZoneMapStatistics(session, lanceHandle(handle), metadata,
-                    indexMetadata, pruningColumnNames, metrics, predicates);
+        public Map<String, ColumnZoneMapStatistics> zoneMapStatistics(ConnectorSession session,
+                ConnectorTableHandle handle, LanceTableMetadata metadata, LanceIndexMetadata indexMetadata,
+                LanceMetadataMetrics metrics, LancePredicateConverter converter, List<ConnectorExpression> predicates) {
+            long maxBytes = client.zoneMapPruningMaxBytes();
+            if (maxBytes == 0) {
+                return Collections.emptyMap();
+            }
+            LanceTableHandle table = lanceHandle(handle);
+            ZoneMapCache cache = LanceStatementScope.zoneMapCache(session, table, metadata);
+            LanceZoneMapPlanner planner = new LanceZoneMapPlanner(metadata, indexMetadata, converter, cache, maxBytes);
+            LanceZoneMapStatisticsReader reader = new LanceZoneMapStatisticsReader(planner.plan(predicates), cache);
+            return reader.needsRead() ? client.loadZoneMapStatistics(table, metadata, metrics, reader)
+                    : reader.cachedStatistics();
         }
 
         @Override

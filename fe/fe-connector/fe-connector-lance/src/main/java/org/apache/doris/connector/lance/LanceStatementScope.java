@@ -104,7 +104,7 @@ final class LanceStatementScope {
 
     static ZoneMapCache zoneMapCache(ConnectorSession session, LanceTableHandle handle, LanceTableMetadata metadata) {
         // One full four-column scan fits. All snapshots and catalogs in the statement share this allowance.
-        int limit = LanceZoneMapPruner.MAX_PRUNING_COLUMNS * LanceZoneMapStatisticsReader.MAX_ZONES_PER_COLUMN;
+        int limit = LanceZoneMapPlanner.MAX_PRUNING_COLUMNS * LanceZoneMapStatisticsReader.MAX_ZONES_PER_COLUMN;
         if (session == null) {
             return new ZoneMapCache(new AtomicInteger(limit));
         }

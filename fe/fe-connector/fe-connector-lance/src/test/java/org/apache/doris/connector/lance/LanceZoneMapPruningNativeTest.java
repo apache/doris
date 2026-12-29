@@ -18,7 +18,8 @@
 package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
-import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.lance.LanceStatementScope.ZoneMapCache;
+import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -73,11 +74,9 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
-import java.util.Set;
 import java.util.stream.Collectors;
 
 /** Reads real SDK 12 ZoneMap files to verify their Java value types, units and floating-point bounds. */
@@ -239,43 +238,48 @@ class LanceZoneMapPruningNativeTest {
             }
             LanceIndexMetadata indexes = LanceIndexMetadata.read(dataset,
                     new LanceMetadataMetrics().start(Operation.METADATA_READ));
-            Set<String> columns = schema.getFields().stream().map(Field::getName)
-                    .collect(Collectors.toCollection(LinkedHashSet::new));
-            Map<String, LanceZoneMapStatisticsReader.ZoneMapIndexReadPlan> readPlans = new LinkedHashMap<>();
-            for (String column : columns) {
-                readPlans.put(column, LanceZoneMapStatisticsReader.planColumnIndexRead(indexes,
-                        indexes.getLanceFieldId(column).getAsInt(), 8L * 1024 * 1024, true).get());
-            }
-            Map<Long, Long> physicalRows = new LinkedHashMap<>();
-            dataset.getFragments().forEach(fragment -> physicalRows.put(Integer.toUnsignedLong(fragment.getId()),
-                    fragment.metadata().getPhysicalRows()));
-            ZoneMapStatistics statistics = LanceZoneMapStatisticsReader.readPlannedStatistics(schema, readPlans,
-                    physicalRows, dataset::getZonemapStats, (name, loader) -> loader.get());
-            long fragmentId = Integer.toUnsignedLong(dataset.getFragments().get(0).getId());
             Assertions.assertEquals(1, dataset.getFragments().size());
+            long fragmentId = Integer.toUnsignedLong(dataset.getFragments().get(0).getId());
+            LanceTableMetadata table = new LanceTableMetadata(
+                    new LanceTableAccess(uri, Collections.emptyMap(), false), dataset.version(), schema,
+                    Collections.singletonList(new LanceFragmentInfo(fragmentId, 3, 3)), Collections.emptyList());
+            ZoneMapCache cache = LanceStatementScope.zoneMapCache(null,
+                    new LanceTableHandle("default", "typed"), table);
+            LanceZoneMapPlanner planner = new LanceZoneMapPlanner(table, indexes, new LancePredicateConverter(schema),
+                    cache, LanceConf.DEFAULT_ZONEMAP_PRUNING_MAX_BYTES);
+            Map<String, ColumnZoneMapStatistics> columns = new LinkedHashMap<>();
+            for (Field field : schema.getFields()) {
+                ConnectorIsNull filter = new ConnectorIsNull(
+                        new ConnectorColumnRef(field.getName(), ConnectorType.of("STRING")), false);
+                LanceZoneMapStatisticsReader reader = new LanceZoneMapStatisticsReader(
+                        planner.plan(Collections.singletonList(filter)), cache);
+                columns.putAll(reader.read(dataset::getZonemapStats, Assertions::fail));
+            }
+            Assertions.assertEquals(schema.getFields().size(), columns.size());
+            LanceZoneMapPruner pruner = new LanceZoneMapPruner(columns);
 
-            assertPruning(statistics, fragmentId, "name", ConnectorLiteral.ofString(""), true);
-            assertPruning(statistics, fragmentId, "name", ConnectorLiteral.ofString("中文"), false);
-            assertPruning(statistics, fragmentId, "flag", ConnectorLiteral.ofBoolean(true), true);
-            assertPruning(statistics, fragmentId, "flag", ConnectorLiteral.ofBoolean(false), false);
-            assertPruning(statistics, fragmentId, "day", ConnectorLiteral.ofDate(LocalDate.of(1980, 1, 1)), true);
-            assertPruning(statistics, fragmentId, "day", ConnectorLiteral.ofDate(LocalDate.of(1970, 1, 1)), false);
+            assertPruning(pruner, fragmentId, "name", ConnectorLiteral.ofString(""), true);
+            assertPruning(pruner, fragmentId, "name", ConnectorLiteral.ofString("中文"), false);
+            assertPruning(pruner, fragmentId, "flag", ConnectorLiteral.ofBoolean(true), true);
+            assertPruning(pruner, fragmentId, "flag", ConnectorLiteral.ofBoolean(false), false);
+            assertPruning(pruner, fragmentId, "day", ConnectorLiteral.ofDate(LocalDate.of(1980, 1, 1)), true);
+            assertPruning(pruner, fragmentId, "day", ConnectorLiteral.ofDate(LocalDate.of(1970, 1, 1)), false);
             for (String column : Arrays.asList("seconds", "millis", "micros")) {
-                assertPruning(statistics, fragmentId, column,
+                assertPruning(pruner, fragmentId, column,
                         ConnectorLiteral.ofDatetime(LocalDateTime.of(1980, 1, 1, 0, 0)), true);
-                assertPruning(statistics, fragmentId, column,
+                assertPruning(pruner, fragmentId, column,
                         ConnectorLiteral.ofDatetime(LocalDateTime.of(1970, 1, 1, 0, 0)), false);
             }
-            assertPruning(statistics, fragmentId, "fp32", ConnectorLiteral.ofDouble(100), true);
-            assertPruning(statistics, fragmentId, "fp32", ConnectorLiteral.ofDouble(0.1), false);
-            assertPruning(statistics, fragmentId, "fp64", ConnectorLiteral.ofDouble(100), true);
-            assertPruning(statistics, fragmentId, "fp64", ConnectorLiteral.ofDouble(0), false);
+            assertPruning(pruner, fragmentId, "fp32", ConnectorLiteral.ofDouble(100), true);
+            assertPruning(pruner, fragmentId, "fp32", ConnectorLiteral.ofDouble(0.1), false);
+            assertPruning(pruner, fragmentId, "fp64", ConnectorLiteral.ofDouble(100), true);
+            assertPruning(pruner, fragmentId, "fp64", ConnectorLiteral.ofDouble(0), false);
 
             List<ZoneStats> nanZones = dataset.getZonemapStats("with_nan");
             Assertions.assertTrue(nanZones.stream().anyMatch(zone -> zone.getMax() instanceof Double
                     && Double.isNaN((Double) zone.getMax())));
             // A zone carrying NaN remains a candidate because the Java API omits nan_count.
-            assertPruning(statistics, fragmentId, "with_nan", ConnectorLiteral.ofDouble(100), false);
+            assertPruning(pruner, fragmentId, "with_nan", ConnectorLiteral.ofDouble(100), false);
         }
     }
 
@@ -502,12 +506,12 @@ class LanceZoneMapPruningNativeTest {
         }
     }
 
-    private static void assertPruning(ZoneMapStatistics statistics, long fragmentId, String column,
+    private static void assertPruning(LanceZoneMapPruner pruner, long fragmentId, String column,
             ConnectorLiteral literal, boolean expectedPruned) {
         ConnectorComparison predicate = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                 new ConnectorColumnRef(column, literal.getType()), literal);
         Assertions.assertEquals(expectedPruned,
-                statistics.pruneFragments(Collections.singletonList(new LanceFragmentInfo(fragmentId, 3, 3)),
+                pruner.pruneFragments(Collections.singletonList(new LanceFragmentInfo(fragmentId, 3, 3)),
                         Collections.singletonList(predicate)).prunedFragmentIds.contains(fragmentId),
                 column + " = " + literal);
     }

@@ -19,6 +19,7 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceZoneMapPruner.EvaluationContext;
 import org.apache.doris.connector.lance.LanceZoneMapValueComparator.ZoneBounds;
+import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorIn;
@@ -27,12 +28,44 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import org.lance.index.scalar.ZoneStats;
 
+import java.util.Optional;
+
 /** Evaluates a supported leaf predicate against one zone; unknown statistics always retain it. */
 final class LanceZoneMapPredicateEvaluator {
+    private static final int MAX_IN_VALUES = 64;
     private final LanceZoneMapValueComparator<?> valueComparator;
 
     LanceZoneMapPredicateEvaluator(LanceZoneMapValueComparator<?> valueComparator) {
         this.valueComparator = valueComparator;
+    }
+
+    /** The shared leaf-predicate contract for column selection and fragment evaluation. */
+    static Optional<ConnectorColumnRef> findPredicateColumn(ConnectorExpression predicate) {
+        ConnectorExpression operand;
+        if (predicate instanceof ConnectorComparison) {
+            ConnectorComparison comparison = (ConnectorComparison) predicate;
+            // NE has no bounds implementation; reading a non-nullable column cannot exclude any zone.
+            if (comparison.getOperator() == ConnectorComparison.Operator.NE
+                    || !(comparison.getRight() instanceof ConnectorLiteral)) {
+                return Optional.empty();
+            }
+            operand = comparison.getLeft();
+        } else if (predicate instanceof ConnectorIn) {
+            ConnectorIn in = (ConnectorIn) predicate;
+            // NOT IN pruning is not implemented; avoid reading statistics only for that predicate.
+            // Bound positive-IN work before reading or evaluating statistics.
+            if (in.isNegated() || in.getInList().size() > MAX_IN_VALUES) {
+                return Optional.empty();
+            }
+            // getChildren() copies the entire IN list; only the tested column is needed here.
+            operand = in.getValue();
+        } else if (predicate instanceof ConnectorIsNull) {
+            operand = ((ConnectorIsNull) predicate).getOperand();
+        } else {
+            return Optional.empty();
+        }
+        return operand instanceof ConnectorColumnRef
+                ? Optional.of((ConnectorColumnRef) operand) : Optional.empty();
     }
 
     boolean zoneMayMatch(ConnectorExpression predicate, ZoneStats zone) {
