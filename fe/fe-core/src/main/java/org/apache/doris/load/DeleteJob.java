@@ -347,8 +347,9 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
                     }
                 }
 
+                List<Index> indexList = indexMeta.getIndexes();
                 List<TOlapTableIndex> tIndexList = new ArrayList<TOlapTableIndex>();
-                for (Index idx : getCurrentIndexes(indexId, indexMeta)) {
+                for (Index idx : indexList) {
                     TOlapTableIndex tIndex = IndexToThriftConvertor.toThrift(idx, columns);
                     tIndexList.add(tIndex);
                 }
@@ -397,21 +398,6 @@ public class DeleteJob extends AbstractTxnStateChangeCallback implements DeleteJ
         if (batchTask.getTaskNum() > 0) {
             AgentTaskExecutor.submit(batchTask);
         }
-    }
-
-    // RENAME COLUMN updates only the table's indexes, so those in indexMeta may have old column names.
-    private List<Index> getCurrentIndexes(long indexId, MaterializedIndexMeta indexMeta) {
-        List<Index> tableIndexes = targetTbl.getIndexes();
-        if (indexId == targetTbl.getBaseIndexId()) {
-            return tableIndexes;
-        }
-        // A rollup may have only some of the table's indexes. Old indexes may have no ID, so compare names too.
-        return indexMeta.getIndexes().stream()
-                .map(index -> tableIndexes.stream()
-                        .filter(current -> current.getIndexId() == index.getIndexId()
-                                && current.getIndexName().equals(index.getIndexName()))
-                        .findFirst().orElse(index))
-                .collect(Collectors.toList());
     }
 
     @Override
