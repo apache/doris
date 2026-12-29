@@ -381,6 +381,36 @@ class DeltaLakeVacuumTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void liteRetriesFilesWithYoungModificationTimesAfterFull() throws Exception {
+        checkDeferredFile("FULL");
+    }
+
+    @Test
+    void liteRetriesFilesWithYoungModificationTimesAfterLite() throws Exception {
+        checkDeferredFile("LITE");
+    }
+
+    private void checkDeferredFile(String mode) throws Exception {
+        long now = System.currentTimeMillis();
+        long old = now - TimeUnit.DAYS.toMillis(20);
+        setupTable(DATA, DataLayoutSpec.noDataLayout(), Map.of(), old);
+        Path file = touch("copy.parquet", "data", now);
+        log(1, Map.of("add", addEntry("copy.parquet", Files.size(file), old)));
+        log(2, Map.of("remove", removeEntry("copy.parquet", Files.size(file), old + 2)));
+        log(3, Map.of("commitInfo", Map.of("operation", "MANUAL UPDATE", "timestamp", old + 3)));
+        for (int i = 1; i <= 3; i++) {
+            Files.setLastModifiedTime(version(i), FileTime.fromMillis(old + i));
+        }
+        Assertions.assertEquals("0", vacuum(Map.of("mode", mode, "retain_hours", "168")).getRows().get(0).get(1));
+        Assertions.assertTrue(Files.exists(file));
+        Files.setLastModifiedTime(file, FileTime.fromMillis(old));
+        Assertions.assertEquals("1", vacuum(Map.of("mode", "LITE", "retain_hours", "168")).getRows().get(0).get(1));
+        Assertions.assertFalse(Files.exists(file));
+        Assertions.assertEquals(3L, JSON.readTree(table.resolve("_delta_log/_last_vacuum_info").toFile())
+                .required("latestCommitVersionOutsideOfRetentionWindow").asLong());
+    }
+
+    @Test
     void fullMatchesAbsoluteLogUrisToListedNamesWithoutDecodingLiteralEscapesTwice() throws Exception {
         long oldTs = System.currentTimeMillis() - TimeUnit.DAYS.toMillis(14);
         setupTable(DATA, DataLayoutSpec.noDataLayout(), Map.of("delta.enableDeletionVectors", "true"), oldTs);

@@ -60,6 +60,7 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorCompletionService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
@@ -164,7 +165,13 @@ final class DeltaVacuumAction {
                 deleted = deleteCandidates(runtime, fs, sortedCandidates);
                 deletedDirs = deleteEmptyDirectories(fs, discovery.candidateDirs(),
                         protectedPaths.protectedDirs(), discovery.nonEmptyDirs());
-                persistLastVacuumInfo(fs, qualifiedRoot, refs.latestVersionOutsideRetention());
+                // An expired remove/CDC action may still point to a recently copied file. LITE
+                // must replay that interval until the physical file has aged out as well.
+                OptionalLong watermark = refs.latestVersionOutsideRetention();
+                if (discovery.deferred() && watermark.isPresent()) {
+                    watermark = refs.earliestAvailableVersion();
+                }
+                persistLastVacuumInfo(fs, qualifiedRoot, watermark);
             }
 
             return new ConnectorProcedureResult(EXECUTE_COLUMNS, List.of(List.of(
@@ -234,6 +241,7 @@ final class DeltaVacuumAction {
         List<CandidateDir> candidateDirs = new ArrayList<>();
         Set<String> nonEmptyDirs = new HashSet<>();
 
+        boolean deferred = false;
         Deque<DirFrame> queue = new ArrayDeque<>();
         queue.add(new DirFrame(fence.rootPath(), "", 0));
 
@@ -263,8 +271,8 @@ final class DeltaVacuumAction {
                     queue.add(new DirFrame(entry.getPath(), relKey, nextDepth));
                     candidateDirs.add(new CandidateDir(relKey, entry.getPath(), nextDepth));
                 } else {
-                    if (!protectedPaths.protectedFiles().contains(relKey)
-                            && entry.getModificationTime() < cutoffMillis) {
+                    boolean protectedFile = protectedPaths.protectedFiles().contains(relKey);
+                    if (!protectedFile && entry.getModificationTime() < cutoffMillis) {
                         if (candidates.size() >= MAX_TRACKED_PATHS) {
                             throw new DorisConnectorException("Delta VACUUM exceeded maximum candidate file limit ("
                                     + MAX_TRACKED_PATHS + ")");
@@ -272,12 +280,13 @@ final class DeltaVacuumAction {
                         candidates.putIfAbsent(relKey, new CandidateFile(
                                 relKey, entry.getPath(), entry.getPath().toString(), entry.getLen()));
                     } else {
+                        deferred |= !protectedFile;
                         addAncestorDirs(relKey, nonEmptyDirs);
                     }
                 }
             }
         }
-        return new Discovery(List.copyOf(candidates.values()), candidateDirs, nonEmptyDirs);
+        return new Discovery(List.copyOf(candidates.values()), candidateDirs, nonEmptyDirs, deferred);
     }
 
     static boolean isHiddenEntry(String name, boolean topLevel, Set<String> partitionPrefixes,
@@ -333,7 +342,7 @@ final class DeltaVacuumAction {
 
         OptionalLong endOpt = refs.latestVersionOutsideRetention();
         if (endOpt.isEmpty() || endOpt.getAsLong() < startVersion) {
-            return new Discovery(List.of(), List.of(), Set.of());
+            return new Discovery(List.of(), List.of(), Set.of(), false);
         }
 
         Set<String> rawActions = new HashSet<>();
@@ -358,21 +367,22 @@ final class DeltaVacuumAction {
             }
         });
         if (candidatePaths.isEmpty()) {
-            return new Discovery(List.of(), List.of(), Set.of());
+            return new Discovery(List.of(), List.of(), Set.of(), false);
         }
 
         List<Map.Entry<String, Path>> entries = List.copyOf(candidatePaths.entrySet());
-        List<CandidateFile> verified = statLiteCandidates(runtime, fs, entries, cutoffMillis);
+        AtomicBoolean deferred = new AtomicBoolean();
+        List<CandidateFile> verified = statLiteCandidates(runtime, fs, entries, cutoffMillis, deferred);
 
         Map<String, CandidateDir> parentDirs = new LinkedHashMap<>();
         for (CandidateFile file : verified) {
             collectAncestorCandidateDirs(fence.rootPath(), file.relKey(), parentDirs);
         }
-        return new Discovery(verified, List.copyOf(parentDirs.values()), Set.of());
+        return new Discovery(verified, List.copyOf(parentDirs.values()), Set.of(), deferred.get());
     }
 
     private static List<CandidateFile> statLiteCandidates(DeltaLakeRuntime runtime, FileSystem fs,
-            List<Map.Entry<String, Path>> entries, long cutoffMillis) throws IOException {
+            List<Map.Entry<String, Path>> entries, long cutoffMillis, AtomicBoolean deferred) throws IOException {
         int workers = Math.min(IO_WORKERS, entries.size());
         var pool = Executors.newFixedThreadPool(workers);
         AtomicInteger next = new AtomicInteger();
@@ -388,7 +398,12 @@ final class DeltaVacuumAction {
                         var item = entries.get(idx);
                         try {
                             FileStatus status = fs.getFileStatus(item.getValue());
-                            if (status.isFile() && status.getModificationTime() < cutoffMillis) {
+                            if (!status.isFile()) {
+                                continue;
+                            }
+                            if (status.getModificationTime() >= cutoffMillis) {
+                                deferred.set(true);
+                            } else {
                                 Path qualified = status.getPath();
                                 local.add(new CandidateFile(
                                         item.getKey(), qualified, qualified.toString(), status.getLen()));
@@ -603,7 +618,8 @@ final class DeltaVacuumAction {
     private record CandidateDir(String relKey, Path path, int depth) {
     }
 
-    private record Discovery(List<CandidateFile> files, List<CandidateDir> candidateDirs, Set<String> nonEmptyDirs) {
+    private record Discovery(List<CandidateFile> files, List<CandidateDir> candidateDirs,
+            Set<String> nonEmptyDirs, boolean deferred) {
     }
 
     private record DeletionTotals(long files, long bytes) {
