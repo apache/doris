@@ -4053,10 +4053,11 @@ TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256FromLance) {
     EXPECT_TRUE(reader.close().ok());
 }
 
-TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256InSlicedList) {
+template <typename ListBuilder>
+void expect_decimal256_in_sliced_list() {
     const auto decimal_type = arrow::decimal256(7, 3);
     auto values = std::make_shared<arrow::Decimal256Builder>(decimal_type);
-    arrow::ListBuilder builder(arrow::default_memory_pool(), values);
+    ListBuilder builder(arrow::default_memory_pool(), values);
     ASSERT_TRUE(builder.Append().ok());
     ASSERT_TRUE(values->Append(arrow::Decimal256(10'000'000)).ok());
     ASSERT_TRUE(builder.Append().ok());
@@ -4091,6 +4092,14 @@ TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256InSlicedList) {
     EXPECT_FALSE(decimals.is_null_at(0));
     EXPECT_TRUE(decimals.is_null_at(1));
     EXPECT_EQ("-12.345", value_type->to_string(decimals, 0));
+}
+
+TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256InSlicedList) {
+    expect_decimal256_in_sliced_list<arrow::ListBuilder>();
+}
+
+TEST(LanceTableReaderTypeTest, ReadsLowPrecisionDecimal256InSlicedLargeList) {
+    expect_decimal256_in_sliced_list<arrow::LargeListBuilder>();
 }
 
 TEST(LanceTableReaderTypeTest, IgnoresDecimal256UnderNullFixedSizeListFromLance) {
