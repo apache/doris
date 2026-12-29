@@ -20,7 +20,7 @@ client capability: deprecate_eof=true multi_statements=false
     0000  03 64 65 66 00 00 00 01 31 00 0c 21 00 04 00 00  |.def....1..!....|
     0010  00 01 00 00 00 00 00                             |.......|
   packet seq=3 len=23 kind=PAYLOAD
-    0000  03 64 65 66 00 00 00 01 61 00 0c 21 00 ff 00 00  |.def....a..!....|
+    0000  03 64 65 66 00 00 00 01 61 00 0c 21 00 03 00 00  |.def....a..!....|
     0010  00 fe 00 00 00 00 00                             |.......|
   packet seq=4 len=4 kind=PAYLOAD
     0000  01 31 01 61                                      |.1.a|
@@ -90,17 +90,17 @@ client capability: deprecate_eof=true multi_statements=false
   packet seq=2 len=48 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 0d 56 61 72 69 61 62 6c 65  |.def....Variable|
     0010  5f 6e 61 6d 65 0d 56 61 72 69 61 62 6c 65 5f 6e  |_name.Variable_n|
-    0020  61 6d 65 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |ame.!...........|
+    0020  61 6d 65 0c 21 00 3c 00 00 00 fe 00 00 00 00 00  |ame.!.<.........|
   packet seq=3 len=32 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 05 56 61 6c 75 65 05 56 61  |.def....Value.Va|
-    0010  6c 75 65 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |lue.!...........|
+    0010  6c 75 65 0c 21 00 3c 00 00 00 fe 00 00 00 00 00  |lue.!.<.........|
   packet seq=4 len=48 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 0d 44 65 66 61 75 6c 74 5f  |.def....Default_|
     0010  56 61 6c 75 65 0d 44 65 66 61 75 6c 74 5f 56 61  |Value.Default_Va|
-    0020  6c 75 65 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |lue.!...........|
+    0020  6c 75 65 0c 21 00 3c 00 00 00 fe 00 00 00 00 00  |lue.!.<.........|
   packet seq=5 len=36 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 07 43 68 61 6e 67 65 64 07  |.def....Changed.|
-    0010  43 68 61 6e 67 65 64 0c 21 00 ff 00 00 00 fe 00  |Changed.!.......|
+    0010  43 68 61 6e 67 65 64 0c 21 00 3c 00 00 00 fe 00  |Changed.!.<.....|
     0020  00 00 00 00                                      |....|
   packet seq=6 len=27 kind=PAYLOAD
     0000  0c 77 61 69 74 5f 74 69 6d 65 6f 75 74 05 32 38  |.wait_timeout.28|
@@ -116,17 +116,17 @@ client capability: deprecate_eof=false multi_statements=false
   packet seq=2 len=48 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 0d 56 61 72 69 61 62 6c 65  |.def....Variable|
     0010  5f 6e 61 6d 65 0d 56 61 72 69 61 62 6c 65 5f 6e  |_name.Variable_n|
-    0020  61 6d 65 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |ame.!...........|
+    0020  61 6d 65 0c 21 00 3c 00 00 00 fe 00 00 00 00 00  |ame.!.<.........|
   packet seq=3 len=32 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 05 56 61 6c 75 65 05 56 61  |.def....Value.Va|
-    0010  6c 75 65 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |lue.!...........|
+    0010  6c 75 65 0c 21 00 3c 00 00 00 fe 00 00 00 00 00  |lue.!.<.........|
   packet seq=4 len=48 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 0d 44 65 66 61 75 6c 74 5f  |.def....Default_|
     0010  56 61 6c 75 65 0d 44 65 66 61 75 6c 74 5f 56 61  |Value.Default_Va|
-    0020  6c 75 65 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |lue.!...........|
+    0020  6c 75 65 0c 21 00 3c 00 00 00 fe 00 00 00 00 00  |lue.!.<.........|
   packet seq=5 len=36 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 07 43 68 61 6e 67 65 64 07  |.def....Changed.|
-    0010  43 68 61 6e 67 65 64 0c 21 00 ff 00 00 00 fe 00  |Changed.!.......|
+    0010  43 68 61 6e 67 65 64 0c 21 00 3c 00 00 00 fe 00  |Changed.!.<.....|
     0020  00 00 00 00                                      |....|
   packet seq=6 len=5 kind=EOF
     0000  fe 00 00 00 00                                   |.....|
@@ -143,23 +143,23 @@ client capability: deprecate_eof=true multi_statements=false
     0000  06                                               |.|
   packet seq=2 len=32 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 05 46 69 65 6c 64 05 46 69  |.def....Field.Fi|
-    0010  65 6c 64 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |eld.!...........|
+    0010  65 6c 64 0c 21 00 5a 00 00 00 fe 00 00 00 00 00  |eld.!.Z.........|
   packet seq=3 len=30 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 04 54 79 70 65 04 54 79 70  |.def....Type.Typ|
-    0010  65 0c 21 00 ff 00 00 00 fe 00 00 00 00 00        |e.!...........|
+    0010  65 0c 21 00 5a 00 00 00 fe 00 00 00 00 00        |e.!.Z.........|
   packet seq=4 len=30 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 04 4e 75 6c 6c 04 4e 75 6c  |.def....Null.Nul|
-    0010  6c 0c 21 00 ff 00 00 00 fe 00 00 00 00 00        |l.!...........|
+    0010  6c 0c 21 00 5a 00 00 00 fe 00 00 00 00 00        |l.!.Z.........|
   packet seq=5 len=28 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 03 4b 65 79 03 4b 65 79 0c  |.def....Key.Key.|
-    0010  21 00 ff 00 00 00 fe 00 00 00 00 00              |!...........|
+    0010  21 00 5a 00 00 00 fe 00 00 00 00 00              |!.Z.........|
   packet seq=6 len=36 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 07 44 65 66 61 75 6c 74 07  |.def....Default.|
-    0010  44 65 66 61 75 6c 74 0c 21 00 ff 00 00 00 fe 00  |Default.!.......|
+    0010  44 65 66 61 75 6c 74 0c 21 00 5a 00 00 00 fe 00  |Default.!.Z.....|
     0020  00 00 00 00                                      |....|
   packet seq=7 len=32 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 05 45 78 74 72 61 05 45 78  |.def....Extra.Ex|
-    0010  74 72 61 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |tra.!...........|
+    0010  74 72 61 0c 21 00 5a 00 00 00 fe 00 00 00 00 00  |tra.!.Z.........|
   packet seq=8 len=18 kind=PAYLOAD
     0000  02 6b 31 03 69 6e 74 03 59 65 73 04 74 72 75 65  |.k1.int.Yes.true|
     0010  fb 00                                            |..|
@@ -342,7 +342,7 @@ client capability: deprecate_eof=true multi_statements=false
     0000  03 64 65 66 12 70 72 6f 74 6f 63 6f 6c 5f 67 6f  |.def.protocol_go|
     0010  6c 64 65 6e 5f 64 62 0a 67 6f 6c 64 65 6e 5f 74  |lden_db.golden_t|
     0020  62 6c 0a 67 6f 6c 64 65 6e 5f 74 62 6c 02 6b 32  |bl.golden_tbl.k2|
-    0030  02 6b 32 0c 21 00 ff 00 00 00 fe 00 00 00 00 00  |.k2.!...........|
+    0030  02 6b 32 0c 21 00 60 00 00 00 fe 00 00 00 00 00  |.k2.!.`.........|
     0040  00                                               |.|
   packet seq=3 len=8 kind=EOF flushed
     0000  fe 00 00 00 00 00 00 00                          |........|
@@ -354,11 +354,11 @@ client capability: deprecate_eof=true multi_statements=false
     0000  00 00 00 00 80 01 00 01 00 00 00 00 01           |.............|
   packet seq=2 len=26 kind=PAYLOAD
     0000  03 64 65 66 00 00 00 02 24 30 02 24 30 0c 21 00  |.def....$0.$0.!.|
-    0010  ff 00 00 00 fc 00 00 00 00 00                    |..........|
+    0010  fb ff ff 7f fc 00 00 00 00 00                    |..........|
   packet seq=3 len=44 kind=PAYLOAD flushed
     0000  03 64 65 66 00 00 00 0b 5f 5f 6c 69 74 65 72 61  |.def....__litera|
     0010  6c 5f 30 0b 5f 5f 6c 69 74 65 72 61 6c 5f 30 0c  |l_0.__literal_0.|
-    0020  21 00 ff 00 00 00 fc 00 00 00 00 00              |!...........|
+    0020  21 00 fb ff ff 7f fc 00 00 00 00 00              |!...........|
 
 === case com-stmt-close ===
 client capability: deprecate_eof=true multi_statements=false
