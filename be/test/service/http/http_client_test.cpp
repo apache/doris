@@ -23,6 +23,8 @@
 #include <gtest/gtest-test-part.h>
 #include <netinet/in.h>
 #include <openssl/buffer.h>
+#include <openssl/crypto.h>
+#include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/rsa.h>
 #include <openssl/ssl.h>
@@ -881,6 +883,41 @@ TEST_F(HttpClientTest, download_file_md5) {
     EXPECT_EQ(md5_value, md5.hex());
     close(fd);
 }
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+TEST_F(HttpClientTest, download_file_md5_unavailable) {
+    class NoMd5Handler : public HttpDownloadFileHandler {
+    public:
+        void handle(HttpRequest* req) override {
+            // OpenSSL's default context is thread-local, so switch it on the serving thread.
+            auto* previous = OSSL_LIB_CTX_set0_default(ctx.get());
+            DEFER(OSSL_LIB_CTX_set0_default(previous));
+            HttpDownloadFileHandler::handle(req);
+        }
+
+        std::unique_ptr<OSSL_LIB_CTX, decltype(&OSSL_LIB_CTX_free)> ctx {OSSL_LIB_CTX_new(),
+                                                                         OSSL_LIB_CTX_free};
+    } handler;
+    ASSERT_NE(nullptr, handler.ctx);
+    ASSERT_EQ(1, EVP_set_default_properties(handler.ctx.get(), "provider=unavailable"));
+
+    EvHttpServer server {0};
+    ASSERT_TRUE(server.register_handler(HEAD, "/download_file", &handler));
+    ASSERT_TRUE(server.register_handler(GET, "/download_file", &handler));
+    server.start();
+    ASSERT_GT(server.get_real_port(), 0);
+    const auto url =
+            "http://127.0.0.1:" + std::to_string(server.get_real_port()) + "/download_file";
+    for (auto method : {HEAD, GET}) {
+        HttpClient client;
+        ASSERT_TRUE(client.init(url, false).ok());
+        client.set_timeout_ms(5000);
+        client.set_method(method);
+        ASSERT_TRUE(client.execute().ok());
+        EXPECT_EQ(500, client.get_http_status()) << "method=" << method;
+    }
+}
+#endif
 
 TEST_F(HttpClientTest, escape_url) {
     HttpClient client;
