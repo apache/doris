@@ -659,6 +659,9 @@ DEFINE_String(tls_ca_certificate_path, "");
 DEFINE_Int32(tls_cert_refresh_interval_seconds, "3600");
 // Comma-separated excluded server protocols: brpc,thrift,http,arrowflight
 DEFINE_String(tls_excluded_protocols, "");
+// Comma-separated internal TLS client protocols that skip hostname verification.
+// Certificate-chain verification is still required.
+DEFINE_String(tls_client_skip_hostname_verification_protocols, "");
 // Required peer certificate DNS SAN allowlist for private protocols, syntax: brpc=a.com;thrift=b.com.
 // Empty means allow all peers. Once configured, the list acts as an allowlist and only peers whose
 // DNS SAN matches at least one configured entry for that protocol are allowed.
@@ -686,8 +689,8 @@ DEFINE_Validator(async_reply_timeout_s, [](const int config) -> bool { return co
 DEFINE_Int64(load_data_reserve_hours, "4");
 // log error log will be removed after this time
 DEFINE_mInt64(load_error_log_reserve_hours, "48");
-// error log size limit, default 200MB
-DEFINE_mInt64(load_error_log_limit_bytes, "209715200");
+// Bytes retained per load error record, excluding the truncation marker and newline.
+DEFINE_mInt64(load_error_log_limit_bytes, "512");
 
 // Dedicated load cancellation workers. Requires a restart.
 DEFINE_Int32(brpc_load_light_work_pool_threads, "32");

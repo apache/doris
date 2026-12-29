@@ -59,6 +59,7 @@ import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCache;
 import org.apache.doris.mtmv.MTMVUtil;
 import org.apache.doris.mtmv.ivm.IvmRewriteContext;
+import org.apache.doris.mysql.MysqlCommand;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.analyzer.UnboundRelation;
@@ -80,9 +81,11 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
+import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.table.Query;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.ObjectId;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
@@ -197,6 +200,7 @@ public class StatementContext implements Closeable {
     private long partitionPolicyEpoch;
 
     private OriginStatement originStatement;
+    private Long parsedSqlMode;
     // NOTICE: we set the plan parsed by DorisParser to parsedStatement and if the
     // plan is command, create a
     // LogicalPlanAdapter with the logical plan in the command.
@@ -405,6 +409,7 @@ public class StatementContext implements Closeable {
     private final Map<MvccTableInfo, Map<String, String>> resolvedSnapshotScanParams = Maps.newHashMap();
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
+    private final Set<Properties> queryTableFunctions = new LinkedHashSet<>();
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
 
     private boolean privChecked;
@@ -469,6 +474,7 @@ public class StatementContext implements Closeable {
     private boolean queryStatsRecorded = false;
 
     private final Set<CTEId> mustInlineCTE = new HashSet<>();
+    private final Set<CTEId> ivmGeneratedCteIds = new HashSet<>();
     private final Set<String> usedAIResourceNames = new LinkedHashSet<>();
     private final Set<TableNameInfo> excludedTriggerTables = new HashSet<>();
 
@@ -1132,8 +1138,20 @@ public class StatementContext implements Closeable {
             default:
                 throw new AnalysisException("Unknown table from " + tableFrom);
         }
-        TableIf table = tables.computeIfAbsent(
-                tableQualifier, k -> RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation));
+        TableIf table = tables.computeIfAbsent(tableQualifier, k -> {
+            // Register exact metadata revision cells before resolving the table so concurrent
+            // invalidations (including cold external refreshes) hit an existing cell without
+            // needing any global counter or cross-table fence.
+            boolean watchSqlCache = tableFrom != TableFrom.INSERT_TARGET && shouldWatchSqlCacheMetadata();
+            if (watchSqlCache) {
+                watchTableNameBeforeResolve(k);
+            }
+            TableIf resolved = RelationUtil.getTable(k, connectContext.getEnv(), unboundRelation);
+            if (watchSqlCache) {
+                watchResolvedTable(k, resolved);
+            }
+            return resolved;
+        });
         if (tableFrom == TableFrom.QUERY) {
             if (externalViewQualifier instanceof StoredViewQualifier qualifier
                     && unboundRelation.isPresent() && unboundRelation.get().getNameParts().size() == 1) {
@@ -1158,6 +1176,45 @@ public class StatementContext implements Closeable {
                     + "happens when a view outside iceberg.view.dialect-mode reads a dialect-mode view, or when a "
                     + "catalog or view changed during planning");
         }
+    }
+
+    private boolean shouldWatchSqlCacheMetadata() {
+        if (sqlCacheContext == null || isInsert) {
+            return false;
+        }
+        if (connectContext != null) {
+            MysqlCommand command = connectContext.getCommand();
+            if (command == MysqlCommand.COM_STMT_PREPARE || command == MysqlCommand.COM_STMT_EXECUTE) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Pre-watch a resolved table or candidate MTMV before acquiring table read locks. */
+    public void watchTableMetadata(TableIf table) {
+        if (table != null && shouldWatchSqlCacheMetadata()) {
+            sqlCacheContext.watchTable(table);
+        }
+    }
+
+    private void watchResolvedTable(List<String> tableQualifier, TableIf table) {
+        if (table == null || !shouldWatchSqlCacheMetadata()) {
+            return;
+        }
+        if (tableQualifier != null && tableQualifier.size() == 3) {
+            sqlCacheContext.watchTable(table, tableQualifier.get(0), tableQualifier.get(1), tableQualifier.get(2));
+        } else {
+            sqlCacheContext.watchTable(table);
+        }
+    }
+
+    private void watchTableNameBeforeResolve(List<String> tableQualifier) {
+        if (tableQualifier == null || tableQualifier.size() != 3 || !shouldWatchSqlCacheMetadata()) {
+            return;
+        }
+        sqlCacheContext.watchTableNameBeforeResolve(
+                tableQualifier.get(0), tableQualifier.get(1), tableQualifier.get(2));
     }
 
     public void setConnectContext(ConnectContext connectContext) {
@@ -1266,6 +1323,15 @@ public class StatementContext implements Closeable {
 
     public OriginStatement getOriginStatement() {
         return originStatement;
+    }
+
+    public void setParsedSqlMode(long sqlMode) {
+        parsedSqlMode = sqlMode;
+    }
+
+    /** Return the lexer mode, with a fallback for contexts created without the Nereids parser. */
+    public long getParsedSqlMode(long fallback) {
+        return parsedSqlMode == null ? fallback : parsedSqlMode;
     }
 
     public Stopwatch getStopwatch() {
@@ -1512,6 +1578,7 @@ public class StatementContext implements Closeable {
         partitionPolicyPlanner = null;
         partitionPolicyEpoch++;
         externalTablePreloadInfos.clear();
+        queryTableFunctions.clear();
         // The next attempt re-runs collection and must run the metadata preload pass again; the replaced
         // attempt's completion latch would otherwise suppress it and push schema loading under planner locks.
         externalMetadataPreloadResult = null;
@@ -1838,6 +1905,7 @@ public class StatementContext implements Closeable {
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
+        queryTableFunctions.clear();
         readLocksTaken = false;
         readLockedTables.clear();
         try {
@@ -1909,6 +1977,12 @@ public class StatementContext implements Closeable {
         // a split producer still running after the close is refused by the closed scope.
         if (connectorStatementScope != null && connectContext != null && connectContext.isReturnResultFromLocal()) {
             connectorStatementScope.closeAll();
+        }
+        // Always release temporary pre-lookup watches at statement end. Remote Arrow Flight
+        // queries (!isReturnResultFromLocal()) only defer coordinator/scan cleanup for DoGet
+        // and never publish SQL cache entries after execute() returns.
+        if (sqlCacheContext != null) {
+            sqlCacheContext.clearWatchedMetadataVersions();
         }
     }
 
@@ -2407,6 +2481,22 @@ public class StatementContext implements Closeable {
         return externalTablePreloadInfos.size();
     }
 
+    public void registerQueryTableFunction(Properties properties) {
+        queryTableFunctions.add(properties);
+    }
+
+    /** Resolve query() after collecting all relations, including insert targets and tables in later join inputs. */
+    public void preloadQueryTableFunctionsBeforeLock() {
+        if (queryTableFunctions.isEmpty() || !needLockTables || !hasAnyPlanReadLockTable()) {
+            return;
+        }
+        // JDBC prepares the remote SQL to discover its columns. Warm its statement-scoped schema through
+        // the normal privilege-checked path so a slow prepare cannot block partition writers during binding.
+        for (Properties properties : queryTableFunctions) {
+            new Query(properties).getTable();
+        }
+    }
+
     public boolean hasAnyPlanReadLockTable() {
         return containsPlanReadLockTable(tables.values())
                 || containsPlanReadLockTable(mtmvRelatedTables.values())
@@ -2670,6 +2760,14 @@ public class StatementContext implements Closeable {
 
     public Set<CTEId> getMustInlineCTEs() {
         return mustInlineCTE;
+    }
+
+    public void addIvmGeneratedCteId(CTEId cteId) {
+        ivmGeneratedCteIds.add(cteId);
+    }
+
+    public Set<CTEId> getIvmGeneratedCteIds() {
+        return ivmGeneratedCteIds;
     }
 
     public void addForceMaterializeCTE(CTEId cteId) {

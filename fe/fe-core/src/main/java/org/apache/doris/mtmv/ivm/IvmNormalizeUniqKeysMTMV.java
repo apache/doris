@@ -1361,7 +1361,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         }
         Set<String> persistedColumns = normalizedPlan.getOutput().stream()
                 .map(Slot::getName)
-                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
+                .collect(Collectors.toSet());
         List<Slot> requiredStateSlots = new ArrayList<>();
         requiredStateSlots.add(aggMeta.getGroupCountSlot());
         // A visible column the analyzer stores under a generated name (an unnamed aggregate such as
@@ -1370,7 +1370,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         Set<String> generatedColumnNames = aggMeta.getAggTargets().stream()
                 .filter(IvmAggTarget::visibleColumnNameIsGenerated)
                 .map(target -> target.getVisibleSlot().getName())
-                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
+                .collect(Collectors.toSet());
         for (IvmAggTarget target : aggMeta.getAggTargets()) {
             if (aggFunctionRegistry.visibleColumnHoldsValueState(target)) {
                 requiredStateSlots.add(target.getValueStateSlot() != null
@@ -1378,11 +1378,27 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
             }
             requiredStateSlots.addAll(target.getHiddenStateSlots().values());
         }
+        Set<String> persistedColumnsCaseInsensitive = null;
+        Set<String> generatedColumnNamesCaseInsensitive = null;
         for (Slot stateSlot : requiredStateSlots) {
-            if (!persistedColumns.contains(stateSlot.getName())
-                    && !generatedColumnNames.contains(stateSlot.getName())) {
+            String stateName = stateSlot.getName();
+            if (persistedColumns.contains(stateName) || generatedColumnNames.contains(stateName)) {
+                continue;
+            }
+            if (persistedColumnsCaseInsensitive == null) {
+                persistedColumnsCaseInsensitive = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+                persistedColumnsCaseInsensitive.addAll(persistedColumns);
+            }
+            if (persistedColumnsCaseInsensitive.contains(stateName)) {
+                continue;
+            }
+            if (generatedColumnNamesCaseInsensitive == null) {
+                generatedColumnNamesCaseInsensitive = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+                generatedColumnNamesCaseInsensitive.addAll(generatedColumnNames);
+            }
+            if (!generatedColumnNamesCaseInsensitive.contains(stateName)) {
                 throw new IvmException(IvmFailureReason.PLAN_REWRITE_FAILED,
-                        "IVM normalization error: aggregate state column '" + stateSlot.getName()
+                        "IVM normalization error: aggregate state column '" + stateName
                                 + "' is missing from the normalized MV output, so incremental refresh"
                                 + " could not read the old aggregate state");
             }
@@ -1494,7 +1510,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
         return table.getBaseSchema(true).stream()
                 .filter(Column::isKey)
                 .map(Column::getName)
-                .collect(Collectors.toCollection(() -> new TreeSet<>(String.CASE_INSENSITIVE_ORDER)));
+                .collect(Collectors.toSet());
     }
 
     private ScanRowId buildDeterministicScanRowIdAndKeys(

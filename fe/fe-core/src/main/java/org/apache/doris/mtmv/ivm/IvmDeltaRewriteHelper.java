@@ -87,7 +87,7 @@ public class IvmDeltaRewriteHelper {
 
         public Slot get(String name) {
             Slot exact = exactByName.get(name);
-            if (exact != null) {
+            if (exact != null || name.startsWith(Column.HIDDEN_COLUMN_PREFIX)) {
                 return exact;
             }
             return getOrBuildCaseInsensitiveByName().get(name);
@@ -305,7 +305,7 @@ public class IvmDeltaRewriteHelper {
         for (int i = 0; i < outputs.size(); i++) {
             String expected = columnNames.get(i);
             String actual = outputs.get(i).getName();
-            if (!expected.equals(actual) && String.CASE_INSENSITIVE_ORDER.compare(expected, actual) == 0) {
+            if (!expected.equals(actual)) {
                 needsRename = true;
                 break;
             }

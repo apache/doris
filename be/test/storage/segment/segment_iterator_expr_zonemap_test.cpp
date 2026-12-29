@@ -19,6 +19,7 @@
 
 #include <future>
 #include <memory>
+#include <roaring/roaring.hh>
 #include <set>
 #include <string>
 #include <vector>
@@ -44,6 +45,7 @@
 #include "storage/olap_common.h"
 #include "storage/predicate/block_column_predicate.h"
 #include "storage/predicate/comparison_predicate.h"
+#include "storage/predicate/predicate_creator.h"
 #include "storage/row_cursor.h"
 #include "storage/rowset/rowset_meta.h"
 #include "storage/segment/column_reader.h"
@@ -53,6 +55,7 @@
 #include "storage/segment/test_segment_writer.h"
 #include "storage/tablet/tablet_schema_helper.h"
 #include "storage/utils.h"
+#include "testutil/scoped_condition_cache.h"
 
 namespace doris::segment_v2 {
 namespace {
@@ -990,6 +993,68 @@ TEST_F(SegmentIteratorExprZonemapTest, NewIteratorPrunesCommitTsoByReadOptionVal
     EXPECT_TRUE(iter->empty());
     EXPECT_EQ(1, _stats.total_segment_number);
     EXPECT_EQ(1, _stats.filtered_segment_number);
+}
+
+TEST_F(SegmentIteratorExprZonemapTest, ConditionCacheOnlyPublishesVersionIndependentResults) {
+    std::shared_ptr<Segment> segment;
+    ASSERT_NO_FATAL_FAILURE(build_segment(&segment));
+    auto schema = make_read_schema(_tablet_schema);
+
+    ScopedConditionCache cache;
+    constexpr int half = kNumRows / 2;
+    constexpr int last = kNumRows - SegmentIterator::CONDITION_CACHE_OFFSET;
+    // Match [half, last] using row predicates alone. The last granule has just one match.
+    auto scan = [&](int delete_begin, int delete_end, int expected_rows, int expected_hits,
+                    int expected_raw_rows, int split_end = kNumRows) {
+        OlapReaderStatistics stats;
+        StorageReadOptions opts(stats);
+        opts.runtime_state = &_runtime_state;
+        opts.rowset_id = kRowsetId;
+        opts.condition_cache_digest = 12345;
+        opts.column_predicates.push_back(create_comparison_predicate<PredicateType::GE>(
+                1, schema->column(1)->name(), schema->data_type(1), int_field(500), false));
+        opts.column_predicates.push_back(create_comparison_predicate<PredicateType::LE>(
+                0, schema->column(0)->name(), schema->data_type(0), int_field(last), false));
+        if (split_end < kNumRows) {
+            opts.row_ranges = RowRanges::create_single(0, split_end);
+            opts.condition_cache_digest = opts.row_ranges.get_digest(opts.condition_cache_digest);
+        }
+        if (delete_begin < delete_end) {
+            auto deleted = std::make_shared<roaring::Roaring>();
+            deleted->addRange(delete_begin, delete_end);
+            opts.delete_bitmap.emplace(segment->id(), std::move(deleted));
+        }
+
+        std::unique_ptr<RowwiseIterator> iter;
+        auto st = segment->new_iterator(schema, opts, &iter);
+        ASSERT_TRUE(st.ok()) << st;
+        auto block = schema->create_read_block();
+        int rows = 0;
+        do {
+            block.clear_column_data();
+            st = iter->next_batch(&block);
+            ASSERT_TRUE(st.ok() || st.is<ErrorCode::END_OF_FILE>()) << st;
+            for (size_t i = 0; i < block.rows(); ++i) {
+                ASSERT_EQ(half + rows, block.get_by_position(0).column->get_int(i));
+                ++rows;
+            }
+        } while (st.ok());
+        EXPECT_EQ(expected_rows, rows);
+        EXPECT_EQ(expected_hits, stats.condition_cache_hit_seg_nums);
+        EXPECT_EQ(expected_raw_rows, stats.raw_rows_read);
+    };
+
+    // Both cold scans must miss without hiding row "last" from the older snapshot.
+    constexpr int middle = last - half;
+    ASSERT_NO_FATAL_FAILURE(scan(0, kNumRows, 0, 0, 0));
+    ASSERT_NO_FATAL_FAILURE(scan(last, last + 1, middle, 0, kNumRows - 1));
+    ASSERT_NO_FATAL_FAILURE(scan(0, 0, middle + 1, 0, kNumRows));
+    // Each reader still applies its own deletes on a cache hit.
+    ASSERT_NO_FATAL_FAILURE(scan(last, kNumRows, middle, 1, middle));
+    ASSERT_NO_FATAL_FAILURE(scan(0, 0, middle + 1, 1, half));
+    // A delete outside the split must not prevent a cold scan from populating its entry.
+    ASSERT_NO_FATAL_FAILURE(scan(last, last + 1, middle, 0, last, last));
+    ASSERT_NO_FATAL_FAILURE(scan(last, last + 1, middle, 1, middle, last));
 }
 
 } // namespace doris::segment_v2

@@ -17,10 +17,16 @@
 
 package org.apache.doris.mtmv.ivm;
 
+import org.apache.doris.catalog.AggregateType;
 import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.HashDistributionInfo;
 import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
+import org.apache.doris.catalog.MaterializedIndex;
 import org.apache.doris.catalog.OlapTable;
+import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionInfo;
+import org.apache.doris.catalog.Type;
 import org.apache.doris.nereids.analyzer.UnboundTableSink;
 import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.rules.exploration.join.JoinReorderContext;
@@ -37,11 +43,13 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Avg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Sum;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
@@ -60,9 +68,12 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VarcharType;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.thrift.TStorageType;
 
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
@@ -1211,8 +1222,8 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 ImmutableList.of(nameSlot),
                 ImmutableList.of(nameSlot, countAlias),
                 true, Optional.empty(), scan);
-        // Simulate BindSink re-aliasing bare group key "name" with a fresh ExprId (and case-only "NAME").
-        Alias sinkRealiasedName = new Alias(nameSlot, "NAME");
+        // Simulate BindSink re-aliasing bare group key "name" with a fresh ExprId (exact name).
+        Alias sinkRealiasedName = new Alias(nameSlot, "name");
         LogicalProject<LogicalAggregate<LogicalOlapScan>> sinkAdapter = new LogicalProject<>(
                 ImmutableList.of(sinkRealiasedName, countAlias.toSlot()), agg);
         LogicalResultSink<?> sink = new LogicalResultSink<>(
@@ -1225,7 +1236,52 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedSink);
         Plan normalizedRoot = normalizedSink.child(0);
 
-        // Simulate MV storing bare STRING group key "NAME" as VARCHAR(65533).
+        // Simulate MV storing bare STRING group key "name" as VARCHAR(65533).
+        List<Slot> narrowedMvSlots = normalizedRoot.getOutput().stream()
+                .map(slot -> "name".equals(slot.getName())
+                        ? new SlotReference(slot.getExprId(), slot.getName(),
+                                VarcharType.createVarcharType(65533), slot.nullable(), slot.getQualifier())
+                        : slot)
+                .collect(Collectors.toList());
+        MTMV mtmv = buildMtmvFromPlan(narrowedMvSlots);
+
+        Plan rewritten = new IvmDeltaRewriter().generateIncrRefreshPlan(
+                normalizedRoot, rewriteResult,
+                IvmRewriteContext.incremental(mtmv), connectContext);
+        LogicalJoin<?, ?> applyJoin = (LogicalJoin<?, ?>) rewritten.collectFirst(LogicalJoin.class::isInstance)
+                .orElseThrow(() -> new AssertionError("missing apply join"));
+        long nonRowIdConjuncts = applyJoin.getHashJoinConjuncts().stream()
+                .filter(condition -> condition instanceof NullSafeEqual)
+                .filter(condition -> !condition.toSql().contains(Column.IVM_ROW_ID_COL))
+                .count();
+        Assertions.assertEquals(1L, nonRowIdConjuncts,
+                "sink re-aliased exact-name bare group key must retain its identity conjunct across "
+                        + "STRING -> VARCHAR(65533): " + applyJoin.getHashJoinConjuncts());
+    }
+
+    @Test
+    void testFullKeysSkipsCaseOnlyAliasPredicateAcrossTypeNarrowing() {
+        LogicalOlapScan scan = buildScan();
+        Slot nameSlot = scan.getOutput().get(1);
+        Alias countAlias = new Alias(new Count(), "cnt");
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(nameSlot),
+                ImmutableList.of(nameSlot, countAlias),
+                true, Optional.empty(), scan);
+        // Simulate SELECT t.name AS NAME where MV narrows STRING to VARCHAR(65533).
+        Alias caseOnlyAlias = new Alias(nameSlot, "NAME");
+        LogicalProject<LogicalAggregate<LogicalOlapScan>> project = new LogicalProject<>(
+                ImmutableList.of(caseOnlyAlias, countAlias.toSlot()), agg);
+        LogicalResultSink<?> sink = new LogicalResultSink<>(
+                ImmutableList.copyOf(project.getOutput()), project);
+
+        ConnectContext connectContext = newConnectContext();
+        connectContext.getStatementContext().getIvmRewriteContext().get().setUseFullKeys(true);
+        JobContext jobContext = newJobContextForRoot(sink, connectContext);
+        Plan normalizedSink = new IvmNormalizeUniqKeysMTMV().normalize(sink, jobContext);
+        IvmRewriteResult rewriteResult = publishNormalizeResult(jobContext, normalizedSink);
+        Plan normalizedRoot = normalizedSink.child(0);
+
         List<Slot> narrowedMvSlots = normalizedRoot.getOutput().stream()
                 .map(slot -> "NAME".equals(slot.getName())
                         ? new SlotReference(slot.getExprId(), slot.getName(),
@@ -1243,9 +1299,70 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
                 .filter(condition -> condition instanceof NullSafeEqual)
                 .filter(condition -> !condition.toSql().contains(Column.IVM_ROW_ID_COL))
                 .count();
-        Assertions.assertEquals(1L, nonRowIdConjuncts,
-                "sink re-aliased bare/case-only group key must retain its identity conjunct across "
-                        + "STRING -> VARCHAR(65533): " + applyJoin.getHashJoinConjuncts());
+        Assertions.assertEquals(0L, nonRowIdConjuncts,
+                "case-only alias with narrowed MV type must skip lossy identity conjunct: "
+                        + applyJoin.getHashJoinConjuncts());
+    }
+
+    @Test
+    void testArrayAggDeltaPacksElementAsNullableStructField() {
+        // Non-key NOT NULL column (nn) becomes nullable=true on incremental stream scan, while key
+        // NOT NULL column (id) stays nullable=false. The packed struct(dml_factor, elem) field of
+        // both targets must be nullable regardless of the input nullability, so the ArrayFilter
+        // above the delta aggregate keeps the same struct type after AdjustNullable.
+        List<Column> columns = ImmutableList.of(
+                new Column("id", Type.INT, true, AggregateType.NONE, false, null, ""),
+                new Column("nn", Type.INT, false, AggregateType.NONE, false, null, ""));
+        OlapTable table = new OlapTable(50L, "t_arr_nn", columns, KeysType.UNIQUE_KEYS,
+                new PartitionInfo(), new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        table.setIndexMeta(-1L, table.getName(), table.getFullSchema(), 0, 0, (short) 1,
+                TStorageType.COLUMN, KeysType.UNIQUE_KEYS);
+        Partition partition = new Partition(5001L, "p1",
+                new MaterializedIndex(table.getBaseIndexId(), MaterializedIndex.IndexState.NORMAL),
+                new HashDistributionInfo(1, ImmutableList.of(columns.get(0))));
+        partition.setVisibleVersionAndTime(Partition.PARTITION_INIT_VERSION + 1, 50010L, 50010L);
+        partition.setNextVersion(Partition.PARTITION_INIT_VERSION + 2);
+        table.addPartition(partition);
+        table.setEnableUniqueKeyMergeOnWrite(true);
+        enableChangelog(table);
+        table.setQualifiedDbName("test_db");
+        registerTestStreams(table);
+        LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
+                ImmutableList.of("test_db"));
+        Slot idKeySlot = scan.getOutput().get(0);
+        Slot nonKeySlot = scan.getOutput().get(1);
+        Assertions.assertFalse(idKeySlot.nullable());
+        Assertions.assertFalse(nonKeySlot.nullable());
+
+        LogicalAggregate<LogicalOlapScan> agg = new LogicalAggregate<>(
+                ImmutableList.of(idKeySlot),
+                ImmutableList.of(
+                        idKeySlot,
+                        new Alias(new ArrayAgg(nonKeySlot), "arr_non_key"),
+                        new Alias(new ArrayAgg(idKeySlot), "arr_key")),
+                true, Optional.empty(), scan);
+
+        AggRewriteResult result = rewriteAgg(agg);
+        LogicalProject<?> deltaTop = getDeltaTopProject(result);
+
+        List<ArrayFilter> filters = new ArrayList<>();
+        for (NamedExpression proj : deltaTop.getProjects()) {
+            proj.foreach(expr -> {
+                if (expr instanceof ArrayFilter) {
+                    filters.add((ArrayFilter) expr);
+                }
+            });
+        }
+        // Two targets (arr_non_key, arr_key) * two polarity sides (insert, delete) = 4 ArrayFilters.
+        Assertions.assertEquals(4, filters.size());
+        for (ArrayFilter filter : filters) {
+            StructType pairStruct = (StructType) ((ArrayType) filter.getDataType()).getItemType();
+            Assertions.assertFalse(pairStruct.getField("col1").isNullable());
+            Assertions.assertTrue(pairStruct.getField("col2").isNullable(),
+                    "packed element field must be nullable independent of the input nullability");
+            // The filtered pairs argument and the return type must agree on the struct type.
+            Assertions.assertEquals(filter.getDataType(), filter.child(0).getDataType());
+        }
     }
 
     private void markMvKeyColumns(MTMV mtmv, String... keyColNames) {

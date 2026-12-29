@@ -134,7 +134,7 @@ public:
     Status read_by_rows(const TFileRangeDesc& range, const std::list<int64_t>& row_ids,
                         Block* result_block, int64_t* init_reader_ms, int64_t* get_block_ms);
 
-    Status init(RuntimeState* state, const VExprContextSPtrs& conjuncts) override;
+    Status init(RuntimeState* state);
     Status _open_impl(RuntimeState* state) override;
     Status close(RuntimeState* state) override;
     void try_stop() override;

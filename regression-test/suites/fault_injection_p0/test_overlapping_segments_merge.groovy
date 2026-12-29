@@ -109,10 +109,11 @@ suite("test_overlapping_segments_merge", "nonConcurrent") {
     def tables = ["test_overlapping_segments_merge_agg", "test_overlapping_segments_merge_uniq",
                   "test_overlapping_segments_merge_seq_map"]
     // The test is void unless the load really wrote an OVERLAPPING rowset with several segments:
-    // only then does the rowset reader merge segments.
+    // only then does the rowset reader merge segments. In cloud mode the tablet header has no
+    // rowsets unless include_cloud_rowsets asks for them.
     for (def tbl : tables) {
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
-        def (code, out, err) = opsGet(tablets[0].MetaUrl)
+        def (code, out, err) = opsGet(tablets[0].MetaUrl + "?include_cloud_rowsets=true")
         assertEquals(0, code)
         def jsonMeta = parseJson(out.trim())
         def hasMergeLayout = jsonMeta.rs_metas.any { meta ->
@@ -157,9 +158,11 @@ suite("test_overlapping_segments_merge", "nonConcurrent") {
     for (def tbl : tables) {
         trigger_and_wait_compaction(tbl, "full")
         def tablets = sql_return_maparray("SHOW TABLETS FROM ${tbl}")
-        def (code, out, err) = opsGet(tablets[0].MetaUrl)
+        def (code, out, err) = opsGet(tablets[0].MetaUrl + "?include_cloud_rowsets=true")
         assertEquals(0, code)
-        def rsMetas = parseJson(out.trim()).rs_metas
+        // A full compaction in cloud mode never takes the empty rowset [0-1]. A local one does, so
+        // leaving [0-1] out changes nothing there.
+        def rsMetas = parseJson(out.trim()).rs_metas.findAll { it.end_version > 1 }
         assertEquals(1, rsMetas.size(), "expected the full compaction to leave one rowset in ${tbl}")
     }
     assertEquals(expectedAgg + [[20, 1L, 20]],

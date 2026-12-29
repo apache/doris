@@ -48,6 +48,8 @@ final class LanceTypeMapping {
     private static final String LANCE_BLOB_EXTENSION = "lance.blob.v2";
     private static final String LANCE_JSON_EXTENSION = "lance.json";
     private static final String LANCE_BFLOAT16_EXTENSION = "lance.bfloat16";
+    // PluginDrivenScanNode and FileScannerV2 identify generated row IDs by this prefix.
+    private static final String GLOBAL_ROWID_PREFIX = "__DORIS_GLOBAL_ROWID_COL__";
     private static final String COMMENT_METADATA_KEY = "comment";
 
     private static final ConnectorType UNSUPPORTED = ConnectorType.of("UNSUPPORTED");
@@ -59,6 +61,10 @@ final class LanceTypeMapping {
     static List<ConnectorColumn> toColumns(Schema schema) {
         List<ConnectorColumn> columns = new ArrayList<>(schema.getFields().size());
         for (Field field : schema.getFields()) {
+            if (field.getName().startsWith(GLOBAL_ROWID_PREFIX)) {
+                throw new DorisConnectorException("Lance field '" + field.getName()
+                        + "' conflicts with the reserved Doris row ID prefix " + GLOBAL_ROWID_PREFIX);
+            }
             columns.add(new ConnectorColumn(field.getName(), toConnectorType(field, true), commentOf(field),
                     field.isNullable(), null));
         }

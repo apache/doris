@@ -85,7 +85,7 @@ suite("test_ivm_column_case_insensitive") {
         BUILD IMMEDIATE REFRESH INCREMENTAL ON MANUAL
         DISTRIBUTED BY RANDOM BUCKETS 2
         PROPERTIES ("replication_num" = "1", "ivm_use_full_keys" = "true")
-        AS SELECT GrpKey, SUM(ValAmt) AS S FROM t_ivm_case_lower GROUP BY grpkey
+        AS SELECT SUM(ValAmt) AS S, GrpKey FROM t_ivm_case_lower GROUP BY grpkey
     """
     waitingMTMVTaskFinishedByMvName("mv_ivm_case_agg_gb_diff")
 

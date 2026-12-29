@@ -440,6 +440,9 @@ class IvmAggDeltaHandler {
         ImmutableList.Builder<Expression> conjuncts = ImmutableList.builder();
         Set<ExprId> addedMvSlots = new HashSet<>();
         IvmRewriteResult rewriteResult = ctx.getRewriteResult();
+        boolean enableInsertStrict = ctx.getConnectContext() == null
+                || ctx.getConnectContext().getSessionVariable() == null
+                || ctx.getConnectContext().getSessionVariable().getEnableInsertStrict();
         List<Slot> identityKeys = rewriteResult == null ? null : rewriteResult.getIdentityKeySlots();
         if (identityKeys != null) {
             for (Slot identityKey : identityKeys) {
@@ -457,7 +460,7 @@ class IvmAggDeltaHandler {
                 Slot directDeltaKey = findDeltaGroupKeyByExprId(delta, identityKey);
                 Slot deltaKey = directDeltaKey != null
                         ? directDeltaKey
-                        : findDeltaKeyByLineageOrName(delta, identityKey, rewriteResult);
+                        : findDeltaKeyByLineageOrName(delta, identityKey, rewriteResult, mvKey, enableInsertStrict);
                 if (deltaKey == null) {
                     continue;
                 }
@@ -472,9 +475,6 @@ class IvmAggDeltaHandler {
         // sides are non-nullable and use EqualTo) even without ivm_use_full_keys.
         Set<String> visibleMvKeyNames = collectVisibleMvKeyColumnNames(ctx.getMtmv());
         if (!visibleMvKeyNames.isEmpty()) {
-            boolean enableInsertStrict = ctx.getConnectContext() == null
-                    || ctx.getConnectContext().getSessionVariable() == null
-                    || ctx.getConnectContext().getSessionVariable().getEnableInsertStrict();
             Map<String, Integer> directGroupKeyByMvColName = resolveDirectGroupKeyMapping(
                     rewriteState.normalizedRootPlan(), normalizedAgg, aggMeta, visibleMvKeyNames);
             for (String keyColName : visibleMvKeyNames) {
@@ -633,22 +633,33 @@ class IvmAggDeltaHandler {
 
     /**
      * Resolves the delta-side key slot when an identity key does not directly share an ExprId with
-     * a delta group key: follows lineage for hidden key carriers and case-only / sink-adapter
-     * re-aliases (whose name matches the originating key case-insensitively), skips renamed
-     * projected aliases so they do not add lossy predicates or cross-bind to another key, and falls
-     * back to the name-keyed lookup for legacy callers without lineage metadata.
+     * a delta group key:
+     * <ul>
+     *   <li>Hidden key carriers and exact-name sink-adapter re-aliases follow lineage
+     *       unconditionally (preserving merge-base behavior for bare keys).</li>
+     *   <li>Case-only re-aliases follow lineage only when the MV column preserves the delta key's
+     *       value representation ({@link #isApplyKeyTypeCompatible}), avoiding lossy predicates
+     *       such as STRING stored as VARCHAR(65533).</li>
+     *   <li>Renamed projected aliases return null so they neither emit new lossy predicates nor
+     *       cross-bind by name to a different group key.</li>
+     *   <li>Legacy callers without lineage metadata fall back to name-based lookup.</li>
+     * </ul>
      */
     private Slot findDeltaKeyByLineageOrName(DeltaPlanParts delta, Slot identityKey,
-            IvmRewriteResult rewriteResult) {
+            IvmRewriteResult rewriteResult, Slot mvKey, boolean enableInsertStrict) {
         Slot originKey = rewriteResult == null ? null : rewriteResult.getIdentityKeySource(identityKey.getExprId());
         if (originKey != null) {
             boolean isHiddenKey = identityKey.getName().startsWith(Column.IVM_KEY_COL_PREFIX);
-            boolean isSameNameIgnoringCase =
-                    String.CASE_INSENSITIVE_ORDER.compare(identityKey.getName(), originKey.getName()) == 0;
-            if (!isHiddenKey && !isSameNameIgnoringCase) {
-                return null;
+            if (isHiddenKey || identityKey.getName().equals(originKey.getName())) {
+                return findDeltaGroupKeyByExprId(delta, originKey);
             }
-            return findDeltaGroupKeyByExprId(delta, originKey);
+            if (String.CASE_INSENSITIVE_ORDER.compare(identityKey.getName(), originKey.getName()) == 0) {
+                Slot resolved = findDeltaGroupKeyByExprId(delta, originKey);
+                return resolved != null
+                        && isApplyKeyTypeCompatible(mvKey.getDataType(), resolved.getDataType(), enableInsertStrict)
+                        ? resolved : null;
+            }
+            return null;
         }
         return findDeltaKeyByName(delta, identityKey.getName());
     }

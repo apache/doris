@@ -271,7 +271,8 @@ private:
     OperatorXBase* _root;
     DataSinkOperatorPtr _sink;
 
-    // `_read_dependencies` is stored as same order as `_operators`
+    // After prepare(), the task retains the same dependencies until destruction.
+    // Read dependencies follow the order of _operators.
     std::vector<std::vector<DependencySPtr>> _read_dependencies;
     std::vector<DependencySPtr> _write_dependencies;
     std::vector<DependencySPtr> _finish_dependencies;
@@ -297,7 +298,7 @@ private:
     Dependency::Callback _wake_up_callback;
 
     DependencySPtr _memory_sufficient_dependency;
-    // Protects dependency lists and serializes forced unblocking with close()/finalize().
+    // Serializes forced unblocking with close()/finalize() and protects _sink during teardown.
     // A notification may run synchronously inside unblock_all_dependencies().
     // wake_up() must not take this lock.
     std::mutex _dependency_lifecycle_lock;

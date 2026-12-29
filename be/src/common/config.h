@@ -746,6 +746,9 @@ DECLARE_String(tls_ca_certificate_path);
 DECLARE_Int32(tls_cert_refresh_interval_seconds);
 // Comma-separated excluded server protocols: brpc,thrift,http,arrowflight
 DECLARE_String(tls_excluded_protocols);
+// Comma-separated internal TLS client protocols that skip hostname verification.
+// Certificate-chain verification is still required.
+DECLARE_String(tls_client_skip_hostname_verification_protocols);
 // Required peer certificate DNS SAN allowlist for private protocols, syntax: brpc=a.com;thrift=b.com.
 // Empty means allow all peers. Once configured, the list acts as an allowlist and only peers whose
 // DNS SAN matches at least one configured entry for that protocol are allowed.
@@ -772,7 +775,7 @@ DECLARE_mInt32(async_reply_timeout_s);
 DECLARE_Int64(load_data_reserve_hours);
 // log error log will be removed after this time
 DECLARE_mInt64(load_error_log_reserve_hours);
-// error log size limit, default 200MB
+// Bytes retained per load error record, excluding the truncation marker and newline.
 DECLARE_mInt64(load_error_log_limit_bytes);
 
 // Dedicated load cancellation workers, default 32. Must be positive; requires a restart.

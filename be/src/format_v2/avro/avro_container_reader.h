@@ -23,6 +23,7 @@
 #include <optional>
 #include <string>
 
+#include "format_v2/file_format.h"
 #include "io/fs/file_reader_writer_fwd.h"
 
 namespace avro {
@@ -48,8 +49,8 @@ public:
     using Checkpoint = std::function<void(const ::avro::GenericDatum&, bool)>;
     AvroContainerReader(io::FileReaderSPtr file, std::shared_ptr<io::IOContext> io_context,
                         Reserve reserve, Checkpoint checkpoint, Workspace workspace,
-                        RuntimeProfile* profile, bool iceberg_compatible = false,
-                        bool hive_compatible = false);
+                        RuntimeProfile* profile,
+                        SchemaInterpretation dialect = SchemaInterpretation::STANDARD);
     ~AvroContainerReader();
     const ::avro::ValidSchema& dataSchema() const;
     std::optional<std::string> metadata(const std::string& key) const;

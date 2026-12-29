@@ -59,6 +59,7 @@ final class MockDorisServer implements AutoCloseable {
     private final List<String> executedDdls = Collections.synchronizedList(new ArrayList<>());
     private final List<String> ddlResponses = Collections.synchronizedList(new ArrayList<>());
     private final Set<String> schemaColumns = Collections.synchronizedSet(new LinkedHashSet<>());
+    private volatile Set<String> schemaKeys = Set.of("id");
     private final AtomicInteger ddlRequestCount = new AtomicInteger();
     private final AtomicInteger schemaRequestCount = new AtomicInteger();
     private final AtomicInteger failedCommitOffsetCount = new AtomicInteger();
@@ -104,12 +105,15 @@ final class MockDorisServer implements AutoCloseable {
             schemaRequestCount.incrementAndGet();
             List<String> properties = new ArrayList<>();
             synchronized (schemaColumns) {
-                for (String column : schemaColumns) {
-                    properties.add("{\"name\":\"" + column + "\"}");
+                Set<String> columns = new LinkedHashSet<>(schemaColumns);
+                columns.addAll(schemaKeys);
+                for (String column : columns) {
+                    String key = schemaKeys.contains(column) ? "Yes" : "No";
+                    properties.add("{\"name\":\"" + column + "\",\"is_key\":\"" + key + "\"}");
                 }
             }
             response =
-                    "{\"code\":0,\"data\":{\"status\":200,\"properties\":["
+                    "{\"code\":0,\"data\":{\"status\":200,\"keysType\":\"UNIQUE_KEYS\",\"properties\":["
                             + String.join(",", properties)
                             + "]}}";
         } else if (path.equals("/api/streaming/schema_change")) {
@@ -186,6 +190,10 @@ final class MockDorisServer implements AutoCloseable {
 
     int failedCommitOffsetCount() {
         return failedCommitOffsetCount.get();
+    }
+
+    void setSchemaKeys(String... columns) {
+        schemaKeys = Set.of(columns);
     }
 
     int schemaRequestCount() {

@@ -18,10 +18,8 @@
 suite("test_oceanbase_jdbc_catalog", "p2,external") {
     String enabled = context.config.otherConfigs.get("enableJdbcTest");
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/oceanbase-client-2.4.8.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/oceanbase-client-2.4.8.jar"
         // The fixture is initialized in Asia/Shanghai, so TIMESTAMP values must retain their
         // local time in this session instead of receiving another eight-hour shift.
         sql """ set time_zone = 'Asia/Shanghai' """

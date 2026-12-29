@@ -23,6 +23,7 @@ import org.apache.doris.nereids.jobs.JobContext;
 import org.apache.doris.nereids.jobs.executor.Rewriter;
 import org.apache.doris.nereids.jobs.rewrite.RewriteJob;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.RuleType;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -68,15 +69,30 @@ public class RewriteCteChildren extends DefaultPlanRewriter<CascadesContext> imp
 
     private final List<RewriteJob> jobs;
     private final boolean runCboRules;
+    private final boolean inlineSimplifiedIvmProducers;
+    private final Map<CTEId, LogicalCTEProducer<?>> simplifiedIvmProducersToInline = new LinkedHashMap<>();
 
     public RewriteCteChildren(List<RewriteJob> jobs, boolean runCboRules) {
+        this(jobs, runCboRules, false);
+    }
+
+    public RewriteCteChildren(List<RewriteJob> jobs, boolean runCboRules, boolean inlineSimplifiedIvmProducers) {
         this.jobs = jobs;
         this.runCboRules = runCboRules;
+        this.inlineSimplifiedIvmProducers = inlineSimplifiedIvmProducers;
     }
 
     @Override
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
-        return plan.accept(this, jobContext.getCascadesContext());
+        simplifiedIvmProducersToInline.clear();
+        CascadesContext cascadesContext = jobContext.getCascadesContext();
+        Plan rewritten = plan.accept(this, cascadesContext);
+        if (!simplifiedIvmProducersToInline.isEmpty()
+                && !cascadesContext.getAndCacheDisableRules().get(RuleType.CTE_INLINE.ordinal())) {
+            rewritten = CTEInline.inlineSpecificProducers(rewritten, simplifiedIvmProducersToInline);
+            CTEInline.refreshCteContext(cascadesContext, rewritten);
+        }
+        return rewritten;
     }
 
     @Override
@@ -130,6 +146,12 @@ public class RewriteCteChildren extends DefaultPlanRewriter<CascadesContext> imp
             cascadesContext.getStatementContext().getRewrittenCteConsumer().put(cteAnchor.getCteId(), outer);
             cascadesContext.getCteIdToConsumers()
                     .put(cteAnchor.getCteId(), collectCteConsumers(outer, cteAnchor.getCteId()));
+        }
+        if (inlineSimplifiedIvmProducers
+                && producer instanceof LogicalCTEProducer
+                && cascadesContext.getStatementContext().getIvmGeneratedCteIds().contains(cteAnchor.getCteId())
+                && CTEInline.isSimpleScanForIvmCte(((LogicalCTEProducer<?>) producer).child())) {
+            simplifiedIvmProducersToInline.put(cteAnchor.getCteId(), (LogicalCTEProducer<?>) producer);
         }
         return cteAnchor.withChildren(producer, outer);
     }
