@@ -915,7 +915,6 @@ public class SchemaTable extends Table {
                             .column("CONSUMPTION_STATUS", ScalarType.createVarchar(NAME_CHAR_LEN))
                             .column("LAG", ScalarType.createVarchar(NAME_CHAR_LEN))
                             .column("LAST_CONSUMPTION_TIME", ScalarType.createType(PrimitiveType.BIGINT))
-                            .column("PENDING_AGE_SECONDS", ScalarType.createType(PrimitiveType.DOUBLE))
                             .build()))
             .put("tso_status",
                     new SchemaTable(SystemIdGenerator.getNextId(), "tso_status", TableType.SCHEMA,

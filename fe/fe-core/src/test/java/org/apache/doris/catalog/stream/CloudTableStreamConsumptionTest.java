@@ -38,8 +38,6 @@ import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TSchemaTableName;
 import org.apache.doris.thrift.TSchemaTableRequestParams;
 import org.apache.doris.thrift.TStatusCode;
-import org.apache.doris.tso.TSOService;
-import org.apache.doris.tso.TSOTimestamp;
 import org.apache.doris.utframe.TestWithFeService;
 
 import org.junit.jupiter.api.Assertions;
@@ -57,17 +55,11 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class CloudTableStreamConsumptionTest extends TestWithFeService {
 
     @Override
-    protected void beforeCluster() {
-        Config.enable_feature_changelog = true;
-    }
-
-    @Override
     protected void runBeforeAll() throws Exception {
         FeConstants.runningUnitTest = true;
         Config.allow_replica_on_same_host = true;
         Config.enable_table_stream = true;
         Config.enable_feature_changelog = true;
-        waitForTsoInitialized();
         createDatabase("test_cloud_stream_consumption");
         connectContext.setDatabase("test_cloud_stream_consumption");
         createTable("create table test_cloud_stream_consumption.base_table (k1 int, k2 int) "
@@ -114,13 +106,6 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
 
         String previousCloudUniqueId = Config.cloud_unique_id;
         String previousMetaServiceEndpoint = Config.meta_service_endpoint;
-        boolean previousMonitorEnabled = Config.enable_changelog_monitor;
-        Config.enable_changelog_monitor = false;
-        Env.getCurrentEnv().getChangelogMonitor().reset();
-        waitForTsoInitialized();
-        long nowMs = System.currentTimeMillis();
-        long pendingHistTso = TSOTimestamp.composePhysicalTimestamp(nowMs - 15_000L);
-        long recentEndTso = TSOTimestamp.composePhysicalTimestamp(nowMs - 5_000L);
         Config.cloud_unique_id = "cloud_table_stream_ut";
         Config.meta_service_endpoint = "127.0.0.1:20121";
         MetaServiceProxy proxy = Mockito.mock(MetaServiceProxy.class);
@@ -162,15 +147,13 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
                                     .setIdentity(request.getBindings(0).getIdentity())
                                     .addPartitionStates(Cloud.TableStreamPartitionReadStatePB.newBuilder()
                                             .setPartitionId(p1)
-                                            .setOffsetState(Cloud.TableStreamOffsetStatePB
-                                                    .TABLE_STREAM_OFFSET_INITIAL_SNAPSHOT_PENDING)
-                                            .setOffsetTso(pendingHistTso)
-                                            .setEndTso(recentEndTso)
-                                            .setVisibleVersion(2))
+                                            .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN)
+                                            .setEndTso(200)
+                                            .setVisibleVersion(1))
                                     .addPartitionStates(Cloud.TableStreamPartitionReadStatePB.newBuilder()
                                             .setPartitionId(p2)
                                             .setOffsetState(Cloud.TableStreamOffsetStatePB.TABLE_STREAM_OFFSET_UNKNOWN)
-                                            .setEndTso(recentEndTso)
+                                            .setEndTso(200)
                                             .setVisibleVersion(1)))
                             .build();
                 }
@@ -219,36 +202,12 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
             Assertions.assertEquals("100", rows.get(0).getColumnValue().get(4).getStringVal());
             Assertions.assertEquals("30", rows.get(0).getColumnValue().get(5).getStringVal());
             Assertions.assertEquals(999, rows.get(0).getColumnValue().get(6).getLongVal());
-            Assertions.assertEquals(7, rows.get(0).getColumnValue().size());
 
-            // Request with columns_name returns PENDING_AGE_SECONDS as well.
-            TFetchSchemaTableDataRequest monitoringRequest = newConsumptionRequest("test_cloud_stream_consumption", "s1");
-            monitoringRequest.getSchemaTableParams().setColumnsName(List.of(
-                    "DB_NAME", "STREAM_NAME", "STREAM_ID", "UNIT", "CONSUMPTION_STATUS", "LAG",
-                    "LAST_CONSUMPTION_TIME", "PENDING_AGE_SECONDS"));
-            TFetchSchemaTableDataResult monitoringResult = MetadataGenerator.getSchemaTableData(monitoringRequest);
-            Assertions.assertEquals(TStatusCode.OK, monitoringResult.getStatus().getStatusCode());
-            Assertions.assertEquals(1, monitoringResult.getDataBatchSize());
-            TRow monitoringRow = monitoringResult.getDataBatch().get(0);
-            Assertions.assertEquals(8, monitoringRow.getColumnValue().size());
-            // Cold lag without prior monitor snapshot reports unknown sentinel (-1.0).
-            Assertions.assertEquals(-1.0, monitoringRow.getColumnValue().get(7).getDoubleVal(), 1e-6);
-
-            TFetchSchemaTableDataRequest s2Request = newStreamIdConsumptionRequest(secondStream.getId());
-            s2Request.getSchemaTableParams().setColumnsName(List.of(
-                    "DB_NAME", "STREAM_NAME", "STREAM_ID", "UNIT", "CONSUMPTION_STATUS", "LAG",
-                    "LAST_CONSUMPTION_TIME", "PENDING_AGE_SECONDS"));
-            result = MetadataGenerator.getSchemaTableData(s2Request);
+            result = MetadataGenerator.getSchemaTableData(newStreamIdConsumptionRequest(secondStream.getId()));
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
             Assertions.assertEquals(2, result.getDataBatchSize());
-            List<TRow> s2Rows = new ArrayList<>(result.getDataBatch());
-            s2Rows.sort(Comparator.comparing(row -> row.getColumnValue().get(3).getStringVal()));
-            Assertions.assertTrue(s2Rows.stream()
+            Assertions.assertTrue(result.getDataBatch().stream()
                     .allMatch(row -> row.getColumnValue().get(2).getLongVal() == secondStream.getId()));
-            // p1 is INITIAL_SNAPSHOT_PENDING with a 15s-old real TSO -> strictly positive pending age.
-            Assertions.assertTrue(s2Rows.get(0).getColumnValue().get(7).getDoubleVal() > 0.0);
-            // p2 is empty (visibleVersion == 1, UNKNOWN offset) -> 0.0 pending age.
-            Assertions.assertEquals(0.0, s2Rows.get(1).getColumnValue().get(7).getDoubleVal(), 1e-6);
 
             TSchemaTableRequestParams invalidParams = new TSchemaTableRequestParams();
             invalidParams.setFrontendConjuncts("{");
@@ -268,25 +227,11 @@ public class CloudTableStreamConsumptionTest extends TestWithFeService {
             result = MetadataGenerator.getSchemaTableData(request);
             Assertions.assertEquals(TStatusCode.OK, result.getStatus().getStatusCode());
             Assertions.assertTrue(result.getDataBatch().isEmpty());
-            Mockito.verify(proxy, Mockito.times(5)).getTableStreamOffset(Mockito.any());
+            Mockito.verify(proxy, Mockito.times(4)).getTableStreamOffset(Mockito.any());
         } finally {
             Config.cloud_unique_id = previousCloudUniqueId;
             Config.meta_service_endpoint = previousMetaServiceEndpoint;
-            Config.enable_changelog_monitor = previousMonitorEnabled;
         }
-    }
-
-    private void waitForTsoInitialized() throws InterruptedException {
-        long deadline = System.currentTimeMillis() + 10_000L;
-        while (System.currentTimeMillis() < deadline) {
-            TSOService tsoService = Env.getCurrentEnv().getTSOService();
-            if (tsoService != null && tsoService.getStatusSnapshot() != null
-                    && tsoService.getStatusSnapshot().isInitialized()) {
-                return;
-            }
-            Thread.sleep(50L);
-        }
-        Assertions.fail("Timed out waiting for TSOService initialization");
     }
 
     private TFetchSchemaTableDataRequest newConsumptionRequest(String dbName, String streamName) {

@@ -286,14 +286,12 @@ class ChangelogMonitorTest {
             ChangelogMonitorSnapshot snapIvmFail = monitor.getSnapshot();
             Assertions.assertEquals("mv1_updated", snapIvmFail.ivmRefreshes().get(0).mvName());
             Assertions.assertEquals(0.0, snapIvmFail.findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
-            Assertions.assertTrue(snapIvmFail.findStreamHealth(200L).partitions().get(10L).caughtUp());
             Mockito.doReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0))
                     .when(mv).getIvmRefreshMetricValues();
 
             // Round-level collector exception invalidates prior caught-up observations so recovery reports unknown (-1).
             Mockito.when(manager.copyDbStreamMap()).thenThrow(new IllegalStateException("stream mgr boom 2"));
             monitor.sample(TimeUnit.SECONDS.toNanos(6), 1_028_000L);
-            Assertions.assertFalse(monitor.getSnapshot().findStreamHealth(200L).partitions().get(10L).caughtUp());
 
             Mockito.doReturn(Map.of(1L, Set.of(200L))).when(manager).copyDbStreamMap();
             Mockito.when(part.getTso()).thenReturn(refTso4);
@@ -328,16 +326,14 @@ class ChangelogMonitorTest {
             monitor.sample(TimeUnit.SECONDS.toNanos(11), 1_033_000L);
             ChangelogMonitorSnapshot snapWithStream = monitor.getSnapshot();
             Assertions.assertNotNull(snapWithStream.findStreamHealth(200L));
-            Assertions.assertTrue(snapWithStream.findStreamHealth(200L).partitions().get(10L).caughtUp());
 
-            // Dual IVM + stream failure preserves prior snapshot sampleTimeMs and strips caughtUp from retained health.
+            // Dual IVM + stream failure preserves prior snapshot sampleTimeMs.
             Mockito.when(mv.getIvmRefreshMetricValues()).thenThrow(new IllegalStateException("dual ivm boom"));
             Mockito.when(manager.copyDbStreamMap()).thenThrow(new IllegalStateException("dual stream boom"));
             monitor.sample(TimeUnit.SECONDS.toNanos(12), 1_050_000L);
             ChangelogMonitorSnapshot snapDualFail = monitor.getSnapshot();
             Assertions.assertEquals(1_033_000L, snapDualFail.sampleTimeMs());
             Assertions.assertEquals(1, snapDualFail.ivmRefreshes().size());
-            Assertions.assertFalse(snapDualFail.findStreamHealth(200L).partitions().get(10L).caughtUp());
 
             // Dropping all streams during an IVM failure publishes empty streamHealths while keeping prior IVM metrics.
             Mockito.doReturn(Map.of()).when(manager).copyDbStreamMap();
@@ -377,15 +373,8 @@ class ChangelogMonitorTest {
         CountDownLatch streamStarted = new CountDownLatch(1);
         CountDownLatch releaseStream = new CountDownLatch(1);
         CountDownLatch streamFinished = new CountDownLatch(1);
-        java.util.concurrent.atomic.AtomicLong clockNanos = new java.util.concurrent.atomic.AtomicLong(0L);
-        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, onSampled, cancelled) -> {
+        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, cancelled) -> {
             streamStarted.countDown();
-            ChangelogMonitorSnapshot.StreamHealth earlyHealth = new ChangelogMonitorSnapshot.StreamHealth(
-                    "sales", "s_early", 299L, true, 1_000L, 1_000_000_000L, 0.0, Map.of());
-            clockNanos.addAndGet(TimeUnit.SECONDS.toNanos(1));
-            if (onSampled != null) {
-                onSampled.accept(earlyHealth);
-            }
             try {
                 releaseStream.await(5, TimeUnit.SECONDS);
             } catch (InterruptedException ex) {
@@ -394,7 +383,7 @@ class ChangelogMonitorTest {
             ChangelogMonitorSnapshot.StreamHealth health = new ChangelogMonitorSnapshot.StreamHealth(
                     "sales", "s1", 300L, true, 5_000L, 5_000_000_000L, 0.0, Map.of());
             streamFinished.countDown();
-            return List.of(earlyHealth, health);
+            return List.of(health);
         });
 
         boolean enabled = Config.enable_changelog_monitor;
@@ -403,20 +392,13 @@ class ChangelogMonitorTest {
             Config.enable_changelog_monitor = true;
             Config.changelog_monitor_interval_seconds = 1;
 
-            // Tick 1: IVM publishes immediately AND completed early stream publishes incrementally
-            // even while later streams in the same round are still blocked.
-            monitor.sampleAsyncStream(0L, () -> 1_000L, clockNanos::get);
+            // Tick 1: IVM publishes immediately even while stream collector is blocked.
+            monitor.sampleAsyncStream(0L, () -> 1_000L, () -> 0L);
             Assertions.assertTrue(streamStarted.await(5, TimeUnit.SECONDS));
-            long earlyDeadline = System.currentTimeMillis() + 5_000L;
-            while (System.currentTimeMillis() < earlyDeadline
-                    && (monitor.getSnapshot() == null || monitor.getSnapshot().findStreamHealth(299L) == null)) {
-                Thread.sleep(20);
-            }
             ChangelogMonitorSnapshot snap1 = monitor.getSnapshot();
             Assertions.assertNotNull(snap1);
             Assertions.assertEquals(1, snap1.ivmRefreshes().size());
             Assertions.assertEquals(100L, snap1.ivmRefreshes().get(0).values().lastRefreshDurationMs());
-            Assertions.assertNotNull(snap1.findStreamHealth(299L));
 
             // Tick 2 while stream collector is STILL blocked: IVM advances to new values on cadence.
             Mockito.when(mv.getIvmRefreshMetricValues())
@@ -460,7 +442,7 @@ class ChangelogMonitorTest {
         CountDownLatch round2Finished = new CountDownLatch(1);
         AtomicInteger roundCounter = new AtomicInteger(0);
 
-        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, onSampled, cancelled) -> {
+        ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, cancelled) -> {
             int round = roundCounter.incrementAndGet();
             if (round == 1) {
                 round1Started.countDown();

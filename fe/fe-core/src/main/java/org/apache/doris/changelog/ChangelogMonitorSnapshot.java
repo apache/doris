@@ -93,15 +93,11 @@ public final class ChangelogMonitorSnapshot {
     public record IvmRefresh(String dbName, String mvName, long mvId, IvmRefreshSummary.MetricValues values) {
     }
 
-    public record PartitionHealth(long partitionId, String partitionName, long baselineOffset,
-            boolean caughtUp, long caughtUpTimeMs, double pendingAgeSeconds, long oldestPendingTimeMs) {
-    }
-
     public record StreamHealth(String dbName, String streamName, long streamId, boolean sampledSuccessfully,
             long sampleTimeMs, long sampleTimeNanos, double pendingAgeSeconds,
-            Map<Long, PartitionHealth> partitions) {
+            Map<Long, Double> partitionPendingAgeSeconds) {
         public StreamHealth {
-            partitions = Map.copyOf(partitions);
+            partitionPendingAgeSeconds = Map.copyOf(partitionPendingAgeSeconds);
         }
 
         /** Check freshness using monotonic nanoseconds to avoid wall-clock NTP jump artifacts. */

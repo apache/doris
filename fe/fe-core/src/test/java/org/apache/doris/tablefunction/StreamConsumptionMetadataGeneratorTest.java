@@ -20,23 +20,13 @@ package org.apache.doris.tablefunction;
 import org.apache.doris.analysis.BinaryPredicate;
 import org.apache.doris.analysis.CompoundPredicate;
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.analysis.IntLiteral;
 import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StringLiteral;
-import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
-import org.apache.doris.catalog.PrimitiveType;
-import org.apache.doris.catalog.SchemaTable;
 import org.apache.doris.catalog.stream.TableStreamManager;
-import org.apache.doris.nereids.trees.expressions.ExprId;
-import org.apache.doris.nereids.trees.expressions.Slot;
-import org.apache.doris.nereids.trees.expressions.SlotReference;
-import org.apache.doris.nereids.util.ExpressionUtils;
 import org.apache.doris.persist.gson.GsonUtils;
-import org.apache.doris.thrift.TCell;
 import org.apache.doris.thrift.TFetchSchemaTableDataRequest;
 import org.apache.doris.thrift.TFetchSchemaTableDataResult;
-import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TSchemaTableName;
 import org.apache.doris.thrift.TSchemaTableRequestParams;
 import org.apache.doris.thrift.TStatusCode;
@@ -50,29 +40,6 @@ import org.mockito.Mockito;
 import java.util.List;
 
 public class StreamConsumptionMetadataGeneratorTest {
-
-    @Test
-    public void testMonitoringColumnsAreNotNarrowerThanLegacyStreamIdForZeroColumnProjection() {
-        SchemaTable table = (SchemaTable) SchemaTable.TABLE_MAP.get("table_stream_consumption");
-        Assertions.assertNotNull(table);
-        Column streamIdCol = table.getColumn("STREAM_ID");
-        Column pendingAgeCol = table.getColumn("PENDING_AGE_SECONDS");
-        Assertions.assertEquals(PrimitiveType.BIGINT, streamIdCol.getDataType());
-        Assertions.assertEquals(PrimitiveType.DOUBLE, pendingAgeCol.getDataType());
-        Assertions.assertNull(table.getColumn("CAN_RESUME"));
-        Assertions.assertNull(table.getColumn("UNRESUMABLE_REASON"));
-        int legacyMinSlotSize = streamIdCol.getType().getSlotSize();
-        Assertions.assertTrue(pendingAgeCol.getType().getSlotSize() >= legacyMinSlotSize);
-
-        // Verify Nereids zero-column minimum-slot selection picks legacy STREAM_ID (never a monitoring column).
-        List<Column> schema = table.getBaseSchema();
-        List<Slot> slots = new java.util.ArrayList<>(schema.size());
-        for (int i = 0; i < schema.size(); i++) {
-            slots.add(SlotReference.fromColumn(new ExprId(i), table, schema.get(i), List.of("information_schema")));
-        }
-        Slot selected = ExpressionUtils.selectMinimumColumn(slots);
-        Assertions.assertEquals("STREAM_ID", selected.getName());
-    }
 
     @Test
     public void testNoConjunctsUseUnfilteredScanPath() throws Exception {
@@ -92,80 +59,6 @@ public class StreamConsumptionMetadataGeneratorTest {
             Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList());
             Mockito.verify(manager, Mockito.never()).fillStreamConsumptionValuesMetadataResult(
                     Mockito.anyList(), Mockito.any(TableStreamManager.StreamConsumptionSelector.class));
-        }
-    }
-
-    @Test
-    public void testColumnsNameRoutesMonitoringColumnsAndProjectsSubsets() throws Exception {
-        Env env = Mockito.mock(Env.class);
-        TableStreamManager manager = Mockito.mock(TableStreamManager.class);
-        Mockito.when(env.getTableStreamManager()).thenReturn(manager);
-
-        Mockito.doAnswer(inv -> {
-            List<TRow> batch = inv.getArgument(0);
-            TRow row = new TRow();
-            row.addToColumnValue(new TCell().setStringVal("db1"));
-            row.addToColumnValue(new TCell().setStringVal("s1"));
-            row.addToColumnValue(new TCell().setLongVal(101L));
-            row.addToColumnValue(new TCell().setStringVal("p1"));
-            row.addToColumnValue(new TCell().setStringVal("100"));
-            row.addToColumnValue(new TCell().setStringVal("0"));
-            row.addToColumnValue(new TCell().setLongVal(999L));
-            if (Boolean.TRUE.equals(inv.getArgument(2))) {
-                row.addToColumnValue(new TCell().setDoubleVal(12.5));
-            }
-            batch.add(row);
-            return null;
-        }).when(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList(), Mockito.any(), Mockito.anyBoolean());
-
-        Mockito.doAnswer(inv -> {
-            List<TRow> batch = inv.getArgument(0);
-            TRow row = new TRow();
-            row.addToColumnValue(new TCell().setStringVal("db1"));
-            row.addToColumnValue(new TCell().setStringVal("s1"));
-            row.addToColumnValue(new TCell().setLongVal(101L));
-            row.addToColumnValue(new TCell().setStringVal("p1"));
-            row.addToColumnValue(new TCell().setStringVal("100"));
-            row.addToColumnValue(new TCell().setStringVal("0"));
-            row.addToColumnValue(new TCell().setLongVal(999L));
-            batch.add(row);
-            return null;
-        }).when(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList());
-
-        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
-            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
-
-            // Requesting only legacy columns skips monitoring computation and projects cleanly.
-            TSchemaTableRequestParams legacyParams = new TSchemaTableRequestParams();
-            legacyParams.setColumnsName(List.of("STREAM_NAME", "LAG"));
-            TFetchSchemaTableDataResult legacyRes = MetadataGenerator.getSchemaTableData(
-                    new TFetchSchemaTableDataRequest()
-                            .setSchemaTableName(TSchemaTableName.TABLE_STREAM_CONSUMPTION)
-                            .setSchemaTableParams(legacyParams));
-            Assertions.assertEquals(TStatusCode.OK, legacyRes.getStatus().getStatusCode());
-            Assertions.assertEquals(1, legacyRes.getDataBatchSize());
-            Assertions.assertEquals(2, legacyRes.getDataBatch().get(0).getColumnValue().size());
-            Assertions.assertEquals("s1", legacyRes.getDataBatch().get(0).getColumnValue().get(0).getStringVal());
-            Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList());
-
-            // Requesting PENDING_AGE_SECONDS enables monitoring computation and projects requested columns.
-            TSchemaTableRequestParams monParams = new TSchemaTableRequestParams();
-            monParams.setColumnsName(List.of("STREAM_NAME", "PENDING_AGE_SECONDS"));
-            monParams.setFrontendConjuncts(GsonUtils.GSON.toJson(List.of(
-                    new BinaryPredicate(BinaryPredicate.Operator.GT,
-                            new SlotRef(null, "PENDING_AGE_SECONDS"), new IntLiteral(0)))));
-            TFetchSchemaTableDataResult monRes = MetadataGenerator.getSchemaTableData(
-                    new TFetchSchemaTableDataRequest()
-                            .setSchemaTableName(TSchemaTableName.TABLE_STREAM_CONSUMPTION)
-                            .setSchemaTableParams(monParams));
-            Assertions.assertEquals(TStatusCode.OK, monRes.getStatus().getStatusCode());
-            Assertions.assertEquals(1, monRes.getDataBatchSize());
-            TRow projected = monRes.getDataBatch().get(0);
-            Assertions.assertEquals(2, projected.getColumnValue().size());
-            Assertions.assertEquals("s1", projected.getColumnValue().get(0).getStringVal());
-            Assertions.assertEquals(12.5, projected.getColumnValue().get(1).getDoubleVal(), 1e-6);
-            Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(
-                    Mockito.anyList(), Mockito.any(), Mockito.eq(true));
         }
     }
 
