@@ -57,6 +57,9 @@ public:
     bool probes_row_width() const override {
         return _inner_iterator != nullptr && _inner_iterator->probes_row_width();
     }
+    bool last_block_in_first_batch() const override {
+        return _inner_iterator != nullptr && _inner_iterator->last_block_in_first_batch();
+    }
 
     void update_profile(RuntimeProfile* profile) override {
         if (_inner_iterator != nullptr) {

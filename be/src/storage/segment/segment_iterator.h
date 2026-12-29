@@ -85,6 +85,7 @@ public:
     const ReadSchema& schema() const override { return *_schema; }
     uint64_t data_id() const override { return _segment->id(); }
     bool probes_row_width() const override { return _probes_row_width; }
+    bool last_block_in_first_batch() const override { return _last_block_in_first_batch; }
 
     void update_profile(RuntimeProfile* profile) override {
         _update_profile(profile, _short_cir_eval_predicate, "ShortCircuitPredicates");
@@ -434,6 +435,7 @@ private:
     // Adaptive batch size predictor; null when the feature is disabled.
     std::unique_ptr<AdaptiveBlockSizePredictor> _block_size_predictor;
     bool _probes_row_width = false;
+    bool _last_block_in_first_batch = false;
     // Snapshot of _opts.block_row_max at init time; used as the hard upper bound so that
     // dynamic adjustments never exceed the capacity of pre-allocated buffers.
     uint32_t _initial_block_row_max = 0;

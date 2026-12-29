@@ -511,6 +511,10 @@ protected:
                                            &stats, written_schema));
         ASSERT_EQ(blocks.group(), last_group);
         *max_rows = blocks.max_rows();
+        // A merge that succeeds lifts the limit of the failed one.
+        EXPECT_EQ(
+                tablet->get_sample_infos(ReaderType::READER_BASE_COMPACTION).back().max_batch_size,
+                0);
     }
 
 private:
@@ -521,6 +525,8 @@ private:
 
 DORIS_TEST_SUITE_CONFIG(VerticalCompactionTest) {
     config::vertical_compaction_max_row_source_memory_mb = 1;
+    config::vertical_compaction_num_columns_per_group = 5;
+    config::enable_adaptive_batch_size = true;
 }
 
 TEST_F(VerticalCompactionTest, TestNonZeroSegmentIdAllocation) {

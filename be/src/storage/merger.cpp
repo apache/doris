@@ -898,6 +898,14 @@ Status Merger::vertical_merge_rowsets(
                 // The sample is complete, so the next compaction can rely on it.
                 sample_info.max_batch_size = 0;
             }
+            // If the first batches hold wider rows than the rest of the sample, the next compaction
+            // must not read more of these rows at once.
+            if (sample_info.first_batch_rows > 0 &&
+                sample_info.first_batch_bytes / sample_info.first_batch_rows >
+                        sample_info.bytes / sample_info.rows) {
+                sample_info.bytes = sample_info.first_batch_bytes;
+                sample_info.rows = sample_info.first_batch_rows;
+            }
             sample_infos[i] = sample_info;
         }
         RETURN_IF_ERROR(st);

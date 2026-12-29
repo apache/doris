@@ -191,6 +191,9 @@ public:
 struct CompactionSampleInfo {
     int64_t bytes = 0;
     int64_t rows = 0;
+    // The part of bytes and rows that comes from the first batch of every merge way.
+    int64_t first_batch_bytes = 0;
+    int64_t first_batch_rows = 0;
     int64_t group_data_size = 0;
     int64_t null_count = 0; // Number of NULL cells in this column group
     // The most rows that a batch of the next compaction may have, or 0 for no limit of its own.
@@ -258,6 +261,8 @@ public:
 
     // Whether the first batch is small because the row width is unknown. Valid after the first batch.
     virtual bool probes_row_width() const { return false; }
+    // If so, whether the last block that was read still belongs to that first batch.
+    virtual bool last_block_in_first_batch() const { return false; }
 
     // return schema for this Iterator
     virtual const ReadSchema& schema() const = 0;

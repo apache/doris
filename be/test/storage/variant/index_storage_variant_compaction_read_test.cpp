@@ -30,6 +30,7 @@
 #include "exprs/vmatch_predicate.h"
 #include "storage/compaction/full_compaction.h"
 #include "storage/compaction/merge_way_block_recorder.h"
+#include "storage/delete/delete_handler.h"
 #include "storage/index/index_file_reader.h"
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/index/inverted/snii/snii_query_oracle.h"
@@ -37,6 +38,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/rowset/rowset_writer.h"
 #include "storage/segment/variant/nested_group_provider.h"
+#include "storage/storage_engine.h"
 #include "storage/variant/index_storage_variant_test_base.h"
 #include "testutil/mock/mock_slot_ref.h"
 #include "testutil/test_config.h"
@@ -94,10 +96,14 @@ protected:
     // Creates a tablet whose vertical compaction has a memory limit of kMemoryLimit.
     void create_tablet_with_memory_limit(int64_t tablet_id, bool with_text_column = false);
     // Writes one rowset of `rows_per_way` documents for each of the kWays merge ways and compacts
-    // them. `make_text` fills the text column of a tablet that has one.
+    // them. `make_text` fills the text column of a tablet that has one. The keys of a rowset are its
+    // row numbers, and the rows with a key in [`deleted_begin`, `deleted_end`) are deleted.
     void compact_documents(int first_version, int rows_per_way,
                            const std::function<std::string(int)>& make_document,
-                           const std::function<std::string(int)>& make_text = nullptr);
+                           const std::function<std::string(int)>& make_text = nullptr,
+                           int deleted_begin = 0, int deleted_end = 0);
+    // Creates an empty rowset that deletes the rows of older rowsets with a key in [`begin`, `end`).
+    void create_delete_rowset(int version, int begin, int end, RowsetSharedPtr* rowset);
 };
 
 void IndexStorageVariantCompactionReadTest::create_tablet_with_memory_limit(int64_t tablet_id,
@@ -106,6 +112,9 @@ void IndexStorageVariantCompactionReadTest::create_tablet_with_memory_limit(int6
     test::set_config(config::enable_ordered_data_compaction, false);
     test::set_config(config::compaction_batch_size, -1);
     test::set_config(config::compaction_memory_bytes_limit, static_cast<int64_t>(kMemoryLimit));
+    test::set_config(config::vertical_compaction_num_columns_per_group, 5);
+    test::set_config(config::enable_vertical_compact_variant_subcolumns, true);
+    test::set_config(config::enable_adaptive_batch_size, true);
 
     IndexTabletOptions options;
     options.tablet_id = tablet_id;
@@ -120,7 +129,7 @@ void IndexStorageVariantCompactionReadTest::create_tablet_with_memory_limit(int6
 
 void IndexStorageVariantCompactionReadTest::compact_documents(
         int first_version, int rows_per_way, const std::function<std::string(int)>& make_document,
-        const std::function<std::string(int)>& make_text) {
+        const std::function<std::string(int)>& make_text, int deleted_begin, int deleted_end) {
     std::vector<IndexRowsetSpec> specs;
     for (int way = 0; way < kWays; ++way) {
         std::vector<std::string> documents;
@@ -143,9 +152,44 @@ void IndexStorageVariantCompactionReadTest::compact_documents(
     }
     auto rowsets = write_rowsets(specs);
     ASSERT_TRUE(rowsets.has_value()) << rowsets.error();
-    auto compacted = compact_rowsets(IndexCompactionKind::CUMULATIVE, rowsets.value());
+    // A cumulative compaction keeps deleted rows.
+    auto kind = IndexCompactionKind::CUMULATIVE;
+    if (deleted_begin < deleted_end) {
+        kind = IndexCompactionKind::FULL;
+        ASSERT_NO_FATAL_FAILURE(create_delete_rowset(first_version + kWays, deleted_begin,
+                                                     deleted_end, &rowsets->emplace_back()));
+    }
+    auto compacted = compact_rowsets(kind, rowsets.value());
     ASSERT_TRUE(compacted.has_value()) << compacted.error();
-    ASSERT_EQ(compacted.value()->num_rows(), kWays * rows_per_way);
+    ASSERT_EQ(compacted.value()->num_rows(), kWays * (rows_per_way - deleted_end + deleted_begin));
+}
+
+void IndexStorageVariantCompactionReadTest::create_delete_rowset(int version, int begin, int end,
+                                                                 RowsetSharedPtr* rowset) {
+    std::vector<TCondition> conditions(2);
+    conditions[0].column_name = "k";
+    conditions[0].condition_op = ">=";
+    conditions[0].condition_values.push_back(std::to_string(begin));
+    conditions[1].column_name = "k";
+    conditions[1].condition_op = "<";
+    conditions[1].condition_values.push_back(std::to_string(end));
+    DeletePredicatePB predicate;
+    auto status =
+            DeleteHandler::generate_delete_predicate(*tablet_schema(), conditions, &predicate);
+    ASSERT_TRUE(status.ok()) << status;
+
+    auto meta = std::make_shared<RowsetMeta>();
+    meta->set_rowset_id(storage_engine()->next_rowset_id());
+    meta->set_rowset_type(BETA_ROWSET);
+    meta->set_rowset_state(VISIBLE);
+    meta->set_tablet_id(tablet()->tablet_id());
+    meta->set_version(Version(version, version));
+    meta->set_tablet_schema(tablet_schema());
+    meta->set_delete_predicate(std::move(predicate));
+    status = RowsetFactory::create_rowset(tablet_schema(), tablet()->tablet_path(), meta, rowset);
+    ASSERT_TRUE(status.ok()) << status;
+    status = tablet()->add_rowset(*rowset);
+    ASSERT_TRUE(status.ok()) << status;
 }
 
 // Five narrow paths keep `last_path` out of the column group that holds the VARIANT root. The
@@ -370,6 +414,51 @@ TEST_F(IndexStorageVariantCompactionReadTest, WideFirstRowsDoNotLowerNextBatchSi
         if (round > 0) {
             // More than the first compaction reads at once without a sample.
             EXPECT_GT(blocks.max_rows(), 992);
+        }
+    }
+}
+
+// If the wide rows fill the first batch, the next compactions must not read more of them at once.
+// The narrow rows behind them would otherwise allow it.
+TEST_F(IndexStorageVariantCompactionReadTest, WideFirstBatchDoesNotRaiseNextBatchSize) {
+    ASSERT_NO_FATAL_FAILURE(create_tablet_with_memory_limit(120706));
+    // A merge way may use 2 MB, which is 32 rows.
+    const std::string payload(64UL * 1024, 'x');
+
+    ASSERT_NO_FATAL_FAILURE(compact_documents(
+            0, 100, [&](int row) { return document_with_last_path(row, "z_payload", payload); }));
+    for (int round = 1; round < 3; ++round) {
+        SCOPED_TRACE(round);
+        MergeWayBlockRecorder blocks;
+        ASSERT_NO_FATAL_FAILURE(compact_documents(round * kWays, 1500, [&](int row) {
+            return document_with_last_path(row, "z_payload", row < 32 ? payload : "n");
+        }));
+        ASSERT_EQ(blocks.group(), kLastGroup);
+        EXPECT_GT(blocks.max_bytes(), payload.size());
+        EXPECT_LE(blocks.max_rows(), 32);
+    }
+}
+
+// The same if most rows of the first batch are deleted. The narrow rows of later batches must not
+// count as a part of it.
+TEST_F(IndexStorageVariantCompactionReadTest, WideRowsLeftInFirstBatchDoNotRaiseNextBatchSize) {
+    ASSERT_NO_FATAL_FAILURE(create_tablet_with_memory_limit(120707));
+    const std::string payload(64UL * 1024, 'x');
+
+    for (int round = 0; round < 2; ++round) {
+        SCOPED_TRACE(round);
+        MergeWayBlockRecorder blocks;
+        // Without a sample, the first batch has 992 rows. Only 10 of them are left.
+        ASSERT_NO_FATAL_FAILURE(compact_documents(
+                round * (kWays + 1), 5000,
+                [&](int row) {
+                    return document_with_last_path(row, "z_payload", row < 10 ? payload : "n");
+                },
+                nullptr, 10, 992));
+        ASSERT_EQ(blocks.group(), kLastGroup);
+        EXPECT_GT(blocks.max_bytes(), payload.size());
+        if (round > 0) {
+            EXPECT_LE(blocks.max_rows(), 32);
         }
     }
 }

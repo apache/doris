@@ -525,8 +525,13 @@ void VerticalMergeIteratorContext::_sample_block() {
                 static_cast<int64_t>(std::min(MIN_SAMPLE_ROWS, _block_row_max));
     }
     // A small block does not need all the memory it reserved.
-    _sample_info->bytes += probed ? _block->bytes() : bytes();
+    const size_t block_bytes = probed ? _block->bytes() : bytes();
+    _sample_info->bytes += block_bytes;
     _sample_info->rows += rows();
+    if (!probed || _iter->last_block_in_first_batch()) {
+        _sample_info->first_batch_bytes += block_bytes;
+        _sample_info->first_batch_rows += rows();
+    }
     _sampled_rows += rows();
 }
 

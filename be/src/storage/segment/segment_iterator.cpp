@@ -3225,6 +3225,7 @@ Status SegmentIterator::next_batch(Block* block) {
             // block->bytes() is accurate here: predicates have been applied and non-predicate
             // columns have been filled for surviving rows by _next_batch_internal.
             if (_block_size_predictor) {
+                _last_block_in_first_batch = !_block_size_predictor->has_history();
                 if (block->rows() > 0) {
                     _block_size_predictor->update(*block);
                 } else {
