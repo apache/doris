@@ -2812,6 +2812,57 @@ TEST(FileScannerV2Test, PredicateSnapshotSurvivesSplitsAndChangesOnLateRuntimeFi
     EXPECT_EQ(first->digest(), digest);
 }
 
+TEST(FileScannerV2Test, RemoteRangeChargesRetainedCapacityWithoutWireOverhead) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "range-capacity", 1024 * 1024);
+    FileScanSplit split;
+    auto& range = split.range;
+    range.__set_path("f");
+    ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker, &split.payload_charge).ok());
+    EXPECT_EQ(sizeof(TFileRangeDesc), split.payload_charge->bytes());
+    split.payload_charge.reset();
+
+    range.__set_columns_from_path({"p"});
+    range.columns_from_path.front().reserve(32768);
+    auto& table = range.table_format_params;
+    table.__set_fluss_params({{"partition", "x"}});
+    table.fluss_params.begin()->second.reserve(32768);
+    range.__isset.table_format_params = true;
+    ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker, &split.payload_charge).ok());
+    EXPECT_GE(split.payload_charge->bytes(), sizeof(TFileRangeDesc) + 2 * 32768);
+    split.payload_charge.reset();
+    EXPECT_EQ(0, tracker->consumption());
+}
+
+TEST(FileScannerV2Test, RemoteRangeChargesNestedDeleteStorageAndTransfersKeys) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                    "delete-capacity", 1024 * 1024);
+    FileScanSplit split;
+    split.range.__isset.table_format_params = true;
+    auto& table = split.range.table_format_params;
+    table.__isset.iceberg_params = true;
+    auto& iceberg = table.iceberg_params;
+    iceberg.__isset.delete_files = true;
+    auto& file = iceberg.delete_files.emplace_back();
+    file.__set_path("d");
+    file.path.reserve(16384);
+    file.field_ids.reserve(2048);
+    file.__isset.encryption_info = true;
+    file.encryption_info.__set_column_keys({{1, "k"}});
+    file.encryption_info.column_keys.at(1).reserve(32768);
+
+    ASSERT_TRUE(SplitPayloadCharge::acquire(split.range, tracker, &split.payload_charge).ok());
+    auto keys = split.payload_charge->detach_keys(file.encryption_info);
+    EXPECT_GE(keys->bytes(), 32768);
+    EXPECT_GE(split.payload_charge->bytes(), sizeof(TFileRangeDesc) +
+                                                     sizeof(TIcebergDeleteFileDesc) + 16384 +
+                                                     2048 * sizeof(int32_t));
+    split.payload_charge.reset();
+    EXPECT_EQ(keys->bytes(), tracker->consumption());
+    keys.reset();
+    EXPECT_EQ(0, tracker->consumption());
+}
+
 TEST(FileScannerV2Test, ShortDeletePathsStillChargeNativeDescriptorStorage) {
     constexpr size_t count = 1024;
     TIcebergDeleteFileDesc file;

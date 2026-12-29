@@ -10838,7 +10838,6 @@ void verify_slice_footer_reuse(bool column_keys) {
     const auto path = (directory.path() / "data.parquet").string();
     auto key = synthetic_delete_key('d');
     auto writer = delete_writer_encryption(key);
-    size_t wire_keys = key.key.size() + key.aad_prefix.size();
     if (column_keys) {
         const std::string column_key(16, 'c');
         key.__set_version(2);
@@ -10852,9 +10851,6 @@ void verify_slice_footer_reuse(bool column_keys) {
                          ->disable_aad_prefix_storage()
                          ->encrypted_columns({{"id", column.build()}})
                          ->build();
-        // Each wire entry also owns an ordered-map node, ordinal and binary length.
-        wire_keys += 2 * (sizeof(decltype(key.column_keys)::value_type) + 4 * sizeof(void*) +
-                          2 * sizeof(int32_t) + column_key.size());
     }
     int64_t boundary = 0;
     ASSERT_NO_FATAL_FAILURE(write_single_int_parquet_file(path, "id", {1, 2, 3, 4, 5, 6, 7, 8}, 1,
@@ -10892,7 +10888,17 @@ void verify_slice_footer_reuse(bool column_keys) {
     EXPECT_EQ(hits->value(), 1);
 
     // A warm footer adds no metadata charge. Both open paths must return the temporary
-    // wire key budget before reading rows, while the rest of the range stays live.
+    // key buffers before reading rows, while the rest of the range stays live.
+    // Thrift copies strings by assignment, so the reader copy can have spare capacity.
+    const TFileEncryptionInfo reader_keys =
+            split.current_range.table_format_params.iceberg_params.encryption_info;
+    auto buffer_bytes = [](const std::string& s) {
+        return s.capacity() > std::string {}.capacity() ? s.capacity() + 1 : 0;
+    };
+    size_t key_bytes = buffer_bytes(reader_keys.key) + buffer_bytes(reader_keys.aad_prefix);
+    for (const auto& entry : reader_keys.column_keys) {
+        key_bytes += sizeof(entry) + 4 * sizeof(void*) + buffer_bytes(entry.second);
+    }
     auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "warm-range");
     ASSERT_TRUE(
             SplitPayloadCharge::acquire(split.current_range, tracker, &split.payload_charge).ok());
@@ -10911,7 +10917,7 @@ void verify_slice_footer_reuse(bool column_keys) {
             ASSERT_TRUE(reader.create_next_reader(&eof).ok());
             ASSERT_FALSE(eof);
         }
-        EXPECT_EQ(tracker->consumption(), 2 * bytes - cast_set<int64_t>(wire_keys));
+        EXPECT_EQ(tracker->consumption(), 2 * bytes - cast_set<int64_t>(key_bytes));
         ASSERT_TRUE(reader.abort_split().ok());
         EXPECT_EQ(tracker->consumption(), bytes);
     }
