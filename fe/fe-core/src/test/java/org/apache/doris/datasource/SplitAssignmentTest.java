@@ -27,6 +27,7 @@ import com.google.common.collect.Multimap;
 import mockit.Expectations;
 import mockit.Injectable;
 import mockit.Mocked;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -180,6 +181,82 @@ public class SplitAssignmentTest {
         shouldInterrupt.countDown();
 
         initThread.join(1000);
+    }
+
+    @Test
+    void deferredWaitUsesTheConfiguredTimeoutAndStopsTheProducer() throws Exception {
+        splitAssignment.start();
+        UserException error = Assertions.assertThrows(UserException.class,
+                () -> splitAssignment.awaitFirstSplit(20));
+        Assertions.assertTrue(error.getMessage().contains("20 ms"));
+        Assertions.assertTrue(splitAssignment.isStop());
+    }
+
+    @Test
+    void deferredWaitChargesOnlyTheReadUntilTheFirstResult() throws Exception {
+        java.lang.reflect.Field start = SplitAssignment.class.getDeclaredField("firstReadNanos");
+        start.setAccessible(true);
+        java.lang.reflect.Field ready = SplitAssignment.class.getDeclaredField("firstReadyNanos");
+        ready.setAccessible(true);
+        splitAssignment.start();
+        Assertions.assertEquals(0, start.getLong(splitAssignment));
+        splitAssignment.markFirstSplitStart();
+        Assertions.assertNotEquals(0, start.getLong(splitAssignment));
+        splitAssignment.finishSchedule();
+        long past = System.nanoTime() - TimeUnit.SECONDS.toNanos(5);
+        start.setLong(splitAssignment, past);
+        ready.setLong(splitAssignment, past + TimeUnit.MILLISECONDS.toNanos(4));
+        splitAssignment.awaitFirstSplit(5);
+        ready.setLong(splitAssignment, past + TimeUnit.MILLISECONDS.toNanos(6));
+        Assertions.assertThrows(UserException.class, () -> splitAssignment.awaitFirstSplit(5));
+    }
+
+    @Test
+    void emptyScanCannotPublishEofWithoutItsReadyTime() throws Exception {
+        java.lang.reflect.Field lock = SplitAssignment.class.getDeclaredField("assignLock");
+        lock.setAccessible(true);
+        splitAssignment.start();
+        splitAssignment.markFirstSplitStart();
+        Thread finisher = new Thread(splitAssignment::finishSchedule);
+        try {
+            synchronized (lock.get(splitAssignment)) {
+                long started = System.nanoTime();
+                finisher.start();
+                // Hold back EOF publication until the first-read budget has expired.
+                Awaitility.await().pollInSameThread().atMost(5, TimeUnit.SECONDS).until(() ->
+                        finisher.getState() == Thread.State.BLOCKED
+                                && System.nanoTime() - started >= TimeUnit.MILLISECONDS.toNanos(10));
+                UserException error = Assertions.assertThrows(UserException.class,
+                        () -> splitAssignment.awaitFirstSplit(10));
+                Assertions.assertTrue(error.getMessage().contains("10 ms"));
+            }
+        } finally {
+            finisher.join(5000);
+        }
+        Assertions.assertFalse(finisher.isAlive());
+    }
+
+    @Test
+    void failureBetweenStartAndWaitIsPreserved() throws Exception {
+        splitAssignment.start();
+        UserException failure = new UserException("failed to plan");
+        splitAssignment.setException(failure);
+        Assertions.assertSame(failure, Assertions.assertThrows(UserException.class,
+                () -> splitAssignment.awaitFirstSplit(5000)));
+    }
+
+    @Test
+    void stoppedBeforeStartDoesNotLaunchOrWaitForASplit() throws Exception {
+        new Expectations() {
+            {
+                mockSplitGenerator.startSplit(anyInt);
+                times = 0;
+            }
+        };
+        splitAssignment.stop();
+        splitAssignment.start();
+        splitAssignment.awaitFirstSplit(5000);
+        Assertions.assertNull(splitAssignment.getSampleSplit());
     }
 
     @Test

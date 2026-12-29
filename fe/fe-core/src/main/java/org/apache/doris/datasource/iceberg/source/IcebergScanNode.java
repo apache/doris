@@ -263,6 +263,7 @@ public class IcebergScanNode extends FileQueryScanNode {
     private String cachedFsIdentifier;
 
     private Boolean isBatchMode = null;
+    private Boolean manifestCacheEnabled;
     private Boolean canUseSnapshotCount = null;
     private boolean isSystemTable = false;
 
@@ -697,21 +698,73 @@ public class IcebergScanNode extends FileQueryScanNode {
         }
     }
 
+    public boolean canOverlapSplitPlanning() {
+        // A partitioned scan estimates its split count from the partitions observed so far.
+        // Do not change the point at which it samples that evolving count.
+        return !isSystemTable && !isPartitionedTable && !hasPartitionedSpec && !isTableLevelCountStarPushdown()
+                && !requiresRowId() && isBatchModeEnabled()
+                && !hasSmoothUpgradeSourceBackend(backendPolicy.getBackends()) && !useManifestCache();
+    }
+
+    // Admission and the producer must use the same planning path even across ALTER CATALOG.
+    private boolean useManifestCache() {
+        if (manifestCacheEnabled == null) {
+            manifestCacheEnabled = IcebergUtils.isManifestCacheEnabled(source.getCatalog());
+        }
+        return manifestCacheEnabled;
+    }
+
+    public ScanFinalizer startFinalizeForNereids() throws UserException {
+        beginFinalize();
+        ScanFinalizer ranges = startIcebergScan(true);
+        return () -> {
+            ranges.finish();
+            finishFinalize();
+        };
+    }
+
+    @Override
     public void createScanRangeLocations() throws UserException {
+        startIcebergScan(false).finish();
+    }
+
+    private ScanFinalizer startIcebergScan(boolean overlap) throws UserException {
         Schema scanSchema = getQuerySchema();
         // Metadata (system) table scans never resolve physical data columns by name, so a malformed
         // name-mapping property must not fail them. Data scans are validated here instead: a
         // malformed schema.name-mapping.default is a metadata fault that Iceberg would reject too.
         Optional<Map<Integer, List<String>>> nameMapping =
                 isSystemTable ? Optional.empty() : extractNameMapping();
-        Set<Integer> equalityDeleteFieldIds = Collections.emptySet();
         if (!isSystemTable) {
             ConnectContext context = Preconditions.checkNotNull(ConnectContext.get(),
                     "Connect context is required for Iceberg scan planning");
             checkFileScannerV1BackendCompatibility(
                     context.getSessionVariable().enableFileScannerV2, backendPolicy.getBackends());
-            boolean batchMode = isBatchMode();
-            boolean batchMayHaveEqualityDeletes = shouldInspectBatchEqualityDeletes(
+        }
+        boolean batchMode = !isSystemTable && isBatchMode();
+        // Defer exact planning and nested metadata work until the preceding scans finish.
+        // No split source has been started yet, so the translator drains the pending group.
+        if (overlap && (!batchMode || !hasSingleDataManifest(createTableScan()))) {
+            return () -> planScanRanges(scanSchema, nameMapping, batchMode, false).finish();
+        }
+        return planScanRanges(scanSchema, nameMapping, batchMode, overlap);
+    }
+
+    // Iceberg reads a single manifest inline. Multiple manifests can occupy the entire
+    // metadata pool before a second scan has produced its first batch.
+    static boolean hasSingleDataManifest(TableScan scan) {
+        Snapshot snapshot = scan.snapshot();
+        return snapshot != null && snapshot.dataManifests(scan.table().io()).size() == 1
+                && snapshot.deleteManifests(scan.table().io()).isEmpty();
+    }
+
+    private ScanFinalizer planScanRanges(Schema scanSchema, Optional<Map<Integer, List<String>>> nameMapping,
+            boolean batchMode, boolean overlap) throws UserException {
+        Set<Integer> equalityDeleteFieldIds = Collections.emptySet();
+        if (!isSystemTable) {
+            // Overlap already proved the pinned snapshot has no delete manifests. A backend
+            // entering smooth upgrade since admission must not trigger an exact file walk here.
+            boolean batchMayHaveEqualityDeletes = !overlap && shouldInspectBatchEqualityDeletes(
                     batchMode, backendPolicy.getBackends()) && mayHaveEqualityDeletes();
             if (shouldPlanExactTasksForCompatibility(
                     batchMode, batchMayHaveEqualityDeletes, backendPolicy.getBackends())) {
@@ -741,9 +794,12 @@ public class IcebergScanNode extends FileQueryScanNode {
         plannedScanSchema = scanSchema;
         plannedNameMapping = nameMapping;
         enableCurrentIcebergScanSemantics();
-        super.createScanRangeLocations();
-
-        initializeIcebergSchemaInfo(nameMapping, scanSchema, equalityDeleteFieldIds);
+        ScanFinalizer ranges = super.startScanRangeLocations(overlap);
+        Set<Integer> deleteIds = equalityDeleteFieldIds;
+        return () -> {
+            ranges.finish();
+            initializeIcebergSchemaInfo(nameMapping, scanSchema, deleteIds);
+        };
     }
 
     @VisibleForTesting
@@ -1789,6 +1845,7 @@ public class IcebergScanNode extends FileQueryScanNode {
             public List<Split> getNextBatch() throws Exception {
                 return preExecutionAuthenticator.execute(() -> {
                     if (tasks == null) {
+                        splitAssignment.markFirstSplitStart();
                         tasks = planFileScanTask(planningScan);
                         iterator = tasks.iterator();
                     }
@@ -2144,7 +2201,7 @@ public class IcebergScanNode extends FileQueryScanNode {
 
     @VisibleForTesting
     CloseableIterable<FileScanTask> planFileScanTaskWithoutReuse(TableScan scan) {
-        if (IcebergUtils.isManifestCacheEnabled(source.getCatalog())) {
+        if (useManifestCache()) {
             try {
                 return planFileScanTaskWithManifestCache(scan);
             } catch (Exception e) {
