@@ -2600,7 +2600,7 @@ namespace {
 constexpr auto kRaceWaitTimeout = std::chrono::seconds(30);
 
 // Limit for a mock peer that holds its answer. It is shorter than the 5 s after which the peer leg
-// gives up, so a read that waits for the peer cannot return before the limit is reached.
+// gives up, so a read that waits for the peer takes at least this long.
 constexpr auto kPeerHoldTimeout = std::chrono::seconds(4);
 
 // Create an actual file at a path parseable by extract_tablet_id():
@@ -2730,12 +2730,10 @@ protected:
         EXPECT_EQ(manager.use_count(), 1) << "a peer leg did not end";
     }
 
-    // Let the peer answer only after the test has fired `read_returned`, so a read that waits for the
-    // peer fails the test.
+    // Let the peer answer only after the test has fired `read_returned`. A read that waits for the peer
+    // takes at least kPeerHoldTimeout.
     void hold_peer_answer_until(RaceSignal* read_returned, MockPeerCacheService* service) {
-        service->before_response = [read_returned]() {
-            EXPECT_TRUE(read_returned->wait(kPeerHoldTimeout)) << "the read waited for the peer";
-        };
+        service->before_response = [read_returned]() { read_returned->wait(kPeerHoldTimeout); };
     }
 
     // Hold the S3 leg of the next race until the peer leg reaches `peer_point`. The callbacks own
@@ -3403,7 +3401,10 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_s3_win_does_not_wait_for_peer_done) {
     FileCacheStatistics cache_stats;
     io_ctx.file_cache_stats = &cache_stats;
 
+    const auto start = std::chrono::steady_clock::now();
     ASSERT_TRUE(reader->read_at(1, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
+    EXPECT_LT(std::chrono::steady_clock::now() - start, kPeerHoldTimeout)
+            << "the read waited for the peer";
     read_returned.fire();
 
     EXPECT_EQ(buffer, content.substr(1, 10));
@@ -4842,7 +4843,10 @@ TEST_F(CrossCGAsyncWinnerRaceTest, async_race_s3_wins_before_slow_peer_returns) 
 
     // The peer bthread still holds its request ranges after this read returns.
     FileCacheStatistics stats;
+    const auto start = std::chrono::steady_clock::now();
     EXPECT_EQ(read(1, 10, &stats), kRemoteContent.substr(1, 10));
+    EXPECT_LT(std::chrono::steady_clock::now() - start, kPeerHoldTimeout)
+            << "the read waited for the peer";
     read_returned.fire();
     expect_s3_win_persisted(&stats);
     wait_for_peer_legs();
