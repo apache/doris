@@ -54,7 +54,8 @@ public final class LanceConnector implements Connector {
      */
     private static final Set<ConnectorCapability> CAPABILITIES =
             Collections.unmodifiableSet(EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT,
-                    ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL));
+                    ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL,
+                    ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE));
 
     private final LanceCatalogProperties props;
     private final ConnectorContext context;

@@ -75,10 +75,6 @@ Status LanceRecordBatchConverter::init(RuntimeState* runtime_state,
             return Status::InvalidArgument("Lance projected column '{}' has no type", column.name);
         }
         if (column.name.starts_with(BeConsts::GLOBAL_ROWID_COL)) {
-            if (_search_kind == SearchKind::NORMAL) {
-                return Status::NotSupported(
-                        "Lance global row id is currently supported only for external search");
-            }
             if (_global_rowid_output_index.has_value()) {
                 return Status::InvalidArgument("duplicate Lance global row id projected column: {}",
                                                column.name);
