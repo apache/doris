@@ -60,31 +60,6 @@ bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColum
            ctx->tablet_schema->inverted_indexs(parent.unique_id()).empty();
 }
 
-void prune_empty_subcolumns(SegmentFooterPB* footer,
-                            std::vector<std::unique_ptr<ColumnWriter>>& writers) {
-    // At the end of append each group has one meta per slot. Compact this slice before
-    // finish() can append more metas, and before the segment DESC fingerprint is computed.
-    auto* columns = footer->mutable_columns();
-    int next = columns->size() - cast_set<int>(writers.size());
-    int kept = next;
-    for (auto& writer : writers) {
-        const int index = next++;
-        auto* variant = dynamic_cast<VariantSubcolumnWriter*>(writer.get());
-        if (!writer || (variant && variant->can_prune_empty_path())) {
-            writer.reset();
-            continue;
-        }
-        if (index != kept) {
-            columns->SwapElements(kept, index);
-        }
-        ++kept;
-    }
-    if (kept != columns->size()) {
-        columns->DeleteSubrange(kept, columns->size() - kept);
-        std::erase(writers, nullptr);
-    }
-}
-
 bool has_extracted_variant_columns(const TabletSchema& tablet_schema, int parent_column_unique_id) {
     return std::ranges::any_of(tablet_schema.columns(),
                                [parent_column_unique_id](const auto& column) {

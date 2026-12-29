@@ -33,7 +33,6 @@
 #include "common/config.h"
 #include "common/logging.h" // LOG
 #include "common/status.h"
-#include "core/assert_cast.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column_nullable.h"
@@ -73,7 +72,6 @@
 #include "storage/segment/variant/variant_compaction_paths.h"
 #include "storage/segment/variant/variant_desc_fingerprint.h"
 #include "storage/segment/variant/variant_ext_meta_writer.h"
-#include "storage/segment/variant/variant_writer_helpers.h"
 #include "storage/segment/variant_stats_calculator.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
@@ -150,16 +148,13 @@ void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t colum
 }
 
 Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
-                                                    const TabletSchemaSPtr& tablet_schema,
-                                                    ColumnMetaPB* existing_meta) {
+                                                    const TabletSchemaSPtr& tablet_schema) {
     const TabletColumn& column = tablet_schema->column(cid);
     ColumnWriterOptions opts;
+    opts.meta = _footer.add_columns();
     opts.storage_format = tablet_schema->storage_format();
-    opts.meta = existing_meta;
-    if (!existing_meta) {
-        opts.meta = _footer.add_columns();
-        _init_column_meta(opts.meta, cid, column, opts);
-    }
+
+    _init_column_meta(opts.meta, cid, column, opts);
 
     // now we create zone map for key columns in AGG_KEYS or all column in UNIQUE_KEYS or DUP_KEYS
     // except for columns whose type don't support zone map.
@@ -371,21 +366,6 @@ Status VerticalSegmentWriter::_open_group(const std::vector<uint32_t>& col_ids, 
 Status VerticalSegmentWriter::_create_writers(const TabletSchemaSPtr& tablet_schema,
                                               const std::vector<uint32_t>& col_ids) {
     for (size_t pos = 0; pos < col_ids.size(); ++pos) {
-        const auto& column = tablet_schema->column(col_ids[pos]);
-        // SEARCH needs the empty leaf when sparse statistics cannot prove absence.
-        // BM25 also counts its NULL documents, even when no term matches.
-        if (_opts.write_type == DataWriteType::TYPE_COMPACTION &&
-            (is_scalar_type(column.type()) || column.type() == FieldType::OLAP_FIELD_TYPE_ARRAY) &&
-            variant_writer_helpers::can_prune_empty_subcolumn(_opts.rowset_ctx, column) &&
-            tablet_schema->inverted_indexs(column).empty() &&
-            variant_subcolumn_indexes(_opts.rowset_ctx->variant_compaction_paths.get(), column)
-                    .empty()) {
-            // Reserve the statistics slot now. The first non-NULL batch opens the writer.
-            ColumnWriterOptions opts;
-            opts.storage_format = tablet_schema->storage_format();
-            _init_column_meta(_footer.add_columns(), col_ids[pos], column, opts);
-            continue;
-        }
         RETURN_IF_ERROR(_create_column_writer(pos, col_ids[pos], tablet_schema));
     }
     return Status::OK();
@@ -466,23 +446,6 @@ Status VerticalSegmentWriter::append_block(const Block* block, size_t row_pos, s
         }
         if (_has_key) {
             _collect_cluster_key_column(cid, column, &cluster_key_columns);
-        }
-        if (!_column_writers[id]) {
-            const auto& nulls = assert_cast<const ColumnNullable&>(*column).get_null_map_data();
-            if (!simd::contain_zero(nulls.data() + row_pos, num_rows)) {
-                continue;
-            }
-            const int index = _footer.columns_size() - cast_set<int>(_column_writers.size() - id);
-            RETURN_IF_ERROR(
-                    _create_column_writer(id, cid, _tablet_schema, _footer.mutable_columns(index)));
-            // Bound the temporary offsets and NULL map for late ARRAY values.
-            const bool array =
-                    _tablet_schema->column(cid).type() == FieldType::OLAP_FIELD_TYPE_ARRAY;
-            for (size_t remaining = _num_rows_written; remaining > 0;) {
-                const size_t batch = array ? std::min<size_t>(remaining, 4096) : remaining;
-                RETURN_IF_ERROR(_column_writers[id]->append_nulls(batch));
-                remaining -= batch;
-            }
         }
         RETURN_IF_ERROR(_column_writers[id]->append(*column, row_pos, num_rows));
     }
@@ -683,9 +646,7 @@ uint64_t VerticalSegmentWriter::estimate_segment_size() {
     // a finished column writer has no page buffers left
     if (!_columns_data_flushed) {
         for (auto& column_writer : _column_writers) {
-            if (column_writer) {
-                size += column_writer->estimate_buffer_size();
-            }
+            size += column_writer->estimate_buffer_size();
         }
     }
     size += _key_index_size() + _primary_keys_size;
@@ -781,7 +742,7 @@ Status VerticalSegmentWriter::finalize_columns(uint64_t* index_size) {
     if (!_columns_data_flushed) {
         if (_opts.write_type == DataWriteType::TYPE_COMPACTION &&
             _tablet_schema->num_variant_columns() > 0) {
-            variant_writer_helpers::prune_empty_subcolumns(&_footer, _column_writers);
+            _variant_stats_calculator->prune_empty_subcolumns(_opts.rowset_ctx, _column_writers);
         }
         RETURN_IF_ERROR(_finalize_columns_data());
     }

@@ -25,7 +25,13 @@
 #include "core/block/block.h"
 #include "storage/tablet/tablet_schema.h"
 
+namespace doris {
+struct RowsetWriterContext;
+}
+
 namespace doris::segment_v2 {
+
+class ColumnWriter;
 
 class VariantStatsCaculator {
 public:
@@ -39,7 +45,13 @@ public:
     // Calculate variant statistics for the given column and block
     Status calculate_variant_stats(const Block* block, size_t row_pos, size_t num_rows);
 
+    void prune_empty_subcolumns(const RowsetWriterContext* ctx,
+                                std::vector<std::unique_ptr<ColumnWriter>>& writers);
+
 private:
+    // Typed paths do not persist non-NULL counts. Keep presence local to this group.
+    std::vector<uint8_t> _has_value;
+
     // Map from column path to footer column index for fast lookup
     std::unordered_map<int32_t, std::unordered_map<std::string, int>> _path_to_footer_index;
 
