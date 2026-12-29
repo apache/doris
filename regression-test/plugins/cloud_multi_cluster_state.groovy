@@ -32,6 +32,47 @@ Suite.metaClass.checkMultiClusterBaseline = { List<Map> baseline ->
                     'run the multi_cluster_s3_load/load fixture first and check prior suite cleanup')
 }
 
+// BE-wide load and flush counters include periodic audit writes. Check the test tablets
+// on both single-BE groups, including when a later load reuses the same table.
+Suite.metaClass.captureMultiClusterWrites = { List tables, List hosts, List ports ->
+    def suite = delegate
+    def tablets = tables.collectEntries { table ->
+        def rows = suite.sql_return_maparray("SHOW TABLETS FROM `${table}`")
+        suite.assertFalse(rows.isEmpty(), "No tablets for ${table}")
+        [(table): rows.collect { it.TabletId.toString() }.toSet()]
+    }
+    def snapshot = {
+        [0, 1].collect { index ->
+            def counts = [:]
+            suite.httpTest {
+                endpoint "${hosts[index]}:${ports[index]}"
+                op 'get'
+                uri '/api/hotspot/tablet?metrics=write'
+                printResponse false
+                check { code, body ->
+                    suite.assertEquals(200, code)
+                    body.eachLine { line ->
+                        def (id, writes) = line.tokenize()
+                        counts[id] = writes.toLong()
+                    }
+                }
+            }
+            counts
+        }
+    }
+    def before = snapshot()
+    return { int target ->
+        def after = snapshot()
+        tablets.each { table, ids ->
+            def changed = [0, 1].collect { i ->
+                ids.any { id -> (after[i][id] ?: 0L) > (before[i][id] ?: 0L) }
+            }
+            suite.assertTrue(changed[target] && !changed[1 - target],
+                    "Wrong write routing for ${table}, expected group ${target}, writes by group ${changed}")
+        }
+    }
+}
+
 // Only for serial legacy suites on the dedicated multiClusterInstance.
 // Docker/VCG/upgrade suites have their own cluster lifecycle.
 Suite.metaClass.withRestoredMultiClusterState = { boolean initializeBaseline, Closure action ->
