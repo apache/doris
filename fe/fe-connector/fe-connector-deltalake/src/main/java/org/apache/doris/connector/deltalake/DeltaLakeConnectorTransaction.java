@@ -530,10 +530,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
             } catch (Throwable problem) {
                 // Receipt evidence wins even when a Kernel reporter replaces the stop signal with another failure.
                 if (attempts.confirmedWinner >= 0) {
-                    if (optimizeRemovals != null) {
-                        recordOptimizeCommitted(optimizeRemovals);
-                    }
-                    recoveredCommit(attempts.confirmedWinner);
+                    recoveredCommit(attempts.confirmedWinner, optimizeRemovals);
                     return;
                 }
                 if (attempts.unknown != null) {
@@ -560,13 +557,10 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
                         && DeltaKernelCompat.versionConflict(limit) && readFence.isSelfRead(base.getVersion())) {
                     throw selfReadConflict(failure);
                 }
-                resolveFailure(engine, attempts, failure);
+                recoveredCommit(resolveFailure(engine, attempts, failure), optimizeRemovals);
                 return;
             }
-            if (optimizeRemovals != null) {
-                recordOptimizeCommitted(optimizeRemovals);
-            }
-            finish(State.COMMITTED);
+            markCommitted(optimizeRemovals);
             boolean forceFullCrc = rowChanges != null
                     || (optimizeRemovals != null && optimizeRemovals.numDeletionVectorsRemoved() > 0L);
             if (publish(result.getVersion())) {
@@ -576,9 +570,12 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         }
     }
 
-    private synchronized void recordOptimizeCommitted(DeltaKernelCompat.OptimizeFiles optimizeRemovals) {
-        this.rewriteAddedDataFilesCount = files.size();
-        this.committedOptimizeMetrics = optimizeRemovals.toMetrics(files.size());
+    private synchronized void markCommitted(DeltaKernelCompat.OptimizeFiles optimizeRemovals) {
+        if (optimizeRemovals != null) {
+            rewriteAddedDataFilesCount = files.size();
+            committedOptimizeMetrics = optimizeRemovals.toMetrics(files.size());
+        }
+        state = State.COMMITTED;
     }
 
     private void validateOptimizeComplete() {
@@ -680,7 +677,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
                 + " self-read conflicts with a concurrent table version; retry the statement", cause);
     }
 
-    private void resolveFailure(Engine engine, Attempts attempts, Exception failure) {
+    private long resolveFailure(Engine engine, Attempts attempts, Exception failure) {
         boolean reportedUnknown = hasCause(failure, CommitStateUnknownException.class);
         if (attempts.uncertainVersions.isEmpty() && !reportedUnknown
                 && (attempts.attemptedVersions.isEmpty() || failure instanceof ConcurrentWriteException
@@ -716,8 +713,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
             }
         }
         if (winner >= 0) {
-            recoveredCommit(winner);
-            return;
+            return winner;
         }
         if (complete) {
             // A positive probe already proves our write. Negative evidence must also belong
@@ -734,8 +730,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         throw unknownOutcome(failure);
     }
 
-    private void recoveredCommit(long winner) {
-        finish(State.COMMITTED);
+    private void recoveredCommit(long winner, DeltaKernelCompat.OptimizeFiles optimizeRemovals) {
+        markCommitted(optimizeRemovals);
         try {
             if (publish(winner)) {
                 DeltaKernelCompat.recoveredCommitHooks(storage.engine(), base, winner);

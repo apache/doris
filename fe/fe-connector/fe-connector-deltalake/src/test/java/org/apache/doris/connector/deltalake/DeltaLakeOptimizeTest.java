@@ -356,6 +356,41 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(DeltaOptimizePlanner.consumeStashedPlan(session).isEmpty());
     }
 
+    @Test
+    void preservesMetricsAfterLosingTheOptimizeCommitResponse() throws Exception {
+        setupOptimizeTable(DATA, DataLayoutSpec.noDataLayout(), Map.of());
+        log(1, Map.of("add", addFileEntry("one.parquet", 100L, Map.of(), 1, null, null)),
+                Map.of("add", addFileEntry("two.parquet", 200L, Map.of(), 1, null, null)));
+        var ops = newOps();
+        var session = newSession(QUERY);
+        var handle = new DeltaLakeTableHandle("db", "t", latest());
+        var groups = ops.planRewrite(session, handle, "optimize", Map.of(), null, List.of());
+        var plan = DeltaOptimizePlanner.consumeStashedPlan(session).orElseThrow();
+        var base = plan.pinnedSnapshot();
+        var injected = withCommitter(base, (engine, actions, metadata) -> {
+            base.getCommitter().commit(engine, actions, metadata);
+            throw unknown(metadata.getVersion());
+        });
+        var tx = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
+        var storage = runtime.writeStorage(handle.reference());
+        tx.beginOptimize(new DeltaOptimizePlanner.OptimizePlan(plan.qualifiedPath(), handle, injected,
+                plan.targetFileSizeBytes(), plan.strategy(), plan.rowTrackingEnabled(), plan.predicateText(),
+                plan.zorderColumns(), plan.clusteringColumns(), plan.groups(), plan.sourceFilesByRawPath(),
+                plan.groupsById()), storage, invalidations::incrementAndGet);
+        tx.registerOptimizeGroupExecution("group-0", "a1-b1", DeltaLakeWriteSchema.from(injected), storage);
+        var out = data(name("a1-b1", 0), List.of()).setRowCount(2);
+        tx.addCommitData(serialize(out));
+        tx.registerRewriteSourceFiles(groups.get(0).getDataFilePaths());
+        tx.commit();
+        Assertions.assertEquals(2L, latest().getVersion());
+        Assertions.assertEquals(1, actions(2, "add").size());
+        Assertions.assertEquals(2, actions(2, "remove").size());
+        Assertions.assertEquals(1, tx.getRewriteAddedDataFilesCount());
+        var result = ops.buildSessionRewriteResult(session, handle, "optimize", null, tx).orElseThrow();
+        Assertions.assertEquals(List.of("1", "2", Long.toString(out.getFileSize()), "300"),
+                result.getRows().get(0).subList(1, 5));
+    }
+
     @ParameterizedTest
     @ValueSource(booleans = {false, true})
     void keepsExplicitEmptyMaterializedPartitionOnOptimize(boolean normalizedByOldWriter) throws Exception {
