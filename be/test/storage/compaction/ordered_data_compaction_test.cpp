@@ -921,4 +921,33 @@ TEST_F(OrderedDataCompactionTest, test_index_disk_size) {
               << std::endl;
     EXPECT_EQ(out_rowset->rowset_meta()->total_disk_size(), expected_total_size);
 }
+
+// The FE can correct the column of an index without a new schema version. One output schema does
+// not fit the index files written before and after that, so such rowsets must not be linked.
+TEST_F(OrderedDataCompactionTest, test_rowsets_with_different_indexes_not_linked) {
+    auto schema_with_index_on = [&](int32_t column_unique_id) {
+        TabletSchemaPB schema_pb;
+        create_inverted_index_v1_schema()->to_schema_pb(&schema_pb);
+        schema_pb.set_inverted_index_storage_format(InvertedIndexStorageFormatPB::V2);
+        schema_pb.mutable_index(0)->set_col_unique_id(0, column_unique_id);
+        auto schema = std::make_shared<TabletSchema>();
+        schema->init_from_pb(schema_pb);
+        return schema;
+    };
+    std::vector<std::vector<std::vector<std::tuple<int64_t, int64_t>>>> input_data;
+    generate_input_data(2, 1, 2, input_data);
+    auto can_link = [&](int32_t first_index_column, int32_t second_index_column) {
+        auto tablet = create_tablet(*schema_with_index_on(2), false, 10000, false);
+        EXPECT_TRUE(io::global_local_filesystem()->create_directory(tablet->tablet_path()).ok());
+        CumulativeCompaction compaction(*engine_ref, tablet);
+        compaction._input_rowsets = {create_rowset(schema_with_index_on(first_index_column), tablet,
+                                                   NONOVERLAPPING, input_data[0]),
+                                     create_rowset(schema_with_index_on(second_index_column),
+                                                   tablet, NONOVERLAPPING, input_data[1])};
+        return compaction.handle_ordered_data_compaction();
+    };
+
+    EXPECT_TRUE(can_link(2, 2));
+    EXPECT_FALSE(can_link(1, 2));
+}
 } // namespace doris

@@ -47,7 +47,10 @@ import org.apache.doris.nereids.trees.plans.commands.info.IndexDefinition;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.task.AgentTask;
 import org.apache.doris.task.AgentTaskQueue;
+import org.apache.doris.task.AlterInvertedIndexTask;
+import org.apache.doris.thrift.TAlterInvertedIndexReq;
 import org.apache.doris.thrift.TInvertedIndexFileStorageFormat;
+import org.apache.doris.thrift.TOlapTableIndex;
 import org.apache.doris.thrift.TStatusCode;
 import org.apache.doris.thrift.TTaskType;
 import org.apache.doris.transaction.FakeTransactionIDGenerator;
@@ -355,6 +358,46 @@ public class IndexChangeJobTest {
         Assertions.assertEquals(1, indexChangeJobMap.size());
         Assertions.assertEquals(OlapTableState.NORMAL, olapTable.getState());
         Assertions.assertEquals(olapTable.getIndexes().size(), 0);
+    }
+
+    @Test
+    public void testRenameColumnWhileIndexTasksAreSent() throws UserException {
+        OlapTable olapTable = createDupTableWithInvertedIndex("index1", null);
+        Database db = masterEnv.getInternalCatalog().getDbOrDdlException(CatalogTestUtil.testDbId1);
+        BuildIndexOp buildIndexOp = new BuildIndexOp(new TableNameInfo(masterEnv.getInternalCatalog().getName(),
+                db.getName(), olapTable.getName()), "index1", null, false);
+        buildIndexOp.validate(new ConnectContext());
+        SchemaChangeHandler schemaChangeHandler = Env.getCurrentEnv().getSchemaChangeHandler();
+        schemaChangeHandler.process(Lists.newArrayList(buildIndexOp), db, olapTable);
+        // BUILD INDEX copies the index, but DROP INDEX ... PARTITION gives the job the table's own index.
+        for (IndexChangeJob job : schemaChangeHandler.getIndexChangeJobs().values()) {
+            job.setAlterInvertedIndexInfo(true, olapTable.getIndexes());
+        }
+        schemaChangeHandler.runAfterCatalogReady();
+        List<AgentTask> tasks = AgentTaskQueue.getTask(TTaskType.ALTER_INVERTED_INDEX);
+        Assertions.assertFalse(tasks.isEmpty());
+
+        // RENAME COLUMN renames the column first, and then the column in the indexes.
+        List<String> indexColumns = olapTable.getIndexes().get(0).getColumns();
+        String columnName = indexColumns.get(0);
+        olapTable.getColumn(columnName).setName("renamed");
+        assertTasksUseColumn(tasks, columnName);
+        indexColumns.set(0, "renamed");
+        assertTasksUseColumn(tasks, columnName);
+    }
+
+    private void assertTasksUseColumn(List<AgentTask> tasks, String columnName) {
+        for (AgentTask task : tasks) {
+            TAlterInvertedIndexReq request = ((AlterInvertedIndexTask) task).toThrift();
+            List<TOlapTableIndex> indexes = Lists.newArrayList(request.getIndexesDesc());
+            indexes.addAll(request.getAlterInvertedIndexes());
+            Assertions.assertEquals(2, indexes.size());
+            for (TOlapTableIndex index : indexes) {
+                Assertions.assertEquals(Lists.newArrayList(columnName), index.getColumns());
+                Assertions.assertEquals(1, index.getColumnUniqueIdsSize());
+            }
+            Assertions.assertTrue(request.getColumns().stream().anyMatch(c -> c.getColumnName().equals(columnName)));
+        }
     }
 
     @Test
