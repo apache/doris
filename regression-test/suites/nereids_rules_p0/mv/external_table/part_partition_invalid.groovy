@@ -22,6 +22,8 @@ suite("part_partition_invalid", "p0,external,external_docker") {
         logger.info("diable Hive test. then doesn't test mv rewrite")
         return;
     }
+    // Read freshly analyzed statistics on the FE that publishes them after each catalog refresh.
+    context.reconnectToMasterFe()
     // prepare catalog
     def suite_name = "part_partition_invalid";
     def externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
