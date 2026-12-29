@@ -435,7 +435,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
-    public void mixedSpecsHaveUnknownBoundsAcrossCacheEviction() {
+    public void mixedSpecsKeepManifestBoundsAcrossCacheEviction() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db1"));
@@ -468,8 +468,9 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         String beforeVersion = md.getPartitionViewVersion(before, pinned).orElseThrow();
         ConnectorMvccPartitionView beforeView = md.getMvccPartitionView(before, pinned).orElseThrow();
         Assertions.assertEquals(List.of("ts_month=648", "ts_month=649"), mvccNames(Optional.of(beforeView)));
-        // February does not overlap the day range. Its count independently tests the manifest proof.
-        Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
+        // The month manifest covers both months, so its 11 rows contribute to each bound.
+        // The historical day manifest contributes only to January's enclosing range.
+        Assertions.assertEquals(List.of(111L, 11L),
                 beforeView.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList());
         // A historical snapshot whose manifests all belong to spec 0 still has a proven bound.
         IcebergTableHandle historical = handle().withSnapshot(origin, null, schemaId);

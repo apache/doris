@@ -17,6 +17,8 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.iceberg.IcebergManifestRangeBounds.ManifestBound;
+import org.apache.doris.connector.iceberg.IcebergManifestRangeBounds.TimeRange;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
@@ -32,6 +34,7 @@ import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
@@ -42,6 +45,7 @@ import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -129,13 +133,108 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
-    public void positionDeletesMakePartitionRowsUnknown() {
-        assertDeleteMakesRowsUnknown(false);
+    public void evolvedManifestBoundsSeparateAdjacentRanges() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        appendRangeFile(table, day, "ts_day=2024-01-31", 100);
+        long origin = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        appendRangeFile(table, table.spec(), "ts_month=649", 5000);
+        long pinned = table.currentSnapshot().snapshotId();
+
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils.buildMvccPartitionView(table, pinned).getPartitions();
+        Assertions.assertEquals(List.of("ts_day=19753", "ts_month=649"),
+                parts.stream().map(ConnectorMvccPartition::getName).toList());
+        Assertions.assertEquals(List.of(100L, 5000L),
+                parts.stream().map(ConnectorMvccPartition::getRowCount).toList());
+
+        table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
+        List<ConnectorMvccPartition> after = IcebergPartitionUtils.buildMvccPartitionView(table, pinned).getPartitions();
+        Assertions.assertEquals(List.of("ts_day=19753", "ts_month=649"),
+                after.stream().map(ConnectorMvccPartition::getName).toList());
+        Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, 5000L),
+                after.stream().map(ConnectorMvccPartition::getRowCount).toList());
     }
 
     @Test
-    public void equalityDeletesMakePartitionRowsUnknown() {
-        assertDeleteMakesRowsUnknown(true);
+    public void singleEvolvedSpecUsesManifestCount() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        Assertions.assertEquals(1, table.spec().specId());
+        appendRangeFile(table, table.spec(), "ts_month=649", 5000);
+
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils
+                .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
+        Assertions.assertEquals(List.of(5000L), parts.stream().map(ConnectorMvccPartition::getRowCount).toList());
+    }
+
+    @Test
+    public void manifestIndexMatchesDirectOverlapCounting() {
+        List<ManifestBound> manifests = new ArrayList<>();
+        for (int i = 0; i < 100; i++) {
+            manifests.add(new ManifestBound(testRange(i % 21, i % 21 + i % 8 + 1),
+                    i % 31 == 0 ? ConnectorPartitionInfo.UNKNOWN : i));
+        }
+        manifests.add(new ManifestBound(null, 50));
+        IcebergManifestRangeBounds indexed = IcebergManifestRangeBounds.fromBounds(manifests);
+        for (int lower = -2; lower < 31; lower++) {
+            for (int width = 1; width <= 7; width++) {
+                TimeRange range = testRange(lower, lower + width);
+                long expected = 0;
+                for (ManifestBound bound : manifests) {
+                    if (bound.range() != null && (!bound.range().lower().isBefore(range.upper())
+                            || !range.lower().isBefore(bound.range().upper()))) {
+                        continue;
+                    }
+                    if (bound.rows() == ConnectorPartitionInfo.UNKNOWN) {
+                        expected = ConnectorPartitionInfo.UNKNOWN;
+                        break;
+                    }
+                    expected += bound.rows();
+                }
+                Assertions.assertEquals(expected, indexed.rowCount(range), range.toString());
+            }
+        }
+    }
+
+    @Test
+    public void missingManifestCountAffectsOnlyIntersectingRanges() {
+        IcebergManifestRangeBounds indexed = IcebergManifestRangeBounds.fromBounds(List.of(
+                new ManifestBound(testRange(0, 1), ConnectorPartitionInfo.UNKNOWN),
+                new ManifestBound(testRange(1, 2), 100),
+                new ManifestBound(testRange(2, 5), 500)));
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, indexed.rowCount(testRange(0, 1)));
+        Assertions.assertEquals(100, indexed.rowCount(testRange(1, 2)));
+        Assertions.assertEquals(500, indexed.rowCount(testRange(3, 4)));
+        Assertions.assertEquals(600, indexed.rowCount(testRange(1, 5)));
+        Assertions.assertEquals(0, indexed.rowCount(testRange(5, 6)));
+    }
+
+    @Test
+    public void unlocatedMissingCountAndOverflowReturnUnknown() {
+        TimeRange range = testRange(0, 1);
+        IcebergManifestRangeBounds missing = IcebergManifestRangeBounds.fromBounds(List.of(
+                new ManifestBound(range, 1), new ManifestBound(null, ConnectorPartitionInfo.UNKNOWN)));
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, missing.rowCount(range));
+        IcebergManifestRangeBounds overflow = IcebergManifestRangeBounds.fromBounds(List.of(
+                new ManifestBound(range, Long.MAX_VALUE), new ManifestBound(null, 1)));
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, overflow.rowCount(range));
+    }
+
+    private static TimeRange testRange(int lower, int upper) {
+        LocalDateTime start = LocalDateTime.of(2024, 1, 1, 0, 0);
+        return new TimeRange(start.plusDays(lower), start.plusDays(upper));
+    }
+
+    @Test
+    public void positionDeletesKeepPreDeleteUpperBound() {
+        assertDeleteKeepsPreDeleteBound(false);
+    }
+
+    @Test
+    public void equalityDeletesKeepPreDeleteUpperBound() {
+        assertDeleteKeepsPreDeleteBound(true);
     }
 
     private static DataFile appendRangeFile(Table table, PartitionSpec spec, String partitionPath, long rows) {
@@ -146,7 +245,7 @@ public class IcebergPartitionUtilsTest {
         return file;
     }
 
-    private void assertDeleteMakesRowsUnknown(boolean equality) {
+    private void assertDeleteKeepsPreDeleteBound(boolean equality) {
         PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test-deletes", Collections.emptyMap());
@@ -163,7 +262,7 @@ public class IcebergPartitionUtilsTest {
         List<ConnectorMvccPartition> parts = IcebergPartitionUtils
                 .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
         Assertions.assertEquals(2, parts.size());
-        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, parts.get(0).getRowCount());
+        Assertions.assertEquals(10, parts.get(0).getRowCount());
         Assertions.assertEquals(1, parts.get(1).getRowCount());
     }
 
@@ -993,7 +1092,7 @@ public class IcebergPartitionUtilsTest {
             long lastUpdateTime, long lastSnapshotId) {
         return new IcebergPartitionUtils.RangeBuild(name, lower, upper,
                 Collections.singletonList(lower.toString()), Collections.singletonList(upper.toString()),
-                lastUpdateTime, lastSnapshotId, ConnectorPartitionInfo.UNKNOWN);
+                lastUpdateTime, lastSnapshotId, ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN);
     }
 
     @Test

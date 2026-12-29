@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.iceberg;
 
+import org.apache.doris.connector.iceberg.IcebergManifestRangeBounds.TimeRange;
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
@@ -31,6 +32,7 @@ import com.google.common.base.Preconditions;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.MetadataTableType;
 import org.apache.iceberg.MetadataTableUtils;
 import org.apache.iceberg.PartitionData;
@@ -63,12 +65,12 @@ import java.time.Instant;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
 import java.time.LocalTime;
-import java.time.Month;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeFormatterBuilder;
 import java.time.temporal.ChronoField;
+import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
@@ -796,7 +798,7 @@ final class IcebergPartitionUtils {
         for (IcebergRawPartition raw : loadRawPartitions(id, table, snapshotId, cache)) {
             String value = raw.values.get(0);
             RangeBuild rb = buildRange(raw.name, value, raw.transforms.get(0), sourceType,
-                    raw.lastUpdateTime, raw.lastSnapshotId, raw.rowCount);
+                    raw.lastUpdateTime, raw.lastSnapshotId, raw.rowCount, raw.manifestRowCount);
             RangeBuild previous = allByName.put(rb.name, rb);
             if (value == null || previous != null) {
                 rowCountsHaveKnownRanges = false;
@@ -817,8 +819,11 @@ final class IcebergPartitionUtils {
             // id (always > 0 here — the empty-table case returned above), so no "table snapshot also invalid"
             // throw is reachable for a non-empty table.
             long freshness = latest > 0 ? latest : tableSnapshotId;
-            long rowCount = rowCountsHaveKnownRanges && !mergeMap.containsKey(rb.name)
-                    ? rb.rowCount : ConnectorPartitionInfo.UNKNOWN;
+            long rowCount = ConnectorPartitionInfo.UNKNOWN;
+            if (rowCountsHaveKnownRanges) {
+                // Enclosed partitions leave the outer range unchanged. Its manifest bound already covers them.
+                rowCount = rb.rowCount >= 0 && !mergeMap.containsKey(rb.name) ? rb.rowCount : rb.manifestRowCount;
+            }
             partitions.add(new ConnectorMvccPartition(rb.name, rb.lowerBound, rb.upperBound, freshness, rowCount));
         }
         // Deterministic order (the generic model re-keys by name; sorting only stabilizes tests/diagnostics).
@@ -1021,9 +1026,17 @@ final class IcebergPartitionUtils {
             // Reuse the list that PARTITIONS already read. With an expired origin snapshot, PARTITIONS
             // falls back to spec 0. Legacy v1 paths can synthesize spec 0 even if later writers fill in
             // the file counts. Their manifests have sequence 0, which is retained by newer manifest lists.
-            boolean stableAttribution = scanSnapshot.manifestListLocation() != null
-                    && scanSnapshot.allManifests(partitionsTable.io()).stream().allMatch(
-                            manifest -> manifest.partitionSpecId() == 0 && manifest.sequenceNumber() > 0);
+            boolean hasManifestList = scanSnapshot.manifestListLocation() != null;
+            List<ManifestFile> manifests = hasManifestList
+                    ? scanSnapshot.allManifests(partitionsTable.io()) : Collections.emptyList();
+            boolean stableAttribution = hasManifestList && manifests.stream().allMatch(
+                    manifest -> manifest.partitionSpecId() == 0 && manifest.sequenceNumber() > 0);
+            int formatVersion = IcebergWriterHelper.getFormatVersion(table);
+            // V4 root manifests use additional entry statuses and different accounting.
+            IcebergManifestRangeBounds manifestBounds = hasManifestList && formatVersion >= 2 && formatVersion <= 3
+                    && isValidRelatedTable(table)
+                    ? IcebergManifestRangeBounds.fromManifests(manifests, table.specs())
+                    : IcebergManifestRangeBounds.UNAVAILABLE;
             for (FileScanTask task : scanTasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
                 for (StructLike row : rows) {
@@ -1037,7 +1050,8 @@ final class IcebergPartitionUtils {
                                 + "reporting an empty partition display.", table.name());
                         return Collections.emptyList();
                     }
-                    partitions.add(generateRawPartition(table, row, partitionFieldOrdinals, stableAttribution));
+                    partitions.add(generateRawPartition(table, row, partitionFieldOrdinals, stableAttribution,
+                            manifestBounds));
                 }
             }
         } catch (IOException e) {
@@ -1069,7 +1083,8 @@ final class IcebergPartitionUtils {
     }
 
     private static IcebergRawPartition generateRawPartition(
-            Table table, StructLike row, Map<Integer, Integer> partitionFieldOrdinals, boolean stableAttribution) {
+            Table table, StructLike row, Map<Integer, Integer> partitionFieldOrdinals, boolean stableAttribution,
+            IcebergManifestRangeBounds manifestBounds) {
         // PARTITIONS row layout: 0 partitionData, 1 spec_id, 2 record_count, 3 file_count,
         // 4 total_data_file_size_in_bytes, 5..8 position/equality delete stats, 9 last_updated_at,
         // 10 last_updated_snapshot_id. Counts are retained for snapshot-consistent scan estimates.
@@ -1129,8 +1144,16 @@ final class IcebergPartitionUtils {
         }
         long rowCount = stableAttribution && row.get(6, Integer.class) == 0 && row.get(8, Integer.class) == 0
                 ? Math.max(ConnectorPartitionInfo.UNKNOWN, row.get(2, Long.class)) : ConnectorPartitionInfo.UNKNOWN;
+        long manifestRowCount = ConnectorPartitionInfo.UNKNOWN;
+        // With no source snapshot PARTITIONS can report default spec 0. Only use that range if the
+        // manifest list independently establishes spec 0, even though the manifest counts are valid.
+        if (manifestBounds != IcebergManifestRangeBounds.UNAVAILABLE && partitionValues.get(0) != null
+                && (stableAttribution || lastSnapshotId >= 0)) {
+            manifestRowCount = manifestBounds.rowCount(
+                    timePartitionRange(Long.parseLong(partitionValues.get(0)), transforms.get(0)));
+        }
         return new IcebergRawPartition(sb.toString(), partitionColumnNames, partitionValues, transforms,
-                valueTypes, lastUpdateTime, lastSnapshotId, rowCount);
+                valueTypes, lastUpdateTime, lastSnapshotId, rowCount, manifestRowCount);
     }
 
     /**
@@ -1144,47 +1167,20 @@ final class IcebergPartitionUtils {
     static RangeBuild buildRange(String name, String value, String transform, Type sourceType,
             long lastUpdateTime, long lastSnapshotId) {
         return buildRange(name, value, transform, sourceType, lastUpdateTime, lastSnapshotId,
-                ConnectorPartitionInfo.UNKNOWN);
+                ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN);
     }
 
     private static RangeBuild buildRange(String name, String value, String transform, Type sourceType,
-            long lastUpdateTime, long lastSnapshotId, long rowCount) {
+            long lastUpdateTime, long lastSnapshotId, long rowCount, long manifestRowCount) {
         if (value == null) {
             LocalDateTime nullLower = LocalDateTime.of(0, 1, 1, 0, 0, 0);
             return new RangeBuild(name, nullLower, nullLower.plusDays(1),
                     Collections.singletonList("0000-01-01"), Collections.emptyList(),
-                    lastUpdateTime, lastSnapshotId, rowCount);
+                    lastUpdateTime, lastSnapshotId, rowCount, manifestRowCount);
         }
-        LocalDateTime epoch = Instant.EPOCH.atZone(ZoneId.of("UTC")).toLocalDateTime();
-        long longValue = Long.parseLong(value);
-        LocalDateTime target;
-        LocalDateTime lower;
-        LocalDateTime upper;
-        switch (transform) {
-            case HOUR:
-                target = epoch.plusHours(longValue);
-                lower = LocalDateTime.of(target.getYear(), target.getMonth(), target.getDayOfMonth(),
-                        target.getHour(), 0, 0);
-                upper = lower.plusHours(1);
-                break;
-            case DAY:
-                target = epoch.plusDays(longValue);
-                lower = LocalDateTime.of(target.getYear(), target.getMonth(), target.getDayOfMonth(), 0, 0, 0);
-                upper = lower.plusDays(1);
-                break;
-            case MONTH:
-                target = epoch.plusMonths(longValue);
-                lower = LocalDateTime.of(target.getYear(), target.getMonth(), 1, 0, 0, 0);
-                upper = lower.plusMonths(1);
-                break;
-            case YEAR:
-                target = epoch.plusYears(longValue);
-                lower = LocalDateTime.of(target.getYear(), Month.JANUARY, 1, 0, 0, 0);
-                upper = lower.plusYears(1);
-                break;
-            default:
-                throw new RuntimeException("Unsupported transform " + transform);
-        }
+        TimeRange range = timePartitionRange(Long.parseLong(value), transform);
+        LocalDateTime lower = range.lower();
+        LocalDateTime upper = range.upper();
         // Master renders the bound with the Doris partition-column type (the source column): iceberg DATE ->
         // "yyyy-MM-dd", iceberg TIMESTAMP/TIMESTAMPTZ -> "yyyy-MM-dd HH:mm:ss" (HOUR's source is always a
         // timestamp). Equivalent to master's c.getType().isDate()||isDateV2() formatter switch.
@@ -1192,7 +1188,19 @@ final class IcebergPartitionUtils {
         return new RangeBuild(name, lower, upper,
                 Collections.singletonList(lower.format(formatter) + rangeOffset(sourceType)),
                 Collections.singletonList(upper.format(formatter) + rangeOffset(sourceType)),
-                lastUpdateTime, lastSnapshotId, rowCount);
+                lastUpdateTime, lastSnapshotId, rowCount, manifestRowCount);
+    }
+
+    static TimeRange timePartitionRange(long value, String transform) {
+        ChronoUnit unit = switch (transform) {
+            case HOUR -> ChronoUnit.HOURS;
+            case DAY -> ChronoUnit.DAYS;
+            case MONTH -> ChronoUnit.MONTHS;
+            case YEAR -> ChronoUnit.YEARS;
+            default -> throw new IllegalArgumentException("Unsupported transform " + transform);
+        };
+        LocalDateTime lower = LocalDateTime.ofEpochSecond(0, 0, ZoneOffset.UTC).plus(value, unit);
+        return new TimeRange(lower, lower.plus(1, unit));
     }
 
     private static String rangeOffset(Type type) {
@@ -1284,6 +1292,7 @@ final class IcebergPartitionUtils {
         private final long lastUpdateTime;
         private final long lastSnapshotId;
         private final long rowCount;
+        private final long manifestRowCount;
 
         IcebergRawPartition(String name, List<String> columnNames, List<String> values, List<String> transforms,
                 long lastUpdateTime, long lastSnapshotId) {
@@ -1293,11 +1302,12 @@ final class IcebergPartitionUtils {
         IcebergRawPartition(String name, List<String> columnNames, List<String> values, List<String> transforms,
                 List<ConnectorType> types, long lastUpdateTime, long lastSnapshotId) {
             this(name, columnNames, values, transforms, types, lastUpdateTime, lastSnapshotId,
-                    ConnectorPartitionInfo.UNKNOWN);
+                    ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN);
         }
 
         IcebergRawPartition(String name, List<String> columnNames, List<String> values, List<String> transforms,
-                List<ConnectorType> types, long lastUpdateTime, long lastSnapshotId, long rowCount) {
+                List<ConnectorType> types, long lastUpdateTime, long lastSnapshotId, long rowCount,
+                long manifestRowCount) {
             this.types = types;
             this.name = name;
             this.columnNames = columnNames;
@@ -1306,6 +1316,7 @@ final class IcebergPartitionUtils {
             this.lastUpdateTime = lastUpdateTime;
             this.lastSnapshotId = lastSnapshotId;
             this.rowCount = rowCount;
+            this.manifestRowCount = manifestRowCount;
         }
 
         String nameForWeight() {
@@ -1335,9 +1346,11 @@ final class IcebergPartitionUtils {
         private final long lastUpdateTime;
         private final long lastSnapshotId;
         private final long rowCount;
+        private final long manifestRowCount;
 
         RangeBuild(String name, LocalDateTime lower, LocalDateTime upper, List<String> lowerBound,
-                List<String> upperBound, long lastUpdateTime, long lastSnapshotId, long rowCount) {
+                List<String> upperBound, long lastUpdateTime, long lastSnapshotId, long rowCount,
+                long manifestRowCount) {
             this.name = name;
             this.lower = lower;
             this.upper = upper;
@@ -1346,6 +1359,7 @@ final class IcebergPartitionUtils {
             this.lastUpdateTime = lastUpdateTime;
             this.lastSnapshotId = lastSnapshotId;
             this.rowCount = rowCount;
+            this.manifestRowCount = manifestRowCount;
         }
 
         List<String> getLowerBound() {
