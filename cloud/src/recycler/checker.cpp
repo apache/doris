@@ -3728,6 +3728,51 @@ int InstanceChecker::do_packed_file_check() {
         }
     }
 
+    {
+        std::string start_key = meta_rowset_tmp_key({instance_id_, 0, 0});
+        std::string end_key = meta_rowset_tmp_key({instance_id_, INT64_MAX, 0});
+
+        std::unique_ptr<RangeGetIterator> it;
+        while (it == nullptr /* may be not init */ || (it->more() && !stopped())) {
+            if (stopped()) {
+                return -1;
+            }
+
+            std::unique_ptr<Transaction> txn;
+            TxnErrorCode err = txn_kv_->create_txn(&txn);
+            if (err != TxnErrorCode::TXN_OK) {
+                LOG(WARNING) << "failed to create txn for packed file check";
+                return -1;
+            }
+
+            err = txn->get(start_key, end_key, &it);
+            if (err != TxnErrorCode::TXN_OK) {
+                LOG(WARNING) << "failed to scan rowset metas, err=" << err;
+                check_ret = -1;
+                break;
+            }
+
+            while (it->has_next() && !stopped()) {
+                auto [k, v] = it->next();
+                if (!it->has_next()) {
+                    start_key = k;
+                }
+
+                doris::RowsetMetaCloudPB rs_meta;
+                if (!rs_meta.ParseFromArray(v.data(), v.size())) {
+                    LOG(WARNING) << "malformed rowset meta, key=" << hex(k);
+                    check_ret = -1;
+                    continue;
+                }
+
+                num_scanned_rowsets++;
+
+                collect_packed_refs(rs_meta);
+            }
+            start_key.push_back('\x00'); // Update to next smallest key for iteration
+        }
+    }
+
     // Step 2: Scan all packed file metadata and verify
     // Also collect all packed file paths from metadata for Step 3
     // Map: resource_id -> set of packed_file_paths
