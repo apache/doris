@@ -267,7 +267,7 @@ TEST_F(SingleValueDataStringTest, ArenaOwnsWinnersAndReusesCapacity) {
 TEST_F(SingleValueDataStringTest, AnyValueOnlyAllocatesForFirstNonNullString) {
     auto type = std::make_shared<DataTypeString>();
     AggregateFunctionAttr attr;
-    attr.use_arena_for_single_value_string = true;
+    attr.can_allocate_state_in_arena = true;
     auto function = AggregateFunctionSimpleFactory::instance().get(
             "any_value", {type}, type, false, BeExecVersionManager::get_newest_version(), attr);
     ASSERT_NE(function, nullptr);
@@ -300,6 +300,39 @@ TEST_F(SingleValueDataStringTest, AnyValueOnlyAllocatesForFirstNonNullString) {
     function->insert_result_into(empty.data(), *result);
     EXPECT_EQ(result->get_data_at(0).to_string(), winner);
     EXPECT_EQ(result->get_data_at(1).size, 0);
+}
+
+TEST(StringMinMaxFactoryTest, NestedFunctionsDoNotInheritTheOuterArenaLifetime) {
+    auto& factory = AggregateFunctionSimpleFactory::instance();
+    const auto version = BeExecVersionManager::get_newest_version();
+    const auto type = std::make_shared<DataTypeString>();
+    const AggregateFunctionAttr attr {.can_allocate_state_in_arena = true, .column_names = {}};
+    const std::string value(96, 'x');
+    auto check = [&](const AggregateFunctionPtr& fn, bool uses_arena) {
+        ASSERT_NE(fn, nullptr);
+        Arena arena;
+        AggregateFunctionGuard state(fn.get());
+        {
+            auto input = ColumnString::create();
+            input->insert_data(value.data(), value.size());
+            const IColumn* columns[] = {input.get()};
+            fn->add(state.data(), columns, 0, arena);
+        }
+        ASSERT_EQ(arena.used_size() != 0, uses_arena);
+        if (!uses_arena) {
+            arena.clear(true);
+        }
+        auto result = ColumnString::create();
+        fn->insert_result_into(state.data(), *result);
+        ASSERT_EQ(result->size(), 1);
+        EXPECT_EQ(result->get_data_at(0).to_string(), value);
+    };
+    for (const auto* name : {"min", "max", "any", "any_value"}) {
+        SCOPED_TRACE(name);
+        check(factory.get(name, {type}, type, false, version), false);
+        check(factory.get(name, {type}, type, false, version, attr), true);
+        check(factory.get_nested(name, {type}, type, false, version, attr), false);
+    }
 }
 
 TEST_F(SingleValueDataStringTest, SizeStaticAssert) {

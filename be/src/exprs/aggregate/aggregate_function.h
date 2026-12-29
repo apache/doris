@@ -54,8 +54,12 @@ class AIExecutionStatistics;
 struct AggregateFunctionAttr {
     bool is_window_function {false};
     bool is_foreach {false};
-    // Only opt in when the aggregate arena owns the bytes for the full state lifetime.
-    bool use_arena_for_single_value_string {false};
+    // The caller guarantees that buffers allocated from the execution arena remain
+    // valid for the lifetime of the aggregate state. For example, a grouped MIN can
+    // keep a long string across input blocks. Receiving Arena& alone is insufficient:
+    // DISTINCT can pass a temporary arena when computing a nested result.
+    // A reset can still occur and does not reclaim individual arena allocations.
+    bool can_allocate_state_in_arena {false};
     bool new_version_percentile {false};
     std::vector<std::string> column_names;
     // Negotiated execution version propagated to nested aggregate function creators.
