@@ -28,6 +28,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.predicate.Equal;
@@ -69,6 +70,26 @@ public class PaimonPredicateConverterTest {
                 new ConnectorColumnRef(colName, ANY),
                 new ConnectorLiteral(ANY, literalValue));
         return converter.convert(cmp);
+    }
+
+    @Test
+    public void decimalPredicatesRequireExactColumnScale() {
+        RowType type = RowType.builder().field("d", DataTypes.DECIMAL(5, 2)).build();
+        for (String literal : Arrays.asList("12.3", "12.300")) {
+            LeafPredicate eq = (LeafPredicate) single(convertEq(type, "d", new BigDecimal(literal)));
+            Decimal value = (Decimal) eq.literals().get(0);
+            Assertions.assertEquals(5, value.precision());
+            Assertions.assertEquals(2, value.scale());
+            Assertions.assertEquals(1230L, value.toUnscaledLong());
+        }
+        Assertions.assertTrue(convertEq(type, "d", new BigDecimal("1000")).isEmpty());
+        ConnectorColumnRef column = new ConnectorColumnRef("d", ConnectorType.of("DECIMALV3", 5, 2));
+        ConnectorLiteral inexact = ConnectorLiteral.ofDecimal(new BigDecimal("12.345"), 5, 3);
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(type);
+        Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                ConnectorComparison.Operator.LT, column, inexact)).isEmpty());
+        Assertions.assertTrue(converter.convert(new ConnectorIn(column, Arrays.asList(
+                ConnectorLiteral.ofDecimal(new BigDecimal("12.3"), 3, 1), inexact), false)).isEmpty());
     }
 
     @Test
@@ -137,6 +158,50 @@ public class PaimonPredicateConverterTest {
         for (double nonzero : new double[] {-Double.MIN_VALUE, Double.MIN_VALUE, -1, 1}) {
             Assertions.assertEquals(1, convertEq(type, "d", nonzero).size());
         }
+    }
+
+    @Test
+    public void signedZeroEqualityRemainsResidualWithoutLosingSafeConjuncts() {
+        RowType rowType = RowType.builder().field("d", DataTypes.DOUBLE()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DOUBLE"));
+        ConnectorComparison nonzero = new ConnectorComparison(
+                ConnectorComparison.Operator.EQ, d, ConnectorLiteral.ofDouble(1.0));
+        for (double value : new double[] {0.0, -0.0}) {
+            ConnectorLiteral zero = ConnectorLiteral.ofDouble(value);
+            ConnectorComparison eq = new ConnectorComparison(ConnectorComparison.Operator.EQ, d, zero);
+            Assertions.assertTrue(converter.convert(eq).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.EQ_FOR_NULL, d, zero)).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorIn(
+                    d, Arrays.asList(ConnectorLiteral.ofDouble(1.0), zero), false)).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorOr(Arrays.asList(nonzero, eq))).isEmpty());
+            Predicate safe = single(converter.convert(new ConnectorAnd(Arrays.asList(nonzero, eq))));
+            Assertions.assertTrue(safe.test(GenericRow.of(1.0)));
+            Assertions.assertFalse(safe.test(GenericRow.of(0.0)));
+        }
+    }
+
+    @Test
+    public void signedZeroInclusiveBoundsRemainResidual() {
+        RowType rowType = RowType.builder().field("d", DataTypes.DOUBLE()).build();
+        PaimonPredicateConverter converter = new PaimonPredicateConverter(rowType);
+        ConnectorColumnRef d = new ConnectorColumnRef("d", ConnectorType.of("DOUBLE"));
+        for (double value : new double[] {0.0, -0.0}) {
+            ConnectorLiteral zero = ConnectorLiteral.ofDouble(value);
+            Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.GE, d, zero)).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.LE, d, zero)).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.GT, d, zero)).isEmpty());
+            Assertions.assertTrue(converter.convert(new ConnectorComparison(
+                    ConnectorComparison.Operator.LT, d, zero)).isEmpty());
+        }
+        Assertions.assertEquals(1, converter.convert(new ConnectorComparison(
+                ConnectorComparison.Operator.GE, d, ConnectorLiteral.ofDouble(-1.0))).size());
+        Assertions.assertEquals(1, converter.convert(new ConnectorComparison(
+                ConnectorComparison.Operator.LE, d, ConnectorLiteral.ofDouble(1.0))).size());
     }
 
     @Test

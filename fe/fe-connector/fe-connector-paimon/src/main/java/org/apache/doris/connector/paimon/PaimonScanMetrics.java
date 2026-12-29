@@ -60,6 +60,11 @@ public final class PaimonScanMetrics {
      */
     public static Optional<ConnectorScanProfile> harvest(PaimonMetricRegistry registry, String paimonTableName,
             String scanLabel) {
+        return harvest(registry, paimonTableName, scanLabel, null);
+    }
+
+    static Optional<ConnectorScanProfile> harvest(PaimonMetricRegistry registry, String paimonTableName,
+            String scanLabel, PaimonFileIndexPruner pruner) {
         if (registry == null || paimonTableName == null) {
             return Optional.empty();
         }
@@ -97,6 +102,9 @@ public final class PaimonScanMetrics {
                 "last_scan_resulted_table_files");
         appendCounter(rendered, metrics, ScanMetrics.MANIFEST_HIT_CACHE, "manifest_hit_cache");
         appendCounter(rendered, metrics, ScanMetrics.MANIFEST_MISSED_CACHE, "manifest_missed_cache");
+        if (pruner != null) {
+            pruner.appendMetrics(rendered);
+        }
         if (rendered.isEmpty()) {
             return Optional.empty();
         }
