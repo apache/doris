@@ -63,6 +63,9 @@
 #include "common/tls_protocol_config.h"
 #include "common/utils.h"
 #include "core/data_type/primitive_type.h"
+#ifdef BE_TEST
+#include "cpp/sync_point.h"
+#endif
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/runtime_filter/runtime_filter_consumer.h"
 #include "exec/runtime_filter/runtime_filter_mgr.h"
@@ -892,6 +895,9 @@ void FragmentMgr::_collect_invalid_queries(
                                  -> Status {
         for (const auto& it : map) {
             if (auto q_ctx = it.second.lock()) {
+#ifdef BE_TEST
+                TEST_SYNC_POINT("FragmentMgr::_collect_invalid_queries::context_locked");
+#endif
                 // Keep the context alive until apply() releases the shard lock. Its destructor
                 // can re-enter the map through remove_query_context().
                 q_contexts.push_back(q_ctx);
@@ -971,6 +977,9 @@ void FragmentMgr::_collect_invalid_queries(
             // Coordinator of this query has already dead or query context has been released.
             queries_lost_coordinator.push_back(it.first);
         }
+#ifdef BE_TEST
+        TEST_SYNC_POINT("FragmentMgr::_collect_invalid_queries::before_unlock");
+#endif
         return Status::OK();
     });
 }

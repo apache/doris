@@ -18,7 +18,10 @@
 #include <gen_cpp/PaloInternalService_types.h>
 #include <gtest/gtest.h>
 
+#include <memory>
+
 #include "common/config.h"
+#include "cpp/sync_point.h"
 #include "exec/pipeline/pipeline_fragment_context.h"
 #include "exec/pipeline/thrift_builder.h"
 #include "runtime/descriptor_helper.h"
@@ -34,6 +37,7 @@
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
+#include "util/thread.h"
 
 namespace doris {
 
@@ -225,6 +229,70 @@ TEST_F(FragmentMgrCrossClusterCancelTest, CancelWorkerInvalidQueryDetectionSkips
 
     fragment_mgr->_collect_invalid_queries(queries_lost_coordinator, queries_pipeline_task_leak,
                                            running_queries_on_all_fes, running_fes, ts);
+    EXPECT_TRUE(queries_lost_coordinator.empty());
+    EXPECT_TRUE(queries_pipeline_task_leak.empty());
+}
+
+TEST_F(FragmentMgrCrossClusterCancelTest, ExternalQueryContextLivesUntilMapUnlock) {
+    auto* fragment_mgr = _exec_env.fragment_mgr();
+    // Drive the scan directly, without the background worker acquiring another reference.
+    fragment_mgr->_stop_background_threads_latch.count_down();
+    ASSERT_TRUE(
+            ThreadJoiner(fragment_mgr->_cancel_thread.get()).give_up_after_ms(5000).join().ok());
+
+    TUniqueId query_id;
+    query_id.__set_hi(5);
+    query_id.__set_lo(6);
+    TNetworkAddress coord;
+    coord.hostname = "external-fe";
+    coord.port = 9030;
+
+    auto query_ctx =
+            QueryContext::create(query_id, &_exec_env, _make_min_query_options(456), coord,
+                                 /*is_nereids*/ false, coord, QuerySource::EXTERNAL_FRONTEND);
+    std::weak_ptr<QueryContext> weak_query_ctx = query_ctx;
+    fragment_mgr->_query_ctx_map.insert(query_id, query_ctx);
+
+    auto* sync_point = SyncPoint::get_instance();
+    const bool processing_was_enabled = sync_point->get_enable();
+    sync_point->enable_processing();
+    Defer restore_sync_points {[&] {
+        if (!processing_was_enabled) {
+            sync_point->disable_processing();
+        }
+    }};
+    int acquired_contexts = 0;
+    int checked_locked_scans = 0;
+    SyncPoint::CallbackGuard acquired_guard;
+    SyncPoint::CallbackGuard unlock_guard;
+    sync_point->set_call_back(
+            "FragmentMgr::_collect_invalid_queries::context_locked",
+            [&](auto&&) {
+                ++acquired_contexts;
+                // Leave the scan as the only owner, without relying on a thread scheduling race.
+                query_ctx.reset();
+                EXPECT_EQ(weak_query_ctx.use_count(), 1);
+            },
+            &acquired_guard);
+    sync_point->set_call_back(
+            "FragmentMgr::_collect_invalid_queries::before_unlock",
+            [&](auto&&) {
+                if (acquired_contexts != 0) {
+                    ++checked_locked_scans;
+                    // BE_TEST omits the destructor's map erase, so check the lifetime directly.
+                    EXPECT_FALSE(weak_query_ctx.expired());
+                }
+            },
+            &unlock_guard);
+
+    std::vector<TUniqueId> queries_lost_coordinator;
+    std::vector<TUniqueId> queries_pipeline_task_leak;
+    fragment_mgr->_collect_invalid_queries(queries_lost_coordinator, queries_pipeline_task_leak, {},
+                                           {}, timespec {});
+
+    EXPECT_EQ(acquired_contexts, 1);
+    EXPECT_GT(checked_locked_scans, 0);
+    EXPECT_TRUE(weak_query_ctx.expired());
     EXPECT_TRUE(queries_lost_coordinator.empty());
     EXPECT_TRUE(queries_pipeline_task_leak.empty());
 }
