@@ -34,13 +34,17 @@ namespace doris {
 namespace segment_v2 {
 
 class VariantShredder;
+class VariantStatsCaculator;
 enum class VariantShredderPhysicalLayout : uint8_t;
 struct VariantShredderOptions;
 
 namespace variant_writer_helpers {
 
 // Compaction plans a superset of the paths that survive in each output segment.
-bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColumn& column);
+void prune_empty_subcolumns(const RowsetWriterContext* ctx, const TabletSchema& schema,
+                            const VariantStatsCaculator& stats,
+                            std::vector<std::unique_ptr<ColumnWriter>>& writers,
+                            SegmentFooterPB& footer);
 
 bool has_extracted_variant_columns(const TabletSchema& tablet_schema, int parent_column_unique_id);
 

@@ -39,25 +39,70 @@
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/segment/encoding_info.h"
 #include "storage/segment/variant/v2/variant_shredder.h"
+#include "storage/segment/variant/variant_compaction_paths.h"
+#include "storage/segment/variant_stats_calculator.h"
 #include "storage/types.h"
 
 namespace doris::segment_v2::variant_writer_helpers {
 
-bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColumn& column) {
-    if (!column.is_extracted_column() || !column.is_nullable() || column.is_nested_subcolumn() ||
-        ctx == nullptr || !ctx->variant_compaction_paths) {
+static bool can_prune_empty_subcolumn(const RowsetWriterContext& ctx, const TabletSchema& schema,
+                                      const ColumnWriter& writer, bool has_value) {
+    const auto& column = *writer.get_column();
+    if (!column.is_extracted_column() || !column.is_nullable() || column.is_nested_subcolumn()) {
+        return false;
+    }
+    if (column.is_variant_type()) {
+        // The outer NULL map cannot see encoded NULLs inside a VARIANT value.
+        const auto* variant = dynamic_cast<const VariantSubcolumnWriter*>(&writer);
+        if (!variant || variant->has_non_null_values()) {
+            return false;
+        }
+    } else if (has_value || (!is_scalar_type(column.type()) &&
+                             column.type() != FieldType::OLAP_FIELD_TYPE_ARRAY)) {
         return false;
     }
     // An empty p.x may be the only evidence of children of p when a later
     // compaction caps sparse statistics. Only prune direct children of the root.
     if (column.path_info_ptr()->get_parts().size() != 2 ||
-        !ctx->variant_compaction_paths->contains(column.parent_unique_id())) {
+        !ctx.variant_compaction_paths->contains(column.parent_unique_id())) {
         return false;
     }
-    const auto& parent = ctx->tablet_schema->column_by_uid(column.parent_unique_id());
+    const auto& parent = ctx.tablet_schema->column_by_uid(column.parent_unique_id());
     return parent.variant_serialize_type() == VariantSerializeTypePB::VARIANT_SERIALIZE_V2 &&
            !parent.variant_enable_doc_mode() && !parent.variant_enable_nested_group() &&
-           ctx->tablet_schema->inverted_indexs(parent.unique_id()).empty();
+           ctx.tablet_schema->inverted_indexs(parent.unique_id()).empty() &&
+           schema.inverted_indexs(column).empty() &&
+           variant_subcolumn_indexes(ctx.variant_compaction_paths.get(), column).empty();
+}
+
+void prune_empty_subcolumns(const RowsetWriterContext* ctx, const TabletSchema& schema,
+                            const VariantStatsCaculator& stats,
+                            std::vector<std::unique_ptr<ColumnWriter>>& writers,
+                            SegmentFooterPB& footer) {
+    if (!ctx || !ctx->variant_compaction_paths) {
+        return;
+    }
+    // Before finish(), this group's writers own the last N footer entries in order.
+    auto* columns = footer.mutable_columns();
+    const int first = columns->size() - cast_set<int>(writers.size());
+    int kept = first;
+    for (size_t i = 0; i < writers.size(); ++i) {
+        const int index = first + cast_set<int>(i);
+        auto& writer = writers[i];
+        DCHECK_EQ(writer->get_column_meta(), columns->Mutable(index));
+        if (can_prune_empty_subcolumn(*ctx, schema, *writer, stats.has_non_null_values(i))) {
+            writer.reset();
+            continue;
+        }
+        if (index != kept) {
+            columns->SwapElements(kept, index);
+        }
+        ++kept;
+    }
+    if (kept != columns->size()) {
+        columns->DeleteSubrange(kept, columns->size() - kept);
+        std::erase(writers, nullptr);
+    }
 }
 
 bool has_extracted_variant_columns(const TabletSchema& tablet_schema, int parent_column_unique_id) {
