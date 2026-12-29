@@ -60,6 +60,11 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
             id INT, name STRING NOT NULL DEFAULT 'unknown'
         ) USING paimon;
 
+        DROP TABLE IF EXISTS paimon.${dbName}.t_append_int_default;
+        CREATE TABLE paimon.${dbName}.t_append_int_default (
+            id INT, score INT NOT NULL DEFAULT 42
+        ) USING paimon;
+
         DROP TABLE IF EXISTS paimon.${dbName}.t_append_required;
         CREATE TABLE paimon.${dbName}.t_append_required (
             id INT, name STRING NOT NULL
@@ -167,21 +172,31 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
         order_qt_ao_default_value """SELECT id, name FROM t_append_default ORDER BY id"""
         assertTableEquals("t_append_default", "ORDER BY id")
 
-        // Both writers reject an explicit NULL before applying a NOT NULL column's default.
-        // The Rust backend exposes the InvalidInput code because SDK messages can contain storage options.
+        // Non-empty string defaults force JNI even with Rust enabled. An integer default
+        // lets both writers exercise the same NOT NULL check before default substitution.
         def originalWriter = sql("SELECT @@enable_paimon_rust_writer")[0][0]
         def snapshots = sql("SELECT COUNT(*) FROM t_append_default\$snapshots")
         try {
+            sql "SET enable_paimon_rust_writer=true"
+            sql "INSERT INTO t_append_int_default (id) VALUES (1)"
+            def intSnapshots = sql("SELECT COUNT(*) FROM t_append_int_default\$snapshots")
             [false, true].each { rust ->
                 sql "SET enable_paimon_rust_writer=${rust}"
-                def expectedError = rust ? "Paimon Rust write failed, SDK error code=4" :
-                        "Cannot write null to non-null column(name)"
                 test {
                     sql """INSERT INTO t_append_default (name, id) VALUES (NULL, 2)"""
-                    exception expectedError
+                    exception "RuntimeException: Cannot write null to non-null column(name)"
                 }
                 assertEquals(snapshots, sql("SELECT COUNT(*) FROM t_append_default\$snapshots"))
+
+                // Both backends name the column, so the prefix must distinguish their errors.
+                def prefix = rust ? "Paimon Rust write failed, SDK error code=4. " : "RuntimeException: "
+                test {
+                    sql """INSERT INTO t_append_int_default (score, id) VALUES (NULL, 2)"""
+                    exception "${prefix}Cannot write null to non-null column(score)"
+                }
+                assertEquals(intSnapshots, sql("SELECT COUNT(*) FROM t_append_int_default\$snapshots"))
             }
+            assertEquals([[1, 42]], sql("SELECT id, score FROM t_append_int_default ORDER BY id"))
         } finally {
             sql "SET enable_paimon_rust_writer=${originalWriter}"
         }
