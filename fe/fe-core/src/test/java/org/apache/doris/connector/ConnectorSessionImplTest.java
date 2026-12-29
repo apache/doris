@@ -389,6 +389,21 @@ public class ConnectorSessionImplTest {
     }
 
     @Test
+    public void crossStatementScopeDoesNotInheritRewriteTransaction() {
+        ConnectContext ctx = new ConnectContext();
+        StatementContext statement = new StatementContext();
+        ctx.setStatementContext(statement);
+        ConnectorTransaction rewrite = new StubConnectorTransaction(1L);
+        statement.setRewriteSharedTransaction(rewrite);
+
+        ConnectorSession worker = ConnectorSessionBuilder.from(ctx).build();
+        ConnectorSession loader = ConnectorSessionBuilder.from(ctx)
+                .withStatementScope(new ConnectorStatementScopeImpl()).build();
+        Assertions.assertSame(rewrite, worker.getCurrentTransaction().orElseThrow());
+        Assertions.assertTrue(loader.getCurrentTransaction().isEmpty());
+    }
+
+    @Test
     public void explicitNoneStatementScopeWinsOverLiveContext() {
         // Callers that deliberately request NONE must not accidentally inherit a live statement scope. Current
         // cross-statement metadata loaders use their own operation-local scope, but NONE remains part of the SPI

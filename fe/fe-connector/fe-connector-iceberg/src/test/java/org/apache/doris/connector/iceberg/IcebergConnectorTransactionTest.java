@@ -1826,11 +1826,13 @@ public class IcebergConnectorTransactionTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"before_commit,4,false", "staging,4,false", "cas,4,false",
-            "before_commit,3,false", "staging,3,false", "cas,3,false",
-            "before_commit,3,true", "staging,3,true", "cas,3,true"})
-    void distributedRewriteFencesFormatOrEncryptionChangesThroughCommitReplay(
-            String phase, int targetVersion, boolean encryptionChange) throws Exception {
+    @CsvSource({"before_commit,4,format", "staging,4,format", "cas,4,format",
+            "before_commit,3,format", "staging,3,format", "cas,3,format",
+            "before_commit,3,encryption", "staging,3,encryption", "cas,3,encryption", "cas,3,schema"})
+    void distributedRewriteFencesMetadataChangesThroughCommitReplay(
+            String phase, int targetVersion, String changeType) throws Exception {
+        boolean schemaChange = "schema".equals(changeType);
+        boolean encryptionChange = "encryption".equals(changeType);
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "format%race");
         Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
@@ -1843,6 +1845,10 @@ public class IcebergConnectorTransactionTest {
         AtomicBoolean changed = new AtomicBoolean();
         Runnable change = () -> {
             Assertions.assertFalse(changed.getAndSet(true));
+            if (schemaChange) {
+                concurrent.updateSchema().addColumn("added", Types.IntegerType.get()).commit();
+                return;
+            }
             org.apache.iceberg.UpdateProperties update = concurrent.updateProperties()
                     .set("test.concurrent-commit", "true");
             if (encryptionChange) {
@@ -1875,17 +1881,18 @@ public class IcebergConnectorTransactionTest {
                     }), table.name());
         }
         IcebergConnectorTransaction txn = rewriteTxn(writeTable);
-        // Exercise format fencing independently of a write schema context.
-        txn.beginWrite(SESSION, "db1", id.name(), rewriteCtx());
+        // Format and encryption guards must also work without a pinned schema.
+        txn.beginWrite(SESSION, "db1", id.name(),
+                schemaChange ? pinnedCtx(WriteOperation.REWRITE, table) : rewriteCtx());
         txn.addCommitData(commitBytes(dataFileItem(replacement, 5L, 100L)));
         txn.registerRewriteSourceFiles(Collections.singleton(original));
         if ("before_commit".equals(phase)) {
             change.run();
         }
-        if (targetVersion == 4 || encryptionChange) {
+        if (targetVersion == 4 || encryptionChange || schemaChange) {
             DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
-            Assertions.assertTrue(failure.getMessage().contains(encryptionChange ? "WRITE_UNAVAILABLE" : "format"),
-                    failure.getMessage());
+            String reason = schemaChange ? "schema changed" : encryptionChange ? "WRITE_UNAVAILABLE" : "format";
+            Assertions.assertTrue(failure.getMessage().contains(reason), failure.getMessage());
             Assertions.assertEquals(snapshot, reloadCurrentSnapshot(catalog, id).snapshotId());
             Assertions.assertEquals(Collections.singleton(original), currentDataFiles(catalog.loadTable(id)).stream()
                     .map(DataFile::location).collect(java.util.stream.Collectors.toSet()));
@@ -1907,7 +1914,11 @@ public class IcebergConnectorTransactionTest {
         }
         Assertions.assertTrue(changed.get());
         Assertions.assertEquals(targetVersion, IcebergWriterHelper.getFormatVersion(catalog.loadTable(id)));
-        Assertions.assertEquals("true", catalog.loadTable(id).properties().get("test.concurrent-commit"));
+        if (schemaChange) {
+            Assertions.assertNotNull(catalog.loadTable(id).schema().findField("added"));
+        } else {
+            Assertions.assertEquals("true", catalog.loadTable(id).properties().get("test.concurrent-commit"));
+        }
     }
 
     @ParameterizedTest
@@ -3069,6 +3080,25 @@ public class IcebergConnectorTransactionTest {
         table.refresh();
         Assertions.assertEquals(Collections.singletonList(path), currentDataFiles(table).stream()
                 .map(DataFile::location).collect(java.util.stream.Collectors.toList()));
+    }
+
+    @Test
+    public void rewriteCommitsThePinnedFileFormat() {
+        Table table = freshCatalog().createTable(TableIdentifier.of("db1", "t1"), SCHEMA,
+                PartitionSpec.unpartitioned(), props("write.format.default", "parquet"));
+        String original = "s3://b/db1/t1/old.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), original, 5L)).commit();
+        IcebergConnectorTransaction txn = rewriteTxn(table);
+        IcebergWriteContext write = pinnedCtx(WriteOperation.REWRITE, table);
+        table.updateProperties().set(TableProperties.DEFAULT_FILE_FORMAT, "orc").commit();
+
+        txn.beginWrite(SESSION, "db1", "t1", write);
+        txn.registerRewriteSourceFiles(Collections.singleton(original));
+        txn.addCommitData(commitBytes(dataFileItem("s3://b/db1/t1/new.parquet", 5L, 1024L)));
+        txn.commit();
+        table.refresh();
+        DataFile added = table.currentSnapshot().addedDataFiles(table.io()).iterator().next();
+        Assertions.assertEquals(FileFormat.PARQUET, added.format());
     }
 
     @Test

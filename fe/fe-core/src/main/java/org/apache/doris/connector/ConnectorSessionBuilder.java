@@ -190,9 +190,10 @@ public final class ConnectorSessionBuilder {
         ConnectorSession session = new ConnectorSessionImpl(queryId, user, timeZone, locale,
                 catalogId, catalogName, catalogProperties, sessionProperties, sid, cred,
                 scope, captureBeExecVersion());
-        // A rewrite worker needs the driver's read table before binding its scan and sink.
+        // Only the worker's own scope inherits the rewrite. Explicit scopes load cross-statement metadata.
         ConnectContext ctx = connectContext != null ? connectContext : ConnectContext.get();
-        if (scope != ConnectorStatementScope.NONE && ctx != null && ctx.getStatementContext() != null) {
+        if (statementScope == null && scope != ConnectorStatementScope.NONE
+                && ctx != null && ctx.getStatementContext() != null) {
             session.setCurrentTransaction(ctx.getStatementContext().getRewriteSharedTransaction());
         }
         return session;

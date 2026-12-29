@@ -449,7 +449,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      */
     private static final class ValidatingTableOperations implements TableOperations {
         private final TableOperations delegate;
-        // Distributed rewrite has no schema context; its admitted format must still survive every retry.
+        // The admitted format must survive every retry, even for writes without a schema context.
         private final int admittedFormat;
         private final IcebergWriteSchemaContext writeSchemaContext;
         private final boolean requireCurrentPartitionSpec;
@@ -518,8 +518,12 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                                 currentMetadata, delegate.io(), delegate.locationProvider()),
                         tableName);
                 if (writeSchemaContext != null) {
-                    writeSchemaContext.validateCurrentSchema(
-                            currentTable, requireCurrentPartitionSpec);
+                    try {
+                        writeSchemaContext.validateCurrentSchema(currentTable, requireCurrentPartitionSpec);
+                    } catch (DorisConnectorException e) {
+                        // The catalog commit has not run. Iceberg can safely discard its staged manifests.
+                        throw new ValidationException(e, "%s", e.getMessage());
+                    }
                 }
                 if (boundWriteMetadataIdentity != null
                         && !boundWriteMetadataIdentity.equals(
@@ -907,7 +911,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 updateManifestAfterMerge();
                 break;
             case REWRITE:
-                commitRewriteTxn();
+                commitRewriteTxn(buildDataWriteResults());
                 break;
             default:
                 throw new DorisConnectorException("Unsupported iceberg write operation: " + writeOperation);
@@ -921,9 +925,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         WriteResult writeResult = writeSchemaContext == null
                 ? IcebergWriterHelper.convertToWriterResult(transaction.table(), fileSortOrder, commitDataList, zone)
                 : IcebergWriterHelper.convertToWriterResult(writeSchemaContext, fileSortOrder, commitDataList, zone);
-        List<WriteResult> results = new ArrayList<>(1);
-        results.add(writeResult);
-        return results;
+        return Collections.singletonList(writeResult);
     }
 
     /**
@@ -940,8 +942,12 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      * manifest-scan parallelism is dropped, matching the connector's append path ({@link #commitAppendTxn}
      * also drops it) — a perf-only divergence registered in the deviations log (DV-T06r-scanpool).</p>
      */
-    private void commitRewriteTxn() {
-        convertCommitDataToFilesToAdd();
+    private void commitRewriteTxn(List<WriteResult> pendingResults) {
+        synchronized (filesToAdd) {
+            for (WriteResult result : pendingResults) {
+                Collections.addAll(filesToAdd, result.dataFiles());
+            }
+        }
         if (filesToDelete.isEmpty() && filesToAdd.isEmpty()) {
             return;
         }
@@ -954,22 +960,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             rewriteFiles.addFile(dataFile);
         }
         rewriteFiles.commit();
-    }
-
-    /**
-     * Materializes the BE-reported commit fragments into {@link #filesToAdd} through the same {@link WriteResult}
-     * helper INSERT uses (legacy {@code IcebergTransaction.convertCommitDataListToDataFilesToAdd}). No-op when no
-     * fragments were reported (an empty rewrite, or a group whose write produced nothing).
-     */
-    private void convertCommitDataToFilesToAdd() {
-        if (commitDataList.isEmpty()) {
-            return;
-        }
-        WriteResult writeResult =
-                IcebergWriterHelper.convertToWriterResult(transaction.table(), fileSortOrder, commitDataList, zone);
-        synchronized (filesToAdd) {
-            filesToAdd.addAll(Arrays.asList(writeResult.dataFiles()));
-        }
     }
 
     private void commitAppendTxn(List<WriteResult> pendingResults) {
