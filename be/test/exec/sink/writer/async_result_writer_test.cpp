@@ -19,7 +19,9 @@
 
 #include <gtest/gtest.h>
 
+#include <any>
 #include <thread>
+#include <vector>
 
 #include "agent/be_exec_version_manager.h"
 #include "common/config.h"
@@ -30,6 +32,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/value/quantile_state.h"
+#include "cpp/sync_point.h"
 #include "exec/pipeline/dependency.h"
 #include "exec/sink/sink_test_utils.h"
 #include "exec/sink/vtablet_block_convertor.h"
@@ -43,10 +46,12 @@
 #include "runtime/memory/mem_tracker.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/query_context.h"
+#include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
-#include "testutil/mock/mock_runtime_state.h"
+#include "runtime/workload_management/task_controller.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 
 namespace doris {
 
@@ -206,6 +211,20 @@ static void check_recycled_digest(MemTrackerLimiter::Type type) {
     EXPECT_EQ(1, writer._get_block_from_queue().block->rows());
 }
 
+// RuntimeState and the task controller must start with the same reservation option.
+static std::shared_ptr<QueryContext> create_v1_load_query(ExecEnv* env, bool reserve_memory) {
+    TQueryOptions options;
+    options.__set_query_type(TQueryType::LOAD);
+    options.__set_dry_run_query(false);
+    options.__set_enable_reserve_memory(reserve_memory);
+    options.__set_be_exec_version(BeExecVersionManager::get_newest_version());
+    TNetworkAddress fe;
+    fe.hostname = "127.0.0.1";
+    fe.port = 9030;
+    return QueryContext::create(TUniqueId(), env, options, fe, true, fe,
+                                QuerySource::INTERNAL_FRONTEND);
+}
+
 DORIS_TEST_CONFIG(AsyncResultWriterTest, V1SendsDigestsBeforeEndOfStreamUnderLoadPressure) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
@@ -229,13 +248,11 @@ TEST_F(AsyncResultWriterTest, V1SendsDigestsBeforeEndOfStreamUnderLoadPressure) 
         int calls = 0;
     };
 
-    MockRuntimeState state;
-    state._query_options.__set_dry_run_query(false);
-    state._query_options.__set_enable_reserve_memory(false);
-    state._query_options.__set_be_exec_version(BeExecVersionManager::get_newest_version());
-    auto load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "V1-digests");
-    state.set_query_mem_tracker(load);
-    state.get_query_ctx()->resource_ctx()->memory_context()->set_mem_tracker(load);
+    auto query = create_v1_load_query(_exec_env, false);
+    RuntimeState state(TUniqueId(), 0, query->query_options(), query->query_globals, _exec_env,
+                       query.get());
+    auto load = state.query_mem_tracker();
+    ASSERT_FALSE(query->resource_ctx()->task_controller()->is_enable_reserve_memory());
 
     // One index and one node. Drive the sender explicitly so the test never races the poller.
     AsyncWriterHarness harness;
@@ -341,14 +358,69 @@ TEST_F(AsyncResultWriterTest, V1SendsDigestsBeforeEndOfStreamUnderLoadPressure) 
     }
 }
 
+DORIS_TEST_CONFIG(AsyncResultWriterTest, V1SendsBufferedDigestAfterReservationFallback) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(AsyncResultWriterTest, V1SendsBufferedDigestAfterReservationFallback) {
+    auto query = create_v1_load_query(_exec_env, true);
+    RuntimeState state(TUniqueId(), 0, query->query_options(), query->query_globals, _exec_env,
+                       query.get());
+    auto load = state.query_mem_tracker();
+    auto* controller = query->resource_ctx()->task_controller();
+    ASSERT_TRUE(controller->is_enable_reserve_memory());
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load);
+    AsyncWriterHarness harness;
+    VTabletWriter writer(TDataSink {}, EMPTY_OUTPUT_EXPRS, harness.dependency,
+                         harness.finish_dependency);
+    writer._tablet_finder = std::make_unique<OlapTabletFinder>(
+            nullptr, OlapTabletFinder::FindTabletMode::FIND_TABLET_EVERY_ROW);
+    IndexChannel index(&writer, 10, nullptr);
+    VNodeChannel node(&writer, &index, 1);
+    node._state = &state;
+    node._batch_size = 8192;
+
+    QuantileState value;
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+    }
+    auto column = ColumnQuantileState::create();
+    column->insert_value(std::move(value));
+    column->insert_default();
+    Block input;
+    input.insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    RowPartTabletIds routes;
+    routes.partition_ids.push_back(1);
+    routes.tablet_ids.push_back(100);
+    Payload payload {std::make_unique<IColumn::Selector>(), &routes, {0}, {}};
+    payload.row_ids->push_back(0);
+    const auto bytes = load->consumption();
+    ASSERT_GT(bytes, 0);
+    load->set_limit(bytes + bytes / 2);
+    ASSERT_TRUE(load->check_limit(bytes).ok());
+    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(0, node._pending_batches_num.load());
+
+    // The pipeline falls back to hard limit checks without changing the session option.
+    controller->disable_reserve_memory();
+    ASSERT_TRUE(state.query_options().enable_reserve_memory);
+    ASSERT_FALSE(controller->is_enable_reserve_memory());
+    ASSERT_TRUE(load->check_limit(bytes).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    payload.row_ids->front() = 1;
+    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    ASSERT_EQ(1, node._pending_batches_num.load());
+    EXPECT_EQ(2, node._pending_blocks.front().first->rows());
+}
+
 DORIS_TEST_CONFIG(AsyncResultWriterTest, V1KeepsBatchingWithoutDigestPressure) {
     config::mem_tracker_consume_min_size_bytes = 1;
 }
 
 TEST_F(AsyncResultWriterTest, V1KeepsBatchingWithoutDigestPressure) {
-    MockRuntimeState state;
-    auto load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "V1-batching");
-    state.set_query_mem_tracker(load);
+    auto query = create_v1_load_query(_exec_env, false);
+    RuntimeState state(TUniqueId(), 0, query->query_options(), query->query_globals, _exec_env,
+                       query.get());
+    auto load = state.query_mem_tracker();
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load);
     AsyncWriterHarness harness;
     VTabletWriter writer(TDataSink {}, EMPTY_OUTPUT_EXPRS, harness.dependency,
@@ -379,18 +451,31 @@ TEST_F(AsyncResultWriterTest, V1KeepsBatchingWithoutDigestPressure) {
     const auto bytes = load->consumption();
     ASSERT_GT(bytes, 0);
     load->set_limit(bytes + bytes / 2);
-    state._query_options.__set_enable_reserve_memory(false);
+    auto* sync = SyncPoint::get_instance();
+    const bool was_enabled = sync->get_enable();
+    std::vector<size_t> starts;
+    SyncPoint::CallbackGuard guard;
+    sync->set_call_back(
+            "QuantileState::has_digest:first_row",
+            [&](auto&& args) { starts.push_back(std::any_cast<size_t>(args[0])); }, &guard);
+    sync->enable_processing();
+    Defer restore([&] {
+        if (!was_enabled) {
+            sync->disable_processing();
+        }
+    });
+
     // Many small appends under pressure should each advance the checked prefix by
     // one. The source has a digest, but only explicit values reach this node.
     constexpr size_t prefix = 16;
     for (size_t row = 0; row < prefix; ++row) {
         ASSERT_TRUE(node.add_block(&input, &payload).ok());
-        EXPECT_EQ(row + 1, node._digest_checked_rows);
+        ASSERT_EQ(row + 1, starts.size());
+        EXPECT_EQ(row, starts.back());
     }
     EXPECT_EQ(0, node._pending_batches_num.load());
 
-    // The digest arrives without pressure. Neither this append nor the next
-    // one with reservations enabled should advance the checked prefix.
+    // A digest added without pressure must be scanned when pressure returns.
     payload.row_ids->front() = 1;
     load->set_limit(4 * bytes);
     ASSERT_TRUE(node.add_block(&input, &payload).ok());
@@ -398,17 +483,13 @@ TEST_F(AsyncResultWriterTest, V1KeepsBatchingWithoutDigestPressure) {
     EXPECT_EQ(0, node._pending_batches_num.load());
     payload.row_ids->front() = 0;
     load->set_limit(bytes + bytes / 2);
-    state._query_options.__set_enable_reserve_memory(true);
-    ASSERT_TRUE(node.add_block(&input, &payload).ok());
-    EXPECT_EQ(prefix, node._digest_checked_rows);
-    EXPECT_EQ(0, node._pending_batches_num.load());
-
-    // Appending another explicit value must discover the earlier digest.
-    state._query_options.__set_enable_reserve_memory(false);
+    EXPECT_EQ(prefix, starts.size());
     ASSERT_TRUE(node.add_block(&input, &payload).ok());
     ASSERT_EQ(1, node._pending_batches_num.load());
     const auto& queued = *node._pending_blocks.front().first;
-    ASSERT_EQ(prefix + 3, queued.rows());
+    ASSERT_EQ(prefix + 2, queued.rows());
+    ASSERT_EQ(prefix + 1, starts.size());
+    EXPECT_EQ(prefix, starts.back());
     EXPECT_TRUE(QuantileState::has_digest(queued, prefix));
     EXPECT_FALSE(QuantileState::has_digest(queued, prefix + 1));
     EXPECT_EQ(0, node._digest_checked_rows);

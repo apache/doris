@@ -76,6 +76,8 @@
 #include "runtime/runtime_state.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_group/workload_group.h"
+#include "runtime/workload_management/resource_context.h"
+#include "runtime/workload_management/task_controller.h"
 #include "service/backend_options.h"
 #include "storage/changelog.h"
 #include "storage/tablet_info.h"
@@ -957,15 +959,18 @@ Status VNodeChannel::add_block(Block* block, const Payload* payload) {
     // that bytes() omits. Give the sender work before another similar batch arrives.
     // Do not queue extra small RPCs behind a pending batch or bypass reservations.
     auto should_send_digests = [&] {
-        const auto& options = _state->query_options();
-        if (_pending_batches_num > 0 ||
-            (options.__isset.enable_reserve_memory && options.enable_reserve_memory)) {
+        if (_pending_batches_num > 0) {
             return false;
         }
         const auto tracker = _state->query_mem_tracker();
         const auto limit = tracker->limit();
         if (tracker->type() != MemTrackerLimiter::Type::LOAD || limit <= 0 ||
             tracker->consumption() < limit / 2) {
+            return false;
+        }
+        // A failed reservation can enable hard limit checks without changing query options.
+        const auto* controller = _state->get_query_ctx()->resource_ctx()->task_controller();
+        if (controller->is_enable_reserve_memory()) {
             return false;
         }
         // Include rows appended while the pressure check was disabled.

@@ -25,6 +25,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <initializer_list>
 #include <limits>
 #include <memory>
 #include <thread>
@@ -300,25 +301,28 @@ TEST_F(QueryCacheTest, build_cache_key_multiple_tablets) {
 
 TEST_F(QueryCacheTest, BypassesEntireEntryOnlyForNativeDigests) {
     std::unique_ptr<QueryCache> cache {QueryCache::create_global_cache(1024 * 1024)};
-    auto make_block = [](int count) {
+    auto make_block = [](std::initializer_list<int> counts) {
         auto column = ColumnQuantileState::create();
-        QuantileState state;
-        for (int i = 0; i < count; ++i) {
-            state.add_value(i);
+        for (int count : counts) {
+            QuantileState state;
+            for (int i = 0; i < count; ++i) {
+                state.add_value(i);
+            }
+            column->insert_value(std::move(state));
         }
-        column->insert_value(state);
         auto block = std::make_unique<Block>();
         block->insert({make_nullable(std::move(column)),
                        make_nullable(std::make_shared<DataTypeQuantileState>()), "q"});
         return block;
     };
     CacheResult result;
-    result.push_back(make_block(1));
-    result.push_back(make_block(8));
+    result.push_back(make_block({1}));
+    result.push_back(make_block({8}));
     ASSERT_TRUE(cache->insert("small", 1, result, {0}, 1).ok());
     QueryCacheHandle hit;
     ASSERT_TRUE(cache->lookup("small", 1, &hit));
-    result.push_back(make_block(4096));
+    // The only digest in the entry is in the second row of the last block.
+    result.push_back(make_block({8, 4096}));
     ASSERT_TRUE(cache->insert("mixed", 1, result, {0}, 1).ok());
     QueryCacheHandle miss;
     EXPECT_FALSE(cache->lookup("mixed", 1, &miss));

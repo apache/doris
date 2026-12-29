@@ -164,6 +164,9 @@ bool QuantileState::has_digest(const Block& block) {
 }
 
 bool QuantileState::has_digest(const MutableBlock& block, size_t first_row) {
+#ifdef BE_TEST
+    TEST_SYNC_POINT_CALLBACK("QuantileState::has_digest:first_row", first_row);
+#endif
     for (const auto& column : block.mutable_columns()) {
         if (!column || first_row >= column->size()) {
             continue;
