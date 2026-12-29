@@ -225,7 +225,8 @@ class IcebergParquetColumnKeysTest {
             Assertions.assertEquals(limitKeys ? 0 : 1, CancellingProvider.calls.get());
             Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 2 : 1, opened.get(),
                     "A stopped task must not open the next delete footer");
-            Assertions.assertEquals(plaintextPrefix ? 0 : limitKeys ? 2 : 1, RecordingProvider.closed.get());
+            Assertions.assertEquals(plaintextPrefix ? 0 : 1, RecordingProvider.closed.get(),
+                    "One source owns one provider across distinct file footers and closes it once");
             Assertions.assertEquals(duringKms ? 1 : 0, CancellingKms.calls.get());
             Assertions.assertEquals(duringKms ? 1 : 0, CancellingKms.closed.get());
         } finally {
@@ -489,7 +490,10 @@ class IcebergParquetColumnKeysTest {
                 .withEncryptionKeyMetadata(key.copyWithLength(java.nio.file.Files.size(path))).build();
         RecordingConnectorContext context = new RecordingConnectorContext();
         context.connectorConfig = Map.of(IcebergParquetColumnKeys.PROVIDER_CONFIG, CallbackProvider.class.getName());
+        CallbackProvider.atUnwrap.set(false);
+        CallbackKms.requests.set(0);
         CallbackKms.initialized.set(null);
+        CallbackKms.created.set(0);
         CallbackKms.closed.set(0);
         try (HadoopFileIO raw = new HadoopFileIO(new Configuration(false))) {
             Assertions.assertTrue(raw.properties().isEmpty(), "default HMS FileIO has no catalog KMS options");
@@ -497,9 +501,32 @@ class IcebergParquetColumnKeysTest {
                 raw.initialize(Map.of("fixture.kms.context", "io"));
             }
             org.apache.iceberg.io.FileIO io = EncryptingFileIO.combine(raw, manager);
-            Map<Integer, byte[]> keys = IcebergParquetColumnKeys.read(io, file, context, Map.of(
-                    "encryption.kms-impl", CallbackKms.class.getName(), "fixture.kms.context", "catalog"));
-            Assertions.assertFalse(keys.isEmpty());
+            Path secondPath = temporary.resolve("second-kms-file.parquet");
+            java.nio.file.Files.copy(path, secondPath);
+            DataFile secondFile = DataFiles.builder(PartitionSpec.unpartitioned())
+                    .withPath(secondPath.toUri().toString()).withFileSizeInBytes(java.nio.file.Files.size(secondPath))
+                    .withRecordCount(8).withEncryptionKeyMetadata(key.copyWithLength(
+                            java.nio.file.Files.size(secondPath))).build();
+            try (IcebergParquetColumnKeys.Reader reader = new IcebergParquetColumnKeys.Reader(io, context, Map.of(
+                    "encryption.kms-impl", CallbackKms.class.getName(), "fixture.kms.context", "catalog"))) {
+                Assertions.assertFalse(reader.read(file, () -> { }).isEmpty());
+                int requests = CallbackKms.requests.get();
+                var cancelled = new java.util.concurrent.atomic.AtomicBoolean();
+                Assertions.assertTrue(requests > 0);
+                Assertions.assertThrows(java.util.concurrent.CancellationException.class,
+                        () -> reader.read(secondFile, () -> {
+                            if (CallbackProvider.atUnwrap.get()) {
+                                cancelled.set(true);
+                            }
+                            if (cancelled.get()) {
+                                throw new java.util.concurrent.CancellationException();
+                            }
+                        }), "The reused client must check this read's cancellation immediately before unwrap");
+                Assertions.assertEquals(requests, CallbackKms.requests.get());
+                Assertions.assertFalse(reader.read(secondFile, () -> { }).isEmpty());
+                Assertions.assertEquals(1, CallbackKms.created.get(), "Distinct files reuse the scan-owned client");
+                Assertions.assertEquals(0, CallbackKms.closed.get(), "The client lives until scan close");
+            }
             Assertions.assertEquals(ioOverride ? "io" : "catalog",
                     CallbackKms.initialized.get().get("fixture.kms.context"));
             Assertions.assertEquals("urlconnection", CallbackKms.initialized.get().get("http-client.type"));
@@ -508,18 +535,27 @@ class IcebergParquetColumnKeysTest {
     }
 
     public static class CallbackProvider implements IcebergParquetColumnKeyProvider {
+        static final java.util.concurrent.atomic.AtomicBoolean atUnwrap = new java.util.concurrent.atomic.AtomicBoolean();
+
         public CallbackProvider() {
         }
 
         @Override
         public byte[] keyFor(Request request, KeyUnwrapper kms) {
             byte[] wrapped = request.physicalPath().equals(List.of("nested", "value")) ? FIRST_KEY : SECOND_KEY;
-            return kms.unwrap(wrapped, "fixture-wrapping-key");
+            atUnwrap.set(true);
+            try {
+                return kms.unwrap(wrapped, "fixture-wrapping-key");
+            } finally {
+                atUnwrap.set(false);
+            }
         }
     }
 
     public static class CallbackKms implements KeyManagementClient {
+        static final AtomicInteger requests = new AtomicInteger();
         static final AtomicReference<Map<String, String>> initialized = new AtomicReference<>();
+        static final AtomicInteger created = new AtomicInteger();
         static final AtomicInteger closed = new AtomicInteger();
 
         public CallbackKms() {
@@ -529,6 +565,7 @@ class IcebergParquetColumnKeysTest {
         public void initialize(Map<String, String> properties) {
             Assertions.assertNotNull(properties.get("fixture.kms.context"));
             initialized.set(Map.copyOf(properties));
+            created.incrementAndGet();
         }
 
         @Override
@@ -538,6 +575,7 @@ class IcebergParquetColumnKeysTest {
 
         @Override
         public ByteBuffer unwrapKey(ByteBuffer value, String keyId) {
+            requests.incrementAndGet();
             Assertions.assertEquals("fixture-wrapping-key", keyId);
             return value.duplicate();
         }
