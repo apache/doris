@@ -42,6 +42,7 @@ import org.apache.paimon.table.FallbackReadFileStoreTable.FallbackSplit;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.SpecialFields;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.QueryAuthSplit;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.Split;
@@ -305,6 +306,9 @@ public class PaimonJniScanner extends JniScanner {
                 && authSplit.authResult() != null;
         List<DataField> outputReadFields = new ArrayList<>(readFields);
         RowType outputType = new RowType(currentFields);
+        boolean projectMerge = hasReadTypeProjection && dataSource instanceof FileStoreTable
+                && restoreMergeInputs((FileStoreTable) dataSource, authSplit == null ? split : authSplit.split(),
+                        policyTableType, currentFields, readFields);
         if (repairPolicy) {
             PaimonTimestampQueryAuth.addPolicyFields(
                     authSplit.authResult(), policyTableType, readFields, currentFields);
@@ -334,10 +338,42 @@ public class PaimonJniScanner extends JniScanner {
         reader = newReadWithOptionalIOManager(readBuilder).executeFilter().createReader(split);
         if (repairPolicy) {
             reader = PaimonTimestampQueryAuth.projectOutput(reader, new RowType(currentFields), outputType);
+        } else if (projectMerge) {
+            reader = PaimonTimestampQueryAuth.projectOutput(reader, new RowType(readFields),
+                    new RowType(outputReadFields));
         }
         // Decode with the types that were REQUESTED, not the table's: a pruned nested column comes back
         // narrow, and taking table.rowType() here would misalign every one of them.
         paimonDataTypeList = outputReadFields.stream().map(DataField::type).collect(Collectors.toList());
+    }
+
+    private boolean restoreMergeInputs(FileStoreTable source, Split split, RowType tableType,
+            List<DataField> currentFields, List<DataField> readFields) {
+        if (!(split instanceof DataSplit) || ((DataSplit) split).isStreaming()
+                || ((DataSplit) split).rawConvertible() || source.primaryKeys().isEmpty()) {
+            return false;
+        }
+        // On Rust fallback, Java adds missing sequence columns but keeps partially projected ones.
+        // Merge complete values first: pruning can change ordering, equality and even parent nullness.
+        CoreOptions options = source.coreOptions();
+        boolean reduce = options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE
+                || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
+        List<String> sequence = options.sequenceField();
+        boolean changed = false;
+        for (int i = 0; i < currentFields.size(); i++) {
+            DataField field = currentFields.get(i);
+            if ((!reduce && !sequence.contains(field.name())) || !tableType.containsField(field.name())) {
+                continue;
+            }
+            DataField full = tableType.getField(field.name());
+            if (!field.type().equals(full.type()) && field.isPrunedFrom(full)) {
+                currentFields.set(i, full);
+                readFields.set(i, requiresDatetimeV2PrecisionRepair
+                        ? full.newType(createSafeTimestampReadType(full.type())) : full);
+                changed = true;
+            }
+        }
+        return changed;
     }
 
     private static Table dataSource(Table source) {

@@ -54,7 +54,7 @@ final class PaimonRustReaderCapabilities {
     private static final int MAX_MERGE_FILES = 256;
     private static final int MAX_MERGE_ROWS = 64 * 1024;
     private static final int MAX_MERGE_BYTES = 64 * 1024 * 1024;
-    private static final int MAX_DISTINCT_MAP_FILES = 4;
+    private static final int MAX_SMALL_MERGE_FILES = 4;
     private static final int MAX_SMALL_MERGE_ROWS = 1024;
     private static final int MAX_SMALL_MERGE_BYTES = 1024 * 1024;
     private static final Set<String> SUPPORTED_AGGREGATE_NAMES = ImmutableSet.of(
@@ -71,7 +71,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean incompatibleRetractions;
     private final Set<Integer> readInputs;
     private final Set<Integer> requiredInputs;
-    private final boolean distinctMaps;
+    private final boolean quadraticMaps;
     private final boolean requiresJavaMerge;
     private final boolean ignorePersistedDeletes;
     private final Map<SchemaKey, FileSupport> fileSchemas = new ConcurrentHashMap<>();
@@ -118,9 +118,9 @@ final class PaimonRustReaderCapabilities {
                 ? reducerInputs(schema, options, inputs) : List.of();
         incompatibleRetractions = support == MergeSupport.INSERT_ONLY
                 || reducers.stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
-        // Rust's ROW equaliser repeatedly scans the other map for each key.
+        // Both merge_map and distinct ROW equality can scan all keys for each entry.
         // Keep the original small merge limits even for insert-only collections.
-        distinctMaps = reducers.stream().anyMatch(field -> collectsDistinctMaps(field, schema.options()));
+        quadraticMaps = reducers.stream().anyMatch(field -> comparesMapEntries(field, schema.options()));
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema, reducers);
@@ -256,7 +256,7 @@ final class PaimonRustReaderCapabilities {
                         // Audit reads preserve the raw flag but the SDK still merges unknown deletes.
                         || split.dataFiles().stream().anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L));
         if (merge && (requiresJavaMerge
-                || split.dataFiles().size() > (distinctMaps ? MAX_DISTINCT_MAP_FILES : MAX_MERGE_FILES))) {
+                || split.dataFiles().size() > (quadraticMaps ? MAX_SMALL_MERGE_FILES : MAX_MERGE_FILES))) {
             return false;
         }
         long rows = 0;
@@ -279,7 +279,7 @@ final class PaimonRustReaderCapabilities {
                 retracts |= file.deleteRowCount().orElse(-1L) != 0L;
                 // Until paimon-rust #1882 reaches our SDK, a pending output row can
                 // retain decoded batches from every file across a run of deleted keys.
-                if ((retracts || distinctMaps) && (rows > MAX_SMALL_MERGE_ROWS || bytes > MAX_SMALL_MERGE_BYTES)) {
+                if ((retracts || quadraticMaps) && (rows > MAX_SMALL_MERGE_ROWS || bytes > MAX_SMALL_MERGE_BYTES)) {
                     return false;
                 }
             }
@@ -494,11 +494,12 @@ final class PaimonRustReaderCapabilities {
                 && Boolean.parseBoolean(options.get(prefix + ".distinct"));
     }
 
-    private static boolean collectsDistinctMaps(DataField field, Map<String, String> options) {
+    private static boolean comparesMapEntries(DataField field, Map<String, String> options) {
         String prefix = "fields." + field.name();
-        return "collect".equals(options.getOrDefault(prefix + ".aggregate-function",
-                options.get("fields.default-aggregate-function")))
-                && isDistinctRow(field.type(), prefix, options) && containsMap(field.type());
+        String function = options.getOrDefault(prefix + ".aggregate-function",
+                options.get("fields.default-aggregate-function"));
+        return "merge_map".equals(function) || ("collect".equals(function)
+                && isDistinctRow(field.type(), prefix, options) && containsMap(field.type()));
     }
 
     private static boolean containsMap(DataType type) {
@@ -649,8 +650,8 @@ final class PaimonRustReaderCapabilities {
                 return isDistinctRow(type, prefix, options) || (type instanceof ArrayType
                         && !Boolean.parseBoolean(options.get(prefix + ".distinct")));
             case "merge_map":
-                // Rust scans the accumulated keys for each new entry, even for disjoint maps.
-                return false;
+                // Preserve small merges: Java cannot hash columnar ROW keys from Parquet.
+                return type instanceof MapType;
             case "merge_map_with_keytime":
                 // Java compares timestamps as UTF-16 strings. Rust compares UTF-8 bytes, which
                 // can reverse the winner for supplementary characters even with a named ts-field.

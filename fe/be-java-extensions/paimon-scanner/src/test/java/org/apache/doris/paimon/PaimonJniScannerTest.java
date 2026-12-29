@@ -22,6 +22,8 @@ import org.apache.doris.jni.spi.vec.ColumnType;
 import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.BufferFileReader;
 import org.apache.paimon.disk.BufferFileWriter;
@@ -30,12 +32,17 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.reader.RecordReader;
+import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.ChainGroupReadTable;
 import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.Table;
+import org.apache.paimon.table.sink.BatchTableCommit;
+import org.apache.paimon.table.sink.BatchTableWrite;
+import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.source.ReadBuilder;
 import org.apache.paimon.table.source.TableRead;
 import org.apache.paimon.table.system.SystemTableLoader;
@@ -45,6 +52,7 @@ import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.RowKind;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.utils.InstantiationUtil;
@@ -90,6 +98,84 @@ public class PaimonJniScannerTest {
     @AfterEach
     public void clearTableCache() {
         PaimonTableCache.clearForTest();
+    }
+
+    @Test
+    public void mergeBeforeProjectingSequence() throws Exception {
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("seq", DataTypes.ROW(
+                        DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.DOUBLE())))
+                .column("v", DataTypes.INT()).option("sequence.field", "seq")
+                .option("fields.v.aggregate-function", "last_value");
+        assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(2, 1.0), 10),
+                GenericRow.of(1, GenericRow.of(1, 2.0), 20), null, "seq,v", "struct<b:double>#int",
+                Collections.singletonMap("b", 1.0), 10);
+    }
+
+    @Test
+    public void retractBeforeProjectingCollectedRows() throws Exception {
+        DataType element = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.INT()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(element)).option("fields.v.aggregate-function", "collect");
+        GenericRow insert = GenericRow.of(1, new GenericArray(new Object[] {
+                GenericRow.of(1, 4), GenericRow.of(2, 5), GenericRow.of(3, 4)}));
+        GenericRow delete = GenericRow.ofKind(RowKind.DELETE, 1, new GenericArray(new Object[] {GenericRow.of(3, 4)}));
+        assertProjectedMerge(schema, insert, delete, null, "v", "array<struct<b:int>>",
+                Arrays.asList(Collections.singletonMap("b", 4), Collections.singletonMap("b", 5)));
+    }
+
+    @Test
+    public void addedChildDoesNotTurnTheFirstRowIntoNull() throws Exception {
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT())))
+                .option("fields.v.aggregate-function", "first_non_null_value");
+        assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(7)), GenericRow.of(1, GenericRow.of(8, 99)),
+                SchemaChange.addColumn(new String[] {"v", "b"}, DataTypes.INT(), null, null),
+                "v", "struct<b:int>", Collections.singletonMap("b", null));
+    }
+
+    private void assertProjectedMerge(Schema.Builder schema, GenericRow first, GenericRow second,
+            SchemaChange change, String fields, String types, Object... expected) throws Exception {
+        org.apache.doris.jni.spi.utils.OffHeap.setTesting();
+        try (org.apache.paimon.catalog.Catalog catalog = new org.apache.paimon.catalog.FileSystemCatalog(
+                LocalFileIO.create(), new org.apache.paimon.fs.Path(temporaryFolder.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "merge");
+            catalog.createTable(id, schema.primaryKey("id").option("bucket", "1").option("write-only", "true")
+                    .option("deletion-vectors.enabled", "false").option("merge-engine", "aggregation").build(), false);
+            Table table = catalog.getTable(id);
+            for (GenericRow row : Arrays.asList(first, second)) {
+                if (row == second && change != null) {
+                    catalog.alterTable(id, Collections.singletonList(change), false);
+                    table = catalog.getTable(id);
+                }
+                BatchWriteBuilder builder = table.newBatchWriteBuilder();
+                try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                    write.write(row);
+                    commit.commit(write.prepareCommit());
+                }
+            }
+            Map<String, String> params = createBaseParams();
+            params.put("required_fields", fields);
+            params.put("columns_types", types);
+            params.put(SERIALIZED_TABLE, encodePaimonObject(table));
+            params.put("paimon_split", encodePaimonObject(table.newReadBuilder().newScan().plan().splits().get(0)));
+            params.put("paimon_predicate", encodePaimonObject(Collections.emptyList()));
+            PaimonJniScanner scanner = new PaimonJniScanner(16, params);
+            try {
+                scanner.open();
+                Assertions.assertNotEquals(0, scanner.getNextBatchMeta());
+                Assertions.assertEquals(1, scanner.getTable().getNumRows());
+                for (int i = 0; i < expected.length; i++) {
+                    Assertions.assertEquals(expected[i], scanner.getTable().getColumn(i).getObjectColumn(0, 1)[0]);
+                }
+                scanner.releaseTable();
+                Assertions.assertEquals(0, scanner.getNextBatchMeta());
+            } finally {
+                scanner.close();
+            }
+        }
     }
 
     @Test

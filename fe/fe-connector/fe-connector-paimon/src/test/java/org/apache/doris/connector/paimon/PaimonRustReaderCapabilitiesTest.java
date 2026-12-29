@@ -56,7 +56,7 @@ public class PaimonRustReaderCapabilitiesTest {
         assertAggregate("collect", DataTypes.ARRAY(DataTypes.INT()), true);
         assertAggregate("collect", DataTypes.INT(), false);
         assertAggregate("collect", DataTypes.ARRAY(DataTypes.STRING()), true);
-        assertAggregate("merge_map", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), false);
+        assertAggregate("merge_map", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), true);
         assertAggregate("merge_map_with_keytime", DataTypes.MAP(DataTypes.INT(), DataTypes.STRING()), false);
         DataType row = DataTypes.ROW(DataTypes.FIELD(2, "value", DataTypes.INT()),
                 DataTypes.FIELD(3, "ts", DataTypes.BIGINT()));

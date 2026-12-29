@@ -1150,11 +1150,24 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void preserveSmallMergesWithRowMapKeys() throws Exception {
+        DataType key = DataTypes.ROW(DataTypes.FIELD(2, "x", DataTypes.INT())).notNull();
+        FileStoreTable table = table(DataTypes.MAP(key, DataTypes.INT()), aggregate("merge_map"));
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+        for (int i = 1; i <= 5; i++) {
+            commit(table, GenericRow.of(1, new GenericMap(Map.of(GenericRow.of(1), i))));
+            DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            Assertions.assertEquals(i, split.dataFiles().size());
+            Assertions.assertEquals(i <= 4, reader.canRead(split));
+        }
+    }
+
+    @Test
     public void testMergeMap() throws Exception {
         FileStoreTable map = table(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), aggregate("merge_map"));
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 11))));
         commit(map, GenericRow.of(1, new GenericMap(Map.of(1, 33, 2, 22))));
-        assertRead(map, false, row -> row.getMap(1).size(), Collections.singletonList(2));
+        assertRead(map, true, row -> row.getMap(1).size(), Collections.singletonList(2));
         for (int batch = 0; batch < 5; batch++) {
             Map<Integer, Integer> entries = new HashMap<>();
             for (int i = 0; i < 10000; i++) {

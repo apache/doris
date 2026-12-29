@@ -291,6 +291,8 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             }
             // The sequence still decides the winner when only the value is projected.
             check("select v from ordered_rows", [[10]], ["jni"], ["jni"])
+            // Selecting just b must not remove a from the sequence comparison on JNI fallback.
+            check("select struct_element(seq,'b'),v from ordered_rows", [[1.0,10]], ["jni"], ["jni"])
             // Scalar distinct uses Java. A sibling ROW projection must still be eligible for Rust.
             check("select size(w) from distinct_rows", [[1]], ["jni"], ["jni"])
             // The repeated first row must be removed even though count-limit is ignored.
@@ -298,7 +300,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                     [[2,2,5.0]], ["jni"], ["rust"])
             check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
             check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["jni"])
-            check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["jni"])
+            check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["rust"])
             // Key 2 distinguishes Java's UTF-16 timestamp ordering from Rust's UTF-8 ordering.
             check("""select struct_element(v[1],'ts'),struct_element(v[1],'x'),struct_element(v[2],'x')
                     from agg_merge_map_with_keytime""", [["2025",1,3]], ["jni"], ["jni"])
