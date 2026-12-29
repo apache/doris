@@ -165,12 +165,11 @@ public class RequestPropertyDeriver extends PlanVisitor<Void, PlanContext> {
     @Override
     public Void visitPhysicalExternalRowLevelMergeSink(
             PhysicalExternalRowLevelMergeSink<? extends Plan> mergeSink, PlanContext context) {
-        if (!mergeSink.isRequireMergeCardinalityCheck()
+        if (!mergeSink.requiresMergeDistribution()
                 && connectContext != null
                 && !connectContext.getSessionVariable().enableStrictConsistencyDml) {
             addRequestPropertyToChildren(PhysicalProperties.ANY);
         } else {
-            // SQL MERGE cardinality is mandatory even when optional UPDATE consistency is disabled.
             addRequestPropertyToChildren(mergeSink.getRequirePhysicalProperties());
         }
         return null;

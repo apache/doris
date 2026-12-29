@@ -24,6 +24,7 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.PluginMetadataTableFunction;
 import org.apache.doris.connector.spi.search.ConnectorSearchFilter;
+import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.datasource.VariantWritePlanValidator;
 import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteNormalizer;
 import org.apache.doris.datasource.connector.converter.ConnectorSpatialWriteValidator;
@@ -95,14 +96,17 @@ import org.apache.doris.nereids.trees.plans.commands.merge.MergeOperation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCheckPolicy;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExcept;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelDeleteSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalExternalRowLevelMergeSink;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalHaving;
 import org.apache.doris.nereids.trees.plans.logical.LogicalIntersect;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalLimit;
 import org.apache.doris.nereids.trees.plans.logical.LogicalLoadProject;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOneRowRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
@@ -338,20 +342,32 @@ public class BindExpression implements AnalysisRuleFactory {
         } else if (!sink.getOutputExprs().equals(outputExprs)) {
             sink = sink.withOutputExprs(outputExprs);
         }
-        if (sink.isWritesDataFiles() && !sink.isRequireMergeCardinalityCheck()) {
+        if (sink.isWritesDataFiles() && !sink.isRequireMergeCardinalityCheck()
+                && !hasSingleTargetScan(sink.child(), sink.getTargetTable())) {
             // UPDATE may match multiple input rows, but must write only one replacement per physical target row.
             // Select a complete row after binding and coercion so correlated values, including NULLs, stay together.
             Plan source = sink.child();
             List<NamedExpression> outputs = ImmutableList.copyOf(source.getOutput());
             Alias rank = new Alias(new WindowExpression(new RowNumber(),
                     ImmutableList.of(outputs.get(1)), ImmutableList.of()), "__DORIS_UPDATE_ROW_NUMBER__");
-            Plan window = new LogicalWindow<>(ImmutableList.of(rank), source);
+            Plan window = LogicalWindow.withoutPartitionTopN(ImmutableList.of(rank), source);
             Plan filter = new LogicalFilter<>(
                     ImmutableSet.of(new EqualTo(rank.toSlot(), new BigIntLiteral(1))), window);
             return (LogicalExternalRowLevelMergeSink<Plan>) sink.withChildAndUpdateOutput(
                     new LogicalProject<>(outputs, filter));
         }
         return sink;
+    }
+
+    private boolean hasSingleTargetScan(Plan plan, ExternalTable target) {
+        // These unary operators preserve or reduce the target's rows. Any other operator must keep
+        // replacement selection, including generators such as UPDATE ... FROM UNNEST.
+        while (plan instanceof LogicalProject || plan instanceof LogicalFilter
+                || plan instanceof LogicalSubQueryAlias || plan instanceof LogicalCheckPolicy
+                || plan instanceof LogicalSort || plan instanceof LogicalLimit || plan instanceof LogicalTopN) {
+            plan = plan.child(0);
+        }
+        return plan instanceof LogicalFileScan && ((LogicalFileScan) plan).getTable().equals(target);
     }
 
     static void validateMergeSpatialTypes(List<Column> sinkColumns, Plan sourcePlan,

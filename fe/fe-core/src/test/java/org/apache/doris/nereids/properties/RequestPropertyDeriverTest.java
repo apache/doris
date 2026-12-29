@@ -124,17 +124,40 @@ class RequestPropertyDeriverTest {
                 "an UPDATE has no cardinality rule, so strict-consistency DML off still relaxes it to ANY");
     }
 
+    @Test
+    void testV3UpdateKeepsFileRoutingWhenStrictConsistencyDmlIsOff() {
+        Column lineage = new Column("_row_id", PrimitiveType.BIGINT);
+        lineage.setIsVisible(false);
+        lineage.setReservedPassthrough(true);
+        SlotReference rowId = new SlotReference(Column.ICEBERG_ROWID_COL, IntegerType.INSTANCE);
+        PhysicalProperties actual = requestChildrenPropertiesForMergeSink(false, false,
+                ImmutableList.of(lineage), ImmutableList.of(
+                        new SlotReference("operation", IntegerType.INSTANCE), rowId)).get(0).get(0);
+        DistributionSpecMerge distribution = Assertions.assertInstanceOf(
+                DistributionSpecMerge.class, actual.getDistributionSpec());
+        Assertions.assertEquals(ImmutableList.of(rowId.getExprId()), distribution.getDeletePartitionExprIds());
+    }
+
     private List<List<PhysicalProperties>> requestChildrenPropertiesForMergeSink(
             boolean requireMergeCardinalityCheck, boolean enableStrictConsistencyDml) {
+        return requestChildrenPropertiesForMergeSink(requireMergeCardinalityCheck,
+                enableStrictConsistencyDml, ImmutableList.of(), ImmutableList.of());
+    }
+
+    private List<List<PhysicalProperties>> requestChildrenPropertiesForMergeSink(
+            boolean requireMergeCardinalityCheck, boolean enableStrictConsistencyDml,
+            List<Column> columns, List<SlotReference> outputs) {
         ConnectContext ctx = new ConnectContext();
         SessionVariable sessionVariable = new SessionVariable();
         sessionVariable.enableStrictConsistencyDml = enableStrictConsistencyDml;
         ctx.setSessionVariable(sessionVariable);
 
+        LogicalOneRowRelation input = new LogicalOneRowRelation(new RelationId(1), ImmutableList.copyOf(outputs));
+        GroupPlan child = new GroupPlan(new Group(GroupId.createGenerator().getNextId(), input.getLogicalProperties()));
         PhysicalExternalRowLevelMergeSink<GroupPlan> sink = new PhysicalExternalRowLevelMergeSink<>(
                 Mockito.mock(ExternalDatabase.class), Mockito.mock(ExternalTable.class),
-                ImmutableList.<Column>of(), ImmutableList.of(), requireMergeCardinalityCheck,
-                Optional.empty(), logicalProperties, groupPlan);
+                columns, ImmutableList.of(), requireMergeCardinalityCheck,
+                Optional.empty(), logicalProperties, child);
         GroupExpression groupExpression = new GroupExpression(sink);
         new Group(null, groupExpression, null);
 

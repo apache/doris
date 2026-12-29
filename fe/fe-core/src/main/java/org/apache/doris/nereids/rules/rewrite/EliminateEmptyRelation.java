@@ -146,6 +146,15 @@ public class EliminateEmptyRelation implements RewriteRuleFactory {
                             ConnectContext.get().getStatementContext().getNextRelationId(),
                             topn.getOutput()))
                             .toRule(RuleType.ELIMINATE_TOPN_ON_EMPTYRELATION),
+            // Row-level DML checks the sink's direct child before opening a transaction.
+            logicalPartitionTopN(logicalEmptyRelation())
+                    .then(topn -> new LogicalEmptyRelation(
+                            ConnectContext.get().getStatementContext().getNextRelationId(), topn.getOutput()))
+                    .toRule(RuleType.ELIMINATE_PARTITION_TOPN_ON_EMPTYRELATION),
+            logicalWindow(logicalEmptyRelation())
+                    .then(window -> new LogicalEmptyRelation(
+                            ConnectContext.get().getStatementContext().getNextRelationId(), window.getOutput()))
+                    .toRule(RuleType.ELIMINATE_WINDOW_ON_EMPTYRELATION),
             // sort->empty
             logicalSort(logicalEmptyRelation())
                     .then(sort -> new LogicalEmptyRelation(

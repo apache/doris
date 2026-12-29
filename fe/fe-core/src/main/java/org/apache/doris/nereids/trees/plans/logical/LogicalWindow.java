@@ -66,6 +66,7 @@ public class LogicalWindow<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_T
     private final List<NamedExpression> windowExpressions;
 
     private final boolean isChecked;
+    private final boolean allowPartitionTopN;
 
     public LogicalWindow(List<NamedExpression> windowExpressions, CHILD_TYPE child) {
         this(windowExpressions, false, Optional.empty(), Optional.empty(), child);
@@ -78,10 +79,23 @@ public class LogicalWindow<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_T
     public LogicalWindow(List<NamedExpression> windowExpressions, boolean isChecked,
             Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties,
             CHILD_TYPE child) {
+        this(windowExpressions, isChecked, true, groupExpression, logicalProperties, child);
+    }
+
+    private LogicalWindow(List<NamedExpression> windowExpressions, boolean isChecked, boolean allowPartitionTopN,
+            Optional<GroupExpression> groupExpression, Optional<LogicalProperties> logicalProperties,
+            CHILD_TYPE child) {
         super(PlanType.LOGICAL_WINDOW, groupExpression, logicalProperties, child);
         this.windowExpressions = ImmutableList.copyOf(Objects.requireNonNull(windowExpressions, "output expressions"
                 + "in LogicalWindow cannot be null"));
         this.isChecked = isChecked;
+        this.allowPartitionTopN = allowPartitionTopN;
+    }
+
+    /** Use the normal, spill-capable sort when the window must not buffer full rows in partition TopN. */
+    public static <T extends Plan> LogicalWindow<T> withoutPartitionTopN(
+            List<NamedExpression> windowExpressions, T child) {
+        return new LogicalWindow<>(windowExpressions, false, false, Optional.empty(), Optional.empty(), child);
     }
 
     public boolean isChecked() {
@@ -108,12 +122,18 @@ public class LogicalWindow<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_T
 
     public LogicalWindow<Plan> withExpressionsAndChild(List<NamedExpression> windowExpressions, Plan child) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalWindow<>(windowExpressions, isChecked, child));
+                copyWithExpressionsAndChild(windowExpressions, child));
+    }
+
+    /** Copy the window settings with new expressions and a new child, without retaining plan identity. */
+    public LogicalWindow<Plan> copyWithExpressionsAndChild(List<NamedExpression> windowExpressions, Plan child) {
+        return new LogicalWindow<>(windowExpressions, isChecked, allowPartitionTopN,
+                Optional.empty(), Optional.empty(), child);
     }
 
     public LogicalWindow<Plan> withChecked(List<NamedExpression> windowExpressions, Plan child) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalWindow<>(windowExpressions, true, Optional.empty(),
+                new LogicalWindow<>(windowExpressions, true, allowPartitionTopN, Optional.empty(),
                 Optional.of(getLogicalProperties()), child));
     }
 
@@ -121,7 +141,7 @@ public class LogicalWindow<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_T
     public LogicalUnary<Plan> withChildren(List<Plan> children) {
         Preconditions.checkArgument(children.size() == 1);
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalWindow<>(windowExpressions, isChecked, children.get(0)));
+                copyWithExpressionsAndChild(windowExpressions, children.get(0)));
     }
 
     @Override
@@ -132,7 +152,7 @@ public class LogicalWindow<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_T
     @Override
     public Plan withGroupExpression(Optional<GroupExpression> groupExpression) {
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalWindow<>(windowExpressions, isChecked,
+                new LogicalWindow<>(windowExpressions, isChecked, allowPartitionTopN,
                 groupExpression, Optional.of(getLogicalProperties()), child()));
     }
 
@@ -141,7 +161,8 @@ public class LogicalWindow<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_T
             Optional<LogicalProperties> logicalProperties, List<Plan> children) {
         Preconditions.checkArgument(children.size() == 1);
         return AbstractPlan.copyWithSameId(this, () ->
-                new LogicalWindow<>(windowExpressions, isChecked, groupExpression, logicalProperties, children.get(0)));
+                new LogicalWindow<>(windowExpressions, isChecked, allowPartitionTopN,
+                        groupExpression, logicalProperties, children.get(0)));
     }
 
     /**
@@ -188,12 +209,12 @@ public class LogicalWindow<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_T
         }
         LogicalWindow<?> that = (LogicalWindow<?>) o;
         return Objects.equals(windowExpressions, that.windowExpressions)
-                && isChecked == that.isChecked;
+                && isChecked == that.isChecked && allowPartitionTopN == that.allowPartitionTopN;
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(windowExpressions, isChecked);
+        return Objects.hash(windowExpressions, isChecked, allowPartitionTopN);
     }
 
     /**
@@ -212,7 +233,7 @@ public class LogicalWindow<CHILD_TYPE extends Plan> extends LogicalUnary<CHILD_T
      *              A special limit -1 means the case can be optimized as empty relation.
      */
     public Pair<WindowExpression, Long> getPushDownWindowFuncAndLimit(LogicalFilter<?> filter, long partitionLimit) {
-        if (!ConnectContext.get().getSessionVariable().isEnablePartitionTopN()) {
+        if (!allowPartitionTopN || !ConnectContext.get().getSessionVariable().isEnablePartitionTopN()) {
             return null;
         }
         // We have already done such optimization rule, so just ignore it.

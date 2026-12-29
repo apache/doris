@@ -25,7 +25,9 @@ import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
+import org.apache.doris.nereids.trees.expressions.functions.window.RowNumber;
 import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
@@ -38,8 +40,10 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalCTEProducer;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPartitionTopN;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.LogicalPlanBuilder;
@@ -65,6 +69,19 @@ import java.util.stream.Collectors;
  */
 class EliminateEmptyRelationTest implements MemoPatternMatchSupported {
     private static final LogicalOlapScan scan1 = PlanConstructor.newLogicalOlapScan(0, "t1", 0);
+
+    @Test
+    void testWindowAndPartitionTopNOnEmptyRelation() {
+        LogicalEmptyRelation empty = emptyRelation();
+        WindowExpression rank = new WindowExpression(new RowNumber(),
+                ImmutableList.of(empty.getOutput().get(0)), ImmutableList.of());
+        LogicalWindow<?> window = new LogicalWindow<>(ImmutableList.of(new Alias(rank, "rank")),
+                new LogicalPartitionTopN<>(rank, false, 1, empty));
+
+        Plan rewritten = eliminateEmptyRelation(window);
+        Assertions.assertInstanceOf(LogicalEmptyRelation.class, rewritten);
+        Assertions.assertEquals(window.getOutput(), rewritten.getOutput());
+    }
 
     @ParameterizedTest
     @EnumSource(value = JoinType.class, names = {"LEFT_ANTI_JOIN", "RIGHT_ANTI_JOIN"})
