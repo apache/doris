@@ -20,12 +20,15 @@ package org.apache.doris.nereids;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
+import org.apache.doris.catalog.JdbcResource;
+import org.apache.doris.catalog.JdbcTable;
 import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
+import org.apache.doris.datasource.jdbc.client.JdbcClientConfig;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
@@ -117,6 +120,41 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
                     () -> new NereidsPlanner(statement).planWithLock(insert.getLogicalQuery(),
                             PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN));
             Assertions.assertTrue(failure.getMessage().contains("changed during planning"), failure::toString);
+        }
+    }
+
+    @Test
+    public void rejectTentativeUrlBeforeClientReset() throws Exception {
+        Table sink = Env.getCurrentInternalCatalog().getDbOrMetaException("query_planning")
+                .getTableOrMetaException("sink");
+        JdbcExternalCatalog catalog = new JdbcExternalCatalog(901L, "remote", null,
+                ImmutableMap.of(JdbcResource.JDBC_URL, "jdbc:mysql://example.invalid/source"), "");
+        JdbcClient client = Mockito.mock(JdbcClient.class);
+        Mockito.when(client.getDbType()).thenReturn("mysql");
+        Mockito.when(client.getColumnsFromQuery(Mockito.anyString()))
+                .thenReturn(ImmutableList.of(new Column("k", Type.INT)));
+        Map<String, String> params = ImmutableMap.of("catalog", "remote", "query", "SELECT 1 AS k");
+        try (MockedStatic<JdbcClient> clients = Mockito.mockStatic(JdbcClient.class);
+                MockedStatic<QueryTableValueFunction> ignored = useCatalog(catalog);
+                StatementContext statement = createStatementCtx(INSERT)) {
+            clients.when(() -> JdbcClient.createJdbcClient(Mockito.any(JdbcClientConfig.class))).thenReturn(client);
+            statement.getInsertTargetTables().put(ImmutableList.of("sink"), sink);
+            statement.registerQueryTableFunction(new Properties(params));
+            statement.preloadQueryTableFunctionsBeforeLock();
+            TestQuery bound = new TestQuery(params, catalog);
+            Assertions.assertEquals(1, bound.getTableColumns().size());
+            JdbcTable original = new JdbcTable();
+            catalog.configureJdbcTable(original, "source");
+            Assertions.assertFalse(catalog.queryConnectionChanged(original));
+            catalog.tryModifyCatalogProps(ImmutableMap.of(JdbcResource.JDBC_URL, "jdbc:mysql://example.invalid/other"));
+            Assertions.assertSame(client, catalog.getJdbcClient());
+            TupleDescriptor desc = Mockito.mock(TupleDescriptor.class, Mockito.RETURNS_DEEP_STUBS);
+            Mockito.when(desc.getTable()).thenReturn(sink);
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> bound.getScanNode(null, desc, connectContext.getSessionVariable()));
+            Mockito.verify(desc, Mockito.never()).setTable(Mockito.any());
+        } finally {
+            catalog.onClose();
         }
     }
 
