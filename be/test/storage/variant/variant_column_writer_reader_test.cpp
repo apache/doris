@@ -1535,12 +1535,10 @@ public:
     Status get_path_column_reader(int32_t col_uid, PathInData relative_path,
                                   std::shared_ptr<segment_v2::ColumnReader>* column_reader,
                                   OlapReaderStatistics* stats,
-                                  const SubcolumnColumnMetaInfo::Node* node_hint = nullptr,
+                                  std::optional<int32_t> ordinal = std::nullopt,
                                   const io::IOContext* io_ctx = nullptr) override {
         ++_path_column_reader_calls;
-        DCHECK(node_hint != nullptr);
-        // Use node_hint's footer_ordinal to locate the specific ColumnMeta
-        int32_t footer_ordinal = node_hint->data.footer_ordinal;
+        const int32_t footer_ordinal = ordinal.value_or(-1);
         if (footer_ordinal < 0 || footer_ordinal >= _footer.columns_size()) {
             *column_reader = nullptr;
             return Status::OK();
