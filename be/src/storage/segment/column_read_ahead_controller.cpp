@@ -31,12 +31,12 @@
 
 namespace doris::segment_v2 {
 
-ColumnReadAheadController::ColumnReadAheadController(
-        std::shared_ptr<ColumnReader> reader, OlapReaderStatistics* stats,
-        std::shared_ptr<const io::FileReadAheadResources> resources)
+ColumnReadAheadController::ColumnReadAheadController(std::shared_ptr<ColumnReader> reader,
+                                                     const ColumnIteratorOptions& opts)
         : _reader(std::move(reader)),
-          _stats(stats),
-          _resources(std::move(resources)),
+          _use_page_cache(opts.use_page_cache),
+          _stats(opts.stats),
+          _resources(opts.file_read_ahead),
           _buffer(_resources->statistics) {
     _stats->read_ahead_stats = _resources->statistics;
 }
@@ -50,7 +50,7 @@ Status ColumnReadAheadController::_init_window(ColumnReadAheadOptions options, b
         return Status::OK();
     }
     OrdinalIndexReader* index = nullptr;
-    RETURN_IF_ERROR(_reader->get_ordinal_index_reader(index, _stats));
+    RETURN_IF_ERROR(_reader->get_ordinal_index_reader(index, _use_page_cache, _stats));
     std::vector<ColumnReadAheadPage> pages;
     pages.reserve(index->num_data_pages());
     for (auto page = index->begin(); page.valid(); page.next()) {
