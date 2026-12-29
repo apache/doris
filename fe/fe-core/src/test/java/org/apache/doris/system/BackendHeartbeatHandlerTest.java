@@ -97,7 +97,9 @@ class BackendHeartbeatHandlerTest {
 
         Env env = Mockito.mock(Env.class);
         TokenManager tokenManager = Mockito.mock(TokenManager.class);
-        Mockito.when(tokenManager.acquireToken()).thenReturn("auth-token");
+        Mockito.when(tokenManager.getSnapshot()).thenReturn(new TokenManager.Snapshot(
+                Collections.singletonList(new TokenManager.TokenEntry("T1", "auth-token")), "T1"));
+        Mockito.when(env.getEpoch()).thenReturn(1L);
         Mockito.when(env.getTokenManager()).thenReturn(tokenManager);
         Mockito.when(env.getDnsCache()).thenReturn(dnsCache);
         mockedEnv = Mockito.mockStatic(Env.class);
@@ -149,6 +151,11 @@ class BackendHeartbeatHandlerTest {
         for (TMasterInfo request : requests.getAllValues()) {
             Assertions.assertEquals(HOST, request.getBackendIp());
             Assertions.assertEquals(backend.getId(), request.getBackendId());
+            Assertions.assertEquals("auth-token", request.getAuthToken());
+            Assertions.assertEquals("T1", request.getActiveSigningTokenId());
+            Assertions.assertEquals(1, request.getTokensSize());
+            Assertions.assertEquals("T1", request.getTokens().get(0).getTokenId());
+            Assertions.assertEquals("auth-token", request.getTokens().get(0).getToken());
         }
     }
 
