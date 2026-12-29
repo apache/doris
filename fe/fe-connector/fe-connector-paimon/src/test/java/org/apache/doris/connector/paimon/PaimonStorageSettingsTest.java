@@ -47,12 +47,12 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 import software.amazon.awssdk.auth.credentials.AwsCredentials;
 import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 
-import java.io.ByteArrayInputStream;
 import java.net.URI;
-import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -66,7 +66,7 @@ public class PaimonStorageSettingsTest {
     private static final Map<String, String> HADOOP_KEYS = Map.of("fs.s3a.access.key", "hadoop-ak",
             "fs.s3a.secret.key", "hadoop-sk", "fs.s3a.session.token", "hadoop-token");
     private static final StorageProperties TYPED = typedS3(Map.of());
-    private static final Map<String, String> TYPED_PROPERTIES = TYPED.toBackendProperties().get().toMap();
+    static final Map<String, String> TYPED_PROPERTIES = TYPED.toBackendProperties().get().toMap();
     private static final Map<String, String> TYPED_HADOOP =
             TYPED.toHadoopProperties().get().toHadoopConfigurationMap();
 
@@ -119,11 +119,13 @@ public class PaimonStorageSettingsTest {
     }
 
     @Test
-    public void siteFilesCountToo() {
+    public void siteFilesCountToo(@TempDir java.nio.file.Path directory) throws Exception {
+        // Only the defaults of the Hadoop library do not count, whatever the name of a site file is.
+        java.nio.file.Path file = Files.writeString(directory.resolve("warehouse-default.xml"),
+                "<configuration><property><name>fs.s3a.bucket.warehouse.endpoint</name>"
+                        + "<value>http://site:9000</value></property></configuration>");
         Configuration conf = hadoopConf(Map.of());
-        conf.addResource(new ByteArrayInputStream(("<configuration><property>"
-                + "<name>fs.s3a.bucket.warehouse.endpoint</name><value>http://site:9000</value>"
-                + "</property></configuration>").getBytes(StandardCharsets.UTF_8)));
+        conf.addResource(new org.apache.hadoop.fs.Path(file.toUri()));
         Assertions.assertEquals("http://site:9000", backendProperties(LOCATION, conf).get("AWS_ENDPOINT"));
         Assertions.assertEquals("http://site:9000", PaimonStorageSettings.writerOptions(
                 table(LOCATION, conf), TYPED_HADOOP).get("fs.s3a.bucket.warehouse.endpoint"));
@@ -143,6 +145,25 @@ public class PaimonStorageSettingsTest {
     }
 
     @Test
+    public void javaWriterGetsTheSettingsOfFe() {
+        // It uses S3A as FE does, which combines these settings with those of a bucket.
+        Map<String, String> settings = Map.of("fs.s3a.endpoint", " hadoop:9000 ", "fs.s3a.endpoint.region", "",
+                "fs.s3a.connection.ssl.enabled", "true", "fs.s3a.session.token", "hadoop-token",
+                "fs.s3a.aws.credentials.provider.mapping", "com.example.Keys=" + TEMPORARY,
+                "fs.s3a.bucket.warehouse.connection.ssl.enabled", "false",
+                "fs.s3a.bucket.warehouse.aws.credentials.provider", "com.example.Keys");
+        Configuration conf = hadoopConf(settings);
+        // A directory of FE can be missing in BE.
+        conf.set("fs.s3a.buffer.dir", "/fe");
+        Map<String, String> typed = new HashMap<>(TYPED_HADOOP);
+        typed.putAll(TYPED_PROPERTIES);
+        Map<String, String> expected = new HashMap<>(typed);
+        expected.putAll(settings);
+        expected.put("AWS_ENDPOINT", "https://hadoop:9000");
+        Assertions.assertEquals(expected, PaimonStorageSettings.writerOptions(table(LOCATION, conf), typed));
+    }
+
+    @Test
     public void bareEndpointGetsTheProtocolThatS3aUses() {
         String ssl = "fs.s3a.connection.ssl.enabled";
         Assertions.assertEquals("http://hadoop:9000",
@@ -152,9 +173,6 @@ public class PaimonStorageSettingsTest {
         // S3A uses HTTPS by default, while a configuration item decides in BE.
         Assertions.assertEquals("https://hadoop:9000",
                 backendProperties(Map.of("fs.s3a.endpoint", "hadoop:9000")).get("AWS_ENDPOINT"));
-        // Without an endpoint, S3A uses the one of AWS.
-        Assertions.assertFalse(backendProperties(
-                Map.of("fs.s3a.endpoint", " ", ssl, "false")).containsKey("AWS_ENDPOINT"));
         // A typed endpoint only changes with a Hadoop key.
         List<StorageProperties> typed = List.of(typedS3(Map.of("AWS_ENDPOINT", "typed:9000")));
         Map.of("", "typed:9000", "true", "https://typed:9000").forEach((flag, endpoint) -> {
@@ -166,6 +184,28 @@ public class PaimonStorageSettingsTest {
             Assertions.assertEquals(endpoint, PaimonStorageSettings.backendProperties(
                     typed, table, table.location()).get("AWS_ENDPOINT"));
         });
+    }
+
+    @Test
+    public void serverOfAwsIsTheOneOfTheRegion() {
+        Map<String, String> typed = new HashMap<>(TYPED_HADOOP);
+        typed.putAll(TYPED_PROPERTIES);
+        for (String endpoint : List.of("", "s3.amazonaws.com", "http://s3.amazonaws.com")) {
+            // S3A leaves the server to the AWS library here, which always uses HTTPS. BE needs its name.
+            FileStoreTable table = table(LOCATION, hadoopConf(Map.of("fs.s3a.endpoint", endpoint,
+                    "fs.s3a.endpoint.region", "eu-west-1", "fs.s3a.connection.ssl.enabled", "false")));
+            Assertions.assertEquals("https://s3.eu-west-1.amazonaws.com", PaimonStorageSettings.backendProperties(
+                    List.of(TYPED), table, table.location()).get("AWS_ENDPOINT"), endpoint);
+            // S3A in the Java writer only finds buckets in other regions if it can choose the server.
+            Map<String, String> options = PaimonStorageSettings.writerOptions(table, typed);
+            Assertions.assertEquals("https://s3.eu-west-1.amazonaws.com", options.get("AWS_ENDPOINT"), endpoint);
+            Assertions.assertEquals(endpoint, options.get("fs.s3a.endpoint"));
+        }
+        // Without a region, only BE cannot open the files. It reports that the region is missing.
+        Configuration conf = new Configuration();
+        conf.set("fs.s3a.endpoint", "s3.amazonaws.com");
+        Assertions.assertEquals(Map.of("AWS_ENDPOINT", "https://s3.amazonaws.com"),
+                PaimonStorageSettings.backendProperties(List.of(), table(LOCATION, conf), new Path(LOCATION)));
     }
 
     @Test
@@ -199,10 +239,40 @@ public class PaimonStorageSettingsTest {
         Assertions.assertEquals("true", properties.get("use_path_style"));
         // S3A finds the region itself if there is none, BE needs one.
         Assertions.assertEquals(TYPED_PROPERTIES, backendProperties(Map.of("fs.s3a.endpoint.region", "")));
+        // A region belongs to an endpoint. This is a REST catalog, where S3A does not know the typed endpoint.
+        Configuration conf = new Configuration();
+        conf.set("fs.s3a.endpoint.region", "eu-west-1");
+        Assertions.assertEquals(TYPED_PROPERTIES, backendProperties(LOCATION, conf));
         // S3A takes a value that is no boolean for false, BE rejects it.
         FileStoreTable table = table(LOCATION, hadoopConf(Map.of("fs.s3a.path.style.access", "maybe")));
         Assertions.assertEquals("false", PaimonStorageSettings.backendProperties(
                 List.of(typedS3(Map.of("use_path_style", "true"))), table, table.location()).get("use_path_style"));
+    }
+
+    @Test
+    public void nameOfAnAwsEndpointHasTheRegion() {
+        // S3A corrects a wrong region itself, BE does not.
+        Map<String, String> regions = Map.of(
+                "https://s3.eu-west-1.amazonaws.com", "eu-west-1",
+                "s3-us-west-2.amazonaws.com", "us-west-2",
+                "https://s3.dualstack.us-gov-west-1.amazonaws.com", "us-gov-west-1",
+                "https://s3.cn-north-1.amazonaws.com.cn", "cn-north-1",
+                "https://vpce-1a.s3.us-west-2.vpce.amazonaws.com", "us-west-2");
+        regions.forEach((endpoint, region) -> {
+            Assertions.assertEquals(region, backendProperties(
+                    Map.of("fs.s3a.bucket.warehouse.endpoint", endpoint)).get("AWS_REGION"), endpoint);
+            // The same holds for a typed endpoint if a Hadoop key replaces the typed region.
+            List<StorageProperties> typed = List.of(typedS3(Map.of("AWS_ENDPOINT", endpoint, "AWS_REGION", "wrong")));
+            Map.of("", region, "wrong", "wrong").forEach((hadoopRegion, expected) -> {
+                FileStoreTable table = table(LOCATION, hadoopConf(
+                        Map.of("fs.s3a.endpoint", endpoint, "fs.s3a.endpoint.region", hadoopRegion)));
+                Assertions.assertEquals(expected, PaimonStorageSettings.backendProperties(
+                        typed, table, table.location()).get("AWS_REGION"), endpoint);
+            });
+        });
+        // This name has none.
+        Assertions.assertEquals("us-east-1", backendProperties(
+                Map.of("fs.s3a.endpoint", "https://s3-accelerate.amazonaws.com")).get("AWS_REGION"));
     }
 
     @Test
@@ -229,6 +299,7 @@ public class PaimonStorageSettingsTest {
     public void staticKeysAreTheOnesThatS3aFinds() throws Exception {
         String provider = "fs.s3a.aws.credentials.provider";
         String bucket = "fs.s3a.bucket.warehouse.";
+        String mapping = "aws.credentials.provider.mapping";
         for (Map<String, String> settings : List.of(
                 // The typed keys select SimpleAWSCredentialsProvider, which ignores a session token.
                 Map.<String, String>of(),
@@ -236,6 +307,11 @@ public class PaimonStorageSettingsTest {
                 Map.of(provider, TEMPORARY + " ,\n" + SIMPLE),
                 Map.of(provider, SIMPLE + "," + TEMPORARY),
                 Map.of(provider, TEMPORARY + "," + SIMPLE, "fs.s3a.session.token", ""),
+                // S3A can replace a provider with another one.
+                Map.of("fs.s3a." + mapping, SIMPLE + " = " + TEMPORARY),
+                Map.of(provider, TEMPORARY, bucket + mapping, TEMPORARY + "=" + SIMPLE),
+                Map.of(provider, "com.example.Keys", "fs.s3a." + mapping,
+                        "com.example.Other=" + TEMPORARY + ",\n com.example.Keys=" + SIMPLE),
                 Map.of(bucket + "access.key", "bucket-ak", bucket + "secret.key", "bucket-sk"),
                 Map.of(bucket + "access.key", "bucket-ak", bucket + "secret.key", "bucket-sk",
                         bucket + "fs.s3a.access.key", "long-ak", bucket + "fs.s3a.secret.key", "long-sk"))) {
@@ -270,6 +346,7 @@ public class PaimonStorageSettingsTest {
         for (Map<String, String> settings : List.of(
                 Map.of(provider, iam),
                 Map.of(provider, iam + "," + SIMPLE),
+                Map.of(provider + ".mapping", SIMPLE + "=" + iam),
                 // An empty list starts with the environment variables of FE.
                 Map.of(provider, ""),
                 // The keys in a credential file win over the ones of the catalog.

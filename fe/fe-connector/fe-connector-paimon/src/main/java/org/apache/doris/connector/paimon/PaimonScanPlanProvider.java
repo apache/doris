@@ -3255,6 +3255,13 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 backendProperties.put(key.substring(ScanNodePropertyKeys.LOCATION_PREFIX.length()), value);
             }
         });
+        if (PaimonStorageSettings.bucketsDiffer(source)) {
+            // A descriptor can name any bucket, but BE opens all of them with these properties. Only the typed ones
+            // do not belong to a certain bucket.
+            backendProperties.keySet().removeAll(
+                    backendStorageProperties(source, PaimonStorageSettings.location(source)).keySet());
+            backendProperties.putAll(backendStorageProperties(null, null));
+        }
         TPaimonBlobResource paimonBlobResource = new TPaimonBlobResource()
                 .setFileType(fileType).setProperties(backendProperties);
         if (fileType == TFileType.FILE_HDFS || fileType == TFileType.FILE_BROKER) {

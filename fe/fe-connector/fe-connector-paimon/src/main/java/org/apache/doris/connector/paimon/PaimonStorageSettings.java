@@ -27,6 +27,8 @@ import org.apache.paimon.rest.RESTTokenFileIO;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
+import software.amazon.awssdk.regions.Region;
+import software.amazon.awssdk.services.s3.S3Client;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -35,6 +37,8 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.function.UnaryOperator;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * The storage settings with which BE opens the files of a Paimon table.
@@ -47,6 +51,12 @@ final class PaimonStorageSettings {
     private static final String S3A_PREFIX = "fs.s3a.";
     private static final String S3A_BUCKET_PREFIX = "fs.s3a.bucket.";
     private static final String S3A_FILE_SYSTEM = "org.apache.hadoop.fs.s3a.S3AFileSystem";
+    private static final String[] HADOOP_DEFAULTS = {"core-default.xml"};
+    /** The end of an endpoint for one region of AWS, such as s3.eu-west-1.amazonaws.com. */
+    private static final Pattern AWS_ENDPOINT =
+            Pattern.compile("[./-]([a-z]{2}(-[a-z]+)+-\\d+)(\\.vpce)?\\.amazonaws\\.com");
+    private static final String SSL = "connection.ssl.enabled";
+    private static final String PROVIDER_MAPPING = "aws.credentials.provider.mapping";
     private static final String STATIC_KEYS = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider";
     private static final String TEMPORARY_KEYS = "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
     /** The S3A settings that have another name in BE. */
@@ -85,9 +95,13 @@ final class PaimonStorageSettings {
         Configuration conf = hadoopConf(table);
         if (usesS3a(conf, table.location())) {
             translate(conf, List.of(S3A_PREFIX), options);
-            // The library of the Java writer applies the settings of each bucket itself.
-            conf.getPropsWithPrefix(S3A_BUCKET_PREFIX)
-                    .forEach((name, value) -> options.put(S3A_BUCKET_PREFIX + name, value));
+            // The Java writer uses S3A as FE does, so it gets the settings of FE, also those of other buckets.
+            conf.getPropsWithPrefix(S3A_PREFIX).forEach((name, value) -> {
+                if ((BACKEND_NAMES.containsKey(name) || name.equals(SSL) || name.equals(PROVIDER_MAPPING)
+                        || name.startsWith("bucket.")) && !isHadoopDefault(conf, S3A_PREFIX + name)) {
+                    options.put(S3A_PREFIX + name, value);
+                }
+            });
         }
         return options;
     }
@@ -110,34 +124,23 @@ final class PaimonStorageSettings {
                 && S3A_FILE_SYSTEM.equals(conf.get("fs." + path.toUri().getScheme() + ".impl"));
     }
 
-    /** Returns whether a setting only has the value that the Hadoop libraries bring along. */
-    static boolean isHadoopDefault(Configuration conf, String name) {
-        String[] sources = conf.getPropertySources(name);
-        return sources != null && sources.length > 0
-                && Arrays.stream(sources).allMatch(source -> source.endsWith("-default.xml"));
+    /** Returns whether single buckets have settings of their own, so that no set of properties fits all of them. */
+    static boolean bucketsDiffer(Table table) {
+        Configuration conf = hadoopConf(table);
+        return conf != null && !conf.getPropsWithPrefix(S3A_BUCKET_PREFIX).isEmpty();
+    }
+
+    /** A default of the Hadoop library does not replace a typed property. The source of a site file is its path. */
+    private static boolean isHadoopDefault(Configuration conf, String key) {
+        return Arrays.equals(HADOOP_DEFAULTS, conf.getPropertySources(key));
     }
 
     /** Replaces typed properties with the S3A settings of {@code conf}, where the first prefix wins. */
     private static void translate(Configuration conf, List<String> prefixes, Map<String, String> properties) {
-        // A default of Hadoop does not replace a typed property.
         UnaryOperator<String> s3a = name -> prefixes.stream().map(prefix -> prefix + name)
                 .filter(key -> conf.get(key) != null && !isHadoopDefault(conf, key))
                 .findFirst().map(conf::getTrimmed).orElse(null);
-        String endpoint = s3a.apply("endpoint");
-        if ("".equals(endpoint)) {
-            properties.remove("AWS_ENDPOINT");
-        } else if (endpoint != null) {
-            // For an endpoint without a protocol, this flag decides in S3A, and a configuration item in BE.
-            String ssl = s3a.apply("connection.ssl.enabled");
-            if (!endpoint.contains("://") && (ssl != null || !endpoint.equals(properties.get("AWS_ENDPOINT")))) {
-                endpoint = ("false".equalsIgnoreCase(ssl) ? "http://" : "https://") + endpoint;
-            }
-            properties.put("AWS_ENDPOINT", endpoint);
-        }
-        String region = s3a.apply("endpoint.region");
-        if (StringUtils.isNotEmpty(region)) {
-            properties.put("AWS_REGION", region);
-        }
+        translateServer(s3a, properties);
         String pathStyle = s3a.apply("path.style.access");
         if (pathStyle != null && !pathStyle.equalsIgnoreCase(properties.get("use_path_style"))) {
             // S3A takes everything but true for false, while BE rejects other values.
@@ -145,9 +148,36 @@ final class PaimonStorageSettings {
         }
 
         translateKeys(conf, s3a, properties);
-        // The S3 libraries of BE accept both names of a setting, so both need the same value.
+        // The Rust library accepts both names of a setting, so both need the same value.
         BACKEND_NAMES.forEach((name, backendName) ->
                 properties.computeIfPresent(S3A_PREFIX + name, (key, value) -> properties.get(backendName)));
+    }
+
+    /** Passes endpoint and region on, unless S3A has the typed ones. */
+    private static void translateServer(UnaryOperator<String> s3a, Map<String, String> properties) {
+        String endpoint = s3a.apply("endpoint");
+        String region = s3a.apply("endpoint.region");
+        String ssl = s3a.apply(SSL);
+        // A region belongs to its endpoint, so it does not count alone.
+        if (endpoint == null || (ssl == null && endpoint.equals(properties.get("AWS_ENDPOINT"))
+                && Objects.equals(region, properties.get("AWS_REGION")))) {
+            return;
+        }
+        // S3A corrects a wrong region itself, BE does not. The name of an AWS endpoint has the right one.
+        Matcher awsEndpoint = AWS_ENDPOINT.matcher(endpoint);
+        region = awsEndpoint.find() ? awsEndpoint.group(1) : region;
+        if (StringUtils.isNotEmpty(region)) {
+            properties.put("AWS_REGION", region);
+        }
+        if (endpoint.isEmpty() || endpoint.endsWith("s3.amazonaws.com")) {
+            // S3A leaves the server to the AWS library here, which takes the one of the region.
+            endpoint = "https://" + S3Client.serviceMetadata().endpointFor(
+                    Region.of(StringUtils.defaultIfEmpty(properties.get("AWS_REGION"), "us-east-1")));
+        } else if (!endpoint.contains("://")) {
+            // This flag decides about the protocol in S3A, and a configuration item in BE.
+            endpoint = ("false".equalsIgnoreCase(ssl) ? "http://" : "https://") + endpoint;
+        }
+        properties.put("AWS_ENDPOINT", endpoint);
     }
 
     /** Passes the keys on that S3A finds in its settings. With any other identity, BE keeps the typed one. */
@@ -165,7 +195,11 @@ final class PaimonStorageSettings {
         // The first provider that finds its keys wins. By default, S3A starts with these two.
         String providers = Objects.requireNonNullElse(
                 s3a.apply("aws.credentials.provider"), TEMPORARY_KEYS + "," + STATIC_KEYS);
+        // S3A replaces a provider that has an entry here.
+        Map<String, String> replacements = org.apache.hadoop.util.StringUtils.getTrimmedStringCollectionSplitByEquals(
+                s3a.apply(PROVIDER_MAPPING));
         String provider = Arrays.stream(StringUtils.split(providers, ", \t\r\n"))
+                .map(name -> replacements.getOrDefault(name, name))
                 .filter(name -> !name.equals(TEMPORARY_KEYS) || StringUtils.isNotEmpty(token)).findFirst().orElse("");
         boolean usesToken = provider.equals(TEMPORARY_KEYS);
         if (StringUtils.isAnyEmpty(accessKey, secretKey) || !(usesToken || provider.equals(STATIC_KEYS))) {

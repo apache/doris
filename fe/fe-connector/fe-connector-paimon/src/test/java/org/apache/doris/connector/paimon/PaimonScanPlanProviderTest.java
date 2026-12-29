@@ -586,11 +586,7 @@ public class PaimonScanPlanProviderTest {
     @Test
     public void s3aKeysOfTheCatalogReachEveryReader(@TempDir Path directory) throws Exception {
         // FE reads the metadata from the server that the Hadoop key names, so BE has to read the files there.
-        FileStoreTable table = PaimonStorageSettingsTest.createTable(
-                directory, Map.of("fs.s3a.endpoint", "http://hadoop:9000"), Schema.newBuilder()
-                        .column("id", DataTypes.INT()).column("payload", DataTypes.BLOB()).option("bucket", "-1")
-                        .option("blob-field", "payload").option("blob-as-descriptor", "true")
-                        .option("row-tracking.enabled", "true").option("data-evolution.enabled", "true").build());
+        FileStoreTable table = blobTable(directory, Map.of("fs.s3a.endpoint", "http://hadoop:9000"));
         PaimonScanPlanProvider provider = s3aProvider(table, Collections.emptyMap());
         PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
         ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader", "true"));
@@ -604,10 +600,7 @@ public class PaimonScanPlanProviderTest {
                 Base64.getDecoder().decode(properties.get("paimon.table_descriptor")));
         Assertions.assertEquals("http://hadoop:9000", descriptor.getStorageOptions().get("s3.endpoint"));
 
-        TFileScanRangeParams params = new TFileScanRangeParams();
-        provider.populateScanLevelParams(params, properties);
-        Assertions.assertEquals("http://hadoop:9000", params.getBlobReadResources().get("raw")
-                .getPaimonResource().getProperties().get("AWS_ENDPOINT"));
+        Assertions.assertEquals("http://hadoop:9000", payloadProperties(provider, properties).get("AWS_ENDPOINT"));
 
         // Settings that a REST catalog vends for the table still win.
         properties = s3aProvider(table, Map.of("AWS_ENDPOINT", "http://vended:9000"))
@@ -621,6 +614,26 @@ public class PaimonScanPlanProviderTest {
             system.setSysBaseTable(base);
             properties = provider.getScanNodeProperties(session, system, columns, Optional.empty());
             Assertions.assertEquals("http://hadoop:9000", properties.get("location.AWS_ENDPOINT"));
+        }
+    }
+
+    @Test
+    public void payloadsKeepTheTypedPropertiesIfBucketsDiffer(@TempDir Path directory) throws Exception {
+        // A descriptor can name any bucket, while BE opens all payloads of a scan with the same properties.
+        for (Map<String, String> catalog : List.of(
+                Map.of("fs.s3a.bucket.warehouse.endpoint", "http://hadoop:9000",
+                        "fs.s3a.bucket.warehouse.session.token", "hadoop-token",
+                        "fs.s3a.bucket.warehouse.aws.credentials.provider",
+                        "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider"),
+                Map.of("fs.s3a.endpoint", "http://hadoop:9000", "fs.s3a.bucket.other.endpoint", "http://other:9000"))) {
+            FileStoreTable table = blobTable(Files.createTempDirectory(directory, "warehouse"), catalog);
+            PaimonScanPlanProvider provider = s3aProvider(table, Collections.emptyMap());
+            Map<String, String> properties = provider.getScanNodeProperties(sessionWithProps(Collections.emptyMap()),
+                    new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList()),
+                    Collections.singletonList(new PaimonColumnHandle("payload", 1)), Optional.empty());
+            Assertions.assertEquals("http://hadoop:9000", properties.get("location.AWS_ENDPOINT"));
+            Assertions.assertEquals(PaimonStorageSettingsTest.TYPED_PROPERTIES,
+                    payloadProperties(provider, properties), catalog.toString());
         }
     }
 
@@ -726,6 +739,20 @@ public class PaimonScanPlanProviderTest {
                 s3aTable(directory.resolve("keys"), Collections.emptyMap(), Collections.emptyMap()), true));
         Assertions.assertEquals("PAIMON_NATIVE", readerOf(
                 s3aTable(directory.resolve("token"), token, Collections.emptyMap()), true));
+    }
+
+    private static FileStoreTable blobTable(Path directory, Map<String, String> catalogProperties) throws Exception {
+        return PaimonStorageSettingsTest.createTable(directory, catalogProperties, Schema.newBuilder()
+                .column("id", DataTypes.INT()).column("payload", DataTypes.BLOB()).option("bucket", "-1")
+                .option("blob-field", "payload").option("blob-as-descriptor", "true")
+                .option("row-tracking.enabled", "true").option("data-evolution.enabled", "true").build());
+    }
+
+    /** Returns the settings with which BE reads the payloads of BLOB descriptors. */
+    private static Map<String, String> payloadProperties(PaimonScanPlanProvider provider, Map<String, String> scan) {
+        TFileScanRangeParams params = new TFileScanRangeParams();
+        provider.populateScanLevelParams(params, scan);
+        return params.getBlobReadResources().get("raw").getPaimonResource().getProperties();
     }
 
     private static Map<String, String> externalPaths(Path directory) {

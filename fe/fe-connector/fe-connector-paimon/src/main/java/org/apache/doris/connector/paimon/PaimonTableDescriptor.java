@@ -30,6 +30,7 @@ import org.apache.paimon.table.CatalogEnvironment;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.utils.JsonSerdeUtil;
 
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Locale;
@@ -88,9 +89,11 @@ public final class PaimonTableDescriptor {
             context.setOptions(environment.catalogContext().options().toMap());
             Map<String, String> hadoopConfig = new HashMap<>();
             environment.catalogContext().hadoopConf().forEach(entry -> {
+                String[] sources = environment.catalogContext().hadoopConf().getPropertySources(entry.getKey());
                 // Both sides ship the same Hadoop defaults. Carry site files and explicit overrides,
                 // rather than copying thousands of built-in settings into each descriptor.
-                if (!PaimonStorageSettings.isHadoopDefault(environment.catalogContext().hadoopConf(), entry.getKey())) {
+                if (sources == null || sources.length == 0
+                        || Arrays.stream(sources).anyMatch(source -> !source.endsWith("-default.xml"))) {
                     hadoopConfig.put(entry.getKey(), entry.getValue());
                 }
             });
