@@ -81,12 +81,14 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
     private Map<Slot, List<CollectAccessPathResult>> scanSlotToAccessPaths = new LinkedHashMap<>();
     private boolean skipMetaPath;
     private boolean logicalOnly;
+    private Plan logicalRoot;
     // Share the retry budget across nested recursive terms to bound planner work.
     private int remainingRecursiveRevisits = 8;
 
     // Validation must see metadata-only accesses before physical pruning normalizes them.
     Map<Slot, List<CollectAccessPathResult>> collectLogicalPaths(Plan root, StatementContext context) {
         logicalOnly = true;
+        logicalRoot = root;
         return collect(root, context);
     }
 
@@ -476,13 +478,15 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 context, allSlotToAccessPaths, false, skipMetaPath, true);
         // A later iteration can swap a projected column with an initially unused one.
         // Start the latter as a discarded copy so its alias cannot force a whole-value read.
-        if (union.getOutput().stream().anyMatch(slot -> allSlotToAccessPaths.containsKey(slot.getExprId().asInt()))) {
-            for (Slot slot : union.getOutput()) {
-                int id = slot.getExprId().asInt();
-                if (!allSlotToAccessPaths.containsKey(id)) {
-                    allSlotToAccessPaths.put(id, new CollectAccessPathResult(
-                            List.of(slot.getName()), false, ColumnAccessPathType.META));
-                }
+        for (Slot slot : union.getOutput()) {
+            int id = slot.getExprId().asInt();
+            // A constant outer projection can discard every output. A bare plan root,
+            // on the other hand, returns its slots even without a consumer expression.
+            if (logicalRoot.getOutputSet().contains(slot)) {
+                expressions.collect(slot);
+            } else if (!allSlotToAccessPaths.containsKey(id)) {
+                allSlotToAccessPaths.put(id, new CollectAccessPathResult(
+                        List.of(slot.getName()), false, ColumnAccessPathType.META));
             }
         }
         // A recursive filter or expression can read additional fields of the previous iteration.

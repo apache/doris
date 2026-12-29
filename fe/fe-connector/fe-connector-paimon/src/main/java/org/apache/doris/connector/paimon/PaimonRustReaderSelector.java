@@ -66,6 +66,7 @@ final class PaimonRustReaderSelector {
     private final boolean incrementalRead;
     private final boolean projectedVariant;
     private final boolean partialUpdateOrAggregateWithDeletionVectors;
+    private final boolean usesReducer;
     private final boolean deletionVectorsMergeOnRead;
 
     PaimonRustReaderSelector(ConnectorSession session, boolean backendsSupportRust,
@@ -85,9 +86,9 @@ final class PaimonRustReaderSelector {
         this.backendStorageProperties = backendStorageProperties;
         CoreOptions options = table.coreOptions();
         CoreOptions.MergeEngine mergeEngine = options.mergeEngine();
-        partialUpdateOrAggregateWithDeletionVectors = options.deletionVectorsEnabled()
-                && (mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
-                        || mergeEngine == CoreOptions.MergeEngine.AGGREGATE);
+        usesReducer = mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
+                || mergeEngine == CoreOptions.MergeEngine.AGGREGATE;
+        partialUpdateOrAggregateWithDeletionVectors = options.deletionVectorsEnabled() && usesReducer;
         TableSchema schema = table.schema();
         String mergeOnRead = schema.options().get(DELETION_VECTORS_MERGE_ON_READ);
         deletionVectorsMergeOnRead = options.deletionVectorsEnabled() && "true".equalsIgnoreCase(mergeOnRead);
@@ -121,6 +122,14 @@ final class PaimonRustReaderSelector {
 
     boolean canPlanVectorSearch() {
         return scanCompatible && !incrementalRead && !projectedVariant && !capabilities.requiresDeleteCounts();
+    }
+
+    boolean canReadAudit(DataSplit split) {
+        // Rust's aggregation and partial-update reducers omit lone deletes. Audit reads
+        // must retain their row kind, sequence number and original payload.
+        return !split.isStreaming() && (!usesReducer
+                || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().orElse(-1L) == 0L))
+                && canRead(split);
     }
 
     boolean canRead(DataSplit split) {

@@ -120,6 +120,20 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
         check("select id from audit_values\$audit_log where v=11", [], true)
         check("select id from audit_values\$audit_log where rowkind='-D'", [[2]], false, true)
 
+        ["aggregation", "partial-update"].each { engine ->
+            String name = "audit_" + engine.replace('-', '_')
+            String sum = engine == "aggregation" ? ", 'fields.v.aggregate-function'='sum'" : ""
+            createPk(name, "v INT, op STRING", ", 'merge-engine'='${engine}', 'rowkind.field'='op' ${sum}")
+            4.times { sql "INSERT INTO ${name} VALUES (1,1,'+I')" }
+            int value = engine == "aggregation" ? 4 : 1
+            String audit = "select rowkind,id,v from ${name}\$audit_log order by id"
+            check(audit, [["+I",1,value]], true)
+            // Only the audit read must preserve this delete without a preceding insert.
+            sql "INSERT INTO ${name} VALUES (2,9,'-D')"
+            check("select id,v from ${name}", [[1,value]], true)
+            check(audit, [["+I",1,value],["-D",2,9]], false)
+        }
+
         sql """CREATE TABLE variant_values (id INT, payload VARIANT) ENGINE=paimon
             PROPERTIES ('bucket'='-1', 'file.format'='parquet')"""
         sql """INSERT INTO variant_values VALUES (1,parse_to_variant('{"n":7}')), (2,CAST(NULL AS VARIANT))"""

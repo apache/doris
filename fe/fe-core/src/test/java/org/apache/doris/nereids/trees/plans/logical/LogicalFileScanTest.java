@@ -744,6 +744,17 @@ public class LogicalFileScanTest {
                     Assertions.assertTrue(paths.isEmpty() || Boolean.TRUE.equals(paths.get(List.of("payload"))));
                 }
                 statement.resetConnectorStatementScope();
+                if (qualifier == Qualifier.ALL && filter) {
+                    collectAndPrune(new LogicalProject<>(List.of(new Alias(new IntegerLiteral(1))), recursive), job);
+                    paths = statement.getConnectorReadPaths(left.getExprId());
+                    Assertions.assertTrue(paths.containsKey(List.of("payload", "detail")));
+                    Assertions.assertFalse(paths.containsKey(List.of("payload")));
+                    statement.resetConnectorStatementScope();
+                    collectAndPrune(recursive, job);
+                    paths = statement.getConnectorReadPaths(left.getExprId());
+                    Assertions.assertTrue(paths.isEmpty() || Boolean.TRUE.equals(paths.get(List.of("payload"))));
+                }
+                statement.resetConnectorStatementScope();
             }
         }
         Alias second = new Alias(new Nullable(left));

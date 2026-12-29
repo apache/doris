@@ -266,6 +266,27 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("unknown.parquet", id, null))));
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"aggregation", "partial-update"})
+    public void auditRequiresKnownZeroDeletesForReducers(String engine) throws Exception {
+        Path location = new Path(fileLocation("audit-" + engine));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
+                .option("merge-engine", engine).build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataFileMeta clean = keyedFile("clean.parquet", 0, 0L);
+        Assertions.assertTrue(reader.canReadAudit(split(false, false, clean)));
+        Assertions.assertFalse(reader.canReadAudit(split(true, clean)));
+        for (Long deletes : Arrays.asList(1L, null)) {
+            DataSplit change = split(false, false, clean, keyedFile("change.parquet", 0, deletes));
+            Assertions.assertTrue(reader.canRead(change));
+            Assertions.assertFalse(reader.canReadAudit(change));
+        }
+    }
+
     @Test
     public void normalizationPreservesFallbackBranchOnTheWire() throws Exception {
         for (boolean fallback : List.of(false, true)) {

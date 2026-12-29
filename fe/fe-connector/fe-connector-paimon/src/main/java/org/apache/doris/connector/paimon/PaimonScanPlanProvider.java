@@ -1355,8 +1355,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             if (hasBlobProjection && nativeEligible) {
                 nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
             }
-            boolean rustEligible = rustReaderSelector != null && !(audit && dataSplit.isStreaming())
-                    && rustReaderSelector.canRead(dataSplit);
+            boolean rustEligible = rustReaderSelector != null
+                    && (audit ? rustReaderSelector.canReadAudit(dataSplit) : rustReaderSelector.canRead(dataSplit));
             boolean needsSdkCast = false;
             boolean checkCasts = nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown);
             if (checkCasts && physicalSource.get() instanceof FileStoreTable schemaSource) {

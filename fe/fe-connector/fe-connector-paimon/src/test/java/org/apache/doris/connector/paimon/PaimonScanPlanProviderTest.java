@@ -5672,6 +5672,57 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"aggregation,2", "aggregation,1", "partial-update,2", "deduplicate,2"})
+    public void auditRetainsDeletesAndSequenceNumbers(String engine, int deletedId, @TempDir Path warehouse)
+            throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.INT()).primaryKey("id").option("bucket", "1")
+                .option("merge-engine", engine).option("write-only", "true")
+                .option("deletion-vectors.enabled", "false").option("table-read.sequence-number.enabled", "true");
+        if ("aggregation".equals(engine)) {
+            schema.option("fields.v.aggregate-function", "sum")
+                    .option("aggregation.remove-record-on-delete", "false");
+        }
+        new FileSystemSchemaManager(io, location).createTable(schema.build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = table;
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        ConnectorSession session = sessionWithProps(Map.of(
+                "enable_paimon_rust_reader", "true", "enable_file_scanner_v2", "true"));
+        for (int i = 0; i < 4; i++) {
+            commitRows(table, GenericRow.of(1, 1));
+        }
+        for (boolean deleted : List.of(false, true)) {
+            if (deleted) {
+                commitRows(table, GenericRow.ofKind(RowKind.DELETE, deletedId, 9));
+            }
+            ConnectorScanRequest request = ConnectorScanRequest.builder(auditHandle(table), List.of(
+                    new PaimonColumnHandle("rowkind", 0), new PaimonColumnHandle("_SEQUENCE_NUMBER", 1),
+                    new PaimonColumnHandle("id", 2), new PaimonColumnHandle("v", 3)))
+                    .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
+            List<ConnectorScanRange> ranges = provider.planScan(session, request);
+            Assertions.assertEquals(1, ranges.size());
+            boolean jni = deleted && !"deduplicate".equals(engine);
+            Assertions.assertEquals(jni ? "PAIMON_JNI" : "PAIMON_RUST_AUDIT",
+                    ranges.get(0).getProperties().get("paimon.reader_type"));
+            if (jni) {
+                List<String> rows = new ArrayList<>();
+                try (RecordReader<InternalRow> reader = SystemTableLoader.load("audit_log", table)
+                        .newReadBuilder().newRead().createReader(deserializeJniSplits(ranges))) {
+                    reader.forEachRemaining(row -> rows.add(row.getString(0) + " " + row.getLong(1)
+                            + " " + row.getInt(2) + " " + row.getInt(3)));
+                }
+                // A same-key retraction advances the sequence even though the aggregate survives.
+                String first = "aggregation".equals(engine) ? "+I 3 1 4" : "+I 3 1 1";
+                Assertions.assertEquals(deletedId == 1 ? List.of("+I 4 1 -5") : List.of(first, "-D 4 2 9"), rows);
+            }
+        }
+    }
+
     @Test
     public void legacyAuditMergeRespectsDeleteBudget(@TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
