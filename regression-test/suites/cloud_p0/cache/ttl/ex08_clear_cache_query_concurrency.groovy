@@ -76,7 +76,7 @@ suite("ex08_clear_cache_query_concurrency") {
                     try {
                         httpTest {
                             endpoint ""
-                            uri clearUrl
+                            opsUri clearUrl
                             op "get"
                             body ""
                             check { respCode, body ->

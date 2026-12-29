@@ -197,6 +197,36 @@ static void scatter_scan_blocks_to_result_block(
     }
 }
 
+ScannerScheduler* RowIdStorageReader::select_scan_scheduler(const PMultiGetRequestV2& request,
+                                                            ScannerScheduler* local,
+                                                            ScannerScheduler* remote) {
+    auto files = ExecEnv::GetInstance()->get_id_manager()->get_id_file_map(request.query_id());
+    if (!files) {
+        return remote;
+    }
+
+    // Match OLAP and file scan scheduling, regardless of where the rowset is stored.
+    // As in read_by_rowids(), each block represents one relation, so its first file
+    // identifies the scan type. An external relation keeps the whole RPC on the remote pool.
+    bool has_rows = false;
+    for (const auto& block : request.request_block_descs()) {
+        // A reused descriptor with no rows can retain the previous batch's version.
+        if (block.row_id_size() == 0) {
+            continue;
+        }
+        if (block.file_id_size() != block.row_id_size() ||
+            block.row_location_version() != static_cast<uint32_t>(ROW_VERSION::FILE_LOCAL_ROW_ID)) {
+            return remote;
+        }
+        auto mapping = files->get_file_mapping(block.file_id(0));
+        if (!mapping || mapping->type != FileMappingType::INTERNAL) {
+            return remote;
+        }
+        has_rows = true;
+    }
+    return has_rows ? local : remote;
+}
+
 void RowIdStorageReader::read_by_rowids_for_rpc(const PMultiGetRequestV2& request,
                                                 PMultiGetResponseV2* response) {
     Status st = Status::OK();

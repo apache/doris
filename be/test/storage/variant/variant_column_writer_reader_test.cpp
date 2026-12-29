@@ -32,6 +32,7 @@
 
 #include "common/config.h"
 #include "core/column/column_array.h"
+#include "core/column/column_decimal.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
@@ -528,6 +529,19 @@ TEST(VariantPathBuilderTest, PromotesCompatibleDecimalScalesInEitherOrderAndInsi
         verify(reverse, false);
         verify(reverse, true);
     }
+}
+
+TEST(VariantPathBuilderTest, DecimalPrecisionIgnoresHiddenNullPayload) {
+    // CAST can leave arbitrary payloads in NULL slots. Make the regression deterministic
+    // even when the allocator happens to return zero-filled memory.
+    auto values = ColumnDecimal128V3::create(3, 4);
+    values->get_data()[0] = Decimal128V3(12300);
+    values->get_data()[1] = Decimal128V3(123456789);
+    values->get_data()[2] = Decimal128V3(-23400);
+    auto nulls = ColumnUInt8::create(3, 0);
+    nulls->get_data()[1] = 1;
+    auto column = ColumnNullable::create(std::move(values), std::move(nulls));
+    EXPECT_EQ(segment_v2::variant_decimal_precision(*column), 5);
 }
 
 TEST(VariantPathBuilderTest, EqualFullTypeDoesNotPromoteButDifferentDecimalScaleDoes) {
@@ -1049,6 +1063,48 @@ TEST(VariantPathBuilderTest, SelectsMaterializedAndSparsePathsInStableOrder) {
     }
 }
 
+TEST(VariantShredderTest, InfersPrecisionAfterRescalingMaterializedDecimals) {
+    const auto check = [](__int128 value, UInt32 precision, PrimitiveType primitive) {
+        VariantBatchBuilder batch;
+        for (int i = 0; i < 2; ++i) {
+            auto row = batch.begin_row();
+            auto object = row.start_object();
+            object.add_key(StringRef("price"));
+            row.add_decimal(i == 0 ? value : 1, i == 0 ? 2 : 4, 16);
+            object.finish();
+            row.finish();
+        }
+        auto values = ColumnVariantV2::create();
+        values->insert_encoded_batch(batch.finish_batch());
+        for (const auto layout : {segment_v2::VariantShredderPhysicalLayout::ORDINARY,
+                                  segment_v2::VariantShredderPhysicalLayout::DOC}) {
+            SCOPED_TRACE(static_cast<int>(layout));
+            segment_v2::VariantShredderOptions options;
+            options.physical_layout = layout;
+            options.serialize_type = VariantSerializeTypePB::VARIANT_SERIALIZE_V2;
+            options.max_subcolumns_count = 8;
+            options.sparse_bucket_count = 1;
+            segment_v2::VariantShredder shredder(std::move(options));
+            ASSERT_TRUE(shredder.append(values->read_view(), 0, values->size()).ok());
+            segment_v2::VariantShreddedColumns result;
+            ASSERT_TRUE(shredder.finish(&result).ok());
+            ASSERT_EQ(result.materialized.size(), 1);
+            const auto& path = result.materialized.front();
+            const auto type = remove_nullable(path.type);
+            EXPECT_EQ(type->get_primitive_type(), primitive);
+            EXPECT_EQ(type->get_precision(), precision);
+            EXPECT_EQ(type->get_scale(), 4);
+            EXPECT_EQ(path.type->to_string(*path.column, 1), "0.0001");
+        }
+    };
+    check(0, 4, TYPE_DECIMAL32);
+    check(-9999999, 9, TYPE_DECIMAL32);
+    check(10000000, 10, TYPE_DECIMAL64);
+    check(9999999999999999LL, 18, TYPE_DECIMAL64);
+    check(-10000000000000000LL, 19, TYPE_DECIMAL128I);
+    check(-static_cast<__int128>(VARIANT_DECIMAL16_MAX / 100), 38, TYPE_DECIMAL128I);
+}
+
 TEST(VariantPathBuilderTest, ShredderReusesCanonicalPathsAcrossAppends) {
     DataTypeVariantV2SerDe serde;
     DataTypeSerDe::FormatOptions format_options;
@@ -1479,12 +1535,10 @@ public:
     Status get_path_column_reader(int32_t col_uid, PathInData relative_path,
                                   std::shared_ptr<segment_v2::ColumnReader>* column_reader,
                                   OlapReaderStatistics* stats,
-                                  const SubcolumnColumnMetaInfo::Node* node_hint = nullptr,
+                                  std::optional<int32_t> ordinal = std::nullopt,
                                   const io::IOContext* io_ctx = nullptr) override {
         ++_path_column_reader_calls;
-        DCHECK(node_hint != nullptr);
-        // Use node_hint's footer_ordinal to locate the specific ColumnMeta
-        int32_t footer_ordinal = node_hint->data.footer_ordinal;
+        const int32_t footer_ordinal = ordinal.value_or(-1);
         if (footer_ordinal < 0 || footer_ordinal >= _footer.columns_size()) {
             *column_reader = nullptr;
             return Status::OK();
@@ -2391,8 +2445,7 @@ TEST_P(VariantWriterCompatibilityTest, ordinary_materialized_sparse_round_trip) 
     const std::vector<std::string_view> expected {
             jsons[0],
             jsons[1],
-            // Non-root semantically empty arrays are intentionally omitted by both readers.
-            R"({"cold_c":{"x":1},"hot":3})",
+            jsons[2],
             jsons[3],
             jsons[4],
             jsons[5],
@@ -2965,19 +3018,65 @@ static TabletColumn make_string_typed_path_template(std::string_view path) {
     return column;
 }
 
-static TabletColumn make_decimal256_typed_path_template(std::string_view path) {
+static TabletColumn make_decimal_typed_path_template(std::string_view path, const char* type,
+                                                     int precision, int scale) {
     ColumnPB column_pb;
     column_pb.set_unique_id(-1);
     column_pb.set_name(std::string(path));
-    column_pb.set_type("DECIMAL256");
+    column_pb.set_type(type);
     column_pb.set_is_nullable(true);
-    column_pb.set_precision(76);
-    column_pb.set_frac(2);
+    column_pb.set_precision(precision);
+    column_pb.set_frac(scale);
     column_pb.set_pattern_type(PatternTypePB::MATCH_NAME);
 
     TabletColumn column;
     column.init_from_pb(column_pb);
     return column;
+}
+
+TEST_F(VariantColumnWriterReaderTest, DynamicDecimalPreservesTemplatesAndNulls) {
+    init_variant_tablet(11423, 3);
+    auto fixed = make_decimal_typed_path_template("fixed", "DECIMAL128I", 28, 4);
+    _tablet_schema->mutable_column_by_uid(1).add_sub_column(fixed);
+
+    VariantBatchBuilder batch;
+    for (int i = 0; i < 3; ++i) {
+        auto row = batch.begin_row();
+        auto object = row.start_object();
+        if (i != 1) {
+            object.add_key(StringRef("fixed"));
+            row.add_decimal(123, 2, 4);
+            object.add_key(StringRef("price"));
+            row.add_decimal(i == 0 ? -123 : 1, i == 0 ? 2 : 4, 8);
+        }
+        object.add_key(StringRef("zero"));
+        row.add_decimal(0, 0, 4);
+        object.finish();
+        row.finish();
+    }
+    auto source = ColumnVariantV2::create();
+    source->insert_encoded_batch(batch.finish_batch());
+    SegmentFooterPB footer;
+    std::string file_path;
+    const auto type = std::make_shared<DataTypeVariantV2>(3, false);
+    ASSERT_TRUE(write_variant_segment(source->get_ptr(), type, "decimal_template", &footer,
+                                      &file_path, 1)
+                        .ok());
+    const auto check = [&](const char* name, FieldType field, int precision, int scale) {
+        const auto* meta = find_footer_column_meta_by_relative_path(footer, name);
+        ASSERT_NE(meta, nullptr) << name;
+        EXPECT_EQ(meta->type(), static_cast<int>(field)) << name;
+        EXPECT_EQ(meta->precision(), precision) << name;
+        EXPECT_EQ(meta->frac(), scale) << name;
+    };
+    check("fixed", FieldType::OLAP_FIELD_TYPE_DECIMAL128I, 28, 4);
+    check("price", FieldType::OLAP_FIELD_TYPE_DECIMAL32, 5, 4);
+    check("zero", FieldType::OLAP_FIELD_TYPE_DECIMAL32, 1, 0);
+    std::vector<std::optional<std::string>> actual;
+    ASSERT_TRUE(read_variant_root_rows(footer, file_path, &actual).ok());
+    EXPECT_EQ(actual, (std::vector<std::optional<std::string>> {
+                              R"({"fixed":1.23,"price":-1.23,"zero":0})", R"({"zero":0})",
+                              R"({"fixed":1.23,"price":0.0001,"zero":0})"}));
 }
 
 TEST_P(VariantWriterCompatibilityTest, typed_path_and_sparse_round_trip) {
@@ -3131,7 +3230,7 @@ TEST_F(VariantColumnWriterReaderTest,
                      /*is_nullable=*/true);
     _tablet_schema = std::make_shared<TabletSchema>();
     _tablet_schema->init_from_pb(schema_pb);
-    auto wide = make_decimal256_typed_path_template("wide");
+    auto wide = make_decimal_typed_path_template("wide", "DECIMAL256", 76, 2);
     _tablet_schema->mutable_column_by_uid(1).add_sub_column(wide);
     init_tablet_from_current_schema(11018);
 
@@ -4402,9 +4501,9 @@ TEST_F(VariantColumnWriterReaderTest, test_segment_rowid_read_by_reader_version)
     _tablet_schema->mutable_column_by_uid(1).add_sub_column(empty_nested_typed_path);
     init_tablet_from_current_schema(21001);
 
-    const std::vector<std::string> empty_nested_jsons {R"({"a":[]})",   R"({"a":[null]})",
-                                                       R"({"a":[{}]})", R"({"a":[{"L2":[]}]})",
-                                                       R"({"a":[1]})",  R"({"a":null})"};
+    const std::vector<std::string> empty_nested_jsons {
+            R"({"a":[]})",  R"({"a":[null]})", R"({"a":[{}]})", R"({"a":[{"L2":[]}]})",
+            R"({"a":[1]})", R"({"a":null})",   R"({})"};
     auto empty_nested_rowset = create_variant_rowset({empty_nested_jsons}, 2, 100);
     auto empty_nested_beta = std::static_pointer_cast<BetaRowset>(empty_nested_rowset);
     std::vector<segment_v2::SegmentSharedPtr> empty_nested_segments;
@@ -4423,10 +4522,15 @@ TEST_F(VariantColumnWriterReaderTest, test_segment_rowid_read_by_reader_version)
                         .ok());
     const auto& empty_slots = empty_descriptor_table->get_tuple_descriptor(0)->slots();
     ASSERT_EQ(empty_slots.size(), 2);
-    const std::vector<uint32_t> empty_row_ids {0, 1, 2, 3, 4, 5};
-    const std::array<std::string_view, 6> expected_whole {
-            "{}", R"({"a":[null]})", R"({"a":[{}]})", R"({"a":[{"L2":[]}]})", R"({"a":[1]})", "{}"};
-    const std::array<bool, 6> expected_subpath_null {false, false, false, false, false, true};
+    const std::vector<uint32_t> empty_row_ids {0, 1, 2, 3, 4, 5, 6};
+    const std::array<std::string_view, 7> expected_whole {R"({"a":[]})",
+                                                          R"({"a":[null]})",
+                                                          R"({"a":[{}]})",
+                                                          R"({"a":[{"L2":[]}]})",
+                                                          R"({"a":[1]})",
+                                                          "{}",
+                                                          "{}"};
+    const std::array<bool, 7> expected_subpath_null {false, false, false, false, false, true, true};
     const std::array<std::string_view, 5> expected_subpath_values {"[]", "[null]", "[{}]",
                                                                    R"([{"L2":[]}])", "[1]"};
 
@@ -10016,6 +10120,9 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
             auto array = row.start_array();
             const bool high_scale = (index == 1) != reverse;
             row.add_decimal(high_scale ? 12345 : 123, high_scale ? 4 : 2, 16);
+            if (!high_scale) {
+                row.add_null();
+            }
             array.finish();
             row.finish();
         }
@@ -10032,6 +10139,7 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
         std::vector<std::string> ref_rows;
         ASSERT_TRUE(read_extracted_variant_rows(ref_footer, ref_path, &ref_rows).ok());
         ASSERT_EQ(ref_footer.columns(0).children_columns(0).frac(), 4);
+        EXPECT_EQ(ref_footer.columns(0).children_columns(0).precision(), 5);
 
         struct ChunkGuard {
             ChunkGuard() { VariantSubcolumnWriter::set_chunk_values_for_test(1); }
@@ -10047,6 +10155,7 @@ TEST_F(VariantColumnWriterReaderTest, test_variant_subcolumn_writer_chunks_decim
         ASSERT_TRUE(read_extracted_variant_rows(chunked_footer, chunked_path, &chunked_rows).ok());
         EXPECT_EQ(chunked_rows, ref_rows);
         EXPECT_EQ(chunked_footer.columns(0).children_columns(0).frac(), 4);
+        EXPECT_EQ(chunked_footer.columns(0).children_columns(0).precision(), 5);
     }
 }
 

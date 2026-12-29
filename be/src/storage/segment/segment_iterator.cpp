@@ -64,6 +64,7 @@
 #include "cpp/sync_point.h"
 #include "exprs/expr_zonemap_filter.h"
 #include "exprs/function/array/function_array_index.h"
+#include "exprs/scan_batch_virtual_columns.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
 #include "exprs/virtual_slot_ref.h"
@@ -154,10 +155,9 @@ private:
 SegmentIterator::~SegmentIterator() = default;
 
 void SegmentIterator::_init_row_bitmap_by_condition_cache() {
-    // Delete bitmaps vary by read version, but the condition cache key does not.
-    auto delete_bitmap_it = _opts.delete_bitmap.find(segment_id());
-    if (delete_bitmap_it != _opts.delete_bitmap.end() && delete_bitmap_it->second != nullptr &&
-        !delete_bitmap_it->second->isEmpty()) {
+    // Ranked SEARCH can filter deleted matches inside the index, before
+    // _apply_scan_restrictions() can observe which candidates were removed.
+    if (_score_runtime && _opts.delete_bitmap.contains(segment_id())) {
         _opts.condition_cache_digest = 0;
         return;
     }
@@ -948,18 +948,26 @@ Status SegmentIterator::_apply_scan_restrictions() {
     if (_row_bitmap.isEmpty()) {
         return Status::OK();
     }
+    // The digest includes this scanner's range, but the delete bitmap covers the
+    // entire segment. Only deletions inside the range can affect this cache entry.
+    if (!_opts.row_ranges.is_empty()) {
+        _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
+    }
+
     auto delete_bitmap_it = _opts.delete_bitmap.find(segment_id());
     if (delete_bitmap_it != _opts.delete_bitmap.end() && delete_bitmap_it->second != nullptr) {
-        size_t pre_size = _row_bitmap.cardinality();
+        const auto pre_size = _row_bitmap.cardinality();
         _row_bitmap -= *delete_bitmap_it->second;
-        _opts.stats->rows_del_by_bitmap += (pre_size - _row_bitmap.cardinality());
+        const auto deleted_rows = pre_size - _row_bitmap.cardinality();
+        _opts.stats->rows_del_by_bitmap += deleted_rows;
+        // A delete can remove the last match in a granule. Since the key omits the
+        // read version, publishing that negative result would hide it from older readers.
+        if (deleted_rows > 0) {
+            _opts.condition_cache_digest = 0;
+        }
         VLOG_DEBUG << "read on segment: " << segment_id()
                    << ", delete bitmap cardinality: " << delete_bitmap_it->second->cardinality()
                    << ", " << _opts.stats->rows_del_by_bitmap << " rows deleted by bitmap";
-    }
-
-    if (!_opts.row_ranges.is_empty()) {
-        _row_bitmap &= RowRanges::ranges_to_roaring(_opts.row_ranges);
     }
 
     if (!_row_bitmap.isEmpty() &&
@@ -1121,7 +1129,7 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         // Zero candidates: nothing for TopN to select, and the residual
         // conjuncts that used to veto this path may have been consumed by the
         // proved-empty short circuit. Fall back before touching the ANN index
-        // (the small-candidate fallback may be disabled by its thresholds).
+        // (the distance budget may be disabled).
         return Status::OK();
     }
 
@@ -1210,13 +1218,11 @@ Status SegmentIterator::_apply_ann_topn_predicate() {
         return Status::OK();
     }
     const auto& user_params = _ann_topn_runtime->user_params();
-    if (user_params.should_fallback_ann_index_by_small_candidate(pre_size, rows_of_segment)) {
+    const size_t dimension = ann_index_reader->get_dimension();
+    if (user_params.should_fallback_by_distance_budget(pre_size, dimension)) {
         VLOG_DEBUG << fmt::format(
-                "Ann topn predicate input rows {} reach small candidate threshold, "
-                "rows_of_segment: {}, absolute_threshold: {}, percent_threshold: {}, "
-                "will not use ann index to filter",
-                pre_size, rows_of_segment, user_params.ann_index_candidate_rows_threshold,
-                user_params.ann_index_candidate_rows_percent_threshold);
+                "Skipping ANN TopN for {} candidates of dimension {} within distance budget {}",
+                pre_size, dimension, user_params.ann_index_max_distance_computations);
         // Disable index-only scan on ann indexed column.
         _column_states[src_cid].need_read_data = true;
         _opts.stats->ann_fall_back_brute_force_cnt += 1;
@@ -1443,6 +1449,15 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
                                                       _opts.target_cast_type_for_variants, _opts)) {
                 continue;
             }
+            const auto delete_it = _opts.del_predicates_for_zone_map.find(cid);
+            const auto* delete_predicates = delete_it == _opts.del_predicates_for_zone_map.end()
+                                                    ? nullptr
+                                                    : &delete_it->second;
+            // Once the inverted index has resolved every predicate on this column, its
+            // page zone map can only prune more rows for a separate delete predicate.
+            if (!_column_states[cid].need_read_data && delete_predicates == nullptr) {
+                continue;
+            }
             // do not check zonemap if predicate does not support zonemap
             if (!_opts.col_id_to_predicates.at(cid)->support_zonemap()) {
                 VLOG_DEBUG << "skip zonemap for column " << cid;
@@ -1451,10 +1466,7 @@ Status SegmentIterator::_get_row_ranges_from_conditions(RowRanges* condition_row
             // get row ranges by zone map of this column,
             RowRanges column_row_ranges = RowRanges::create_single(num_rows());
             RETURN_IF_ERROR(_column_iterators[cid]->get_row_ranges_by_zone_map(
-                    _opts.col_id_to_predicates.at(cid).get(),
-                    _opts.del_predicates_for_zone_map.count(cid) > 0
-                            ? &(_opts.del_predicates_for_zone_map.at(cid))
-                            : nullptr,
+                    _opts.col_id_to_predicates.at(cid).get(), delete_predicates,
                     &column_row_ranges));
             // intersect different columns's row ranges to get final row ranges by zone map
             RowRanges::ranges_intersection(zone_map_row_ranges, column_row_ranges,
@@ -1693,9 +1705,7 @@ Status SegmentIterator::_apply_index_expr() {
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
         if (_row_bitmap.isEmpty()) {
             // A range search intersects into the bitmap; with zero candidates
-            // it cannot add rows, so loading and searching the ANN index
-            // (bypassing the small-candidate fallback when its thresholds are
-            // disabled) would be pure waste.
+            // it cannot add rows, even when the distance budget is disabled.
             break;
         }
         segment_v2::AnnIndexStats ann_index_stats;
@@ -3522,7 +3532,15 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     IColumn::Filter filter(selected_size, 1);
     bool can_filter_all = false;
     auto* __restrict filter_data = filter.data();
+    std::optional<ScanBatchVirtualColumns> virtual_columns;
+    if (!_virtual_column_exprs.empty() && !_score_runtime && !_ann_topn_runtime) {
+        virtual_columns.emplace(block, selected_size);
+    }
     for (const auto& expr_ctx : _common_expr_ctxs_push_down) {
+        std::optional<ScanBatchVirtualColumns::Scope> scope;
+        if (virtual_columns) {
+            scope.emplace(*expr_ctx, *virtual_columns);
+        }
         RETURN_IF_ERROR(expr_ctx->execute_filter(block, filter_data, selected_size, false,
                                                  &can_filter_all));
         if (can_filter_all) {
@@ -3531,7 +3549,8 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
 
     std::vector<uint32_t> materialized_block_ordinals;
-    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size());
+    materialized_block_ordinals.reserve(_predicate_ordinals.size() + _common_expr_ordinals.size() +
+                                        _virtual_column_exprs.size());
     for (auto ordinal : _predicate_ordinals) {
         if (ordinal < _schema->num_block_columns()) {
             materialized_block_ordinals.push_back(ordinal);
@@ -3539,10 +3558,19 @@ Status SegmentIterator::_execute_common_expr(uint16_t* sel_rowid_idx, uint16_t& 
     }
     materialized_block_ordinals.insert(materialized_block_ordinals.end(),
                                        _common_expr_ordinals.begin(), _common_expr_ordinals.end());
+    selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
+    // Lazy reads can replace placeholder MAP keys or copy shared STRUCT fields.
+    // A later read limit can also truncate the selected rows.
+    if (!_lazy_pruned_ordinals.empty() ||
+        (_opts.read_limit != 0 && _rows_returned + selected_size > _opts.read_limit)) {
+        virtual_columns.reset();
+    }
+    if (virtual_columns) {
+        // Apply the same mask to cached results and their inputs before projection.
+        virtual_columns->publish_columns(*block, materialized_block_ordinals);
+    }
     RETURN_IF_CATCH_EXCEPTION(
             Block::filter_block_internal(block, materialized_block_ordinals, filter));
-
-    selected_size = _evaluate_common_expr_filter(sel_rowid_idx, selected_size, filter);
     _opts.stats->rows_expr_cond_filtered += original_size - selected_size;
     return Status::OK();
 }
@@ -3824,7 +3852,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
         stack.emplace(root_expr);
 
         while (!stack.empty()) {
-            const auto& expr = stack.top();
+            auto expr = std::move(stack.top());
             stack.pop();
 
             for (const auto& child : expr->children()) {
@@ -3840,7 +3868,7 @@ void SegmentIterator::_calculate_common_expr_index_exec_status() {
                         vir_stack.emplace(vir_expr);
 
                         while (!vir_stack.empty()) {
-                            const auto& vir_node = vir_stack.top();
+                            auto vir_node = std::move(vir_stack.top());
                             vir_stack.pop();
 
                             for (const auto& vir_child : vir_node->children()) {
@@ -4009,11 +4037,12 @@ Status SegmentIterator::_materialization_of_virtual_column(Block* block) {
             RETURN_IF_ERROR(column_expr->root()->execute_column(column_expr.get(), block, nullptr,
                                                                 _selected_size, result_column));
 
-            // The materialized value is cached in the block and later consumed as the slot's
-            // concrete column type, so do not let a ColumnConst cross this boundary.
-            result_column = result_column->convert_to_full_column_if_const();
             block->replace_by_position(materialized_pos, std::move(result_column));
         }
+        // Both the scan filter and the expression can supply a constant. Expand it only
+        // after the filter and the read limit have determined the final number of rows.
+        // The output slot requires a concrete column.
+        block->replace_by_position_if_const(materialized_pos);
     }
     return Status::OK();
 }

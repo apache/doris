@@ -22,13 +22,6 @@ import org.apache.doris.regression.action.ProfileAction
 suite("test_parquet_index_fallback", "p0,external") {
     String provider = getS3Provider()
     String endpoint = getS3Endpoint()
-    if (provider.equalsIgnoreCase("AZURE")) {
-        if (endpoint == "azure-endpoint") {
-            endpoint = "https://${getS3AK()}.blob.core.windows.net"
-        } else if (!endpoint.contains("://")) {
-            endpoint = "https://${endpoint}"
-        }
-    }
     String bucket = getS3BucketName()
     String prefix = "parquet_index_fallback/${UUID.randomUUID()}"
     List<String> fixtures = ["parquet_index_nested_valid.parquet",

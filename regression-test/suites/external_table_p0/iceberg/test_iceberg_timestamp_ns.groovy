@@ -122,6 +122,25 @@ suite("test_iceberg_timestamp_ns", "p0,external,iceberg") {
                     PROPERTIES ("format-version"="3", "write.format.default"="${format}")"""
                 sql "INSERT INTO ${partitionTable} SELECT id, ts FROM ${table}"
                 "qt_${format}_${transform}" "SELECT * FROM ${partitionTable} ORDER BY id"
+                // A matching file discarded during partition projection cannot be recovered by the row filter.
+                String first = "CAST('2024-01-02 03:04:05.123456789' AS TIMESTAMP_NS)"
+                String other = "CAST('1970-01-01 00:00:00.000000001' AS TIMESTAMP_NS)"
+                String below = "CAST('2024-01-02 03:04:05.123456788' AS TIMESTAMP_NS)"
+                def checkFilter = { String predicate ->
+                    // Evaluate the reference as a projection so pruning cannot hide a matching row.
+                    def expected = sql("""SELECT IF(${predicate}, id, NULL)
+                        FROM ${table} ORDER BY id""").findAll { it[0] != null }
+                    def actual = sql("SELECT id FROM ${partitionTable} WHERE ${predicate} ORDER BY id")
+                    assertEquals(expected, actual)
+                }
+                checkFilter("ts IN (${first}, ${other})")
+                checkFilter("ts NOT IN (${first}, ${other})")
+                checkFilter("ts >= ${below} AND ts < ${first}")
+                if (transform == "identity") {
+                    checkFilter("ts IN (${first}, ${other}) OR ts IS NULL")
+                    checkFilter("ts NOT IN (${first}, NULL)")
+                    checkFilter("ts IN (${first}, ${first}, NULL) AND id < 3")
+                }
                 sql "INSERT OVERWRITE TABLE ${partitionTable} SELECT id, ts FROM ${table} WHERE id=2"
                 "qt_${format}_${transform}_overwrite" "SELECT * FROM ${partitionTable} ORDER BY id"
                 if (transform == "identity") {

@@ -35,6 +35,8 @@ import java.io.DataInput;
 import java.io.DataOutput;
 import java.io.IOException;
 import java.text.ParseException;
+import java.time.ZoneId;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -94,6 +96,32 @@ public class AnalysisInfo implements Writable {
 
     // Pair<IndexName, ColumnName>
     public final Set<Pair<String, String>> jobColumns;
+
+    // Only the job accumulates external column results. Tasks may run concurrently and
+    // use different session time zones. Persist the result on ColStatsMeta at completion.
+    private transient Map<String, ColStatsMeta.CollectionTime> collectionTimes;
+
+    private transient boolean collectionClosed;
+
+    public synchronized void recordCollectionTime(String column, String updateTime, ZoneId zone, int fieldId) {
+        // A cancelled job can still have an in-flight task returning its final row.
+        if (collectionClosed || state == AnalysisState.FAILED || state == AnalysisState.FINISHED) {
+            return;
+        }
+        if (collectionTimes == null) {
+            collectionTimes = new HashMap<>();
+        }
+        collectionTimes.put(column, ColStatsMeta.CollectionTime.from(updateTime, zone, fieldId));
+    }
+
+    synchronized ColStatsMeta.CollectionTime collectionTime(String column) {
+        return collectionTimes == null ? null : collectionTimes.get(column);
+    }
+
+    synchronized void clearCollectionTimes() {
+        collectionClosed = true;
+        collectionTimes = null;
+    }
 
     public final Set<String> partitionNames;
 

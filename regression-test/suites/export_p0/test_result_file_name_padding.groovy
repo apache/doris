@@ -15,38 +15,23 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.ExportTestHelper
+
 suite("test_result_file_name_padding", "p0,external") {
-    def bucket = context.config.otherConfigs.get("s3BucketName")
+    def fixture = ExportTestHelper.forInputFixture(delegate)
     def prefix = "regression/result_file_name_padding/${UUID.randomUUID()}/"
-    def client = getS3Client()
-    def storage = """
-        "s3.endpoint" = "${getS3Endpoint()}",
-        "s3.region" = "${getS3Region()}",
-        "s3.access_key" = "${getS3AK()}",
-        "s3.secret_key" = "${getS3SK()}"
-    """
-    def listKeys = { String path ->
-        def keys = []
-        def listing = client.listObjects(bucket, path)
-        while (true) {
-            keys.addAll(listing.objectSummaries.collect { it.key })
-            if (!listing.isTruncated()) {
-                return keys.sort()
-            }
-            listing = client.listNextBatchOfObjects(listing)
-        }
-    }
+    def storage = fixture.storageProperties()
     def writeQuery = { String writer, String path, String format, String extra, String query ->
         if (writer == "outfile") {
-            return """${query} INTO OUTFILE "s3://${bucket}/${path}" FORMAT AS ${format}
+            return """${query} INTO OUTFILE "${fixture.uri(path)}" FORMAT AS ${format}
                 PROPERTIES (${storage} ${extra})"""
         } else {
-            return """INSERT INTO s3("file_path" = "s3://${bucket}/${path}",
+            return """INSERT INTO s3("file_path" = "${fixture.uri(path)}",
                 "format" = "${format}", ${storage} ${extra}) ${query}"""
         }
     }
     def readFiles = { String path, String format, String projection ->
-        sql """SELECT ${projection} FROM s3("uri" = "s3://${bucket}/${path}",
+        sql """SELECT ${projection} FROM s3("uri" = "${fixture.uri(path)}",
             "format" = "${format}", ${storage})"""
     }
 
@@ -60,7 +45,7 @@ suite("test_result_file_name_padding", "p0,external") {
                     def path = "${prefix}${writer}_${format}_${padding}/part_"
                     def extra = padding == null ? "" : ", \"file_name_padding\" = \"${padding}\""
                     sql writeQuery(writer, path, format, extra, "SELECT 7 AS id")
-                    def keys = listKeys(path)
+                    def keys = fixture.keys(path).sort()
                     assertEquals(1, keys.size())
                     def index = "0".padLeft(padding == null ? 0 : padding, '0')
                     assertTrue(keys[0].endsWith("_${index}.${format}"), keys[0])
@@ -79,7 +64,7 @@ suite("test_result_file_name_padding", "p0,external") {
         def suffixPath = "${prefix}suffix/part_"
         sql writeQuery("outfile", suffixPath, "csv",
             ', "file_name_padding" = "5", "file_suffix" = "txt"', "SELECT 7 AS id")
-        def suffixKeys = listKeys(suffixPath)
+        def suffixKeys = fixture.keys(suffixPath).sort()
         assertEquals(1, suffixKeys.size())
         assertTrue(suffixKeys[0].endsWith("_00000.txt"))
         assertEquals("7", readFiles(suffixKeys[0], "csv", "*")[0][0].toString())
@@ -91,7 +76,7 @@ suite("test_result_file_name_padding", "p0,external") {
             sql writeQuery(writer, path, "csv",
                 ", \"file_name_padding\" = \"${padding}\", \"max_file_size\" = \"${maxFileSize}\"",
                 "SELECT number, repeat('x', 4096) FROM numbers(\"number\" = \"18000\") ORDER BY number")
-            def keys = listKeys(path)
+            def keys = fixture.keys(path).sort()
             assertTrue(keys.size() > 10, "Expected rotation past index 9: ${keys}")
             def indices = keys.collect { key ->
                 def digits = key.substring(key.lastIndexOf('_') + 1, key.lastIndexOf('.'))
@@ -106,6 +91,6 @@ suite("test_result_file_name_padding", "p0,external") {
             assertEquals("18000", readFiles("${path}*", "csv", "count(*)")[0][0].toString())
         }
     } finally {
-        listKeys(prefix).each { client.deleteObject(bucket, it) }
+        fixture.deleteFiles(prefix)
     }
 }

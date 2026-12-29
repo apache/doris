@@ -27,10 +27,13 @@ import org.apache.arrow.vector.types.pojo.Schema;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Queue;
 import java.util.function.Supplier;
 
 /**
@@ -70,6 +73,54 @@ class AdbcMetadataCacheTest {
             }
             Assertions.assertTrue(MetaCacheGovernance.catalogCaches(91002L).isEmpty());
             Assertions.assertEquals(baseline, MetaCacheGovernance.globalEstimatedWeight());
+        }
+    }
+
+    @Test
+    void hotListingsAndSchemasAreRefreshedByTheCatalogReads() throws Exception {
+        // Values read again after the refresh interval are reloaded in the background by the connector's catalog
+        // reads, not the statement's; a table listing finds its remote namespace by the Doris database name first.
+        // MUTATION: no autoRefresh on the definitions -> nothing queued, the first values stay -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        Schema refreshedSchema = new Schema(List.of(Field.nullable("refreshed", new ArrowType.Utf8())));
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            AdbcMetadataCache cache = new AdbcMetadataCache(owner, Map.of(), new AdbcMetadataCache.CatalogReads() {
+                @Override
+                public List<AdbcNamespace> namespaces() {
+                    return List.of(MAIN, OTHER);
+                }
+
+                @Override
+                public List<String> tableNames(AdbcNamespace namespace) {
+                    Assertions.assertEquals(MAIN, namespace);
+                    return List.of("t1", "t2");
+                }
+
+                @Override
+                public Schema tableSchema(AdbcTableHandle handle) {
+                    Assertions.assertEquals(MAIN_T1.getRemoteTable(), handle.getRemoteTable());
+                    return refreshedSchema;
+                }
+            });
+            Schema first = new Schema(List.of(Field.nullable("first", new ArrowType.Utf8())));
+            cache.namespaces(() -> List.of(MAIN));
+            cache.tableNames(MAIN, () -> List.of("t1"));
+            cache.tableSchema(MAIN_T1, () -> first);
+            Thread.sleep(2);
+            Assertions.assertEquals(List.of(MAIN), cache.namespaces(() -> List.of(OTHER)));
+            Assertions.assertEquals(List.of("t1"), cache.tableNames(MAIN, () -> List.of("statement")));
+            Assertions.assertSame(first, cache.tableSchema(MAIN_T1, () -> first));
+            Assertions.assertEquals(3, refreshes.size());
+            Runnable refresh;
+            while ((refresh = refreshes.poll()) != null) {
+                refresh.run();
+            }
+            Assertions.assertEquals(List.of(MAIN, OTHER), cache.namespaces(() -> List.of(OTHER)));
+            Assertions.assertEquals(List.of("t1", "t2"), cache.tableNames(MAIN, () -> List.of("statement")));
+            Assertions.assertSame(refreshedSchema, cache.tableSchema(MAIN_T1, () -> first));
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
         }
     }
 

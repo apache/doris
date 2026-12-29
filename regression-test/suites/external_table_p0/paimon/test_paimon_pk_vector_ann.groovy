@@ -357,6 +357,15 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
         sql "set enable_paimon_rust_reader=1"
         assertTrue(sql("""select id from ${tvf("ann_l2_unindexed", "l2", 5,
                 ", 'use_index'='true'")}""").isEmpty(), "FAST search must have no indexed candidates")
+        // Scans of the same table in one plan must keep independent index coverage and EOF state.
+        def coverage = sql("""select 0 as mode_id,count(*),count(distinct id),coalesce(sum(id),0)
+                from ${tvf("ann_l2_unindexed", "l2", rows + 1, ", 'use_index'='true'")}
+                union all
+                select 1,count(*),count(distinct id),coalesce(sum(id),0)
+                from ${tvf("ann_l2_unindexed", "l2", rows + 1, ", 'use_index'='false'")}
+                order by mode_id""")
+        assertEquals([[0L,0L,0L,0L],[1L,rows as long,rows as long,(rows * (rows + 1)).intdiv(2) as long]],
+                coverage.collect { row -> row.collect { it as long } })
         def unindexedFlat = idsOf(sql("""select id from ${tvf("ann_l2_unindexed", "l2", 5,
                 ", 'use_index'='false'")} order by _distance, id""")).sort()
         assertEquals(unindexedExpected, unindexedFlat, "flat search must include uncovered data files")
@@ -623,37 +632,33 @@ suite("test_paimon_pk_vector_ann", "p0,external") {
                 (1..(dimension.toInteger() - 1)).collect { ", 0.0" }.join() + ")"
         def queryWithNulls = """select id from ann_l2
                 order by l2_distance_approximate(embedding, ${nullVector}) limit 5"""
-        def expectValidationError = { String q ->
-            try {
-                sql q
-                return null
-            } catch (Throwable t) {
-                return t.getMessage()
+        // Different backends can report the two failures. Check the validation error on each path.
+        for (int rustReader : [0, 1]) {
+            sql "set enable_paimon_rust_reader=${rustReader}"
+            test {
+                sql queryWithNulls
+                exception "[INVALID_ARGUMENT]Second argument for function l2_distance_approximate cannot have null"
             }
         }
-        sql "set enable_paimon_rust_reader=0"
-        def bruteError = expectValidationError(queryWithNulls)
-        sql "set enable_paimon_rust_reader=1"
-        def annError = expectValidationError(queryWithNulls)
-        assertNotNull("the ordinary path must reject a NULL query vector", bruteError)
-        assertEquals(bruteError, annError,
-                "the ANN path must reject a NULL query vector the same way, not search a zero vector")
-
 
         // ------------------------------------------- non-movable project expression
-        // assert_true in the projection must keep evaluating below the TopN: the
-        // ordinary path raises for the rejected far rows (the fixture has id%7=0
-        // tags), while a bounded fetch that truncates before the Project would
-        // silently succeed. The rewrite declines, so both legs raise the same error.
+        // The nearest row (id=7) already has tag=0, so even an incorrect bounded
+        // ANN fetch could raise "bad tag". Check the plan as well as both errors.
         def queryWithAssertTrue = """select id, assert_true(tag > 0, 'bad tag') from ann_l2
                 order by l2_distance_approximate(embedding, ${probe}) limit 5"""
-        sql "set enable_paimon_rust_reader=0"
-        def bruteAssertError = expectValidationError(queryWithAssertTrue)
-        sql "set enable_paimon_rust_reader=1"
-        def annAssertError = expectValidationError(queryWithAssertTrue)
-        assertNotNull("the ordinary path must reject a failing assert_true", bruteAssertError)
-        assertEquals(bruteAssertError, annAssertError,
-                "a non-movable projection must not be truncated by a bounded fetch")
+        for (int rustReader : [0, 1]) {
+            sql "set enable_paimon_rust_reader=${rustReader}"
+            if (rustReader == 1) {
+                explain {
+                    sql queryWithAssertTrue
+                    notContains "annSortColumnName="
+                }
+            }
+            test {
+                sql queryWithAssertTrue
+                exception "[INVALID_ARGUMENT]bad tag"
+            }
+        }
 
         // ------------------------------------------- IN predicate with a NULL option
         // tag IN (0, 1, NULL) passes the shape whitelist (every option is a

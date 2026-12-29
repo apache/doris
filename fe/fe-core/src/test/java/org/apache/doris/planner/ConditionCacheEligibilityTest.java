@@ -122,15 +122,18 @@ class ConditionCacheEligibilityTest extends TestWithFeService {
             Planner planner = getSqlStmtExecutor("select /*+ SET_VAR(disable_join_reorder=true, "
                     + "enable_runtime_filter_prune=false) */ p.k from t p join [broadcast] t b on "
                     + probe + " = b.dt1").planner();
-            List<TPlanNode> targets = new ArrayList<>();
-            for (TPlanNode scan : scans(planner)) {
+            List<TPlanNode> scans = scans(planner);
+            Assertions.assertEquals(2, scans.size(), probe);
+            int targetCount = 0;
+            for (TPlanNode scan : scans) {
                 if (scan.isSetRuntimeFilters() && scan.getRuntimeFilters().stream().anyMatch(filter ->
                         filter.planId_to_target_expr.containsKey(scan.getNodeId()))) {
-                    targets.add(scan);
-                    Assertions.assertEquals(!clockDependent, scan.isEnableConditionCache(), probe);
+                    targetCount++;
                 }
+                // The clock-dependent cast stays in the projection, so neither scan has an unsafe predicate.
+                Assertions.assertTrue(scan.isEnableConditionCache(), probe);
             }
-            Assertions.assertFalse(targets.isEmpty(), "Expected a runtime filter target for " + probe);
+            Assertions.assertEquals(clockDependent ? 0 : 1, targetCount, probe);
         }
     }
 

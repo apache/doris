@@ -57,4 +57,16 @@ suite("test_iceberg_write_partition_limit",
     setBeConfigTemporary(["table_sink_partition_write_max_partition_nums_per_writer": "3"]) {
         sql """insert into iceberg_write_partition_limit values (2, 2), (3, 3), (4, 4)"""
     }
+
+    // Fill the block-local index, then revisit cached and uncached partitions.
+    // The cache capacity must not become a second limit on open writers.
+    setBeConfigTemporary(["table_sink_partition_write_max_partition_nums_per_writer": "130"]) {
+        def rows = (130..<260).collect { id -> "(${id}, ${id % 130})" }.join(", ")
+        sql """insert into iceberg_write_partition_limit values
+            ${rows}, (388, 128), (389, 129), (390, 0), (517, 127), (518, 128)"""
+    }
+    qt_overflow """
+        select count(*), count(distinct id), count(distinct p), sum(if(p = id % 130, 0, 1))
+        from iceberg_write_partition_limit where id >= 130
+    """
 }

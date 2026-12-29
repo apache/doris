@@ -86,7 +86,6 @@ class BfdParser;
 class BrokerMgr;
 template <class T>
 class BrpcClientCache;
-class ExternalScanContextMgr;
 class FragmentMgr;
 class ResultCache;
 class LoadPathMgr;
@@ -97,7 +96,6 @@ class MemTableMemoryLimiter;
 struct TrackerLimiterGroup;
 class BaseStorageEngine;
 class ResultBufferMgr;
-class ResultQueueMgr;
 class RuntimeQueryStatisticsMgr;
 class LoadChannelMgr;
 class LoadStreamMgr;
@@ -198,10 +196,8 @@ public:
     static bool get_is_upgrading() { return _s_upgrading.load(std::memory_order_acquire); }
     static void set_is_upgrading() { _s_upgrading = true; }
     const std::string& token() const;
-    ExternalScanContextMgr* external_scan_context_mgr() { return _external_scan_context_mgr; }
     VDataStreamMgr* vstream_mgr() { return _vstream_mgr; }
     ResultBufferMgr* result_mgr() { return _result_mgr; }
-    ResultQueueMgr* result_queue_mgr() { return _result_queue_mgr; }
     ClientCache<BackendServiceClient>* client_cache() { return _backend_client_cache; }
     ClientCache<FrontendServiceClient>* frontend_client_cache() { return _frontend_client_cache; }
     ClientCache<FrontendServiceClient>* remote_frontend_client_cache() {
@@ -476,10 +472,8 @@ private:
     io::FileCacheFactory* _file_cache_factory = nullptr;
     UserFunctionCache* _user_function_cache = nullptr;
     // Leave protected so that subclasses can override
-    ExternalScanContextMgr* _external_scan_context_mgr = nullptr;
     VDataStreamMgr* _vstream_mgr = nullptr;
     ResultBufferMgr* _result_mgr = nullptr;
-    ResultQueueMgr* _result_queue_mgr = nullptr;
     ClientCache<BackendServiceClient>* _backend_client_cache = nullptr;
     ClientCache<FrontendServiceClient>* _frontend_client_cache = nullptr;
     ClientCache<FrontendServiceClient>* _remote_frontend_client_cache = nullptr;
@@ -579,6 +573,9 @@ private:
     // So we choose to use raw pointer, please remember to delete these pointer in deconstructor.
     TabletSchemaCache* _tablet_schema_cache = nullptr;
     TabletColumnObjectPool* _tablet_column_object_pool = nullptr;
+    // If startup fails before ready(), destroy() skips cleanup. Declare the services first
+    // so the cloud engine joins its workers before the RPC services are destroyed.
+    std::unique_ptr<MSRpcRateLimitServices> _ms_rpc_rate_limit_services;
     std::unique_ptr<BaseStorageEngine> _storage_engine;
     StoragePageCache* _storage_page_cache = nullptr;
     SegmentLoader* _segment_loader = nullptr;
@@ -616,7 +613,6 @@ private:
     io::HdfsMgr* _hdfs_mgr = nullptr;
     io::PackedFileManager* _packed_file_manager = nullptr;
     S3RateLimiterHolder* _warmup_download_rate_limiter = nullptr;
-    std::unique_ptr<MSRpcRateLimitServices> _ms_rpc_rate_limit_services;
     LRUCachePolicy* _fluss_union_tail_cache = nullptr;
 };
 

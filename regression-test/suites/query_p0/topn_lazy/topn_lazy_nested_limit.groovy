@@ -64,6 +64,24 @@ suite("topn_lazy_nested_limit") {
         "select ${siblings}"
     )
 
+    // Keep a real empty array, an unmatched row and a non-empty array after the offset.
+    sql "drop table if exists topn_lazy_nested_right"
+    sql """
+        create table topn_lazy_nested_right (id int not null, arr array<int> not null)
+        duplicate key(id) distributed by hash(id) buckets 1
+        properties("replication_num" = "1", "light_schema_change" = "true")
+    """
+    sql "insert into topn_lazy_nested_right values (8, []), (10, [1])"
+    def joined = """
+        select l.id, r.arr from topn_lazy_nested_limit l
+        left join topn_lazy_nested_right r on l.id = r.id
+        order by l.id limit 17 offset 1
+    """
+    check_sqls_result_equal(
+        "select /*+ SET_VAR(topn_lazy_materialization_threshold=0) */ * from (${joined}) q order by id desc limit 48",
+        "select /*+ SET_VAR(topn_lazy_materialization_threshold=47) */ * from (${joined}) q order by id desc limit 48"
+    )
+
     // The final limit qualifies even though the local stage keeps 18 rows.
     sql "set topn_lazy_materialization_threshold = 17"
     sql "set sort_phase_num = 2"

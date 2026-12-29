@@ -218,7 +218,8 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                             .setMaxValue(union.getHigh()).setMaxExpr(union.getHighExpr())
                             .setNdv(union.getDistinctValues());
                     double maxNumNulls = Math.max(leftColStats.numNulls, rightColStats.numNulls);
-                    colBuilder.setNumNulls(Math.min(colBuilder.getCount(), maxNumNulls));
+                    colBuilder.setDerivedNullCount(Math.min(colBuilder.getCount(), maxNumNulls),
+                            leftColStats.nullCountUnknown || rightColStats.nullCountUnknown);
                     orStats.addColumnStats(slot, colBuilder.build());
                 }
             }
@@ -929,6 +930,17 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
         Statistics childStats = child.accept(this, context);
         childStats.enforceValid();
         double rowCount = context.statistics.getRowCount() - childStats.getRowCount();
+        boolean keepsNulls = false;
+        if (child instanceof EqualPredicate eq && eq.left() instanceof SlotReference && eq.right() instanceof Literal
+                && !eq.right().isNullLiteral()) {
+            ColumnStatistic input = context.statistics.findColumnStatistics(eq.left());
+            keepsNulls = input != null && eq instanceof NullSafeEqual;
+            // A singleton sketch without bounds cannot tell whether the literal is the only value.
+            if (input != null && input.ndv == 1 && Double.isInfinite(input.minValue)
+                    && Double.isInfinite(input.maxValue) && input.getHotValues() == null) {
+                rowCount = context.statistics.getRowCount();
+            }
+        }
         if (child instanceof InPredicate
                 && Precision.equals(childStats.getRowCount(), context.statistics.getRowCount(), 0.000001)) {
             // [not in rows] = [total rows] - [in rows], while [in rows] is usually over-estimated when the
@@ -982,7 +994,7 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
                     rowCount = context.statistics.getRowCount() - childStats.getRowCount();
                     colBuilder.setIsUnknown(true);
                 }
-                if (not.child().getInputSlots().size() == 1 && !(child instanceof IsNull)) {
+                if (!keepsNulls && child.getInputSlots().size() == 1 && !(child instanceof IsNull)) {
                     // only consider the single column numNull, otherwise, ignore
                     rowCount = Math.max(rowCount - originColStats.numNulls, 1);
                     statisticsBuilder.setRowCount(rowCount);
@@ -1010,6 +1022,13 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
 
         Statistics outputStats = statisticsBuilder.build();
         outputStats.rescaleNumNulls(context.statistics.getRowCount());
+        if (keepsNulls) {
+            // NOT (k <=> non-null literal) retains every null, so restore them after rescaling.
+            Expression key = child.child(0);
+            ColumnStatistic input = context.statistics.findColumnStatistics(key);
+            outputStats.addColumnStats(key, new ColumnStatisticBuilder(outputStats.findColumnStatistics(key))
+                    .setDerivedNullCount(input.numNulls, input.nullCountUnknown).build());
+        }
         return outputStats;
     }
 
@@ -1037,7 +1056,10 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             return outputStats;
         }
         double outputRowCount = Math.min(childColStats.numNulls, context.statistics.getRowCount());
-        if (!isOnBase(isNull.child(), context)) {
+        if (childColStats.nullCountUnknown) {
+            // An NDV-only estimate still lets us derive the filtered column and its IS NOT NULL complement.
+            outputRowCount = Math.max(outputRowCount, context.statistics.getRowCount() * DEFAULT_ISNULL_SELECTIVITY);
+        } else if (!isOnBase(isNull.child(), context)) {
             // for is null on base table, use the numNulls, otherwise
             // nulls will be generated such as outer join and then we do a protection
             Expression child = isNull.child();
@@ -1112,7 +1134,8 @@ public class FilterEstimation extends ExpressionVisitor<Statistics, EstimationCo
             intersectBuilder.setNdv(Math.min(leftStats.ndv, rightStats.ndv));
         }
         double numNull = keepNull ? Math.min(leftStats.numNulls, rightStats.numNulls) : 0;
-        intersectBuilder.setNumNulls(numNull);
+        intersectBuilder.setDerivedNullCount(numNull,
+                keepNull && (leftStats.nullCountUnknown || rightStats.nullCountUnknown));
 
         // TODO: consider notNullSelectivity
         //double origRowCount = context.statistics.getRowCount();

@@ -15,7 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.codehaus.groovy.runtime.IOGroovyMethods
 import org.apache.http.HttpRequest;
 import org.apache.http.HttpResponse;
 import org.apache.http.client.config.RequestConfig;
@@ -80,61 +79,11 @@ suite("test_ttl_lru_evict") {
     def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func
         }
-    }
-
-    def curl = { String method, String uri /* param */->
-        if (method != "GET" && method != "POST")
-        {
-            throw new Exception(String.format("invalid curl method: %s", method))
-        }
-        if (uri.isBlank())
-        {
-            throw new Exception("invalid curl url, blank")
-        }
-
-        Integer timeout = 10; // 10 seconds;
-        Integer maxRetries = 10; // Maximum number of retries
-        Integer retryCount = 0; // Current retry count
-        Integer sleepTime = 5000; // Sleep time in milliseconds
-
-        String cmd = String.format("curl --max-time %d -X %s %s", timeout, method, uri).toString()
-        logger.info("curl cmd: " + cmd)
-        def process
-        int code
-        String err
-        String out
-
-        while (retryCount < maxRetries) {
-            process = cmd.execute()
-            code = process.waitFor()
-            err = IOGroovyMethods.getText(new BufferedReader(new InputStreamReader(process.getErrorStream())))
-            out = process.getText()
-
-            // If the command was successful, break the loop
-            if (code == 0) {
-                break
-            }
-
-            // If the command was not successful, increment the retry count, sleep for a while and try again
-            retryCount++
-            sleep(sleepTime)
-        }
-
-        // If the command was not successful after maxRetries attempts, log the failure and return the result
-        if (code != 0) {
-            logger.error("Command curl failed after " + maxRetries + " attempts. code: "  + code + ", err: " + err)
-        }
-
-        return [code, out, err]
-    }
-
-    def show_be_config = { String ip, String port /*param */ ->
-        return curl("GET", String.format("http://%s:%s/api/show_config", ip, port))
     }
 
     def get_be_param = { paramName ->
@@ -156,7 +105,7 @@ suite("test_ttl_lru_evict") {
         for (String id in backendIdToBackendIP.keySet()) {
             def beIp = backendIdToBackendIP.get(id)
             def bePort = backendIdToBackendHttpPort.get(id)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
+            def (code, out, err) = update_be_config(beIp, bePort, paramName, paramValue)
             assertTrue(out.contains("OK"))
         }
     }
@@ -239,7 +188,7 @@ suite("test_ttl_lru_evict") {
 
     // Sets the capacity of every cache path of the BE.
     def resetCapacity = { long capacity ->
-        def (code, out, err) = curl("GET", ("http://" + backendIdToBackendIP.get(backendId) + ":" +
+        def (code, out, err) = opsGet(("http://" + backendIdToBackendIP.get(backendId) + ":" +
                 backendIdToBackendHttpPort.get(backendId) +
                 "/api/file_cache?op=reset&capacity=${capacity}").toString())
         assertEquals(0, code)

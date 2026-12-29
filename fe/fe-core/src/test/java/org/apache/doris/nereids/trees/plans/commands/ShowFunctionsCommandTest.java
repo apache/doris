@@ -128,6 +128,8 @@ public class ShowFunctionsCommandTest extends TestWithFeService {
 
         Assertions.assertTrue(properties.contains("SYMBOL=com.example.ScalarFn"));
         Assertions.assertTrue(properties.contains("VOLATILITY=immutable"));
+        Assertions.assertFalse(properties.contains("POOL_SIZE="));
+        Assertions.assertFalse(properties.contains("AUTO_SUSPEND="));
     }
 
     @Test
@@ -153,11 +155,15 @@ public class ShowFunctionsCommandTest extends TestWithFeService {
                 Type.INT, false, null, "evaluate", null, null);
         fn.setUDTFunction(true);
         fn.setRuntimeVersion("3.10.2");
+        fn.setPoolSize(2);
+        fn.setAutoSuspend(60);
         fn.setVolatility(FunctionVolatility.VOLATILE);
 
         String properties = sf.buildPropertiesForTest(fn);
 
         Assertions.assertTrue(properties.contains("RUNTIME_VERSION=3.10.2"));
+        Assertions.assertTrue(properties.contains("POOL_SIZE=2"));
+        Assertions.assertTrue(properties.contains("AUTO_SUSPEND=60"));
         Assertions.assertTrue(properties.contains("SYMBOL=evaluate"));
         Assertions.assertTrue(properties.contains("VOLATILITY=volatile"));
     }
@@ -180,6 +186,8 @@ public class ShowFunctionsCommandTest extends TestWithFeService {
 
         Assertions.assertTrue(properties.contains("SYMBOL=Agg"));
         Assertions.assertTrue(properties.contains("VOLATILITY=stable"));
+        Assertions.assertTrue(properties.contains("POOL_SIZE=3"));
+        Assertions.assertTrue(properties.contains("AUTO_SUSPEND=14400"));
     }
 
     @Test

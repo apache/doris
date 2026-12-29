@@ -33,7 +33,6 @@
 #include <vector>
 
 #include "cloud/cloud_cluster_info.h"
-#include "cloud/cloud_meta_mgr.h"
 #include "cloud/cloud_ms_rpc_rate_limit_services.h"
 #include "cloud/cloud_ms_rpc_rate_limiters.h"
 #include "cloud/cloud_storage_engine.h"
@@ -84,7 +83,6 @@
 #include "runtime/cache/result_cache.h"
 #include "runtime/cdc_client_mgr.h"
 #include "runtime/exec_env.h"
-#include "runtime/external_scan_context_mgr.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/frontend_info.h"
 #include "runtime/heartbeat_flags.h"
@@ -97,7 +95,6 @@
 #include "runtime/process_profile.h"
 #include "runtime/query_cache/query_cache.h"
 #include "runtime/result_buffer_mgr.h"
-#include "runtime/result_queue_mgr.h"
 #include "runtime/runtime_query_statistics_mgr.h"
 #include "runtime/small_file_mgr.h"
 #include "runtime/thread_context.h"
@@ -250,10 +247,8 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     RETURN_IF_ERROR(_tmp_file_dirs->init());
     _user_function_cache = new UserFunctionCache();
     static_cast<void>(_user_function_cache->init(doris::config::user_function_dir));
-    _external_scan_context_mgr = new ExternalScanContextMgr(this);
     set_stream_mgr(new doris::VDataStreamMgr());
     _result_mgr = new ResultBufferMgr();
-    _result_queue_mgr = new ResultQueueMgr();
     _backend_client_cache = new BackendServiceClientCache(config::max_client_cache_size_per_host);
     _frontend_client_cache = new FrontendServiceClientCache(config::max_client_cache_size_per_host);
     // Remote catalog callbacks can target a plaintext cluster even when local private TLS is enabled.
@@ -458,7 +453,11 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
     if (config::is_cloud_mode()) {
         std::cout << "start BE in cloud mode, cloud_unique_id: " << config::cloud_unique_id
                   << ", meta_service_endpoint: " << config::meta_service_endpoint << std::endl;
-        _storage_engine = std::make_unique<CloudStorageEngine>(options);
+        auto cloud_engine = std::make_unique<CloudStorageEngine>(options);
+        // Wire both RPC services before open() or any background worker can use the meta manager.
+        _ms_rpc_rate_limit_services = std::make_unique<MSRpcRateLimitServices>();
+        _ms_rpc_rate_limit_services->bind_and_sync_storage_vault(*cloud_engine);
+        _storage_engine = std::move(cloud_engine);
     } else {
         std::cout << "start BE in local mode" << std::endl;
         _storage_engine = std::make_unique<StorageEngine>(options);
@@ -492,16 +491,8 @@ Status ExecEnv::_init(const std::vector<StorePath>& store_paths,
         // Start cluster info background worker for compaction read-write separation
         static_cast<CloudClusterInfo*>(_cluster_info)->start_bg_worker();
 
-        // Initialize MS RPC rate limiters and table-level backpressure handling.
-        _ms_rpc_rate_limit_services = std::make_unique<MSRpcRateLimitServices>();
-        static_cast<CloudStorageEngine*>(_storage_engine.get())
-                ->meta_mgr()
-                .set_host_level_ms_rpc_rate_limiters(
-                        _ms_rpc_rate_limit_services->host_level_ms_rpc_rate_limiters());
-        static_cast<CloudStorageEngine*>(_storage_engine.get())
-                ->meta_mgr()
-                .set_ms_backpressure_handler(
-                        _ms_rpc_rate_limit_services->ms_backpressure_handler());
+        // Publish before open(), but keep worker creation at its original startup phase.
+        _ms_rpc_rate_limit_services->start_background_threads();
     }
 
     _index_policy_mgr = new IndexPolicyMgr();
@@ -929,7 +920,6 @@ void ExecEnv::destroy() {
     // report status through FragmentMgr's async thread pool.
     SAFE_STOP(_workload_group_manager);
 
-    SAFE_STOP(_external_scan_context_mgr);
     SAFE_STOP(_fragment_mgr);
     SAFE_SHUTDOWN(_file_range_read_scheduler);
     SAFE_SHUTDOWN(_partial_block_writeback_manager);
@@ -1045,9 +1035,7 @@ void ExecEnv::destroy() {
     SAFE_DELETE(_remote_frontend_client_cache);
     SAFE_DELETE(_frontend_client_cache);
     SAFE_DELETE(_backend_client_cache);
-    SAFE_DELETE(_result_queue_mgr);
 
-    SAFE_DELETE(_external_scan_context_mgr);
     SAFE_DELETE(_user_function_cache);
 
     // Scanner schedulers and query owners are gone; release tail entries while CacheManager is alive.

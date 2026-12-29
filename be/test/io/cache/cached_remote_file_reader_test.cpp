@@ -2729,12 +2729,12 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest,
     // Disabling new async writes does not invalidate already accepted payloads. A zero query
     // write budget still selects the memory-first remote-only-on-miss planner in this state.
     test::set_config(config::enable_async_file_cache_write, false);
-    RemoteScanCacheWriteLimiter limiter(TUniqueId(), 0);
+    auto limiter = std::make_shared<RemoteScanCacheWriteLimiter>(TUniqueId(), 0);
     for (const auto mode :
          {CacheWriteMode::NO_WRITE, CacheWriteMode::SYNC_WRITE, CacheWriteMode::DEFAULT}) {
         IOContext context;
         if (mode == CacheWriteMode::DEFAULT) {
-            context.remote_scan_cache_write_limiter = &limiter;
+            context.remote_scan_cache_write_limiter = limiter;
             EXPECT_EQ(reader->_resolve_cache_write_mode(&context), CacheWriteMode::SYNC_WRITE);
         } else {
             context.cache_write_mode_override = mode;

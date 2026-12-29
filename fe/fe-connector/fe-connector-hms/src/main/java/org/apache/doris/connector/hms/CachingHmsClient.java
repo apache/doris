@@ -134,28 +134,37 @@ public class CachingHmsClient implements HmsClient {
         this.delegate = Objects.requireNonNull(delegate, "delegate can not be null");
         Map<String, String> props = applyLegacyTtlCompatibility(
                 properties == null ? Collections.emptyMap() : properties);
+        // Every entry refreshes in the background with the catalog's pooled client (auth and plugin class loader
+        // are applied per call), so a hot entry follows remote changes within FE's refresh interval.
         this.tableCache = newEntry(owner, "hive-table", props, ENTRY_TABLE, DEFAULT_TABLE_CAPACITY,
-                key -> ScopePath.table(key.dbName, key.tableName), HmsCacheSizeEstimator::estimateTable);
+                key -> ScopePath.table(key.dbName, key.tableName), HmsCacheSizeEstimator::estimateTable,
+                key -> delegate.getTable(key.dbName, key.tableName));
         this.partitionNamesCache = newEntry(owner, "hive-partition-names", props, ENTRY_PARTITION_NAMES,
                 DEFAULT_PARTITION_NAMES_CAPACITY,
                 key -> ScopePath.partitionCollection(key.dbName, key.tableName),
-                HmsCacheSizeEstimator::estimatePartitionNames);
+                HmsCacheSizeEstimator::estimatePartitionNames,
+                key -> delegate.listPartitionNames(key.dbName, key.tableName, key.maxParts));
+        // Scans fill misses in batches; a hit refreshes one partition at a time (getIfPresentAndRefresh).
         this.partitionsCache = newEntry(owner, "hive-partition", props, ENTRY_PARTITION,
                 DEFAULT_PARTITION_CAPACITY,
                 key -> ScopePath.partition(key.dbName, key.tableName, key.values),
-                HmsCacheSizeEstimator::estimatePartition);
+                HmsCacheSizeEstimator::estimatePartition,
+                key -> delegate.getPartition(key.dbName, key.tableName, key.values));
         this.columnStatsCache = newEntry(owner, "hive-column-stats", props, ENTRY_COLUMN_STATS,
                 DEFAULT_COLUMN_STATS_CAPACITY,
-                key -> ScopePath.table(key.dbName, key.tableName), HmsCacheSizeEstimator::estimateColumnStats);
+                key -> ScopePath.table(key.dbName, key.tableName), HmsCacheSizeEstimator::estimateColumnStats,
+                key -> delegate.getTableColumnStatistics(key.dbName, key.tableName, key.columns));
     }
 
     private static <K, V> MetaCache<K, V> newEntry(CatalogMetaCache owner, String name,
             Map<String, String> props, String entry, long defaultCapacity, Function<K, ScopePath> scopeResolver,
-            MetaCacheSizeEstimator<K, V> sizeEstimator) {
+            MetaCacheSizeEstimator<K, V> sizeEstimator, Function<K, V> catalogLoader) {
         CacheSpec spec = CacheSpec.fromProperties(props, ENGINE, entry,
                 CacheSpec.of(true, DEFAULT_TTL_SECOND, defaultCapacity));
         return owner.create(MetaCacheDefinition.<K, V>builder(name, spec, scopeResolver)
                 .sizeEstimator(sizeEstimator)
+                .loader(catalogLoader)
+                .autoRefresh()
                 .build());
     }
 
@@ -190,8 +199,7 @@ public class CachingHmsClient implements HmsClient {
 
     @Override
     public HmsTableInfo getTable(String dbName, String tableName) {
-        return tableCache.get(new TableKey(dbName, tableName),
-                key -> delegate.getTable(key.dbName, key.tableName));
+        return tableCache.get(new TableKey(dbName, tableName));
     }
 
     @Override
@@ -213,8 +221,7 @@ public class CachingHmsClient implements HmsClient {
 
     @Override
     public List<String> listPartitionNames(String dbName, String tableName, int maxParts) {
-        return partitionNamesCache.get(new PartitionNamesKey(dbName, tableName, maxParts),
-                key -> delegate.listPartitionNames(key.dbName, key.tableName, key.maxParts));
+        return partitionNamesCache.get(new PartitionNamesKey(dbName, tableName, maxParts));
     }
 
     @Override
@@ -279,7 +286,7 @@ public class CachingHmsClient implements HmsClient {
         HmsPartitionRequest request = new HmsPartitionRequest(dbName, tableName, partNames);
         List<HmsPartitionInfo> cached = new ArrayList<>(partNames.size());
         for (HmsPartitionIdentity.ParsedPartitionName partition : request.getPartitions()) {
-            HmsPartitionInfo value = partitionsCache.getIfPresent(
+            HmsPartitionInfo value = partitionsCache.getIfPresentAndRefresh(
                     new PartitionKey(dbName, tableName, partition.getValues()));
             if (value == null) {
                 return Optional.empty();
@@ -323,7 +330,7 @@ public class CachingHmsClient implements HmsClient {
         for (HmsPartitionIdentity.ParsedPartitionName partition : request.getPartitions()) {
             List<String> values = partition.getValues();
             requestedValues.add(values);
-            HmsPartitionInfo hit = partitionsCache.getIfPresent(new PartitionKey(dbName, tableName, values));
+            HmsPartitionInfo hit = partitionsCache.getIfPresentAndRefresh(new PartitionKey(dbName, tableName, values));
             if (hit != null) {
                 resultByIdentity.put(values, hit);
             } else {
@@ -596,8 +603,7 @@ public class CachingHmsClient implements HmsClient {
     @Override
     public List<HmsColumnStatistics> getTableColumnStatistics(String dbName, String tableName,
             List<String> columns) {
-        return columnStatsCache.get(new ColumnStatsKey(dbName, tableName, columns),
-                key -> delegate.getTableColumnStatistics(key.dbName, key.tableName, key.columns));
+        return columnStatsCache.get(new ColumnStatsKey(dbName, tableName, columns));
     }
 
     // ========== Pass-through: everything else is delegated verbatim ==========

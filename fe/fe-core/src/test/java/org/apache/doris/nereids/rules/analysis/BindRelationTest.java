@@ -67,6 +67,7 @@ import org.apache.doris.utframe.TestWithFeService;
 import com.google.common.collect.ImmutableList;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
@@ -200,12 +201,25 @@ class BindRelationTest extends TestWithFeService implements GeneratedPlanPattern
         };
         statement.exchangeExternalViewQualifier(enclosing);
         PluginDrivenExternalTable legacyView = Mockito.mock(PluginDrivenExternalTable.class);
+        String sql = "SELECT a FROM t";
+        LogicalPlan body = new NereidsParser().parseSingle(sql);
+        CascadesContext parent = cascadesContextOf(statement);
 
-        Plan plan = Deencapsulation.invoke(new BindRelation(), "parseAndAnalyzeExternalView", legacyView,
-                "internal", DB1, new ConnectorViewDefinition("SELECT a FROM t", "doris", List.of()),
-                cascadesContextOf(statement));
-
-        Assertions.assertTrue(plan.anyMatch(LogicalOlapScan.class::isInstance));
+        try (MockedConstruction<NereidsParser> ignored = Mockito.mockConstruction(NereidsParser.class,
+                (parser, context) -> Mockito.when(parser.parseSingle(sql)).thenAnswer(invocation -> {
+                    Assertions.assertTrue(statement.isInViewPrivilegeBoundary());
+                    return body;
+                }))) {
+            for (boolean enclosingBoundary : List.of(false, true)) {
+                statement.exchangeViewPrivilegeBoundary(enclosingBoundary);
+                Plan plan = Deencapsulation.invoke(new BindRelation(), "parseAndAnalyzeExternalView", legacyView,
+                        "internal", DB1, new ConnectorViewDefinition(sql, "doris", List.of()), parent);
+                Assertions.assertTrue(plan.anyMatch(LogicalOlapScan.class::isInstance));
+                Assertions.assertEquals(enclosingBoundary, statement.isInViewPrivilegeBoundary());
+            }
+        } finally {
+            statement.exchangeViewPrivilegeBoundary(false);
+        }
         Assertions.assertSame(enclosing, statement.exchangeExternalViewQualifier(null));
     }
 

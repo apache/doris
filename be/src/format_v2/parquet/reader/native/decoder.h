@@ -21,6 +21,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -116,10 +117,11 @@ public:
     }
 
 protected:
-    template <typename T>
-    static void release_vector_if_oversized(std::vector<T>* values, size_t max_retained_bytes) {
+    template <typename T, typename Alloc>
+    static void release_vector_if_oversized(std::vector<T, Alloc>* values,
+                                            size_t max_retained_bytes) {
         if (values->capacity() * sizeof(T) > max_retained_bytes) {
-            std::vector<T>().swap(*values);
+            std::vector<T, Alloc>(values->get_allocator()).swap(*values);
         }
     }
 
@@ -147,26 +149,50 @@ public:
     bool has_dictionary() const override { return true; }
     uint64_t dictionary_generation() const override { return _dictionary_generation; }
 
+    // Column readers decode a window of physical IDs. Only a failed read
+    // needs to walk the alternating non-null / null runs to recover a logical page row.
+    class RowWindow {
+    public:
+        RowWindow(Decoder* decoder, size_t remaining, std::span<const uint16_t> runs)
+                : _decoder(static_cast<BaseDictDecoder*>(decoder)) {
+            if (_decoder) {
+                _decoder->_window = {_decoder->_expected_values - remaining, runs, 0};
+            }
+        }
+        ~RowWindow() {
+            if (_decoder) {
+                _decoder->_window = {};
+            }
+        }
+        RowWindow(const RowWindow&) = delete;
+        RowWindow& operator=(const RowWindow&) = delete;
+
+    private:
+        BaseDictDecoder* _decoder;
+    };
+
     Status decode_dictionary_indices(size_t num_values, std::vector<uint32_t>* indices) override;
+
     Status decode_dictionary_indices_into(std::span<uint32_t> indices, size_t row_offset);
-    Status decode_selected_dictionary_indices_into(const ParquetSelection& selection,
-                                                   std::span<uint32_t> indices,
-                                                   size_t row_offset = 0);
 
     Status decode_selected_dictionary_indices(const ParquetSelection& selection,
                                               std::vector<uint32_t>* indices) override;
 
+    Status decode_selected_dictionary_indices_into(const ParquetSelection& selection,
+                                                   std::span<uint32_t> indices,
+                                                   size_t row_offset = 0);
+
     Status decode_dictionary_values(size_t num_values,
                                     ParquetDictionaryValueConsumer& consumer) override {
-        return _decode_dictionary_values(num_values, 0, dictionary_size(), consumer);
+        return _decode_dictionary_values(num_values, _advance_run(num_values), dictionary_size(),
+                                         consumer);
     }
 
     Status decode_selected_dictionary_values(const ParquetSelection& selection,
                                              ParquetDictionaryValueConsumer& consumer) override {
         const size_t num_dictionary_values = dictionary_size();
         if (_is_fragmented_selection(selection)) {
-            RETURN_IF_ERROR(_decode_fragmented_selection(selection, 0));
-            return consumer.consume_indices(_skip_indices.data(), selection.selected_values);
+            return _decode_fragmented_selection(selection, 0, {}, &consumer);
         }
         size_t cursor = 0;
         for (const auto& range : selection.ranges) {
@@ -188,30 +214,59 @@ public:
     size_t retained_scratch_bytes() const override {
         return _skip_indices.capacity() * sizeof(uint32_t);
     }
-    size_t active_scratch_bytes() const override { return _skip_indices.size() * sizeof(uint32_t); }
+    size_t active_scratch_bytes() const override {
+        return _bounded_index_window_consumed ? 0 : _skip_indices.size() * sizeof(uint32_t);
+    }
 
 protected:
+    size_t _page_row(size_t ordinal) const {
+        const auto runs = _window.runs;
+        size_t row = _window.page_start + ordinal;
+        // Even runs consume IDs. Odd runs add logical rows but consume no IDs.
+        for (size_t i = 0; i + 1 < runs.size() && ordinal >= runs[i]; i += 2) {
+            ordinal -= runs[i];
+            row += runs[i + 1];
+        }
+        return row;
+    }
+
+    // A nullable column without a compact expansion path decodes one run at a time.
+    size_t _advance_run(size_t count) {
+        if (_window.runs.empty()) {
+            return 0;
+        }
+        const size_t start = _window.physical_start;
+        _window.physical_start += count;
+        return start;
+    }
+
+    static constexpr size_t MAX_SPARSE_BATCH_VALUES = 8192;
+    static constexpr size_t MAX_DECODE_EXPANSION = 8;
+
     static bool _is_fragmented_selection(const ParquetSelection& selection) {
         constexpr size_t MIN_FRAGMENTED_RANGES = 8;
         constexpr size_t MAX_AVERAGE_RANGE_VALUES = 4;
-        constexpr size_t MAX_DECODE_EXPANSION = 8;
-        // A selection such as one id in every 20 still requires decoding and validating the
-        // other 19. When ranges split 32-value unpack batches, compact the validated ids once.
-        // Limit the additional scratch for sparse inputs to 32 KiB per decoder.
         constexpr size_t UNPACK_VALUES = 32;
-        constexpr size_t MAX_SPARSE_BATCH_VALUES = 8192;
-        const bool short_gaps = selection.total_values <= MAX_SPARSE_BATCH_VALUES &&
-                                selection.ranges.size() > selection.total_values / UNPACK_VALUES;
-        return selection.ranges.size() >= MIN_FRAGMENTED_RANGES && selection.selected_values != 0 &&
-               (short_gaps ||
-                selection.total_values / selection.selected_values <= MAX_DECODE_EXPANSION) &&
-               selection.selected_values <= selection.ranges.size() * MAX_AVERAGE_RANGE_VALUES;
+        const size_t ranges = selection.ranges.size();
+        if (ranges < MIN_FRAGMENTED_RANGES || selection.selected_values == 0 ||
+            selection.selected_values > ranges * MAX_AVERAGE_RANGE_VALUES) {
+            return false;
+        }
+        // Short gaps split unpack batches. Longer gaps need enough ranges per 8192 IDs
+        // to amortize the scratch pass. A handful of isolated runs stays on the range path.
+        return selection.total_values / selection.selected_values <= MAX_DECODE_EXPANSION ||
+               ranges > selection.total_values / UNPACK_VALUES ||
+               (ranges >= UNPACK_VALUES &&
+                selection.total_values / ranges <= MAX_SPARSE_BATCH_VALUES / UNPACK_VALUES);
     }
 
-    Status _decode_fragmented_selection(const ParquetSelection& selection, size_t row_offset);
+    Status _decode_fragmented_selection(const ParquetSelection& selection, size_t row_offset,
+                                        std::span<uint32_t> indices,
+                                        ParquetDictionaryValueConsumer* consumer);
 
     Status skip_values(size_t num_values) override {
-        return _decode_and_validate_skipped(num_values, 0, dictionary_size());
+        return _decode_and_validate_skipped(num_values, _advance_run(num_values),
+                                            dictionary_size());
     }
 
     Status _decode_and_validate_skipped(size_t num_values, size_t row_offset,
@@ -221,10 +276,17 @@ protected:
                                      size_t num_dictionary_values,
                                      ParquetDictionaryValueConsumer& consumer);
 
+    struct {
+        size_t page_start = 0;
+        std::span<const uint16_t> runs;
+        size_t physical_start = 0;
+    } _window;
+
     // For dictionary encoding
     DorisUniqueBufferPtr<uint8_t> _dict;
     std::unique_ptr<RleBatchDecoder<uint32_t>> _index_batch_decoder;
-    std::vector<uint32_t> _skip_indices;
+    DorisVector<uint32_t> _skip_indices;
+    bool _bounded_index_window_consumed = false;
     uint64_t _dictionary_generation = 0;
 };
 

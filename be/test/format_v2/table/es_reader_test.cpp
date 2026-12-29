@@ -57,6 +57,7 @@ struct StreamState {
     bool fail_open = false;
     bool fail_next = false;
     bool fail_close = false;
+    std::shared_ptr<io::IOContext> stop_on_eof;
     bool docvalues = false;
     std::string host;
     std::map<std::string, std::string> properties;
@@ -75,6 +76,9 @@ public:
             return Status::IOError("scroll failed");
         }
         *eof = _page == _state->pages.size();
+        if (*eof && _state->stop_on_eof) {
+            _state->stop_on_eof->should_stop = true;
+        }
         if (!*eof) {
             parser = std::make_unique<ScrollParser>(_state->docvalues);
             RETURN_IF_ERROR(parser->parse(_state->pages[_page++]));
@@ -381,6 +385,29 @@ TEST_F(EsV2ReaderTest, ClosesAfterOpenFailureAndBeforeFirstBlock) {
         scan.reset();
         EXPECT_EQ(_responses->closes, 1);
     }
+}
+
+TEST_F(EsV2ReaderTest, StopAfterFirstProjectedRowPublishesTheBatch) {
+    _responses->pages = {page(R"({"_source":{"values":[7,8]}})")};
+    _responses->stop_on_eof = _io;
+    auto scan = reader();
+    scan->set_batch_size(2);
+    auto projection = LocalColumnIndex::partial_local(3);
+    projection.children.push_back(LocalColumnIndex::local(0));
+    auto request = std::make_shared<FileScanRequest>();
+    ASSERT_TRUE(FileScanRequestBuilder(request.get()).add_non_predicate_column(projection).ok());
+    ASSERT_TRUE(scan->open(request).ok());
+    auto output = block(*scan, *request);
+    size_t rows = 0;
+    bool eof = false;
+    ASSERT_TRUE(scan->get_block(&output, &rows, &eof).ok());
+    EXPECT_TRUE(eof);
+    EXPECT_EQ(_responses->closes, 1);
+    ASSERT_EQ(rows, 1);
+    ASSERT_EQ(output.rows(), rows);
+    const auto& values = assert_cast<const ColumnArray&>(
+            output.get_by_position(0).get_nullable_column().get_nested_column());
+    EXPECT_EQ(values.get_offsets()[0], 2);
 }
 
 TEST_F(EsV2ReaderTest, CancellationAndReadErrorsReleaseStream) {

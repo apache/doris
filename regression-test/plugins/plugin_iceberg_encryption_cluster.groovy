@@ -101,7 +101,7 @@ Suite.metaClass.withIcebergEncryptionCluster = { Closure action ->
     def logs = Files.createTempDirectory(logRoot, "iceberg-pme-").toFile()
     def helper = new File(home, "regression-test/suites/rpc_p0/private_rpc_tls_fixture.py")
     def process = new ProcessBuilder("python3", helper.absolutePath, "--profile", "pme",
-            "--package-home", suite.getConf("icebergEncryptionPackageHome", home.absolutePath),
+            "--package-home", (suite.getConf("icebergEncryptionPackageHome") ?: home.absolutePath),
             "--log-dir", logs.absolutePath).redirectError(new File(logs, "fixture.log")).start()
     def reader = process.inputStream.newReader("UTF-8")
     withCleanup([

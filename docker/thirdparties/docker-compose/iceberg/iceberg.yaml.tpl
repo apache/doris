@@ -96,6 +96,12 @@ services:
       - CATALOG_URI=jdbc:postgresql://postgres:5432/iceberg
       - CATALOG_JDBC_USER=root
       - CATALOG_JDBC_PASSWORD=123456
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8181/v1/config"]
+      start_period: 60s
+      interval: 10s
+      timeout: 15s
+      retries: 20
     networks:
       - doris--iceberg
     command: 
@@ -125,6 +131,12 @@ services:
       CATALOG_IO__IMPL: org.apache.iceberg.aws.s3.S3FileIO
       CATALOG_S3_ENDPOINT: http://minio:9000
       CATALOG_S3_PATH__STYLE__ACCESS: "true"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8181/v1/config"]
+      start_period: 60s
+      interval: 10s
+      timeout: 15s
+      retries: 20
     networks:
       - doris--iceberg
 

@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.util.WarmupMetricsUtils
 import org.apache.doris.regression.suite.ClusterOptions
 import groovy.json.JsonSlurper
 import java.net.ServerSocket
@@ -195,11 +196,7 @@ suite('test_file_cache_warmup_read_metrics_docker', 'docker') {
     }
 
     def clearFileCache = { ip, httpPort ->
-        def response = new URL("http://${ip}:${httpPort}/api/file_cache?op=clear&sync=true").text
-        def json = new JsonSlurper().parseText(response)
-        if (json.status != "OK") {
-            throw new RuntimeException("Clear cache on ${ip}:${httpPort} failed: ${json.status}")
-        }
+        WarmupMetricsUtils.clearFileCache(ip, httpPort.toString())
     }
 
     def clearFileCacheOnCluster = { clusterName ->

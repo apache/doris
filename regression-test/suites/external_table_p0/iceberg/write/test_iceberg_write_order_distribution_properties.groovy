@@ -85,14 +85,22 @@ suite("test_iceberg_write_order_distribution_properties",
     // WP01-S02: Force several sorted writer flushes on a distributed source.
     // This exercises global order, NULL partitions and file rollover together.
     sql """set iceberg_write_target_file_size_bytes = 51200"""
-    sql """
-        insert into ordered_evolution
-        select number,
-               if(number % 7 = 0, null, concat('R', number % 5)),
-               concat('payload-', number, '-', repeat('x', 64)),
-               number
-        from numbers('number' = '10000')
-    """
+    // A shuffle channel can buffer a whole region (about 1,700 rows) until end of input.
+    // Use smaller batches so a partition writer can flush before its last rows arrive.
+    def originalBatchSize = sql("select @@batch_size")[0][0]
+    try {
+        sql """set batch_size = 256"""
+        sql """
+            insert into ordered_evolution
+            select number,
+                   if(number % 7 = 0, null, concat('R', number % 5)),
+                   concat('payload-', number, '-', repeat('x', 64)),
+                   number
+            from numbers('number' = '10000')
+        """
+    } finally {
+        sql """set batch_size = ${originalBatchSize}"""
+    }
     def filesAfterInsert = sql """
         select count(*), sum(record_count)
         from ordered_evolution\$files
@@ -103,6 +111,7 @@ suite("test_iceberg_write_order_distribution_properties",
         from (
             select `partition`, count(*) as file_count
             from ordered_evolution\$files
+            where record_count > 0
             group by `partition`
         ) partition_file_counts
     """

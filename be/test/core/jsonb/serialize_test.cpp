@@ -752,7 +752,7 @@ TEST(BlockSerializeTest, Array) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;
@@ -833,7 +833,7 @@ TEST(BlockSerializeTest, Map) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;
@@ -924,7 +924,7 @@ TEST(BlockSerializeTest, Struct) {
     default_values.resize(read_desc.slots().size());
     for (int i = 0; i < read_desc.slots().size(); ++i) {
         col_uid_to_idx[read_desc.slots()[i]->col_unique_id()] = i;
-        default_values[i] = read_desc.slots()[i]->col_default_value();
+        default_values[i] = read_desc.slots()[i]->col_default_value().value_or("");
         std::cout << "uid " << read_desc.slots()[i]->col_unique_id() << ":" << i << std::endl;
     }
     std::cout << block.dump_data() << std::endl;

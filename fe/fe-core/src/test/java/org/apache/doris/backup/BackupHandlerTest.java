@@ -32,6 +32,7 @@ import org.apache.doris.catalog.Tablet;
 import org.apache.doris.catalog.TabletInvertedIndex;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.common.Config;
+import org.apache.doris.common.DdlException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.info.TableRefInfo;
@@ -51,6 +52,7 @@ import org.apache.doris.thrift.TStatusCode;
 
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
+import org.awaitility.Awaitility;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -65,9 +67,18 @@ import java.nio.file.FileVisitOption;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.Arrays;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class BackupHandlerTest {
 
@@ -126,6 +137,203 @@ public class BackupHandlerTest {
                 // TODO Auto-generated catch block
                 e.printStackTrace();
             }
+        }
+    }
+
+    private void initSubmissionTest() throws Exception {
+        handler = new BackupHandler(env);
+        db = new Database(201L, CatalogMocker.TEST_DB_NAME);
+        Mockito.doReturn(db).when(catalog).getDbOrDdlException(CatalogMocker.TEST_DB_NAME);
+    }
+
+    private Repository addRepository(String name, long id) {
+        Repository repo = Mockito.mock(Repository.class);
+        Mockito.when(repo.getName()).thenReturn(name);
+        Mockito.when(repo.getId()).thenReturn(id);
+        Assertions.assertTrue(handler.getRepoMgr().addAndInitRepoIfNotExist(repo, true).ok());
+        return repo;
+    }
+
+    private BackupCommand backupCommand(String dbName, String repoName) {
+        return new BackupCommand(new LabelNameInfo(dbName, "snapshot"), repoName,
+                Lists.newArrayList(), Maps.newHashMap(), false);
+    }
+
+    @Test
+    public void testIndependentBackupWhileListingSnapshots() throws Exception {
+        initSubmissionTest();
+        Repository slow = addRepository("slow", 101L);
+        Repository fast = addRepository("fast", 102L);
+        Mockito.when(fast.listSnapshots(Mockito.anyList())).thenReturn(Status.OK);
+        Database other = new Database(202L, "other");
+        Mockito.doReturn(other).when(catalog).getDbOrDdlException("other");
+
+        CountDownLatch listing = new CountDownLatch(1);
+        CountDownLatch release = new CountDownLatch(1);
+        Mockito.when(slow.listSnapshots(Mockito.anyList())).thenAnswer(invocation -> {
+            listing.countDown();
+            Assertions.assertTrue(release.await(30, TimeUnit.SECONDS));
+            return Status.OK;
+        });
+
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            BackupCommand first = backupCommand(CatalogMocker.TEST_DB_NAME, "slow");
+            Future<?> pending = executor.submit(() -> {
+                handler.process(first);
+                return null;
+            });
+            try {
+                Assertions.assertTrue(listing.await(10, TimeUnit.SECONDS));
+                handler.process(backupCommand("other", "fast"));
+                Assertions.assertEquals(102L, handler.getJob(other.getId()).getRepoId());
+            } finally {
+                release.countDown();
+                pending.get(10, TimeUnit.SECONDS);
+            }
+            Assertions.assertEquals(101L, handler.getJob(db.getId()).getRepoId());
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void testConflictingSubmissionsWaitForJobRegistration() throws Exception {
+        initSubmissionTest();
+        Repository slow = addRepository("slow", 101L);
+        Repository other = addRepository("other", 102L);
+        Mockito.when(other.listSnapshots(Mockito.anyList())).thenReturn(Status.OK);
+        Database independent = new Database(202L, "independent");
+        Mockito.doReturn(independent).when(catalog).getDbOrDdlException("independent");
+        RestoreCommand restore = Mockito.mock(RestoreCommand.class);
+        Mockito.when(restore.getRepoName()).thenReturn("other");
+        Mockito.when(restore.getDbName()).thenReturn(CatalogMocker.TEST_DB_NAME);
+        FutureTask<DdlException> sameDb = new FutureTask<>(() ->
+                Assertions.assertThrows(DdlException.class, () -> handler.process(restore)));
+        FutureTask<DdlException> sameRepo = new FutureTask<>(() ->
+                Assertions.assertThrows(DdlException.class, () -> handler.dropRepository("slow")));
+        Thread restoreThread = new Thread(sameDb);
+        Thread dropThread = new Thread(sameRepo);
+        Mockito.when(slow.listSnapshots(Mockito.anyList())).thenAnswer(invocation -> {
+            restoreThread.start();
+            dropThread.start();
+            // Both waiters must block before the new job is visible.
+            Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                    restoreThread.getState() == Thread.State.TIMED_WAITING
+                            && dropThread.getState() == Thread.State.TIMED_WAITING);
+            // The restore waiting for our database must not reserve its repository.
+            handler.process(backupCommand("independent", "other"));
+            Assertions.assertEquals(102L, handler.getJob(independent.getId()).getRepoId());
+            return Status.OK;
+        });
+
+        try {
+            handler.process(backupCommand(CatalogMocker.TEST_DB_NAME, "slow"));
+            Assertions.assertTrue(sameDb.get(5, TimeUnit.SECONDS).getMessage().contains("Can only run one"));
+            Assertions.assertTrue(sameRepo.get(5, TimeUnit.SECONDS).getMessage().contains("Can not drop it"));
+        } finally {
+            sameDb.cancel(true);
+            sameRepo.cancel(true);
+        }
+    }
+
+    @Test
+    public void testFailedListingReleasesBothResources() throws Exception {
+        initSubmissionTest();
+        Repository repo = addRepository("repo", 101L);
+        Mockito.when(repo.listSnapshots(Mockito.anyList()))
+                .thenReturn(new Status(Status.ErrCode.COMMON_ERROR, "listing failed"), Status.OK);
+        BackupCommand command = backupCommand(CatalogMocker.TEST_DB_NAME, "repo");
+        DdlException failure = Assertions.assertThrows(DdlException.class, () -> handler.process(command));
+        Assertions.assertTrue(failure.getMessage().contains("listing failed"));
+        Assertions.assertNull(handler.getJob(db.getId()));
+        handler.process(command);
+        Assertions.assertEquals(101L, handler.getJob(db.getId()).getRepoId());
+    }
+
+    private FutureTask<DdlException> backupWaiter() {
+        BackupCommand command = backupCommand(CatalogMocker.TEST_DB_NAME, "repo");
+        return new FutureTask<>(() -> Assertions.assertThrows(DdlException.class, () -> handler.process(command)));
+    }
+
+    private void startAndWaitForContention(FutureTask<DdlException> waiter) {
+        Thread thread = new Thread(waiter, "waiting-backup");
+        thread.start();
+        Awaitility.await().atMost(5, TimeUnit.SECONDS).until(() ->
+                thread.getState() == Thread.State.TIMED_WAITING
+                        && Arrays.stream(thread.getStackTrace()).anyMatch(frame ->
+                                frame.getClassName().equals(BackupHandler.class.getName())
+                                        && frame.getMethodName().equals("acquireSubmission")));
+    }
+
+    @Test
+    public void testRepositoryDroppedWhileWaiting() throws Exception {
+        initSubmissionTest();
+        Repository repo = addRepository("repo", 101L);
+        Mockito.when(repo.listSnapshots(Mockito.anyList())).thenReturn(Status.OK);
+        FutureTask<DdlException> waiter = backupWaiter();
+        // DROP holds the reservation and is about to call removeRepo, but the old instance is still visible.
+        Mockito.when(repo.getName()).thenAnswer(invocation -> {
+            startAndWaitForContention(waiter);
+            return "repo";
+        });
+        try {
+            handler.dropRepository("repo");
+            DdlException failure = waiter.get(5, TimeUnit.SECONDS);
+            Assertions.assertTrue(failure.getMessage().contains("Repository repo does not exist"));
+            Mockito.verify(repo, Mockito.never()).listSnapshots(Mockito.anyList());
+        } finally {
+            waiter.cancel(true);
+        }
+    }
+
+    @Test
+    public void testRecreatedDatabaseCannotUseOldReservation() throws Exception {
+        initSubmissionTest();
+        Repository repo = addRepository("repo", 101L);
+        Mockito.when(repo.listSnapshots(Mockito.anyList())).thenReturn(Status.OK);
+        Repository owner = addRepository("owner", 102L);
+        AtomicReference<Database> current = new AtomicReference<>(db);
+        Mockito.when(catalog.getDbOrDdlException(CatalogMocker.TEST_DB_NAME)).thenAnswer(invocation -> current.get());
+        FutureTask<DdlException> waiter = backupWaiter();
+        Mockito.when(owner.listSnapshots(Mockito.anyList())).thenAnswer(invocation -> {
+            startAndWaitForContention(waiter);
+            current.set(new Database(202L, CatalogMocker.TEST_DB_NAME));
+            return new Status(Status.ErrCode.COMMON_ERROR, "owner failed");
+        });
+        try {
+            BackupCommand first = backupCommand(CatalogMocker.TEST_DB_NAME, "owner");
+            DdlException failure = Assertions.assertThrows(DdlException.class, () -> handler.process(first));
+            Assertions.assertTrue(failure.getMessage().contains("owner failed"));
+            Assertions.assertTrue(waiter.get(5, TimeUnit.SECONDS).getMessage().contains("changed while waiting"));
+            Mockito.verify(repo, Mockito.never()).listSnapshots(Mockito.anyList());
+        } finally {
+            waiter.cancel(true);
+        }
+    }
+
+    @Test
+    public void testSubmissionTimeoutWhileRepositoryReserved() throws Exception {
+        initSubmissionTest();
+        Repository repo = addRepository("repo", 101L);
+        addRepository("other", 102L);
+        FutureTask<DdlException> waiter = backupWaiter();
+        Mockito.when(repo.listSnapshots(Mockito.anyList())).thenAnswer(invocation -> {
+            long start = System.nanoTime();
+            startAndWaitForContention(waiter);
+            // Wake the waiter halfway through the 10s budget without freeing the conflicting key.
+            Assertions.assertThrows(TimeoutException.class, () -> waiter.get(5, TimeUnit.SECONDS));
+            handler.dropRepository("other");
+            DdlException failure = waiter.get(8, TimeUnit.SECONDS);
+            Assertions.assertTrue(failure.getMessage().contains("Another backup or restore job is being submitted"));
+            Assertions.assertTrue(System.nanoTime() - start >= TimeUnit.SECONDS.toNanos(10));
+            return Status.OK;
+        });
+        try {
+            handler.process(backupCommand(CatalogMocker.TEST_DB_NAME, "repo"));
+            Assertions.assertEquals(101L, handler.getJob(db.getId()).getRepoId());
+        } finally {
+            waiter.cancel(true);
         }
     }
 

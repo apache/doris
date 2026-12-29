@@ -98,6 +98,21 @@ public class SessionVariablesTest extends TestWithFeService {
     }
 
     @Test
+    public void testForwardKeepIsNotNullThreshold() {
+        for (long threshold : new long[] {1L, -1L}) {
+            SessionVariable follower = new SessionVariable();
+            follower.keepIsNotNullNumNullsThreshold = threshold;
+            Map<String, String> vars = follower.getForwardVariables();
+            Assertions.assertEquals(Long.toString(threshold),
+                    vars.get(SessionVariable.KEEP_IS_NOT_NULL_NUM_NULLS_THRESHOLD));
+
+            SessionVariable master = new SessionVariable();
+            master.setForwardedSessionVariables(vars);
+            Assertions.assertEquals(threshold, master.keepIsNotNullNumNullsThreshold);
+        }
+    }
+
+    @Test
     public void testForwardQueryCacheVariables() {
         // A forwarded statement is planned by the master in a fresh
         // ConnectContext that only sees what getForwardVariables() sends, so
@@ -465,6 +480,24 @@ public class SessionVariablesTest extends TestWithFeService {
                 new StringLiteral("true")));
 
         Assertions.assertTrue(sessionVariable.isEnablePreloadExternalMetadata());
+    }
+
+    @Test
+    public void testAnnIndexMaxDistanceComputations() throws Exception {
+        SessionVariable sv = new SessionVariable();
+        String name = SessionVariable.ANN_INDEX_MAX_DISTANCE_COMPUTATIONS;
+        Assertions.assertEquals(2_048_000L, sv.toThrift().getAnnIndexMaxDistanceComputations());
+
+        for (long budget : new long[] {0, 9, 3_000_000_000L}) {
+            VariableMgr.setVar(sv, new SetVar(SetType.SESSION, name, new IntLiteral(budget)));
+            TQueryOptions options = sv.toThrift();
+            Assertions.assertTrue(options.isSetAnnIndexMaxDistanceComputations());
+            Assertions.assertEquals(budget, options.getAnnIndexMaxDistanceComputations());
+        }
+        DdlException error = Assertions.assertThrows(DdlException.class,
+                () -> VariableMgr.setVar(sv, new SetVar(SetType.SESSION, name, new IntLiteral(-1))));
+        Assertions.assertTrue(error.getMessage().contains(name + " should be greater than or equal to 0"));
+        Assertions.assertEquals(3_000_000_000L, sv.annIndexMaxDistanceComputations);
     }
 
     @Test

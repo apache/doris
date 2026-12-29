@@ -26,9 +26,12 @@
 #include <thrift/transport/TBufferTransports.h>
 
 #include <algorithm>
+#include <barrier>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <string>
@@ -55,8 +58,10 @@
 #include "core/data_type/data_type_spatial.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
+#include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_varbinary.h"
 #include "exprs/runtime_filter_expr.h"
+#include "exprs/vcast_expr.h"
 #include "exprs/vectorized_fn_call.h"
 #include "exprs/vexpr.h"
 #include "exprs/vliteral.h"
@@ -70,10 +75,13 @@
 #include "gen_cpp/PlanNodes_types.h"
 #include "io/file_factory.h"
 #include "io/io_common.h"
+#include "runtime/memory/cache_manager.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "storage/segment/condition_cache.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/scoped_temp_dir.h"
+#include "util/hash_util.hpp"
 #include "util/timezone_utils.h"
 
 namespace doris::format {
@@ -129,40 +137,40 @@ std::vector<int32_t> native_reader_projection_ids(
 }
 
 TEST(LocalColumnIndexTest, MergeUnionsPartialChildrenAndFullProjectionDominates) {
-    LocalColumnIndex target {.index = 10, .project_all_children = false};
+    LocalColumnIndex target {.index = 10, .mode = ProjectionMode::PARTIAL};
     target.children.push_back({.index = 1});
-    target.children.push_back({.index = 2, .project_all_children = false});
+    target.children.push_back({.index = 2, .mode = ProjectionMode::PARTIAL});
     target.children.back().children.push_back({.index = 20});
 
-    LocalColumnIndex source {.index = 10, .project_all_children = false};
-    source.children.push_back({.index = 2, .project_all_children = false});
+    LocalColumnIndex source {.index = 10, .mode = ProjectionMode::PARTIAL};
+    source.children.push_back({.index = 2, .mode = ProjectionMode::PARTIAL});
     source.children.back().children.push_back({.index = 21});
     source.children.push_back({.index = 3});
 
     ASSERT_TRUE(merge_local_column_index(&target, source).ok());
-    ASSERT_FALSE(target.project_all_children);
+    ASSERT_FALSE(target.is_full());
     ASSERT_EQ(std::vector<int32_t>({1, 2, 3}), native_reader_projection_ids(target.children));
-    ASSERT_FALSE(target.children[1].project_all_children);
+    ASSERT_FALSE(target.children[1].is_full());
     ASSERT_EQ(std::vector<int32_t>({20, 21}),
               native_reader_projection_ids(target.children[1].children));
-    ASSERT_TRUE(target.children[2].project_all_children);
+    ASSERT_TRUE(target.children[2].is_full());
 
     LocalColumnIndex full_source {.index = 10};
     full_source.children.push_back({.index = 4});
     full_source.children.back().timestamp_is_adjusted_to_utc = true;
     ASSERT_TRUE(merge_local_column_index(&target, full_source).ok());
-    ASSERT_TRUE(target.project_all_children);
+    ASSERT_TRUE(target.is_full());
     // The full projection makes selection-only children redundant, but child 4 carries semantics.
     ASSERT_EQ(std::vector<int32_t>({4}), native_reader_projection_ids(target.children));
     ASSERT_TRUE(target.children.back().timestamp_is_adjusted_to_utc.has_value());
     EXPECT_TRUE(*target.children.back().timestamp_is_adjusted_to_utc);
 
     LocalColumnIndex full_target {.index = 10};
-    LocalColumnIndex semantic_source {.index = 10, .project_all_children = false};
+    LocalColumnIndex semantic_source {.index = 10, .mode = ProjectionMode::PARTIAL};
     semantic_source.children.push_back({.index = 5});
     semantic_source.children.back().timestamp_is_adjusted_to_utc = false;
     ASSERT_TRUE(merge_local_column_index(&full_target, semantic_source).ok());
-    ASSERT_TRUE(full_target.project_all_children);
+    ASSERT_TRUE(full_target.is_full());
     ASSERT_EQ(std::vector<int32_t>({5}), native_reader_projection_ids(full_target.children));
     ASSERT_TRUE(full_target.children[0].timestamp_is_adjusted_to_utc.has_value());
     EXPECT_FALSE(*full_target.children[0].timestamp_is_adjusted_to_utc);
@@ -176,7 +184,7 @@ TEST(LocalColumnIndexTest, MergeUnionsPartialChildrenAndFullProjectionDominates)
 // reader would decode a TIMESTAMP_LTZ as a plain DATETIMEV2, disagreeing with the file block
 // column the table reader built from the same table format's schema.
 TEST(LocalColumnIndexTest, MergeKeepsTimestampSemanticsWhenProjectionBecomesFull) {
-    LocalColumnIndex target {.index = 10, .project_all_children = false};
+    LocalColumnIndex target {.index = 10, .mode = ProjectionMode::PARTIAL};
     target.children.push_back({.index = 1});
     target.children.push_back({.index = 2});
     target.children.back().timestamp_is_adjusted_to_utc = true;
@@ -188,7 +196,7 @@ TEST(LocalColumnIndexTest, MergeKeepsTimestampSemanticsWhenProjectionBecomesFull
     full_source.children.back().timestamp_is_adjusted_to_utc = false;
 
     ASSERT_TRUE(merge_local_column_index(&target, full_source).ok());
-    EXPECT_TRUE(target.project_all_children);
+    EXPECT_TRUE(target.is_full());
     // Child 1 selected nothing beyond what the full projection already takes, so it goes; the two
     // that name a semantic stay.
     ASSERT_EQ(std::vector<int32_t>({2, 3}), native_reader_projection_ids(target.children));
@@ -201,14 +209,14 @@ TEST(LocalColumnIndexTest, MergeKeepsTimestampSemanticsWhenProjectionBecomesFull
 // The same rule one level down: a child kept only because something below it names a semantic must
 // keep the path to it, and nothing else.
 TEST(LocalColumnIndexTest, MergeKeepsOnlyThePathToANestedTimestampSemantic) {
-    LocalColumnIndex target {.index = 10, .project_all_children = false};
-    target.children.push_back({.index = 1, .project_all_children = false});
+    LocalColumnIndex target {.index = 10, .mode = ProjectionMode::PARTIAL};
+    target.children.push_back({.index = 1, .mode = ProjectionMode::PARTIAL});
     target.children.back().children.push_back({.index = 11});
     target.children.back().children.push_back({.index = 12});
     target.children.back().children.back().timestamp_is_adjusted_to_utc = true;
 
     ASSERT_TRUE(merge_local_column_index(&target, LocalColumnIndex {.index = 10}).ok());
-    EXPECT_TRUE(target.project_all_children);
+    EXPECT_TRUE(target.is_full());
     ASSERT_EQ(std::vector<int32_t>({1}), native_reader_projection_ids(target.children));
     ASSERT_EQ(std::vector<int32_t>({12}),
               native_reader_projection_ids(target.children[0].children));
@@ -217,13 +225,13 @@ TEST(LocalColumnIndexTest, MergeKeepsOnlyThePathToANestedTimestampSemantic) {
 }
 
 TEST(LocalColumnIndexTest, FindsProjectedChildren) {
-    LocalColumnIndex projection {.index = 10, .project_all_children = false};
+    LocalColumnIndex projection {.index = 10, .mode = ProjectionMode::PARTIAL};
     projection.children.push_back({.index = 1});
     projection.children.push_back({.index = 2});
 
     EXPECT_TRUE(is_full_projection(nullptr));
     EXPECT_FALSE(is_full_projection(&projection));
-    EXPECT_TRUE(is_partial_projection(&projection));
+    EXPECT_TRUE(is_pruned_projection(&projection));
     ASSERT_NE(find_child_projection(&projection, 2), nullptr);
     EXPECT_EQ(find_child_projection(&projection, 2)->local_id(), 2);
     EXPECT_EQ(find_child_projection(&projection, 3), nullptr);
@@ -254,7 +262,7 @@ TEST(LocalColumnIndexTest, ProjectColumnDefinitionMatchesChildrenByLocalId) {
             a_child,
             b_child,
     };
-    LocalColumnIndex projection {.index = 5, .project_all_children = false};
+    LocalColumnIndex projection {.index = 5, .mode = ProjectionMode::PARTIAL};
     projection.children.push_back({.index = 1});
 
     ColumnDefinition projected_field;
@@ -291,7 +299,7 @@ TEST(LocalColumnIndexTest, ProjectColumnDefinitionKeepsFileChildOrder) {
             std::make_shared<DataTypeStruct>(DataTypes {int_type, string_type}, Strings {"a", "b"});
     field.children = {a_child, b_child};
 
-    LocalColumnIndex projection {.index = 5, .project_all_children = false};
+    LocalColumnIndex projection {.index = 5, .mode = ProjectionMode::PARTIAL};
     projection.children.push_back({.index = 1});
     projection.children.push_back({.index = 0});
 
@@ -1775,6 +1783,7 @@ public:
                     std::shared_ptr<FakeFileReaderState> state)
             : _file_schema(std::move(file_schema)), _state(std::move(state)) {}
 
+    using NativeTableReader::mark_current_data_file_immutable;
     const segment_v2::ConditionCache::ExternalCacheKey& TEST_condition_cache_key() const {
         return _condition_cache_key;
     }
@@ -1816,11 +1825,23 @@ private:
     std::shared_ptr<FakeFileReaderState> _state;
 };
 
+// BE_TEST replaces registrations by cache type and skips unregister. Keep temporary
+// caches out of the process registry so later sweeps cannot visit a destroyed cache.
+class ScopedCacheManagerForTest {
+public:
+    ScopedCacheManagerForTest() { ExecEnv::GetInstance()->set_cache_manager(&_manager); }
+    ~ScopedCacheManagerForTest() { ExecEnv::GetInstance()->set_cache_manager(_previous); }
+
+private:
+    CacheManager* _previous = CacheManager::instance();
+    CacheManager _manager;
+};
+
 class ScopedConditionCacheForTest {
 public:
-    ScopedConditionCacheForTest()
+    explicit ScopedConditionCacheForTest(size_t capacity = 1024 * 1024)
             : _previous(ExecEnv::GetInstance()->get_condition_cache()),
-              _cache(segment_v2::ConditionCache::create_global_cache(1024 * 1024, 4)) {
+              _cache(segment_v2::ConditionCache::create_global_cache(capacity, 4)) {
         ExecEnv::GetInstance()->_condition_cache = _cache.get();
     }
 
@@ -1829,6 +1850,7 @@ public:
     segment_v2::ConditionCache* get() { return _cache.get(); }
 
 private:
+    ScopedCacheManagerForTest _registry;
     segment_v2::ConditionCache* _previous = nullptr;
     std::unique_ptr<segment_v2::ConditionCache> _cache;
 };
@@ -1906,6 +1928,95 @@ TEST(NativeTableReaderTest, EachSplitSelectsItsOwnTransportWithoutChangingPriorR
     for (const auto shared_type : {TFileType::FILE_S3, TFileType::FILE_HDFS}) {
         check_split_transport_lifetime(shared_type);
     }
+}
+
+TEST(NativeTableReaderTest, PartitionPruningUsesMaterializedStringWidth) {
+    auto check_value = [](bool truncate, const Field& value, const std::string& expected) {
+        TQueryOptions options;
+        options.__set_truncate_char_or_varchar_columns(truncate);
+        RuntimeState state {options, TQueryGlobals()};
+        auto city = make_table_column(0, "city", std::make_shared<DataTypeString>(3, TYPE_VARCHAR));
+        city.is_partition_key = true;
+        set_name_identifier(&city);
+        NativeTableReader reader;
+        reader._runtime_state = &state;
+        reader._projected_columns = {city};
+        reader._partition_values.emplace("city", value);
+
+        Block partition;
+        ASSERT_TRUE(reader._build_partition_prune_block(&partition).ok());
+        auto& mapper = reader._data_reader.column_mapper;
+        mapper = std::make_unique<TableColumnMapper>(
+                TableColumnMapperOptions {.mode = TableColumnMappingMode::BY_NAME});
+        ASSERT_TRUE(mapper->create_mapping({city}, reader._partition_values, {}).ok());
+        TableFilter filter {.conjunct = VExprContext::create_shared(
+                                    VSlotRef::create_shared(0, 0, -1, city.type, "city")),
+                            .global_indices = {GlobalIndex(0)}};
+        FileScanRequest request;
+        ASSERT_TRUE(mapper->create_scan_request({filter}, {city}, &request, &state).ok());
+        Block constant;
+        ASSERT_TRUE(reader._build_constant_filter_block(filter, &constant).ok());
+        for (const auto* block : {&partition, &constant}) {
+            ASSERT_EQ(block->columns(), 1);
+            ASSERT_EQ(block->rows(), 1);
+            const auto& column = block->get_by_position(0).column;
+            ASSERT_EQ(column->is_null_at(0), value.is_null());
+            if (!value.is_null()) {
+                EXPECT_EQ(column->get_data_at(0).to_string(), expected);
+            }
+        }
+    };
+    check_value(false, Field::create_field<TYPE_STRING>("hangzhou"), "hangzhou");
+    check_value(true, Field::create_field<TYPE_STRING>("hangzhou"), "han");
+    check_value(true, Field::create_field<TYPE_STRING>("han"), "han");
+    check_value(true, Field {}, "");
+}
+
+TEST(CloneTableExprTreeTest, PreservesForcedStrictTimestampNsCast) {
+    TQueryOptions options;
+    options.__set_enable_strict_cast(false);
+    RuntimeState state {options, TQueryGlobals()};
+    const auto source = make_nullable(std::make_shared<DataTypeDateV2>());
+    const auto target = make_nullable(std::make_shared<DataTypeTimeStampNs>());
+    auto check_cast = [&](bool force_strict, uint16_t year) {
+        TExprNode node;
+        node.__set_node_type(TExprNodeType::CAST_EXPR);
+        node.__set_opcode(TExprOpcode::CAST);
+        node.__set_type(target->to_thrift());
+        node.__set_is_nullable(true);
+        node.__set_is_strict_cast(force_strict);
+        node.__set_num_children(1);
+        auto expr = VCastExpr::create_shared(node);
+        expr->add_child(VSlotRef::create_shared(0, 0, -1, source, "d"));
+        VExprSPtr split;
+        VExprSPtr file;
+        ASSERT_TRUE(clone_table_expr_tree(expr, &split).ok());
+        ASSERT_TRUE(clone_table_expr_tree(split, &file).ok());
+        if (force_strict) {
+            // Reader diagnostics print both copies before their contexts are prepared.
+            EXPECT_NE(split->debug_string().find(target->get_name()), std::string::npos);
+            EXPECT_NE(file->debug_string().find(target->get_name()), std::string::npos);
+        }
+        auto ctx = prepared_conjunct(&state, file);
+        DateV2Value<DateV2ValueType> date;
+        date.unchecked_set_time(year, 1, 1, 0, 0, 0, 0);
+        Block block;
+        auto dates = source->create_column();
+        dates->insert(Field::create_field<TYPE_DATEV2>(date));
+        block.insert({std::move(dates), source, "d"});
+        int result = -1;
+        auto status = ctx->execute(&block, &result);
+        if (force_strict && year == 2500) {
+            ASSERT_FALSE(status.ok());
+            EXPECT_NE(status.to_string().find("TIMESTAMP_NS overflow"), std::string::npos);
+        } else {
+            ASSERT_TRUE(status.ok()) << status;
+            EXPECT_EQ(block.get_by_position(result).column->is_null_at(0), year == 2500);
+        }
+    };
+    check_cast(true, 2500);
+    check_cast(true, 2020);
+    check_cast(false, 2500);
 }
 
 TEST(NativeTableReaderTest, PrepareSplitPrunesPartitionRuntimeFilter) {
@@ -2849,7 +2960,26 @@ TEST(NativeTableReaderTest, PrepareSplitReplacesInitialConjunctSnapshot) {
     ASSERT_TRUE(reader.close().ok());
 }
 
-TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
+void check_refreshed_count_request(const FakeFileReaderState& state, FileFormat format,
+                                   RuntimeProfile& profile) {
+    EXPECT_EQ(state.scan_request_count, 2);
+    ASSERT_EQ(state.refresh_count, 1);
+    ASSERT_NE(state.pending_request, nullptr);
+    EXPECT_FALSE(state.pending_request->is_count_star_placeholder(LocalColumnId(0)));
+    EXPECT_EQ(state.pending_request->is_count_star_placeholder(LocalColumnId(1)),
+              format == FileFormat::AVRO);
+    EXPECT_EQ(state.pending_request->local_positions, state.last_request->local_positions);
+    EXPECT_EQ(native_reader_projection_ids(state.pending_request->predicate_columns),
+              std::vector<int32_t>({0}));
+    EXPECT_EQ(native_reader_projection_ids(state.pending_request->non_predicate_columns),
+              std::vector<int32_t>({1}));
+    ASSERT_EQ(state.pending_request->conjuncts.size(), 1);
+    EXPECT_TRUE(state.pending_request->conjuncts.front()->root()->is_rf_wrapper());
+    EXPECT_NE(profile.get_counter("RefreshConjunctsTime"), nullptr);
+    EXPECT_NE(profile.get_counter("FileReaderRefreshScanRequestTime"), nullptr);
+}
+
+void check_active_count_filter_refresh(FileFormat format) {
     std::vector<ColumnDefinition> file_schema;
     file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
     file_schema.push_back(make_file_column(1, "value", std::make_shared<DataTypeString>()));
@@ -2867,21 +2997,29 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     ASSERT_TRUE(reader.init({
                                     .projected_columns = projected_columns,
                                     .conjuncts = {},
-                                    .format = FileFormat::PARQUET,
+                                    .format = format,
                                     .scan_params = nullptr,
                                     .io_ctx = nullptr,
                                     .runtime_state = &state,
                                     .scanner_profile = &profile,
+                                    .push_down_agg_type = TPushAggOp::NONE,
+                                    .push_down_count_columns = std::vector<GlobalIndex> {},
+                                    .count_star_projection_only = true,
                             })
                         .ok());
 
     SplitReadOptions split_options;
     split_options.current_range.__set_path("fake-table-reader-input");
+    split_options.current_split_format = format;
+    split_options.all_runtime_filters_applied = false;
     ASSERT_TRUE(reader.prepare_split(split_options).ok());
     Block block = build_table_block(projected_columns);
     bool eos = false;
     ASSERT_TRUE(reader.get_block(&block, &eos).ok());
     ASSERT_FALSE(eos);
+    ASSERT_GT(block.rows(), 0);
+    ASSERT_NE(fake_state->last_request, nullptr);
+    EXPECT_FALSE(fake_state->last_request->is_count_star_placeholder(LocalColumnId(1)));
 
     // A reader with no updater leaves filtering to the scanner without rebuilding the request.
     fake_state->accept_runtime_filters = false;
@@ -2894,21 +3032,18 @@ TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
     fake_state->accept_runtime_filters = true;
     VExprContextSPtrs refreshed {VExprContext::create_shared(
             runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 1)))};
-    ASSERT_TRUE(reader.refresh_conjuncts(std::move(refreshed)).ok());
-    EXPECT_EQ(fake_state->scan_request_count, 2);
-    ASSERT_EQ(fake_state->refresh_count, 1);
-    ASSERT_NE(fake_state->pending_request, nullptr);
-    EXPECT_EQ(fake_state->pending_request->local_positions,
-              fake_state->last_request->local_positions);
-    EXPECT_EQ(native_reader_projection_ids(fake_state->pending_request->predicate_columns),
-              std::vector<int32_t>({0}));
-    EXPECT_EQ(native_reader_projection_ids(fake_state->pending_request->non_predicate_columns),
-              std::vector<int32_t>({1}));
-    ASSERT_EQ(fake_state->pending_request->conjuncts.size(), 1);
-    EXPECT_TRUE(fake_state->pending_request->conjuncts.front()->root()->is_rf_wrapper());
-    EXPECT_NE(profile.get_counter("RefreshConjunctsTime"), nullptr);
-    EXPECT_NE(profile.get_counter("FileReaderRefreshScanRequestTime"), nullptr);
+    ASSERT_TRUE(reader.refresh_conjuncts(std::move(refreshed), std::nullopt,
+                                         /*all_runtime_filters_applied=*/true)
+                        .ok());
+    check_refreshed_count_request(*fake_state, format, profile);
     ASSERT_TRUE(reader.close().ok());
+}
+
+TEST(NativeTableReaderTest, ActiveReaderQueuesRefreshedRuntimeFilterRequest) {
+    for (auto format : {FileFormat::AVRO, FileFormat::PARQUET, FileFormat::ORC}) {
+        SCOPED_TRACE(static_cast<int>(format));
+        ASSERT_NO_FATAL_FAILURE(check_active_count_filter_refresh(format));
+    }
 }
 
 TEST(NativeTableReaderTest, RefreshKeepsActiveMappingProjectionSnapshot) {
@@ -5126,6 +5261,93 @@ TEST(NativeTableReaderTest, ConditionCacheAllowsRuntimeFilterCoveredBySplitDiges
     ASSERT_TRUE(reader.close().ok());
 }
 
+TEST(NativeTableReaderTest, ConditionCacheChildrenMustMatchPruningParent) {
+    const test::ScopedTempDirectory directory("condition_cache_parent");
+    const auto path = (directory.path() / "input.parquet").string();
+    constexpr int64_t rows = ConditionCacheContext::GRANULE_SIZE;
+    std::vector<int32_t> ids(3 * rows, 2);
+    std::fill_n(ids.begin() + rows, rows, 1);
+    write_int_pair_parquet_file(path, ids, ids, std::vector<std::string>(ids.size(), "x"), rows);
+
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    std::vector<ColumnDefinition> columns {
+            make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
+    set_name_identifiers(&columns);
+    TFileScanRangeParams params;
+    auto source = build_split_options(path);
+    source.current_range.__set_modification_time(17);
+    source.current_range.__set_start_offset(0);
+    source.current_range.__set_size(source.current_range.file_size);
+    source.condition_cache_source_range = std::pair<int64_t, int64_t>(0, source.current_range.size);
+    auto open = [&](NativeTableReader& reader, SplitReadOptions options, bool with_rf) {
+        VExprContextSPtrs predicates {
+                prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 0))};
+        if (with_rf) {
+            predicates.push_back(prepared_conjunct(
+                    &state, runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 1))));
+        }
+        options.all_runtime_filters_applied = with_rf;
+        options.condition_cache_digest = with_rf ? 23 : 17;
+        ASSERT_TRUE(reader.init({.projected_columns = columns,
+                                 .conjuncts = std::move(predicates),
+                                 .format = FileFormat::PARQUET,
+                                 .scan_params = &params,
+                                 .io_ctx = nullptr,
+                                 .runtime_state = &state,
+                                 .scanner_profile = nullptr,
+                                 .condition_cache_digest = 17})
+                            .ok());
+        ASSERT_TRUE(reader.prepare_split(options).ok());
+    };
+    auto read = [&](SplitReadOptions options, bool with_rf, int64_t expected, bool hit) {
+        NativeTableReader reader;
+        ASSERT_NO_FATAL_FAILURE(open(reader, options, with_rf));
+        bool eof = false;
+        int64_t count = 0;
+        while (!eof) {
+            auto block = build_table_block(columns);
+            auto status = reader.get_block(&block, &eof);
+            ASSERT_TRUE(status.ok()) << status;
+            count += block.rows();
+        }
+        EXPECT_EQ(count, expected);
+        EXPECT_EQ(reader.condition_cache_hit_count(), hit ? 1 : 0);
+        ASSERT_TRUE(reader.close().ok());
+    };
+
+    // P matches all three groups. P + RF removes the middle one before refinement.
+    for (bool warm : {false, true}) {
+        SCOPED_TRACE(warm);
+        ScopedConditionCacheForTest cache;
+        if (warm) read(source, true, 2 * rows, false);
+        NativeTableReader parent;
+        ASSERT_NO_FATAL_FAILURE(open(parent, source, true));
+        FileScanSplit split;
+        split.range = source.current_range;
+        split.is_source_split = true;
+        const auto plan = TEST_TRY(parent.build_physical_splits(split));
+        ASSERT_TRUE(plan.has_value());
+        const auto& children = *plan;
+        EXPECT_EQ(parent.condition_cache_hit_count(), warm ? 1 : 0);
+        ASSERT_EQ(children.size(), 2);
+        ASSERT_EQ(children[0].format_split_id, 0);
+        ASSERT_EQ(children[1].format_split_id, 2);
+        ASSERT_TRUE(parent.close().ok());
+        // Both workers still see P. Their agreement cannot prove the missing group is empty.
+        for (const auto& child : children) {
+            auto options = source;
+            options.current_range = child.materialize_range();
+            options.file_context = child.file_context;
+            options.condition_cache_split_context = child.condition_cache_split_context;
+            options.format_split_id = child.format_split_id;
+            options.format_split_id_end = child.format_split_id_end;
+            read(options, false, rows, false);
+        }
+        read(source, false, 3 * rows, false);
+        read(source, false, 3 * rows, true);
+    }
+}
+
 TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEntry) {
     ScopedConditionCacheForTest cache;
     std::vector<ColumnDefinition> file_schema;
@@ -5136,7 +5358,6 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEn
 
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     auto predicate = prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 0));
-    auto split_context = std::make_shared<ConditionCacheSplitContext>(2);
     constexpr int64_t FILE_SIZE = 4096;
     constexpr int64_t MTIME = 17;
     constexpr uint64_t DIGEST = 23;
@@ -5144,12 +5365,7 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEn
             "fake-table-reader-input", MTIME, FILE_SIZE, DIGEST, 0, FILE_SIZE,
             segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
 
-    for (int child = 0; child < 2; ++child) {
-        auto fake_state = std::make_shared<FakeFileReaderState>();
-        fake_state->total_rows = ConditionCacheContext::GRANULE_SIZE;
-        fake_state->condition_cache_base_granule = child;
-        fake_state->condition_cache_num_granules = 1;
-        FakeTableReader reader(file_schema, fake_state);
+    auto init = [&](FakeTableReader& reader) {
         ASSERT_TRUE(reader.init({
                                         .projected_columns = projected_columns,
                                         .conjuncts = {predicate},
@@ -5161,23 +5377,45 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEn
                                         .condition_cache_digest = DIGEST,
                                 })
                             .ok());
-        SplitReadOptions options;
-        options.current_range.__set_path("fake-table-reader-input");
-        options.current_range.__set_file_size(FILE_SIZE);
-        options.current_range.__set_modification_time(MTIME);
-        options.current_range.__set_start_offset(100 + child * 100);
-        options.current_range.__set_size(100);
-        options.condition_cache_digest = DIGEST;
-        options.condition_cache_source_range = std::pair<int64_t, int64_t>(0, FILE_SIZE);
-        options.condition_cache_split_context = split_context;
+    };
+    SplitReadOptions options;
+    options.current_range.__set_path(source_key.path);
+    options.current_range.__set_file_size(FILE_SIZE);
+    options.current_range.__set_modification_time(MTIME);
+    options.current_range.__set_start_offset(0);
+    options.current_range.__set_size(FILE_SIZE);
+    options.condition_cache_digest = DIGEST;
+    options.condition_cache_source_range = std::pair<int64_t, int64_t>(0, FILE_SIZE);
+    auto planning = std::make_shared<FakeFileReaderState>();
+    planning->physical_split_count = 2;
+    planning->total_rows = 2 * ConditionCacheContext::GRANULE_SIZE;
+    FakeTableReader parent(file_schema, planning);
+    ASSERT_NO_FATAL_FAILURE(init(parent));
+    ASSERT_TRUE(parent.prepare_split(options).ok());
+    FileScanSplit source;
+    source.range = options.current_range;
+    source.is_source_split = true;
+    const auto plan = TEST_TRY(parent.build_physical_splits(source));
+    ASSERT_TRUE(plan.has_value());
+    const auto& children = *plan;
+    ASSERT_EQ(children.size(), 2);
+    source_key.digest = parent.TEST_condition_cache_key().digest;
+    ASSERT_TRUE(parent.close().ok());
+
+    for (int child = 0; child < 2; ++child) {
+        auto fake_state = std::make_shared<FakeFileReaderState>();
+        fake_state->total_rows = ConditionCacheContext::GRANULE_SIZE;
+        fake_state->condition_cache_base_granule = child;
+        fake_state->condition_cache_num_granules = 1;
+        FakeTableReader reader(file_schema, fake_state);
+        ASSERT_NO_FATAL_FAILURE(init(reader));
+        options.current_range = children[child].materialize_range();
+        options.condition_cache_split_context = children[child].condition_cache_split_context;
         ASSERT_TRUE(reader.prepare_split(options).ok());
 
         Block block = build_table_block(projected_columns);
         bool eos = false;
         ASSERT_TRUE(reader.get_block(&block, &eos).ok());
-        if (child == 0) {
-            source_key.digest = reader.TEST_condition_cache_key().digest;
-        }
         EXPECT_EQ(reader.TEST_condition_cache_key().encode(), source_key.encode());
         segment_v2::ConditionCacheHandle handle;
         EXPECT_EQ(cache.get()->lookup(source_key, &handle), child == 1);
@@ -5189,6 +5427,24 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenPublishOneSourceRangeEn
     ASSERT_NE(handle.get_filter_result(), nullptr);
     EXPECT_EQ(*handle.get_filter_result(), std::vector<bool>({true, true}));
     EXPECT_EQ(handle.get_base_granule(), 0);
+}
+
+// The parent hashes the file-local predicate, whose slot identity can differ from the table
+// slot. Build the expected key independently of the child readers under test.
+void localize_fragment_key(const std::vector<ColumnDefinition>& columns,
+                           const std::vector<ColumnDefinition>& schema,
+                           const VExprContextSPtr& predicate,
+                           segment_v2::ConditionCache::ExternalCacheKey* key) {
+    TableColumnMapper mapper({.mode = TableColumnMappingMode::BY_NAME});
+    ASSERT_TRUE(mapper.create_mapping(columns, {}, schema).ok());
+    TableFilter filter {.conjunct = predicate, .global_indices = {GlobalIndex(0)}};
+    FileScanRequest request;
+    ASSERT_TRUE(mapper.create_scan_request({filter}, columns, &request).ok());
+    ASSERT_EQ(request.conjuncts.size(), 1);
+    const auto localized = request.conjuncts.front()->get_digest(0xcbf29ce484222325ULL);
+    ASSERT_NE(localized, 0);
+    key->digest = HashUtil::xxHash64WithSeed(reinterpret_cast<const char*>(&localized),
+                                             sizeof(localized), key->digest);
 }
 
 TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenAssembleFragmentsOnceInAnyOrder) {
@@ -5204,10 +5460,12 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenAssembleFragmentsOnceIn
                 make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
         set_name_identifiers(&projected_columns);
         auto predicate = prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 0));
-        auto context = std::make_shared<ConditionCacheSplitContext>(CHILDREN);
         segment_v2::ConditionCache::ExternalCacheKey key(
                 "fragment-input", 17, FILE_SIZE, DIGEST, 0, FILE_SIZE,
                 segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
+        ASSERT_NO_FATAL_FAILURE(
+                localize_fragment_key(projected_columns, file_schema, predicate, &key));
+        auto context = std::make_shared<ConditionCacheSplitContext>(CHILDREN, key.encode());
         std::vector<const std::vector<bool>*> buffers;
         for (int completed = 0; completed < CHILDREN; ++completed) {
             // Growing prefixes, growing suffixes, and alternating extremes all need linear
@@ -5246,9 +5504,6 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenAssembleFragmentsOnceIn
             bool eos = false;
             ASSERT_TRUE(reader.get_block(&block, &eos).ok());
             buffers.push_back(fake->condition_cache_ctx->filter_result.get());
-            if (completed == 0) {
-                key.digest = reader.TEST_condition_cache_key().digest;
-            }
             EXPECT_EQ(reader.TEST_condition_cache_key().encode(), key.encode());
             segment_v2::ConditionCacheHandle handle;
             EXPECT_EQ(cache.get()->lookup(key, &handle), completed == CHILDREN - 1);
@@ -5284,7 +5539,13 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenRejectMismatchedOrIncom
         std::vector<ColumnDefinition> columns {
                 make_table_column(0, "id", std::make_shared<DataTypeInt32>())};
         set_name_identifiers(&columns);
-        auto context = std::make_shared<ConditionCacheSplitContext>(2);
+        auto predicate = prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 0));
+        constexpr uint64_t digest_seed = 23;
+        segment_v2::ConditionCache::ExternalCacheKey parent_key(
+                "incomplete-fragment-input", 0, -1, digest_seed, 0, 200,
+                segment_v2::ConditionCache::ExternalCacheKey::BASE_GRANULE_AWARE_VERSION);
+        ASSERT_NO_FATAL_FAILURE(localize_fragment_key(columns, schema, predicate, &parent_key));
+        auto context = std::make_shared<ConditionCacheSplitContext>(2, parent_key.encode());
         std::vector<segment_v2::ConditionCache::ExternalCacheKey> keys;
         for (int child = 0; child < 2; ++child) {
             auto fake = std::make_shared<FakeFileReaderState>();
@@ -5295,19 +5556,17 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenRejectMismatchedOrIncom
             fake->stop_during_read = child == 1 && failure == 2;
             fake->io_ctx = std::make_shared<io::IOContext>();
             FakeTableReader reader(schema, fake);
-            ASSERT_TRUE(
-                    reader.init({
-                                        .projected_columns = columns,
-                                        .conjuncts = {prepared_conjunct(
-                                                &state, table_int32_greater_than_expr(0, 0, 0))},
-                                        .format = FileFormat::PARQUET,
-                                        .scan_params = nullptr,
-                                        .io_ctx = fake->io_ctx,
-                                        .runtime_state = &state,
-                                        .scanner_profile = nullptr,
-                                        .condition_cache_digest = 23,
-                                })
-                            .ok());
+            ASSERT_TRUE(reader.init({
+                                            .projected_columns = columns,
+                                            .conjuncts = {predicate},
+                                            .format = FileFormat::PARQUET,
+                                            .scan_params = nullptr,
+                                            .io_ctx = fake->io_ctx,
+                                            .runtime_state = &state,
+                                            .scanner_profile = nullptr,
+                                            .condition_cache_digest = 23,
+                                    })
+                                .ok());
             SplitReadOptions options;
             options.current_range.__set_path("incomplete-fragment-input");
             options.condition_cache_digest = child == 1 && failure == 0 ? 29 : 23;
@@ -5318,10 +5577,19 @@ TEST(NativeTableReaderTest, ConditionCacheRefinedChildrenRejectMismatchedOrIncom
             bool eos = false;
             ASSERT_TRUE(reader.get_block(&block, &eos).ok());
             keys.push_back(reader.TEST_condition_cache_key());
+            if (child == 1 && failure == 0) {
+                EXPECT_NE(keys.back().encode(), parent_key.encode());
+            } else {
+                EXPECT_EQ(keys.back().encode(), parent_key.encode());
+            }
+            if (child == 0) {
+                EXPECT_TRUE(context->valid);
+            }
             ASSERT_TRUE(reader.close().ok());
         }
         EXPECT_EQ(context->remaining_children, 0);
         EXPECT_FALSE(context->valid);
+        EXPECT_TRUE(context->fragments.empty());
         for (const auto& key : keys) {
             segment_v2::ConditionCacheHandle handle;
             EXPECT_FALSE(cache.get()->lookup(key, &handle));
@@ -5477,6 +5745,598 @@ TEST(NativeTableReaderTest, ConditionCacheLateRefreshBeforeOpenUsesRefreshedDige
     EXPECT_TRUE(hit_state->condition_cache_ctx->is_hit);
     EXPECT_EQ(hit_reader.condition_cache_hit_count(), 1);
     ASSERT_TRUE(hit_reader.close().ok());
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Vary one property at a time on the same cached range.
+TEST(NativeTableReaderTest, ConditionCacheFineScope) {
+    ScopedConditionCacheForTest cache;
+    // Match the FE fixture in nativeParquetFingerprintUsesEffectiveStorageSettings for ok.example.
+    const std::string original_identity = "a5627b938942abcdb61eaf2b4e1618ea";
+    std::string identity = original_identity;
+    bool dynamic_auth = false;
+    bool small_cache = false;
+
+    auto query = MockQueryContext::create();
+    std::vector<ColumnDefinition> file_schema;
+    file_schema.push_back(make_file_column(0, "id", std::make_shared<DataTypeInt32>()));
+    std::vector<ColumnDefinition> columns;
+    columns.push_back(make_table_column(0, "id", std::make_shared<DataTypeInt32>()));
+    set_name_identifiers(&columns);
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    state._query_ctx = query.get();
+    auto predicate = prepared_conjunct(
+            &state, runtime_filter_wrapper_expr(table_int32_greater_than_expr(0, 0, 0)));
+
+    struct Scan {
+        bool hit = false;
+        int cancel_child = -1;
+        bool mixed = false;
+        bool serial = false;
+        bool filters_ready = true;
+        bool no_budget = false;
+        bool coalesce = false;
+        bool peer_fill = false;
+    };
+    // NOLINTNEXTLINE(readability-function-cognitive-complexity): Check the same split lifecycle on hits and misses.
+    auto scan = [&](const std::string& endpoint, Scan scenario = {},
+                    const std::function<void()>& before_eof = {}) {
+        const auto [hit, cancel_child, mixed, serial, filters_ready, no_budget, coalesce,
+                    peer_fill] = scenario;
+        const uint8_t marker = identity == std::string(32, 'b') ? 2 : 1;
+        SCOPED_TRACE(endpoint);
+        TFileScanRangeParams params;
+        params.__set_file_type(TFileType::FILE_S3);
+        params.properties["AWS_ENDPOINT"] = endpoint;
+        if (!identity.empty()) {
+            params.properties["doris.fs.cache.key"] = identity;
+        }
+        if (!dynamic_auth) {
+            params.properties["AWS_CREDENTIALS_PROVIDER_TYPE"] = "ANONYMOUS";
+        }
+        const auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                              "fine-test", no_budget ? 1 : 512);
+        state.set_query_mem_tracker(tracker);
+        auto init = [&](FakeTableReader& reader) {
+            ASSERT_TRUE(reader.init({.projected_columns = columns,
+                                     .conjuncts = {predicate},
+                                     .format = FileFormat::PARQUET,
+                                     .scan_params = &params,
+                                     .io_ctx = nullptr,
+                                     .runtime_state = &state,
+                                     .scanner_profile = nullptr,
+                                     .condition_cache_digest = 23})
+                                .ok());
+        };
+        SplitReadOptions options;
+        options.current_range.__set_path("s3://bucket/test.parquet");
+        options.current_range.__set_file_size(200);
+        options.current_range.__set_start_offset(0);
+        options.current_range.__set_size(200);
+        options.all_runtime_filters_applied = filters_ready;
+        options.condition_cache_digest = 23;
+        constexpr int64_t base = 7;
+        if (!serial) {
+            auto fake = std::make_shared<FakeFileReaderState>();
+            fake->physical_split_count = 2;
+            fake->total_rows = 2 * ConditionCacheContext::GRANULE_SIZE;
+            fake->condition_cache_base_granule = base;
+            fake->condition_cache_num_granules = 2;
+            FakeTableReader parent(file_schema, fake);
+            ASSERT_NO_FATAL_FAILURE(init(parent));
+            if (coalesce) {
+                options.current_range.__set_target_split_size(200);
+            }
+            ASSERT_TRUE(parent.prepare_split(options).ok());
+            parent.mark_current_data_file_immutable();
+            FileScanSplit source;
+            source.range = options.current_range;
+            source.is_source_split = true;
+            const auto plan = TEST_TRY(parent.build_physical_splits(source));
+            if (segment_v2::ConditionCache::instance()->get_capacity() == 0) {
+                ASSERT_TRUE(plan.has_value());
+                const auto& children = *plan;
+                ASSERT_EQ(children.size(), 2);
+                ASSERT_TRUE(children[0].condition_cache_split_context);
+                EXPECT_FALSE(children[0].condition_cache_split_context->fine);
+                EXPECT_FALSE(fake->condition_cache_ctx);
+                EXPECT_EQ(tracker->consumption(), 0);
+                ASSERT_TRUE(parent.close().ok());
+                return;
+            }
+            ASSERT_NE(fake->condition_cache_ctx, nullptr);
+            ASSERT_EQ(fake->condition_cache_ctx->is_hit, hit);
+            if (coalesce) {
+                EXPECT_FALSE(plan.has_value());
+                EXPECT_EQ(tracker->consumption(), 0);
+                EXPECT_NE(fake->condition_cache_ctx->filter_result, nullptr);
+                ASSERT_TRUE(parent.close().ok());
+                return;
+            }
+            ASSERT_TRUE(plan.has_value());
+            const auto& children = *plan;
+            ASSERT_EQ(children.size(), 2);
+            auto ctx = children[0].condition_cache_split_context;
+            ASSERT_TRUE(ctx);
+            ASSERT_EQ(ctx, children[1].condition_cache_split_context);
+            const bool build = !hit && !no_budget && filters_ready && !dynamic_auth &&
+                               !identity.empty() && !small_cache;
+            ASSERT_EQ(bool(ctx->fine), build);
+            EXPECT_EQ(tracker->consumption(), 0);
+            if (build) {
+                EXPECT_EQ(ctx->fine->first_byte, base * 256);
+                // The optional hint must leave the required page buffer affordable.
+                ASSERT_TRUE(tracker->try_consume(512));
+                tracker->release(512);
+            }
+            if (peer_fill) {
+                // A second query publishes after planning and before the first child opens.
+                cache.get()->insert(parent.TEST_condition_cache_key(),
+                                    std::make_shared<std::vector<bool>>(2, true), base);
+            }
+            options.condition_cache_split_context = ctx;
+            options.condition_cache_source_range = std::pair<int64_t, int64_t>(0, 200);
+            ASSERT_TRUE(parent.close().ok());
+        }
+        const int children = serial ? 1 : 2;
+        for (int child = 0; child < children; ++child) {
+            auto fake = std::make_shared<FakeFileReaderState>();
+            fake->total_rows = (serial ? 2 : 1) * ConditionCacheContext::GRANULE_SIZE;
+            fake->condition_cache_base_granule = base + child;
+            fake->condition_cache_num_granules = serial ? 2 : 1;
+            fake->eof_with_first_batch = false;
+            FakeTableReader reader(file_schema, fake);
+            ASSERT_NO_FATAL_FAILURE(init(reader));
+            options.current_range.__set_start_offset(child * 100);
+            options.current_range.__set_size(serial ? 200 : 100);
+            options.all_runtime_filters_applied = filters_ready && (!mixed || child == 0);
+            ASSERT_TRUE(reader.prepare_split(options).ok());
+            reader.mark_current_data_file_immutable();
+            Block block = build_table_block(columns);
+            bool eos = false;
+            ASSERT_TRUE(reader.get_block(&block, &eos).ok());
+
+            const auto& ctx = fake->condition_cache_ctx;
+            ASSERT_NE(ctx, nullptr);
+            EXPECT_EQ(ctx->is_hit, hit || (peer_fill && child == 0));
+            if (peer_fill || (cancel_child == 0 && child == 1)) {
+                EXPECT_FALSE(options.condition_cache_split_context->fine);
+                EXPECT_FALSE(ctx->fine);
+                EXPECT_EQ(tracker->consumption(), 0);
+            } else if (!hit && !serial && options.all_runtime_filters_applied) {
+                ASSERT_EQ(ctx->fine, options.condition_cache_split_context->fine);
+                if (ctx->fine) ctx->fine->keep[child * 256] = marker;
+            }
+            if (hit && filters_ready && !no_budget && !small_cache) {
+                ASSERT_TRUE(ctx->fine);
+                EXPECT_EQ(ctx->fine->keep[0], marker);
+                EXPECT_EQ(ctx->fine->keep[256], marker);
+            } else if (hit) {
+                EXPECT_FALSE(ctx->fine);
+            }
+            if (before_eof) {
+                ASSERT_FALSE(eos);
+                ASSERT_NO_FATAL_FAILURE(before_eof());
+            }
+            if (child != cancel_child) {
+                auto last = build_table_block(columns);
+                ASSERT_TRUE(reader.get_block(&last, &eos).ok());
+            }
+            auto key = reader.TEST_condition_cache_key();
+            ASSERT_TRUE(reader.close().ok());
+            segment_v2::ConditionCacheHandle handle;
+            if (peer_fill && child == 0) cache.get()->erase(key.encode());
+            ASSERT_EQ(cache.get()->lookup(key, &handle),
+                      hit || (child + 1 == children && cancel_child < 0 && !peer_fill));
+        }
+    };
+    // A disabled RF can become ready without changing the predicate digest. Let the
+    // ready peer publish between the pending reader's miss and its coarse publication.
+    ASSERT_NO_FATAL_FAILURE(scan("late.example", {.serial = true, .filters_ready = false},
+                                 [&] { scan("late.example"); }));
+    ASSERT_NO_FATAL_FAILURE(scan("late.example", {.hit = true}));
+    scan("merged.example", {.coalesce = true});
+    scan("limited.example", {.no_budget = true});
+    scan("limited.example", {.hit = true, .no_budget = true});
+    scan("ok.example");
+    identity.assign(32, 'b');
+    scan("ok.example");
+    scan("ok.example", {.hit = true});
+    identity = original_identity;
+    scan("ok.example", {.hit = true});
+    scan("ok.example", {.hit = true, .serial = true});
+    scan("ok.example", {.hit = true, .filters_ready = false});
+    scan("cancel-first.example", {.cancel_child = 0});
+    scan("cancel-last.example", {.cancel_child = 1});
+    scan("peer.example", {.peer_fill = true});
+    scan("mixed.example", {.mixed = true});
+    scan("serial.example", {.serial = true});
+    scan("serial.example", {.hit = true, .filters_ready = false});
+    identity.assign(32, 'b');
+    scan("ok.example", {.hit = true, .filters_ready = false});
+    scan("ok.example", {.hit = true});
+    dynamic_auth = true;
+    scan("ok.example");
+    dynamic_auth = false;
+    identity.clear();
+    scan("ok.example", {.hit = true, .filters_ready = false});
+    identity = original_identity;
+    // 2 KiB / four shards / four = 128 bytes per complete fine entry.
+    // Neither bitmap representation fits with the key and coarse charge.
+    cache.get()->adjust_capacity_weighted(1.0 / 512);
+    ASSERT_EQ(cache.get()->get_capacity(), 2048);
+    small_cache = true;
+    scan("small-cache.example");
+    scan("small-cache.example", {.hit = true});
+    ScopedConditionCacheForTest disabled(0);
+    scan("disabled.example");
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFineSurvivesCompetingCoarseFill) {
+    ScopedConditionCacheForTest cache;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
+    for (int order : {0, 1, 2}) {
+        segment_v2::ConditionCache::ExternalCacheKey key("race", 1, 1, order, 0, 1, 1);
+        key.may_have_fine = true;
+        auto coarse = std::make_shared<std::vector<bool>>(2, true);
+        auto fine = FineFilter::create(4, 2, tracker);
+        ASSERT_TRUE(fine);
+        fine->keep[0] = 1;
+        // Both readers missed before either published. Exercise both orders and a race.
+        auto publish_coarse = [&] {
+            cache.get()->insert(key, std::make_shared<std::vector<bool>>(2, true), 4);
+        };
+        if (order == 2) {
+            std::barrier start(2);
+            auto writer = std::async(std::launch::async, [&] {
+                start.arrive_and_wait();
+                publish_coarse();
+            });
+            start.arrive_and_wait();
+            cache.get()->insert(key, coarse, 4, fine);
+            writer.get();
+        } else {
+            if (order == 0) publish_coarse();
+            cache.get()->insert(key, coarse, 4, fine);
+            if (order == 1) publish_coarse();
+        }
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.get()->lookup(key, &handle));
+        EXPECT_EQ(handle.get_filter_result(), coarse);
+        EXPECT_EQ(handle.get_fine(), fine);
+        EXPECT_EQ(tracker->consumption(), 0);
+    }
+}
+
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Track one allocation across changes of owner.
+TEST(NativeTableReaderTest, ConditionCacheFineFallbackAndOwnership) {
+    ScopedConditionCacheForTest cache;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
+    for (int kind : {0, 1, 2}) {
+        const size_t n = kind == 2 ? 8192 : 2;
+        auto hint = FineFilter::create(4, n, tracker);
+        ASSERT_TRUE(hint);
+        if (kind) {
+            hint->keep[0] = 1;
+        }
+        segment_v2::ConditionCache::ExternalCacheKey key("test", 1, 1, kind, 0, 1, 1);
+        auto coarse = std::make_shared<std::vector<bool>>(n, true);
+        const auto baseline = cache.get()->mem_consumption();
+        cache.get()->insert(key, coarse, 4, std::move(hint));
+        EXPECT_EQ(tracker->consumption(), 0);
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.get()->lookup(key, &handle));
+        EXPECT_EQ(handle.get_filter_result(), coarse);
+        EXPECT_EQ(handle.get_base_granule(), 4);
+        auto value = handle.get_fine();
+        EXPECT_EQ(value != nullptr, kind == 1);
+        if (value) {
+            handle = segment_v2::ConditionCacheHandle();
+            cache.get()->erase(key.encode());
+            EXPECT_EQ(value->keep[0], 1);
+            EXPECT_EQ(value->keep[1], 0xff);
+            // Eviction releases the entry, but the reader still owns the cache charge.
+            EXPECT_EQ(cache.get()->mem_consumption(),
+                      baseline + static_cast<int64_t>(value->bytes));
+            value.reset();
+            EXPECT_EQ(cache.get()->mem_consumption(), baseline);
+        }
+    }
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFineRequiresExtraPruning) {
+    ScopedConditionCacheForTest cache;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
+    // Fine coverage starts one granule before the coarse map, which keeps only granule 6.
+    for (bool useful : {false, true}) {
+        auto fine = FineFilter::create(4, 3, tracker);
+        ASSERT_TRUE(fine);
+        fine->keep[256] = 0;
+        if (useful) fine->keep[512] = 1;
+        auto coarse =
+                std::make_shared<std::vector<bool>>(std::initializer_list<bool> {false, true});
+        segment_v2::ConditionCache::ExternalCacheKey key("extra", 1, 1, useful, 0, 1, 1);
+        cache.get()->insert(key, coarse, 5, std::move(fine));
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.get()->lookup(key, &handle));
+        EXPECT_EQ(handle.get_filter_result(), coarse);
+        EXPECT_EQ(bool(handle.get_fine()), useful);
+        EXPECT_EQ(tracker->consumption(), 0);
+    }
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFineFallsBackDuringResize) {
+    ScopedConditionCacheForTest cache;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test");
+    // 64 granules need 16 KiB. They fit before the shrink but not after it.
+    auto coarse = std::make_shared<std::vector<bool>>(64, true);
+    auto publish = [&](int id) {
+        auto fine = FineFilter::create(0, coarse->size(), tracker);
+        ASSERT_TRUE(fine);
+        fine->keep[0] = 1;
+        cache.get()->insert(
+                segment_v2::ConditionCache::ExternalCacheKey("resize", 1, 1, id, 0, 1, 1), coarse,
+                0, std::move(fine));
+    };
+    const auto key_bytes = segment_v2::ConditionCache::ExternalCacheKey("resize", 1, 1, 1, 0, 1, 1)
+                                   .encode()
+                                   .size();
+    cache.get()->adjust_capacity_weighted(0);
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, tracker, key_bytes));
+    cache.get()->adjust_capacity_weighted(1.0);
+    EXPECT_TRUE(cache.get()->try_build_fine(0, coarse->size(), tracker, key_bytes));
+    // A busy resize lock must not stall publication of a coarse result.
+    std::unique_lock guard(cache.get()->_resize_guard);
+    auto planner = std::async(std::launch::async, [&] {
+        return cache.get()->try_build_fine(0, coarse->size(), tracker, key_bytes);
+    });
+    EXPECT_EQ(planner.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    auto writer = std::async(std::launch::async, publish, 1);
+    EXPECT_EQ(writer.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+    guard.unlock();
+    auto planned = planner.get();
+    writer.get();
+    // The resize finished before this reader reached EOF. Its hint can still be used.
+    ASSERT_TRUE(planned);
+    planned->keep[0] = 1;
+    segment_v2::ConditionCache::ExternalCacheKey planned_key("resize", 1, 1, 0, 0, 1, 1);
+    cache.get()->insert(planned_key, coarse, 0, planned);
+    segment_v2::ConditionCacheHandle planned_handle;
+    ASSERT_TRUE(cache.get()->lookup(planned_key, &planned_handle));
+    EXPECT_EQ(planned_handle.get_fine(), planned);
+    cache.get()->adjust_capacity_weighted(0.1);
+    auto grouped = cache.get()->try_build_fine(0, coarse->size(), tracker, key_bytes);
+    ASSERT_TRUE(grouped);
+    EXPECT_EQ(grouped->bytes, coarse->size() * 16);
+    grouped.reset();
+    publish(2);
+    cache.get()->adjust_capacity_weighted(1.0);
+    {
+        // A different publisher must not cause the same fallback.
+        std::shared_lock peer(cache.get()->_resize_guard);
+        auto next = std::async(std::launch::async, publish, 3);
+        EXPECT_EQ(next.wait_for(std::chrono::seconds(3)), std::future_status::ready);
+        peer.unlock();
+        next.get();
+    }
+    cache.get()->reset_initial_capacity(0.1);
+    publish(4);
+    for (int id : {1, 2, 3, 4}) {
+        segment_v2::ConditionCacheHandle handle;
+        segment_v2::ConditionCache::ExternalCacheKey key("resize", 1, 1, id, 0, 1, 1);
+        ASSERT_TRUE(cache.get()->lookup(key, &handle));
+        EXPECT_EQ(handle.get_filter_result(), coarse);
+        EXPECT_EQ(bool(handle.get_fine()), id == 3);
+    }
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFineRetriesGroupedWithinEitherBudget) {
+    ScopedConditionCacheForTest cache;
+    const auto key_bytes =
+            segment_v2::ConditionCache::ExternalCacheKey("budget", 1, 1, 0, 0, 1).encode().size();
+    // 64 granules need 16 KiB exact or 1 KiB grouped. Exhaust each budget independently.
+    for (bool query_limited : {true, false}) {
+        auto query =
+                MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "budget", 32768);
+        auto budget = query_limited ? query : cache.get()->_fine_builders;
+        const auto held = budget->limit() - budget->consumption() - 1024;
+        budget->consume(held);
+        auto fine = cache.get()->try_build_fine(7, 64, query, key_bytes);
+        budget->release(held);
+        ASSERT_TRUE(fine);
+        EXPECT_EQ(fine->rows_per_bit, FineFilter::GROUPED_ROWS);
+        EXPECT_EQ(fine->first_byte, 7 * 16);
+        EXPECT_EQ(fine->bytes, 1024);
+        fine.reset();
+        budget->consume(held + 1);
+        EXPECT_FALSE(cache.get()->try_build_fine(7, 64, query, key_bytes));
+        budget->release(held + 1);
+        EXPECT_EQ(cache.get()->_fine_builders->consumption(), 0);
+    }
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFoldsExactOnShrink) {
+    ScopedConditionCacheForTest cache;
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "shrink");
+    segment_v2::ConditionCache::ExternalCacheKey key("shrink", 1, 1, 0, 0, 1, 1);
+    auto fine = cache.get()->try_build_fine(7, 64, query, key.encode().size());
+    ASSERT_TRUE(fine);
+    ASSERT_EQ(fine->rows_per_bit, 1);
+    // Rows 15 and 127 are candidates. Leave all later bytes unknown.
+    memset(fine->keep.get(), 0, 16);
+    fine->keep[1] = fine->keep[15] = 0x80;
+    cache.get()->adjust_capacity_weighted(0.1);
+    auto coarse = std::make_shared<std::vector<bool>>(64, true);
+    cache.get()->insert(key, coarse, 7, std::move(fine));
+    segment_v2::ConditionCacheHandle handle;
+    ASSERT_TRUE(cache.get()->lookup(key, &handle));
+    auto grouped = handle.get_fine();
+    ASSERT_TRUE(grouped);
+    EXPECT_EQ(grouped->rows_per_bit, FineFilter::GROUPED_ROWS);
+    EXPECT_EQ(grouped->first_byte, 7 * 16);
+    ASSERT_EQ(grouped->bytes, 1024);
+    EXPECT_EQ(grouped->keep[0], 0x81);
+    EXPECT_EQ(grouped->keep[1], 0xff);
+    EXPECT_EQ(cache.get()->_fine_builders->consumption(), 0);
+}
+
+TEST(NativeTableReaderTest, ConditionCachePublicationPreservesPrecisionAndLruOrder) {
+    ScopedCacheManagerForTest registry;
+    segment_v2::ConditionCache cache(1024 * 1024, 1);
+    auto* shard = static_cast<ShardedLRUCache*>(cache._cache.get())->_shards[0];
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "publish");
+    segment_v2::ConditionCache::ExternalCacheKey key("old", 1, 1, 1, 0, 1, 1);
+    segment_v2::ConditionCache::ExternalCacheKey peer("new", 1, 1, 2, 0, 1, 1);
+    auto coarse = std::make_shared<std::vector<bool>>(2, true);
+    auto grouped = FineFilter::reserve(4, 2, query, FineFilter::GROUPED_ROWS);
+    ASSERT_TRUE(grouped && grouped->initialize());
+    grouped->keep[0] = 1;
+    auto exact = FineFilter::create(4, 2, query);
+    ASSERT_TRUE(exact);
+    memset(exact->keep.get(), 0, 16);
+    exact->keep[0] = 1;
+    cache.insert(key, coarse, 4, exact);
+    cache.insert(peer, coarse, 4);
+    // Discarding a late coarse fill must not count as a lookup or promote the old key.
+    cache.insert(key, coarse, 4);
+    EXPECT_EQ(shard->get_lookup_count(), 0);
+    EXPECT_EQ(shard->get_hit_count(), 0);
+    EXPECT_EQ(shard->get_miss_count(), 0);
+    ASSERT_NE(shard->_lru_normal.next, &shard->_lru_normal);
+    EXPECT_EQ(shard->_lru_normal.next->key().to_string(), key.encode());
+    const auto usage = cache.get_usage();
+    cache.insert(key, coarse, 4, std::move(grouped));
+    EXPECT_EQ(cache.get_usage(), usage);
+    EXPECT_EQ(shard->get_lookup_count(), 0);
+    {
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.lookup(key, &handle));
+        EXPECT_EQ(handle.get_fine(), exact);
+    }
+    EXPECT_EQ(shard->get_hit_count(), 1);
+    // A disjoint span does not compete on precision. A later exact fill can upgrade it.
+    auto other = FineFilter::reserve(6, 2, query, FineFilter::GROUPED_ROWS);
+    ASSERT_TRUE(other && other->initialize());
+    other->keep[0] = 1;
+    cache.insert(key, coarse, 6, other);
+    {
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.lookup(key, &handle));
+        EXPECT_EQ(handle.get_fine(), other);
+    }
+    auto upgrade = FineFilter::create(6, 2, query);
+    ASSERT_TRUE(upgrade);
+    memset(upgrade->keep.get(), 0, 16);
+    upgrade->keep[0] = 1;
+    cache.insert(key, coarse, 6, upgrade);
+    {
+        segment_v2::ConditionCacheHandle handle;
+        ASSERT_TRUE(cache.lookup(key, &handle));
+        EXPECT_EQ(handle.get_fine(), upgrade);
+    }
+    // Different batch sizes can leave the second granule unknown in the exact hint
+    // but prove its last 1024 rows empty in the grouped hint.
+    auto more = FineFilter::reserve(6, 2, query, FineFilter::GROUPED_ROWS);
+    ASSERT_TRUE(more && more->initialize());
+    more->keep[0] = 1;
+    memset(more->keep.get() + 24, 0, 8);
+    cache.insert(key, coarse, 6, more);
+    segment_v2::ConditionCacheHandle handle;
+    ASSERT_TRUE(cache.lookup(key, &handle));
+    EXPECT_EQ(handle.get_fine(), more);
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFineProtectsBothResizePaths) {
+    // Probe from a different thread while the policy reads the current capacity.
+    struct CheckedCache : segment_v2::ConditionCache {
+        using ConditionCache::ConditionCache;
+        int probes = 0;
+        size_t get_capacity() override {
+            ++probes;
+            EXPECT_FALSE(std::async(std::launch::async, [this] {
+                             return std::shared_lock(_resize_guard, std::try_to_lock).owns_lock();
+                         }).get());
+            return ConditionCache::get_capacity();
+        }
+    };
+    ScopedCacheManagerForTest registry;
+    CheckedCache cache(1024 * 1024, 4);
+    cache.adjust_capacity_weighted(0.5);
+    EXPECT_GT(cache.probes, 0);
+    cache.probes = 0;
+    cache.reset_initial_capacity(0.5);
+    EXPECT_GT(cache.probes, 0);
+}
+
+TEST(NativeTableReaderTest, ConditionCacheRestoresRegistry) {
+    auto* previous = CacheManager::instance();
+    auto* condition_cache = ExecEnv::GetInstance()->get_condition_cache();
+    {
+        ScopedConditionCacheForTest cache;
+        EXPECT_NE(CacheManager::instance(), previous);
+        EXPECT_EQ(ExecEnv::GetInstance()->get_condition_cache(), cache.get());
+    }
+    EXPECT_EQ(CacheManager::instance(), previous);
+    EXPECT_EQ(ExecEnv::GetInstance()->get_condition_cache(), condition_cache);
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFineSharesBuilderBudgetAcrossQueries) {
+    ScopedConditionCacheForTest cache;
+    auto first = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "first");
+    auto second = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "second");
+    segment_v2::ConditionCache::ExternalCacheKey key("builder", 1, 1, 0, 0, 1, 1);
+    const auto key_bytes = key.encode().size();
+    // 256 exact granules fill the entry limit before the coarse/key/handle
+    // charge. Reserve the publishable grouped representation instead.
+    auto grouped = cache.get()->try_build_fine(0, 256, first, key_bytes);
+    ASSERT_TRUE(grouped);
+    EXPECT_EQ(grouped->bytes, 256 * 16);
+    grouped->keep[0] = 1;
+    auto coarse = std::make_shared<std::vector<bool>>(256, true);
+    cache.get()->insert(key, coarse, 0, std::move(grouped));
+    segment_v2::ConditionCacheHandle handle;
+    ASSERT_TRUE(cache.get()->lookup(key, &handle));
+    ASSERT_TRUE(handle.get_fine());
+    EXPECT_EQ(handle.get_fine()->bytes, 256 * 16);
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, first, 65536));
+
+    // Four 240-granule builders plus 64 granules occupy all 256 KiB of
+    // in-flight capacity. Each exact entry still fits its full entry budget.
+    std::vector<std::shared_ptr<FineFilter>> held;
+    for (int i = 0; i < 4; ++i) {
+        held.push_back(cache.get()->try_build_fine(i, 240, first, key_bytes));
+        ASSERT_TRUE(held.back());
+        EXPECT_EQ(held.back()->bytes, 240 * 256);
+    }
+    held.push_back(cache.get()->try_build_fine(0, 64, second, key_bytes));
+    ASSERT_TRUE(held.back());
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, second, key_bytes));
+    held.pop_back();
+    EXPECT_TRUE(cache.get()->try_build_fine(0, 64, second, key_bytes));
+    cache.get()->reset_initial_capacity(0.5);
+    EXPECT_FALSE(cache.get()->try_build_fine(0, 1, second, key_bytes));
+    held.clear();
+    EXPECT_TRUE(cache.get()->try_build_fine(0, 120, second, key_bytes));
+    EXPECT_EQ(first->consumption(), 0);
+    EXPECT_EQ(second->consumption(), 0);
+}
+
+TEST(NativeTableReaderTest, ConditionCacheFineBudget) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-test", 2048);
+    auto hint = FineFilter::create(1LL << 22, 8, tracker);
+    ASSERT_TRUE(hint);
+    EXPECT_EQ(hint->first_byte, 1LL << 30);
+    EXPECT_EQ(tracker->consumption(), 2048);
+    EXPECT_FALSE(FineFilter::create(0, 1, tracker));
+    hint.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
+
+    auto unlimited = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "fine-cap");
+    EXPECT_FALSE(FineFilter::create(0, 8193, unlimited));
+    auto largest = FineFilter::create(0, 8192, unlimited);
+    ASSERT_TRUE(largest);
+    EXPECT_EQ(largest->bytes, 2 * 1024 * 1024);
+    EXPECT_EQ(unlimited->consumption(), 2 * 1024 * 1024);
 }
 
 // Scenario: table-format delete files/deletion vectors are outside the data-file cache key. When
@@ -7740,6 +8600,64 @@ TEST(NativeTableReaderTest, ProjectedColumnsFillMissingParquetColumnWithDefault)
 
     ASSERT_TRUE(reader.close().ok());
     std::filesystem::remove_all(test_dir);
+}
+
+TEST(NativeTableReaderTest, PrunesRowGroupBesidePresenceOnlyStruct) {
+    const doris::test::ScopedTempDirectory dir("table_reader_test");
+    const auto path = (dir.path() / "presence.parquet").string();
+    const auto ids = build_int32_array({1, 2, 42, 43});
+    // Only the last parent is null. The predicate skips the first two rows as one group.
+    const auto parents = arrow::StructArray::Make(
+            {ids}, {arrow::field("old", arrow::int32(), false)}, arrow::Buffer::FromString("\x07"));
+    ASSERT_TRUE(parents.ok()) << parents.status();
+    auto schema = arrow::schema({arrow::field("id", arrow::int32(), false),
+                                 arrow::field("s", (*parents)->type(), true)});
+    auto table = arrow::Table::Make(schema, {ids, *parents});
+    auto out = arrow::io::FileOutputStream::Open(path);
+    ASSERT_TRUE(out.ok()) << out.status();
+    PARQUET_THROW_NOT_OK(
+            ::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *out, 2));
+    ASSERT_TRUE((*out)->Close().ok());
+
+    const auto number = std::make_shared<DataTypeInt32>();
+    auto added = make_table_column(2, "added", number);
+    added.default_expr = VExprContext::create_shared(
+            VLiteral::create_shared(added.type, Field::create_field<TYPE_INT>(7)));
+    auto parent = make_table_column(
+            1, "s", std::make_shared<DataTypeStruct>(DataTypes {added.type}, Strings {"added"}));
+    parent.children = {added};
+    std::vector<ColumnDefinition> columns {make_table_column(0, "id", number), parent};
+    set_name_identifiers(&columns);
+    RuntimeProfile profile("presence");
+    RuntimeState state {TQueryOptions(), TQueryGlobals()};
+    NativeTableReader reader;
+    const auto predicate = prepared_conjunct(&state, table_int32_greater_than_expr(0, 0, 40));
+    ASSERT_TRUE(reader.init({.projected_columns = columns,
+                             .conjuncts = {predicate},
+                             .format = FileFormat::PARQUET,
+                             .scan_params = nullptr,
+                             .io_ctx = nullptr,
+                             .runtime_state = &state,
+                             .scanner_profile = &profile})
+                        .ok());
+    ASSERT_TRUE(reader.prepare_split(build_split_options(path)).ok());
+    Block block = build_table_block(columns);
+    bool eos = false;
+    const auto status = reader.get_block(&block, &eos);
+    ASSERT_TRUE(status.ok()) << status;
+    ASSERT_EQ(block.rows(), 2);
+    expect_int32_column_values(*block.get_by_position(0).column, {42, 43});
+    const auto& result = block.get_by_position(1).get_nullable_column();
+    EXPECT_FALSE(result.is_null_at(0));
+    EXPECT_TRUE(result.is_null_at(1));
+    const auto& tuple = assert_cast<const ColumnStruct&>(result.get_nested_column());
+    const auto& child = assert_cast<const ColumnNullable&>(tuple.get_column(0));
+    EXPECT_FALSE(child.is_null_at(0));
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(child.get_nested_column()).get_element(0), 7);
+    ASSERT_TRUE(reader.close().ok());
+    const auto* pruned = profile.get_counter("RowGroupsFilteredByMinMax");
+    ASSERT_NE(pruned, nullptr);
+    EXPECT_EQ(pruned->value(), 1);
 }
 
 TEST(NativeTableReaderTest, ProjectedStructFillsMissingChildWithBinaryInitialDefault) {

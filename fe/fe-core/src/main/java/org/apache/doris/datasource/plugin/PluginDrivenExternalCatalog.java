@@ -52,6 +52,7 @@ import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
@@ -665,6 +666,32 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         return connector;
     }
 
+    // The statement owns its metadata, but the catalog owns the connector. Do not register
+    // the connector itself as a closeable resource in the statement scope.
+    private record QueryBinding(PluginDrivenExternalCatalog catalog, Connector connector) {
+    }
+
+    /** Resolve query() against the same connector from schema preload through scan construction. */
+    public Connector getQueryConnector(ConnectorSession session, String queryCatalogName) {
+        // RENAME reuses this catalog object but detaches its connector. Looking up the new
+        // name would miss the statement binding and initialize a connector under planner locks.
+        if (!queryCatalogName.equals(session.getCatalogName())) {
+            throw new IllegalStateException("Query catalog changed during planning, please retry");
+        }
+        String key = "query-connector:" + queryCatalogName;
+        QueryBinding binding = session.getStatementScope().getIfPresent(key);
+        if (binding == null) {
+            Connector current = getConnector();
+            binding = session.getStatementScope().computeIfAbsent(key, () -> new QueryBinding(this, current));
+        }
+        // ALTER can keep the catalog ID while replacing the connector. A new scan must never
+        // consume columns cached for the old source or reinitialize it under planner locks.
+        if (binding.catalog() != this || binding.connector() == null || binding.connector() != connector) {
+            throw new IllegalStateException("Query catalog changed during planning, please retry");
+        }
+        return binding.connector();
+    }
+
     /**
      * Whether the backing connector declares {@code capability} catalog-wide. The single entry point for the
      * capability checks that do NOT have a table in hand — the alternative is each caller repeating
@@ -989,6 +1016,28 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         }
         finishDropTable(db, dorisTable);
         LOG.info("finished to drop table {}.{}.{}", getName(), dbName, tableName);
+    }
+
+    /**
+     * Writes Doris SQL into an external view for {@code ALTER VIEW ... ADD/MODIFY DIALECT} through the SPI's
+     * {@code ConnectorViewOps.alterViewDialect}, which commits it only if the view is still at the version the caller
+     * validated the SQL against. On success the view is refreshed here and, through the edit log, on the other FEs,
+     * as after the other external DDL ({@link #afterExternalDdl}). A failure changes nothing here: a commit that
+     * the connector rejected or cannot account for is reported to the caller, who reads the view again before
+     * retrying.
+     */
+    public void alterViewDialect(ExternalTable view, ConnectorViewDialectChange change) throws DdlException {
+        ConnectorSession session = buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        long updateTime = System.currentTimeMillis();
+        try {
+            metadata.alterViewDialect(session, view.getRemoteDbName(), view.getRemoteName(), change);
+        } catch (DorisConnectorException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        afterExternalDdl(view, updateTime);
+        LOG.info("finished to {} dialect {} of view {}.{}.{} on version {}", change.operation(), change.dialect(),
+                getName(), view.getDbName(), view.getName(), change.base().versionId());
     }
 
     /**
@@ -1728,8 +1777,10 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     private boolean supportsUserSession() {
         // Deliberately the raw field, NOT hasConnectorCapability(): this runs while building a session and on
         // the cache-bypass path, where forcing initialization would be an init-order inversion.
-        return connector != null
-                && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_USER_SESSION);
+        // Snapshot the volatile field into a local so a concurrent catalog reset cannot cause an NPE.
+        Connector currentConnector = connector;
+        return currentConnector != null
+                && currentConnector.getCapabilities().contains(ConnectorCapability.SUPPORTS_USER_SESSION);
     }
 
     /**
@@ -1752,6 +1803,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     protected boolean shouldBypassDbNameCache(SessionContext ctx) {
         return supportsUserSession() && ctx != null && ctx.hasDelegatedCredential();
+    }
+
+    @Override
+    public boolean usesLiveCaseInsensitiveLookup() {
+        return supportsUserSession();
     }
 
     /**

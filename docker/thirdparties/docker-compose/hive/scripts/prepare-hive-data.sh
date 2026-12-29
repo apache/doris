@@ -61,7 +61,7 @@ prepare_archive() (
           -n $(find "$target" -mindepth 1 -print -quit) ]]; then
         return 0
     fi
-    hive_download_verified "$archive" "$sha" "${prefix%/}/$path"
+    hive_download_fixture "$archive" "$sha" "$prefix" "$path"
     python3 "$CUR_DIR/fixture_archives.py" --target "$target" "$archive"
     tmp=$(mktemp "$marker.tmp.XXXXXXXX")
     trap 'rm -f "$tmp"' EXIT

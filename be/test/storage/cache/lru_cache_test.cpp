@@ -574,6 +574,37 @@ TEST_F(CacheTest, UsageLRUK) {
     ASSERT_EQ(896, cache.get_usage());
 }
 
+TEST_F(CacheTest, OversizedLruKInsertPreservesVisitsHistory) {
+    LRUCache cache(LRUCacheType::SIZE, true);
+    cache.set_capacity(1050);
+
+    // Fill data cache to 894 / 1050 bytes so the next entry goes to the LRU-K visits list.
+    insert_LRUCache(cache, CacheKey("100"), 100, CachePriority::NORMAL);
+    insert_LRUCache(cache, CacheKey("200"), 200, CachePriority::DURABLE);
+    insert_LRUCache(cache, CacheKey("300"), 300, CachePriority::NORMAL);
+    ASSERT_EQ(894, cache.get_usage());
+
+    CacheKey warm("400");
+    const uint32_t warm_hash = warm.hash(warm.data(), warm.size(), 0);
+    insert_LRUCache(cache, warm, 400, CachePriority::NORMAL);
+    ASSERT_EQ(nullptr, cache.lookup(warm, warm_hash));
+
+    const CacheKey oversized("980");
+    const size_t expected_max = 1050 - (sizeof(LRUHandle) - 1 + oversized.size());
+    EXPECT_EQ(expected_max, cache.max_entry_charge(oversized));
+    ShardedLRUCache sharded("test_max_entry_charge", 2100, LRUCacheType::SIZE, 2, 0, true);
+    EXPECT_EQ(expected_max, sharded.max_entry_charge(oversized));
+
+    // Total size 980 + 98 = 1078 > capacity(1050); cannot fit and must not evict warm's visit.
+    insert_LRUCache(cache, oversized, 980, CachePriority::NORMAL);
+
+    // Second insert of warm must see its prior visit and admit it into the data cache.
+    insert_LRUCache(cache, warm, 400, CachePriority::NORMAL);
+    auto* handle = cache.lookup(warm, warm_hash);
+    ASSERT_NE(nullptr, handle);
+    cache.release(handle);
+}
+
 TEST_F(CacheTest, Prune) {
     LRUCache cache(LRUCacheType::NUMBER);
     cache.set_capacity(5);

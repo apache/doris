@@ -20,6 +20,7 @@ package org.apache.doris.connector.iceberg;
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.hms.IcebergViewProperties;
 import org.apache.doris.connector.metastore.spi.MetaStoreProviders;
+import org.apache.doris.filesystem.s3.S3FileSystemProperties;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 import org.apache.doris.foundation.property.ConnectorProperty;
 
@@ -111,6 +112,18 @@ public final class IcebergCatalogProperties {
         return supportsViewDialectMode() && IcebergViewProperties.dialectModeEnabled(raw);
     }
 
+    /**
+     * Whether this catalog writes SQL into Iceberg views ({@code ALTER VIEW ... ADD/MODIFY DIALECT}): an HMS catalog in
+     * dialect mode. Iceberg's HMS commit compares the view's metadata location under the metastore lock, so a version
+     * validated by Doris cannot overwrite one that another writer committed meanwhile
+     * ({@link IcebergViewDialectWriter}); the write refuses a catalog whose Hive configuration disables that lock
+     * ({@link IcebergConnectorMetadata#alterViewDialect}). A REST commit asserts only the view's UUID, which every
+     * version of the view shares, so REST catalogs only read views.
+     */
+    boolean viewDialectWritesEnabled() {
+        return TYPE_HMS.equals(flavor) && viewDialectModeEnabled();
+    }
+
     /** Whether this Iceberg HMS catalog also lists and reads traditional Hive views. */
     boolean hiveViewsEnabled() {
         return TYPE_HMS.equals(flavor) && IcebergViewProperties.hiveViewsEnabled(raw);
@@ -190,6 +203,9 @@ public final class IcebergCatalogProperties {
         // passed, and the bound instance is deliberately not kept -- it was built without storage and must
         // not be mistaken for the one the HMS catalog build needs.
         MetaStoreProviders.bindForType(flavor, raw, Collections.emptyMap()).validate();
+        // The engine's generic storage DDL validation is HMS-only; Iceberg must validate its
+        // source-resolved credentials here before CREATE/ALTER can publish an unusable catalog.
+        S3FileSystemProperties.validateCredentialTuple(raw);
         IcebergGoogleCredentialValidator.validate(raw);
         return this;
     }

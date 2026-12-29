@@ -60,6 +60,11 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
             id INT, name STRING NOT NULL DEFAULT 'unknown'
         ) USING paimon;
 
+        DROP TABLE IF EXISTS paimon.${dbName}.t_append_int_default;
+        CREATE TABLE paimon.${dbName}.t_append_int_default (
+            id INT, score INT NOT NULL DEFAULT 42
+        ) USING paimon;
+
         DROP TABLE IF EXISTS paimon.${dbName}.t_append_required;
         CREATE TABLE paimon.${dbName}.t_append_required (
             id INT, name STRING NOT NULL
@@ -86,6 +91,7 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
             's3.endpoint' = 'http://${externalEnvIp}:${minioPort}',
             's3.access_key' = 'admin',
             's3.secret_key' = 'password',
+            's3.region' = 'us-east-1',
             's3.path.style.access' = 'true'
         );
     """
@@ -166,11 +172,35 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
         order_qt_ao_default_value """SELECT id, name FROM t_append_default ORDER BY id"""
         assertTableEquals("t_append_default", "ORDER BY id")
 
-        // Explicit NULL remains an input value. Paimon checks the real NOT NULL
-        // schema before applying its writer-side default wrapper.
-        test {
-            sql """INSERT INTO t_append_default (name, id) VALUES (NULL, 2)"""
-            exception "Cannot write null to non-null column(name)"
+        // Non-empty string defaults force JNI even with Rust enabled. An integer default
+        // lets both writers exercise the same NOT NULL check before default substitution.
+        def originalWriter = sql("SELECT @@enable_paimon_rust_writer")[0][0]
+        def snapshots = sql("SELECT COUNT(*) FROM t_append_default\$snapshots")
+        try {
+            sql "SET enable_paimon_rust_writer=true"
+            sql "INSERT INTO t_append_int_default (id) VALUES (1)"
+            def intSnapshots = sql("SELECT COUNT(*) FROM t_append_int_default\$snapshots")
+            [false, true].each { rust ->
+                sql "SET enable_paimon_rust_writer=${rust}"
+                test {
+                    sql """INSERT INTO t_append_default (name, id) VALUES (NULL, 2)"""
+                    exception "RuntimeException: Cannot write null to non-null column(name)"
+                }
+                assertEquals(snapshots, sql("SELECT COUNT(*) FROM t_append_default\$snapshots"))
+
+                // Both backends name the column, so the prefix must distinguish their errors.
+                def prefix = rust ? "Paimon Rust write failed, SDK error code=4. " : "RuntimeException: "
+                test {
+                    sql """INSERT INTO t_append_int_default (score, id) VALUES (NULL, 2)"""
+                    exception "${prefix}Cannot write null to non-null column(score)"
+                }
+                assertEquals(intSnapshots, sql("SELECT COUNT(*) FROM t_append_int_default\$snapshots"))
+            }
+            order_qt_ao_int_default_after_explicit_null """
+                SELECT id, score FROM t_append_int_default ORDER BY id
+            """
+        } finally {
+            sql "SET enable_paimon_rust_writer=${originalWriter}"
         }
         order_qt_ao_default_after_explicit_null """
             SELECT id, name FROM t_append_default ORDER BY id
@@ -218,10 +248,16 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
             exception "Column 'ID' specified twice"
         }
 
-        // A Java short time-zone ID such as JST reaches the JNI writer as its canonical zone ID.
-        sql """set time_zone = 'JST'"""
-        sql """INSERT INTO t_append_time_zone VALUES (1, 'alice')"""
-        sql """set time_zone = default"""
+        // Pin JNI so enabling Rust for this table cannot bypass Java's short zone ID handling.
+        def originalZone = sql("SELECT @@time_zone")[0][0]
+        try {
+            sql "SET enable_paimon_rust_writer=false"
+            sql "SET time_zone='JST'"
+            sql "INSERT INTO t_append_time_zone VALUES (1, 'alice')"
+        } finally {
+            sql "SET time_zone='${originalZone}'"
+            sql "SET enable_paimon_rust_writer=${originalWriter}"
+        }
         assertTableEquals("t_append_time_zone", "ORDER BY id")
     } finally {
         sql """drop catalog if exists ${catalogName}"""

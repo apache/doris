@@ -19,6 +19,7 @@ package org.apache.doris.connector.hive;
 
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
 import org.apache.doris.thrift.THivePartitionUpdate;
+import org.apache.doris.thrift.TUpdateMode;
 
 import org.apache.hadoop.fs.Path;
 
@@ -26,50 +27,64 @@ import java.net.URI;
 import java.net.URISyntaxException;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 
 /**
- * Pure, side-effect-free helpers for the Hive connector write path, ported verbatim from the legacy
- * fe-core {@code HMSTransaction}. Deliberately fe-core-free: the only dependencies are the Hadoop
- * {@code Path}, {@code java.net.URI}, and the shared thrift {@code THivePartitionUpdate}. Consumed
- * by the (in-progress) connector write transaction and its staging-cleanup logic.
+ * Helpers for Hive partition updates and staging cleanup, independent of fe-core.
  */
 final class HiveWriteUtils {
     private HiveWriteUtils() {
     }
 
+    record MergedPartitions(List<THivePartitionUpdate> updates, Set<String> mixedModePartitions) {
+    }
+
     /**
-     * Merges partition updates that target the same partition name. For collisions the file sizes
-     * and row counts are summed and the pending MPU-upload and file-name lists are concatenated onto
-     * the first-seen update; distinct names are kept as-is. Mirrors the legacy
-     * {@code HMSTransaction.mergePartitions}.
-     *
-     * <p>The first-seen update's {@code fileNames} / {@code s3MpuPendingUploads} lists are mutated in
-     * place, so they must be mutable (thrift deserialization produces mutable {@code ArrayList}s).
+     * Aggregate files and statistics without changing the BE reports. Rollback needs each upload's
+     * original write path even when classification fails after merging several reports.
      */
-    static List<THivePartitionUpdate> mergePartitions(List<THivePartitionUpdate> hivePartitionUpdates) {
+    static MergedPartitions mergePartitions(List<THivePartitionUpdate> hivePartitionUpdates) {
         Map<String, THivePartitionUpdate> merged = new HashMap<>();
+        Set<String> combined = new HashSet<>();
+        Set<String> mixedModePartitions = new HashSet<>();
         for (THivePartitionUpdate pu : hivePartitionUpdates) {
-            if (merged.containsKey(pu.getName())) {
-                THivePartitionUpdate old = merged.get(pu.getName());
-                old.setFileSize(old.getFileSize() + pu.getFileSize());
-                old.setRowCount(old.getRowCount() + pu.getRowCount());
-                if (pu.getS3MpuPendingUploads() != null && !pu.getS3MpuPendingUploads().isEmpty()) {
-                    // A missing legacy list is empty state, not ownership of later completion records.
-                    if (old.getS3MpuPendingUploads() == null) {
-                        old.setS3MpuPendingUploads(new ArrayList<>());
-                    }
-                    old.getS3MpuPendingUploads().addAll(pu.getS3MpuPendingUploads());
+            String name = pu.getName();
+            THivePartitionUpdate group = merged.get(name);
+            if (group == null) {
+                merged.put(name, pu);
+                continue;
+            }
+            // Copy the two lists only on the first collision. Keep the original upload records
+            // (including part ETags) and the first writer's location for publication.
+            if (combined.add(name)) {
+                group = new THivePartitionUpdate().setName(name).setLocation(group.getLocation())
+                        .setUpdateMode(group.getUpdateMode()).setFileSize(group.getFileSize())
+                        .setRowCount(group.getRowCount()).setFileNames(new ArrayList<>(group.getFileNames()))
+                        .setS3MpuPendingUploads(group.isSetS3MpuPendingUploads()
+                                ? new ArrayList<>(group.getS3MpuPendingUploads()) : null);
+                merged.put(name, group);
+            }
+            // NULL and "" can produce the same directory. Any NEW requires an HMS probe, but
+            // only an all-NEW group may create the partition.
+            if (group.getUpdateMode() != pu.getUpdateMode()) {
+                mixedModePartitions.add(name);
+                if (pu.getUpdateMode() == TUpdateMode.NEW) {
+                    group.setUpdateMode(TUpdateMode.NEW);
                 }
-                old.getFileNames().addAll(pu.getFileNames());
-            } else {
-                merged.put(pu.getName(), pu);
+            }
+            group.setFileSize(group.getFileSize() + pu.getFileSize());
+            group.setRowCount(group.getRowCount() + pu.getRowCount());
+            group.getFileNames().addAll(pu.getFileNames());
+            if (pu.getS3MpuPendingUploads() != null) {
+                pu.getS3MpuPendingUploads().forEach(group::addToS3MpuPendingUploads);
             }
         }
-        return new ArrayList<>(merged.values());
+        return new MergedPartitions(new ArrayList<>(merged.values()), mixedModePartitions);
     }
 
     /**

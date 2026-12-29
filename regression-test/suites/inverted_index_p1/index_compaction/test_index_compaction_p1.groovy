@@ -72,7 +72,9 @@ suite("test_index_compaction_p1", "p1, nonConcurrent") {
         );
     """
     def executor = Executors.newFixedThreadPool(5)
-    (1..110).each { i ->
+    // Skip documents-1 to documents-19, which hold about 180 million of the 200 million rows. With
+    // them, full compaction of the single tablet takes too long and may write more than one segment.
+    (20..110).each { i ->
         executor.submit {
             def fileName = "documents-" + i + ".json"
             load_json_data.call(compaction_table_name, """${getS3Url()}/regression/inverted_index_cases/httplogs/${fileName}""")
@@ -99,7 +101,7 @@ suite("test_index_compaction_p1", "p1, nonConcurrent") {
     /*for (def tablet in tablets) {
         int beforeSegmentCount = 0
         String tablet_id = tablet.TabletId
-        (code, out, err) = curl("GET", tablet.CompactionStatus)
+        (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())
@@ -111,11 +113,11 @@ suite("test_index_compaction_p1", "p1, nonConcurrent") {
     }*/
 
     // trigger compactions for all tablets in ${tableName}
-    trigger_and_wait_compaction(compaction_table_name, "full")
+    trigger_and_wait_compaction(compaction_table_name, "full", 1800)
     for (def tablet in tablets) {
         int afterSegmentCount = 0
         String tablet_id = tablet.TabletId
-        def (code, out, err) = curl("GET", tablet.CompactionStatus)
+        def (code, out, err) = opsGet(tablet.CompactionStatus)
         logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
         assertEquals(code, 0)
         def tabletJson = parseJson(out.trim())

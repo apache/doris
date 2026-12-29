@@ -149,6 +149,23 @@ suite("test_iceberg_nested_predicate_cache", "p0,external,iceberg,external_docke
         assertTrue(expected == repeated, "Cached rows differ from the full scan: " +
                 "expected ${expected.size()} rows, got ${repeated.size()}; sample ${repeated.take(3)}")
         assertCacheHit(evolvedToken, true)
+
+        // Reading keep needs a physical child. Reading the new x needs only parent presence.
+        // Both projections must preserve the independent k filter after schema evolution.
+        [keep: 7, x: 9].each { child, value ->
+            String token = "nested_cache_${child}_${UUID.randomUUID()}"
+            String projected = "SELECT /* ${token} */ k,element_at(s,'${child}') FROM ${table} WHERE ${predicate}"
+            sql "SET enable_profile=false"
+            sql "SET enable_condition_cache=false"
+            def uncached = sql(projected)
+            assertEquals(4096, uncached.size())
+            assertTrue(uncached.every { row -> row[0] == 1 && row[1] == value })
+            sql "SET enable_condition_cache=true"
+            assertTrue(uncached == sql(projected), "First cached projection differs for s.${child}")
+            sql "SET enable_profile=true"
+            assertTrue(uncached == sql(projected), "Repeated cached projection differs for s.${child}")
+            assertCacheHit(token, true)
+        }
     } finally {
         settings.each { name, value -> sql "SET ${name}=${value}" }
         if (local && classes != null) {

@@ -579,8 +579,7 @@ public class RefreshManagerTest {
                     rowCountCache.getCachedRowCountIfPresent(CATALOG_ID, DATABASE_ID, TABLE_ID));
             Assertions.assertEquals(200L,
                     rowCountCache.getCachedRowCount(CATALOG_ID, DATABASE_ID, TABLE_ID, false));
-            Mockito.verify(metaCacheMgr).invalidateTable(
-                    CATALOG_ID, DATABASE_ID, DATABASE_NAME, TABLE_ID, TABLE_NAME);
+            Mockito.verify(metaCacheMgr).invalidateTable(table);
         } finally {
             finishConnectorInvalidation.countDown();
             executor.shutdownNow();
