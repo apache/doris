@@ -138,16 +138,14 @@ void set_iceberg_delete_field_id(ColumnDefinition* column) {
 
 class PositionDeleteFileTableReader final : public format::NativeTableReader {
 public:
-    explicit PositionDeleteFileTableReader(const TFileEncryptionInfo* encryption)
-            : NativeTableReader(format::FileReadSemantics::iceberg()) {
-        if (encryption != nullptr) {
-            _resource_encryption = *encryption;
-        }
-    }
+    PositionDeleteFileTableReader() : NativeTableReader(format::FileReadSemantics::iceberg()) {}
     Status prepare_split(const format::SplitReadOptions& options) override {
-        auto resource_options = options;
-        resource_options.file_encryption = _resource_encryption;
-        RETURN_IF_ERROR(NativeTableReader::prepare_split(resource_options));
+        RETURN_IF_ERROR(NativeTableReader::prepare_split(options));
+        // Only authenticated siblings reuse a scan-local footer without mtime. Plaintext S3
+        // keys can collide across endpoints with the same bucket, path and file size.
+        if (delete_file().__isset.encryption_info) {
+            mark_current_data_file_immutable();
+        }
         return Status::OK();
     }
 
@@ -178,8 +176,19 @@ protected:
                 _format == format::FileFormat::PARQUET;
     }
 
+    std::optional<TFileEncryptionInfo> take_file_encryption() override {
+        auto& file =
+                _current_file_range_desc.table_format_params.iceberg_params.delete_files.front();
+        return file.__isset.encryption_info
+                       ? std::optional(take_range_encryption(file.encryption_info))
+                       : std::nullopt;
+    }
+
 private:
-    std::optional<TFileEncryptionInfo> _resource_encryption;
+    const TIcebergDeleteFileDesc& delete_file() const {
+        // The outer reader validates this singleton before preparing its physical reader.
+        return _current_file_range_desc.table_format_params.iceberg_params.delete_files.front();
+    }
 };
 
 } // namespace
@@ -196,8 +205,9 @@ Status IcebergPositionDeleteSysTableV2Reader::prepare_split(
     // contain its cache miss/open work without re-entering the same RuntimeProfile timer.
     SCOPED_TIMER(_profile.total_timer);
     SCOPED_TIMER(_profile.prepare_split_timer);
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(options.payload_charge, &_range_charge));
     _current_range = options.current_range;
-    _deletion_vector_cache = options.cache;
+    _split_cache = options.cache;
     _has_split = true;
     return _init_split();
 }
@@ -270,6 +280,8 @@ Status IcebergPositionDeleteSysTableV2Reader::close() {
     }
     _iceberg_file_desc = nullptr;
     _delete_file_desc = nullptr;
+    static_cast<void>(std::exchange(_current_range, {}));
+    _range_charge.reset();
     _read_columns.clear();
     _partition_value.reset();
     _next_dv_position.reset();
@@ -380,9 +392,7 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
         }
     }
     // The metadata table scans the delete file itself; a data-file descriptor is unrelated.
-    _position_reader = std::make_unique<PositionDeleteFileTableReader>(
-            _delete_file_desc->__isset.encryption_info ? &_delete_file_desc->encryption_info
-                                                       : nullptr);
+    _position_reader = std::make_unique<PositionDeleteFileTableReader>();
     RETURN_IF_ERROR(_position_reader->init({
             .projected_columns = std::move(projected_columns),
             .conjuncts = {},
@@ -402,7 +412,9 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_position_delete_reader() {
     auto split_options = format::SplitReadOptions {};
     split_options.partition_values = {};
     split_options.partition_prune_conjuncts = {};
-    split_options.cache = nullptr;
+    // Slices must share their scan's authenticated footer, never a process-wide entry.
+    split_options.cache = _split_cache;
+    RETURN_IF_ERROR(SplitPayloadCharge::duplicate(_range_charge, &split_options.payload_charge));
     split_options.current_range = _current_range;
     auto& physical_range = split_options.current_range;
     const auto fallback_type = _scan_params != nullptr && _scan_params->__isset.file_type
@@ -438,7 +450,7 @@ Status IcebergPositionDeleteSysTableV2Reader::_init_deletion_vector_reader() {
     options.profile = _scanner_profile;
     options.scan_params = _scan_params;
     options.io_ctx = _io_ctx.get();
-    options.cache = _deletion_vector_cache;
+    options.cache = _split_cache;
     if (_current_range.__isset.fs_name) {
         options.fs_name = &_current_range.fs_name;
     }

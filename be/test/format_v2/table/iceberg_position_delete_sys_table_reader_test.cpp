@@ -40,6 +40,7 @@
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_timestamp_ns.h"
 #include "core/data_type/data_type_varbinary.h"
+#include "format/format_common.h"
 #include "format/orc/orc_memory_stream_test.h"
 #include "format/table/iceberg_scan_semantics.h"
 #include "format_v2/avro/avro_encryption_test_util.h"
@@ -132,7 +133,8 @@ std::shared_ptr<arrow::Array> int32_array(int32_t value) {
 void write_mixed_id_position_delete_parquet(
         const std::string& path, std::optional<int32_t> row_id = 2147483544,
         bool include_child_id = true,
-        const std::shared_ptr<::parquet::FileEncryptionProperties>& encryption = nullptr) {
+        const std::shared_ptr<::parquet::FileEncryptionProperties>& encryption = nullptr,
+        int64_t* group_boundary = nullptr) {
     auto id = [](int32_t value) {
         return arrow::key_value_metadata({"PARQUET:field_id"}, {std::to_string(value)});
     };
@@ -170,6 +172,20 @@ void write_mixed_id_position_delete_parquet(
     properties.compression(::parquet::Compression::UNCOMPRESSED);
     if (encryption != nullptr) {
         properties.encryption(encryption);
+        ASSERT_NE(group_boundary, nullptr);
+        auto writer = ::parquet::arrow::FileWriter::Open(*schema, arrow::default_memory_pool(),
+                                                         *output, properties.build())
+                              .ValueOrDie();
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*table, 1));
+        *group_boundary = (*output)->Tell().ValueOrDie();
+        // A warm footer hit must decode the second slice instead of replaying the first one.
+        auto second_row =
+                arrow::StructArray::Make({int32_array(43), int32_array(99)}, {legacy_a, idless_b})
+                        .ValueOrDie();
+        auto second = arrow::Table::Make(schema, {*path_array, *pos_array, second_row});
+        PARQUET_THROW_NOT_OK(writer->WriteTable(*second, 1));
+        PARQUET_THROW_NOT_OK(writer->Close());
+        return;
     }
     PARQUET_THROW_NOT_OK(::parquet::arrow::WriteTable(*table, arrow::default_memory_pool(), *output,
                                                       1, properties.build()));
@@ -284,11 +300,11 @@ TFileRangeDesc native_position_delete_range(const std::string& path,
     return range;
 }
 
-void verify_mixed_id_position_delete_row(const Block& block, bool eos) {
+void verify_mixed_id_position_delete_row(const Block& block, bool eos, int expected) {
     ASSERT_FALSE(eos);
     ASSERT_EQ(1, block.rows());
     ASSERT_FALSE(struct_child_is_null_at(block, "row", 0, 0));
-    EXPECT_EQ(42, struct_int_at(block, "row", 0, 0));
+    EXPECT_EQ(expected, struct_int_at(block, "row", 0, 0));
     // Once any file field has an Iceberg id, the id-less sibling is absent rather than name-bound.
     EXPECT_TRUE(struct_child_is_null_at(block, "row", 1, 0));
 }
@@ -302,8 +318,9 @@ void run_mixed_id_position_delete_test(
     doris::test::ScopedTempDirectory temp("iceberg_position_delete_mixed_id_" + extension);
     const auto& test_dir = temp.path();
     const auto path = (test_dir / ("delete." + extension)).string();
+    int64_t boundary = 0;
     if (file_format == format::FileFormat::PARQUET) {
-        write_mixed_id_position_delete_parquet(path, 2147483544, true, encryption);
+        write_mixed_id_position_delete_parquet(path, 2147483544, true, encryption, &boundary);
     } else {
         write_mixed_id_position_delete_orc(path);
     }
@@ -345,11 +362,13 @@ void run_mixed_id_position_delete_test(
                         .ok());
     auto range =
             native_position_delete_range(path, thrift_format, descriptor, encryption != nullptr);
+    ShardedKVCache cache(1);
     format::SplitReadOptions split_options;
+    split_options.cache = &cache;
     split_options.current_range = std::move(range);
     split_options.current_split_format = file_format;
-    auto status = reader.prepare_split(split_options);
     if (expect_failure) {
+        auto status = reader.prepare_split(split_options);
         if (status.ok()) {
             Block block = make_output_block(slots);
             bool eos = false;
@@ -360,14 +379,39 @@ void run_mixed_id_position_delete_test(
         ASSERT_TRUE(reader.close().ok());
         return;
     }
-    ASSERT_TRUE(status.ok()) << status;
-
-    Block block = make_output_block(slots);
-    bool eos = false;
-    const auto read_status = reader.get_block(&block, &eos);
-    ASSERT_TRUE(read_status.ok()) << read_status;
-    verify_mixed_id_position_delete_row(block, eos);
-
+    // Split between actual row groups so the warm nested reader has to decode pages.
+    const int slices = encryption != nullptr ? 2 : 1;
+    const int64_t size = split_options.current_range.file_size;
+    size_t rows = 0;
+    for (int slice = 0; slice < slices; ++slice) {
+        int64_t start = slice == 0 ? 0 : boundary;
+        split_options.current_range.__set_start_offset(start);
+        split_options.current_range.__set_size((slice + 1 == slices ? size : boundary) - start);
+        auto status = reader.prepare_split(split_options);
+        ASSERT_TRUE(status.ok()) << status;
+        auto* nested = static_cast<format::NativeTableReader*>(reader._position_reader.get());
+        ASSERT_NE(nested, nullptr);
+        EXPECT_EQ(nested->TEST_current_data_file_is_immutable(), encryption != nullptr);
+        bool eos = false;
+        while (!eos) {
+            Block block = make_output_block(slots);
+            const auto read_status = reader.get_block(&block, &eos);
+            ASSERT_TRUE(read_status.ok()) << read_status;
+            if (block.rows() != 0) {
+                verify_mixed_id_position_delete_row(block, eos, 42 + slice);
+                rows += block.rows();
+            }
+        }
+        ASSERT_EQ(rows, slice + 1);
+    }
+    if (encryption != nullptr) {
+        auto* child = profile.get_child("IcebergPositionDeleteFileReader");
+        ASSERT_NE(child, nullptr);
+        ASSERT_NE(child->get_counter("FileFooterReadCalls"), nullptr);
+        ASSERT_NE(child->get_counter("FileFooterHitCache"), nullptr);
+        EXPECT_EQ(child->get_counter("FileFooterReadCalls")->value(), 1);
+        EXPECT_EQ(child->get_counter("FileFooterHitCache")->value(), 1);
+    }
     ASSERT_TRUE(reader.close().ok());
 }
 

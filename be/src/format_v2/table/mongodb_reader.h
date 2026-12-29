@@ -88,7 +88,8 @@ public:
                     std::unique_ptr<io::FileDescription>& description,
                     std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                     TFileRangeDesc range, std::vector<SlotDescriptor*> slots,
-                    MongoStreamFactory factory = {}, int32_t scan_tuple_id = 0);
+                    MongoStreamFactory factory = {}, int32_t scan_tuple_id = 0,
+                    std::shared_ptr<SplitPayloadCharge> range_charge = nullptr);
     ~MongoFileReader() override;
     // Freeze bindings from the FE descriptor and initialize session batch limits/profile counters.
     Status init(RuntimeState* state) override;
@@ -115,6 +116,8 @@ private:
     // SerDes roll back partial cells; this method also rolls back earlier columns in a failed row.
     Status _read_rows(Block* block, size_t* rows, bool* eof);
     Status _open_stream();
+    // The cursor owns another descriptor until the file reader itself is destroyed.
+    const std::shared_ptr<SplitPayloadCharge> _range_charge;
     const TFileRangeDesc _range;
     const std::vector<SlotDescriptor*> _slots;
     MongoStreamFactory _factory;

@@ -71,6 +71,8 @@ public:
     }
 
 protected:
+    std::optional<TFileEncryptionInfo> take_file_encryption() override;
+    void release_remote_range() override;
     Status plan_file_mapping(format::TableFileMappingPlan* plan) override {
         RETURN_IF_ERROR(annotate_file_schema(&plan->schema));
         plan->options.mode = _mapping_mode(plan->schema);
@@ -137,7 +139,7 @@ private:
         std::vector<EqualityDeleteKey> keys;
         Block delete_block;
         std::shared_ptr<const EqualityDeleteHashIndex> hash_index;
-        // Empty for encrypted filters: neither the original nor converted plaintext may be cached.
+        // Encrypted and oversized splits keep both original and converted filters private.
         // Other filters extend this split-cache key with the comparison types for converted copies.
         std::string cache_key;
     };
@@ -185,11 +187,18 @@ private:
         using PositionDeleteFile = std::unordered_map<std::string, format::DeleteRows>;
 
         explicit PositionDeleteRowsCollector(PositionDeleteFile* rows_by_data_file);
+        PositionDeleteRowsCollector(const std::string& target, const TIcebergDeleteFileDesc& file,
+                                    format::DeleteRows& rows, SplitPayloadCharge& charge)
+                : _target(&target), _file(&file), _rows(&rows), _charge(&charge) {}
 
         Status collect(const Block& block, size_t read_rows);
 
     private:
         PositionDeleteFile* _rows_by_data_file = nullptr;
+        const std::string* _target = nullptr;
+        const TIcebergDeleteFileDesc* _file = nullptr;
+        format::DeleteRows* _rows = nullptr;
+        SplitPayloadCharge* _charge = nullptr;
     };
 
     static std::shared_ptr<io::FileSystemProperties> _delete_file_system_properties(
@@ -218,6 +227,7 @@ private:
         Status build_expr(const std::vector<format::ColumnDefinition>& projected_schema,
                           const format::FileScanRequest& request, VExprSPtr* result) const;
     };
+    static size_t _equality_predicate_bytes(const Block& block, const std::vector<VExprSPtr>& keys);
     Status _append_equality_delete_predicates(format::FileScanRequest* request);
     Status _append_equality_delete_predicate(
             const EqualityDeleteFilter& filter,
@@ -231,6 +241,7 @@ private:
     Status _convert_equality_delete_filter(const EqualityDeleteFilter& filter,
                                            const DataTypes& comparison_types,
                                            EqualityDeleteFilter* result);
+    Status _build_equality_index(EqualityDeleteFilter* result) const;
     Status _build_converted_equality_delete_filter(const EqualityDeleteFilter& filter,
                                                    const DataTypes& comparison_types,
                                                    EqualityDeleteFilter* result) const;
@@ -292,12 +303,12 @@ private:
 
     RowLineageColumns _row_lineage_columns;
     size_t _row_position_block_position = 0;
-    std::optional<TIcebergFileDesc> _iceberg_params;
     bool _delete_predicates_initialized = false;
     // Set when this split's Parquet file carried no field ids and the table exposed no usable name
     // mapping, so the reader stamped Iceberg's positional fallback ids on the file's top-level
     // fields. Observability only; the decision itself lives in annotate_file_schema().
     bool _positional_id_fallback = false;
+    std::shared_ptr<SplitPayloadCharge> _delete_charge;
     format::DeleteRows _position_delete_rows_storage;
     std::vector<EqualityDeleteFilter> _equality_delete_filters;
     // Scanner-shared cache supplied in SplitReadOptions. Parsed delete files outlive one data-file

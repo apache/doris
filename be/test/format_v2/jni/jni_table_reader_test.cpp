@@ -46,7 +46,9 @@
 #include "exprs/vslot_ref.h"
 #include "format/jni/jni_data_bridge.h"
 #include "format_v2/jni/hudi_jni_reader.h"
+#include "format_v2/jni/iceberg_sys_table_reader.h"
 #include "io/io_common.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_state.h"
 
 namespace doris::format {
@@ -127,6 +129,34 @@ Status init_reader(FakeJniTableReader* reader, const std::shared_ptr<io::IOConte
             .runtime_state = nullptr,
             .scanner_profile = scanner_profile,
     });
+}
+
+TEST(JniTableReaderTest, IcebergRemoteSplitAccountsForScannerParametersBeforeOpeningJava) {
+    iceberg::IcebergSysTableJniReader reader;
+    ASSERT_TRUE(reader.init({.projected_columns = {},
+                             .conjuncts = {},
+                             .format = FileFormat::JNI,
+                             .scan_params = nullptr,
+                             .io_ctx = std::make_shared<io::IOContext>(),
+                             .runtime_state = nullptr,
+                             .scanner_profile = nullptr})
+                        .ok());
+    TIcebergFileDesc iceberg_params;
+    iceberg_params.__set_serialized_split(std::string(96 * 1024, 'a'));
+    TTableFormatFileDesc table;
+    table.__set_iceberg_params(iceberg_params);
+    SplitReadOptions split;
+    split.current_range.__set_table_format_params(table);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "jni-split",
+                                                    256 * 1024);
+    ASSERT_TRUE(
+            SplitPayloadCharge::acquire(split.current_range, tracker, &split.payload_charge).ok());
+    const auto bytes = tracker->consumption();
+    ASSERT_TRUE(reader.prepare_split(split).is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(tracker->consumption(), 2 * bytes);
+    ASSERT_TRUE(reader.abort_split().ok());
+    EXPECT_EQ(tracker->consumption(), bytes);
+    ASSERT_TRUE(reader.close().ok());
 }
 
 TEST(JniTableReaderTest, RequiredFieldEncodingPreservesQuotedIdentifiers) {

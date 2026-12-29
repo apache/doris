@@ -48,7 +48,8 @@ public:
 
     Status create_mapping(const std::vector<ColumnDefinition>& projected_columns,
                           const std::map<std::string, Field>& partition_values,
-                          const std::vector<ColumnDefinition>& file_schema) override {
+                          const std::vector<ColumnDefinition>& file_schema,
+                          const std::shared_ptr<SplitPayloadCharge>& partition_charge) override {
         for (const auto& projected : projected_columns) {
             if (!projected.has_identifier_field_id()) {
                 return Status::InternalError("WAL projected column {} has no unique id",
@@ -63,7 +64,8 @@ public:
                                              projected.get_identifier_field_id(), projected.name);
             }
         }
-        return TableColumnMapper::create_mapping(projected_columns, partition_values, file_schema);
+        return TableColumnMapper::create_mapping(projected_columns, partition_values, file_schema,
+                                                 partition_charge);
     }
 
 protected:
