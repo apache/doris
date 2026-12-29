@@ -73,53 +73,42 @@ suite("test_runtime_filter_on_exchange", "p0") {
         }
     }
 
-    // Check SQL results and receiver wait/profile wiring without assuming probe startup time.
-    // QueuedProbeBlockIsFilteredAfterPublicationAndProfile controls probe output before RF
-    // publication and verifies positive receiver input/filter counters in the BE unit fixture.
+    // Give both the scan and the shuffle receiver the full query timeout to await publication.
     String profileQuery = """select count(*), sum(f.id), sum(f.v)
             from rf_exchange_fact f join [shuffle] rf_exchange_dim d on f.k = d.k"""
     sql "set enable_profile = true"
     sql "set profile_level = 2"
     sql "set runtime_filter_type = 'IN'"
-    sql "set runtime_filter_wait_time_ms = 1500"
+    sql "set runtime_filter_mode = 'GLOBAL'"
+    sql "set query_timeout = 60"
+    sql "set runtime_filter_wait_time_ms = 60000"
     for (boolean enabled : [false, true]) {
         sql "set enable_runtime_filter_on_exchange = ${enabled}"
         String token = "rf_exchange_${enabled}_${UUID.randomUUID()}"
         order_qt_delayed "/* ${token} */ ${profileQuery}"
         String profile = new ProfileAction(context).getProfileBySql(token, ['EXCHANGE_OPERATOR'])
-        boolean receiver = false
-        boolean receiverWaitEnabled = false
-        List<BigDecimal> inputRows = []
-        List<BigDecimal> filteredRows = []
-        profile.eachLine { String line ->
-            String text = line.trim()
-            if (text ==~ /^[A-Z][A-Z0-9_]*_OPERATOR\b.*/) {
-                receiver = text.startsWith('EXCHANGE_OPERATOR')
-            }
-            if (receiver) {
-                if (text.contains('RuntimeFilterWaitEnabled: true')) {
-                    receiverWaitEnabled = true
-                }
-                def input = (text =~ /^- RF[0-9]+ InputRows:\s*([0-9,.]+)/)
-                def filtered = (text =~ /^- RF[0-9]+ FilterRows:\s*([0-9,.]+)/)
-                if (input.find()) {
-                    inputRows.add(new BigDecimal(input.group(1).replace(',', '')))
-                }
-                if (filtered.find()) {
-                    filteredRows.add(new BigDecimal(filtered.group(1).replace(',', '')))
-                }
-            }
+        def receivers = profile.split(/(?m)(?=^[ \t]*[A-Z][A-Z0-9_]*_OPERATOR\b)/).findAll {
+            it.trim().startsWith('EXCHANGE_OPERATOR')
         }
         if (enabled) {
-            if (!receiverWaitEnabled) {
-                throw new IllegalStateException("Receiver RF did not wait: ${profile}")
+            // Registration alone creates zero-valued counters. Require delivery and application
+            // on the same receiver RF, even when the scan already pruned all nonmatching rows.
+            boolean applied = receivers.any { String receiver ->
+                receiver.contains('RuntimeFilterWaitEnabled: true') && receiver.readLines().any { String line ->
+                    def info = (line =~ /- (RF\d+) Info: Consumer: /)
+                    if (!info.find()) {
+                        return false
+                    }
+                    String rf = info.group(1)
+                    return line.contains('state: [READY]') && line.contains('mode: GLOBAL') &&
+                            line.contains('state: APPLIED') && receiver.contains("- ${rf} InputRows:") &&
+                            receiver.contains("- ${rf} FilterRows:")
+                }
             }
-            // Early scan filtering can legitimately leave zero rows for the receiver to prune.
-            // Positive receiver pruning is checked with controlled input in the BE fixture.
-            if (inputRows.isEmpty() || filteredRows.isEmpty()) {
-                throw new IllegalStateException("Receiver RF counters are missing: ${profile}")
+            if (!applied) {
+                throw new IllegalStateException("No ready and applied receiver RF: ${profile}")
             }
-        } else if (!inputRows.isEmpty() || !filteredRows.isEmpty()) {
+        } else if (receivers.any { it =~ /- RF\d+ (InputRows|FilterRows):/ }) {
             throw new IllegalStateException("Receiver RF counters exist with the option disabled: ${profile}")
         }
     }

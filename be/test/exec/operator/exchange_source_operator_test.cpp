@@ -594,18 +594,6 @@ TEST_F(ExchangeRuntimeFilterTest, NoWaitForAllZeroDescriptorBudgets) {
     EXPECT_EQ(state->global_runtime_filter_mgr()->get_consume_filters(1).size(), 1);
 }
 
-TEST_F(ExchangeRuntimeFilterTest, WaitsWhenOnlyOneDescriptorHasABudget) {
-    _runtime_states[0]->_query_options.__set_runtime_filter_wait_time_ms(1000);
-    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true));
-    _desc.__set_wait_time_ms(0);
-    auto second = _desc;
-    second.__set_filter_id(1);
-    second.__set_wait_time_ms(10);
-    _op->_runtime_filter_descs = {_desc, second};
-    ASSERT_NO_FATAL_FAILURE(init_stream_receiver(0));
-    EXPECT_TRUE(_local_state->waits_for_runtime_filters());
-}
-
 static auto scoped_filter_timer_queue(ExecEnv* exec_env) {
     auto* previous_queue = exec_env->runtime_filter_timer_queue();
     exec_env->_init_runtime_filter_timer_queue();
@@ -624,6 +612,40 @@ static bool wait_for_exchange_dependency(const DependencySPtr& dependency) {
     return dependency->ready();
 }
 
+TEST_F(ExchangeRuntimeFilterTest, WaitsWhenOnlyOneDescriptorHasABudget) {
+    auto* state = _runtime_states[0].get();
+    state->_query_options.__set_runtime_filter_wait_time_ms(1000);
+    ASSERT_NO_FATAL_FAILURE(prepare_op(1, false, true));
+    _desc.__set_wait_time_ms(0);
+    auto second = _desc;
+    second.__set_filter_id(1);
+    second.__set_wait_time_ms(10);
+    _op->_runtime_filter_descs = {_desc, second};
+    ASSERT_NO_FATAL_FAILURE(init_stream_receiver(0));
+    ASSERT_TRUE(_local_state->waits_for_runtime_filters());
+
+    auto* exec_env = state->exec_env();
+    auto restore_queue = scoped_filter_timer_queue(exec_env);
+    std::unique_lock<std::mutex> worker_lock(exec_env->runtime_filter_timer_queue()->cv_m);
+    ASSERT_TRUE(_local_state->init_runtime_filters(state, {}).ok());
+    const auto& deps = _local_state->runtime_filter_dependencies();
+    ASSERT_EQ(deps.size(), 2);
+    EXPECT_TRUE(deps[0]->ready());
+    EXPECT_FALSE(deps[1]->ready());
+    worker_lock.unlock();
+    ASSERT_TRUE(wait_for_exchange_dependency(deps[1]));
+    ASSERT_TRUE(_local_state->open(state).ok());
+
+    auto* mgr = state->global_runtime_filter_mgr();
+    auto nonblocking = mgr->get_consume_filters(0);
+    auto blocking = mgr->get_consume_filters(1);
+    ASSERT_EQ(nonblocking.size(), 1);
+    ASSERT_EQ(blocking.size(), 1);
+    EXPECT_EQ(nonblocking.front()->_rf_state, RuntimeFilterConsumer::State::NOT_READY);
+    EXPECT_FALSE(nonblocking.front()->_reached_timeout);
+    EXPECT_TRUE(blocking.front()->_reached_timeout);
+}
+
 TEST_F(ExchangeRuntimeFilterTest, ProfilesDependencyWaitWithoutPublication) {
     auto* state = _runtime_states[0].get();
     state->_query_options.__set_runtime_filter_wait_time_ms(20);
@@ -635,8 +657,7 @@ TEST_F(ExchangeRuntimeFilterTest, ProfilesDependencyWaitWithoutPublication) {
     const auto& deps = _local_state->runtime_filter_dependencies();
     ASSERT_EQ(deps.size(), 1);
     // Start the watcher as the scheduler would before letting the queue expire the RF.
-    ASSERT_FALSE(deps.front()->ready());
-    deps.front()->start_watcher();
+    ASSERT_TRUE(deps.front()->is_blocked([] {}));
     worker_lock.unlock();
     ASSERT_TRUE(wait_for_exchange_dependency(deps.front()));
     const auto elapsed = deps.front()->watcher_elapse_time();

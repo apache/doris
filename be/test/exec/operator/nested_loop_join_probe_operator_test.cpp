@@ -39,6 +39,8 @@
 #include "core/string_ref.h"
 #include "exec/operator/join_test_helper.h"
 #include "exec/operator/operator_helper.h"
+#include "exec/runtime_filter/utils.h"
+#include "exprs/vexpr_context.h"
 #include "exprs/vslot_ref.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
@@ -142,7 +144,8 @@ static void check_expanded_probe_batches(NestedLoopJoinProbeOperatorX& op, Runti
 
 template <TJoinOp::type JoinOp>
 static void check_probe_batches(size_t build_rows, auto check_output,
-                                std::initializer_list<uint64_t> build_masks = {2}) {
+                                std::initializer_list<std::pair<int32_t, uint64_t>> build_blocks = {
+                                        {29, 2}}) {
     constexpr int operator_id = -1;
     constexpr int batch_size = 8;
     const DataTypePtr int_type = std::make_shared<DataTypeInt32>();
@@ -173,8 +176,8 @@ static void check_probe_batches(size_t build_rows, auto check_output,
     NestedLoopJoinSharedState shared;
     shared.join_op_variants = std::integral_constant<TJoinOp::type, JoinOp> {};
     if (build_rows > 0) {
-        for (auto build_mask : build_masks) {
-            Block build {{ColumnInt32::create(build_rows, 29), int_type, "build"}};
+        for (auto [key, build_mask] : build_blocks) {
+            Block build {{ColumnInt32::create(build_rows, key), int_type, "build"}};
             build.set_applied_runtime_filters({build_mask});
             shared.append_build_block(std::move(build));
             if constexpr (JoinOp == TJoinOp::RIGHT_OUTER_JOIN ||
@@ -258,7 +261,7 @@ static void check_single_output_per_probe(NestedLoopJoinProbeOperatorX& op, Runt
 }
 
 TEST(NestedLoopJoinProbeTest, ScalarCrossJoinDrainsFullBatchesBeforeEos) {
-    check_probe_batches<TJoinOp::CROSS_JOIN>(1, check_single_output_per_probe, {1});
+    check_probe_batches<TJoinOp::CROSS_JOIN>(1, check_single_output_per_probe, {{29, 1}});
 }
 
 TEST(NestedLoopJoinProbeTest, CrossJoinPreservesProbeFilterAcrossBatches) {
@@ -289,7 +292,7 @@ static void check_right_outer_probe(size_t rows, bool lazy) {
                 OperatorHelper::check_exchange_filter(output, 1, {29}, expected_rows,
                                                       expected_rows);
             },
-            {1});
+            {{29, 1}});
 }
 
 TEST(NestedLoopJoinProbeTest, RightOuterJoinKeepsBuildFiltersAndOnlyValidProbeFilters) {
@@ -298,6 +301,56 @@ TEST(NestedLoopJoinProbeTest, RightOuterJoinKeepsBuildFiltersAndOnlyValidProbeFi
             SCOPED_TRACE(testing::Message() << "lazy=" << lazy << ", probe rows=" << rows);
             check_right_outer_probe(rows, lazy);
         }
+    }
+}
+
+static void check_right_outer_mixed_batch(const Block& output) {
+    ASSERT_EQ(output.rows(), 2);
+    const auto& probe_out = output.get_by_position(0).column;
+    const auto& build_out = output.get_by_position(1).column;
+    ASSERT_FALSE(probe_out->is_null_at(0));
+    EXPECT_EQ(remove_nullable(probe_out)->get_int(0), 29);
+    EXPECT_EQ(build_out->get_int(0), 29);
+    EXPECT_TRUE(probe_out->is_null_at(1));
+    EXPECT_EQ(build_out->get_int(1), 30);
+    EXPECT_EQ(output.applied_runtime_filters().bits, 3 & 5);
+    OperatorHelper::check_exchange_filter(output, 1, {29, 30}, 2, 2);
+}
+
+TEST(NestedLoopJoinProbeTest, RightOuterMixedBatchKeepsOnlyCommonBuildFilters) {
+    for (bool lazy : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "lazy=" << lazy);
+        check_probe_batches<TJoinOp::RIGHT_OUTER_JOIN>(
+                1,
+                [lazy](auto& op, RuntimeState& state) {
+                    op._enable_lazy_materialize = lazy;
+                    op._enable_lazy_build_finalize = lazy;
+                    op._materialize_column_ids = {0, 1};
+                    op._lazy_eval_column_ids = {0, 1};
+                    auto& local = op.get_local_state(&state);
+                    const DataTypePtr type = std::make_shared<DataTypeInt32>();
+                    // probe >= build matches 29 and leaves 30 for the build-side finalizer.
+                    VExprSPtr predicate;
+                    TExprNode node;
+                    ASSERT_TRUE(
+                            create_vbin_predicate(type, TExprOpcode::GE, predicate, &node, false)
+                                    .ok());
+                    predicate->add_child(
+                            VSlotRef::create_shared(0, 0, -1, make_nullable(type), "probe"));
+                    predicate->add_child(VSlotRef::create_shared(1, 1, -1, type, "build"));
+                    auto ctx = VExprContext::create_shared(predicate);
+                    ASSERT_TRUE(ctx->prepare(&state, op.join_row_desc()).ok());
+                    ASSERT_TRUE(ctx->open(&state).ok());
+                    local._join_conjuncts = {ctx};
+
+                    auto& probe = *local._child_block;
+                    probe = Block {{ColumnInt32::create(1, 29), type, "probe"}};
+                    probe.set_applied_runtime_filters({8});
+                    Block output;
+                    ASSERT_NO_FATAL_FAILURE(run_probe_batch(op, state, true, output));
+                    check_right_outer_mixed_batch(output);
+                },
+                {{29, 3}, {30, 5}});
     }
 }
 
@@ -321,7 +374,7 @@ static void check_right_semi_anti_filters(bool lazy, uint64_t second_mask) {
                 EXPECT_EQ(output.applied_runtime_filters().bits, 3 & second_mask);
                 OperatorHelper::check_exchange_filter(output, 1, {29}, 2, second_mask == 0 ? 0 : 2);
             },
-            {3, second_mask});
+            {{29, 3}, {29, second_mask}});
 }
 
 TEST(NestedLoopJoinProbeTest, RightSemiAntiKeepOnlyCommonBuildFilters) {

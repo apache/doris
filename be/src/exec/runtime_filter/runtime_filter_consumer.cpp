@@ -119,8 +119,11 @@ std::shared_ptr<RuntimeFilterTimer> RuntimeFilterConsumer::create_filter_timer(
     }
     auto timer = std::make_shared<RuntimeFilterTimer>(_registration_time, _rf_wait_time_ms,
                                                       dependencies);
-    // A publisher can reach the consumer between registering it and creating its wait timer.
-    if (_rf_state == State::READY || (max_wait_time_ms && _rf_wait_time_ms <= 0)) {
+    if (max_wait_time_ms && _rf_wait_time_ms <= 0) {
+        // Only a sibling waits. Mark this Exchange filter as bypassed for acquire_expr().
+        dependencies->set_always_ready();
+    } else if (_rf_state == State::READY) {
+        // A publisher can reach the consumer between registration and timer creation.
         timer->call_ready();
     }
     _filter_timer.push_back(timer);
