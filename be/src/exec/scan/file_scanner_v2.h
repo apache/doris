@@ -156,6 +156,7 @@ public:
     Status _open_impl(RuntimeState* state) override;
     Status close(RuntimeState* state) override;
     void try_stop() override;
+    bool can_skip_open() const override;
     std::string get_name() override { return FileScannerV2::NAME; }
     std::string get_current_scan_range_name() override { return _current_range_path; }
     void update_realtime_counters() override;
