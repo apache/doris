@@ -1799,11 +1799,12 @@ public class MTMVTask extends AbstractTask {
                 if (usableIvmStream(mvDb, baseTable) != null) {
                     continue;
                 }
+                List<String> baseQualifiers = baseTable.getFullQualifiers();
                 if (!Env.getCurrentEnv().getAccessManager().checkTblPriv(ctx,
-                        baseTableInfo.getCtlName(), baseTableInfo.getDbName(), baseTableInfo.getTableName(),
+                        baseQualifiers.get(0), baseQualifiers.get(1), baseQualifiers.get(2),
                         PrivPredicate.SELECT)) {
                     ErrorReport.reportAnalysisException(ErrorCode.ERR_TABLE_ACCESS_DENIED_ERROR,
-                            PrivPredicate.SELECT.getPrivs().toString(), baseTableInfo.getTableName());
+                            PrivPredicate.SELECT.getPrivs().toString(), baseQualifiers.get(2));
                 }
                 CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, baseTable);
             }

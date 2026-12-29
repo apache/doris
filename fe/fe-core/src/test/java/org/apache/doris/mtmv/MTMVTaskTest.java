@@ -17,6 +17,7 @@
 
 package org.apache.doris.mtmv;
 
+import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
@@ -2717,6 +2718,7 @@ public class MTMVTaskTest {
     @Test
     public void testReconcileIvmStreamsSkipsExcludedNonOlapTable() throws Exception {
         Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mvDb.getFullName()).thenReturn("test_db");
         Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
         Mockito.when(mtmv.getId()).thenReturn(100L);
         Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
@@ -2724,7 +2726,7 @@ public class MTMVTaskTest {
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo excludedExtInfo = new BaseTableInfo(new TableNameInfo("ext_ctl", "ext_db", "dim_ext"));
         BaseTableInfo olapInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "fact_olap"));
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Sets.newLinkedHashSet(
                 ImmutableList.of(excludedExtInfo, olapInfo)));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("ext_ctl", "ext_db", "dim_ext")));
@@ -2739,6 +2741,7 @@ public class MTMVTaskTest {
         MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
         MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
         ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
 
         mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
                 .thenCallRealMethod();
@@ -2758,6 +2761,7 @@ public class MTMVTaskTest {
     @Test
     public void testReconcileIvmStreamsUsesLiveQualifiersWhenCaseChanges() throws Exception {
         Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mvDb.getFullName()).thenReturn("test_db");
         Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
         Mockito.when(mtmv.getId()).thenReturn(100L);
         Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
@@ -2767,7 +2771,7 @@ public class MTMVTaskTest {
         // Reconciliation must resolve the live table first and provision its stream.
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo recordedLower = new BaseTableInfo(new TableNameInfo("internal", "test_db", "src"));
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Collections.singleton(recordedLower));
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Collections.singleton(recordedLower));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("internal", "test_db", "src")));
 
@@ -2778,6 +2782,7 @@ public class MTMVTaskTest {
         MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
         MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
         ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
 
         mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
                 .thenCallRealMethod();
@@ -2796,6 +2801,7 @@ public class MTMVTaskTest {
     @Test
     public void testReconcileIvmStreamsSkipsRenamedExcludedNonOlapTable() throws Exception {
         Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mvDb.getFullName()).thenReturn("test_db");
         Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
         Mockito.when(mtmv.getId()).thenReturn(100L);
         Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
@@ -2803,7 +2809,7 @@ public class MTMVTaskTest {
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo renamedInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "old_name"));
         BaseTableInfo olapInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "fact_olap"));
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Sets.newLinkedHashSet(
                 ImmutableList.of(renamedInfo, olapInfo)));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("internal", "test_db", "new_excluded_view")));
@@ -2819,6 +2825,7 @@ public class MTMVTaskTest {
         MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
         MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
         ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
 
         mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
                 .thenCallRealMethod();
@@ -2838,6 +2845,7 @@ public class MTMVTaskTest {
     @Test
     public void testReconcileIvmStreamsHandlesLegacyIdOnlyBaseTableInfo() throws Exception {
         Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mvDb.getFullName()).thenReturn("test_db");
         Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
         Mockito.when(mtmv.getId()).thenReturn(100L);
         Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
@@ -2845,7 +2853,7 @@ public class MTMVTaskTest {
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo legacyExcludedInfo = Mockito.mock(BaseTableInfo.class);
         BaseTableInfo legacyOlapInfo = Mockito.mock(BaseTableInfo.class);
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Sets.newLinkedHashSet(
                 ImmutableList.of(legacyExcludedInfo, legacyOlapInfo)));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
                 new TableNameInfo("ext_ctl", "ext_db", "legacy_excluded_ext")));
@@ -2861,6 +2869,7 @@ public class MTMVTaskTest {
         MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
         MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
         ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
 
         mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
                 .thenCallRealMethod();
@@ -2881,12 +2890,13 @@ public class MTMVTaskTest {
     @Test
     public void testReconcileIvmStreamsRejectsUnexcludedNonOlapTableWithJobException() {
         Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mvDb.getFullName()).thenReturn("test_db");
         Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
         Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
 
         MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
         BaseTableInfo viewInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "replaced_with_view"));
-        Mockito.when(testRelation.getBaseTables()).thenReturn(Collections.singleton(viewInfo));
+        Mockito.when(testRelation.getBaseTablesOneLevelAndFromView()).thenReturn(Collections.singleton(viewInfo));
         Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
 
         View view = Mockito.mock(View.class);
@@ -2898,6 +2908,7 @@ public class MTMVTaskTest {
         MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
         MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
         ConnectContext ctx = new ConnectContext();
+        ctx.setCurrentUserIdentity(UserIdentity.ADMIN);
 
         mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
                 .thenCallRealMethod();
