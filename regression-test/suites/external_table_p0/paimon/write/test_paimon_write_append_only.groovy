@@ -196,7 +196,9 @@ suite("test_paimon_write_append_only", "p0,external,paimon") {
                 }
                 assertEquals(intSnapshots, sql("SELECT COUNT(*) FROM t_append_int_default\$snapshots"))
             }
-            assertEquals([[1, 42]], sql("SELECT id, score FROM t_append_int_default ORDER BY id"))
+            order_qt_ao_int_default_after_explicit_null """
+                SELECT id, score FROM t_append_int_default ORDER BY id
+            """
         } finally {
             sql "SET enable_paimon_rust_writer=${originalWriter}"
         }
