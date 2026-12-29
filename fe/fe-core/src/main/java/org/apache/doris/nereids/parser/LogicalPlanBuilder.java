@@ -793,6 +793,7 @@ import org.apache.doris.nereids.trees.plans.commands.ResumeMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.RevokeResourcePrivilegeCommand;
 import org.apache.doris.nereids.trees.plans.commands.RevokeRoleCommand;
 import org.apache.doris.nereids.trees.plans.commands.RevokeTablePrivilegeCommand;
+import org.apache.doris.nereids.trees.plans.commands.SelectIntoUserVariableCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetDefaultStorageVaultCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetTransactionCommand;
@@ -1250,6 +1251,14 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 () -> withCte(buildQuery(ctx.queryTerm(), ctx.organization), ctx.cteContext));
         if (ctx.outFileClause() != null) {
             plan = withOutFile(plan, ctx.outFileClause());
+        } else if (ctx.intoVariablesClause() != null) {
+            if (ctx.explainContext != null) {
+                throw new ParseException("EXPLAIN is not supported for SELECT ... INTO @variable", ctx);
+            }
+            List<String> varNames = ctx.intoVariablesClause().vars.stream()
+                    .map(varCtx -> stripQuotes(varCtx.getText()))
+                    .collect(ImmutableList.toImmutableList());
+            return new SelectIntoUserVariableCommand(new UnboundResultSink<>(plan), varNames);
         } else {
             plan = new UnboundResultSink<>(plan);
         }

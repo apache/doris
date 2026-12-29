@@ -199,7 +199,7 @@ hboWord
 
 queryOrDmlStatement
     : explainContext=explain? cteContext=cte?
-        (queryTerm organization=queryOrganization? outFileClause?
+        (queryTerm organization=queryOrganization? (outFileClause | intoVariablesClause)?
         | dmlStatementBody[$explainContext.ctx, $cteContext.ctx])    #explainableStatement
     | nonExplainableDmlStatement        #dmlStatementAlias
     | describeStatement                 #describeStatementAlias
@@ -1549,6 +1549,10 @@ outFileClause
     : INTO OUTFILE filePath=constant
         (FORMAT AS format=identifier)?
         (propertyClause)?
+    ;
+
+intoVariablesClause
+    : INTO ATSIGN vars+=identifierOrText (COMMA ATSIGN vars+=identifierOrText)*
     ;
 
 query

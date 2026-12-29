@@ -168,6 +168,7 @@ import org.apache.doris.nereids.trees.plans.commands.ResumeMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.RevokeResourcePrivilegeCommand;
 import org.apache.doris.nereids.trees.plans.commands.RevokeRoleCommand;
 import org.apache.doris.nereids.trees.plans.commands.RevokeTablePrivilegeCommand;
+import org.apache.doris.nereids.trees.plans.commands.SelectIntoUserVariableCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetDefaultStorageVaultCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetOptionsCommand;
 import org.apache.doris.nereids.trees.plans.commands.SetTransactionCommand;
@@ -621,6 +622,11 @@ public interface CommandVisitor<R, C> {
 
     default R visitSetOptionsCommand(SetOptionsCommand setOptionsCommand, C context) {
         return visitCommand(setOptionsCommand, context);
+    }
+
+    default R visitSelectIntoUserVariableCommand(
+            SelectIntoUserVariableCommand selectIntoUserVariableCommand, C context) {
+        return visitCommand(selectIntoUserVariableCommand, context);
     }
 
     default R visitShowColumnStatsCommand(ShowColumnStatsCommand showColumnStatsCommand, C context) {
