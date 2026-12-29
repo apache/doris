@@ -16,6 +16,12 @@
 // under the License.
 
 import org.apache.doris.regression.suite.ClusterOptions
+import org.apache.doris.regression.util.Http
+import org.apache.http.client.methods.RequestBuilder
+import org.apache.http.entity.ContentType
+import org.apache.http.entity.StringEntity
+import org.apache.http.impl.client.HttpClients
+import org.apache.http.util.EntityUtils
 import groovy.json.JsonSlurper
 
 suite("test_http_api_auth", "docker") {
@@ -129,7 +135,7 @@ suite("test_http_api_auth", "docker") {
             }
         }
 
-        // ========== Test Scenario 3: Admin APIs ==========
+        // ========== Test Scenario 3: Connector APIs ==========
 
         // FE Backends API - no auth returns 401 in JSON body
         httpTest {
@@ -142,9 +148,7 @@ suite("test_http_api_auth", "docker") {
             }
         }
 
-        // FE Backends API - normal user returns 401 (Access denied, need Admin_priv)
-        // Note: The current implementation returns 401 for both authentication failure
-        // and authorization failure (insufficient privileges)
+        // Connectors can discover backends with a regular account.
         httpTest {
             endpoint feHost
             uri "/api/backends"
@@ -152,7 +156,7 @@ suite("test_http_api_auth", "docker") {
             basicAuthorization "test_user", "test_password"
             check { code, body ->
                 assertEquals(200, code)
-                checkJsonCode(body, 401)  // Returns 401 with "Access denied; you need Admin_priv"
+                checkJsonCode(body, 0)
             }
         }
 
@@ -168,9 +172,41 @@ suite("test_http_api_auth", "docker") {
             }
         }
 
-        // ========== Test Scenario 4: Wrong Credentials on Admin APIs ==========
+        sql "DROP TABLE IF EXISTS http_auth_schema"
+        sql """
+            CREATE TABLE http_auth_schema (id INT, v INT)
+            DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
+            PROPERTIES ("replication_num" = "1", "light_schema_change" = "true")
+        """
 
-        // Test wrong password returns 401 on admin API
+        // The connector sends a GET with a JSON body, which httpTest's GET does not support.
+        def db = context.dbName
+        def payload = '{"isDropColumn":false,"columnName":"added_col"}'
+        def request = RequestBuilder.get("http://${feHost}/api/enable_light_schema_change/${db}/http_auth_schema")
+                .setHeader("Authorization", Http.basicAuthorization("test_user", "test_password"))
+                .setEntity(new StringEntity(payload, ContentType.APPLICATION_JSON))
+                .build()
+        HttpClients.createDefault().withCloseable { client ->
+            client.execute(request).withCloseable { response ->
+                assertEquals(200, response.statusLine.statusCode)
+                checkJsonCode(EntityUtils.toString(response.entity), 0)
+            }
+        }
+
+        // The SQL still requires ALTER on the target table.
+        def addColumn = {
+            Http.POST("http://${feHost}/api/query/default_cluster/${db}",
+                    [stmt: "ALTER TABLE http_auth_schema ADD COLUMN added_col INT"], true, "test_user", "test_password")
+        }
+        def denied = addColumn()
+        assertEquals(1, denied.code)
+        assertTrue(denied.data.toLowerCase().contains("denied"))
+        sql """GRANT ALTER_PRIV ON ${db}.http_auth_schema TO 'test_user'@'%'"""
+        assertEquals(0, addColumn().code)
+
+        // ========== Test Scenario 4: Wrong Credentials ==========
+
+        // Wrong password
         httpTest {
             endpoint feHost
             uri "/api/backends"
@@ -182,7 +218,7 @@ suite("test_http_api_auth", "docker") {
             }
         }
 
-        // Test non-existent user returns 401 on admin API
+        // Non-existent user
         httpTest {
             endpoint feHost
             uri "/api/backends"
