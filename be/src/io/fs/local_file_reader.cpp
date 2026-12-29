@@ -232,7 +232,8 @@ bool LocalFileReader::try_read_cached(size_t offset, Slice result) {
         return false;
     }
 
-    // Never wait on uncached data or retry a short read. The caller owns the fallback.
+    // Ask the kernel not to wait for uncached data; some filesystems can still
+    // initiate readahead. Never retry a short read here: the caller owns the fallback.
     auto read_nowait = [&]() -> ssize_t {
 #if defined(__linux__) && defined(RWF_NOWAIT)
         const auto preadv2_fn = get_preadv2();

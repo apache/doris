@@ -346,9 +346,18 @@ bool FSFileCacheStorage::try_read_cached(const FileCacheKey& key, size_t value_o
     if (!LocalFileReader::supports_read_cached()) {
         return false;
     }
-    FileReaderSPtr file_reader;
-    return get_or_open_file_reader(key, &file_reader, &all_paths_missing).ok() &&
-           file_reader->try_read_cached(value_offset, buffer);
+    auto* fd_cache = FDCache::instance();
+    auto file_reader = fd_cache->get_file_reader({key.hash, key.offset});
+    if (!file_reader) {
+        // Avoid speculative metadata I/O when the descriptor cache is disabled or
+        // already full. Ordinary local reads retain their existing opening policy.
+        const auto limit = config::file_cache_max_file_reader_cache_size;
+        if (limit <= 0 || fd_cache->file_reader_cache_size() >= static_cast<size_t>(limit) ||
+            !get_or_open_file_reader(key, &file_reader, &all_paths_missing).ok()) {
+            return false;
+        }
+    }
+    return file_reader->try_read_cached(value_offset, buffer);
 }
 
 Status FSFileCacheStorage::read_to_iobuf(const FileCacheKey& key, size_t value_offset,

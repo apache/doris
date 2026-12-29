@@ -1498,6 +1498,9 @@ Status CachedRemoteFileReader::_try_read_with_io_adaptor(
         fully_covered_by_inflight_buffers(_cache, _cache_hash, offset, bytes_req)) {
         return Status::OK();
     }
+    // Recovery can reconcile a DOWNLOADED block after the coverage lookup. Only
+    // use the speculative resident path when recovery had already completed.
+    const bool cache_recovered = _cache->get_async_open_success();
     FileBlocks blocks;
     bool fully_covered = false;
     CacheContext context(io_ctx);
@@ -1527,7 +1530,7 @@ Status CachedRemoteFileReader::_try_read_with_io_adaptor(
     if (decision.read_remote()) {
         // A complete resident read can avoid an ordinary remote bypass, but it must not
         // consume a scheduled remote probe or bias the normal local latency samples.
-        if (!decision.is_probe() &&
+        if (cache_recovered && !decision.is_probe() &&
             read_adaptor_cached_blocks(_cache, _cache_hash, blocks, offset,
                                        Slice(result.data, bytes_req), stats, true)) {
             _cache->record_query_cache_hit(blocks);
