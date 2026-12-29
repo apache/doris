@@ -23,6 +23,7 @@
 
 #include "core/column/column.h"
 #include "core/column/column_complex.h"
+#include "core/column/column_nullable.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_nullable.h"
@@ -35,6 +36,7 @@
 #include "exprs/aggregate/aggregate_function.h"
 #include "exprs/aggregate/aggregate_function_simple_factory.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 
@@ -249,42 +251,75 @@ TEST(AggBitmapTest, bitmap_union_count_test) {
     agg_function->destroy(place);
 }
 
-TEST(AggBitmapTest, BitmapUnionCountAccountsBatchState) {
-    auto type = std::make_shared<DataTypeBitMap>();
-    auto input = type->create_column();
+static void check_bitmap_union_count_batch(AggregateFunctionSimpleFactory& factory, bool nullable,
+                                           bool empty, bool grouped) {
     constexpr int count = 4096;
     std::vector<int> rows(count);
     for (int i = 0; i < count; ++i) {
         rows[i] = i;
-        // Singletons have no external allocation. Each contributes a different
-        // low-word container to the same 32-bit result bitmap.
-        assert_cast<ColumnBitmap&>(*input).insert_value(BitmapValue(uint64_t(i) << 16));
     }
-
-    AggregateFunctionSimpleFactory factory;
-    register_aggregate_function_bitmap(factory);
+    DataTypePtr type = std::make_shared<DataTypeBitMap>();
+    if (nullable) {
+        type = make_nullable(type);
+    }
     auto function = factory.get("bitmap_union_count", {type}, nullptr, false, -1);
     function->set_version(3);
-    auto state = std::make_unique<char[]>(function->size_of_data());
-    Arena arena;
+    auto input = type->create_column();
+    for (int i = 0; i < count; ++i) {
+        // Singletons populate distinct containers. EMPTY isolates the pointer buffer.
+        auto value = empty ? BitmapValue() : BitmapValue(uint64_t(i) << 16);
+        input->insert(Field::create_field<TYPE_BITMAP>(value));
+        if (nullable && i % 2 == 1) {
+            // Leave a real value under NULL so consuming it changes the result.
+            assert_cast<ColumnNullable&>(*input).get_null_map_data()[i] = 1;
+        }
+    }
+    const auto values = nullable ? count / 2 : count;
     const IColumn* columns[] = {input.get()};
-    ColumnInt64 result;
+    Arena arena;
+    auto state = std::make_unique<char[]>(function->size_of_data());
     auto tracker =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-aggregate");
+    function->create(state.get());
     {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
-        function->create(state.get());
-        function->add_many(state.get(), columns, rows, arena);
+        MemTracker batch("bitmap-batch");
+        SCOPED_CONSUME_MEM_TRACKER(&batch);
+        if (grouped) {
+            function->add_many(state.get(), columns, rows, arena);
+        } else {
+            function->add_batch_single_place(count, state.get(), columns, arena);
+        }
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-        EXPECT_GT(tracker->consumption(), count * 2);
-        // Feed the same rows through the ungrouped fast path. Only the
-        // distinct values should survive the union.
-        function->add_batch_single_place(count, state.get(), columns, arena);
+        if (empty) {
+            EXPECT_GE(batch.peak_consumption(),
+                      values * static_cast<int64_t>(sizeof(const BitmapValue*)));
+            EXPECT_EQ(batch.consumption(), 0);
+            EXPECT_EQ(tracker->consumption(), 0);
+        } else {
+            EXPECT_GT(tracker->consumption(), values * 2);
+        }
     }
+    ColumnInt64 result;
     function->insert_result_into(state.get(), result);
-    EXPECT_EQ(result.get_element(0), count);
+    EXPECT_EQ(result.get_element(0), empty ? 0 : values);
     function->destroy(state.get());
     EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(AggBitmapTest, BitmapUnionCountAccountsBatchState) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_bitmap(factory);
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        for (bool empty : {false, true}) {
+            SCOPED_TRACE(empty);
+            for (bool grouped : {false, true}) {
+                SCOPED_TRACE(grouped);
+                check_bitmap_union_count_batch(factory, nullable, empty, grouped);
+            }
+        }
+    }
 }
 
 template <PrimitiveType T>

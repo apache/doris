@@ -127,7 +127,9 @@ public:
     void set_enable_check_limit(bool enable_check_limit) {
         _enable_check_limit = enable_check_limit;
     }
-    Status check_limit(int64_t bytes = 0);
+    // pending_bytes is the signed change still buffered by the calling thread for this
+    // limiter, excluding reservations. Keep it separate from the requested allocation.
+    Status check_limit(int64_t bytes = 0, int64_t pending_bytes = 0);
     // Log the memory usage when memory limit is exceeded.
     std::string tracker_limit_exceeded_str();
 
@@ -294,7 +296,7 @@ inline void MemTrackerLimiter::cache_consume(int64_t bytes) {
     consume(consume_bytes);
 }
 
-inline Status MemTrackerLimiter::check_limit(int64_t bytes) {
+inline Status MemTrackerLimiter::check_limit(int64_t bytes, int64_t pending_bytes) {
     if (bytes <= 0 || !_enable_check_limit || _limit <= 0) {
         return Status::OK();
     }
@@ -304,7 +306,8 @@ inline Status MemTrackerLimiter::check_limit(int64_t bytes) {
     // and its reserve is set to true. So that it will not reach this logic.
     // Only query and load job has exec_mem_limit and the _limit > 0, other memtracker limiter's _limit is -1 so
     // it will not take effect.
-    if (consumption() + bytes > _limit) {
+    // A previous allocation or free may still be below the thread's flush threshold.
+    if (consumption() + pending_bytes + bytes > _limit) {
         return Status::MemoryLimitExceeded(fmt::format("failed alloc size {}, {}",
                                                        PrettyPrinter::print_bytes(bytes),
                                                        tracker_limit_exceeded_str()));

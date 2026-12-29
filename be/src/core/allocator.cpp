@@ -33,6 +33,7 @@
 #include "cpp/sync_point.h"
 #include "runtime/memory/global_memory_arbitrator.h"
 #include "runtime/memory/jemalloc_control.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/memory/memory_reclamation.h"
 #include "runtime/memory/thread_mem_tracker_mgr.h"
 #include "runtime/process_profile.h"
@@ -387,6 +388,19 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         MemoryAllocator::free(buf);
     }
     release_memory(size);
+}
+
+template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
+          bool check_and_tracking_memory>
+void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
+               check_and_tracking_memory>::free_with_owner(void* buf, size_t size,
+                                                           MemTrackerLimiter& owner) const noexcept
+    requires(!use_mmap && check_and_tracking_memory)
+{
+    // Both the address record and the charge belong to the allocating tracker.
+    owner.remove_address_sanitizers(buf, size);
+    MemoryAllocator::free(buf);
+    owner.release(size);
 }
 
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,

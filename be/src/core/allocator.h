@@ -234,6 +234,11 @@ public:
     // Free memory range.
     void free(void* buf, size_t size) const;
 
+    // For tracked heap storage whose last reference is released outside its owner.
+    // Attaching that tracker can allocate a thread context or grow the snapshot stack.
+    void free_with_owner(void* buf, size_t size, MemTrackerLimiter& owner) const noexcept
+        requires(!use_mmap && check_and_tracking_memory);
+
     void release_unused() { MemoryAllocator::release_unused(); }
 
     bool sys_memory_exceed(size_t size, std::string* err_msg) const;

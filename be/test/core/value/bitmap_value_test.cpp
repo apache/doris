@@ -110,11 +110,75 @@ TEST(BitmapMemoryTest, PromotionSharingAndLastRelease) {
     }
     std::jthread worker([last = std::move(moved), other]() mutable {
         SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(other);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        // Switching to the owner would flush this unrelated thread's pending charge.
+        memory.consume(123);
         last.reset();
+        EXPECT_EQ(memory.untracked_mem(), 123);
+        memory.consume(-123);
     });
     worker.join();
     EXPECT_EQ(owner->consumption(), 0);
     EXPECT_EQ(other->consumption(), 0);
+}
+
+DORIS_TEST_CONFIG(BitmapMemoryTest, ReleaseWithoutThreadContext) {
+    config::crash_in_memory_tracker_inaccurate = true;
+}
+
+TEST(BitmapMemoryTest, ReleaseWithoutThreadContext) {
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-owner");
+    BitmapValue value;
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+        for (uint64_t i = 0; i < 64; ++i) {
+            value.add(i << 32);
+        }
+    }
+    ASSERT_GT(owner->consumption(), 0);
+    EXPECT_FALSE(owner->_address_sanitizers.empty());
+    std::jthread worker([last = std::move(value)]() mutable {
+        EXPECT_FALSE(pthread_context_ptr_init);
+        last.reset();
+        EXPECT_FALSE(pthread_context_ptr_init);
+    });
+    worker.join();
+    EXPECT_EQ(owner->consumption(), 0);
+    EXPECT_TRUE(owner->_address_sanitizers.empty());
+    EXPECT_TRUE(owner->_error_address_sanitizers.empty());
+}
+
+TEST(BitmapMemoryTest, XorLimitIncludesPendingBytes) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-xor");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    detail::Roaring64Map rhs;
+    detail::Roaring64Map lhs;
+    // Each outer key owns one dense 8 KiB bitset. XOR visits the keys in order.
+    for (uint64_t i = 0; i < 5000; ++i) {
+        lhs.add(2 * i);
+        rhs.add(2 * i);
+        rhs.add((uint64_t {1} << 32) + 2 * i);
+    }
+    memory.flush_untracked_mem();
+    tracker->set_enable_check_limit(true);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore([&] { --enable_thread_catch_bad_alloc; });
+
+    // The first key frees enough room to copy the second, without flushing the thread.
+    tracker->set_limit(tracker->consumption() + 4096);
+    EXPECT_NO_THROW(lhs ^= rhs);
+    EXPECT_EQ(lhs.cardinality(), 5000);
+    lhs.clear();
+    memory.flush_untracked_mem();
+
+    // Both keys now grow the result. Either fits alone, but the pair exceeds the limit.
+    tracker->set_limit(tracker->consumption() + 12 * 1024);
+    EXPECT_THROW(lhs ^= rhs, Exception);
+    lhs.clear();
+    rhs.clear();
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
 }
 
 TEST(BitmapMemoryTest, MapNodesAndUnrelatedRoaring) {
@@ -249,6 +313,14 @@ TEST(BitmapMemoryTest, LimitOnInnerGrowthUnwindsCleanly) {
         // query limit only after CRoaring has returned to the caller.
         uint64_t next = 1ULL << 16;
         EXPECT_THROW(value.add_many(&next, 1), Exception);
+
+        // A pending release on a different tracker cannot fund the owner's next container.
+        auto other = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "other");
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(other);
+        memory.consume(-4096);
+        next = 2ULL << 16;
+        EXPECT_THROW(value.add_many(&next, 1), Exception);
+        memory.consume(4096);
     }
     value.reset();
     memory.flush_untracked_mem();

@@ -133,8 +133,9 @@ void free_bitmap_bytes(void* p, size_t bytes, const std::shared_ptr<MemTrackerLi
         Allocator<false>().free(p, bytes);
         return;
     }
-    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
-    Allocator<false>().free(p, bytes);
+    // A cache eviction can drop the last reference on an unrelated thread.
+    // Do not allocate a tracker snapshot from a noexcept deallocator.
+    Allocator<false>().free_with_owner(p, bytes, *owner);
 }
 
 void RoaringMemory::consume(int64_t bytes) {
@@ -162,7 +163,15 @@ void RoaringMemory::Scope::settle() {
     if (_peak > 0 && enable_thread_catch_bad_alloc) {
         auto* mgr = current_mgr();
         if (mgr == nullptr || mgr->skip_memory_check == 0) {
-            auto status = _memory._owner->check_limit(_peak);
+            // XOR can free one key before copying the next. Include the pending
+            // change only for this owner. During a reservation it tracks usage
+            // of bytes the limiter has already charged.
+            int64_t pending = 0;
+            if (mgr && mgr->limiter_mem_tracker() == _memory._owner.get() &&
+                mgr->reserved_mem() == 0) {
+                pending = mgr->untracked_mem();
+            }
+            auto status = _memory._owner->check_limit(_peak, pending);
             if (!status.ok()) {
                 throw Exception(ErrorCode::MEM_ALLOC_FAILED, status.to_string());
             }
