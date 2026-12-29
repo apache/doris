@@ -40,6 +40,7 @@
 #include <algorithm>
 #include <array>
 #include <iterator>
+#include <map>
 #include <set>
 #include <sstream>
 #include <stack>
@@ -481,6 +482,42 @@ Status collect_hidden_docs(const RowsetSharedPtr& rowset, int32_t seg_id,
     return Status::OK();
 }
 
+// The ids of the inverted indexes in the order they were declared. The VARIANT paths of a schema can
+// have copies of their parent's indexes, which count once.
+std::vector<int64_t> inverted_index_ids(const TabletSchema& schema) {
+    std::vector<int64_t> ids;
+    for (const auto* index : schema.inverted_indexes()) {
+        if (std::ranges::find(ids, index->index_id()) == ids.end()) {
+            ids.push_back(index->index_id());
+        }
+    }
+    return ids;
+}
+
+// The columns a scan reads with the inverted indexes an old rowset was written with.
+TabletSchemaSPtr schema_with_indexes_of(const TabletSchema& tablet_schema,
+                                        const TabletSchema& rowset_schema) {
+    auto schema = std::make_shared<TabletSchema>();
+    schema->shawdow_copy_without_columns(tablet_schema);
+    for (const auto& column : tablet_schema.columns()) {
+        schema->append_column(*column);
+    }
+    schema->clear_index();
+    // Holds the VARIANT paths' own copies of the tablet's indexes.
+    schema->set_path_set_info({});
+    for (const auto* index : rowset_schema.inverted_indexes()) {
+        schema->append_index(TabletIndex(*index));
+    }
+    return schema;
+}
+
+// What to collect from the rowsets that have the same inverted indexes.
+struct RowsetCollectInfos {
+    // Owns the indexes `infos` refers to; null for the indexes of the tablet schema.
+    TabletSchemaSPtr schema;
+    CollectInfoMap infos;
+};
+
 } // namespace
 
 Status CollectionStatistics::collect(RuntimeState* state,
@@ -488,17 +525,34 @@ Status CollectionStatistics::collect(RuntimeState* state,
                                      const TabletSchemaSPtr& tablet_schema,
                                      const VExprContextSPtrs& common_expr_ctxs_push_down,
                                      io::IOContext* io_ctx, const MowHiddenRows* hidden_rows) {
-    std::unordered_map<std::wstring, CollectInfo> collect_infos;
+    // The segments of a rowset read the indexes the rowset was written with. A rowset older than an
+    // index change can read another index than new rowsets do: with a "parser" = "none" index and
+    // an english one added later, old segments look MATCH 'apple' up in the first and new segments
+    // in the second. So what to collect is worked out per set of indexes.
+    std::map<std::vector<int64_t>, RowsetCollectInfos> infos_by_indexes;
+    auto& tablet_infos = infos_by_indexes[inverted_index_ids(*tablet_schema)].infos;
     RETURN_IF_ERROR(
-            extract_collect_info(state, common_expr_ctxs_push_down, tablet_schema, &collect_infos));
-    if (collect_infos.empty()) {
+            extract_collect_info(state, common_expr_ctxs_push_down, tablet_schema, &tablet_infos));
+    if (tablet_infos.empty()) {
         LOG(WARNING) << "Index statistics collection: no collect info extracted.";
-        return Status::OK();
     }
 
     for (const auto& rs_split : rs_splits) {
         const auto& rs_reader = rs_split.rs_reader;
         auto rowset = rs_reader->rowset();
+        const auto& rowset_schema = rowset->tablet_schema();
+        auto [rowset_infos, is_new] =
+                infos_by_indexes.try_emplace(inverted_index_ids(*rowset_schema));
+        if (is_new) {
+            rowset_infos->second.schema = schema_with_indexes_of(*tablet_schema, *rowset_schema);
+            RETURN_IF_ERROR(extract_collect_info(state, common_expr_ctxs_push_down, tablet_schema,
+                                                 &rowset_infos->second.infos,
+                                                 rowset_infos->second.schema));
+        }
+        const auto& collect_infos = rowset_infos->second.infos;
+        if (collect_infos.empty()) {
+            continue;
+        }
         auto num_segments = rowset->num_segments();
         for (int32_t seg_id = 0; seg_id < num_segments; ++seg_id) {
             auto status = process_segment(rowset, seg_id, tablet_schema.get(), collect_infos,
@@ -558,11 +612,13 @@ Status CollectionStatistics::collect(RuntimeState* state,
 
 Status CollectionStatistics::extract_collect_info(
         RuntimeState* state, const VExprContextSPtrs& common_expr_ctxs_push_down,
-        const TabletSchemaSPtr& tablet_schema, CollectInfoMap* collect_infos) {
+        const TabletSchemaSPtr& tablet_schema, CollectInfoMap* collect_infos,
+        const TabletSchemaSPtr& rowset_schema) {
     DCHECK(collect_infos != nullptr);
 
     std::unordered_map<TExprNodeType::type, PredicateCollectorPtr> collectors;
-    collectors[TExprNodeType::MATCH_PRED] = std::make_unique<MatchPredicateCollector>();
+    collectors[TExprNodeType::MATCH_PRED] =
+            std::make_unique<MatchPredicateCollector>(rowset_schema != nullptr);
     collectors[TExprNodeType::SEARCH_EXPR] = std::make_unique<SearchPredicateCollector>();
 
     for (const auto& root_expr_ctx : common_expr_ctxs_push_down) {
@@ -584,8 +640,11 @@ Status CollectionStatistics::extract_collect_info(
 
             auto collector_it = collectors.find(expr->node_type());
             if (collector_it != collectors.end()) {
-                RETURN_IF_ERROR(
-                        collector_it->second->collect(state, tablet_schema, expr, collect_infos));
+                const bool reads_rowset_indexes =
+                        rowset_schema != nullptr && expr->node_type() == TExprNodeType::MATCH_PRED;
+                RETURN_IF_ERROR(collector_it->second->collect(
+                        state, reads_rowset_indexes ? rowset_schema : tablet_schema, expr,
+                        collect_infos));
             }
 
             const auto& children = expr->children();
@@ -625,7 +684,8 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset, int3
 
     int32_t total_seg_num_docs = 0;
 
-    for (const auto& [ws_field_name, collect_info] : collect_infos) {
+    for (const auto& [statistics_field, collect_info] : collect_infos) {
+        const std::wstring& ws_field_name = collect_info.lucene_field;
         lucene::search::IndexSearcher* index_searcher = nullptr;
         lucene::index::IndexReader* index_reader = nullptr;
 
@@ -734,7 +794,7 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset, int3
         }
         total_seg_num_docs =
                 std::max(total_seg_num_docs, cast_set<int32_t>(scoring_stats.doc_count));
-        _total_num_tokens[ws_field_name] += scoring_stats.token_count;
+        _total_num_tokens[statistics_field] += scoring_stats.token_count;
 
         for (const auto& term_info : collect_info.term_infos) {
             auto iter = TermIterator::create(io_ctx, false, index_reader, ws_field_name,
@@ -744,7 +804,7 @@ Status CollectionStatistics::process_segment(const RowsetSharedPtr& rowset, int3
                 RETURN_IF_ERROR(collection_statistics_detail::exclude_hidden_term_docs(
                         *iter, hidden_docs, &doc_frequency));
             }
-            _term_doc_freqs[ws_field_name][iter->term()] += doc_frequency;
+            _term_doc_freqs[statistics_field][iter->term()] += doc_frequency;
         }
     }
 

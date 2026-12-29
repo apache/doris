@@ -31,7 +31,6 @@ void DisjunctionQuery::add(const InvertedIndexQueryInfo& query_info) {
 
     bool is_similarity = _context->collection_similarity && query_info.is_similarity_score;
 
-    _field_name = query_info.field_name;
     _iterators.resize(query_info.term_infos.size());
     for (size_t i = 0; i < query_info.term_infos.size(); i++) {
         const auto& term_info = query_info.term_infos[i];
@@ -69,7 +68,7 @@ void DisjunctionQuery::add(const InvertedIndexQueryInfo& query_info) {
                                 "Scoring is not supported for this query.");
             }
             auto similarity = std::make_unique<BM25Similarity>();
-            similarity->for_one_term(_context, _field_name, iters[0]->term());
+            similarity->for_one_term(_context, query_info.statistics_field, iters[0]->term());
             _similarities.emplace_back(std::move(similarity));
         }
     }

@@ -80,8 +80,6 @@ TEST_F(DisjunctionQueryTest, AddMethodTest) {
 
     EXPECT_EQ(query->_iterators.size(), 2);
 
-    EXPECT_EQ(query->_field_name, L"test_field");
-
     InvertedIndexQueryInfo empty_query_info;
     empty_query_info.field_name = L"test_field";
 

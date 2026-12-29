@@ -25,6 +25,12 @@
 -- !variant_phrase --
 2	1.756636
 
+-- !plain_phrase_slop --
+1	0.813959
+
+-- !variant_phrase_slop --
+1	0.813959
+
 -- !plain_phrase_prefix --
 2	0
 

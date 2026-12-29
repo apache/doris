@@ -52,6 +52,8 @@ struct TermInfoComparer {
 };
 
 struct CollectInfo {
+    // The field as indexed; the key of a CollectInfoMap may also name an analyzer.
+    std::wstring lucene_field;
     std::set<segment_v2::TermInfo, TermInfoComparer> term_infos;
     std::shared_ptr<const TabletIndex> owned_index_meta;
     const TabletIndex* index_meta = nullptr;
@@ -72,8 +74,16 @@ protected:
 
 class MatchPredicateCollector : public PredicateCollector {
 public:
+    MatchPredicateCollector() = default;
+    // With `index_optional`, a MATCH that finds no index to read collects nothing instead of
+    // failing: the segments of an old rowset evaluate it row by row and score nothing.
+    explicit MatchPredicateCollector(bool index_optional) : _index_optional(index_optional) {}
+
     Status collect(RuntimeState* state, const TabletSchemaSPtr& tablet_schema,
                    const VExprSPtr& expr, CollectInfoMap* collect_infos) override;
+
+private:
+    bool _index_optional = false;
 };
 
 class SearchPredicateCollector : public PredicateCollector {

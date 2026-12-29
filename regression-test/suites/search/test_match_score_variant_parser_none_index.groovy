@@ -47,7 +47,8 @@ suite("test_match_score_variant_parser_none_index", "p0") {
             INDEX idx_keyword(v) USING INVERTED PROPERTIES(
                 "parser" = "none", "field_pattern" = "string_*"),
             INDEX idx_analyzed(v) USING INVERTED PROPERTIES(
-                "parser" = "english", "field_pattern" = "string_*", "support_phrase" = "true")
+                "parser" = "english", "field_pattern" = "string_*",
+                "norms" = "true", "support_phrase" = "true")
         ) ENGINE=OLAP
         DUPLICATE KEY(id)
         DISTRIBUTED BY HASH(id) BUCKETS 1
@@ -97,6 +98,11 @@ suite("test_match_score_variant_parser_none_index", "p0") {
             "content MATCH_PHRASE 'apple database'")
     qt_variant_phrase scoredQuery("test_match_score_variant_parser_none",
             "v['string_subject'] MATCH_PHRASE 'apple database'")
+    // "~1" is the slop of the phrase, not a word of it.
+    qt_plain_phrase_slop scoredQuery("test_match_score_plain_column",
+            "content MATCH_PHRASE 'apple search ~1'")
+    qt_variant_phrase_slop scoredQuery("test_match_score_variant_parser_none",
+            "v['string_subject'] MATCH_PHRASE 'apple search ~1'")
     qt_plain_phrase_prefix scoredQuery("test_match_score_plain_column",
             "content MATCH_PHRASE_PREFIX 'data'")
     qt_variant_phrase_prefix scoredQuery("test_match_score_variant_parser_none",

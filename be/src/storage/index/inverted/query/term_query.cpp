@@ -37,7 +37,7 @@ void TermQuery::add(const InvertedIndexQueryInfo& query_info) {
 
     if (is_similarity) {
         _similaritie = std::make_unique<BM25Similarity>();
-        _similaritie->for_one_term(_context, query_info.field_name, _iter->term());
+        _similaritie->for_one_term(_context, query_info.statistics_field, _iter->term());
     }
 }
 

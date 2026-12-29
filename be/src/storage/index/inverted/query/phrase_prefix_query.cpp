@@ -40,6 +40,7 @@ void PhrasePrefixQuery::add(const InvertedIndexQueryInfo& query_info) {
 
     InvertedIndexQueryInfo new_query_info;
     new_query_info.field_name = query_info.field_name;
+    new_query_info.statistics_field = query_info.statistics_field;
     new_query_info.term_infos.resize(query_info.term_infos.size());
     for (size_t i = 0; i < query_info.term_infos.size(); i++) {
         const auto& term_info = query_info.term_infos[i];

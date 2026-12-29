@@ -215,6 +215,17 @@ Status read_inverted_index_null_bitmap(IndexFileReader& file_reader, const Table
     return Status::OK();
 }
 
+namespace {
+
+// The statistics a MATCH with `analyzer_ctx` is scored with, as MatchPredicateCollector names them.
+std::wstring statistics_field_of(const std::wstring& field,
+                                 const InvertedIndexAnalyzerCtx* analyzer_ctx) {
+    return match_statistics_field(
+            field, analyzer_ctx == nullptr ? std::string_view {} : analyzer_ctx->analyzer_key);
+}
+
+} // namespace
+
 Status InvertedIndexReader::read_null_bitmap(const IndexQueryContextPtr& context,
                                              InvertedIndexQueryCacheHandle* cache_handle,
                                              lucene::store::Directory* dir) {
@@ -446,6 +457,7 @@ Status FullTextIndexReader::query(const IndexQueryContextPtr& context,
 
         // field_name
         query_info.field_name = StringUtil::string_to_wstring(column_name);
+        query_info.statistics_field = statistics_field_of(query_info.field_name, analyzer_ctx);
 
         // cache_key
         std::string str_tokens = query_info.generate_tokens_key();
@@ -513,7 +525,7 @@ Status StringTypeInvertedIndexReader::query(const IndexQueryContextPtr& context,
                                             const Field& query_value,
                                             InvertedIndexQueryType query_type,
                                             std::shared_ptr<roaring::Roaring>& bit_map,
-                                            const InvertedIndexAnalyzerCtx* /*analyzer_ctx*/) {
+                                            const InvertedIndexAnalyzerCtx* analyzer_ctx) {
     SCOPED_RAW_TIMER(&context->stats->inverted_index_query_timer);
 
     std::string search_str = query_value.get<PrimitiveType::TYPE_STRING>();
@@ -552,6 +564,7 @@ Status StringTypeInvertedIndexReader::query(const IndexQueryContextPtr& context,
 
         InvertedIndexQueryInfo query_info;
         query_info.field_name = column_name_ws;
+        query_info.statistics_field = statistics_field_of(column_name_ws, analyzer_ctx);
         query_info.term_infos.emplace_back(search_str, 0);
         query_info.is_similarity_score = is_similarity_score;
 

@@ -58,7 +58,7 @@ private:
     void init_ordered_sloppy_phrase_matcher(const InvertedIndexQueryInfo& query_info,
                                             bool is_similarity);
 
-    void init_similarities(const std::wstring& field_name, bool is_similarity);
+    void init_similarities(const std::wstring& statistics_field, bool is_similarity);
 
 public:
     static void parser_slop(std::string& query, InvertedIndexQueryInfo& query_info);

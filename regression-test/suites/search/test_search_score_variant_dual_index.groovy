@@ -134,4 +134,27 @@ suite("test_search_score_variant_dual_index", "p0") {
                 "search('content:\"apple banana\" OR content:EXACT(apple banana)', '{\"mode\":\"standard\"}')")
         exception "select different inverted indexes"
     }
+
+    // The numbers of a VARIANT path score a constant, whether or not a template types the path.
+    sql "DROP TABLE IF EXISTS test_search_score_variant_number"
+    sql """
+        CREATE TABLE test_search_score_variant_number (
+            id INT NOT NULL,
+            v VARIANT<MATCH_NAME 'n' : INT, MATCH_NAME 's' : STRING> NULL,
+            INDEX idx_n(v) USING INVERTED PROPERTIES("field_pattern" = "n"),
+            INDEX idx_s(v) USING INVERTED PROPERTIES(
+                "parser" = "english", "field_pattern" = "s",
+                "norms" = "true", "support_phrase" = "true")
+        ) ENGINE=OLAP
+        DUPLICATE KEY(id)
+        DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES ("replication_allocation" = "tag.location.default: 1")
+    """
+    sql """INSERT INTO test_search_score_variant_number VALUES
+        (1, '{"n":1,"s":"apple"}'), (2, '{"n":2,"s":"apple pear"}'), (3, '{"n":1,"s":"cherry"}')
+    """
+    sql "sync"
+    qt_variant_number scoredQuery("test_search_score_variant_number", "search('v.n:1')")
+    qt_variant_number_and_text scoredQuery("test_search_score_variant_number",
+            "search('v.n:1 AND v.s:apple')")
 }
