@@ -470,6 +470,33 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
+    public void fixedWidthCastsShareTheSplitBudget() throws Exception {
+        Path location = new Path(fileLocation("fixed-width"));
+        LocalFileIO io = LocalFileIO.create();
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("a", DataTypes.BYTES()).column("b", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false").build());
+        manager.commitChanges(List.of(SchemaChange.updateColumnType("a", DataTypes.BINARY(65536), true),
+                SchemaChange.updateColumnType("b", DataTypes.CHAR(128), true)));
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+        // Both old columns need padding, including in versions superseded by the current file.
+        long remaining = 64L * 1024 * 1024 - 1000L * (65536 + 128);
+        DataFileMeta old = keyedFile("a.parquet", 0, 0L, 500, 1024);
+        DataFileMeta other = keyedFile("b.parquet", 0, 0L, 500, 1024);
+        DataFileMeta current = keyedFile("current.parquet", table.schema().id(), 0L, 500, remaining - 2048);
+        Assertions.assertTrue(reader.canRead(split(false, false, old, other, current)));
+        Assertions.assertFalse(reader.canRead(split(false, false, old, other,
+                keyedFile("larger.parquet", table.schema().id(), 0L, 500, remaining - 2047))));
+        DataFileMeta third = keyedFile("c.parquet", 0, 0L, 500, 1024);
+        Assertions.assertFalse(reader.canRead(split(false, false, old, other, third)));
+        Assertions.assertFalse(reader.canRead(split(old, other, third)));
+        Assertions.assertTrue(reader.canRead(split(old, other, current)));
+        Assertions.assertFalse(reader.canRead(split(keyedFile("large.parquet", 0, 0L, Long.MAX_VALUE, 1))));
+    }
+
+    @Test
     public void mergeFanInAndInputBoundsDoNotApplyToDirectReads() throws Exception {
         Path location = new Path(fileLocation("bounded-merge"));
         LocalFileIO io = LocalFileIO.create();

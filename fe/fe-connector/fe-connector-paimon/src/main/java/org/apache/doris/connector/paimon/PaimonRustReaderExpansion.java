@@ -74,8 +74,8 @@ final class PaimonRustReaderExpansion {
     private record SchemaKey(long id, String format) {
     }
 
-    private record FileSupport(boolean compatible, Set<String> requiredNames) {
-        private static final FileSupport INCOMPATIBLE = new FileSupport(false, Set.of());
+    private record FileSupport(boolean compatible, Set<String> requiredNames, long paddingPerRow) {
+        private static final FileSupport INCOMPATIBLE = new FileSupport(false, Set.of(), 0);
 
         boolean supplies(int count, List<String> writeCols) {
             return requiredNames.size() == count
@@ -254,6 +254,23 @@ final class PaimonRustReaderExpansion {
             if (ignorePersistedDeletes && file.deleteRowCount().orElse(-1L) != 0L) {
                 return false;
             }
+            String format = DataFilePathFactory.formatIdentifier(file.fileName());
+            FileSupport source = fileSupport(file.schemaId(), format);
+            // A ROW companion can replace the planned decoder at runtime. The SDKs also
+            // parse its selection thresholds differently, even on a full scan.
+            if (!source.compatible() || (dataEvolution && file.extraFiles().stream()
+                    .anyMatch(name -> name.endsWith(".row")))) {
+                return false;
+            }
+            // Rust pads even the losing versions before a merge. Charge the maximum added
+            // bytes to the same split budget as the encoded inputs, before multiplying.
+            long padding = source.paddingPerRow();
+            if (padding > 0) {
+                if (file.rowCount() <= 0 || file.rowCount() > (MAX_MERGE_BYTES - bytes) / padding) {
+                    return false;
+                }
+                bytes += file.rowCount() * padding;
+            }
             if (merge) {
                 if (file.rowCount() <= 0 || file.rowCount() > MAX_MERGE_ROWS - rows
                         || file.fileSize() <= 0 || file.fileSize() > MAX_MERGE_BYTES - bytes) {
@@ -268,14 +285,6 @@ final class PaimonRustReaderExpansion {
                         || bytes > PaimonRustReaderCapabilities.MAX_MERGE_BYTES)) {
                     return false;
                 }
-            }
-            String format = DataFilePathFactory.formatIdentifier(file.fileName());
-            FileSupport source = fileSupport(file.schemaId(), format);
-            // A ROW companion can replace the planned decoder at runtime. The SDKs also
-            // parse its selection thresholds differently, even on a full scan.
-            if (!source.compatible() || (dataEvolution && file.extraFiles().stream()
-                    .anyMatch(name -> name.endsWith(".row")))) {
-                return false;
             }
             if (merge && ((incompatibleRetractions && file.deleteRowCount().orElse(-1L) != 0L)
                     || (!requiredInputs.isEmpty() && !source.supplies(requiredInputs.size(), file.writeCols())))) {
@@ -355,14 +364,27 @@ final class PaimonRustReaderExpansion {
                     names.add(field.name());
                 }
             }
+            CastCheck casts = new CastCheck();
             if (key.id() != schema.id() && PaimonRustReaderCapabilities.hasIncompatibleEvolution(
-                    source.fields(), schema.fields(), false, (from, to) -> unsupportedCast(from, to, avro || row))) {
+                    source.fields(), schema.fields(), false, (from, to) -> casts.unsupported(from, to, avro || row))) {
                 return FileSupport.INCOMPATIBLE;
             }
-            return new FileSupport(true, Set.copyOf(names));
+            return new FileSupport(true, Set.copyOf(names), casts.paddingPerRow);
         } catch (RuntimeException e) {
             // Failure to establish compatibility must not opt a historical file into Rust.
             return FileSupport.INCOMPATIBLE;
+        }
+    }
+
+    private static final class CastCheck {
+        private long paddingPerRow;
+
+        boolean unsupported(DataType from, DataType to, boolean unorderedMaps) {
+            // The schema walk visits changed leaves only and rejects padding inside collections.
+            if (to.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.BINARY)) {
+                paddingPerRow += DataTypeChecks.getLength(to);
+            }
+            return unsupportedCast(from, to, unorderedMaps);
         }
     }
 
