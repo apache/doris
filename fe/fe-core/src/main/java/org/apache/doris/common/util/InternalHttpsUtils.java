@@ -22,6 +22,7 @@ import org.apache.doris.common.Config;
 import org.apache.http.conn.ssl.NoopHostnameVerifier;
 import org.apache.http.conn.ssl.SSLConnectionSocketFactory;
 import org.apache.http.impl.client.CloseableHttpClient;
+import org.apache.http.impl.client.HttpClientBuilder;
 import org.apache.http.impl.client.HttpClients;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -109,12 +110,14 @@ public class InternalHttpsUtils {
      * Returns an HTTP client configured with the FE CA truststore and hostname verification disabled.
      */
     public static CloseableHttpClient createValidatedHttpClient() {
+        return validatedHttpClientBuilder().build();
+    }
+
+    public static HttpClientBuilder validatedHttpClientBuilder() {
         SSLConnectionSocketFactory sslFactory = new SSLConnectionSocketFactory(
                 getSslContext(),
                 NoopHostnameVerifier.INSTANCE);
 
-        return HttpClients.custom()
-                .setSSLSocketFactory(sslFactory)
-                .build();
+        return HttpClients.custom().setSSLSocketFactory(sslFactory);
     }
 }
