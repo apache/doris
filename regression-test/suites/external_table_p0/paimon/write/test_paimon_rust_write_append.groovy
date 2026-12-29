@@ -157,6 +157,8 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
     def originalParallelism = sql "SELECT @@parallel_pipeline_task_num"
     def originalProfile = sql "SELECT @@enable_profile"
     def profiles = new ProfileAction(context)
+    // Forwarded INSERTs report their writer profile on the leader. SELECTs stay on the connected FE.
+    def writerProfiles = new ProfileAction(context, new InetSocketAddress(getMasterIp(), getMasterPort()))
     def checkWriter = { String backend, String reason, List counters ->
         String queryId = sql("SELECT last_query_id()")[0][0].toString()
         def required = ["PaimonWriteBackend: ${backend}".toString(),
@@ -164,7 +166,7 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
                         "PaimonTableMetadata: Thrift table descriptor",
                         "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"]
         required.addAll(counters)
-        profiles.getProfile(queryId, required)
+        writerProfiles.getProfile(queryId, required)
     }
     // Predicates can also succeed on a full scan when the writer silently omits an index.
     def checkIndex = { String table, String column, String type, int records ->

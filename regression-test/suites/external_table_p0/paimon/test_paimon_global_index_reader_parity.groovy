@@ -65,6 +65,8 @@ suite("test_paimon_global_index_reader_parity", "p0,external") {
         sql "SET enable_file_scanner_v2=true"
         sql "SET force_jni_scanner=false"
         def profiles = new ProfileAction(context)
+        // Forwarded INSERTs report their writer profile on the leader. SELECTs stay on the connected FE.
+        def writerProfiles = new ProfileAction(context, new InetSocketAddress(getMasterIp(), getMasterPort()))
         def verifyProfile = { boolean rust, boolean jni = false ->
             String queryId = sql("SELECT last_query_id()")[0][0].toString()
             def required = ["FileScannerV2", "Profile Completion State: COMPLETE"]
@@ -140,7 +142,7 @@ suite("test_paimon_global_index_reader_parity", "p0,external") {
         sql "SET enable_paimon_rust_writer=true"
         sql "INSERT INTO indexed_values SELECT 50, 'blue', 'doris-jni'"
         String writeQueryId = sql("SELECT last_query_id()")[0][0].toString()
-        profiles.getProfile(writeQueryId, ["PaimonWriteBackend: Java JNI",
+        writerProfiles.getProfile(writeQueryId, ["PaimonWriteBackend: Java JNI",
                 "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
         order_qt_global_after_doris_write """SELECT id, tag, payload FROM indexed_values
                 WHERE tag = 'blue' ORDER BY id, payload"""
