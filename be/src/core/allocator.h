@@ -85,6 +85,10 @@ static constexpr int ALLOCATOR_ALIGNMENT_16 = 16;
 
 class MemTrackerLimiter;
 
+// Opt in when successive allocations must see earlier changes on this thread,
+// e.g. replacing a bitmap key after freeing its containers.
+enum class MemoryLimitCheck { LIMITER_ONLY, INCLUDE_THREAD_USAGE };
+
 class DefaultMemoryAllocator {
 public:
     static void* malloc(size_t size) __THROW { return std::malloc(size); }
@@ -223,7 +227,8 @@ template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename Memory
 class Allocator {
 public:
     // Allocate memory range.
-    void* alloc(size_t size, size_t alignment = 0);
+    void* alloc(size_t size, size_t alignment = 0,
+                MemoryLimitCheck check = MemoryLimitCheck::LIMITER_ONLY);
 
     /** Enlarge memory range.
       * Data from old range is moved to the beginning of new range.
@@ -243,7 +248,8 @@ public:
 
     bool sys_memory_exceed(size_t size, std::string* err_msg) const;
 
-    bool memory_tracker_exceed(size_t size, std::string* err_msg) const;
+    bool memory_tracker_exceed(size_t size, std::string* err_msg,
+                               MemoryLimitCheck check = MemoryLimitCheck::LIMITER_ONLY) const;
 
 protected:
     static constexpr size_t get_stack_threshold() { return 0; }
@@ -252,10 +258,10 @@ protected:
 
 private:
     void sys_memory_check(size_t size) const;
-    void memory_tracker_check(size_t size) const;
+    void memory_tracker_check(size_t size, MemoryLimitCheck check) const;
     // If sys memory or tracker exceeds the limit, but there is no external catch bad_alloc,
     // alloc will continue to execute, so the consume memtracker is forced.
-    void memory_check(size_t size) const;
+    void memory_check(size_t size, MemoryLimitCheck check) const;
     void alloc_fault_probability() const;
 
     // Increases consumption of this tracker by 'bytes'.

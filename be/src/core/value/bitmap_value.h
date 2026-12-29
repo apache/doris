@@ -141,6 +141,7 @@ using BitmapVector = std::vector<T, BitmapAllocator<T>>;
 class RoaringMemory {
 public:
     RoaringMemory() = default;
+    explicit RoaringMemory(std::shared_ptr<MemTrackerLimiter> owner) : _owner(std::move(owner)) {}
     RoaringMemory(const RoaringMemory&) = delete;
     ~RoaringMemory();
 
@@ -222,7 +223,7 @@ public:
      */
     explicit Roaring64Map(const roaring::Roaring& r) { emplaceOrInsert(0, r); }
 
-    Roaring64Map(const Roaring64Map& r) { *this = r; }
+    Roaring64Map(const Roaring64Map& r) : Roaring64Map(r, RoaringMap::allocator_type {}) {}
 
     Roaring64Map(Roaring64Map&& r) noexcept { swap(r); }
 
@@ -236,9 +237,11 @@ public:
      * Assignment operator.
      */
     Roaring64Map& operator=(const Roaring64Map& r) {
-        RoaringMemory::Scope scope(_memory);
-        roarings = r.roarings;
-        scope.flush();
+        // Keep the destination's owner and leave its contents intact if a key exceeds the limit.
+        if (this != &r) {
+            Roaring64Map copy(r, roarings.get_allocator());
+            swap(copy);
+        }
         return *this;
     }
 
@@ -1127,6 +1130,17 @@ public:
     const_iterator end() const;
 
 private:
+    Roaring64Map(const Roaring64Map& source, const RoaringMap::allocator_type& allocator)
+            : _memory(allocator.owner), roarings(allocator) {
+        RoaringMemory::Scope scope(_memory);
+        // Each high key can own a large bitmap. Check between CRoaring copies
+        // and use the sorted input to keep the map copy linear.
+        for (const auto& entry : source.roarings) {
+            roarings.insert(roarings.end(), entry);
+            scope.flush();
+        }
+    }
+
     // Bound the number of inputs processed between safe limit checks.
     static constexpr size_t MEMORY_CHECK_INTERVAL = 4096;
 

@@ -202,8 +202,8 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
-               check_and_tracking_memory>::memory_tracker_exceed(size_t size,
-                                                                 std::string* err_msg) const {
+               check_and_tracking_memory>::memory_tracker_exceed(size_t size, std::string* err_msg,
+                                                                 MemoryLimitCheck check) const {
 #ifdef BE_TEST
     if (!doris::pthread_context_ptr_init) {
         return false;
@@ -213,12 +213,13 @@ bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         return false;
     }
 
-    auto st = doris::thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker()->check_limit(
-            size);
+    auto& mgr = *doris::thread_context()->thread_mem_tracker_mgr;
+    auto st = check == MemoryLimitCheck::INCLUDE_THREAD_USAGE
+                      ? mgr.check_thread_limit(size)
+                      : mgr.limiter_mem_tracker()->check_limit(size);
     if (!st) {
         *err_msg += fmt::format("Allocator mem tracker check failed, {}", st.to_string());
-        doris::thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker()->print_log_usage(
-                *err_msg);
+        mgr.limiter_mem_tracker()->print_log_usage(*err_msg);
         return true;
     }
     return false;
@@ -227,9 +228,10 @@ bool Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
-               check_and_tracking_memory>::memory_tracker_check(size_t size) const {
+               check_and_tracking_memory>::memory_tracker_check(size_t size,
+                                                                MemoryLimitCheck check) const {
     std::string err_msg;
-    if (memory_tracker_exceed(size, &err_msg)) {
+    if (memory_tracker_exceed(size, &err_msg, check)) {
         doris::thread_context()->thread_mem_tracker_mgr->disable_wait_gc();
         // If the outside will catch the exception, after throwing an exception,
         // the task will actively cancel itself.
@@ -245,11 +247,11 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
-               check_and_tracking_memory>::memory_check(size_t size) const {
+               check_and_tracking_memory>::memory_check(size_t size, MemoryLimitCheck check) const {
     if (check_and_tracking_memory) {
         alloc_fault_probability();
         sys_memory_check(size);
-        memory_tracker_check(size);
+        memory_tracker_check(size, check);
     }
 }
 
@@ -309,8 +311,9 @@ void Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
 template <bool clear_memory_, bool mmap_populate, bool use_mmap, typename MemoryAllocator,
           bool check_and_tracking_memory>
 void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
-                check_and_tracking_memory>::alloc(size_t size, size_t alignment) {
-    memory_check(size);
+                check_and_tracking_memory>::alloc(size_t size, size_t alignment,
+                                                  MemoryLimitCheck check) {
+    memory_check(size, check);
     // consume memory in tracker before alloc, similar to early declaration.
     consume_memory(size);
     void* buf;
@@ -413,7 +416,7 @@ void* Allocator<clear_memory_, mmap_populate, use_mmap, MemoryAllocator,
         /// BTW, it's not possible to change alignment while doing realloc.
         return buf;
     }
-    memory_check(new_size);
+    memory_check(new_size, MemoryLimitCheck::LIMITER_ONLY);
     // Realloc can do 2 possible things:
     // - expand existing memory region
     // - allocate new memory block and free the old one

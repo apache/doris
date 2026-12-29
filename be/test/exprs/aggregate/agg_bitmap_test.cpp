@@ -39,6 +39,7 @@
 #include "runtime/memory/mem_tracker.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
+#include "util/defer_op.h"
 
 const int agg_test_batch_size = 10;
 
@@ -319,6 +320,69 @@ TEST(AggBitmapTest, BitmapUnionCountAccountsBatchState) {
                 check_bitmap_union_count_batch(factory, nullable, empty, grouped);
             }
         }
+    }
+}
+
+static void check_bitmap_union_buffer(AggregateFunctionSimpleFactory& factory, bool range) {
+    auto type = std::make_shared<DataTypeBitMap>();
+    auto function = factory.get("bitmap_union", {type}, nullptr, false, -1);
+    function->set_version(3);
+    // Only the selected rows are empty. The two sentinels must stay outside the union.
+    constexpr int count = 128;
+    auto input = type->create_column();
+    auto& column = assert_cast<ColumnBitmap&>(*input);
+    column.insert_value(BitmapValue(1));
+    std::vector<int> rows;
+    for (int i = 1; i <= count; ++i) {
+        column.insert_value(BitmapValue());
+        rows.push_back(i);
+    }
+    column.insert_value(BitmapValue(2));
+    const IColumn* columns[] = {input.get()};
+    Arena arena;
+    auto state = std::make_unique<char[]>(function->size_of_data());
+    function->create(state.get());
+    auto add = [&] {
+        if (range) {
+            function->add_batch_range(1, count, state.get(), columns, arena, false);
+        } else {
+            function->add_many(state.get(), columns, rows, arena);
+        }
+    };
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-union");
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        // The temporary pointer array fits in this task's reservation even
+        // when the query has no unreserved headroom.
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        tracker->set_enable_check_limit(false);
+        tracker->set_limit(4096);
+        ASSERT_TRUE(memory.try_reserve(tracker->limit()).ok());
+        tracker->set_enable_check_limit(true);
+        ++enable_thread_catch_bad_alloc;
+        Defer restore([&] { --enable_thread_catch_bad_alloc; });
+        MemTracker batch("bitmap-union-batch");
+        SCOPED_CONSUME_MEM_TRACKER(&batch);
+        EXPECT_NO_THROW(add());
+        EXPECT_GE(batch.peak_consumption(),
+                  count * static_cast<int64_t>(sizeof(const BitmapValue*)));
+        EXPECT_EQ(batch.consumption(), 0);
+        memory.shrink_reserved();
+    }
+    EXPECT_EQ(tracker->consumption(), 0);
+    EXPECT_EQ(tracker->reserved_consumption(), 0);
+    ColumnBitmap result;
+    function->insert_result_into(state.get(), result);
+    EXPECT_EQ(result.get_element(0).cardinality(), 0);
+    function->destroy(state.get());
+}
+
+TEST(AggBitmapTest, BitmapUnionAccountsSelectedAndRangeBuffers) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_bitmap(factory);
+    for (bool range : {false, true}) {
+        SCOPED_TRACE(range);
+        check_bitmap_union_buffer(factory, range);
     }
 }
 

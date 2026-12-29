@@ -116,10 +116,10 @@ void* allocate_bitmap_bytes(size_t bytes, const std::shared_ptr<MemTrackerLimite
     Scope::Pause pause;
     auto* mgr = current_mgr();
     if (mgr && mgr->limiter_mem_tracker() == owner.get()) {
-        return Allocator<false>().alloc(bytes);
+        return Allocator<false>().alloc(bytes, 0, MemoryLimitCheck::INCLUDE_THREAD_USAGE);
     }
     SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
-    return Allocator<false>().alloc(bytes);
+    return Allocator<false>().alloc(bytes, 0, MemoryLimitCheck::INCLUDE_THREAD_USAGE);
 }
 
 void free_bitmap_bytes(void* p, size_t bytes, const std::shared_ptr<MemTrackerLimiter>& owner) {
@@ -163,15 +163,11 @@ void RoaringMemory::Scope::settle() {
     if (_peak > 0 && enable_thread_catch_bad_alloc) {
         auto* mgr = current_mgr();
         if (mgr == nullptr || mgr->skip_memory_check == 0) {
-            // XOR can free one key before copying the next. Include the pending
-            // change only for this owner. During a reservation it tracks usage
-            // of bytes the limiter has already charged.
-            int64_t pending = 0;
-            if (mgr && mgr->limiter_mem_tracker() == _memory._owner.get() &&
-                mgr->reserved_mem() == 0) {
-                pending = mgr->untracked_mem();
-            }
-            auto status = _memory._owner->check_limit(_peak, pending);
+            // A different task's reservation or pending release cannot fund this bitmap.
+            auto& owner = *_memory._owner;
+            auto status = mgr && mgr->limiter_mem_tracker() == &owner
+                                  ? mgr->check_thread_limit(_peak)
+                                  : owner.check_limit(_peak);
             if (!status.ok()) {
                 throw Exception(ErrorCode::MEM_ALLOC_FAILED, status.to_string());
             }

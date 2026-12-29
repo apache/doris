@@ -31,6 +31,7 @@
 
 #include "gtest/gtest.h"
 #include "gtest/gtest_pred_impl.h"
+#include "runtime/memory/mem_tracker.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
 #include "testutil/test_config.h"
@@ -179,6 +180,141 @@ TEST(BitmapMemoryTest, XorLimitIncludesPendingBytes) {
     rhs.clear();
     memory.flush_untracked_mem();
     EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(BitmapMemoryTest, XorReusesPendingReleaseForMapNode) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "xor-node");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    detail::Roaring64Map lhs;
+    detail::Roaring64Map rhs;
+    for (uint64_t i = 0; i < 5000; ++i) {
+        lhs.add(2 * i);
+        lhs.add((uint64_t {1} << 16) + 2 * i);
+        rhs.add(2 * i);
+        rhs.add((uint64_t {1} << 16) + 2 * i);
+        rhs.add((uint64_t {1} << 32) + 2 * i);
+    }
+    memory.flush_untracked_mem();
+    // The old balance cannot fit even a map node. XOR frees two bitsets before
+    // allocating the new key, so both the node and its single bitset fit.
+    tracker->set_limit(tracker->consumption() + sizeof(Roaring));
+    tracker->set_enable_check_limit(true);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore([&] { --enable_thread_catch_bad_alloc; });
+    EXPECT_NO_THROW(lhs ^= rhs);
+    EXPECT_EQ(lhs.cardinality(), 5000);
+    lhs.clear();
+    rhs.clear();
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(BitmapMemoryTest, HardLimitWithOutstandingReservation) {
+    detail::Roaring64Map source;
+    for (uint64_t i = 0; i < 5000; ++i) {
+        source.add(2 * i);
+    }
+    // Copy one map node and an 8 KiB bitset. Another task can turn hard checks
+    // back on before this task returns the rest of its reservation.
+    auto check = [&](int64_t reserved, int64_t headroom, bool fits) {
+        SCOPED_TRACE(reserved);
+        SCOPED_TRACE(headroom);
+        auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "reserved");
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+        auto& memory = *thread_context()->thread_mem_tracker_mgr;
+        tracker->set_enable_check_limit(false);
+        tracker->set_limit(reserved + headroom);
+        ASSERT_TRUE(memory.try_reserve(reserved).ok());
+        tracker->set_enable_check_limit(true);
+        ++enable_thread_catch_bad_alloc;
+        Defer restore([&] { --enable_thread_catch_bad_alloc; });
+        {
+            detail::Roaring64Map result;
+            if (fits) {
+                EXPECT_NO_THROW(result ^= source);
+                EXPECT_EQ(result.cardinality(), source.cardinality());
+            } else {
+                EXPECT_THROW(result ^= source, Exception);
+            }
+        }
+        memory.shrink_reserved();
+        memory.flush_untracked_mem();
+        EXPECT_EQ(tracker->consumption(), 0);
+        EXPECT_EQ(tracker->reserved_consumption(), 0);
+    };
+    check(64 * 1024, 0, true);
+    check(64 * 1024, 4096, true);
+    check(6 * 1024, 4096, true);
+    check(2 * 1024, 4096, false);
+}
+
+TEST(BitmapMemoryTest, CopyOnWriteChecksEachKey) {
+    BitmapValue original;
+    for (uint64_t key = 0; key < 16; ++key) {
+        for (uint64_t i = 0; i < 5000; ++i) {
+            original.add((key << 32) + 2 * i);
+        }
+    }
+    BitmapValue copy = original;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-copy");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    tracker->set_limit(20 * 1024);
+    tracker->set_enable_check_limit(true);
+    MemTracker clone("bitmap-clone");
+    SCOPED_CONSUME_MEM_TRACKER(&clone);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore([&] { --enable_thread_catch_bad_alloc; });
+    EXPECT_THROW(copy.add(1), Exception);
+    // The third dense key crosses the limit. Allow its 8 KiB bitset and metadata,
+    // but never materialize the entire 128 KiB copy.
+    EXPECT_GT(clone.peak_consumption(), tracker->limit());
+    EXPECT_LT(clone.peak_consumption(), 32 * 1024);
+    EXPECT_EQ(clone.consumption(), 0);
+    thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+    EXPECT_EQ(original.cardinality(), 80000);
+    EXPECT_EQ(copy.cardinality(), original.cardinality());
+    EXPECT_FALSE(original.contains(1));
+    EXPECT_FALSE(copy.contains(1));
+}
+
+TEST(BitmapMemoryTest, CopyAssignmentKeepsDestinationOwner) {
+    auto owner = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "destination");
+    auto other = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "source");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(owner);
+    detail::Roaring64Map dest;
+    dest.add(uint32_t {7});
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    memory.flush_untracked_mem();
+    const auto initial = owner->consumption();
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(other);
+        detail::Roaring64Map source;
+        for (uint64_t i = 0; i < 5000; ++i) {
+            source.add(2 * i);
+        }
+        memory.flush_untracked_mem();
+        const auto source_size = other->consumption();
+        owner->set_limit(initial + 4096);
+        owner->set_enable_check_limit(true);
+        ++enable_thread_catch_bad_alloc;
+        Defer restore([&] { --enable_thread_catch_bad_alloc; });
+        EXPECT_THROW(dest = source, Exception);
+        EXPECT_EQ(owner->consumption(), initial);
+        EXPECT_EQ(dest.cardinality(), 1);
+        EXPECT_TRUE(dest.contains(uint32_t {7}));
+        owner->set_limit(-1);
+        dest = source;
+        EXPECT_EQ(dest.cardinality(), 5000);
+        EXPECT_GT(owner->consumption(), initial);
+        memory.flush_untracked_mem();
+        EXPECT_EQ(other->consumption(), source_size);
+    }
+    dest.clear();
+    memory.flush_untracked_mem();
+    EXPECT_EQ(owner->consumption(), 0);
+    EXPECT_EQ(other->consumption(), 0);
 }
 
 TEST(BitmapMemoryTest, MapNodesAndUnrelatedRoaring) {

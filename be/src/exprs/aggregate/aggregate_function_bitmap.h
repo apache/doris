@@ -32,7 +32,6 @@
 #include "core/column/column_complex.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
-#include "core/custom_allocator.h"
 #include "core/data_type/data_type_bitmap.h"
 #include "core/data_type/data_type_number.h"
 #include "core/types.h"
@@ -287,7 +286,7 @@ public:
         if constexpr (std::is_same_v<Op, AggregateFunctionBitmapUnionOp>) {
             const auto& column =
                     assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*columns[0]);
-            DorisVector<const BitmapValue*> values;
+            detail::BitmapVector<const BitmapValue*> values;
             for (auto row : rows) {
                 values.push_back(&(column.get_data()[row]));
             }
@@ -301,7 +300,7 @@ public:
         if constexpr (std::is_same_v<Op, AggregateFunctionBitmapUnionOp>) {
             const auto& column =
                     assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*columns[0]);
-            DorisVector<const BitmapValue*> values;
+            detail::BitmapVector<const BitmapValue*> values;
             for (size_t i = batch_begin; i <= batch_end; ++i) {
                 values.push_back(&(column.get_data()[i]));
             }
@@ -394,7 +393,7 @@ public:
                     assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(*columns[0]);
             const auto& column = assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(
                     nullable_column.get_nested_column());
-            DorisVector<const BitmapValue*> values;
+            detail::BitmapVector<const BitmapValue*> values;
             for (auto row : rows) {
                 if (!nullable_column.is_null_at(row)) {
                     values.push_back(&(column.get_data()[row]));
@@ -404,7 +403,7 @@ public:
         } else if constexpr (std::is_same_v<ColVecType, ColumnBitmap>) {
             const auto& column =
                     assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*columns[0]);
-            DorisVector<const BitmapValue*> values;
+            detail::BitmapVector<const BitmapValue*> values;
             for (auto row : rows) {
                 values.push_back(&(column.get_data()[row]));
             }
@@ -430,7 +429,7 @@ public:
             auto add_batch_lambda = [&](const IColumn& data_column, const NullMap* null_map) {
                 const auto& column =
                         assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(data_column);
-                DorisVector<const BitmapValue*> values;
+                detail::BitmapVector<const BitmapValue*> values;
                 for (size_t i = 0; i < batch_size; ++i) {
                     if constexpr (arg_is_nullable) {
                         if ((*null_map)[i]) {
