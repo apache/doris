@@ -218,9 +218,9 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
         }
         useJniReader()
         // Declared VARCHAR(3) bounds and decimal scale must both survive schema evolution.
-        assertEquals([[1, "abc", "1.23"], [2, "xyz", "2.35"]].toString(),
-                sql("select id,v,cast(amount as string) from t_narrowed order by id").toString())
         checkPaimonReaders { check ->
+            check("select id,v,cast(amount as string) from t_narrowed order by id",
+                    [[1,"abc","1.23"],[2,"xyz","2.35"]], ["jni"], ["rust"])
             check("select id,v from t_narrowed order by id", [[1,"abc"],[2,"xyz"]], ["jni"], ["rust"])
             check("select id from t_narrowed where v='abc'", [[1]], ["jni"], ["rust"])
             check("select id from t_narrowed where v <=> 'xyz'", [[2]])
@@ -439,9 +439,6 @@ suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
             assertEquals(expectedResults[i].toString(), rustResults[i].toString())
         }
 
-        // Verify the narrowed probe alone because the dimension also uses Rust.
-        assertTrue(profileTextOf("select id,v,amount from t_narrowed order by id")
-                .contains("PaimonRustReader"))
         // Runtime filters are built from current-domain values. Historical file
         // values/statistics must not reject them before schema reconciliation.
         def lossyJoins = [

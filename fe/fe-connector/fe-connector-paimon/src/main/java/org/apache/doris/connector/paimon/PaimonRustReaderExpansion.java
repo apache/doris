@@ -34,6 +34,7 @@ import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
+import org.apache.paimon.types.VarCharType;
 
 import java.util.Collections;
 import java.util.HashSet;
@@ -266,13 +267,7 @@ final class PaimonRustReaderExpansion {
                     return false;
                 }
             }
-            // Rust and Java text parsers disagree on whitespace, delimiter aliases, typed
-            // map keys and local timestamps. Do not expand merges or evolution to these files.
             String format = DataFilePathFactory.formatIdentifier(file.fileName());
-            if ((merge || file.schemaId() != schema.id()) && ("csv".equalsIgnoreCase(format)
-                    || "json".equalsIgnoreCase(format) || "text".equalsIgnoreCase(format))) {
-                return false;
-            }
             FileSupport source = fileSupport(file.schemaId(), format);
             // Sparse data-evolution reads can switch to a ROW sidecar after split planning.
             boolean rowSidecar = !file.extraFiles().isEmpty() && table.coreOptions().dataEvolutionEnabled()
@@ -327,6 +322,11 @@ final class PaimonRustReaderExpansion {
         boolean avro = "avro".equalsIgnoreCase(key.format());
         boolean row = "row".equalsIgnoreCase(key.format());
         boolean orc = "orc".equalsIgnoreCase(key.format());
+        // One reader decodes the entire split, including current files next to evolved ones.
+        // Text readers differ on whitespace, delimiters, typed map keys and local timestamps.
+        if (!avro && !row && !orc && !"parquet".equalsIgnoreCase(key.format())) {
+            return FileSupport.INCOMPATIBLE;
+        }
         try {
             TableSchema source = fileSchema.apply(key.id());
             if (source == null) {
@@ -406,9 +406,11 @@ final class PaimonRustReaderExpansion {
                     || oldType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
                     || oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> !oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
-            // Java Avro and ROW rebuild maps in hash order. Rust keeps serialized order.
-            // That difference becomes observable when formatting a map or its parent.
+            // Java formats constructed values in full. The Rust BE path can truncate bounded
+            // targets. Avro and ROW can also change map order when Java rebuilds the entries.
             case CHAR, VARCHAR -> !canFormatString(oldType)
+                    || (oldType.is(DataTypeFamily.CONSTRUCTED)
+                            && !VarCharType.STRING_TYPE.equalsIgnoreNullable(newType))
                     || (unorderedMaps && containsMap(oldType));
             default -> false;
         };

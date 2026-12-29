@@ -349,6 +349,27 @@ public class PaimonRustReaderCompatibilityTest {
         assertRead(evolved, false, row -> row.getString(0).toString(), List.of("\u00a0"));
     }
 
+    @ParameterizedTest
+    @CsvSource({"csv,false", "json,false", "orc,true", "parquet,true"})
+    public void testMixedFormatEvolution(String format, boolean rust) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("v", DataTypes.VARCHAR(10)),
+                Map.of("bucket", "-1", "file.format", "parquet", "write-only", "true"));
+        commit(table, GenericRow.of(BinaryString.fromString("abcdef")));
+        table.schemaManager().commitChanges(List.of(
+                SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true),
+                SchemaChange.setOption("file.format", format),
+                SchemaChange.setOption("file.compression", "none")));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(evolved, GenericRow.of(BinaryString.fromString("\u00a0")));
+        // The historical file needs a cast, but the same reader must also decode the current file.
+        List<Split> splits = evolved.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        DataSplit split = (DataSplit) splits.get(0);
+        Assertions.assertEquals(2, split.dataFiles().size());
+        Assertions.assertTrue(split.dataFiles().stream().anyMatch(file -> file.schemaId() == evolved.schema().id()));
+        assertRead(evolved, rust, row -> row.getString(0).toString(), List.of("abc", "\u00a0"));
+    }
+
     @Test
     public void rowDecoderReadsDroppedTimestampBeforeProjection() throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())
@@ -393,6 +414,32 @@ public class PaimonRustReaderCompatibilityTest {
         boolean unordered = "avro".equals(format) || "row".equals(format);
         assertRead(evolved, !unordered, row -> row.getString(1).toString(),
                 List.of(unordered ? "{1 -> 10, 2 -> 20}" : "{2 -> 20, 1 -> 10}"));
+    }
+
+    @Test
+    public void testConstructedStringBounds() throws Exception {
+        for (DataType target : List.of(DataTypes.CHAR(3), DataTypes.VARCHAR(3), DataTypes.STRING())) {
+            assertFormattedCast(DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT())), target,
+                    GenericRow.of(1234), "{1234}");
+            assertFormattedCast(DataTypes.ARRAY(DataTypes.INT()), target,
+                    new GenericArray(new int[] {1234}), "[1234]");
+            assertFormattedCast(DataTypes.MAP(DataTypes.INT().notNull(), DataTypes.INT()), target,
+                    new GenericMap(Map.of(1, 1234)), "{1 -> 1234}");
+        }
+    }
+
+    private void assertFormattedCast(DataType source, DataType target, Object value, String expected) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("v", source).column("ts", DataTypes.TIMESTAMP(3)),
+                Map.of("bucket", "-1", "file.format", "orc"));
+        commit(table, GenericRow.of(value, Timestamp.fromEpochMillis(0)));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", target, true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        // Adding the ORC timestamp forces Java. Omitting it must never shorten the formatted value.
+        assertRead(evolved, false, row -> row.getString(0).toString(), List.of(expected));
+        DataSplit split = (DataSplit) evolved.newReadBuilder().newScan().plan().splits().get(0);
+        int id = evolved.rowType().getFields().get(0).id();
+        Assertions.assertEquals(target.equals(DataTypes.STRING()),
+                new PaimonRustReaderCapabilities(evolved, Set.of(id)).canRead(split));
     }
 
     @Test
