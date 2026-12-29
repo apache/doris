@@ -53,6 +53,7 @@ import org.apache.doris.datasource.mvcc.MvccTableInfo;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalCatalog;
 import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.datasource.plugin.PluginDrivenSchemaCacheValue;
+import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.foundation.format.FormatOptions;
 import org.apache.doris.mtmv.BaseTableInfo;
 import org.apache.doris.mtmv.MTMVCache;
@@ -252,6 +253,7 @@ public class StatementContext implements Closeable {
     private final Map<CTEId, Map<ExprId, ExprId>> producerExprIdRemap = new HashMap<>();
     private final Set<String> viewDdlSqlSet = Sets.newHashSet();
     private final SqlCacheContext sqlCacheContext;
+    private StorageAdapter exportStorageSnapshot;
     private final boolean showQuery;
 
     // generate for next id for prepared statement's placeholders, which is
@@ -1182,6 +1184,14 @@ public class StatementContext implements Closeable {
 
     public boolean hasAliasUdf() {
         return hasAliasUdf;
+    }
+
+    public StorageAdapter getExportStorageSnapshot() {
+        return exportStorageSnapshot;
+    }
+
+    public void setExportStorageSnapshot(StorageAdapter exportStorageSnapshot) {
+        this.exportStorageSnapshot = exportStorageSnapshot;
     }
 
     public ConnectContext getConnectContext() {

@@ -344,24 +344,14 @@ public final class StorageAdapter {
         return type == StorageTypeId.OSS_HDFS ? validateAndNormalizeUri(root) : root;
     }
 
-    public Map<String, String> storagePolicyOverrides() {
-        for (FileSystemProvider<?> provider : manager().getProviders()) {
-            if (providerKey.equalsIgnoreCase(provider.name())) {
-                return provider.storagePolicyOverrides(getBackendConfigProperties());
-            }
-        }
-        throw new IllegalStateException("Unknown filesystem provider: " + providerKey);
+    public static Map<String, String> hdfsStoragePolicyOverrides(Map<String, String> snapshot) {
+        return provider("HDFS").storagePolicyOverrides(snapshot);
     }
 
-    /** Use the provider's effective topology without altering persisted catalog properties. */
-    public static void filterInheritedCatalogKeys(Map<String, String> inputs, Map<String, String> submitted) {
-        for (FileSystemProvider<?> provider : manager().getProviders()) {
-            for (String key : provider.inactiveCatalogKeys(inputs)) {
-                if (!submitted.containsKey(key)) {
-                    inputs.remove(key);
-                }
-            }
-        }
+    /** Preserve the selected plugin and operator XML while validating the OUTFILE SQL inputs again. */
+    public StorageAdapter rebindForExport(Map<String, String> inputs, String destination) {
+        FileSystemProvider selected = provider(providerKey);
+        return new StorageAdapter(selected.rebindForExport(inputs, destination, spi), inputs);
     }
 
     /**
@@ -369,7 +359,11 @@ public final class StorageAdapter {
      * (multi-hit, OSS-HDFS/OSS exclusivity, default HDFS fallback at index 0).
      */
     public static List<StorageAdapter> ofAll(Map<String, String> origProps) {
-        List<FileSystemProperties> bindings = manager().bindAll(origProps);
+        return ofAll(origProps, Set.of());
+    }
+
+    public static List<StorageAdapter> ofAll(Map<String, String> origProps, Set<String> inherited) {
+        List<FileSystemProperties> bindings = manager().bindAll(origProps, inherited);
         List<StorageAdapter> result = new ArrayList<>(bindings.size());
         for (FileSystemProperties binding : bindings) {
             result.add(new StorageAdapter(binding, origProps));
@@ -385,9 +379,13 @@ public final class StorageAdapter {
      */
     public static StorageAdapter ofProvider(String providerName, Map<String, String> origProps) {
         Map<String, String> props = origProps == null ? new HashMap<>() : origProps;
+        return new StorageAdapter(provider(providerName).bind(props), props);
+    }
+
+    private static FileSystemProvider<?> provider(String providerName) {
         for (FileSystemProvider<?> provider : manager().getProviders()) {
             if (provider.name().equalsIgnoreCase(providerName)) {
-                return new StorageAdapter(provider.bind(props), props);
+                return provider;
             }
         }
         throw new StoragePropertiesException(

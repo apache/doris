@@ -116,14 +116,14 @@ public interface FileSystemProvider<P extends FileSystemProperties> extends Plug
         return false;
     }
 
-    /** Site options needed when a storage policy task sends a resource snapshot to a backend. */
-    default Map<String, String> storagePolicyOverrides(Map<String, String> clientProperties) {
+    /** Validate a resource snapshot and project the site options needed by the backend. */
+    default Map<String, String> storagePolicyOverrides(Map<String, String> resource) {
         return Collections.emptyMap();
     }
 
-    /** Inherited catalog keys that no longer belong to the current filesystem topology. */
-    default Set<String> inactiveCatalogKeys(Map<String, String> properties) {
-        return Collections.emptySet();
+    /** Only inherited topology keys may be retired when a catalog changes its active nodes. */
+    default P bindForCatalog(Map<String, String> properties, Set<String> inheritedKeys) {
+        return bind(properties);
     }
 
     /**
@@ -144,6 +144,11 @@ public interface FileSystemProvider<P extends FileSystemProperties> extends Plug
      */
     default P bindForExport(Map<String, String> properties, String destination) {
         return bind(properties);
+    }
+
+    /** Revalidate an internal OUTFILE with the site settings captured by the original EXPORT. */
+    default P rebindForExport(Map<String, String> properties, String destination, P original) {
+        return bindForExport(properties, destination);
     }
 
     /**

@@ -154,6 +154,7 @@ public class OutFileClause {
     private boolean withBom = false;
     private int fileNamePadding = 0;
     private BrokerDesc brokerDesc = null;
+    private final StorageAdapter exportStorageSnapshot;
     private String successFileName = "";
 
     private List<TParquetSchema> parquetSchemas = new ArrayList<>();
@@ -165,6 +166,12 @@ public class OutFileClause {
     private FileFormatProperties fileFormatProperties;
 
     public OutFileClause(String filePath, String format, Map<String, String> properties) {
+        this(filePath, format, properties, null);
+    }
+
+    public OutFileClause(String filePath, String format, Map<String, String> properties,
+            StorageAdapter exportStorageSnapshot) {
+        this.exportStorageSnapshot = exportStorageSnapshot;
         this.filePath = filePath;
         this.properties = properties;
         this.isAnalyzed = false;
@@ -176,6 +183,7 @@ public class OutFileClause {
     }
 
     public OutFileClause(OutFileClause other) {
+        this.exportStorageSnapshot = other.exportStorageSnapshot;
         this.filePath = other.filePath;
         this.fileFormatProperties = other.fileFormatProperties;
         this.properties = other.properties == null ? null : Maps.newHashMap(other.properties);
@@ -679,7 +687,7 @@ public class OutFileClause {
      */
     private void analyzeBrokerDesc(String brokerName) throws UserException {
         Map<String, String> copiedProps = Maps.newHashMap(properties);
-        brokerDesc = new BrokerDesc(brokerName, copiedProps, filePath);
+        brokerDesc = new BrokerDesc(brokerName, copiedProps, filePath, exportStorageSnapshot);
         try {
             filePath = brokerDesc.getFileLocationForExport(filePath);
         } catch (RuntimeException e) {
@@ -697,7 +705,7 @@ public class OutFileClause {
                     ? "oss.hdfs.fs.defaultFS" : "fs.defaultFS";
             copiedProps.keySet().removeIf(defaultFsKey::equalsIgnoreCase);
             copiedProps.put(defaultFsKey, defaultFs);
-            brokerDesc = new BrokerDesc(brokerName, copiedProps, filePath);
+            brokerDesc = new BrokerDesc(brokerName, copiedProps, filePath, exportStorageSnapshot);
         }
     }
 

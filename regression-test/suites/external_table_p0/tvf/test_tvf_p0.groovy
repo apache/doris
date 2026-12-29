@@ -84,8 +84,8 @@ suite("test_tvf_p0", "p0,external") {
         String viewfsConfig = context.config.otherConfigs.get("viewfsHadoopConfigResources")
         if (viewfsConfig) {
             checkViewfs(viewfsConfig)
-        } else if (context.config.otherConfigs.get("provisionViewfsFixture")?.toBoolean()) {
-            // Only the single-container CI profile can provision the mount on the FE directly.
+        } else {
+            // A local Hive run must exercise the same ViewFS read as the external CI suite.
             def frontends = sql_return_maparray("SHOW FRONTENDS")
             if (frontends.size() != 1
                     || !NetworkInterface.getByInetAddress(InetAddress.getByName(frontends[0].Host))) {
@@ -105,8 +105,6 @@ suite("test_tvf_p0", "p0,external") {
             } finally {
                 Files.delete(resource)
             }
-        } else {
-            logger.info("Set viewfsHadoopConfigResources to the FE's ViewFS XML resource to run qt_viewfs")
         }
 
         // (2): a row of complex type may be stored across more pages 

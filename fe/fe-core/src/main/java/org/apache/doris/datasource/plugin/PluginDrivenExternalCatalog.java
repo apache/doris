@@ -289,7 +289,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             throw new DdlException("Property dfs.nameservices must contain a nameservice");
         }
         try {
-            FileSystemFactory.bindAllStorageProperties(property.getStoragePropertiesForBinding(submittedProperties));
+            FileSystemFactory.bindAllStorageProperties(property.getProperties(), submittedProperties.keySet());
         } catch (IllegalArgumentException | StoragePropertiesException e) {
             throw new DdlException(e.getMessage(), e);
         }

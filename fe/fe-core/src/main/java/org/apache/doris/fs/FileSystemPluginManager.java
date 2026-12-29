@@ -289,6 +289,10 @@ public class FileSystemPluginManager {
      * default HDFS binding is inserted at index 0 (fe-core's default-HDFS fallback).
      */
     public List<FileSystemProperties> bindAll(Map<String, String> properties) {
+        return bindAll(properties, Set.of());
+    }
+
+    public List<FileSystemProperties> bindAll(Map<String, String> properties, Set<String> inherited) {
         boolean useGuess = !hasAnyExplicitFsSupport(properties);
         Map<String, String> probeView = withProbeContext(properties);
         // Resolve ownership before binding. EnumMap preserves the registry's priority, including
@@ -320,7 +324,7 @@ public class FileSystemPluginManager {
         List<FileSystemProperties> result = new ArrayList<>();
         matches.forEach((meta, provider) -> {
             Map<String, String> inputs = catalogInputs(meta, properties, matches.keySet());
-            result.add(provider.bind(inputs));
+            result.add(inherited.isEmpty() ? provider.bind(inputs) : provider.bindForCatalog(inputs, inherited));
         });
         // Unlisted (out-of-tree) providers append after the known set, registration order.
         for (FileSystemProvider provider : providers) {
@@ -351,7 +355,8 @@ public class FileSystemPluginManager {
             "fs.s3a.attempts.maximum", "fs.s3a.bucket.probe");
 
     private static final Set<String> S3_CLIENT_OPTIONS = Set.of(
-            "fs.s3a.path.style.access", "fs.s3a.connection.maximum", "fs.s3a.connection.timeout");
+            "fs.s3a.path.style.access", "fs.s3a.connection.maximum", "fs.s3a.connection.timeout",
+            "fs.s3a.connection.request.timeout", "fs.s3a.connection.establish.timeout");
 
     private Map<String, String> catalogInputs(StorageRegistry.Provider target, Map<String, String> properties,
             Set<StorageRegistry.Provider> matches) {
@@ -360,7 +365,9 @@ public class FileSystemPluginManager {
         }
         Map<String, String> inputs = new HashMap<>(properties);
         inputs.entrySet().removeIf(e -> isExternalRoutingFlag(e.getKey(), e.getValue()));
-        boolean s3 = matches.contains(StorageRegistry.Provider.S3) || matches.contains(StorageRegistry.Provider.MINIO);
+        boolean s3 = matches.contains(StorageRegistry.Provider.S3) || matches.contains(StorageRegistry.Provider.MINIO)
+                || matches.contains(StorageRegistry.Provider.COS) || matches.contains(StorageRegistry.Provider.OBS)
+                || matches.contains(StorageRegistry.Provider.OSS);
         if (s3 || matches.contains(StorageRegistry.Provider.GCS)) {
             // Keep substitutions visible to the Hadoop policy so it rejects them as usual.
             inputs.entrySet().removeIf(e -> (S3A_OPTIONS.contains(e.getKey())

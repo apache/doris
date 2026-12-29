@@ -19,6 +19,7 @@ package org.apache.doris.datasource;
 
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
+import org.apache.doris.fs.FileSystemFactory;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -32,6 +33,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -141,32 +143,45 @@ public class CatalogPropertyTest {
     public void testCatalogHaUsesCompleteServiceAndNodeIdsFromXml(@TempDir Path dir) throws Exception {
         String archive = "dfs.namenode.rpc-address.prod.archive.nn1";
         String retired = "dfs.namenode.rpc-address.prod.archive.nn0";
-        Files.writeString(dir.resolve("site.xml"), "<configuration>"
+        String xml = "<configuration>"
                 + "<property><name>dfs.nameservices</name><value>prod,prod.archive</value></property>"
                 + "<property><name>dfs.ha.namenodes.prod.archive</name><value>nn1,nn2</value></property>"
-                + "</configuration>");
+                + "<property><name>dfs.namenode.rpc-address.prod.nn1</name><value>p1:8020</value></property>"
+                + "<property><name>dfs.namenode.rpc-address.prod.nn2</name><value>p2:8020</value></property>"
+                + "<property><name>dfs.namenode.rpc-address.prod.archive.nn2</name><value>a2:8020</value></property>"
+                + "<property><name>dfs.client.failover.proxy.provider.prod</name><value>site</value></property>"
+                + "<property><name>dfs.client.failover.proxy.provider.prod.archive</name><value>site</value></property>"
+                + "</configuration>";
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
         try {
             for (String type : List.of("hms", "iceberg", "paimon")) {
+                Files.writeString(dir.resolve("site.xml"), xml);
                 Map<String, String> inputs = new HashMap<>(Map.of("type", type, "hadoop.config.resources", "site.xml",
-                        "dfs.ha.namenodes.prod", "nn1,nn2", archive, "active:8020", retired, "retired:8020"));
+                        "fs.defaultFS", "hdfs://prod", "dfs.ha.namenodes.prod", "nn1,nn2", archive, "active:8020",
+                        retired, "retired:8020"));
                 CatalogProperty property = new CatalogProperty(null, inputs);
                 property.setPluginDerivedStorageDefaultsSupplier(Collections::emptyMap);
-                Map<String, String> active = property.getEffectiveRawStorageProperties();
+                Map<String, String> active = property.getStorageAdaptersMap().get(StorageTypeId.HDFS)
+                        .getBackendConfigProperties();
                 Assertions.assertEquals("active:8020", active.get(archive));
                 Assertions.assertFalse(active.containsKey(retired));
                 Assertions.assertTrue(property.getProperties().containsKey(retired));
-                Assertions.assertTrue(property.getStoragePropertiesForBinding(Map.of(retired, "retired:8020"))
-                        .containsKey(retired));
+                Assertions.assertThrows(IllegalArgumentException.class, () -> bind(property, Set.of(retired)));
+
+                // Rotate the XML between the connector's raw map copy and the actual bind.
+                Map<String, String> raw = property.getEffectiveRawStorageProperties();
+                Files.writeString(dir.resolve("site.xml"), xml.replace("nn1,nn2", "nn0,nn2"));
+                Map<String, String> rotated = FileSystemFactory.bindAllStorageProperties(raw).get(0)
+                        .toHadoopProperties().get().toHadoopConfigurationMap();
+                Assertions.assertEquals("retired:8020", rotated.get(retired));
+                Assertions.assertFalse(rotated.containsKey(archive));
+                Assertions.assertEquals("active:8020", active.get(archive));
 
                 Map<String, String> standalone = Map.of("hadoop.config.resources", "", "fs.defaultFS", "hdfs://nn");
                 property.modifyCatalogProps(standalone);
-                Map<String, String> migrated = property.getStoragePropertiesForBinding(standalone);
-                Assertions.assertFalse(migrated.containsKey(archive));
-                Assertions.assertDoesNotThrow(() -> StorageAdapter.ofAll(migrated));
+                Assertions.assertFalse(bind(property, standalone.keySet()).containsKey(archive));
                 Assertions.assertTrue(property.getProperties().containsKey(archive));
-                Map<String, String> explicit = property.getStoragePropertiesForBinding(Map.of(archive, "active:8020"));
-                Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofAll(explicit));
+                Assertions.assertThrows(IllegalArgumentException.class, () -> bind(property, Set.of(archive)));
             }
         } finally {
             if (previous == null) {
@@ -188,19 +203,25 @@ public class CatalogPropertyTest {
         property.setPluginDerivedStorageDefaultsSupplier(Collections::emptyMap);
         Map<String, String> replace = Map.of(nodes, "a,C", rpc + "C", "c:8020");
         property.modifyCatalogProps(replace);
-        Map<String, String> active = property.getEffectiveRawStorageProperties();
+        Map<String, String> active = bind(property, Set.of());
         Assertions.assertEquals("b:8020", property.getProperties().get(rpc + "b"));
         Assertions.assertEquals("c:8020", active.get(rpc + "C"));
         Assertions.assertFalse(active.containsKey(rpc + "b"));
-        Assertions.assertEquals(active, property.getStoragePropertiesForBinding(replace));
-        Assertions.assertDoesNotThrow(() -> StorageAdapter.ofAll(active));
-        Map<String, String> explicit = property.getStoragePropertiesForBinding(Map.of(rpc + "b", "b:8020"));
-        Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofAll(explicit));
+        Assertions.assertEquals(active, bind(property, replace.keySet()));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> bind(property, Set.of(rpc + "b")));
 
         // The old service can be selected again using only the next journal delta.
-        property.modifyCatalogProps(Map.of("dfs.nameservices", "other"));
-        Assertions.assertFalse(property.getEffectiveRawStorageProperties().containsKey(nodes));
+        property.modifyCatalogProps(Map.of("dfs.nameservices", "other", "dfs.ha.namenodes.other", "a,b",
+                "dfs.namenode.rpc-address.other.a", "a:8020", "dfs.namenode.rpc-address.other.b", "b:8020",
+                "dfs.client.failover.proxy.provider.other", "org.apache.hadoop.hdfs.server.namenode.ha."
+                        + "ConfiguredFailoverProxyProvider"));
+        Assertions.assertFalse(bind(property, Set.of()).containsKey(nodes));
         property.modifyCatalogProps(Map.of("dfs.nameservices", "ns"));
-        Assertions.assertEquals(active, property.getEffectiveRawStorageProperties());
+        Assertions.assertEquals(active, bind(property, Set.of()));
+    }
+
+    private static Map<String, String> bind(CatalogProperty property, Set<String> submitted) {
+        return FileSystemFactory.bindAllStorageProperties(property.getProperties(), submitted).get(0)
+                .toHadoopProperties().get().toHadoopConfigurationMap();
     }
 }

@@ -19,7 +19,6 @@ package org.apache.doris.filesystem.hdfs;
 
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.hdfs.properties.OssHdfsProperties;
-import org.apache.doris.filesystem.spi.FileSystemProvider;
 import org.apache.doris.foundation.property.ConnectorPropertiesUtils;
 
 import java.io.IOException;
@@ -38,7 +37,7 @@ import java.util.Set;
  * The framework selects providers first-match-wins over an unordered list, so the two providers'
  * {@code supports()} predicates must not overlap.</p>
  */
-public class OssHdfsFileSystemProvider implements FileSystemProvider<OssHdfsProperties> {
+public class OssHdfsFileSystemProvider implements HdfsCompatibleProvider<OssHdfsProperties> {
 
     private static final String FS_OSS_HDFS_SUPPORT = "fs.oss-hdfs.support";
     private static final String DEPRECATED_OSS_HDFS_SUPPORT = "oss.hdfs.enabled";
@@ -81,9 +80,14 @@ public class OssHdfsFileSystemProvider implements FileSystemProvider<OssHdfsProp
 
     @Override
     public OssHdfsProperties bind(Map<String, String> properties) {
-        OssHdfsProperties ossHdfsProperties = new OssHdfsProperties(properties);
-        ossHdfsProperties.initNormalizeAndCheckProps();
-        return ossHdfsProperties;
+        OssHdfsProperties bound = newProperties(properties, null);
+        bound.initNormalizeAndCheckProps();
+        return bound;
+    }
+
+    @Override
+    public OssHdfsProperties newProperties(Map<String, String> properties, String destination) {
+        return new OssHdfsProperties(properties);
     }
 
     @Override

@@ -17,6 +17,7 @@
 
 package org.apache.doris.fs;
 
+import org.apache.doris.connector.iceberg.IcebergCatalogFactory;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.foundation.property.StoragePropertiesException;
@@ -68,6 +69,40 @@ public class SpiBindRoutingParityTest {
             Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
         }
         Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of(key, "true")));
+    }
+
+    @Test
+    public void testS3aTimeoutsStayWithTheWarehouse() {
+        Map<String, String> timeouts = Map.of("fs.s3a.connection.request.timeout", "15000",
+                "fs.s3a.connection.establish.timeout", "2500", "fs.s3a.connection.timeout", "5000");
+        for (Map<String, String> store : List.of(
+                Map.of("s3.endpoint", "http://localhost:9000", "s3.region", "us-east-1"),
+                Map.of("s3.endpoint", "s3.us-east-1.amazonaws.com", "s3.region", "us-east-1"),
+                Map.of("obs.endpoint", "obs.cn-north-4.myhuaweicloud.com",
+                        "obs.access_key", "ak", "obs.secret_key", "sk"),
+                Map.of("oss.endpoint", "oss-cn-hangzhou.aliyuncs.com",
+                        "oss.access_key", "ak", "oss.secret_key", "sk"),
+                Map.of("cos.endpoint", "cos.ap-guangzhou.myqcloud.com",
+                        "cos.access_key", "ak", "cos.secret_key", "sk"))) {
+            Map<String, String> props = new HashMap<>(store);
+            props.put("warehouse", "s3a://warehouse/");
+            props.putAll(timeouts);
+            List<FileSystemProperties> bindings = manager.bindAll(props);
+            Assertions.assertEquals("HDFS", bindings.get(0).providerName());
+            Map<String, String> merged = new HashMap<>();
+            IcebergCatalogFactory.selectEffectiveStorages(bindings).forEach(storage ->
+                    storage.toHadoopProperties().ifPresent(h -> merged.putAll(h.toHadoopConfigurationMap())));
+            var configuration = IcebergCatalogFactory.buildHadoopConfiguration(props, merged);
+            timeouts.forEach((key, value) -> {
+                Assertions.assertEquals(value, configuration.get(key));
+                Assertions.assertFalse(bindings.get(0).rawProperties().containsKey(key));
+                Assertions.assertEquals(value, bindings.get(1).rawProperties().get(key));
+            });
+            props.put("fs.s3a.connection.request.timeout", "${unresolved}");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+        }
+        timeouts.forEach((key, value) -> Assertions.assertThrows(IllegalArgumentException.class,
+                () -> manager.bindAll(Map.of(key, value))));
     }
 
     @Test

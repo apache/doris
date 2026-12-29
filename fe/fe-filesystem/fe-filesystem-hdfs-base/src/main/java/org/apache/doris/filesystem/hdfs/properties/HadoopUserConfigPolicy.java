@@ -86,9 +86,8 @@ final class HadoopUserConfigPolicy {
     }
 
     static Map<String, String> select(Map<String, String> raw, Map<String, String> bound,
-            Map<String, String> xml, Set<String> schemes, String exportPath) {
+            Map<String, String> xml, Set<String> schemes, String exportPath, Set<String> haKeys) {
         Map<String, String> selected = new HashMap<>();
-        Set<String> haKeys = activeHaKeys(raw, xml);
         raw.forEach((key, value) -> {
             String lower = key.trim().toLowerCase(Locale.ROOT);
             boolean hadoopKey = lower.startsWith("fs.") || lower.startsWith("hadoop.")

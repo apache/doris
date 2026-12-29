@@ -24,6 +24,7 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.UserException;
 import org.apache.doris.common.util.NetUtils;
+import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.storage.StorageAdapter;
 import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
@@ -39,6 +40,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.ServiceLoader;
+import java.util.Set;
 
 /**
  * Factory for filesystem instances.
@@ -131,16 +133,23 @@ public final class FileSystemFactory {
      */
     public static List<org.apache.doris.filesystem.properties.StorageProperties> bindAllStorageProperties(
             Map<String, String> properties) {
+        return bindAllStorageProperties(properties, Set.of());
+    }
+
+    public static List<org.apache.doris.filesystem.properties.StorageProperties> bindAllStorageProperties(
+            Map<String, String> properties, Set<String> submitted) {
+        Set<String> inherited = CatalogProperty.inheritedHaKeys(properties, submitted);
         FileSystemPluginManager mgr = pluginManager;
         if (mgr != null) {
-            return new ArrayList<>(mgr.bindAll(properties));
+            return new ArrayList<>(mgr.bindAll(properties, inherited));
         }
         // Fallback: ServiceLoader discovery (unit-test / migration path), mirroring getFileSystem(Map).
         List<org.apache.doris.filesystem.properties.StorageProperties> result = new ArrayList<>();
         for (FileSystemProvider provider : getProviders()) {
             if (provider.supports(properties)) {
                 try {
-                    result.add(provider.bind(properties));
+                    result.add(inherited.isEmpty() ? provider.bind(properties)
+                            : provider.bindForCatalog(properties, inherited));
                 } catch (UnsupportedOperationException e) {
                     LOG.debug("FileSystemProvider {} has no typed binding; skipping in "
                             + "bindAllStorageProperties", provider.name());

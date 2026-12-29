@@ -349,6 +349,8 @@ public class ExportJob implements Writable {
             statementContext.setConnectContext(connectContext);
         }
 
+        // Cleanup and all asynchronous writers must see the same mount table.
+        statementContext.setExportStorageSnapshot(brokerDesc.getExportStorageSnapshot());
         StatementBase statementBase = new LogicalPlanAdapter(outfileLogicalPlan, statementContext);
         statementBase.setOrigStmt(new OriginStatement("", 0));
         return statementBase;

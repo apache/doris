@@ -19,8 +19,6 @@ package org.apache.doris.filesystem.hdfs;
 
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.hdfs.properties.HdfsProperties;
-import org.apache.doris.filesystem.hdfs.properties.HdfsPropertiesUtils;
-import org.apache.doris.filesystem.spi.FileSystemProvider;
 
 import org.apache.hadoop.conf.Configuration;
 
@@ -42,7 +40,7 @@ import java.util.Set;
  * {@code hdfs}/{@code viewfs} are claimed here; the {@code _STORAGE_TYPE_} "HDFS" marker is only a
  * fallback when there is no uri scheme.</p>
  */
-public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties> {
+public class HdfsFileSystemProvider implements HdfsCompatibleProvider<HdfsProperties> {
 
     public static final Set<String> SUPPORTED_SCHEMES = Set.of("hdfs", "viewfs");
 
@@ -76,7 +74,8 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
     }
 
     @Override
-    public Map<String, String> storagePolicyOverrides(Map<String, String> clientProperties) {
+    public Map<String, String> storagePolicyOverrides(Map<String, String> resource) {
+        Map<String, String> clientProperties = new HdfsProperties(resource).storagePolicyConfig();
         // The task does not send the XML variables referenced by these flags. Resolve booleans
         // with Hadoop, but leave socket path variables for the process that opens the socket.
         Configuration config = HdfsConfigBuilder.build(clientProperties);
@@ -98,20 +97,20 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
     }
 
     @Override
-    public Set<String> inactiveCatalogKeys(Map<String, String> properties) {
-        return HdfsPropertiesUtils.inactiveHaKeys(properties);
-    }
-
-    @Override
     public HdfsProperties bind(Map<String, String> properties) {
         return bindForExport(properties, null);
     }
 
     @Override
     public HdfsProperties bindForExport(Map<String, String> properties, String destination) {
-        HdfsProperties hdfsProperties = new HdfsProperties(properties, destination);
-        hdfsProperties.initNormalizeAndCheckProps();
-        return hdfsProperties;
+        HdfsProperties bound = newProperties(properties, destination);
+        bound.initNormalizeAndCheckProps();
+        return bound;
+    }
+
+    @Override
+    public HdfsProperties newProperties(Map<String, String> properties, String destination) {
+        return new HdfsProperties(properties, destination);
     }
 
     @Override

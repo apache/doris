@@ -35,6 +35,7 @@ import org.mockito.Mockito;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
@@ -72,6 +73,18 @@ public class HdfsResourceTest {
             checkShortCircuit(ImmutableMap.of(xml, "flag.xml"), "true");
             checkShortCircuit(ImmutableMap.of(xml, "legacy.xml"), "true");
             checkShortCircuit(ImmutableMap.of(xml, "legacy.xml", flag, "false"), "false");
+            // The receiving BE has the HA topology in its own hdfs-site.xml.
+            Map<String, String> resource = new HashMap<>(Map.of("fs.defaultFS", "hdfs://cold",
+                    "dfs.nameservices", "cold", "root_path", "/cold", xml, "site.xml"));
+            THdfsParams params = HdfsResource.storagePolicyParams(resource);
+            Assertions.assertEquals("hdfs://cold", params.getFsName());
+            Map<String, String> sent = params.getHdfsConf().stream()
+                    .collect(Collectors.toMap(THdfsConf::getKey, THdfsConf::getValue));
+            Assertions.assertEquals("cold", sent.get("dfs.nameservices"));
+            Assertions.assertEquals("/test/socket", sent.get(HdfsResource.HADOOP_SOCKET_PATH));
+            resource.put("fs.unlisted", "unsupported");
+            Assertions.assertThrows(IllegalArgumentException.class, () -> HdfsResource.storagePolicyParams(resource));
+
             Map<String, String> policy = storagePolicyConf("socket.xml", "true");
             Assertions.assertEquals("/test/socket", policy.get(HdfsResource.HADOOP_SOCKET_PATH));
             Assertions.assertEquals("true", policy.get(flag));

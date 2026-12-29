@@ -46,7 +46,8 @@ suite("test_hive_mixed_hadoop_bindings", "p0,external") {
     sql """create catalog test_hive_minio_hdfs properties (
         "type" = "hms", "hive.metastore.uris" = "thrift://127.0.0.1:9083", "test_connection" = "false",
         "s3.endpoint" = "http://127.0.0.1:9000", "s3.region" = "us-east-1",
-        "warehouse" = "s3a://warehouse/", "fs.s3a.path.style.access" = "true", "fs.s3a.connection.maximum" = "80"
+        "warehouse" = "s3a://warehouse/", "fs.s3a.path.style.access" = "true", "fs.s3a.connection.maximum" = "80",
+        "fs.s3a.connection.request.timeout" = "15000", "fs.s3a.connection.establish.timeout" = "2500"
     )"""
     test {
         sql """alter catalog test_hive_minio_hdfs set properties ("fs.s3a.unknown" = "unused")"""

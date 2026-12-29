@@ -83,6 +83,10 @@ public class BrokerDesc extends StorageDesc implements Writable {
     }
 
     public BrokerDesc(String name, Map<String, String> properties, String exportPath) {
+        this(name, properties, exportPath, null);
+    }
+
+    BrokerDesc(String name, Map<String, String> properties, String exportPath, StorageAdapter exportStorage) {
         this.name = name;
         this.properties = Maps.newHashMap();
         if (properties != null) {
@@ -100,7 +104,8 @@ public class BrokerDesc extends StorageDesc implements Writable {
         if (MapUtils.isNotEmpty(this.properties)) {
             try {
                 // Bind the primary storage adapter from the given configuration
-                this.storageAdapter = StorageAdapter.of(this.properties, exportPath);
+                this.storageAdapter = exportStorage == null ? StorageAdapter.of(this.properties, exportPath)
+                        : exportStorage.rebindForExport(this.properties, exportPath);
                 // OSS-HDFS has a distinct provider identity but uses the Hadoop writer for OUTFILE.
                 this.storageType = exportPath != null && storageAdapter.getType() == StorageTypeId.OSS_HDFS
                         ? StorageType.HDFS : StorageType.valueOfIgnoreCase(storageAdapter.getStorageName());
@@ -142,13 +147,17 @@ public class BrokerDesc extends StorageDesc implements Writable {
                 if (properties.containsKey("hadoop.config.resources")
                         || properties.containsKey("oss.hdfs.hadoop.config.resources")) {
                     exportHadoopProperties = this.properties;
-                    // A routing hint alone lets old readers restore the job without loading XML.
+                    // Old readers skip binding an empty non-broker map, even on an OSS-HDFS-only FE.
                     this.properties = Maps.newHashMap();
-                    this.properties.put("fs.hdfs.support", "true");
                 }
             }
         }
 
+    }
+
+    /** Only a live XML-backed EXPORT has a site snapshot. It is never serialized. */
+    public StorageAdapter getExportStorageSnapshot() {
+        return exportHadoopProperties == null ? null : storageAdapter;
     }
 
     @Override

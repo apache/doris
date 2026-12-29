@@ -516,9 +516,10 @@ suite("test_insert_into_hdfs_tvf", "p0,external") {
                     "format" = "csv", "hadoop.username" = "${hdfsUserName}",
                     "hadoop.config.resources" = "${resource.fileName}",
                     "delete_existing_files" = "true") SELECT ${row}"""
+                def tag = row == 1 ? "viewfs_initial" : "viewfs_overwrite"
+                "order_qt_${tag}"("""SELECT * FROM hdfs(
+                    ${hdfsReadProps("viewfs_overwrite/*", "csv")})""")
             }
-            order_qt_viewfs_overwrite """SELECT * FROM hdfs(
-                ${hdfsReadProps("viewfs_overwrite/*", "csv")})"""
         } finally {
             Files.delete(resource)
         }

@@ -189,20 +189,6 @@ public class HdfsPropertiesUtils {
         }
     }
 
-    /** ALTER overlays the saved map. Compare complete keys, since nameservice IDs may contain dots. */
-    public static Set<String> inactiveHaKeys(Map<String, String> properties) {
-        Set<String> inherited = properties.keySet().stream()
-                .filter(HadoopUserConfigPolicy::isHaKey).collect(Collectors.toSet());
-        if (inherited.isEmpty()) {
-            return Set.of();
-        }
-        Map<String, String> site = HdfsConfigFileLoader.load(properties.get("hadoop.config.resources"));
-        // Moving to a standalone NameNode retires the entire previous topology. The caller
-        // always keeps newly submitted keys for normal validation.
-        inherited.removeAll(HadoopUserConfigPolicy.activeHaKeys(properties, site));
-        return inherited;
-    }
-
     /**
      * Validate the required HDFS HA configuration properties.
      *

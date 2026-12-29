@@ -19,8 +19,8 @@ package org.apache.doris.filesystem.jfs;
 
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.hdfs.DFSFileSystem;
+import org.apache.doris.filesystem.hdfs.HdfsCompatibleProvider;
 import org.apache.doris.filesystem.jfs.properties.JfsProperties;
-import org.apache.doris.filesystem.spi.FileSystemProvider;
 
 import org.apache.commons.lang3.StringUtils;
 
@@ -32,7 +32,7 @@ import java.util.Map;
  * Routing is by URI scheme only; fe-core marks jfs as the generic "HDFS" storage type, so scheme
  * is what keeps this disjoint from {@code HdfsFileSystemProvider}.
  */
-public class JfsFileSystemProvider implements FileSystemProvider<JfsProperties> {
+public class JfsFileSystemProvider implements HdfsCompatibleProvider<JfsProperties> {
 
     @Override
     public boolean supports(Map<String, String> properties) {
@@ -49,9 +49,14 @@ public class JfsFileSystemProvider implements FileSystemProvider<JfsProperties> 
 
     @Override
     public JfsProperties bind(Map<String, String> properties) {
-        JfsProperties jfsProperties = new JfsProperties(properties);
-        jfsProperties.initNormalizeAndCheckProps();
-        return jfsProperties;
+        JfsProperties bound = newProperties(properties, null);
+        bound.initNormalizeAndCheckProps();
+        return bound;
+    }
+
+    @Override
+    public JfsProperties newProperties(Map<String, String> properties, String destination) {
+        return new JfsProperties(properties);
     }
 
     @Override

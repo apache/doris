@@ -115,6 +115,9 @@ public abstract class HdfsCompatibleProperties
     protected Map<String, String> backendConfigProperties;
 
     private Map<String, String> matchedProperties = Collections.emptyMap();
+    // Null before the first read. Rebinding an EXPORT uses only this XML, never merged SQL options.
+    private Map<String, String> siteConfig;
+    private Set<String> inheritedKeys = Set.of();
 
     // Lazily created: Kerberos construction performs the actual JAAS login, which must not
     // happen at bind() time (tests and pure planning paths never touch the KDC).
@@ -133,10 +136,24 @@ public abstract class HdfsCompatibleProperties
      * subclass.
      */
     public void initNormalizeAndCheckProps() {
+        bindDeclaredProperties();
+        doInitNormalizeAndCheckProps();
+    }
+
+    protected void bindDeclaredProperties() {
         ConnectorPropertiesUtils.bindConnectorProperties(this, origProps);
         this.matchedProperties = Collections.unmodifiableMap(collectMatchedProperties());
         checkRequiredProperties();
-        doInitNormalizeAndCheckProps();
+    }
+
+    public void initForExport(HdfsCompatibleProperties original) {
+        siteConfig = original.siteConfig;
+        initNormalizeAndCheckProps();
+    }
+
+    public void initForCatalog(Set<String> inheritedKeys) {
+        this.inheritedKeys = inheritedKeys;
+        initNormalizeAndCheckProps();
     }
 
     private Map<String, String> collectMatchedProperties() {
@@ -351,9 +368,18 @@ public abstract class HdfsCompatibleProperties
     }
 
     protected Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath) {
-        Map<String, String> config = HdfsConfigFileLoader.load(resourceConfig);
+        if (siteConfig == null) {
+            siteConfig = Collections.unmodifiableMap(HdfsConfigFileLoader.load(resourceConfig));
+        }
+        // Project and validate against the same topology, even if the administrator replaces the XML.
+        Set<String> active = HadoopUserConfigPolicy.activeHaKeys(origProps, siteConfig);
+        if (!inheritedKeys.isEmpty()) {
+            origProps.keySet().removeIf(key -> inheritedKeys.contains(key)
+                    && HadoopUserConfigPolicy.isHaKey(key) && !active.contains(key));
+        }
+        Map<String, String> config = new HashMap<>(siteConfig);
         Map<String, String> overrides = HadoopUserConfigPolicy.select(
-                policyInputs(), matchedProperties, config, getSupportedSchemes(), exportPath);
+                policyInputs(), matchedProperties, config, getSupportedSchemes(), exportPath, active);
         // The policy has checked both aliases. Keep Hadoop's native key consistent with the
         // authentication method selected by the binder when both spellings were supplied.
         if (matchedProperties.containsKey("hdfs.authentication.type")) {

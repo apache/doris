@@ -26,6 +26,8 @@ import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.datasource.property.fileformat.ParquetFileFormatProperties;
+import org.apache.doris.nereids.glue.LogicalPlanAdapter;
+import org.apache.doris.nereids.trees.plans.commands.EmptyCommand;
 import org.apache.doris.persist.gson.GsonUtils;
 
 import org.junit.jupiter.api.Assertions;
@@ -82,7 +84,7 @@ public class ExportJobTest {
             Map<String, String> mixed = Map.of("fs.defaultFS", "hdfs://ns", "hadoop.config.resources", "site.xml",
                     "dfs.nameservices", "ns");
             BrokerDesc restored = replayDescriptor(mixed, "hdfs://ns/out_");
-            assertLegacyRoutingOnly(restored);
+            assertLegacyBindingSkipped(restored);
             Assertions.assertEquals(mixed, restored.getProperties());
             Assertions.assertEquals("host1:8020",
                     restored.getBackendConfigProperties().get("dfs.namenode.rpc-address.ns.nn1"));
@@ -317,14 +319,14 @@ public class ExportJobTest {
 
     @Test
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
-    public void testExportJournalContainsLegacyRoutingHints(@TempDir Path dir) throws Exception {
+    public void testExportJournalSkipsLegacyXmlBinding(@TempDir Path dir) throws Exception {
         Files.writeString(dir.resolve("site.xml"), "<configuration><property><name>fs.defaultFS</name>"
                 + "<value>hdfs://ns</value></property></configuration>");
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
         try {
             Map<String, String> xml = Map.of("hadoop.config.resources", "site.xml");
             BrokerDesc hdfs = replayDescriptor(xml, "hdfs://ns/out_");
-            assertLegacyRoutingOnly(hdfs);
+            assertLegacyBindingSkipped(hdfs);
             Assertions.assertEquals(xml, hdfs.getProperties());
             Assertions.assertFalse(hdfs.getProperties().containsKey("fs.defaultFS"));
             Assertions.assertEquals("hdfs://ns", hdfs.getBackendConfigProperties().get("fs.defaultFS"));
@@ -336,7 +338,7 @@ public class ExportJobTest {
                     "oss.access_key", "test-ak", "oss.secret_key", "test-sk");
             BrokerDesc s3 = new BrokerDesc("S3", StorageType.S3, oss, "oss://bucket/out_");
             BrokerDesc restored = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(s3), BrokerDesc.class);
-            assertLegacyRoutingOnly(restored);
+            assertLegacyBindingSkipped(restored);
             Assertions.assertEquals(oss, restored.getProperties());
             Assertions.assertEquals("OSS_HDFS", restored.getStorageAdapter().getSpiProperties().providerName());
         } finally {
@@ -348,15 +350,64 @@ public class ExportJobTest {
         }
     }
 
-    private static void assertLegacyRoutingOnly(BrokerDesc restored) {
-        // The legacy StorageDesc eagerly rebinds exactly the map under "prop".
-        Assertions.assertEquals(GsonUtils.GSON.toJsonTree(Map.of("fs.hdfs.support", "true")),
+    private static void assertLegacyBindingSkipped(BrokerDesc restored) {
+        // A non-broker descriptor with an empty prop skips eager binding even without the HDFS plugin.
+        Assertions.assertEquals(GsonUtils.GSON.toJsonTree(Map.of()),
                 GsonUtils.GSON.toJsonTree(restored).getAsJsonObject().getAsJsonObject("prop"));
     }
 
     private static BrokerDesc replayDescriptor(Map<String, String> inputs, String path) {
         BrokerDesc desc = new BrokerDesc("HDFS", StorageType.HDFS, inputs, path);
         return GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(desc), BrokerDesc.class);
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    public void testExportWritersUseCleanupMountAfterSiteChange(@TempDir Path dir) throws Exception {
+        String key = "fs.viewfs.mounttable.export.link./data";
+        String uri = "viewfs://export/data/out_";
+        Path site = dir.resolve("export.xml");
+        String xml = "<configuration><property><name>" + key
+                + "</name><value>hdfs://old/data</value></property></configuration>";
+        Files.writeString(site, xml);
+        String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
+        try {
+            Map<String, String> props = Map.of("hadoop.config.resources", "export.xml", "fs.defaultFS",
+                    "viewfs://export", "dfs.replication", "2");
+            BrokerDesc cleanup = new BrokerDesc("HDFS", StorageType.HDFS, props, uri);
+            ExportJob job = new ExportJob(1);
+            job.setFormat("parquet");
+            job.setMaxFileSize("");
+            job.setBrokerDesc(cleanup);
+            Map<String, String> inputs = Deencapsulation.invoke(job, "convertOutfileProperties");
+            Assertions.assertFalse(inputs.containsKey(key));
+            Assertions.assertFalse(GsonUtils.GSON.toJson(cleanup).contains("hdfs://old/data"));
+            Files.writeString(site, xml.replace("old", "new"));
+            Assertions.assertEquals("hdfs://old/data", cleanup.getBackendConfigProperties().get(key));
+            for (int task = 0; task < 2; task++) {
+                LogicalPlanAdapter plan = Deencapsulation.invoke(job, "generateLogicalPlanAdapter", new EmptyCommand());
+                OutFileClause writer = new OutFileClause(uri, "parquet", inputs,
+                        plan.getStatementContext().getExportStorageSnapshot());
+                writer.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id"));
+                Map<String, String> conf = writer.toSinkOptions().getBrokerProperties();
+                Assertions.assertEquals("hdfs://old/data", conf.get(key));
+                Assertions.assertEquals("2", conf.get("dfs.replication"));
+                Assertions.assertEquals("viewfs://export", conf.get("fs.defaultFS"));
+            }
+            BrokerDesc next = new BrokerDesc("HDFS", StorageType.HDFS, props, uri);
+            Assertions.assertEquals("hdfs://new/data", next.getBackendConfigProperties().get(key));
+            Map<String, String> invalid = new HashMap<>(inputs);
+            invalid.put("fs.unlisted", "unsupported");
+            OutFileClause writer = new OutFileClause(uri, "parquet", invalid, cleanup.getExportStorageSnapshot());
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> writer.analyze(List.of(new SlotRef(Type.INT, true)), List.of("id")));
+        } finally {
+            if (previous == null) {
+                System.clearProperty("doris.hadoop.config.dir");
+            } else {
+                System.setProperty("doris.hadoop.config.dir", previous);
+            }
+        }
     }
 
     @Test
