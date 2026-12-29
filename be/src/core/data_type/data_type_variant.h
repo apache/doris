@@ -85,6 +85,7 @@ public:
         node->set_variant_enable_doc_mode(_enable_doc_mode);
     }
     void to_pb_column_meta(PColumnMeta* col_meta) const override;
+    static void adjust_column_meta(PColumnMeta* meta, int be_exec_version);
     int32_t variant_max_subcolumns_count() const { return _max_subcolumns_count; }
     bool enable_doc_mode() const { return _enable_doc_mode; }
 };
