@@ -337,6 +337,12 @@ public:
     }
 
 protected:
+    // Pre-v21 receivers read the nested state even for NULL rows and all-NULL runs.
+    // For MIN(String), omitting Int32(-1) would make them read the next group's value.
+    bool can_skip_null_payload() const {
+        return result_is_nullable && this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION;
+    }
+
     void streaming_serialize(const IColumn** columns, const UInt8* null_map, MutableColumnPtr& dst,
                              size_t num_rows, Arena& arena) const {
         if (num_rows == 0) {
@@ -373,21 +379,15 @@ protected:
                                                                arena);
             return;
         }
-        // Old receivers can decode a NULL row's nested payload in versions below 21.
-        // Keep a valid empty state for them. For example, MIN(String) needs Int32(-1);
-        // zero bytes can make the old reader consume the next row's value instead.
-        // Version 21 receivers skip NULL rows before decoding, so their payload can be empty.
         // A bare column needs a serialized empty state; an empty String is not a TOPN state.
         // Keep only one aligned state alive: wide/string/set states must not grow with batch size.
         Arena state_arena;
         Arena row_arena;
         AggregateDataPtr place = nullptr;
         for (size_t row = 0; row < num_rows; ++row) {
-            if constexpr (result_is_nullable) {
-                if (null_map[row] && this->version >= USE_UNIFIED_NULLABLE_AGGREGATION_VERSION) {
-                    nested_dst->insert_default();
-                    continue;
-                }
+            if (null_map[row] && can_skip_null_payload()) {
+                nested_dst->insert_default();
+                continue;
             }
             if (place == nullptr) {
                 // From version 21, an all-NULL nullable state column needs no temporary state.
@@ -412,14 +412,13 @@ public:
             auto& nested_col = nullable_col.get_nested_column();
             auto& null_map = nullable_col.get_null_map_data();
 
-            bool flag = get_flag(place);
-            if (flag) {
-                nested_function->serialize_without_key_to_column(nested_place(place), nested_col);
-                null_map.push_back(0);
-            } else {
+            const bool is_null = !get_flag(place);
+            if (is_null && can_skip_null_payload()) {
                 nested_col.insert_default();
-                null_map.push_back(1);
+            } else {
+                nested_function->serialize_without_key_to_column(nested_place(place), nested_col);
             }
+            null_map.push_back(is_null);
         } else {
             nested_function->serialize_without_key_to_column(nested_place(place), to);
         }

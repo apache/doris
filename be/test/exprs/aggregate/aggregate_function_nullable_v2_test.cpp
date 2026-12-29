@@ -436,8 +436,33 @@ TEST(NullableAggregationV2Test, GenericRangeReadersAndStateGuardsHonorAlignment)
     EXPECT_EQ(function->creates, function->destroys);
 }
 
-void check_legacy_streaming_null_payload(int version, const char* name) {
-    SCOPED_TRACE(testing::Message() << "version=" << version << ", function=" << name);
+MutableColumnPtr serialize_legacy_string_states(const AggregateFunctionPtr& sender,
+                                                const std::string& incoming, bool use_runs) {
+    auto values = ColumnString::create();
+    values->insert_default();
+    values->insert_value(incoming);
+    auto nulls = ColumnUInt8::create();
+    nulls->get_data().assign({1, 0});
+    auto input = ColumnNullable::create(std::move(values), std::move(nulls));
+    const IColumn* columns[] = {input.get()};
+    Arena arena;
+    auto serialized = sender->create_serialize_column();
+    if (use_runs) {
+        AggregateFunctionGuard state(sender.get());
+        for (size_t row = 0; row < 2; ++row) {
+            sender->add_batch_range(row, row, state.data(), columns, arena, true);
+            sender->serialize_without_key_to_column(state.data(), *serialized);
+            sender->reset(state.data());
+        }
+    } else {
+        sender->streaming_agg_serialize_to_column(columns, serialized, 2, arena);
+    }
+    return serialized;
+}
+
+void check_legacy_streaming_null_payload(int version, const char* name, bool use_runs) {
+    SCOPED_TRACE(testing::Message()
+                 << "version=" << version << ", function=" << name << ", use_runs=" << use_runs);
     const bool is_min = std::string_view(name) == "min";
     const std::string initial = is_min ? "z" : "a";
     const std::string incoming = is_min ? "a" : "z";
@@ -449,16 +474,7 @@ void check_legacy_streaming_null_payload(int version, const char* name) {
     // Group A already has one value. The sender emits only two rows:
     // (A, NULL), then (B, incoming). An empty String payload for A starts
     // at B's bytes. An old reader can then merge B's value into A.
-    auto values = ColumnString::create();
-    values->insert_default();
-    values->insert_value(incoming);
-    auto nulls = ColumnUInt8::create();
-    nulls->get_data().assign({1, 0});
-    auto input = ColumnNullable::create(std::move(values), std::move(nulls));
-    const IColumn* columns[] = {input.get()};
-    Arena arena;
-    auto serialized = sender->create_serialize_column();
-    sender->streaming_agg_serialize_to_column(columns, serialized, 2, arena);
+    auto serialized = serialize_legacy_string_states(sender, incoming, use_runs);
 
     // Use the same Block codec as Exchange. It must preserve both the
     // NULL mark and the readable empty nested state for an old receiver.
@@ -485,6 +501,7 @@ void check_legacy_streaming_null_payload(int version, const char* name) {
     // Thus only the nested states are needed to check the result here.
     // Both destinations are present, including in the selected reader.
     auto receiver = factory.get(name, {type}, nullptr, false, version);
+    Arena arena;
     for (bool selected : {false, true}) {
         SCOPED_TRACE(testing::Message() << "selected=" << selected);
         AggregateFunctionGuard group_a(receiver.get());
@@ -517,9 +534,11 @@ void check_legacy_streaming_null_payload(int version, const char* name) {
 }
 
 TEST(NullableAggregationV2Test, LegacyStreamingNullPayloadDoesNotChangeAnotherGroup) {
-    for (int version : {19, 20}) {
-        for (const auto* name : {"min", "max"}) {
-            check_legacy_streaming_null_payload(version, name);
+    for (int version : {17, 19, 20}) {
+        for (const auto* name : {"min", "max", "any_value"}) {
+            for (bool use_runs : {false, true}) {
+                check_legacy_streaming_null_payload(version, name, use_runs);
+            }
         }
     }
 }

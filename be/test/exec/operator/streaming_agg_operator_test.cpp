@@ -328,6 +328,10 @@ TEST_F(StreamingAggOperatorTest, StringRunsKeepIndependentWinners) {
         if (with_nulls) {
             for (size_t column = 1; column <= 5; ++column) {
                 EXPECT_TRUE(merge_runs(out, column, {1}).is_null());
+                // Current receivers skip NULL runs without reading the nested string.
+                const auto& states =
+                        assert_cast<const ColumnNullable&>(*out.get_by_position(column).column);
+                EXPECT_EQ(states.get_nested_column().get_data_at(1).size, 0);
             }
         }
     }
@@ -349,6 +353,37 @@ TEST_F(StreamingAggOperatorTest, FixedWidthRunsRequireSufficientReduction) {
         ASSERT_TRUE(local_state->do_pre_agg(state.get(), &in, &out).ok());
         ASSERT_EQ(out.rows(), length == 8 ? 256 : 16);
         EXPECT_EQ(merge_runs(out, 1, {0}).get<TYPE_BIGINT>(), length == 8 ? 1 : 16);
+    }
+    EXPECT_TRUE(local_state->close(state.get()).ok());
+}
+
+TEST_F(StreamingAggOperatorTest, NullableBigintRunsRequireAllValidKeys) {
+    const auto integer = std::make_shared<DataTypeInt64>();
+    const auto key_type = make_nullable(integer);
+    ASSERT_TRUE(open_aggregates({}, {key_type}, {create_agg_fn(pool, "count", {}, integer, false)})
+                        .ok());
+    local_state->should_not_do_pre_agg = true;
+    for (size_t rows : {255, 256}) {
+        for (bool has_null : {false, true}) {
+            auto nulls = ColumnUInt8::create(rows, 0);
+            if (has_null) {
+                // NULL and zero share the same nested value but belong to different groups.
+                for (size_t i = 1; i < rows; i += 2) {
+                    nulls->get_data()[i] = 1;
+                }
+            }
+            auto keys = ColumnNullable::create(ColumnInt64::create(rows, 0), std::move(nulls));
+            Block in {{{std::move(keys), key_type, "key"}}};
+            Block out;
+            ASSERT_TRUE(local_state->do_pre_agg(state.get(), &in, &out).ok());
+            const bool compact = rows == 256 && !has_null;
+            ASSERT_EQ(out.rows(), compact ? 1 : rows);
+            EXPECT_EQ(merge_runs(out, 1, {0}).get<TYPE_BIGINT>(), compact ? 256 : 1);
+            const auto& result = *out.get_by_position(0).column;
+            for (size_t i = 0; i < out.rows(); ++i) {
+                EXPECT_EQ(result.is_null_at(i), has_null && i % 2 == 1);
+            }
+        }
     }
     EXPECT_TRUE(local_state->close(state.get()).ok());
 }

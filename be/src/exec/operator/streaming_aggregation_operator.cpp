@@ -353,16 +353,14 @@ namespace {
 // aggregate still merges all partial states for a key, including non-adjacent runs.
 IColumn::Selector find_bigint_runs(const IColumn& column, uint32_t rows,
                                    uint32_t min_rows_per_run) {
-    const IColumn* data = &column;
-    if (column.is_nullable()) {
-        const auto& nullable = assert_cast<const ColumnNullable&>(column);
-        if (nullable.has_null()) {
-            return {};
-        }
-        data = &nullable.get_nested_column();
+    // Reject short blocks and non-BIGINT keys before scanning an all-valid NULL map.
+    if (rows < 256) {
+        return {};
     }
-    const auto* numbers = dynamic_cast<const ColumnInt64*>(data);
-    if (numbers == nullptr || rows < 256) {
+    const auto* nullable = check_and_get_column<ColumnNullable>(column);
+    const auto& data = nullable ? nullable->get_nested_column() : column;
+    const auto* numbers = check_and_get_column<ColumnInt64>(data);
+    if (numbers == nullptr || (nullable && nullable->has_null())) {
         return {};
     }
     const auto& values = numbers->get_data();
