@@ -48,12 +48,15 @@ import org.apache.doris.transaction.PluginDrivenTransactionManager;
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
 import org.mockito.MockedConstruction;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.Map;
@@ -480,6 +483,49 @@ public class ConnectorRewriteDriverTest {
             Mockito.verify(harness.txnManager, Mockito.never()).commit(7L);
             Mockito.verify(harness.rewriteTx, Mockito.never())
                     .registerRewriteSourceFiles(Mockito.any());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void cancellationDoesNotWaitForTransactionCleanup(boolean cancelBeforeCommit) throws Exception {
+        StmtExecutor owner = new StmtExecutor(new ConnectContext(), "");
+        RewriteDrainHarness harness = newDrainHarness(owner);
+        if (cancelBeforeCommit) {
+            Mockito.doAnswer(invocation -> {
+                owner.cancel(Status.CANCELLED, false);
+                return null;
+            }).when(harness.rewriteTx).registerRewriteSourceFiles(Mockito.any());
+        }
+
+        // Keep the owner inside the selected operation until a separate cancellation thread returns.
+        Runnable cancel = () -> Assertions.assertTimeoutPreemptively(Duration.ofSeconds(5),
+                () -> owner.cancel(Status.CANCELLED, false));
+        Mockito.doAnswer(invocation -> {
+            cancel.run();
+            throw new UserException("commit rejected");
+        }).when(harness.txnManager).commit(7L);
+        Mockito.doAnswer(invocation -> {
+            cancel.run();
+            return null;
+        }).when(harness.txnManager).rollback(7L);
+
+        try (MockedStatic<Env> envStatic = Mockito.mockStatic(Env.class);
+                MockedConstruction<ConnectorRewriteGroupTask> tasks = Mockito.mockConstruction(
+                        ConnectorRewriteGroupTask.class, (task, construction) -> {
+                            ConnectorRewriteGroupTask.RewriteResultCallback callback =
+                                    (ConnectorRewriteGroupTask.RewriteResultCallback) construction.arguments().get(5);
+                            callback.onTaskCompleted((long) construction.getCount());
+                        })) {
+            envStatic.when(Env::getCurrentEnv).thenReturn(harness.env);
+            UserException error = Assertions.assertThrows(UserException.class, harness.driver::run);
+            Assertions.assertTrue(error.getMessage().contains(cancelBeforeCommit
+                    ? "Rewrite is cancelled" : "commit rejected"), error.getMessage());
+            Mockito.verify(harness.txnManager, Mockito.times(cancelBeforeCommit ? 0 : 1)).commit(7L);
+            Mockito.verify(harness.txnManager, Mockito.times(cancelBeforeCommit ? 1 : 0)).rollback(7L);
+            for (ConnectorRewriteGroupTask task : tasks.constructed()) {
+                Mockito.verify(task, Mockito.atLeastOnce()).cancel();
+            }
         }
     }
 

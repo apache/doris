@@ -256,17 +256,17 @@ public class ConnectorRewriteDriver {
                 throw new UserException("Failed to rewrite data files: " + e.getMessage(), e);
             }
 
-            // STEP 4: commit once, serialized on cancelLock with the outer cancellation handoff. Cancellation
-            // that wins the lock first rolls back instead of committing; cancellation that arrives while the
-            // critical section runs is linearized after the commit. The manager deregisters the transaction on
-            // both success and failure, so a failed commit needs no rollback — surface it directly.
+            // STEP 4: decide once under cancelLock. The cancellation callback must not wait for
+            // catalog I/O or file cleanup, and a later cancellation cannot reverse the decision.
+            boolean cancelled;
             synchronized (cancelLock) {
-                if (isOuterCancelled()) {
-                    txnManager.rollback(txnId);
-                    throw cancelledException();
-                }
-                txnManager.commit(txnId);
+                cancelled = isOuterCancelled();
             }
+            if (cancelled) {
+                txnManager.rollback(txnId);
+                throw cancelledException();
+            }
+            txnManager.commit(txnId);
         } finally {
             clearCancelHandoff();
         }
