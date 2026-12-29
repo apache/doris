@@ -141,10 +141,7 @@ final class IcebergCacheSizeEstimator {
         if (!(table instanceof HasTableOperations)) {
             return true;
         }
-        return areSnapshotsLoaded(((HasTableOperations) table).operations().current());
-    }
-
-    static boolean areSnapshotsLoaded(TableMetadata metadata) {
+        TableMetadata metadata = ((HasTableOperations) table).operations().current();
         try {
             return TABLE_METADATA_SNAPSHOTS_LOADED.getBoolean(metadata);
         } catch (IllegalAccessException e) {
@@ -157,10 +154,8 @@ final class IcebergCacheSizeEstimator {
     }
 
     static long estimatePartitionKey(Key key) {
-        long bytes = add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id));
-        bytes = add(bytes, JvmSizeUtils.stringSize(key.tableUuid));
-        bytes = add(bytes, JvmSizeUtils.stringSize(key.metadataLocation));
-        return Math.max(bytes, ReflectiveObjectSizeEstimator.estimate(key));
+        return Math.max(add(PARTITION_KEY_SHALLOW_BYTES, estimateTableIdentifier(key.id)),
+                ReflectiveObjectSizeEstimator.estimate(key));
     }
 
     static long estimatePartitions(List<IcebergRawPartition> partitions) {
@@ -213,8 +208,8 @@ final class IcebergCacheSizeEstimator {
     }
 
     static MetaCacheSizeEstimate estimateMvccPartitionViewEntry(
-            Key key, ConnectorMvccPartitionView view) {
-        long bytes = add(estimatePartitionKey(key), MVCC_PARTITION_VIEW_SHALLOW_BYTES);
+            ConnectorTableKey key, ConnectorMvccPartitionView view) {
+        long bytes = add(estimateConnectorTableKey(key), MVCC_PARTITION_VIEW_SHALLOW_BYTES);
         bytes = add(bytes, JvmSizeUtils.instanceSize(ArrayList.class));
         bytes = add(bytes, estimateListStructure(view.getPartitions()));
         for (ConnectorMvccPartition partition : view.getPartitions()) {

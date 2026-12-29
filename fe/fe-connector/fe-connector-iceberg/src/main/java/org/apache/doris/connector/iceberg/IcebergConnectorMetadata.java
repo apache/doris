@@ -226,7 +226,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     // (raw rows): a hit skips the derived-view BUILD, keyed by (db, table, snapshotId, schemaId). Two typed fields
     // because getMvccPartitionView and listPartitions return different derived types. Consumed by
     // getMvccPartitionView / listPartitions respectively.
-    private final IcebergPartitionCache.RangeViews mvccPartitionViewCache;
+    private final ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache;
     private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache;
     private final IcebergCatalogResourceTracker resourceTracker;
 
@@ -274,7 +274,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             ConnectorContext context, IcebergLatestSnapshotCache latestSnapshotCache,
             IcebergTableCache tableCache, IcebergPartitionCache partitionCache,
             IcebergCommentCache commentCache,
-            IcebergPartitionCache.RangeViews mvccPartitionViewCache,
+            ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache) {
         this(catalogOps, catalogProps, context, latestSnapshotCache, tableCache, partitionCache, commentCache,
                 mvccPartitionViewCache, listPartitionsViewCache, null);
@@ -284,7 +284,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             ConnectorContext context, IcebergLatestSnapshotCache latestSnapshotCache,
             IcebergTableCache tableCache, IcebergPartitionCache partitionCache,
             IcebergCommentCache commentCache,
-            IcebergPartitionCache.RangeViews mvccPartitionViewCache,
+            ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache,
             IcebergCatalogResourceTracker resourceTracker) {
         this.catalogOps = catalogOps;
@@ -2901,12 +2901,12 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
                 }
                 Table table = resolveTableForRead(session, iceHandle);
-                IcebergPartitionCache.Key key = IcebergPartitionCache.Key.forRange(table,
-                        TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()),
-                        iceHandle.getSnapshotId(), iceHandle.getSchemaId());
-                if (key == null || !IcebergPartitionUtils.canReusePartitionView(table)) {
-                    return Optional.of(buildMvccPartitionView(table, iceHandle));
-                }
+                // Spec and format changes can leave the snapshot and schema ids intact. Reserve the low bit
+                // for format support so an upgrade cannot reuse a derived view with a now-unsupported bound.
+                long generation = 2L * table.spec().specId()
+                        + (iceHandle.getSnapshotId() >= 0 && IcebergPartitionUtils.supportsRangeRowCount(table) ? 1 : 0);
+                ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
+                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(), generation);
                 return Optional.of(mvccPartitionViewCache.get(key,
                         () -> buildMvccPartitionView(table, iceHandle)));
             });
@@ -2986,8 +2986,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         try {
             return executeAuthenticated(() -> {
                 Table table = resolveTableForRead(session, iceHandle);
-                return IcebergPartitionUtils.canReusePartitionView(table)
-                        ? metadataVersion(table, iceHandle) : Optional.empty();
+                return metadataVersion(table, iceHandle);
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(iceHandle, e,

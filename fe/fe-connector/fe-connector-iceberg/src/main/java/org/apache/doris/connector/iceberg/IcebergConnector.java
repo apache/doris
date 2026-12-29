@@ -39,6 +39,7 @@ import org.apache.doris.connector.spi.ConnectorTestResult;
 import org.apache.doris.connector.spi.ConnectorValidationContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureOps;
 import org.apache.doris.connector.spi.scan.ConnectorScanPlanProvider;
 import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
@@ -233,7 +234,7 @@ public class IcebergConnector implements Connector {
     // deduped by partitionCache, so two derived caches never double-scan remotely. Authorization-sensitive
     // projection like partitionCache: disabled (null) under iceberg.rest.session=user so a shared
     // (no user dimension) hit cannot disclose one user's partition view; kept for every other flavor.
-    private final IcebergPartitionCache.RangeViews // null under session=user
+    private final ConnectorMetadataCache<ConnectorMvccPartitionView> // null under session=user
             mvccPartitionViewCache;
     private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> // null under session=user
             listPartitionsViewCache;
@@ -334,7 +335,10 @@ public class IcebergConnector implements Connector {
         // framework's CacheSpec (default ON / 24h / 1000). Two typed instances (MVCC view + partition-info list).
         this.mvccPartitionViewCache = isUserSessionEnabled()
                 ? null
-                : new IcebergPartitionCache.RangeViews(metaCache, this.properties);
+                : new ConnectorMetadataCache<>(metaCache, "iceberg.mvcc-partition-view",
+                        "iceberg", "partition_view", this.properties,
+                        key -> ScopePath.table(key.getDb(), key.getTable()),
+                        IcebergCacheSizeEstimator::estimateMvccPartitionViewEntry);
         this.listPartitionsViewCache = isUserSessionEnabled()
                 ? null
                 : new ConnectorMetadataCache<>(metaCache, "iceberg.list-partitions-view",
@@ -814,7 +818,7 @@ public class IcebergConnector implements Connector {
     }
 
     /** Test-only: the derived MVCC partition-view cache (PERF-06), or {@code null} for a session=user catalog. */
-    IcebergPartitionCache.RangeViews mvccPartitionViewCacheForTest() {
+    ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCacheForTest() {
         return mvccPartitionViewCache;
     }
 
