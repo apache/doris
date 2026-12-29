@@ -4,6 +4,7 @@ go 1.20
 
 require (
 	github.com/elastic/beats/v7 v7.17.5
+	github.com/go-sql-driver/mysql v1.5.0
 	github.com/google/uuid v1.6.0
 	github.com/stretchr/testify v1.7.0
 	gotest.tools v2.2.0+incompatible
@@ -54,7 +55,6 @@ require (
 	github.com/go-logr/logr v0.4.0 // indirect
 	github.com/go-ole/go-ole v1.2.5-0.20190920104607-14974a1cf647 // indirect
 	github.com/go-sourcemap/sourcemap v2.1.2+incompatible // indirect
-	github.com/go-sql-driver/mysql v1.5.0 // indirect
 	github.com/gocarina/gocsv v0.0.0-20170324095351-ffef3ffc77be // indirect
 	github.com/godbus/dbus v0.0.0-20190422162347-ade71ed3457e // indirect
 	github.com/godbus/dbus/v5 v5.0.5 // indirect

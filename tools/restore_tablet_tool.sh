@@ -30,9 +30,10 @@ Description:
             12347,11111
 
 Usage: $0 <options>
+    Set DORIS_HTTP_TOKEN to the target BE's http_token. Leave it unset for legacy BEs.
     Optional options:
         -h | --help         print help info
-        -b | --backend      backend http service, default: http://127.0.0.1/8040
+        -b | --backend      backend http service, default: http://127.0.0.1:8040
         -t | --tablet_id    tablet id to restore
         -s | --schema_hash  tablet related schema hash
         -f | --file         file with lines containing comma-split tablet id and schema hash
@@ -52,14 +53,14 @@ Examples:
 if ! OPTS=$(getopt \
     -n "$0" \
     -o 'b:t:s:f:' \
-    -l 'server:,tablet_id:,schema_hash:,file:,help' \
+    -l 'backend:,tablet_id:,schema_hash:,file:,help' \
     -- "$@"); then
     usage
 fi
 
 eval set -- "${OPTS}"
 
-SERVER='http://127.0.0.1/8040'
+SERVER='http://127.0.0.1:8040'
 TABLET_ID=''
 SCHEMA_HASH=''
 FILENAME=''
@@ -100,7 +101,13 @@ done
 
 restore_tablet() {
     echo "start to restore tablet id:$2, schema hash:$3"
-    curl -X POST "$1/api/restore_tablet?tablet_id=$2&schema_hash=$3"
+    local url="$1/api/restore_tablet?tablet_id=$2&schema_hash=$3"
+    if [[ -n "${DORIS_HTTP_TOKEN:-}" ]]; then
+        # Read the token from stdin so it is not part of the curl command line.
+        printf '%s' "$DORIS_HTTP_TOKEN" | curl -fsS -G -X POST --data-urlencode token@- "$url" || return 1
+    else
+        curl -fsS -X POST "$url" || return 1
+    fi
     echo -e "\n"
 }
 
@@ -111,8 +118,8 @@ if ${BATCH_MODE}; then
         read -r -a fields <<<"${line/,/ }"
         TABLET_ID="${fields[0]}"
         SCHEMA_HASH="${fields[1]}"
-        restore_tablet "${SERVER}" "${TABLET_ID}" "${SCHEMA_HASH}"
+        restore_tablet "${SERVER}" "${TABLET_ID}" "${SCHEMA_HASH}" || exit 1
     done <"${FILENAME}"
 else
-    restore_tablet "${SERVER}" "${TABLET_ID}" "${SCHEMA_HASH}"
+    restore_tablet "${SERVER}" "${TABLET_ID}" "${SCHEMA_HASH}" || exit 1
 fi
