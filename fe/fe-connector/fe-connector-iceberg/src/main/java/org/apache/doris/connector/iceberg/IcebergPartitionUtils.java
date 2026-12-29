@@ -1018,11 +1018,11 @@ final class IcebergPartitionUtils {
         Snapshot scanSnapshot = scan.snapshot();
         List<IcebergRawPartition> partitions = new ArrayList<>();
         try (CloseableIterable<FileScanTask> scanTasks = scan.planFiles()) {
-            // This cache key includes the current spec, not retained specs or the table format. Derive the
-            // candidate from the pinned manifest list. The RANGE view checks its own frozen format on publication.
-            List<PartitionField> fields = table.spec().fields();
-            long rowCountUpperBound = fields.size() == 1 && isTimePartitionTransform(fields.get(0))
-                    && scanSnapshot.manifestListLocation() != null
+            // The default spec can change or reuse an ID after cleanup. Spec 0 is stable while the pinned
+            // snapshot references it. The RANGE view checks its own frozen format on publication.
+            PartitionSpec specZero = table.specs().get(0);
+            long rowCountUpperBound = specZero != null && specZero.fields().size() == 1
+                    && isTimePartitionTransform(specZero.fields().get(0)) && scanSnapshot.manifestListLocation() != null
                     ? specZeroSnapshotRowCountUpperBound(scanSnapshot.allManifests(partitionsTable.io()))
                     : ConnectorPartitionInfo.UNKNOWN;
             for (FileScanTask task : scanTasks) {

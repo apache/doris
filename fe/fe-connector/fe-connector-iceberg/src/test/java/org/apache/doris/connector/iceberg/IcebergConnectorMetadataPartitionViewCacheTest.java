@@ -576,6 +576,32 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
+    public void reusedDefaultSpecIdKeepsTheSharedSnapshotBound() {
+        TwoSnap f = twoSnapshotTable();
+        // Spec 1 has two fields. Warm SHOW while it is the default and has no files.
+        f.table.updateSpec().addField("id").commit();
+        Assertions.assertEquals(1, f.table.spec().specId());
+        Assertions.assertFalse(IcebergPartitionUtils.isValidRelatedTable(f.table));
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        IcebergPartitionCache raw = new IcebergPartitionCache(3600, 10);
+        Assertions.assertEquals(2, IcebergPartitionUtils.listPartitionNames(f.table, id, raw).size());
+
+        // Restore the original default, clean the unused spec, then reuse its ID for a time transform.
+        f.table.updateSpec().removeField("id").commit();
+        Assertions.assertEquals(0, f.table.spec().specId());
+        f.table.expireSnapshots().cleanExpiredMetadata(true).cleanExpiredFiles(false).commit();
+        Assertions.assertEquals(1, f.table.specs().size());
+        f.table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        Assertions.assertEquals(1, f.table.spec().specId());
+        Assertions.assertEquals(f.s2, f.table.currentSnapshot().snapshotId());
+        Assertions.assertEquals(f.schemaId, f.table.schema().schemaId());
+        Assertions.assertTrue(IcebergPartitionUtils.isValidRelatedTable(f.table));
+        Assertions.assertEquals(List.of(2L, 2L),
+                rowCounts(IcebergPartitionUtils.buildMvccPartitionView(f.table, f.s2, id, raw)));
+        Assertions.assertEquals(1, raw.loadCountForTest());
+    }
+
+    @Test
     public void metadataOnlyUpgradeSuppressesCachedRangeBound() {
         TwoSnap f = twoSnapshotTable();
         f.table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
