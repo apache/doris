@@ -529,7 +529,13 @@ public class StatementContext implements Closeable {
         if (preloadingQuerySchemas) {
             return querySchemas.computeIfAbsent(catalog, key -> {
                 key.makeSureInitialized();
-                return Pair.of(key.getJdbcClient(), new HashMap<>());
+                // A reset can clear the client after initialization. Two resets must never
+                // make two missing client references look like a stable binding.
+                JdbcClient client = key.getJdbcClient();
+                if (client == null) {
+                    throw new AnalysisException("JDBC query catalog changed during planning, please retry");
+                }
+                return Pair.of(client, new HashMap<>());
             }).second.computeIfAbsent(query, catalog::getColumnsFromQuery);
         }
         synchronized (catalog) {

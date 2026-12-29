@@ -92,8 +92,17 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
     public void doNotPrepareAgainstAReplacedCatalogUnderLock() throws Exception {
         JdbcExternalCatalog original = Mockito.mock(JdbcExternalCatalog.class);
         JdbcExternalCatalog replacement = Mockito.mock(JdbcExternalCatalog.class);
+        Mockito.doReturn(Mockito.mock(JdbcClient.class)).when(original).getJdbcClient();
         assertCatalogChangeFails(original, replacement);
         Mockito.verify(replacement, Mockito.never()).getColumnsFromQuery(Mockito.anyString());
+    }
+
+    @Test
+    public void rejectMissingClientBeforePrepare() throws Exception {
+        JdbcExternalCatalog catalog = Mockito.mock(JdbcExternalCatalog.class);
+        Mockito.when(catalog.getJdbcClient()).thenReturn(null);
+        assertCatalogChangeFails(catalog, catalog);
+        Mockito.verify(catalog, Mockito.never()).getColumnsFromQuery(Mockito.anyString());
     }
 
     @Test
@@ -195,6 +204,7 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
         int version = index.getSchemaVersion();
         AtomicInteger prepares = new AtomicInteger();
         JdbcExternalCatalog catalog = Mockito.mock(JdbcExternalCatalog.class);
+        Mockito.doReturn(Mockito.mock(JdbcClient.class)).when(catalog).getJdbcClient();
         Mockito.when(catalog.getColumnsFromQuery(Mockito.anyString())).thenAnswer(invocation -> {
             Assertions.assertTrue(sink.tryWriteLock(0, TimeUnit.MILLISECONDS));
             try {
@@ -246,6 +256,7 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
         Table sink = Env.getCurrentInternalCatalog().getDbOrMetaException("query_planning")
                 .getTableOrMetaException("sink");
         JdbcExternalCatalog catalog = Mockito.mock(JdbcExternalCatalog.class);
+        Mockito.doReturn(Mockito.mock(JdbcClient.class)).when(catalog).getJdbcClient();
         Mockito.when(catalog.getColumnsFromQuery(Mockito.anyString())).thenAnswer(invocation -> {
             boolean acquired = sink.tryWriteLock(0, TimeUnit.MILLISECONDS);
             if (acquired) {
