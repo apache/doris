@@ -1704,14 +1704,13 @@ Status DataTypeNumberSerDe<T>::from_string_strict_mode(StringRef& str, IColumn& 
 
 template <PrimitiveType T>
 Status DataTypeNumberSerDe<T>::from_string_batch(const ColumnString& str, ColumnNullable& column,
-                                                 const FormatOptions& options,
-                                                 const NullMap::value_type* null_map) const {
+                                                 const FormatOptions& options) const {
     const auto size = str.size();
     column.resize(size);
 
     auto& column_to = assert_cast<ColumnType&>(column.get_nested_column());
     auto& vec_to = column_to.get_data();
-    auto& res_null_map = column.get_null_map_data();
+    auto& null_map = column.get_null_map_data();
 
     size_t current_offset = 0;
     const ColumnString::Chars* chars = &str.get_chars();
@@ -1721,15 +1720,10 @@ Status DataTypeNumberSerDe<T>::from_string_batch(const ColumnString& str, Column
     params.is_strict = false;
     for (size_t i = 0; i < size; ++i) {
         size_t next_offset = (*offsets)[i];
-        if (null_map && null_map[i]) {
-            res_null_map[i] = 1;
-            current_offset = next_offset;
-            continue;
-        }
         size_t string_size = next_offset - current_offset;
 
         StringRef str_ref(&(*chars)[current_offset], string_size);
-        res_null_map[i] = !try_parse_impl<T, false>(vec_to[i], str_ref, params);
+        null_map[i] = !try_parse_impl<T, false>(vec_to[i], str_ref, params);
         current_offset = next_offset;
     }
     return Status::OK();

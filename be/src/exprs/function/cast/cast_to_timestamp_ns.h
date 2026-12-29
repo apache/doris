@@ -224,8 +224,7 @@ public:
             target_column.column = std::move(column_to);
         } else {
             auto nullable_col_to = create_empty_nullable_column(nested_to_type);
-            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, options,
-                                                     parent_null_map));
+            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, options));
             target_column.column = std::move(nullable_col_to);
         }
 

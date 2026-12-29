@@ -152,21 +152,15 @@ Status parse_timestamp_ns(StringRef str, TimeStampNsValue* value,
 
 Status DataTypeTimeStampNsSerDe::from_string_batch(const ColumnString& strings,
                                                    ColumnNullable& result,
-                                                   const FormatOptions& options,
-                                                   const NullMap::value_type* null_map) const {
+                                                   const FormatOptions& options) const {
     auto& data = assert_cast<ColumnTimeStampNs&>(result.get_nested_column()).get_data();
-    auto& res_null_map = result.get_null_map_column().get_data();
+    auto& null_map = result.get_null_map_column().get_data();
     result.resize(strings.size());
     for (size_t i = 0; i < strings.size(); ++i) {
-        if (null_map != nullptr && null_map[i]) {
-            res_null_map[i] = 1;
-            data[i] = TimeStampNsValue();
-            continue;
-        }
         TimeStampNsValue value;
         const auto status =
                 parse_timestamp_ns_non_strict(strings.get_data_at(i), value, options.timezone);
-        res_null_map[i] = !status.ok();
+        null_map[i] = !status.ok();
         data[i] = value;
     }
     return Status::OK();

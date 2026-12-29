@@ -317,19 +317,14 @@ Status DataTypeUUIDSerDe::read_column_from_orc(IColumn& column,
 }
 
 Status DataTypeUUIDSerDe::from_string_batch(const ColumnString& str, ColumnNullable& column,
-                                            const FormatOptions& options,
-                                            const NullMap::value_type* null_map) const {
+                                            const FormatOptions& options) const {
     const auto size = str.size();
     column.resize(size);
     auto& values = assert_cast<ColumnUUID&>(column.get_nested_column()).get_data();
-    auto& res_null_map = column.get_null_map_data();
+    auto& null_map = column.get_null_map_data();
     for (size_t i = 0; i < size; ++i) {
-        if (null_map && null_map[i]) {
-            res_null_map[i] = 1;
-            continue;
-        }
         const auto input = str.get_data_at(i);
-        res_null_map[i] = !UUIDValue::from_string(values[i], input.data, input.size);
+        null_map[i] = !UUIDValue::from_string(values[i], input.data, input.size);
     }
     return Status::OK();
 }

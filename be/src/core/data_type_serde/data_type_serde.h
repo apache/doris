@@ -356,8 +356,7 @@ public:
     // Override functions with _batch suffix only when performance is critical
     // Only used for basic data types, such as Ip, Date, Number, etc.
     virtual Status from_string_batch(const ColumnString& str, ColumnNullable& column,
-                                     const FormatOptions& options,
-                                     const NullMap::value_type* null_map = nullptr) const {
+                                     const FormatOptions& options) const {
         return Status::NotSupported("from_string is not supported");
     }
     /// Parse a string stored in ZoneMap index back into a Field.

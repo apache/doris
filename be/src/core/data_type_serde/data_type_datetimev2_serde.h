@@ -42,8 +42,7 @@ public:
             : DataTypeNumberSerDe<PrimitiveType::TYPE_DATETIMEV2>(nesting_level), _scale(scale) {};
 
     Status from_string_batch(const ColumnString& str, ColumnNullable& column,
-                             const FormatOptions& options,
-                             const NullMap::value_type* null_map = nullptr) const final;
+                             const FormatOptions& options) const final;
 
     Status from_string_strict_mode_batch(const ColumnString& str, IColumn& column,
                                          const FormatOptions& options,

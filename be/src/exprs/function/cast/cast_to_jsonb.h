@@ -180,8 +180,7 @@ struct ParseJsonbFromString {
         return Status::OK();
     }
 
-    static Status execute_non_strict(const ColumnString& col_from,
-                                     const NullMap::value_type* null_map, size_t size,
+    static Status execute_non_strict(const ColumnString& col_from, size_t size,
                                      ColumnPtr& column_result) {
         auto col_to = ColumnString::create();
         auto col_null = ColumnBool::create(size, 0);
@@ -189,11 +188,6 @@ struct ParseJsonbFromString {
         JsonBinaryValue value;
 
         for (size_t i = 0; i < size; ++i) {
-            if (null_map && null_map[i]) {
-                vec_null_map_to[i] = 1;
-                col_to->insert_default();
-                continue;
-            }
             Status st = parse_json(col_from.get_data_at(i), *col_to, value);
             vec_null_map_to[i] = !st.ok();
             if (!st.ok()) [[unlikely]] {
@@ -231,7 +225,7 @@ struct ParseJsonbFromString {
             RETURN_IF_ERROR(execute_strict(col_from, null_map, size, column_result));
 
         } else {
-            RETURN_IF_ERROR(execute_non_strict(col_from, null_map, size, column_result));
+            RETURN_IF_ERROR(execute_non_strict(col_from, size, column_result));
         }
         target_column.column = std::move(column_result);
 
