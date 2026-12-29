@@ -128,13 +128,19 @@ class IcebergV4FileIOFollowupTest {
         } else {
             Assertions.assertEquals(false, invoke(probe, io, missing.location()),
                     "Do not reopen a candidate that disappeared during the header probe");
-            verifyRootedFallback(missing);
+            verifyRootedFallback(missing, false);
+        }
+        if ("denied".equals(failure)) {
+            Assertions.assertThrows(RuntimeIOException.class, () -> verifyRootedFallback(missing, true));
+        } else if ("read".equals(failure)) {
+            verifyRootedFallback(missing, true);
         }
     }
 
-    private static void verifyRootedFallback(InputFile missing) throws IOException {
+    private static void verifyRootedFallback(InputFile missing, boolean failAfterProbe) throws IOException {
         try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
-            Table table = fixture.rootedLegacyManifestList(new byte[0], true);
+            byte[] publicHeader = {'A', 'G', 'S', '1', 0, 0, 16, 0};
+            Table table = fixture.rootedLegacyManifestList(publicHeader, true);
             ManifestListFile list = DorisRelocatedFiles.manifestList(table.currentSnapshot());
             Assertions.assertNotNull(list.encryptionKeyID());
             AtomicInteger probes = new AtomicInteger();
@@ -144,11 +150,14 @@ class IcebergV4FileIOFollowupTest {
                 public InputFile newInputFile(String path) {
                     Assertions.assertEquals(table.location() + "/" + list.location(), path);
                     probes.incrementAndGet();
-                    return missing;
+                    return failAfterProbe ? table.io().newInputFile(path) : missing;
                 }
 
                 @Override
                 public InputFile newInputFile(ManifestListFile file) {
+                    if (failAfterProbe && file.location().equals(table.location() + "/" + list.location())) {
+                        return missing;
+                    }
                     // Reopening the vanished relative spelling must fail even if the legacy object exists.
                     Assertions.assertEquals(list.location(), file.location());
                     rootedReads.incrementAndGet();

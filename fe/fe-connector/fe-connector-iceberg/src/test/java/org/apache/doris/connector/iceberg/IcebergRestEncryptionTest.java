@@ -31,6 +31,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DorisReadTableMetadata;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
@@ -268,6 +269,21 @@ class IcebergRestEncryptionTest {
                         .columnNdvs().get(1).ndv());
                 Assertions.assertEquals(0, fixture.allSnapshotRequests.get());
             }
+        }
+    }
+
+    @Test
+    void privateMetadataPreservesCurrentSnapshotWithoutMainRef() throws Exception {
+        try (MemoryEncryptedTable writer = new MemoryEncryptedTable(4)) {
+            writer.append();
+            ObjectNode json = (ObjectNode) JsonUtil.mapper().readTree(TableMetadataParser.toJson(writer.current()));
+            json.putObject("refs");
+            TableMetadata source = TableMetadataParser.fromJson(json.toString());
+            Assertions.assertTrue(source.refs().isEmpty());
+            TableMetadata copy = DorisReadTableMetadata.copy(source);
+            Assertions.assertEquals(source.currentSnapshot().snapshotId(), copy.currentSnapshot().snapshotId());
+            Assertions.assertNotSame(source.currentSnapshot(), copy.currentSnapshot());
+            Assertions.assertTrue(copy.refs().isEmpty());
         }
     }
 

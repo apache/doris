@@ -469,6 +469,12 @@ public final class IcebergV4FileIO implements FileIO {
             return input.exists() ? readAvroHeader(input) : null;
         } catch (NotFoundException missing) {
             return null;
+        } catch (RuntimeIOException failure) {
+            // A typed Avro read can issue its first GET after the public header probe succeeded.
+            if (failure.getCause() instanceof FileNotFoundException) {
+                return null;
+            }
+            throw failure;
         }
     }
 

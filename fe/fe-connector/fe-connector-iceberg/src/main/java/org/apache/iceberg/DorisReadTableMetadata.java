@@ -21,6 +21,7 @@ import org.apache.doris.connector.iceberg.IcebergV4FileIO;
 
 import java.util.List;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 
 /** Uses the pinned SDK's package-private constructor to isolate mutable snapshot caches for read-only operations. */
 public final class DorisReadTableMetadata extends TableMetadata implements IcebergV4FileIO.ManifestListLookup {
@@ -44,10 +45,13 @@ public final class DorisReadTableMetadata extends TableMetadata implements Icebe
 
     /** Copies trusted catalog metadata without sharing decrypted snapshot state or eagerly fetching history. */
     public static TableMetadata copy(TableMetadata metadata) {
-        List<Snapshot> references = metadata.refs().values().stream().map(SnapshotRef::snapshotId).distinct()
-                .map(metadata::snapshot).map(DorisReadTableMetadata::copySnapshot)
+        Snapshot current = metadata.currentSnapshot();
+        // Explicit refs can omit main. The SDK still requires the current snapshot in the initial list.
+        Stream<Long> named = metadata.refs().values().stream().map(SnapshotRef::snapshotId);
+        List<Snapshot> references = Stream.concat(Stream.ofNullable(current).map(Snapshot::snapshotId), named)
+                .distinct().map(metadata::snapshot).map(DorisReadTableMetadata::copySnapshot)
                 .collect(Collectors.toUnmodifiableList());
-        return new DorisReadTableMetadata(metadata, references, metadata.currentSnapshot());
+        return new DorisReadTableMetadata(metadata, references, current);
     }
 
     @Override
