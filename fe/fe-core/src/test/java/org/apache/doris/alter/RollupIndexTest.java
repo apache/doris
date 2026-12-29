@@ -76,18 +76,19 @@ public class RollupIndexTest extends TestWithFeService {
     }
 
     @Test
-    public void testReadImageOfOlderVersion() throws Exception {
-        OlapTable table = createTableWithRollups("t_image", "");
+    public void testTableOfOlderVersionIsCorrectedWithNewSchemaVersion() throws Exception {
+        OlapTable table = createTableWithRollups("t_older_version", "");
         alterTable(table, "ADD INDEX idx_v1 (v1) USING INVERTED");
-        alterTable(table, "RENAME COLUMN v1 w1");
-        // Older versions gave every rollup all indexes of the table, and kept the old column name.
-        for (MaterializedIndexMeta meta : table.getIndexIdToMeta().values()) {
-            Index index = copy(table.getIndexes().get(0), Index.class);
-            index.setColumns(Collections.singletonList("v1"));
-            Deencapsulation.setField(meta, "indexes", List.of(index));
-        }
+        // Older versions gave every rollup all indexes of the table.
+        MaterializedIndexMeta rollup = table.getIndexMetaByIndexId(table.getIndexIdByName("r2"));
+        Deencapsulation.setField(rollup, "indexes", table.getCopiedIndexes());
 
-        assertIndexes(copy(table, OlapTable.class));
+        // Reading the table does not change the indexes, because rowsets of one schema version must be alike.
+        Assertions.assertEquals(List.of("idx_v1"), indexNames(copy(table, OlapTable.class), "r2"));
+        int schemaVersion = rollup.getSchemaVersion();
+        alterTable(table, "ADD COLUMN v2 INT");
+        Assertions.assertEquals(schemaVersion + 1, rollup.getSchemaVersion());
+        assertIndexes(table);
     }
 
     @Test
