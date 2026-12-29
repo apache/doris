@@ -151,13 +151,17 @@ public:
     }
 };
 
-/// Stores short strings inline and allocates a separate buffer for long strings.
+/// Retains one string per group for MIN, MAX or ANY_VALUE. On 64-bit platforms the
+/// 64-byte state holds 48 bytes inline. Longer values use a power-of-two buffer
+/// owned by the state or, when use_arena is true, by the execution arena.
 template <bool use_arena>
 struct SingleValueDataStringImpl {
 private:
     using Self = SingleValueDataStringImpl;
-    // Keep the signed 32-bit size because -1 represents an empty state in the serialized format.
-    Int32 size = -1; /// -1 indicates that there is no value.
+    // The same signed length is written on the wire. -1 means no value, 0 an empty string.
+    Int32 size = -1;
+    // Only size selects the active buffer. A short value can leave large_data available
+    // for reuse, e.g. lengths 60 -> 10 -> 55 need just one 64-byte allocation.
     UInt32 capacity = 0;
     std::conditional_t<use_arena, char*, DorisUniqueBufferPtr<char>> large_data {};
 
@@ -184,17 +188,14 @@ private:
     }
 
     static std::optional<StringRef> _read_candidate(BufferReadable& buf) {
-        // Nullable V2 can store a NULL as an empty nested row. An empty string still has
-        // a four-byte length prefix, so it must participate in the comparison.
-        if (!buf.has_remaining()) {
-            return std::nullopt;
-        }
+        // The nullable wrapper skips NULL rows before merge. Every candidate here
+        // starts with an Int32 length, including an empty string.
         Int32 rhs_size;
         buf.read_binary(rhs_size);
         if (rhs_size < 0) {
             return std::nullopt;
         }
-        // Borrow the input bytes until the caller decides whether to keep the value.
+        // Borrow the bytes for comparison. Only _set copies a retained candidate.
         return buf.read(rhs_size);
     }
 
@@ -216,8 +217,6 @@ private:
         if (value_size > MAX_SMALL_STRING_SIZE) {
             if (capacity < source.size) {
                 const auto next = cast_set<UInt32>(round_up_to_power_of_two_or_zero(source.size));
-                // Reuse the last buffer even after a short winner. Only growth consumes
-                // more arena space, e.g. 60 -> 10 -> 55 bytes uses one 64-byte allocation.
                 if constexpr (use_arena) {
                     large_data = arena.alloc(next);
                 } else {
@@ -242,6 +241,8 @@ public:
         }
     }
 
+    // Reset releases an owned buffer. Arena storage is reclaimed by the caller,
+    // so discard the pointer and its capacity before the next group.
     void reset() {
         size = -1;
         capacity = 0;
