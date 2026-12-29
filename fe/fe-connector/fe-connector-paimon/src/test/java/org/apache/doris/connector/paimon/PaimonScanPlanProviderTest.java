@@ -2557,6 +2557,17 @@ public class PaimonScanPlanProviderTest {
                     List.of(new PaimonColumnHandle("v", 1))).build();
             Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
                     () -> provider.planScan(session, request), engine).getMessage().contains("no common child"));
+            for (String system : List.of("audit_log", "binlog")) {
+                PaimonTableHandle wrapped = PaimonTableHandle.forSystemTable("db", engine, system, true);
+                wrapped.setPaimonTable(SystemTableLoader.load(system, (FileStoreTable) ops.table));
+                wrapped.setSysBaseTable((FileStoreTable) ops.table);
+                wrapped.setSystemTableSource(ops.table);
+                ConnectorScanRequest scalar = ConnectorScanRequest.builder(wrapped,
+                        List.of(new PaimonColumnHandle("v", 2))).build();
+                Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(session, scalar), engine + " " + system)
+                        .getMessage().contains("no common child"));
+            }
         }
     }
 

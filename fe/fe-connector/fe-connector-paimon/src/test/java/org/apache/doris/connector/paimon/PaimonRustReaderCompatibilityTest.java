@@ -1365,6 +1365,23 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void sequenceFieldDoesNotInheritCollectOnRetraction() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("seq", DataTypes.INT()).primaryKey("id"), Map.of(
+                        "merge-engine", "aggregation", "sequence.field", "seq",
+                        "fields.default-aggregate-function", "collect", "fields.v.distinct", "true",
+                        "aggregation.remove-record-on-delete", "false"));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), 1));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}), 2));
+        commit(table, GenericRow.ofKind(RowKind.DELETE, 1, new GenericArray(new Object[0]), 3));
+        // Falling back to Java would dereference the first null element during distinct comparison.
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead((DataSplit) splits.get(0)));
+    }
+
+    @Test
     public void floatingKeyUsesJavaEqualityForDifferentNanBits() throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.DOUBLE().notNull())
                 .column("v", DataTypes.INT()).primaryKey("id"), Map.of("file.format", "avro"));

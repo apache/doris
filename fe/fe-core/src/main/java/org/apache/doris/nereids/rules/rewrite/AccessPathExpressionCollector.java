@@ -183,6 +183,25 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         } else if (input instanceof Alias) {
             // Dotted access can retain a synthetic alias around the copied field.
             collectUnused(input.child(0));
+        } else if (input instanceof If conditional) {
+            // An unused conditional still evaluates the predicate, but copies
+            // of the chosen result do not require its historical payload.
+            collect(conditional.getCondition());
+            collectUnused(conditional.getTrueValue());
+            collectUnused(conditional.getFalseValue());
+        } else if (input instanceof CaseWhen branches) {
+            branches.getValue().ifPresent(this::collect);
+            for (WhenClause clause : branches.getWhenClauses()) {
+                collect(clause.getOperand());
+                collectUnused(clause.getResult());
+            }
+            branches.getDefaultValue().ifPresent(this::collectUnused);
+        } else if (input instanceof Coalesce || input instanceof Nvl) {
+            // Earlier arguments can determine whether later ones are evaluated.
+            for (int i = 0; i < input.arity() - 1; i++) {
+                collect(new IsNull(input.child(i)));
+            }
+            collectUnused(input.child(input.arity() - 1));
         } else if (input instanceof ElementAt) {
             collectUnused(input.child(0));
             collect(input.child(1));

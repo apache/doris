@@ -87,17 +87,15 @@ final class PaimonRustReaderCapabilities {
         requiresJavaMerge = options.snapshotSequenceOrdering()
                 || (schema != null && !schema.primaryKeys().isEmpty()
                         && needsJavaMergeTypes(schema, options, requiresReduction, inputs));
-        // Partial-update sequence groups run the same field reducers as aggregation.
-        incompatibleRetractions = schema != null && requiresReduction
-                && inputs.stream().filter(field -> !schema.primaryKeys().contains(field.name()))
-                        .anyMatch(field -> requiresJavaRetraction(field, schema.options()));
+        List<DataField> reducers = requiresReduction && schema != null
+                ? reducerInputs(schema, options, inputs) : List.of();
+        incompatibleRetractions = reducers.stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         // Rust's ROW equaliser repeatedly scans the other map for each key.
         // Keep the original small merge limits even for insert-only collections.
-        distinctMaps = schema != null && requiresReduction
-                && inputs.stream().anyMatch(field -> collectsDistinctMaps(field, schema.options()));
+        distinctMaps = reducers.stream().anyMatch(field -> collectsDistinctMaps(field, schema.options()));
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
-                && hasCompatibleAggregates(schema, inputs);
+                && hasCompatibleAggregates(schema, reducers);
     }
 
     private static List<DataField> mergeInputs(TableSchema schema, CoreOptions options, Set<Integer> readFieldIds) {
@@ -113,6 +111,16 @@ final class PaimonRustReaderCapabilities {
         hidden.addAll(options.sequenceField());
         return schema.fields().stream()
                 .filter(field -> readFieldIds.contains(field.id()) || hidden.contains(field.name())).toList();
+    }
+
+    private static List<DataField> reducerInputs(TableSchema schema, CoreOptions options, List<DataField> inputs) {
+        // Both SDKs use last_value for aggregation sequence fields even when
+        // the table default is collect. They still participate in key ordering.
+        Set<String> excluded = new HashSet<>(schema.primaryKeys());
+        if (options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE) {
+            excluded.addAll(options.sequenceField());
+        }
+        return inputs.stream().filter(field -> !excluded.contains(field.name())).toList();
     }
 
     private static boolean needsJavaMergeTypes(TableSchema schema, CoreOptions options, boolean reduction,
@@ -388,7 +396,8 @@ final class PaimonRustReaderCapabilities {
     }
 
     static boolean hasCompatibleAggregates(TableSchema schema) {
-        return hasCompatibleAggregates(schema, schema.fields());
+        CoreOptions options = new CoreOptions(schema.options());
+        return hasCompatibleAggregates(schema, reducerInputs(schema, options, schema.fields()));
     }
 
     private static boolean hasCompatibleAggregates(TableSchema schema, List<DataField> inputs) {
@@ -413,11 +422,7 @@ final class PaimonRustReaderCapabilities {
                 return false;
             }
         }
-        // Aggregation assigns last_value to sequence fields before applying defaults.
         Set<String> sequenceFields = new HashSet<>();
-        if (engine == CoreOptions.MergeEngine.AGGREGATE) {
-            sequenceFields.addAll(new CoreOptions(options).sequenceField());
-        }
         if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             // Removing records on DELETE also removes UPDATE_BEFORE in Rust, unlike Java.
             // File delete counts cannot distinguish those two row kinds.
@@ -475,7 +480,7 @@ final class PaimonRustReaderCapabilities {
         }
         // An accepted function name can still be invalid for the effective field type.
         for (DataField field : inputs) {
-            if (schema.primaryKeys().contains(field.name()) || sequenceFields.contains(field.name())) {
+            if (sequenceFields.contains(field.name())) {
                 continue;
             }
             String function = options.get("fields." + field.name() + ".aggregate-function");

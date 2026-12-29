@@ -87,6 +87,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromEntrie
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Reverse;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
@@ -316,6 +317,10 @@ public class LogicalFileScanTest {
             Expression unused = new ElementAt(item, detail);
             for (Expression expression : List.of(new Cardinality(new ArrayRepeat(unused, one)),
                     new Cardinality(new ArrayRepeat(new Alias(unused), one)),
+                    new Cardinality(new ArrayRepeat(new If(new IsNull(mask), item, item), one)),
+                    new Cardinality(new ArrayRepeat(new CaseWhen(
+                            List.of(new WhenClause(new IsNull(mask), item)), item), one)),
+                    new Cardinality(new ArrayRepeat(new Coalesce(other, item), one)),
                     new Cardinality(new ArrayRepeat(new ArrayRepeat(unused, one), one)),
                     new Cardinality(new ArrayWithConstant(one, new ArrayWithConstant(one, unused))),
                     new Cardinality(new ArrayRepeat(new CreateMap(one, unused), one)),
@@ -328,6 +333,20 @@ public class LogicalFileScanTest {
             collect.accept(new Cardinality(new ArrayRepeat(assertion, one)));
             Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), false),
                     statement.getConnectorReadPaths(events.getExprId()));
+            for (Expression conditional : List.of(new Coalesce(item, other), new Nvl(item, other))) {
+                collect.accept(new Cardinality(new ArrayRepeat(conditional, one)));
+                Assertions.assertEquals(Map.of(List.of("events", "*"), false),
+                        statement.getConnectorReadPaths(events.getExprId()));
+                Assertions.assertEquals(Map.of(List.of(), false), statement.getConnectorReadPaths(other.getExprId()));
+            }
+            // A discarded conditional still evaluates its predicates and expressions in its branches.
+            for (Expression conditional : List.of(new If(assertion, item, item),
+                    new CaseWhen(List.of(new WhenClause(assertion, item)), item),
+                    new If(new IsNull(mask), assertion, assertion))) {
+                collect.accept(new Cardinality(new ArrayRepeat(conditional, one)));
+                Assertions.assertEquals(Boolean.FALSE, statement.getConnectorReadPaths(events.getExprId())
+                        .get(List.of("events", "*", "detail")));
+            }
             Expression key = new If(assertion, one, new IntegerLiteral(2));
             Expression value = new If(assertion, item, item);
             for (Expression predicate : List.of(new MapContainsKey(map, key), new MapContainsValue(map, value),

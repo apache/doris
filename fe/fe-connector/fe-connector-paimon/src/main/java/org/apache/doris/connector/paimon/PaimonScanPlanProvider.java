@@ -1227,8 +1227,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // BinlogTable wraps each physical value in a synthetic array of change records.
         int pathDepth = PAIMON_BINLOG_SYSTEM_TABLE.equalsIgnoreCase(paimonHandle.getSysTableName()) ? 2 : 1;
         Set<Integer> nestedIds = new HashSet<>();
-        // A merge can read an unprojected ordering field, even for a scalar-only query.
-        RowType validationType = !table.primaryKeys().isEmpty() || keySource != null ? rowType : scanReadType;
+        // System tables can hide the base primary key while still merging on
+        // an unprojected ordering field. Check the physical split before narrowing.
+        boolean mayMerge = !table.primaryKeys().isEmpty() || keySource != null || paimonHandle.isSystemTable();
+        RowType validationType = mayMerge ? rowType : scanReadType;
         validationType.getFields().forEach(field -> field.type().collectFieldIds(nestedIds));
         boolean readsTimestamp = containsTimestampType(scanReadType);
         boolean checkNativeCasts = !readFieldIds.isEmpty();
