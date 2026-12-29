@@ -19,10 +19,8 @@
 
 #include <array>
 #include <cstring>
-#include <functional>
 #include <limits>
 #include <memory>
-#include <type_traits>
 
 #include "util/defer_op.h"
 
@@ -101,21 +99,6 @@ uint8_t grouped_byte(const uint8_t* src) {
     return bits;
 }
 
-// Different batch boundaries can leave entire regions unknown even at higher precision.
-// Keep the resident exact hint only if it rejects every group the new hint rejects.
-bool exact_covers_grouped(const FineFilter& exact, const FineFilter& grouped) {
-    constexpr auto width = FineFilter::GROUPED_ROWS;
-    if (exact.rows_per_bit != 1 || exact.first_byte != grouped.first_byte * width ||
-        exact.bytes != grouped.bytes * width) {
-        return false;
-    }
-    for (size_t i = 0; i < grouped.bytes; ++i) {
-        const uint8_t rejected = ~grouped.keep[i];
-        if (rejected && (grouped_byte(exact.keep.get() + i * width) & rejected)) return false;
-    }
-    return true;
-}
-
 // A shrink can leave room for a grouped hint but not the completed exact one.
 // Allocate and fold outside the locks.
 std::shared_ptr<FineFilter> fold_grouped(const FineFilter& exact,
@@ -189,36 +172,18 @@ void ConditionCache::insert(const KeyType& key, std::shared_ptr<std::vector<bool
             fine = fold_grouped(*fine, _fine_builders);
         }
     }
-    const bool useful = fine && fine->adds_pruning(*result, base_granule);
-    // A late, less precise fill must not replace a stronger hint for the same key.
-    // Only publishers compete here. Take the resize guard after the stripe.
-    std::unique_lock<std::mutex> publisher;
-    if constexpr (std::is_same_v<KeyType, ExternalCacheKey>) {
-        if (key.may_have_fine) {
-            const auto index = std::hash<std::string> {}(encoded_key) % _publish_locks.size();
-            publisher = std::unique_lock(_publish_locks[index]);
-        }
-    }
     // Keep the capacity stable through insertion. During a resize, fall back
     // to the coarse entry without waiting for the optional hint.
     std::shared_lock guard(_resize_guard, std::defer_lock);
-    const bool admit = useful && guard.try_lock() &&
-                       fine_entry_fits(fine_entry_limit(), charge, encoded_key.size(), fine->bytes);
-    if (publisher.owns_lock() && (!admit || fine->rows_per_bit == FineFilter::GROUPED_ROWS)) {
-        // Copy only the immutable bitmap reference under the shard lock. Compare after
-        // releasing it, without counting this publication as a hit or promoting the key.
-        std::shared_ptr<FineFilter> resident;
-        _cache->visit_if_present(encoded_key, [&](const LRUHandle* entry) {
-            resident = static_cast<const CacheValue*>(entry->value)->fine;
-        });
-        if (resident && (!admit || exact_covers_grouped(*resident, *fine))) return;
-    }
-    if (admit) {
+    if (fine && fine->adds_pruning(*result, base_granule) && guard.try_lock() &&
+        fine_entry_fits(fine_entry_limit(), charge, encoded_key.size(), fine->bytes)) {
         charge += fine->bytes;
         fine->transfer_to(_mem_tracker);
         cache_value_ptr->fine = std::move(fine);
     }
 
+    // Let the cache replace the whole entry. A late coarse fill can reduce pruning
+    // on the next hit, but it must never inherit another fill's fine bitmap.
     ConditionCacheHandle(this,
                          LRUCachePolicy::insert(encoded_key, cache_value_ptr.release(), charge,
                                                 result->capacity(), CachePriority::NORMAL));
