@@ -177,8 +177,8 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         // The Rust writer has to support the options before and after the translation. A catalog with two endpoints
         // keeps the Java writer, which picks path style for an IP address by itself.
         Optional<String> fallbackReason = rustWriterFallbackReason(
-                session, table, columns, catalogOptions, mode, providers)
-                .or(() -> rustWriterFallbackReason(session, table, columns, storageOptions, mode, providers));
+                session, table, columns, storageOptions, mode, providers)
+                .or(() -> PaimonRustWriteStorage.unsupportedReason(table, catalogOptions));
         boolean rust = fallbackReason.isEmpty();
         sink.setSerializedTable(LEGACY_BE_REJECTION_MARKER);
         sink.setTableDesc(binding.getTableDescriptor(storageOptions, rust));
@@ -583,7 +583,12 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
             storage.toHadoopProperties()
                     .ifPresent(properties -> config.putAll(properties.toHadoopConfigurationMap()));
         }
-        PaimonCatalogFactory.applyStorageConfig(Collections.emptyMap(), catalogProperties.getRaw(), config::put);
+        Map<String, String> raw = new LinkedHashMap<>(catalogProperties.getRaw());
+        if (PaimonCatalogProperties.REST.equals(catalogProperties.getFlavor())) {
+            // FE does not read the aliases of the S3A keys in a REST catalog.
+            raw.keySet().removeIf(PaimonCatalogFactory::isStoragePrefixed);
+        }
+        PaimonCatalogFactory.applyStorageConfig(Collections.emptyMap(), raw, config::put);
         catalogProperties.getRaw().forEach((key, value) -> {
             if (key.startsWith("ipc.")) {
                 config.put(key, value);

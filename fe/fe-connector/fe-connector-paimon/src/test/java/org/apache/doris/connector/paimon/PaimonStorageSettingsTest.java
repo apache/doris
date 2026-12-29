@@ -221,9 +221,10 @@ public class PaimonStorageSettingsTest {
     }
 
     @Test
-    public void defaultsOfHadoopKeepTheTypedProperties() {
-        // A REST catalog passes no storage properties to Hadoop, whose default for the path style is false.
-        StorageProperties typed = typedS3(Map.of("use_path_style", "true"));
+    public void restCatalogsKeepTheirProperties() {
+        // FE passes no storage keys to a REST catalog, so its configuration only has the defaults of Hadoop.
+        StorageProperties typed = typedS3(Map.of("use_path_style", "true",
+                "fs.s3a.endpoint", "http://hadoop:9000", "fs.s3a.session.token", "hadoop-token"));
         Map<String, String> properties = typed.toBackendProperties().get().toMap();
         FileStoreTable table = table(LOCATION, CatalogContext.create(new Options()));
         Assertions.assertEquals(properties, PaimonStorageSettings.backendProperties(

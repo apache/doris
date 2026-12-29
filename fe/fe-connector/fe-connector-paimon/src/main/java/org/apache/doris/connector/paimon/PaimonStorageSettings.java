@@ -140,6 +140,7 @@ final class PaimonStorageSettings {
         UnaryOperator<String> s3a = name -> prefixes.stream().map(prefix -> prefix + name)
                 .filter(key -> conf.get(key) != null && !isHadoopDefault(conf, key))
                 .findFirst().map(conf::getTrimmed).orElse(null);
+        Map<String, String> typed = new HashMap<>(properties);
         translateServer(s3a, properties);
         String pathStyle = s3a.apply("path.style.access");
         if (pathStyle != null && !pathStyle.equalsIgnoreCase(properties.get("use_path_style"))) {
@@ -149,8 +150,13 @@ final class PaimonStorageSettings {
 
         translateKeys(conf, s3a, properties);
         // The Rust library accepts both names of a setting, so both need the same value.
-        BACKEND_NAMES.forEach((name, backendName) ->
-                properties.computeIfPresent(S3A_PREFIX + name, (key, value) -> properties.get(backendName)));
+        BACKEND_NAMES.forEach((name, backendName) -> {
+            String value = properties.get(backendName);
+            // FE does not read the S3A names in a REST catalog, so there they stay unless FE has another value.
+            if (s3a.apply(name) != null || !Objects.equals(value, typed.get(backendName))) {
+                properties.computeIfPresent(S3A_PREFIX + name, (key, old) -> value);
+            }
+        });
     }
 
     /** Passes endpoint and region on, unless S3A has the typed ones. */

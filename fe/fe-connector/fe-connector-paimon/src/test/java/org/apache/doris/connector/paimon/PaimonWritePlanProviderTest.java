@@ -176,6 +176,16 @@ public class PaimonWritePlanProviderTest {
         Assertions.assertEquals("http://typed:9000", storage.get("fs.s3a.endpoint"));
     }
 
+    @Test
+    public void aliasesInARestCatalogDoNotRedirectTheWriters(@TempDir java.nio.file.Path directory) throws Exception {
+        // FE does not pass them to a REST catalog.
+        TPaimonTableSink sink = planInsert(s3Table(directory, Map.of(), Map.of()), Map.of(
+                "paimon.catalog.type", "rest", "paimon.s3.endpoint", "http://alias:9000",
+                "fs.s3a.connection.maximum", "7"));
+        Assertions.assertEquals("http://typed:9000", sink.getHadoopConfig().get("fs.s3a.endpoint"));
+        Assertions.assertEquals("7", sink.getHadoopConfig().get("fs.s3a.connection.maximum"));
+    }
+
     private static FileStoreTable s3Table(java.nio.file.Path directory, Map<String, String> catalogProperties,
             Map<String, String> options) throws Exception {
         return PaimonStorageSettingsTest.createTable(directory, catalogProperties, Schema.newBuilder()

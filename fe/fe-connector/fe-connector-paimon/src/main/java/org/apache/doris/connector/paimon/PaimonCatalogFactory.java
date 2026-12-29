@@ -196,7 +196,7 @@ public final class PaimonCatalogFactory {
         }
     }
 
-    private static boolean isStoragePrefixed(String key) {
+    static boolean isStoragePrefixed(String key) {
         for (String prefix : USER_STORAGE_PREFIXES) {
             if (key.startsWith(prefix)) {
                 return true;
