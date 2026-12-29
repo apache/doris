@@ -370,7 +370,8 @@ final class DeltaLakeWritePlanProvider implements ConnectorWritePlanProvider {
 
         TDeltaLakeTableSink sink = new TDeltaLakeTableSink()
                 .setDbName(table.getDatabase())
-                .setTbName(table.getTable());
+                .setTbName(table.getTable())
+                .setWriteMode(TDeltaLakeWriteMode.APPEND);
         DeltaLakeWriteSchema binding = configureFiles(base, sink);
         sink.setTargetFileSizeBytes(transaction.optimizeTargetFileSizeBytes());
         if (transaction.optimizeRowTracking()) {

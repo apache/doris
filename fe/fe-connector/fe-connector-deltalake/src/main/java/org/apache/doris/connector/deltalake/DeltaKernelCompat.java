@@ -1957,7 +1957,7 @@ final class DeltaKernelCompat {
                         file.getModificationTime(), Optional.of(schema.statistics(file)));
                 boolean survivor = removals instanceof RowChanges && file.isSetReferencedDataFilePath();
                 DataWriteContext context = Transaction.getWriteContext(engine, state,
-                        schema.partitionValues(file, survivor));
+                        schema.partitionValues(file, survivor || isOptimize));
                 try (CloseableIterator<Row> rows = Transaction.generateAppendActions(engine, state,
                         Utils.singletonCloseableIterator(status), context)) {
                     Row generated = rows.next();

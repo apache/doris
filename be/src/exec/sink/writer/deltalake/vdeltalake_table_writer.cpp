@@ -76,6 +76,12 @@ Status static_value(const std::string& text, const DataTypePtr& type, const TFie
     return type->get_serde()->from_string_strict_mode(input, output, options);
 }
 
+// Ordinary INSERT leaves write_mode unset. OPTIMIZE sets APPEND explicitly, even for
+// unclustered tables without row tracking.
+bool is_optimize_sink(const TDeltaLakeTableSink& sink) {
+    return sink.__isset.write_mode && sink.write_mode == TDeltaLakeWriteMode::APPEND;
+}
+
 Status normalize_partition_column(ColumnWithTypeAndName& column, const TField& field,
                                   const std::string* literal, bool static_null,
                                   const cctz::time_zone& zone) {
@@ -427,10 +433,14 @@ Status VDeltaLakeTableWriter::_write(Block block) {
         auto it = _sink.static_partition_values.find(name);
         all_static &= it != _sink.static_partition_values.end() ||
                       _sink.static_partition_null_keys.contains(name);
-        RETURN_IF_ERROR(normalize_partition_column(
-                block.get_by_position(indices[i]), *fields[indices[i]].field_ptr,
-                it == _sink.static_partition_values.end() ? nullptr : &it->second,
-                _sink.static_partition_null_keys.contains(name), _state->timezone_obj()));
+        // OPTIMIZE inherits existing partitions. Turning an explicit empty STRING/BINARY
+        // into NULL would disagree with the log when the column is materialized in Parquet.
+        if (_images || !is_optimize_sink(_sink)) {
+            RETURN_IF_ERROR(normalize_partition_column(
+                    block.get_by_position(indices[i]), *fields[indices[i]].field_ptr,
+                    it == _sink.static_partition_values.end() ? nullptr : &it->second,
+                    _sink.static_partition_null_keys.contains(name), _state->timezone_obj()));
+        }
     }
     {
         SCOPED_TIMER(_validate_time);

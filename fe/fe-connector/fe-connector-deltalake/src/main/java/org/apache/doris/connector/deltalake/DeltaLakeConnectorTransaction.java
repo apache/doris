@@ -593,8 +593,13 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
             long count = entry.getValue().getRowCount();
             totalWrittenRows = Math.addExact(totalWrittenRows, count);
             String groupId = relativePathToGroupId.get(entry.getKey());
+            if (groupId == null && optimizePlan.groups().size() == 1) {
+                groupId = optimizePlan.groups().get(0).groupId();
+            }
             if (groupId != null) {
                 writtenRowsByGroup.merge(groupId, count, Math::addExact);
+                schema.validateOptimizePartition(entry.getValue(),
+                        optimizePlan.groupsById().get(groupId).physicalPartitionValues());
             }
         }
         boolean allGroupsKnown = true;

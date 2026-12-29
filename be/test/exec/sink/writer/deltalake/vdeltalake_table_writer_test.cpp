@@ -460,6 +460,24 @@ TEST_F(VDeltaLakeTableWriterTest, MaterializesNormalizedValuesForMappedFiles) {
     }
 }
 
+TEST_F(VDeltaLakeTableWriterTest, OptimizePreservesMaterializedEmptyAndNullPartitions) {
+    auto target = sink(true, true, TDeltaLakeColumnMappingMode::NAME);
+    target.deltalake_table_sink.__set_write_mode(TDeltaLakeWriteMode::APPEND);
+    VDeltaLakeTableWriter writer(target, exprs);
+    ASSERT_TRUE(writer.open(&state, &profile).ok());
+    auto block = input({"", std::nullopt, ""});
+    ASSERT_TRUE(writer.write_prepared_block(block).ok());
+    ASSERT_TRUE(writer.close(Status::OK()).ok());
+    auto files = commits();
+    ASSERT_EQ(2, files.size());
+    for (const auto& file : files) {
+        bool is_null = file.partition_null_mask.at(0);
+        EXPECT_EQ("", file.partition_values.at(0));
+        EXPECT_EQ(is_null ? 1 : 2, file.row_count);
+        check_file(file, 2, is_null ? 1 : 0);
+    }
+}
+
 TEST_F(VDeltaLakeTableWriterTest, StaticPartitionMaterializationUsesLogicalNames) {
     auto target = sink(true, true, TDeltaLakeColumnMappingMode::ID);
     target.deltalake_table_sink.__set_static_partition_values({{"region", "static"}});

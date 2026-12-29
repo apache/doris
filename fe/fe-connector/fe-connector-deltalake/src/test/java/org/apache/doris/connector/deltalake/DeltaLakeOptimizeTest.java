@@ -43,6 +43,8 @@ import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -352,6 +354,35 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(failure.getMessage().contains("renamed"), failure::getMessage);
         Assertions.assertTrue(failure.getMessage().contains("Doris global row ID"), failure::getMessage);
         Assertions.assertTrue(DeltaOptimizePlanner.consumeStashedPlan(session).isEmpty());
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void keepsExplicitEmptyMaterializedPartitionOnOptimize(boolean normalizedByOldWriter) throws Exception {
+        setupOptimizeTable(PART_SCHEMA, DataLayoutSpec.partitioned(List.of(new Column("pt"))),
+                Map.of("delta.feature.materializePartitionColumns", "supported"));
+        log(1, Map.of("add", addFileEntry("one.parquet", 100, Map.of("pt", ""), 1, null, null)),
+                Map.of("add", addFileEntry("two.parquet", 200, Map.of("pt", ""), 1, null, null)));
+        var session = newSession(QUERY);
+        var handle = new DeltaLakeTableHandle("db", "t", latest());
+        var groups = newOps().planRewrite(session, handle, "optimize", Map.of(), null, List.of());
+        var tx = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
+        var storage = runtime.writeStorage(handle.reference());
+        tx.beginOptimize(DeltaOptimizePlanner.consumeStashedPlan(session).orElseThrow(),
+                storage, invalidations::incrementAndGet);
+        tx.registerOptimizeGroupExecution("group-0", "a1-b1", DeltaLakeWriteSchema.from(tx.pinnedSnapshot()), storage);
+        var out = data("pt=__HIVE_DEFAULT_PARTITION__/" + name("a1-b1", 0), List.of("")).setRowCount(2)
+                .setPartitionNullMask(List.of(normalizedByOldWriter));
+        tx.addCommitData(serialize(out));
+        tx.registerRewriteSourceFiles(groups.get(0).getDataFilePaths());
+        if (normalizedByOldWriter) {
+            var error = Assertions.assertThrows(DorisConnectorException.class, tx::commit);
+            Assertions.assertTrue(error.getMessage().contains("empty partition as NULL"), error.getMessage());
+            Assertions.assertEquals(1L, latest().getVersion());
+            return;
+        }
+        tx.commit();
+        Assertions.assertEquals("", actions(2, "add").get(0).path("partitionValues").required("pt").textValue());
     }
 
     @Test
