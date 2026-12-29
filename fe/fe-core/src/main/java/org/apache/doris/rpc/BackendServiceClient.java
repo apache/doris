@@ -24,6 +24,7 @@ import org.apache.doris.thrift.TNetworkAddress;
 
 import com.google.common.util.concurrent.ListenableFuture;
 import io.grpc.ConnectivityState;
+import io.grpc.Context;
 import io.grpc.ManagedChannel;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -91,10 +92,21 @@ public class BackendServiceClient {
                 .execPlanFragmentStart(request);
     }
 
+    /**
+     * Tells the backend to stop a query. The order outlives the gRPC call that the current thread may be answering,
+     * an Arrow Flight SQL request: an RPC sent in the context of such a call is cancelled when the call ends. Nobody
+     * waits for the backend's answer, so a request that fails right after sending the order can end before the order
+     * is on the wire, and the query would hold its result on the backend until its execution timeout.
+     */
     public ListenableFuture<InternalService.PCancelPlanFragmentResult> cancelPlanFragmentAsync(
             InternalService.PCancelPlanFragmentRequest request) {
-        return stub.withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
-                .cancelPlanFragment(request);
+        Context callerContext = Context.ROOT.attach();
+        try {
+            return stub.withDeadlineAfter(execPlanTimeout, TimeUnit.MILLISECONDS)
+                    .cancelPlanFragment(request);
+        } finally {
+            Context.ROOT.detach(callerContext);
+        }
     }
 
     public ListenableFuture<InternalService.PFetchDataResult> fetchDataAsync(
