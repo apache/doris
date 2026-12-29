@@ -99,7 +99,8 @@ suite("test_trino_mongodb_metadata", "p0,external") {
             "mongodb://mongodb_test:incorrect@${host}:${port}/?authSource=admin&serverSelectionTimeoutMS=2000"
     )"""
     test {
-        sql "SHOW TABLES FROM mongodb_bad_auth_test.doris_mongodb_test"
+        // A nullable database lookup in SHOW TABLES can hide the login error as "Unknown database".
+        sql "SHOW DATABASES FROM mongodb_bad_auth_test"
         exception "authenticating MongoCredential"
     }
     sql "DROP CATALOG mongodb_bad_auth_test"
