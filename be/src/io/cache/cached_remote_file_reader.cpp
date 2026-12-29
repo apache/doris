@@ -1393,20 +1393,32 @@ namespace {
 // the normal planner when any block fails, preserving its cache-repair and remote fallback.
 bool read_adaptor_cached_blocks(BlockFileCache* cache, const UInt128Wrapper& hash,
                                 const FileBlocks& blocks, size_t offset, Slice result,
-                                ReadStatistics& stats) {
+                                ReadStatistics& stats, bool nowait = false) {
     const auto bytes_req = result.size;
     const auto local_start = MonotonicNanos();
-    ++stats.io_adaptor_local_reads;
+    bool count_local_time = !nowait;
+    if (!nowait) {
+        ++stats.io_adaptor_local_reads;
+    }
     Defer local_timer {[&] {
         const auto elapsed = MonotonicNanos() - local_start;
-        stats.io_adaptor_local_time_ns += elapsed;
+        if (count_local_time) {
+            stats.io_adaptor_local_time_ns += elapsed;
+        }
         stats.local_read_timer += elapsed;
     }};
     for (const auto& block : blocks) {
         const auto left = std::max(offset, block->range().left);
         const auto right = std::min(offset + bytes_req - 1, block->range().right);
-        Status status = block->read(Slice(result.data + left - offset, right - left + 1),
-                                    left - block->range().left);
+        const Slice part(result.data + (left - offset), right - left + 1);
+        const auto block_offset = left - block->range().left;
+        if (nowait) {
+            if (!block->try_read_cached(part, block_offset)) {
+                return false;
+            }
+            continue;
+        }
+        Status status = block->read(part, block_offset);
         if (!status.ok()) {
             // Concurrent eviction can remove a previously downloaded file. The ordinary path
             // already handles self-healing and remote fallback, so retry the full request there.
@@ -1417,7 +1429,12 @@ bool read_adaptor_cached_blocks(BlockFileCache* cache, const UInt128Wrapper& has
         }
     }
     const auto elapsed = MonotonicNanos() - local_start;
-    cache->io_adaptor().record_local(bytes_req, elapsed / 1000);
+    if (nowait) {
+        ++stats.io_adaptor_local_reads;
+        count_local_time = true;
+    } else {
+        cache->io_adaptor().record_local(bytes_req, elapsed / 1000);
+    }
     return true;
 }
 
@@ -1508,6 +1525,18 @@ Status CachedRemoteFileReader::_try_read_with_io_adaptor(
     stats.io_adaptor_local_probes += decision.local_probe;
     stats.io_adaptor_remote_probes += decision.remote_probe;
     if (decision.read_remote()) {
+        // A complete resident read can avoid an ordinary remote bypass, but it must not
+        // consume a scheduled remote probe or bias the normal local latency samples.
+        if (!decision.is_probe() &&
+            read_adaptor_cached_blocks(_cache, _cache_hash, blocks, offset,
+                                       Slice(result.data, bytes_req), stats, true)) {
+            _cache->record_query_cache_hit(blocks);
+            sources.local_bytes += bytes_req;
+            *bytes_read = bytes_req;
+            *handled = true;
+            return Status::OK();
+        }
+        // A failed or partial resident read is overwritten by the entire remote request.
         // Requested and returned bytes differ for failed/short reads recovered from local cache.
         ++stats.io_adaptor_bypass_count;
         stats.io_adaptor_bypass_bytes += bytes_req;

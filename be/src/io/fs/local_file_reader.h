@@ -55,6 +55,10 @@ public:
 
     Status close() override;
 
+    // Build/runtime libc capability only; actual filesystem support is determined by the read.
+    static bool supports_read_cached();
+    bool try_read_cached(size_t offset, Slice result) override;
+
     const Path& path() const override { return _path; }
 
     size_t size() const override { return _file_size; }

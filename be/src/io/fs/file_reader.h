@@ -108,6 +108,10 @@ public:
     Status read_at_iobuf(size_t offset, size_t bytes_req, butil::IOBuf* out, size_t* bytes_read,
                          const IOContext* io_ctx = nullptr);
 
+    // Optional cache-resident read. A false return may have partially overwritten result;
+    // callers must retry the entire range. Readers without support return false.
+    virtual bool try_read_cached(size_t offset, Slice result) { return false; }
+
     virtual Status close() = 0;
 
     virtual const Path& path() const = 0;
