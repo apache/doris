@@ -79,7 +79,8 @@ suite("test_export_with_s3", "p2") {
         }
     }
 
-    def outFilePath = """${bucket}/export/exp_"""
+    // Each export clears its parent directory. Share it only across formats in this run.
+    def outFilePath = """${bucket}/export/${table_export_name}/${UUID.randomUUID()}/exp_"""
 
     def test_export = {format, file_suffix, isDelete ->
         def uuid = UUID.randomUUID().toString()
