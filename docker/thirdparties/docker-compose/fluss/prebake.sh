@@ -48,7 +48,7 @@ fetch_snapshot() {
     mount_snapshot
     values=$(metadata validate "$work")
     read -r size hash <<<"$values"
-    docker run --rm --network none "${snapshot_mount[@]}" alpine:3.20 sh -ec '
+    docker_run_ephemeral --network none "${snapshot_mount[@]}" alpine:3.20 sh -ec '
         file=/snapshot/snapshot.tar.gz
         test -f "$file" && test ! -L "$file" || exit 1
         test "$(stat -c %s "$file")" = "$1"
@@ -64,7 +64,7 @@ restore() {
     # The launcher owns teardown. Never merge files into an existing stack.
     mkdir -p "$dir/cache"
     stage=$(mktemp -d "$dir/cache/restore.XXXXXXXX")
-    docker run --rm --network none --security-opt no-new-privileges "${snapshot_mount[@]}" \
+    docker_run_ephemeral --network none --security-opt no-new-privileges "${snapshot_mount[@]}" \
         --mount "type=bind,source=$stage,target=/fixture" alpine:3.20 sh -ec '
         cd /fixture
         tar --numeric-owner -xzf /snapshot/snapshot.tar.gz
@@ -124,7 +124,7 @@ export_snapshot() {
     verify --mode export
     freeze
     mkdir "$context"
-    docker run --rm --network none --mount "type=bind,source=$dir/data,target=/fixture,readonly" \
+    docker_run_ephemeral --network none --mount "type=bind,source=$dir/data,target=/fixture,readonly" \
         alpine:3.20 tar -cf - -C /fixture state/zk-data state/zk-datalog state/tablet state/minio remote receipt.json |
         gzip -1 >"$context/snapshot.tar.gz"
     metadata manifest "$context"

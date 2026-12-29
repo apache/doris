@@ -408,6 +408,8 @@ enum TPaimonReaderType {
     // Deprecated wire value kept during rolling upgrades. New plans never emit it.
     PAIMON_CPP = 2,
     PAIMON_RUST = 3,
+    // Audit scans must retain winning retract rows and emit rowkind.
+    PAIMON_RUST_AUDIT = 4,
 }
 
 // Reserved for Paimon primary-key vector search. Keep wire values aligned with branch-4.2.
@@ -1146,6 +1148,7 @@ struct TFrontendsMetadataParams {
 struct TMaterializedViewsMetadataParams {
   1: optional string database
   2: optional Types.TUserIdentity current_user_ident
+  3: optional set<string> current_roles
 }
 
 struct TPartitionsMetadataParams {
@@ -1174,11 +1177,13 @@ struct TPartitionValuesMetadataParams {
 struct TJobsMetadataParams {
   1: optional string type
   2: optional Types.TUserIdentity current_user_ident
+  3: optional set<string> current_roles
 }
 
 struct TTasksMetadataParams {
   1: optional string type
   2: optional Types.TUserIdentity current_user_ident
+  3: optional set<string> current_roles
 }
 
 struct TQueriesMetadataParams {
@@ -1471,9 +1476,10 @@ struct TSchemaScanNode {
   14: optional string catalog
   15: optional list<Types.TNetworkAddress> fe_addr_list
   16: optional string frontend_conjuncts
+  17: optional set<string> current_roles
   // Captured from the session at plan time, because the FE cannot see the session of the
   // query when the BE calls back into it for schema metadata.
-  17: optional bool mysql_compatible_index_metadata = false
+  18: optional bool mysql_compatible_index_metadata = false
 }
 
 struct TMetaScanNode {

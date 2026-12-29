@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics;
 import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
@@ -27,14 +28,17 @@ import org.apache.iceberg.catalog.TableIdentifier;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.Queue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Unit tests for {@link IcebergLatestSnapshotCache} (mirrors PaimonLatestSnapshotCacheTest). The cache is now
  * backed by the shared {@link org.apache.doris.connector.cache.MetaCache} framework; these tests cover the
- * adapter's contract — within-TTL stability, the {@code ttl <= 0} disable, and invalidation. Timed-expiry
+ * adapter's contract — within-TTL stability, the {@code ttl = 0} disable, and invalidation. Timed-expiry
  * mechanics are the framework's responsibility (the ttl→duration mapping is unit-tested in the framework
  * module's {@code CacheSpecTest}; Caffeine {@code expireAfterAccess} itself is the library's behavior), so they
  * are not re-proven here (no injectable clock).
@@ -82,7 +86,7 @@ public class IcebergLatestSnapshotCacheTest {
         Assertions.assertEquals(11L, first.schemaId);
         Assertions.assertEquals(1L, second.snapshotId, "within TTL the cached snapshot id must be served");
         // BOTH ids must be pinned atomically. MUTATION: caching only snapshotId and re-reading schemaId live ->
-        // second.schemaId == 22 -> red. This is the iceberg-specific deviation from the paimon long-only cache.
+        // second.schemaId == 22 -> red. The paimon cache pins its pair the same way.
         Assertions.assertEquals(11L, second.schemaId, "within TTL the cached schema id must be served too");
         Assertions.assertEquals(1, loads.get(), "the live loader must run exactly once within TTL");
         Assertions.assertTrue(c.isEnabled());
@@ -100,7 +104,7 @@ public class IcebergLatestSnapshotCacheTest {
             loads.incrementAndGet();
             return new IcebergLatestSnapshotCache.CachedSnapshot(2L, 22L);
         });
-        // ttl-second=0 (the no-cache catalog) must read live every time. MUTATION: caching despite ttl<=0 ->
+        // ttl-second=0 (the no-cache catalog) must read live every time. MUTATION: caching despite ttl=0 ->
         // loads==1 / second==1 -> red.
         Assertions.assertEquals(2L, second.snapshotId, "ttl-second=0 must always read the live snapshot");
         Assertions.assertEquals(22L, second.schemaId);
@@ -110,11 +114,9 @@ public class IcebergLatestSnapshotCacheTest {
     }
 
     @Test
-    public void negativeTtlDisablesCachingAlwaysLive() {
-        // ttl-second=-1 (or any negative) is still the no-cache catalog. This guards the CacheSpec trap where
-        // ttl == -1 means "no expiration (enabled)": the adapter must translate "<= 0" to disabled, NOT pass
-        // -1 through. MUTATION: passing ttlSeconds straight into CacheSpec -> -1 becomes a never-expiring cache
-        // -> loads==1 / second==1 -> red.
+    public void noExpirationTtlKeepsTheFirstLoad() {
+        // ttl-second=-1 means no expiration (and no background refresh), like every meta.cache ttl-second.
+        // MUTATION: folding -1 into "disabled" -> the second read loads again -> red.
         AtomicInteger loads = new AtomicInteger();
         IcebergLatestSnapshotCache c = new IcebergLatestSnapshotCache(-1, 1000);
         c.getOrLoad(id(), () -> {
@@ -125,9 +127,9 @@ public class IcebergLatestSnapshotCacheTest {
             loads.incrementAndGet();
             return new IcebergLatestSnapshotCache.CachedSnapshot(2L, 22L);
         });
-        Assertions.assertEquals(2L, second.snapshotId, "ttl-second=-1 must always read the live snapshot");
-        Assertions.assertEquals(2, loads.get());
-        Assertions.assertFalse(c.isEnabled());
+        Assertions.assertEquals(1L, second.snapshotId, "ttl-second=-1 keeps the pinned snapshot");
+        Assertions.assertEquals(1, loads.get());
+        Assertions.assertTrue(c.isEnabled());
     }
 
     @Test
@@ -193,5 +195,38 @@ public class IcebergLatestSnapshotCacheTest {
         });
         Assertions.assertEquals(3L, db2.snapshotId, "db2 must keep its cached pin (not dropped by invalidateDb(db1))");
         Assertions.assertEquals(1, loads.get(), "db2 read must be a hit (no extra load)");
+    }
+
+    @Test
+    public void dueReadReloadsTheSnapshotAndSchemaIdsWithTheCatalogLoader() throws Exception {
+        // The connector builds this cache with a catalog-level loader, which a read after FE's refresh interval runs
+        // in the background. MUTATION: no autoRefresh registration for the loader -> nothing queued, 1/11 stays ->
+        // red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            ConnectorSnapshotStatistics statistics = new ConnectorSnapshotStatistics(100,
+                    Map.of(1, new ColumnNdv(5, 1)));
+            IcebergLatestSnapshotCache c = new IcebergLatestSnapshotCache(owner, CacheSpec.of(true, 100, 1000),
+                    identifier -> new IcebergLatestSnapshotCache.CachedSnapshot(2L, 22L,
+                            ConnectorMvccPartitionView.Style.UNPARTITIONED, statistics));
+            c.getOrLoad(id(), () -> new IcebergLatestSnapshotCache.CachedSnapshot(1L, 11L));
+            Thread.sleep(2);
+            Assertions.assertEquals(1L, c.getOrLoad(id(),
+                    () -> new IcebergLatestSnapshotCache.CachedSnapshot(3L, 33L)).snapshotId,
+                    "the cached pin serves while its refresh is pending");
+            Assertions.assertEquals(1, refreshes.size());
+            Runnable refresh;
+            while ((refresh = refreshes.poll()) != null) {
+                refresh.run();
+            }
+            IcebergLatestSnapshotCache.CachedSnapshot refreshed = c.getOrLoad(id(),
+                    () -> new IcebergLatestSnapshotCache.CachedSnapshot(3L, 33L));
+            Assertions.assertEquals(2L, refreshed.snapshotId);
+            Assertions.assertEquals(22L, refreshed.schemaId);
+            Assertions.assertEquals(statistics, refreshed.statistics);
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
     }
 }

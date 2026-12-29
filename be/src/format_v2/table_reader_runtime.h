@@ -112,6 +112,9 @@ protected:
     static bool _is_safe_to_pre_execute(const VExprContextSPtr&);
     // Materialize partition values in table-global coordinates for early predicate evaluation.
     Status _build_partition_prune_block(Block*) const;
+    // Only readers that truncate partition strings on output should do so during pruning.
+    virtual bool _truncates_partition_strings() const { return false; }
+    void _truncate_partition_value_for_pruning(Block* block, size_t idx) const;
     // Treat both pending rows and terminal zero as an active table-metadata COUNT shortcut.
     bool _is_table_level_count_active() const;
     // Fill synthetic cardinality carriers with the caller's existing schema and non-NULL defaults.

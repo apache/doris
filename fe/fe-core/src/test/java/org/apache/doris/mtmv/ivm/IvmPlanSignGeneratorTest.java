@@ -44,6 +44,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MurmurHash3128;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -519,6 +520,45 @@ class IvmPlanSignGeneratorTest extends IvmDeltaTestBase {
         Assertions.assertTrue(signature.getCanonicalString().length() < 20_000,
                 "25-level doubling DAG should be bounded by structural CSE, got length="
                         + signature.getCanonicalString().length());
+    }
+
+    @Test
+    void testRowStoreHiddenColumnDoesNotChangeLayoutSignature() {
+        LogicalOlapScan scan = buildMowScan(101L, "t_row_store");
+        LogicalProject<?> project = buildRowIdProject(scan, ImmutableList.of(scan.getOutput().get(0)));
+        NamedExpression deleteSign = new Alias(new IntegerLiteral(0), Column.DELETE_SIGN);
+        NamedExpression rowStore = new Alias(new StringLiteral(""), Column.ROW_STORE_COL);
+
+        IvmPlanSignature sigWithoutRowStore = signatureForSinkOutputs(project, ImmutableList.of(deleteSign));
+        // ALTER TABLE ... SET ('store_row_column' = 'true') appends the row-store column after
+        // the existing hidden columns.
+        IvmPlanSignature sigTrailingRowStore = signatureForSinkOutputs(project,
+                ImmutableList.of(deleteSign, rowStore));
+        // CREATE with store_row_column places the row-store column before later hidden columns, so
+        // the generator must keep matching the columns that follow it.
+        IvmPlanSignature sigMiddleRowStore = signatureForSinkOutputs(project,
+                ImmutableList.of(rowStore, deleteSign));
+
+        Assertions.assertEquals(sigWithoutRowStore.getSha256(), sigTrailingRowStore.getSha256());
+        Assertions.assertEquals(sigWithoutRowStore.getSha256(), sigMiddleRowStore.getSha256());
+        Assertions.assertTrue(sigMiddleRowStore.getCanonicalString().contains(Column.DELETE_SIGN));
+        Assertions.assertFalse(sigTrailingRowStore.getCanonicalString().contains(Column.ROW_STORE_COL));
+        Assertions.assertFalse(sigMiddleRowStore.getCanonicalString().contains(Column.ROW_STORE_COL));
+    }
+
+    /** Signs a sink whose child and target columns are {@code project}'s outputs plus {@code extras}. */
+    private IvmPlanSignature signatureForSinkOutputs(LogicalProject<?> project, List<NamedExpression> extras) {
+        ImmutableList.Builder<NamedExpression> exprs = ImmutableList.<NamedExpression>builder()
+                .addAll(project.getOutput());
+        ImmutableList.Builder<Slot> targetSlots = ImmutableList.<Slot>builder()
+                .addAll(project.getOutput());
+        for (NamedExpression extra : extras) {
+            exprs.add(extra);
+            targetSlots.add(new SlotReference(StatementScopeIdGenerator.newExprId(), extra.getName(),
+                    extra.getDataType(), false, ImmutableList.of()));
+        }
+        return signatureForSinkChild(new LogicalProject<>(exprs.build(), project), targetSlots.build(),
+                ImmutableSet.of(Column.IVM_ROW_ID_COL));
     }
 
     private Plan normalizePlan(Plan queryPlan) {

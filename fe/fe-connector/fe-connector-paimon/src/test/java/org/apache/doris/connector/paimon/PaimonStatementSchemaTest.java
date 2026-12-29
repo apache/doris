@@ -17,9 +17,13 @@
 
 package org.apache.doris.connector.paimon;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorContext;
+import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ForwardingConnectorContext;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
@@ -36,6 +40,8 @@ import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.SeekableInputStream;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.options.ExpireConfig;
+import org.apache.paimon.options.Options;
 import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
@@ -55,6 +61,8 @@ import org.junit.jupiter.api.io.TempDir;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
@@ -62,6 +70,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.Callable;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -96,9 +105,7 @@ public class PaimonStatementSchemaTest {
         // Restart reconstructs the connector from persisted properties without CREATE-time validation.
         for (int restart = 0; restart < 2; restart++) {
             try (PaimonConnector connector = new PaimonConnector(properties, new RecordingConnectorContext())) {
-                java.lang.reflect.Field catalogField = PaimonConnector.class.getDeclaredField("catalog");
-                catalogField.setAccessible(true);
-                catalogField.set(connector, new FileSystemCatalog(LocalFileIO.create(), location));
+                setCatalog(connector, new FileSystemCatalog(LocalFileIO.create(), location));
                 PaimonConnectorMetadata metadata = (PaimonConnectorMetadata) connector.getMetadata(null);
                 PaimonTableHandle handle = (PaimonTableHandle) metadata.getTableHandle(null, "db", "t").get();
                 PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle,
@@ -412,15 +419,249 @@ public class PaimonStatementSchemaTest {
 
     @Test
     public void latestSchemaSurvivesExternalRecreationWithReusedId(@TempDir Path warehouse) throws Exception {
-        checkExternalRecreation(warehouse, false);
+        checkExternalRecreation(warehouse, false, 0);
+    }
+
+    @Test
+    public void newStatementReloadsAPinOfAReplacedTable(@TempDir Path warehouse) throws Exception {
+        // The pin is cached when the table is re-created outside Doris, and its ids exist in the new table as well.
+        // MUTATION: a new statement that keeps the cached pin -> "generation changed" on every retry -> red.
+        for (long ttlSecond : new long[] {3600, -1}) {
+            checkExternalRecreation(warehouse.resolve("schema" + ttlSecond), false, ttlSecond);
+            checkExternalRecreation(warehouse.resolve("data" + ttlSecond), true, ttlSecond);
+        }
+    }
+
+    @Test
+    public void newStatementReadsAReplacedTableWhoseTableObjectIsCachedToo(@TempDir Path warehouse) throws Exception {
+        // As in the connector, the table object and the pin are cached separately under one owner. The new table has
+        // fewer snapshots, so the pinned one does not exist in it. MUTATION: reloading the pin but keeping the
+        // statement's table object -> the scan refuses it -> red.
+        for (long ttlSecond : new long[] {3600, -1}) {
+            try (Catalog external = new FileSystemCatalog(LocalFileIO.create(),
+                    new org.apache.paimon.fs.Path(warehouse.resolve("ttl" + ttlSecond).toUri()));
+                    CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+                external.createDatabase("db", false);
+                recreate(external, Schema.newBuilder().column("old_name", DataTypes.INT()).build(), 1, 2);
+                PaimonCatalogOps ops = cachedOps(external, owner, ttlSecond);
+                PaimonLatestSnapshotCache pins = new PaimonLatestSnapshotCache(owner, ttlSecond, 1000);
+                Assertions.assertEquals("old_name[1, 2]", query(ops, pins));
+
+                recreate(external, Schema.newBuilder().column("new_name", DataTypes.INT()).build(), 3);
+                Assertions.assertEquals("new_name[3]", query(ops, pins));
+                Assertions.assertEquals("new_name[3]", query(ops, pins));
+            }
+        }
+    }
+
+    @Test
+    public void newStatementRefusesAReplacedTableWithOtherPartitionKeysOnce(@TempDir Path warehouse)
+            throws Exception {
+        // The statement's handle has the replaced table's partition keys, so it cannot go on with the new table. Its
+        // retry starts from a new handle. MUTATION: going on with the old keys -> no exception -> red; keeping the
+        // cached metadata -> the retry fails too -> red.
+        try (Catalog external = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()));
+                CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            external.createDatabase("db", false);
+            recreate(external, Schema.newBuilder().column("id", DataTypes.INT()).column("p", DataTypes.INT())
+                    .partitionKeys("p").build());
+            PaimonCatalogOps ops = cachedOps(external, owner, -1);
+            PaimonLatestSnapshotCache pins = new PaimonLatestSnapshotCache(owner, -1, 1000);
+            Assertions.assertEquals("id[]", query(ops, pins));
+
+            recreate(external, Schema.newBuilder().column("id", DataTypes.INT()).column("p", DataTypes.INT())
+                    .partitionKeys("id").build());
+            Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class, () -> query(ops, pins))
+                    .getMessage().contains("retry the statement"));
+            Assertions.assertEquals("id[]", query(ops, pins));
+        }
+    }
+
+    @Test
+    public void newStatementFailsOnADroppedTable(@TempDir Path warehouse) throws Exception {
+        // MUTATION: reloading the pin through the cached table object -> an empty table instead of an error -> red.
+        try (Catalog external = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()));
+                CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            external.createDatabase("db", false);
+            recreate(external, Schema.newBuilder().column("id", DataTypes.INT()).build(), 1);
+            PaimonCatalogOps ops = cachedOps(external, owner, -1);
+            PaimonLatestSnapshotCache pins = new PaimonLatestSnapshotCache(owner, -1, 1000);
+            Assertions.assertEquals("id[1]", query(ops, pins));
+            external.dropTable(Identifier.create("db", "t"), false);
+            Assertions.assertInstanceOf(Catalog.TableNotExistException.class,
+                    Assertions.assertThrows(RuntimeException.class, () -> query(ops, pins)).getCause());
+        }
+    }
+
+    @Test
+    public void newStatementReloadsAPinWhoseSnapshotExpired(@TempDir Path warehouse) throws Exception {
+        // MUTATION: treating only a re-created table as outdated -> "Snapshot file ... does not exist" -> red.
+        try (Catalog external = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()));
+                CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            external.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "t");
+            recreate(external, Schema.newBuilder().column("id", DataTypes.INT()).build(), 1);
+            PaimonCatalogOps ops = cachedOps(external, owner, -1);
+            PaimonLatestSnapshotCache pins = new PaimonLatestSnapshotCache(owner, -1, 1000);
+            Assertions.assertEquals("id[1]", query(ops, pins));
+            FileStoreTable table = (FileStoreTable) external.getTable(id);
+            append(table, GenericRow.of(2));
+            Assertions.assertEquals("id[1]", query(ops, pins), "the pin is kept while its snapshot exists");
+            table.newExpireSnapshots().config(ExpireConfig.builder().snapshotRetainMax(1).snapshotRetainMin(1)
+                    .snapshotTimeRetain(Duration.ZERO).build()).expire();
+            Assertions.assertEquals("id[1, 2]", query(ops, pins));
+        }
+    }
+
+    /** Drops {@code db.t} if it exists and creates it again with one snapshot per id, as another engine would. */
+    private static void recreate(Catalog external, Schema schema, int... ids) throws Exception {
+        Identifier id = Identifier.create("db", "t");
+        external.dropTable(id, true);
+        external.createTable(id, schema, false);
+        for (int value : ids) {
+            append((FileStoreTable) external.getTable(id), GenericRow.of(value));
+        }
+    }
+
+    /** The catalog as the connector sees it, with table objects cached next to the pins of {@code owner}. */
+    private static PaimonCatalogOps cachedOps(Catalog external, CatalogMetaCache owner, long ttlSecond) {
+        return new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(new PaimonMetaCacheCatalog(
+                external, owner, 1000, ttlSecond, new Options(), false, System::nanoTime));
+    }
+
+    /** Runs a new statement on {@code db.t}: the first column it binds and the ids it reads. */
+    private static String query(PaimonCatalogOps ops, PaimonLatestSnapshotCache pins) throws Exception {
+        PaimonConnectorMetadata metadata = latestMetadata(ops, pins);
+        PaimonTableHandle handle = (PaimonTableHandle) metadata.getTableHandle(null, "db", "t").get();
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, handle).get();
+        String column = metadata.getTableSchema(null, handle, pin).getColumns().get(0).getName();
+        Table scan = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Collections.emptyMap()), ops)
+                .resolveScanTable((PaimonTableHandle) metadata.applySnapshot(null, handle, pin));
+        Assertions.assertEquals(column, scan.rowType().getFieldNames().get(0));
+        return column + readIds(scan);
+    }
+
+    @Test
+    public void noExpiryPinKeepsQueriesAndDescOnTheSchemaCachedWithTheSnapshot(@TempDir Path warehouse)
+            throws Exception {
+        // ttl-second=-1 keeps the latest pin until REFRESH. A query binds the schema cached with the snapshot, and
+        // the unpinned read behind DESC (the FE schema cache) uses it too, so after an external rename both still
+        // show old_name, and REFRESH moves both. MUTATION: a query reading the schema live -> bound_name while
+        // DESC keeps old_name -> red.
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "t");
+            catalog.createTable(id, Schema.newBuilder().column("old_name", DataTypes.INT()).build(), false);
+            append((FileStoreTable) catalog.getTable(id), GenericRow.of(1));
+            PaimonCatalogOps ops = new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog);
+            PaimonLatestSnapshotCache cache = new PaimonLatestSnapshotCache(-1, 1000);
+            Assertions.assertEquals("old_name", queryColumn(catalog, id, ops, cache));
+            Assertions.assertEquals("old_name", descColumn(catalog, id, ops, cache));
+
+            catalog.alterTable(id, Collections.singletonList(
+                    SchemaChange.renameColumn("old_name", "bound_name")), false);
+            Assertions.assertEquals("old_name", queryColumn(catalog, id, ops, cache),
+                    "a query binds the schema cached with the snapshot");
+            Assertions.assertEquals("old_name", descColumn(catalog, id, ops, cache), "DESC reads the same schema");
+
+            cache.invalidate(id);
+            Assertions.assertEquals("bound_name", queryColumn(catalog, id, ops, cache));
+            Assertions.assertEquals("bound_name", descColumn(catalog, id, ops, cache));
+        }
+    }
+
+    @Test
+    public void refreshedPinCarriesASchemaChangeWithoutANewSnapshot(@TempDir Path warehouse) throws Exception {
+        // With a positive TTL the connector reloads the pin in the background. An external rename writes no data, so
+        // the reloaded pin has the same snapshot id, and it must have the new schema. MUTATION: taking the schema
+        // from the table object, which the connector caches too, instead of the table's schema files -> the pin keeps
+        // old_name -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        try (Catalog external = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()));
+                CatalogMetaCache tables = CatalogMetaCache.unmanaged();
+                PaimonConnector connector = new PaimonConnector(
+                        Map.of("paimon.catalog.type", "filesystem", "warehouse", warehouse.toUri().toString()),
+                        new RecordingConnectorContext())) {
+            external.createDatabase("db", false);
+            recreate(external, Schema.newBuilder().column("old_name", DataTypes.INT()).build(), 1);
+            setCatalog(connector, new PaimonMetaCacheCatalog(
+                    external, tables, 1000, 3600, new Options(), false, System::nanoTime));
+            ConnectorMvccSnapshot first = beginQuery(connector);
+            Assertions.assertEquals("old_name", boundColumn(connector, first));
+
+            external.alterTable(Identifier.create("db", "t"), Collections.singletonList(
+                    SchemaChange.renameColumn("old_name", "new_name")), false);
+            Assertions.assertEquals(first.getSchemaId(), beginQuery(connector).getSchemaId(),
+                    "the cached pin serves while the refresh is queued");
+            Assertions.assertEquals(1, refreshes.size());
+            refreshes.poll().run();
+            ConnectorMvccSnapshot refreshed = beginQuery(connector);
+            Assertions.assertEquals(first.getSnapshotId(), refreshed.getSnapshotId());
+            Assertions.assertNotEquals(first.getSchemaId(), refreshed.getSchemaId());
+            Assertions.assertEquals("new_name", boundColumn(connector, refreshed));
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+    }
+
+    /** The pin of a new statement on {@code db.t}. */
+    private static ConnectorMvccSnapshot beginQuery(PaimonConnector connector) {
+        ConnectorMetadata metadata = connector.getMetadata(null);
+        return metadata.beginQuerySnapshot(null, metadata.getTableHandle(null, "db", "t").get()).get();
+    }
+
+    private static String boundColumn(PaimonConnector connector, ConnectorMvccSnapshot pin) {
+        ConnectorMetadata metadata = connector.getMetadata(null);
+        return metadata.getTableSchema(null, metadata.getTableHandle(null, "db", "t").get(), pin)
+                .getColumns().get(0).getName();
+    }
+
+    private static void setCatalog(PaimonConnector connector, Catalog catalog) throws Exception {
+        java.lang.reflect.Field catalogField = PaimonConnector.class.getDeclaredField("catalog");
+        catalogField.setAccessible(true);
+        catalogField.set(connector, catalog);
+    }
+
+    /** The first column a new statement binds: the schema of its query-begin pin. */
+    private static String queryColumn(Catalog catalog, Identifier id, PaimonCatalogOps ops,
+            PaimonLatestSnapshotCache cache) throws Exception {
+        PaimonTableHandle handle = latestHandle(catalog, id);
+        PaimonConnectorMetadata metadata = latestMetadata(ops, cache);
+        ConnectorMvccSnapshot pin = metadata.beginQuerySnapshot(null, handle).get();
+        return metadata.getTableSchema(null, handle, pin).getColumns().get(0).getName();
+    }
+
+    /** The first column of the unpinned schema read, which fe-core's FE schema cache (DESC) loads through. */
+    private static String descColumn(Catalog catalog, Identifier id, PaimonCatalogOps ops,
+            PaimonLatestSnapshotCache cache) throws Exception {
+        PaimonTableHandle handle = latestHandle(catalog, id);
+        return latestMetadata(ops, cache).getTableSchema(null, handle).getColumns().get(0).getName();
+    }
+
+    private static PaimonTableHandle latestHandle(Catalog catalog, Identifier id) throws Exception {
+        PaimonTableHandle handle = new PaimonTableHandle(id.getDatabaseName(), id.getObjectName(),
+                Collections.emptyList(), Collections.emptyList());
+        handle.setPaimonTable(catalog.getTable(id));
+        return handle;
+    }
+
+    private static PaimonConnectorMetadata latestMetadata(PaimonCatalogOps ops, PaimonLatestSnapshotCache cache) {
+        return new PaimonConnectorMetadata(ops, PaimonCatalogProperties.of(Collections.emptyMap()),
+                new RecordingConnectorContext(), new PaimonSchemaAtMemo(1000), cache);
     }
 
     @Test
     public void latestSchemaAndDataSurviveExternalRecreationWithReusedIds(@TempDir Path warehouse) throws Exception {
-        checkExternalRecreation(warehouse, true);
+        checkExternalRecreation(warehouse, true, 0);
     }
 
-    private void checkExternalRecreation(Path warehouse, boolean withData) throws Exception {
+    private void checkExternalRecreation(Path warehouse, boolean withData, long pinTtlSecond) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
             catalog.createDatabase("db", false);
@@ -432,7 +673,7 @@ public class PaimonStatementSchemaTest {
             PaimonCatalogOps ops = new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog);
             PaimonCatalogProperties props = PaimonCatalogProperties.of(Collections.emptyMap());
             PaimonSchemaAtMemo memo = new PaimonSchemaAtMemo(1000);
-            PaimonLatestSnapshotCache cache = new PaimonLatestSnapshotCache(0, 1000);
+            PaimonLatestSnapshotCache cache = new PaimonLatestSnapshotCache(pinTtlSecond, 1000);
             PaimonTableHandle firstHandle = new PaimonTableHandle("db", "t",
                     Collections.emptyList(), Collections.emptyList());
             firstHandle.setPaimonTable(catalog.getTable(id));
@@ -565,14 +806,20 @@ public class PaimonStatementSchemaTest {
             }
             enforceScope.set(true);
             if (operation.equals("capture")) {
-                Assertions.assertEquals(schemaId, metadata.beginQuerySnapshot(null, handle).get().getSchemaId());
+                // A cache hit pins the schema cached with the snapshot (the one before the rename) and reads its
+                // schema file inside the authenticated, plugin-pinned context.
+                Assertions.assertEquals(warm.schema().id(),
+                        metadata.beginQuerySnapshot(null, handle).get().getSchemaId());
             } else if (operation.equals("materialize")) {
                 Assertions.assertEquals("bound_name",
                         metadata.getTableSchema(null, handle, snapshot).getColumns().get(0).getName());
             } else {
                 PaimonTableHandle pinned = (PaimonTableHandle) metadata.applySnapshot(null, handle, snapshot);
                 PaimonScanPlanProvider provider = new PaimonScanPlanProvider(props, ops, context);
-                Assertions.assertEquals(Collections.singletonList("bound_name"),
+                // A planning-only @options alias binds the schema of the statement's latest pin, which the warm
+                // cache still holds from before the rename; an explicit schema id restores that schema.
+                String expectedName = operation.equals("system-properties") ? "old_name" : "bound_name";
+                Assertions.assertEquals(Collections.singletonList(expectedName),
                         provider.resolveScanTable(pinned).rowType().getFieldNames());
                 if (operation.equals("system-properties")) {
                     // Exercise both source restorations without the pre-existing native history-dictionary IO.

@@ -387,7 +387,7 @@ Status VariantColumnReader::_create_sparse_merge_reader(ColumnIteratorUPtr* iter
         std::shared_ptr<ColumnReader> column_reader;
         RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(
                 target_col.parent_unique_id(), subcolumn_reader->path, &column_reader, opts->stats,
-                subcolumn_reader.get(), &opts->io_ctx));
+                subcolumn_reader->data.footer_ordinal, &opts->io_ctx));
         ColumnIteratorUPtr it;
         RETURN_IF_ERROR(column_reader->new_iterator(&it, nullptr));
         // Create substream reader and add to tree
@@ -435,8 +435,8 @@ Status VariantColumnReader::_new_default_iter_with_same_nested(
         std::unique_ptr<ColumnIterator> sibling_iter;
         std::shared_ptr<ColumnReader> column_reader;
         RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(
-                tablet_column.parent_unique_id(), leaf->path, &column_reader, opt->stats, leaf,
-                &opt->io_ctx));
+                tablet_column.parent_unique_id(), leaf->path, &column_reader, opt->stats,
+                leaf->data.footer_ordinal, &opt->io_ctx));
         RETURN_IF_ERROR(column_reader->new_iterator(&sibling_iter, nullptr));
         *iterator = std::make_unique<DefaultNestedColumnIterator>(std::move(sibling_iter),
                                                                   leaf->data.file_column_type);
@@ -557,7 +557,7 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
         // even if the sparse column size is reached limit
         bool existed_in_sparse_column =
                 _statistics->existed_in_sparse_column(relative_path.get_path());
-        bool exceeded_sparse_column_limit = is_exceeded_sparse_column_limit();
+        bool exceeded_sparse_column_limit = _is_exceeded_sparse_column_limit_unlocked();
         if (existed_in_sparse_column || exceeded_sparse_column_limit) {
             // Sparse column exists or reached sparse size limit, read sparse column
             auto [reader, cache_key] =
@@ -580,9 +580,9 @@ Status VariantColumnReader::_build_read_plan_flat_leaves(
     }
     VLOG_DEBUG << "new iterator: " << target_col.path_info_ptr()->get_path();
     std::shared_ptr<ColumnReader> column_reader;
-    RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(target_col.parent_unique_id(),
-                                                                node->path, &column_reader,
-                                                                opts->stats, node, &opts->io_ctx));
+    RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(
+            target_col.parent_unique_id(), node->path, &column_reader, opts->stats,
+            node->data.footer_ordinal, &opts->io_ctx));
     plan->kind = ReadKind::LEAF;
     plan->type = column_reader->get_vec_data_type();
     plan->relative_path = relative_path;
@@ -844,7 +844,8 @@ Status VariantColumnReader::_try_build_leaf_plan(ReadPlan* plan, int32_t col_uid
 
     std::shared_ptr<ColumnReader> leaf_column_reader;
     RETURN_IF_ERROR(column_reader_cache->get_path_column_reader(
-            col_uid, leaf_node->path, &leaf_column_reader, stats, leaf_node, io_ctx));
+            col_uid, leaf_node->path, &leaf_column_reader, stats, leaf_node->data.footer_ordinal,
+            io_ctx));
     plan->kind = ReadKind::LEAF;
     plan->type = leaf_column_reader->get_vec_data_type();
     plan->relative_path = relative_path;
@@ -852,20 +853,26 @@ Status VariantColumnReader::_try_build_leaf_plan(ReadPlan* plan, int32_t col_uid
     return Status::OK();
 }
 
+// A missing path in a complete tree can only resolve through a nested group.
+static constexpr int32_t kNestedGroupOnly = -2;
+static constexpr int32_t kIncompleteTreeMiss = -3;
+
 Status VariantColumnReader::_try_build_external_leaf_plan(ReadPlan* plan, int32_t col_uid,
                                                           const PathInData& relative_path,
                                                           ColumnReaderCache* column_reader_cache,
                                                           OlapReaderStatistics* stats,
                                                           const io::IOContext* io_ctx) {
+    const bool complete = _has_complete_path_tree();
     // The caller already checked the tree. Path readers can also resolve nested group children.
     if (!_ext_meta_reader || !_ext_meta_reader->available() ||
-        (_has_complete_path_tree() && _nested_group_readers.empty())) {
+        (complete && _nested_group_readers.empty())) {
         return Status::OK();
     }
 
     std::shared_ptr<ColumnReader> leaf_column_reader;
     Status st = column_reader_cache->get_path_column_reader(
-            col_uid, relative_path, &leaf_column_reader, stats, nullptr, io_ctx);
+            col_uid, relative_path, &leaf_column_reader, stats,
+            complete ? kNestedGroupOnly : kIncompleteTreeMiss, io_ctx);
     if (st.ok()) {
         plan->kind = ReadKind::LEAF;
         plan->type = leaf_column_reader->get_vec_data_type();
@@ -1470,23 +1477,27 @@ Status VariantColumnReader::create_path_reader(
         ColumnMetaAccessor* accessor, const SegmentFooterPB& footer,
         const io::FileReaderSPtr& file_reader, uint64_t num_rows,
         std::shared_ptr<ColumnReader>* out, OlapReaderStatistics* stats,
-        const io::IOContext* source_io_ctx) {
-    // Snapshot completeness before looking up the node, in case a concurrent merge finishes.
-    const bool complete = _has_complete_path_tree();
-    // 1) Try inline subcolumn meta if available (footer_ordinal >= 0)
-    const auto* node = get_subcolumn_meta_by_path(relative_path);
-    if (node != nullptr && node->data.footer_ordinal >= 0) {
-        // leaf node, get the column meta by footer ordinal
-        const int32_t column_ordinal = node->data.footer_ordinal;
+        std::optional<int32_t> footer_ordinal, const io::IOContext* source_io_ctx) {
+    // The cache may return the same root whose shared mutex the planner already holds.
+    // An incomplete tree cannot become complete under the planner's shared lock.
+    // Only a replacement root can satisfy this recheck, so it cannot relock the planner's root.
+    if (!footer_ordinal.has_value() ||
+        (*footer_ordinal == kIncompleteTreeMiss && _has_complete_path_tree())) {
+        // Snapshot completeness before lookup in case a concurrent merge finishes.
+        const bool complete = _has_complete_path_tree();
+        const auto* node = get_subcolumn_meta_by_path(relative_path);
+        footer_ordinal = node ? node->data.footer_ordinal : (complete ? kNestedGroupOnly : -1);
+    }
+    if (*footer_ordinal >= 0) {
         ColumnMetaPB meta;
         RETURN_IF_ERROR(accessor->get_column_meta_by_column_ordinal_id(
-                footer, column_ordinal, &meta, stats, source_io_ctx));
+                footer, *footer_ordinal, &meta, stats, source_io_ctx));
         return ColumnReader::create(opts, meta, num_rows, file_reader, out);
     }
 
     // External leaves still need their ColumnMetaPB on a reader-cache miss.
     Status st =
-            !node && complete
+            *footer_ordinal == kNestedGroupOnly
                     ? Status::Error<ErrorCode::NOT_FOUND, false>("variant meta key not found")
                     : create_reader_from_external_meta(relative_path.get_path(), opts, file_reader,
                                                        num_rows, out, stats, source_io_ctx);

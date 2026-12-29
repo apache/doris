@@ -95,6 +95,24 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
+    public void binaryIdentityScanValuesDistinguishEmptyNullAndNonUtf8() {
+        Schema schema = new Schema(Types.NestedField.optional(1, "b", Types.BinaryType.get()),
+                Types.NestedField.optional(2, "f", Types.FixedType.ofLength(2)));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("b").identity("f").build();
+        PartitionData data = new PartitionData(spec.partitionType());
+        data.set(1, ByteBuffer.wrap(new byte[] {(byte) 0xab, 0}));
+        Assertions.assertEquals("0xab00",
+                IcebergPartitionUtils.getIdentityPartitionInfoMap(data, spec, schema, ZoneOffset.UTC).get("f"));
+        Assertions.assertTrue(IcebergPartitionUtils.getIdentityPartitionInfoMap(data, spec, schema, ZoneOffset.UTC)
+                .containsKey("b"));
+        Assertions.assertNull(IcebergPartitionUtils.getIdentityPartitionInfoMap(data, spec, schema, ZoneOffset.UTC)
+                .get("b"));
+        data.set(0, ByteBuffer.allocate(0));
+        Assertions.assertEquals("0x",
+                IcebergPartitionUtils.getIdentityPartitionInfoMap(data, spec, schema, ZoneOffset.UTC).get("b"));
+    }
+
+    @Test
     public void listBinaryIdentityPartitionsPreservesBytesAndNulls() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("binary_partitions", Collections.emptyMap());

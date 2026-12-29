@@ -23,11 +23,13 @@
 #include <stdint.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
 
+#include "common/config.h"
 #include "common/status.h"
 #include "core/decimal12.h"
 #include "core/uint24.h"
@@ -42,6 +44,8 @@
 #include "storage/olap_common.h"
 #include "storage/types.h"
 #include "testutil/datetime_ut_util.h"
+#include "testutil/scoped_storage_page_cache.h"
+#include "testutil/test_config.h"
 #include "util/slice.h"
 
 namespace doris {
@@ -131,7 +135,7 @@ void get_bloom_filter_reader_iter(const std::string& file_name, const ColumnInde
     auto st = (*reader)->load(true, false, nullptr);
     EXPECT_TRUE(st.ok());
 
-    st = (*reader)->new_iterator(iter, nullptr);
+    st = (*reader)->new_iterator(iter, true, nullptr);
     EXPECT_TRUE(st.ok());
 }
 
@@ -519,6 +523,99 @@ TEST_F(BloomFilterIndexReaderWriterTest, test_timestamp_ns_all_null_page) {
     ASSERT_TRUE(iter->read_bloom_filter(0, &bloom_filter).ok());
     EXPECT_TRUE(bloom_filter->test_bytes(nullptr, 1));
     delete reader;
+}
+
+DORIS_TEST_CONFIG(BloomFilterIndexReaderWriterTest, BloomPagesUseEachIteratorsCachePolicy) {
+    config::disable_storage_page_cache = false;
+}
+
+TEST_F(BloomFilterIndexReaderWriterTest, BloomPagesUseEachIteratorsCachePolicy) {
+    static std::atomic<uint64_t> run_id {0};
+    const std::string suffix = std::to_string(run_id.fetch_add(1, std::memory_order_relaxed));
+
+    // Case 1: Reader first loaded without page cache; iterators with use_page_cache=true still
+    // warm and hit the page cache, while use_page_cache=false bypasses it.
+    {
+        ScopedStoragePageCache scoped_cache;
+        const std::string file_name = "shared_bloom_cache_policy_uncached_load_" + suffix;
+        const int32_t value = 42;
+        ColumnIndexMetaPB meta;
+        ASSERT_TRUE(write_bloom_filter_index_file<FieldType::OLAP_FIELD_TYPE_INT>(file_name, &value,
+                                                                                  1, 0, &meta)
+                            .ok());
+        io::FileReaderSPtr file_reader;
+        ASSERT_TRUE(io::global_local_filesystem()
+                            ->open_file(dname + "/" + file_name, &file_reader)
+                            .ok());
+        BloomFilterIndexReader reader(std::move(file_reader), meta.bloom_filter_index());
+        OlapReaderStatistics load_stats;
+        ASSERT_TRUE(reader.load(false, false, &load_stats).ok());
+
+        for (int pass = 0; pass < 2; ++pass) {
+            OlapReaderStatistics stats;
+            std::unique_ptr<BloomFilterIndexIterator> iter;
+            std::unique_ptr<BloomFilter> filter;
+            ASSERT_TRUE(reader.new_iterator(&iter, true, &stats).ok());
+            ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+            EXPECT_EQ(stats.cached_pages_num, pass == 0 ? 0 : 1);
+        }
+
+        for (bool use_page_cache : {true, false}) {
+            SCOPED_TRACE(use_page_cache);
+            OlapReaderStatistics stats;
+            std::unique_ptr<BloomFilterIndexIterator> iter;
+            std::unique_ptr<BloomFilter> filter;
+            ASSERT_TRUE(reader.new_iterator(&iter, use_page_cache, &stats).ok());
+            ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+            EXPECT_TRUE(filter->test_bytes(reinterpret_cast<const char*>(&value), sizeof(value)));
+            EXPECT_EQ(stats.cached_pages_num, use_page_cache ? 1 : 0);
+        }
+    }
+
+    // Case 2: Reader first loaded with page cache enabled; iterators with use_page_cache=false
+    // must not populate or hit the page cache.
+    {
+        ScopedStoragePageCache scoped_cache;
+        const std::string file_name = "shared_bloom_cache_policy_cached_load_" + suffix;
+        const int32_t value = 99;
+        ColumnIndexMetaPB meta;
+        ASSERT_TRUE(write_bloom_filter_index_file<FieldType::OLAP_FIELD_TYPE_INT>(file_name, &value,
+                                                                                  1, 0, &meta)
+                            .ok());
+        io::FileReaderSPtr file_reader;
+        ASSERT_TRUE(io::global_local_filesystem()
+                            ->open_file(dname + "/" + file_name, &file_reader)
+                            .ok());
+        BloomFilterIndexReader reader(std::move(file_reader), meta.bloom_filter_index());
+        OlapReaderStatistics load_stats;
+        ASSERT_TRUE(reader.load(true, false, &load_stats).ok());
+
+        for (int pass = 0; pass < 2; ++pass) {
+            OlapReaderStatistics uncached_stats;
+            std::unique_ptr<BloomFilterIndexIterator> iter;
+            std::unique_ptr<BloomFilter> filter;
+            ASSERT_TRUE(reader.new_iterator(&iter, false, &uncached_stats).ok());
+            ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
+            EXPECT_TRUE(filter->test_bytes(reinterpret_cast<const char*>(&value), sizeof(value)));
+            EXPECT_EQ(uncached_stats.cached_pages_num, 0);
+        }
+
+        // First cached read should miss because uncached iterators did not insert the page.
+        OlapReaderStatistics first_cached_stats;
+        std::unique_ptr<BloomFilterIndexIterator> first_cached_iter;
+        std::unique_ptr<BloomFilter> first_filter;
+        ASSERT_TRUE(reader.new_iterator(&first_cached_iter, true, &first_cached_stats).ok());
+        ASSERT_TRUE(first_cached_iter->read_bloom_filter(0, &first_filter).ok());
+        EXPECT_EQ(first_cached_stats.cached_pages_num, 0);
+
+        // Second cached read hits the newly populated page cache entry.
+        OlapReaderStatistics second_cached_stats;
+        std::unique_ptr<BloomFilterIndexIterator> second_cached_iter;
+        std::unique_ptr<BloomFilter> second_filter;
+        ASSERT_TRUE(reader.new_iterator(&second_cached_iter, true, &second_cached_stats).ok());
+        ASSERT_TRUE(second_cached_iter->read_bloom_filter(0, &second_filter).ok());
+        EXPECT_EQ(second_cached_stats.cached_pages_num, 1);
+    }
 }
 
 TEST_F(BloomFilterIndexReaderWriterTest, test_timestamptz) {

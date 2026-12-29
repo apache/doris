@@ -95,6 +95,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -745,17 +746,24 @@ public class PluginDrivenMvccExternalTableTest {
 
     @Test
     public void testSchemaCacheDisabledByConnectorTtl() {
-        // ttl-second <= 0 (the no-cache catalog) -> the generic name-keyed schema cache (no schemaId) must be
-        // bypassed and the schema read fresh; an absent/positive override keeps the cached path.
+        // ttl-second = 0 (the no-cache catalog) -> the generic name-keyed schema cache (no schemaId) must be
+        // bypassed and the schema read fresh; an absent/positive override, or -1 (no expiration), keeps the cached
+        // path.
         Connector noCache = Mockito.mock(Connector.class);
         Mockito.when(noCache.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(0));
         Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(noCache),
                 "ttl-second=0 (no-cache catalog) must disable the schema cache");
 
-        Connector negative = Mockito.mock(Connector.class);
-        Mockito.when(negative.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-1));
-        Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(negative),
-                "a negative ttl-second also disables the schema cache");
+        // DDL rejects a TTL below -1, but a catalog created before that check can still carry one.
+        Connector invalid = Mockito.mock(Connector.class);
+        Mockito.when(invalid.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-2));
+        Assertions.assertTrue(PluginDrivenMvccExternalTable.schemaCacheDisabled(invalid),
+                "a TTL below -1 reads the schema live, like 0");
+
+        Connector noExpiry = Mockito.mock(Connector.class);
+        Mockito.when(noExpiry.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.of(-1));
+        Assertions.assertFalse(PluginDrivenMvccExternalTable.schemaCacheDisabled(noExpiry),
+                "ttl-second=-1 means no expiration, so the schema stays cached");
 
         Connector withCache = Mockito.mock(Connector.class);
         Mockito.when(withCache.schemaCacheTtlSecondOverride()).thenReturn(OptionalLong.empty());
@@ -1641,6 +1649,73 @@ public class PluginDrivenMvccExternalTableTest {
 
         Assertions.assertTrue(view.isPresent(), "an explicitly non-NULL sentinel is a representable value");
         Assertions.assertEquals(1, view.get().size());
+    }
+
+    // Another engine re-created the table with the partition keys (q, p) instead of (p, q). The connector has already
+    // reloaded its table and lists the partitions with the new keys; FE's schema cache is reloaded later.
+
+    @Test
+    public void testScanPartitionViewBindsReorderedKeysByName() {
+        // MUTATION: binding the values by position -> p=20 and q=10, so WHERE p = 10 prunes the partition -> red.
+        String nullPartition = "q=" + ConnectorPartitionValues.NULL_PARTITION_NAME + "/p=30";
+        Fixture f = Fixture.connectorPartitionPruning(Type.INT, Arrays.asList(
+                cpiKeyed("q=20/p=10", Arrays.asList(false, false), Collections.emptyList()),
+                cpiKeyed(nullPartition, Arrays.asList(true, false), Collections.emptyList())));
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+        PluginDrivenMvccSnapshot pin = (PluginDrivenMvccSnapshot) f.table.loadSnapshot(
+                Optional.empty(), Optional.empty());
+        ConnectorLiteral predicate = new ConnectorLiteral(ConnectorType.of("INT"), 10);
+        Mockito.when(f.metadata.applyFilter(
+                Mockito.eq(f.session), Mockito.eq(f.pinnedHandle), Mockito.any()))
+                .thenReturn(Optional.of(new FilterApplicationResult<>(f.pinnedHandle, predicate, false)));
+
+        for (Map<String, PartitionItem> view : Arrays.asList(
+                f.table.getNameToPartitionItemsForScan(Optional.of(pin)).orElseThrow(),
+                f.table.applyPartitionFilterForScan(Optional.of(pin), predicate).orElseThrow().getItems())) {
+            Assertions.assertEquals(Arrays.asList("10", "20"), keyValues(view, "q=20/p=10"));
+            Assertions.assertEquals(Arrays.asList("30", null), keyValues(view, nullPartition));
+        }
+    }
+
+    @Test
+    public void testEagerPartitionViewFollowsTheOrderOfTheColumns() {
+        // Both listings hold the same values and the columns the same types. MUTATION: ordering the values after the
+        // view cache was asked -> the view built for the old columns is served to the new ones -> red.
+        Fixture f = Fixture.with(Collections.singletonList(
+                cpiKeyed("q=20/p=10", Collections.emptyList(), Collections.emptyList())), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+        Assertions.assertEquals(Arrays.asList("10", "20"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=20/p=10"));
+
+        cachePartitionColumns(f, new Column("q", Type.INT), new Column("p", Type.INT));
+        Assertions.assertEquals(Arrays.asList("20", "10"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=20/p=10"));
+    }
+
+    @Test
+    public void testReorderedValuesKeepTheirOwnTypes() {
+        // MUTATION: leaving the types in the listed order -> "x" is parsed as an INT and the partition is lost -> red.
+        Fixture f = Fixture.with(Collections.singletonList(cpiKeyed("q=x/p=10", Collections.emptyList(),
+                Arrays.asList(ConnectorType.of("STRING"), ConnectorType.of("INT")))), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.STRING));
+
+        Assertions.assertEquals(Arrays.asList("10", "x"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "q=x/p=10"));
+    }
+
+    @Test
+    public void testListedOrderIsKeptWhenTheValueMapHasAnotherOrder() {
+        // The keys of a map that does not list the values in their order tell no positions, and the values are in the
+        // order of the columns already. MUTATION: trusting the order of the map -> p=20, q=10 -> red.
+        Map<String, String> otherOrder = new LinkedHashMap<>();
+        otherOrder.put("q", "20");
+        otherOrder.put("p", "10");
+        Fixture f = Fixture.with(Collections.singletonList(new ConnectorPartitionInfo("p=10/q=20", otherOrder,
+                Collections.emptyMap(), Arrays.asList("10", "20"), Collections.emptyList())), Type.INT);
+        cachePartitionColumns(f, new Column("p", Type.INT), new Column("q", Type.INT));
+
+        Assertions.assertEquals(Arrays.asList("10", "20"),
+                keyValues(f.table.getNameToPartitionItems(Optional.empty()), "p=10/q=20"));
     }
 
     @Test
@@ -2672,6 +2747,33 @@ public class PluginDrivenMvccExternalTableTest {
         return new ConnectorPartitionInfo(name, Collections.emptyMap(), Collections.emptyMap(),
                 ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, lastModifiedMillis,
                 ConnectorPartitionInfo.UNKNOWN, orderedValuesOf(name), flags);
+    }
+
+    /** Like {@link #cpi} but with the values also keyed by the names of the partition keys, in the listed order. */
+    private static ConnectorPartitionInfo cpiKeyed(String name, List<Boolean> nullFlags,
+            List<ConnectorType> valueTypes) {
+        Map<String, String> values = new LinkedHashMap<>();
+        for (String segment : name.split("/")) {
+            values.put(segment.substring(0, segment.indexOf('=')), segment.substring(segment.indexOf('=') + 1));
+        }
+        return new ConnectorPartitionInfo(name, values, Collections.emptyMap(),
+                ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, TS_2024_01_01,
+                ConnectorPartitionInfo.UNKNOWN, orderedValuesOf(name), nullFlags, valueTypes);
+    }
+
+    /** Makes {@code columns} the partition columns in FE's schema cache; the connector's names are the local ones. */
+    private static void cachePartitionColumns(Fixture f, Column... columns) {
+        f.latestCacheValue.getPartitionColumns().clear();
+        f.latestCacheValue.getPartitionColumns().addAll(Arrays.asList(columns));
+        Mockito.when(f.metadata.fromRemoteColumnName(Mockito.eq(f.session), Mockito.eq("REMOTE_DB"),
+                Mockito.eq("REMOTE_TBL"), Mockito.anyString())).thenAnswer(inv -> inv.getArgument(3, String.class));
+    }
+
+    /** The values of a partition in the order of the partition columns, {@code null} for SQL NULL. */
+    private static List<String> keyValues(Map<String, PartitionItem> items, String partitionName) {
+        return ((ListPartitionItem) items.get(partitionName)).getItems().get(0).getKeys().stream()
+                .map(key -> key.isNullLiteral() ? null : key.getStringValue())
+                .collect(Collectors.toList());
     }
 
     /**

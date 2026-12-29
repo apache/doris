@@ -43,7 +43,9 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Max;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Min;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.AssertTrue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Ln;
+import org.apache.doris.nereids.trees.expressions.literal.VarcharLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.RelationId;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
@@ -175,6 +177,30 @@ public class PhysicalStorageLayerAggregateTest implements MemoPatternMatchSuppor
                         physicalStorageLayerAggregate().when(agg -> agg.getAggOp() == PushDownAggOp.COUNT
                                 && agg.getCountArgumentExprIds().equals(
                                         ImmutableList.of(aggregate.child().getOutput().get(0).getExprId())))));
+    }
+
+    @Test
+    public void testFileCountStarKeepsInputsOfRetainedAssertions() {
+        LogicalFileScan scan = newFileScan(Type.BOOLEAN, false);
+        Alias assertion = new Alias(new AssertTrue(scan.getOutput().get(0),
+                new VarcharLiteral("expected true")), "checked");
+        Rule rule = new AggregateStrategies().buildRules().stream()
+                .filter(r -> r.getRuleType() == RuleType.STORAGE_LAYER_AGGREGATE_WITH_PROJECT_FOR_FILE_SCAN)
+                .findFirst().get();
+        for (boolean retained : new boolean[] {true, false}) {
+            LogicalProject<LogicalFileScan> project = new LogicalProject<>(
+                    ImmutableList.of(retained ? assertion : scan.getOutput().get(0)), scan);
+            LogicalAggregate<LogicalProject<LogicalFileScan>> count = new LogicalAggregate<>(
+                    Collections.emptyList(), ImmutableList.of(new Alias(new Count(), "count_star")),
+                    true, Optional.empty(), project);
+            PlanChecker checker = PlanChecker.from(MemoTestUtils.createCascadesContext(count))
+                    .applyImplementation(rule);
+            if (retained) {
+                checker.nonMatch(physicalStorageLayerAggregate());
+            } else {
+                checker.matches(logicalAggregate(logicalProject(physicalStorageLayerAggregate())));
+            }
+        }
     }
 
     @Test

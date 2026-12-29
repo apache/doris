@@ -79,6 +79,11 @@ fi
 grep -Fq "Set s3BucketName and s3Endpoint or stage $test_key" "${conf_dir}/missing-fixture.log"
 HIVE_FIXTURE_ARTIFACT_DIR="${conf_dir}/prefetched" hive_download_fixture "${conf_dir}/download" "$sha" "" "$test_key"
 cmp "${conf_dir}/prefetched/${test_key}" "${conf_dir}/download"
+(
+    cd "$conf_dir"
+    HIVE_FIXTURE_ARTIFACT_DIR=./prefetched hive_download_fixture relative-download "$sha" "" "$test_key"
+    cmp "prefetched/$test_key" relative-download
+)
 hive_download_fixture "${conf_dir}/download" "$sha" "" "$test_key"
 echo "corrupt" >"${conf_dir}/prefetched/${test_key}"
 if HIVE_FIXTURE_ARTIFACT_DIR="${conf_dir}/prefetched" hive_download_fixture "${conf_dir}/bad" "$sha" "" "$test_key"; then

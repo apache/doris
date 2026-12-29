@@ -254,6 +254,9 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
     private ConnectContext buildConnectContext() {
         ConnectContext taskContext = new ConnectContext();
         taskContext.setSessionVariable(VariableMgr.cloneSessionVariable(connectContext.getSessionVariable()));
+        // One rewrite group runs as one query. Use the existing Iceberg query option on this task's copy.
+        group.getTargetFileSizeBytes().ifPresent(
+                taskContext.getSessionVariable()::setIcebergWriteTargetFileSizeBytes);
         taskContext.setEnv(Env.getCurrentEnv());
         taskContext.setDatabase(connectContext.getDatabase());
         taskContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());

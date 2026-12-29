@@ -109,6 +109,7 @@ import org.apache.iceberg.types.TypeUtil;
 import org.apache.iceberg.types.Types;
 import org.apache.iceberg.types.Types.NestedField;
 import org.apache.iceberg.util.DateTimeUtil;
+import org.apache.iceberg.util.JsonUtil;
 import org.apache.iceberg.util.ScanTaskUtil;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -337,6 +338,11 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
      */
     @Override
     public boolean ignorePartitionPruneShortCircuit() {
+        return true;
+    }
+
+    @Override
+    public boolean supportsPartitionEnforcedFilters() {
         return true;
     }
 
@@ -1061,6 +1067,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // a data file's consecutive byte-slices so partition JSON / identity map / delete carriers are computed
         // once per file, not per slice. The streaming source below holds its own.
         PerFileScratch scratch = new PerFileScratch();
+        if (partitioned && filter.isPresent()) {
+            scratch.partitionFilters = new IcebergPartitionFilterEvaluator(scanSchema, zone, filter.get());
+        }
         List<ConnectorScanRange> ranges = new ArrayList<>();
         try (SplitPlan plan = planFileScanTask(scan, session, table, filter, iceHandle, coarseSplitSize)) {
             for (FileScanTask task : plan.tasks) {
@@ -2075,6 +2084,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private List<Schema> retainedEqualitySchemas;
         private Iterator<Schema> remainingEqualitySchemas;
         private Map<Integer, Schema> visitedEqualitySchemas;
+        private IcebergPartitionFilterEvaluator partitionFilters;
+        private Set<Integer> enforced = Collections.emptySet();
         private DataFile file;
         private Integer partitionSpecId;
         private String partitionDataJson;
@@ -2195,6 +2206,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 .partitionSpecId(file.partitionSpecId)
                 .partitionDataJson(file.partitionDataJson)
                 .rawPartitionKey(file.rawPartitionKey)
+                .partitionEnforcedConjuncts(file.enforced)
                 .firstRowId(file.firstRowId)
                 .lastUpdatedSequenceNumber(file.lastUpdatedSequenceNumber)
                 .partitionValues(file.partitionValues)
@@ -2318,6 +2330,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         file.normalizedPath = normalizeFileLocation(dataFile, uriNormalizer);
         file.deleteCarriers = buildDeleteFiles(task, table, uriNormalizer, checkCancelled, encryptionBudget);
         file.encryption = encryption;
+        // A delete file can require a key even after the last SQL predicate on that key disappears.
+        if (file.partitionFilters != null) {
+            file.enforced = file.deleteCarriers.isEmpty()
+                    ? file.partitionFilters.enforced(dataFile, task::spec)
+                    : Collections.emptySet();
+        }
         return file;
     }
 
@@ -2653,6 +2671,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     IcebergPartitionUtils.getIdentityPartitionColumns(table, scanSchema);
             if (!partitionKeys.isEmpty()) {
                 props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS, String.join(",", partitionKeys));
+                // A plugin can be upgraded on its own. Keep the legacy property for old engines
+                // and let updated engines classify comma-containing names without splitting them.
+                if (partitionKeys.stream().anyMatch(key -> key.contains(","))) {
+                    props.put(ScanNodePropertyKeys.PATH_PARTITION_KEYS + ".json",
+                            JsonUtil.mapper().valueToTree(partitionKeys).toString());
+                }
             }
         }
         // Static storage credentials (T09, all flavors): the catalog's bound fe-filesystem StorageProperties,

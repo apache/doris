@@ -32,6 +32,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 
 /**
  * A single Iceberg scan range (split), mirroring the paimon connector's {@code PaimonScanRange}.
@@ -68,6 +69,7 @@ public class IcebergScanRange implements ConnectorScanRange {
     // partition for getScannedPartitionKey, and a scan that produces row IDs is rejected
     // (IcebergScanPlanProvider#rejectRowIdScanWithoutPartitionData). Ordinary reads need neither.
     private final String rawPartitionKey;
+    private final Set<Integer> partitionEnforcedConjuncts;
     private final Long firstRowId;
     private final Long lastUpdatedSequenceNumber;
     // Identity partition column (case-preserved) -> serialized value, already ordered as the path_partition_keys
@@ -129,6 +131,11 @@ public class IcebergScanRange implements ConnectorScanRange {
     private final Long positionDeleteContentSizeInBytes;
 
     @Override
+    public Set<Integer> getPartitionEnforcedConjuncts() {
+        return partitionEnforcedConjuncts;
+    }
+
+    @Override
     public long estimatedRetainedSizeInBytes() {
         // Charge shared carriers conservatively per range: producer staging precedes queue backpressure.
         long bytes = 512L + (serializedSplit == null ? 0 : 2L * serializedSplit.length());
@@ -138,7 +145,7 @@ public class IcebergScanRange implements ConnectorScanRange {
             bytes += delete.fieldIds == null ? 0 : 16L * delete.fieldIds.size();
             bytes += delete.encryption == null ? 0 : delete.encryption.cacheWeight();
         }
-        return bytes;
+        return bytes + 48L * partitionEnforcedConjuncts.size();
     }
 
     @Override
@@ -160,6 +167,7 @@ public class IcebergScanRange implements ConnectorScanRange {
         this.partitionSpecId = builder.partitionSpecId;
         this.partitionDataJson = builder.partitionDataJson;
         this.rawPartitionKey = builder.rawPartitionKey;
+        this.partitionEnforcedConjuncts = builder.partitionEnforcedConjuncts;
         this.firstRowId = builder.firstRowId;
         this.lastUpdatedSequenceNumber = builder.lastUpdatedSequenceNumber;
         this.partitionValues = builder.partitionValues != null
@@ -545,6 +553,7 @@ public class IcebergScanRange implements ConnectorScanRange {
         private Integer partitionSpecId;
         private String partitionDataJson;
         private String rawPartitionKey;
+        private Set<Integer> partitionEnforcedConjuncts = Collections.emptySet();
         private Long firstRowId;
         private Long lastUpdatedSequenceNumber;
         private Map<String, String> partitionValues;
@@ -639,6 +648,11 @@ public class IcebergScanRange implements ConnectorScanRange {
 
         public Builder partitionDataJson(String partitionDataJson) {
             this.partitionDataJson = partitionDataJson;
+            return this;
+        }
+
+        Builder partitionEnforcedConjuncts(Set<Integer> indices) {
+            this.partitionEnforcedConjuncts = indices;
             return this;
         }
 

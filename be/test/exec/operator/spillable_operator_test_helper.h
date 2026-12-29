@@ -35,6 +35,7 @@
 #include "exec/spill/spill_file_manager.h"
 #include "runtime/runtime_profile.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 
 namespace doris {
@@ -117,5 +118,10 @@ public:
     std::shared_ptr<PipelineTask> pipeline_task;
     DescriptorTbl* desc_tbl;
     static constexpr uint32_t TEST_PARTITION_COUNT = 8;
+
+private:
+    test::ScopedTempDirectory _spill_dir {"spillable_operator"};
+    std::unique_ptr<SpillFileManager> _spill_file_manager;
+    SpillFileManager* _previous_spill_file_manager = nullptr;
 };
 } // namespace doris

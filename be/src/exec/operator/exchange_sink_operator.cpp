@@ -89,7 +89,6 @@ Status ExchangeSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& inf
                                                    wait_for_dependency_timer_name, 1);
 
     _create_channels();
-    // Make sure brpc stub is ready before execution.
     for (auto& channel : channels) {
         RETURN_IF_ERROR(channel->init(state));
     }
@@ -124,6 +123,20 @@ Status ExchangeSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& inf
         _queue_dependency = Dependency::create_shared(_parent->operator_id(), _parent->node_id(),
                                                       "ExchangeSinkQueueDependency", true);
         _sink_buffer->set_dependency(state->fragment_instance_id().lo, _queue_dependency, this);
+    }
+
+    // Broadcast with remote destinations uses the RPC queue dependency for all
+    // destinations, including local ones. Other local channels use receiver backpressure.
+    if (!_uses_broadcast_buffer()) {
+        for (int idx : local_channel_ids) {
+            if (auto dep = channels[idx]->get_local_channel_dependency()) {
+                _local_channels_dependency.push_back(std::move(dep));
+                _wait_channel_timer.push_back(common_profile()->add_nonzero_counter(
+                        fmt::format("WaitForLocalExchangeBuffer{}",
+                                    _local_channels_dependency.size()),
+                        TUnit::TIME_NS, wait_for_dependency_timer_name, 1));
+            }
+        }
     }
 
     if (_part_type == TPartitionType::HASH_PARTITIONED) {
@@ -269,28 +282,9 @@ Status ExchangeSinkLocalState::open(RuntimeState* state) {
         RETURN_IF_ERROR(channel->open(state));
     }
 
-    PUniqueId id;
-    id.set_hi(_state->query_id().hi);
-    id.set_lo(_state->query_id().lo);
-
-    if ((_part_type == TPartitionType::UNPARTITIONED) && !_only_local_exchange) {
+    if (_uses_broadcast_buffer()) {
         _broadcast_pb_mem_limiter =
                 BroadcastPBlockHolderMemLimiter::create_shared(_queue_dependency);
-    } else if (_last_local_channel_idx > -1) {
-        for (auto& channel : channels) {
-            if (channel->is_local()) {
-                if (auto dep = channel->get_local_channel_dependency()) {
-                    if (dep == nullptr) {
-                        return Status::InternalError("local channel dependency is nullptr");
-                    }
-                    _local_channels_dependency.push_back(dep);
-                    _wait_channel_timer.push_back(common_profile()->add_nonzero_counter(
-                            fmt::format("WaitForLocalExchangeBuffer{}",
-                                        _local_channels_dependency.size()),
-                            TUnit ::TIME_NS, wait_for_dependency_timer_name, 1));
-                }
-            }
-        }
     }
 
     if (_part_type == TPartitionType::HASH_PARTITIONED ||

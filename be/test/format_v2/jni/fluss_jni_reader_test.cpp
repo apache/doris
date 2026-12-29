@@ -23,11 +23,14 @@
 #include <string>
 #include <vector>
 
+#include "core/block/block.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type/data_type_struct.h"
 #include "format_v2/native_table_reader.h"
 #include "gen_cpp/PlanNodes_types.h"
+#include "runtime/runtime_state.h"
 #include "util/url_coding.h"
 
 namespace doris::format::fluss {
@@ -172,6 +175,49 @@ TEST(FlussJniReaderTest, LeavesPartitionColumnsToTheRangeAndKeepsOutputPositions
     // Its position in the output block, not its position among the columns the scanner returns:
     // the two differ by every partition column dropped before it.
     EXPECT_EQ(columns[1].output_index, 2);
+}
+
+TEST(FlussJniReaderTest, PartitionOnlyBlockCanBeGatheredByLocalShuffle) {
+    auto scan_params = make_scan_params({{"fluss.db_name", "db"}});
+    auto type = make_nullable(std::make_shared<DataTypeString>());
+    FlussJniReader reader;
+    ASSERT_TRUE(init_reader(&reader, &scan_params, {make_column("dt", type, true)}).ok());
+    reader._partition_values.emplace("dt", Field::create_field<TYPE_STRING>(std::string("old")));
+    Block input;
+    Block output {{type->create_column(), type, "dt"}};
+    size_t rows = 3;
+    ASSERT_TRUE(reader.finalize_jni_block(&input, &output, &rows).ok());
+    ASSERT_EQ(3, rows);
+    ASSERT_FALSE(is_column_const(*output.get_by_position(0).column));
+
+    MutableBlock shuffled(output.clone_empty());
+    const uint32_t indices[] = {2, 0};
+    ASSERT_TRUE(shuffled.add_rows(&output, indices, indices + 2).ok());
+    auto result = shuffled.to_block();
+    ASSERT_EQ(2, result.rows());
+    EXPECT_EQ("old", type->to_string(*result.get_by_position(0).column, 1));
+}
+
+TEST(FlussJniReaderTest, PartitionPruningPreservesJniStringWidth) {
+    TQueryOptions options;
+    options.__set_truncate_char_or_varchar_columns(true);
+    RuntimeState state {options, TQueryGlobals()};
+    auto scan_params = make_scan_params({{"fluss.db_name", "db"}});
+    auto type = make_nullable(std::make_shared<DataTypeString>(3, TYPE_CHAR));
+    FlussJniReader reader;
+    ASSERT_TRUE(init_reader(&reader, &scan_params, {make_column("city", type, true)}).ok());
+    reader._runtime_state = &state;
+    reader._partition_values.emplace("city", Field::create_field<TYPE_STRING>("hangzhou"));
+
+    Block partition;
+    ASSERT_TRUE(reader._build_partition_prune_block(&partition).ok());
+    Block input;
+    Block output {{type->create_column(), type, "city"}};
+    size_t rows = 1;
+    ASSERT_TRUE(reader.finalize_jni_block(&input, &output, &rows).ok());
+    ASSERT_EQ(rows, 1);
+    EXPECT_EQ("hangzhou", type->to_string(*output.get_by_position(0).column, 0));
+    EXPECT_EQ("hangzhou", type->to_string(*partition.get_by_position(0).column, 0));
 }
 
 // A partition column the range has no value for would otherwise leave a hole in the output block.

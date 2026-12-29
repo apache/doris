@@ -25,6 +25,7 @@ public class LdapUserInfoTest {
     @Test
     public void testNonExistUserRoles() {
         LdapUserInfo u1 = new LdapUserInfo("u1");
-        Assertions.assertFalse(u1.getRoles() == null);
+        Assertions.assertTrue(u1.getRoleNames().isEmpty());
+        Assertions.assertNull(u1.getDefaultRole());
     }
 }

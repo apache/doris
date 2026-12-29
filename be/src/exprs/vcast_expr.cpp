@@ -83,14 +83,7 @@ const DataTypePtr& VCastExpr::get_target_type() const {
 doris::Status VCastExpr::open(doris::RuntimeState* state, VExprContext* context,
                               FunctionContext::FunctionStateScope scope) {
     DCHECK(_prepare_finished);
-    for (auto& i : _children) {
-        RETURN_IF_ERROR(i->open(state, context, scope));
-    }
-    if (scope == FunctionContext::FunctionStateScope::FRAGMENT_LOCAL) {
-        RETURN_IF_ERROR(VExpr::get_const_col(context, nullptr));
-    }
-    _open_finished = true;
-    return Status::OK();
+    return VExpr::open(state, context, scope);
 }
 
 void VCastExpr::close(VExprContext* context, FunctionContext::FunctionStateScope scope) {
@@ -230,7 +223,7 @@ const std::string& VCastExpr::expr_name() const {
 std::string VCastExpr::debug_string() const {
     std::stringstream out;
     out << cast_name() << " Expr(CAST " << get_child(0)->data_type()->get_name() << " to "
-        << _target_data_type->get_name() << "){";
+        << _data_type->get_name() << "){";
     bool first = true;
     for (const auto& input_expr : children()) {
         if (first) {

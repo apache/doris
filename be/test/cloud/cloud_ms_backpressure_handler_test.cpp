@@ -25,8 +25,13 @@
 #include <thread>
 #include <vector>
 
+#include "cloud/cloud_meta_mgr.h"
+#include "cloud/cloud_ms_rpc_rate_limit_services.h"
+#include "cloud/cloud_storage_engine.h"
 #include "cloud/config.h"
+#include "cpp/sync_point.h"
 #include "testutil/test_config.h"
+#include "util/defer_op.h"
 #include "util/time.h"
 
 namespace doris::cloud {
@@ -310,6 +315,7 @@ TEST_F(TableRpcQpsRegistryTest, CleanupRemovesInactiveCounters) {
 
 TEST_F(TableRpcQpsRegistryTest, CleanupThreadRunsIndependently) {
     TableRpcQpsRegistry registry(std::chrono::milliseconds(10), std::chrono::milliseconds(50));
+    ASSERT_TRUE(registry.start_cleanup_thread().ok());
     registry.record(LoadRelatedRpc::PREPARE_ROWSET, 100);
     EXPECT_EQ(registry.get_tracked_table_count(LoadRelatedRpc::PREPARE_ROWSET), 1);
 
@@ -477,7 +483,30 @@ TEST_F(TableRpcThrottlerTest, IndependentRpcTypes) {
 
 class MSBackpressureHandlerTest : public testing::Test {
 protected:
-private:
+    static void bind_with_busy_vault(CloudStorageEngine& engine, MSRpcRateLimitServices& services) {
+        auto* sp = SyncPoint::get_instance();
+        sp->enable_processing();
+        Defer cleanup {[&] { sp->disable_processing(); }};
+        SyncPoint::CallbackGuard guard;
+        int calls = 0;
+        sp->set_call_back(
+                "CloudStorageEngine::sync_storage_vault.fetch",
+                [&](auto&& args) {
+                    ++calls;
+                    auto* mgr = try_any_cast<CloudMetaMgr*>(args[0]);
+                    EXPECT_EQ(mgr->host_level_ms_rpc_rate_limiters_,
+                              services.host_level_ms_rpc_rate_limiters());
+                    // Model MS_TOO_BUSY followed by success, using the actual binding at fetch time.
+                    if (auto* observer = mgr->ms_backpressure_handler_) {
+                        observer->on_ms_busy();
+                    }
+                    *try_any_cast_ret<Status>(args) = {Status::OK(), true};
+                },
+                &guard);
+        services.bind_and_sync_storage_vault(engine);
+        EXPECT_EQ(calls, 1);
+        EXPECT_EQ(engine.meta_mgr().ms_backpressure_handler_, services.ms_backpressure_handler());
+    }
 };
 
 DORIS_TEST_SUITE_CONFIG(MSBackpressureHandlerTest) {
@@ -647,6 +676,7 @@ TEST_F(MSBackpressureHandlerTest, UpgradeIntervalWithRepeatTrigger) {
     TableRpcThrottler throttler;
     MSBackpressureHandler handler(&registry, &throttler);
 
+    ASSERT_TRUE(handler.start_tick_thread().ok());
     // First upgrade should succeed
     EXPECT_TRUE(handler.on_ms_busy());
 
@@ -660,36 +690,70 @@ TEST_F(MSBackpressureHandlerTest, UpgradeIntervalWithRepeatTrigger) {
     EXPECT_TRUE(handler.on_ms_busy());
 }
 
+TEST_F(MSBackpressureHandlerTest, TickCreationFailure) {
+    auto* sp = SyncPoint::get_instance();
+    sp->enable_processing();
+    Defer cleanup {[&] { sp->disable_processing(); }};
+    SyncPoint::CallbackGuard guard;
+    int attempts = 0;
+    std::weak_ptr<Thread> failed_thread;
+    sp->set_call_back(
+            "MSBackpressureHandler::start_tick_thread",
+            [&](auto&& args) {
+                ++attempts;
+                // Thread::create populates the holder even when pthread_create fails.
+                auto* holder = try_any_cast<std::shared_ptr<Thread>*>(args[0]);
+                *holder = std::make_shared<Thread>("test", "failed", [] {});
+                failed_thread = *holder;
+                *try_any_cast_ret<Status>(args) = {Status::RuntimeError("injected"), true};
+            },
+            &guard);
+    MSRpcRateLimitServices services;
+    ASSERT_EQ(attempts, 0);
+    services.start_background_threads();
+    EXPECT_EQ(attempts, 1);
+    EXPECT_TRUE(failed_thread.expired());
+}
+
 DORIS_TEST_CONFIG(MSBackpressureHandlerTest, DowngradeAfterInterval) {
     config::enable_ms_backpressure_handling = true;
-    config::ms_backpressure_upgrade_interval_ms = 0;      // No cooldown
-    config::ms_backpressure_downgrade_interval_ms = 1000; // 1s downgrade
+    config::ms_backpressure_upgrade_interval_ms = 60000;
+    config::ms_backpressure_downgrade_interval_ms = 1000;
     config::ms_backpressure_upgrade_top_k = 3;
     config::ms_backpressure_throttle_ratio = 0.5;
     config::ms_rpc_table_qps_limit_floor = 1.0;
 }
 
 TEST_F(MSBackpressureHandlerTest, DowngradeAfterInterval) {
-    TableRpcQpsRegistry registry;
-    TableRpcThrottler throttler;
-    MSBackpressureHandler handler(&registry, &throttler);
+    MSRpcRateLimitServices services;
+    auto* handler = services.ms_backpressure_handler();
+    CloudStorageEngine engine(EngineOptions {});
+    bind_with_busy_vault(engine, services);
+    EXPECT_EQ(handler->ticks_since_last_upgrade(), -1);
 
-    // Record RPCs so there are tables to throttle
-    for (int i = 0; i < 100; i++) {
-        registry.record(LoadRelatedRpc::PREPARE_ROWSET, 12345);
+    constexpr auto rpc = LoadRelatedRpc::PREPARE_ROWSET;
+    auto* registry = services.table_rpc_qps_registry();
+    for (int i = 0; i < 100; ++i) {
+        registry->record(rpc, 12345);
     }
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (registry->get_qps(rpc, 12345) <= 0 && std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    ASSERT_GT(registry->get_qps(rpc, 12345), 0);
+    ASSERT_TRUE(handler->on_ms_busy());
+    ASSERT_TRUE(services.table_rpc_throttler()->has_limit(rpc, 12345));
+    EXPECT_FALSE(handler->on_ms_busy());
+    EXPECT_EQ(handler->upgrade_level(), 1);
 
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
-
-    // Trigger upgrade
-    EXPECT_TRUE(handler.on_ms_busy());
-    EXPECT_EQ(handler.upgrade_level(), 1);
-
-    // Wait for tick thread to advance past downgrade interval
-    std::this_thread::sleep_for(std::chrono::milliseconds(2500));
-
-    // After downgrade triggered, upgrade level should have decremented
-    EXPECT_EQ(handler.upgrade_level(), 0);
+    services.start_background_threads();
+    deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (services.table_rpc_throttler()->has_limit(rpc, 12345) &&
+           std::chrono::steady_clock::now() < deadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    EXPECT_EQ(handler->upgrade_level(), 0);
+    EXPECT_FALSE(services.table_rpc_throttler()->has_limit(rpc, 12345));
 }
 
 // ============== LoadRelatedRpc Utility Tests ==============

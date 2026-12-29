@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <utility>
@@ -455,6 +456,37 @@ TEST_F(PaimonRustPredicateConverterTest, NullAwareRuntimeFilterStaysResidual) {
             node, in_predicate(false, {slot_ref("a"), int_literal(1), int_literal(2)}), 0.0,
             /*null_aware=*/false, 2);
     EXPECT_NE(push_expr(std::move(plain_rf)).get(), nullptr);
+}
+
+TEST_F(PaimonRustPredicateConverterTest, RejectsIntegerBoundsThatWrapInTheRustBinding) {
+    auto literal = [](int64_t value) {
+        return VLiteral::create_shared(std::make_shared<DataTypeInt64>(),
+                                       Field::create_field<TYPE_BIGINT>(value));
+    };
+    auto check = [&](const DataTypePtr& type, int64_t low, int64_t high) {
+        for (int64_t value : {low, high}) {
+            auto converted = convert_literal(literal(value), type);
+            ASSERT_TRUE(converted.has_value());
+            EXPECT_EQ(value, converted->datum.int_val);
+        }
+        for (int64_t value : {low - 1, high + 1}) {
+            EXPECT_FALSE(convert_literal(literal(value), type).has_value());
+        }
+    };
+    check(std::make_shared<DataTypeInt8>(), INT8_MIN, INT8_MAX);
+    check(std::make_shared<DataTypeInt16>(), INT16_MIN, INT16_MAX);
+    check(std::make_shared<DataTypeInt32>(), INT32_MIN, INT32_MAX);
+
+    // The converter tags the bound using the column width. A wrapped upper bound could
+    // discard every row before Doris evaluates the original comparison.
+    auto upper = static_cast<int64_t>(INT32_MAX) + 1;
+    EXPECT_EQ(push(TExprOpcode::LT, slot_ref("a"), literal(upper)).get(), nullptr);
+    EXPECT_EQ(push(TExprOpcode::GT, literal(upper), slot_ref("a")).get(), nullptr);
+    for (bool negated : {false, true}) {
+        EXPECT_EQ(push_expr(in_predicate(negated, {slot_ref("a"), int_literal(1), literal(upper)}))
+                          .get(),
+                  nullptr);
+    }
 }
 
 TEST_F(PaimonRustPredicateConverterTest, CastedInListValueIsNotPushed) {

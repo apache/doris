@@ -54,7 +54,8 @@ class LanceConnectorTest {
     void declaresStatementSnapshots() {
         LanceConnector connector = new LanceConnector(filesystem(), new LanceTestContext());
         Assertions.assertEquals(EnumSet.of(ConnectorCapability.SUPPORTS_MVCC_SNAPSHOT,
-                ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL), connector.getCapabilities());
+                ConnectorCapability.SUPPORTS_BRANCH_TIME_TRAVEL,
+                ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE), connector.getCapabilities());
         connector.close();
     }
 
@@ -175,7 +176,7 @@ class LanceConnectorTest {
     void filesystemCatalogPassesCreateValidation() {
         LanceConnector connector = new LanceConnector(filesystem(), new LanceTestContext());
         connector.preCreateValidation(null);
-        Assertions.assertEquals(2, connector.getCapabilities().size());
+        Assertions.assertTrue(connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_TOPN_LAZY_MATERIALIZE));
         connector.close();
     }
 }

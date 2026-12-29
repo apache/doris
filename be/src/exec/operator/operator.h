@@ -1119,8 +1119,9 @@ template <typename Writer, typename Parent>
 class AsyncWriterSink : public PipelineXSinkLocalState<BasicSharedState> {
 public:
     using Base = PipelineXSinkLocalState<BasicSharedState>;
-    AsyncWriterSink(DataSinkOperatorXBase* parent, RuntimeState* state)
-            : Base(parent, state), _async_writer_dependency(nullptr) {
+    AsyncWriterSink(DataSinkOperatorXBase* parent, RuntimeState* state) : Base(parent, state) {
+        _async_writer_dependency = Dependency::create_shared(
+                parent->operator_id(), parent->node_id(), "AsyncWriterDependency", true);
         _finish_dependency =
                 std::make_shared<Dependency>(parent->operator_id(), parent->node_id(),
                                              parent->get_name() + "_FINISH_DEPENDENCY", true);

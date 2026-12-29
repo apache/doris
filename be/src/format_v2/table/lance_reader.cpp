@@ -250,6 +250,9 @@ Status LanceTableReader::prepare_split(const SplitReadOptions& options) {
 
     if (_search_kind != SearchKind::NORMAL) {
         RETURN_IF_ERROR(require_fixed_version(_scan_params->lance_scan_params, "search split"));
+    } else if (_record_batch_converter.requires_global_rowid()) {
+        // A latest-version scan could produce row IDs from a different snapshot than take_rows.
+        RETURN_IF_ERROR(require_fixed_version(_scan_params->lance_scan_params, "row-id scan"));
     }
     RETURN_IF_ERROR(_ensure_dataset_open());
     RETURN_IF_ERROR(_open_scanner(options.current_range));
@@ -1392,8 +1395,8 @@ void LanceTableReader::_collect_data_cache_statistics() {
         return;
     }
 
-    const auto set_counter = [](RuntimeProfile::Counter* counter, uint64_t value,
-                                std::string_view metric_name) {
+    const auto update_counter = [](RuntimeProfile::Counter* counter, uint64_t value,
+                                   std::string_view metric_name) {
         if (counter == nullptr) {
             return;
         }
@@ -1402,12 +1405,12 @@ void LanceTableReader::_collect_data_cache_statistics() {
                          << value << " because it exceeds INT64_MAX";
             return;
         }
-        COUNTER_SET(counter, static_cast<int64_t>(value));
+        COUNTER_UPDATE(counter, static_cast<int64_t>(value));
     };
-    set_counter(_data_cache_bytes_read_from_cache, statistics.bytes_read_from_cache,
-                "bytes_read_from_cache");
-    set_counter(_data_cache_bytes_read_from_remote, statistics.bytes_read_from_remote,
-                "bytes_read_from_remote");
+    update_counter(_data_cache_bytes_read_from_cache, statistics.bytes_read_from_cache,
+                   "bytes_read_from_cache");
+    update_counter(_data_cache_bytes_read_from_remote, statistics.bytes_read_from_remote,
+                   "bytes_read_from_remote");
 }
 
 Status LanceTableReader::_fill_block_from_lance_batch(LanceBatch* batch, Block* block,

@@ -263,13 +263,17 @@ public:
 
         std::unique_ptr<BkdBuilder> builder;
         RETURN_IF_ERROR(BkdBuilder::create(options, &builder));
+        // The row count of a segment whose last row holds the largest doc id.
+        uint32_t doc_id_end = 0;
         for (const EncodedPoint& point : dataset.points) {
             RETURN_IF_ERROR(builder->add(point.doc_id, to_slice(point.value)));
+            doc_id_end = std::max(doc_id_end, point.doc_id + 1);
         }
         MemoryFileWriter data;
         ByteSink index;
+        ByteSink leaf_crcs;
         BkdStats stats;
-        RETURN_IF_ERROR(builder->finish(&data, &index, &stats));
+        RETURN_IF_ERROR(builder->finish(&data, &index, &leaf_crcs, &stats));
 
         const std::vector<uint8_t> index_bytes = index.take();
         std::vector<uint8_t> image(kLeadingPad, 0xA5);
@@ -281,10 +285,14 @@ public:
         sections.index_offset = image.size();
         sections.index_length = index_bytes.size();
         image.insert(image.end(), index_bytes.begin(), index_bytes.end());
+        sections.has_leaf_crcs = true;
+        sections.leaf_crc_offset = image.size();
+        sections.leaf_crc_length = leaf_crcs.size();
+        image.insert(image.end(), leaf_crcs.buffer().begin(), leaf_crcs.buffer().end());
         image.insert(image.end(), kTrailingPad, 0xC3);
 
         file_ = std::make_unique<MemoryFileReader>(std::move(image));
-        return BkdReader::open(file_.get(), sections, &reader_);
+        return BkdReader::open(file_.get(), sections, doc_id_end, &reader_);
     }
 
     Status range(const RangeQuery& query, roaring::Roaring* hits) const {

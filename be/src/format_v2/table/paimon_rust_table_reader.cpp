@@ -17,6 +17,12 @@
 
 #include "format_v2/table/paimon_rust_table_reader.h"
 
+#include <rapidjson/document.h>
+#include <rapidjson/stringbuffer.h>
+#include <rapidjson/writer.h>
+#include <unicode/locid.h>
+#include <unicode/unistr.h>
+
 #include <algorithm>
 #include <bit>
 #include <cmath>
@@ -36,8 +42,11 @@
 #include "core/column/column_const.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_struct.h"
 #include "exec/common/endian.h"
 #include "exprs/vexpr.h"
 #include "exprs/vexpr_context.h"
@@ -157,6 +166,115 @@ std::string format_options(const std::map<std::string, std::string>& options) {
     return out;
 }
 
+// FE StructField uses Locale.ROOT. Byte-wise lowercasing misses UTF-8 names such as Écho.
+// Normalize only the lookup key so the SDK still receives the original name and field ID.
+std::string paimon_field_key(const std::string& name) {
+    if (std::all_of(name.begin(), name.end(), [](unsigned char c) { return c < 128; })) {
+        return to_lower(name);
+    }
+    auto unicode = icu::UnicodeString::fromUTF8(name);
+    std::string key;
+    unicode.toLower(icu::Locale::getRoot()).toUTF8String(key);
+    return key;
+}
+
+bool is_audit_range(const TFileRangeDesc& range) {
+    const auto& params = range.table_format_params.paimon_params;
+    return params.__isset.reader_type && params.reader_type == TPaimonReaderType::PAIMON_RUST_AUDIT;
+}
+
+bool is_audit_column(const std::string& name) {
+    return to_lower(name) == "rowkind" || to_lower(name) == "_sequence_number";
+}
+
+// Keep the SDK field objects (IDs, nullability and physical types) but order each ROW by
+// the actual output slot. Reading all of ROW(a,b) into a slot pruned to b would decode a.
+using PaimonFields = std::unordered_map<std::string, rapidjson::Value*>;
+
+Status index_paimon_fields(rapidjson::Value& parent, PaimonFields* index) {
+    if (!parent.IsObject() || !parent.HasMember("fields") || !parent["fields"].IsArray()) {
+        return Status::InvalidArgument("Missing Paimon ROW fields");
+    }
+    for (auto& field : parent["fields"].GetArray()) {
+        if (!field.IsObject() || !field.HasMember("name") || !field["name"].IsString() ||
+            !field.HasMember("type")) {
+            return Status::InvalidArgument("Invalid Paimon field in read schema");
+        }
+        if (!index->emplace(paimon_field_key(field["name"].GetString()), &field).second) {
+            return Status::InvalidArgument("Ambiguous Paimon field name: {}",
+                                           field["name"].GetString());
+        }
+    }
+    return Status::OK();
+}
+
+bool contains_paimon_row(const DataTypePtr& slot) {
+    auto type = remove_nullable(slot);
+    switch (type->get_primitive_type()) {
+    case TYPE_STRUCT:
+        return true;
+    case TYPE_ARRAY:
+        return contains_paimon_row(assert_cast<const DataTypeArray&>(*type).get_nested_type());
+    case TYPE_MAP: {
+        const auto& map = assert_cast<const DataTypeMap&>(*type);
+        return contains_paimon_row(map.get_key_type()) || contains_paimon_row(map.get_value_type());
+    }
+    default:
+        return false;
+    }
+}
+
+Status project_paimon_type(rapidjson::Value& type, const DataTypePtr& slot,
+                           rapidjson::Document::AllocatorType& allocator) {
+    if (!contains_paimon_row(slot)) {
+        return Status::OK();
+    }
+    auto target = remove_nullable(slot);
+    switch (target->get_primitive_type()) {
+    case TYPE_STRUCT: {
+        const auto& row = assert_cast<const DataTypeStruct&>(*target);
+        PaimonFields index;
+        RETURN_IF_ERROR(index_paimon_fields(type, &index));
+        rapidjson::Value selected(rapidjson::kArrayType);
+        for (size_t i = 0; i < row.get_elements().size(); ++i) {
+            const auto& name = row.get_element_name(i);
+            auto it = index.find(paimon_field_key(name));
+            if (it == index.end()) {
+                return Status::InvalidArgument("Missing projected Paimon ROW field: {}", name);
+            }
+            auto& field = *it->second;
+            RETURN_IF_ERROR(project_paimon_type(field["type"], row.get_element(i), allocator));
+            selected.PushBack(field, allocator);
+            index.erase(it);
+        }
+        type["fields"].Swap(selected);
+        break;
+    }
+    case TYPE_ARRAY:
+        if (!type.IsObject() || !type.HasMember("element")) {
+            return Status::InvalidArgument("Missing projected Paimon ARRAY element");
+        }
+        return project_paimon_type(type["element"],
+                                   assert_cast<const DataTypeArray&>(*target).get_nested_type(),
+                                   allocator);
+    case TYPE_MAP: {
+        const auto& map = assert_cast<const DataTypeMap&>(*target);
+        if (type.IsObject() && type.HasMember("element")) {
+            // A Paimon MULTISET is exposed as MAP<element, INT>.
+            return project_paimon_type(type["element"], map.get_key_type(), allocator);
+        }
+        if (!type.IsObject() || !type.HasMember("key") || !type.HasMember("value")) {
+            return Status::InvalidArgument("Missing projected Paimon MAP fields");
+        }
+        RETURN_IF_ERROR(project_paimon_type(type["key"], map.get_key_type(), allocator));
+        return project_paimon_type(type["value"], map.get_value_type(), allocator);
+    }
+    default:
+        break;
+    }
+    return Status::OK();
+}
+
 std::vector<const char*> c_projection(const std::vector<std::string>& columns) {
     std::vector<const char*> projection;
     projection.reserve(columns.size() + 1);
@@ -218,7 +336,7 @@ Status map_vector_filter_slots(const VExprSPtr& expr,
         auto* slot = assert_cast<VSlotRef*>(expr.get());
         auto position = output_positions.find(slot->column_name());
         if (position == output_positions.end()) {
-            position = output_positions.find(to_lower(slot->column_name()));
+            position = output_positions.find(paimon_field_key(slot->column_name()));
         }
         if (position == output_positions.end()) {
             return Status::InvalidArgument("Paimon TVF prefilter column is not projected: {}",
@@ -324,6 +442,7 @@ Status read_vector_bucket(paimon_vector_search_builder* builder, const std::stri
 // reader depends on the whole pipeline above it. So the table MUST be declared
 // first (destroyed last) and the record batch reader last.
 struct PaimonRustTableReader::PaimonHandles {
+    std::string read_type_json;
     rust_handles::table_ptr table;
     rust_handles::read_builder_ptr read_builder;
     rust_handles::plan_ptr plan;
@@ -376,7 +495,7 @@ Status PaimonRustTableReader::init(format::TableReadOptions&& options) {
         _output_name_to_idx.reserve(_projected_columns.size() * 2);
         for (size_t idx = 0; idx < _projected_columns.size(); ++idx) {
             _output_name_to_idx.emplace(_projected_columns[idx].name, idx);
-            _output_name_to_idx.emplace(to_lower(_projected_columns[idx].name), idx);
+            _output_name_to_idx.emplace(paimon_field_key(_projected_columns[idx].name), idx);
         }
     }
     return Status::OK();
@@ -526,7 +645,8 @@ Status PaimonRustTableReader::_validate_rust_split(const TFileRangeDesc& range) 
                 "mismatch");
     }
     const auto& params = range.table_format_params.paimon_params;
-    if (params.__isset.reader_type && params.reader_type != TPaimonReaderType::PAIMON_RUST) {
+    if (params.__isset.reader_type && params.reader_type != TPaimonReaderType::PAIMON_RUST &&
+        params.reader_type != TPaimonReaderType::PAIMON_RUST_AUDIT) {
         return Status::InternalError(
                 "invalid reader_type for paimon rust reader, possibly caused by FE/BE protocol "
                 "mismatch");
@@ -643,6 +763,36 @@ Status PaimonRustTableReader::_validate_external_search_request() const {
     return Status::OK();
 }
 
+Status PaimonRustTableReader::build_read_type_json(const std::string& schema,
+                                                   const std::vector<ColumnDefinition>& columns,
+                                                   std::string* result) {
+    rapidjson::Document doc;
+    if (doc.Parse(schema.data(), schema.size()).HasParseError()) {
+        return Status::InvalidArgument("Invalid Paimon schema JSON");
+    }
+    PaimonFields index;
+    RETURN_IF_ERROR(index_paimon_fields(doc, &index));
+    rapidjson::Value selected(rapidjson::kArrayType);
+    for (const auto& column : columns) {
+        if (column.is_partition_key) {
+            continue;
+        }
+        auto it = index.find(paimon_field_key(column.name));
+        if (it == index.end()) {
+            return Status::InvalidArgument("Missing projected Paimon column: {}", column.name);
+        }
+        auto& field = *it->second;
+        RETURN_IF_ERROR(project_paimon_type(field["type"], column.type, doc.GetAllocator()));
+        selected.PushBack(field, doc.GetAllocator());
+        index.erase(it);
+    }
+    rapidjson::StringBuffer buffer;
+    rapidjson::Writer<rapidjson::StringBuffer> writer(buffer);
+    selected.Accept(writer);
+    result->assign(buffer.GetString(), buffer.GetSize());
+    return Status::OK();
+}
+
 Status PaimonRustTableReader::_open_table() {
     const auto& descriptor = _scan_params->paimon_table_desc;
     auto opened_table_key =
@@ -701,16 +851,45 @@ Status PaimonRustTableReader::_open_split_reader() {
 
     // Partition keys are excluded: they are materialized from split metadata
     // (see _fill_non_arrow_columns), and paimon-rust does not emit them.
-    auto read_columns = _build_read_columns();
-    auto projection = c_projection(read_columns);
-    if (paimon_error* proj_err = paimon_read_builder_with_projection(_handles->read_builder.get(),
-                                                                     projection.data())) {
+    // Cache the recursive projection with the pinned table. Vector scans have their own
+    // projection API and primitive-only scans need no JSON processing.
+    paimon_error* projection_error = nullptr;
+    if (!_handles->read_type_json.empty() ||
+        std::ranges::any_of(_projected_columns, [](const auto& column) {
+            return !column.is_partition_key && contains_paimon_row(column.type);
+        })) {
+        if (_handles->read_type_json.empty()) {
+            if (is_audit_range(_current_range)) {
+                // The audit API prepends its own system fields to the physical projection.
+                auto physical = _projected_columns;
+                std::erase_if(physical, [](const auto& c) { return is_audit_column(c.name); });
+                RETURN_IF_ERROR(build_read_type_json(_scan_params->paimon_table_desc.schema_json,
+                                                     physical, &_handles->read_type_json));
+            } else {
+                RETURN_IF_ERROR(build_read_type_json(_scan_params->paimon_table_desc.schema_json,
+                                                     _projected_columns,
+                                                     &_handles->read_type_json));
+            }
+        }
+        projection_error = paimon_read_builder_with_read_type_json(
+                _handles->read_builder.get(), _handles->read_type_json.c_str());
+    } else {
+        auto read_columns = _build_read_columns();
+        auto projection = c_projection(read_columns);
+        projection_error = paimon_read_builder_with_projection(_handles->read_builder.get(),
+                                                               projection.data());
+    }
+    if (projection_error != nullptr) {
         return Status::InternalError("paimon-rust set projection failed: {}",
-                                     consume_error(proj_err));
+                                     consume_error(projection_error));
     }
 
     // Convert the scanner conjuncts into a paimon-rust filter and apply it.
-    RETURN_IF_ERROR(_apply_predicate());
+    // A pre-merge value filter can resurrect a stale version in the audit log.
+    // Doris still evaluates the residual conjuncts on the final audit rows.
+    if (!is_audit_range(_current_range)) {
+        RETURN_IF_ERROR(_apply_predicate());
+    }
 
     // Read only the FE-planned split, using Paimon's shared DataSplit serialization.
     paimon_result_plan plan_res = paimon_plan_from_split_bytes(
@@ -739,7 +918,9 @@ Status PaimonRustTableReader::_open_arrow_reader(size_t num_splits) {
     }
     _handles->table_read.reset(read_res.read);
 
-    paimon_result_record_batch_reader rdr_res = paimon_table_read_to_arrow(
+    auto read_arrow = is_audit_range(_current_range) ? paimon_table_read_to_audit_log_arrow
+                                                     : paimon_table_read_to_arrow;
+    paimon_result_record_batch_reader rdr_res = read_arrow(
             _handles->table_read.get(), _handles->plan.get(), /*offset=*/0, /*length=*/num_splits);
     if (rdr_res.error != nullptr) {
         return Status::InternalError("paimon-rust open arrow reader failed: {}",
@@ -885,7 +1066,7 @@ const char* PaimonRustTableReader::_distance_column_name() const {
 }
 
 std::string PaimonRustTableReader::arrow_field_to_block_column(const std::string& arrow_name) {
-    std::string name = to_lower(arrow_name);
+    std::string name = paimon_field_key(arrow_name);
     if (name == kPaimonRustScoreField) {
         return kPaimonSearchDistanceColumn;
     }
@@ -1313,6 +1494,9 @@ std::vector<std::string> PaimonRustTableReader::_build_read_columns() const {
     columns.reserve(_projected_columns.size());
     for (const auto& column : _projected_columns) {
         if (column.is_partition_key) {
+            continue;
+        }
+        if (is_audit_range(_current_range) && is_audit_column(column.name)) {
             continue;
         }
         // The PK-vector search distance is reader-produced and auto-appended by

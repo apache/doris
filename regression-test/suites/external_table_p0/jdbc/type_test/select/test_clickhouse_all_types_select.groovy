@@ -21,10 +21,8 @@ suite("test_clickhouse_all_types_select", "p0,external") {
 
     String enabled = context.config.otherConfigs.get("enableJdbcTest")
     String externalEnvIp = context.config.otherConfigs.get("externalEnvIp")
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
+        String driver_url = "${getS3Url('https')}/regression/jdbc_driver/clickhouse-jdbc-0.7.1-patch1-all.jar"
         String clickhouse_port = context.config.otherConfigs.get("clickhouse_22_port");
 
         sql """drop catalog if exists clickhouse_all_type_test """

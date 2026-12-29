@@ -30,6 +30,8 @@
 #include <algorithm>
 #include <optional>
 #include <string_view>
+#include <utility>
+#include <vector>
 
 #include "common/config.h"
 #include "core/block/block.h"
@@ -273,6 +275,62 @@ protected:
         std::vector<int64_t> repeated;
         ASSERT_TRUE(writer.collect_split_offsets_after_close(&repeated).ok());
         EXPECT_EQ(offsets, repeated);
+    }
+
+    void check_iceberg_string_bounds(
+            const std::vector<std::optional<std::string>>& groups,
+            const std::optional<std::pair<std::string, std::string>>& bounds) {
+        test::set_config(config::min_row_group_size, 0);
+        auto value_type = make_nullable(std::make_shared<DataTypeString>());
+        auto control_type = std::make_shared<DataTypeInt32>();
+        auto expressions = MockSlotRef::create_mock_contexts({value_type, control_type});
+        const std::string json = R"({"type":"struct","fields":[
+            {"id":7,"name":"value","required":false,"type":"string"},
+            {"id":9,"name":"control","required":true,"type":"int"}]})";
+        auto schema = iceberg::SchemaParser::from_json(json);
+        io::FileWriterPtr output;
+        ASSERT_TRUE(_fs->create_file(_file_path, &output).ok());
+        RuntimeState state;
+        state.set_timezone("UTC");
+        ParquetFileOptions options {.compression_type = TParquetCompressionType::UNCOMPRESSED,
+                                    .parquet_version = TParquetVersion::PARQUET_1_0,
+                                    .parquet_disable_dictionary = false,
+                                    .enable_int96_timestamps = false};
+        VIcebergParquetWriter writer(&state, output.get(), expressions, {"value", "control"}, false,
+                                     options, &json, *schema);
+        ASSERT_TRUE(writer.open().ok());
+        int64_t nulls = 0;
+        for (const auto& value : groups) {
+            auto values = value_type->create_column();
+            if (value.has_value()) {
+                values->insert_data(value->data(), value->size());
+            } else {
+                values->insert_default();
+                ++nulls;
+            }
+            auto control = control_type->create_column();
+            control->insert(Field::create_field<TYPE_INT>(1));
+            Block block;
+            block.insert({std::move(values), value_type, "value"});
+            block.insert({std::move(control), control_type, "control"});
+            ASSERT_TRUE(writer.write(block).ok());
+        }
+        ASSERT_TRUE(writer.close().ok());
+        auto reader = ::parquet::ParquetFileReader::OpenFile(_file_path, false);
+        ASSERT_EQ(groups.size(), reader->metadata()->num_row_groups());
+        TIcebergColumnStats stats;
+        ASSERT_TRUE(writer.collect_file_statistics_after_close(&stats).ok());
+        EXPECT_EQ(groups.size(), stats.value_counts.at(7));
+        EXPECT_EQ(nulls, stats.null_value_counts.at(7));
+        EXPECT_EQ(std::string("\x01\x00\x00\x00", 4), stats.lower_bounds.at(9));
+        EXPECT_EQ(std::string("\x01\x00\x00\x00", 4), stats.upper_bounds.at(9));
+        if (bounds.has_value()) {
+            EXPECT_EQ(bounds->first, stats.lower_bounds.at(7));
+            EXPECT_EQ(bounds->second, stats.upper_bounds.at(7));
+        } else {
+            EXPECT_EQ(0, stats.lower_bounds.count(7));
+            EXPECT_EQ(0, stats.upper_bounds.count(7));
+        }
     }
 
     Block page_index_block() {
@@ -649,6 +707,26 @@ TEST_F(VParquetWriterTest, WritesIcebergPrimitiveAndCollectsMetrics) {
     EXPECT_GT(stats.column_sizes.at(7), 0);
     EXPECT_EQ(std::string("\x01\x00\x00\x00", 4), stats.lower_bounds.at(7));
     EXPECT_EQ(std::string("\x03\x00\x00\x00", 4), stats.upper_bounds.at(7));
+}
+
+TEST_F(VParquetWriterTest, IcebergOmitsBoundsWhenLaterRowGroupLacksBounds) {
+    ASSERT_NO_FATAL_FAILURE(
+            check_iceberg_string_bounds({"z", std::string(5000, 'a')}, std::nullopt));
+}
+
+TEST_F(VParquetWriterTest, IcebergOmitsBoundsWhenFirstRowGroupLacksBounds) {
+    ASSERT_NO_FATAL_FAILURE(
+            check_iceberg_string_bounds({std::string(5000, 'z'), "a"}, std::nullopt));
+}
+
+TEST_F(VParquetWriterTest, IcebergKeepsBoundsAcrossAllNullRowGroups) {
+    ASSERT_NO_FATAL_FAILURE(check_iceberg_string_bounds(
+            {std::nullopt, "z", std::nullopt}, std::make_pair(std::string("z"), std::string("z"))));
+}
+
+TEST_F(VParquetWriterTest, IcebergMergesCompleteRowGroupBounds) {
+    ASSERT_NO_FATAL_FAILURE(check_iceberg_string_bounds(
+            {"z", "a"}, std::make_pair(std::string("a"), std::string("z"))));
 }
 
 TEST_F(VParquetWriterTest, SpatialOptionalFilesPreserveAnnotationsBytesAndNullRows) {
