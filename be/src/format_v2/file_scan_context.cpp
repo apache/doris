@@ -125,19 +125,15 @@ Status SplitPayloadCharge::reserve(int64_t bytes, const std::shared_ptr<MemTrack
 }
 
 Status SplitPayloadCharge::grow(int64_t bytes) {
-    // A single large partition can exhaust the query limit even in a one-split batch.
+    // This worker can still hold unreported delete columns or frees from a previous split.
+    // Include both before admission, without flushing an unrelated RPC worker's tracker.
+    SCOPED_INIT_THREAD_CONTEXT();
+    auto* manager = thread_context()->thread_mem_tracker_mgr.get();
+    if (manager->limiter_mem_tracker() == _tracker.get()) {
+        manager->flush_untracked_mem();
+    }
     if (!_tracker->try_consume(bytes)) {
-        // A completed split can leave frees buffered on this worker until task detach.
-        // Publish only this query's pending delta before rejecting the next split.
-        SCOPED_INIT_THREAD_CONTEXT();
-        auto* manager = thread_context()->thread_mem_tracker_mgr.get();
-        if (manager->limiter_mem_tracker() == _tracker.get()) {
-            manager->flush_untracked_mem();
-        }
-        if (!_tracker->try_consume(bytes)) {
-            return Status::MemoryLimitExceeded("Cannot retain {} bytes of remote scan range",
-                                               bytes);
-        }
+        return Status::MemoryLimitExceeded("Cannot retain {} bytes of remote scan range", bytes);
     }
     _bytes += bytes;
     return Status::OK();

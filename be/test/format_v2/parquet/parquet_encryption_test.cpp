@@ -1408,6 +1408,25 @@ TEST(ParquetEncryptionTest, FooterReservationOutlivesNestedKeyOwners) {
     EXPECT_EQ(query->consumption(), 0);
 }
 
+TEST(ParquetEncryptionTest, SplitAdmissionIncludesBufferedColumnAllocation) {
+    constexpr int64_t columns = 128 * 1024;
+    constexpr int64_t index = 256 * 1024;
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "split-index");
+    query->set_limit(300 * 1024);
+    {
+        SCOPED_ATTACH_TASK(query);
+        auto* manager = thread_context()->thread_mem_tracker_mgr.get();
+        manager->consume(columns);
+        ASSERT_EQ(manager->untracked_mem(), columns);
+        std::shared_ptr<SplitPayloadCharge> charge;
+        EXPECT_TRUE(SplitPayloadCharge::reserve(index, query, &charge)
+                            .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        EXPECT_EQ(charge, nullptr);
+        manager->consume(-columns);
+    }
+    EXPECT_EQ(query->consumption(), 0);
+}
+
 TEST(ParquetEncryptionTest, NextSplitSeesDeferredColumnRefundAcrossScannerTasks) {
     constexpr int64_t limit = 512 * 1024;
     for (bool footer : {false, true}) {
@@ -1458,6 +1477,46 @@ TEST(ParquetEncryptionTest, ScanCacheChargesParsedChunkAndNestedVectorCapacity) 
               metadata.get_mem_size() +
                       16 * (sizeof(NativeFieldSchema) + sizeof(tparquet::ColumnChunk)) +
                       128 * sizeof(std::string) + 4096 * sizeof(int64_t));
+}
+
+TEST(ParquetEncryptionTest, PendingFooterWaiterRetriesAfterFailedLoad) {
+    AuthenticatedFooterCache cache;
+    auto query = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "footer-retry");
+    std::promise<void> joined;
+    auto ready = joined.get_future().share();
+    std::atomic<int> claims = 0;
+    cache.on_pending_claim = [&] {
+        if (++claims == 2) {
+            joined.set_value();
+        }
+        EXPECT_EQ(ready.wait_for(std::chrono::seconds(5)), std::future_status::ready);
+    };
+    std::atomic<int> attempts = 0;
+    auto read = [&] {
+        SCOPED_INIT_THREAD_CONTEXT();
+        AuthenticatedFooterCache::Metadata result;
+        return cache.get_or_load("file", &result, [&](auto* owner) -> Status {
+            auto metadata =
+                    std::make_shared<NativeParquetMetadata>(tparquet::FileMetaData {}, 1024);
+            RETURN_IF_ERROR(metadata->charge_encrypted_footer(parameters(), query));
+            if (++attempts == 1) {
+                return Status::InternalError("First load failed");
+            }
+            // Oversized entries belong only to the current waiters, never to the LRU.
+            *owner = cache.put("file", metadata, AuthenticatedFooterCache::MAX_BYTES + 1);
+            return Status::OK();
+        });
+    };
+    auto first = std::async(std::launch::async, read);
+    auto second = std::async(std::launch::async, read);
+    ASSERT_EQ(first.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    ASSERT_EQ(second.wait_for(std::chrono::seconds(10)), std::future_status::ready);
+    EXPECT_NE(first.get().ok(), second.get().ok());
+    EXPECT_EQ(attempts.load(), 2);
+    EXPECT_EQ(query->consumption(), 0);
+    EXPECT_TRUE(read().ok());
+    EXPECT_EQ(attempts.load(), 3);
+    EXPECT_EQ(query->consumption(), 0);
 }
 
 TEST(ParquetEncryptionTest, ConcurrentScanFooterLoadsShareOnlyImmutableMetadata) {
