@@ -2912,7 +2912,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                 }
                 Table table = resolveTableForRead(session, iceHandle);
                 // Spec and format changes can leave the snapshot and schema ids intact. Reserve the low bit
-                // for format support so an upgrade cannot reuse a derived view with a now-unsupported bound.
+                // for format support so an upgrade cannot reuse a derived view with a now-unsupported estimate.
                 boolean hasSupportedRowCountFormat =
                         iceHandle.getSnapshotId() >= 0 && IcebergPartitionUtils.supportsRangeRowCount(table);
                 long generation = 2L * table.spec().specId() + (hasSupportedRowCountFormat ? 1 : 0);

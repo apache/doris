@@ -69,7 +69,7 @@ import java.util.stream.Collectors;
 public class IcebergPartitionUtilsTest {
 
     @Test
-    public void rangeRowsUseThePinnedSnapshotUpperBound() {
+    public void rangeRowsUseIndividualCountsAtThePinnedSnapshot() {
         PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
         Table table = tableWith(RELATED_SCHEMA, spec);
         appendRangeFile(table, spec, "ts_day=1970-04-11", 100);
@@ -78,16 +78,32 @@ public class IcebergPartitionUtilsTest {
         appendRangeFile(table, spec, "ts_day=1970-10-28", 1);
         List<ConnectorMvccPartition> current = IcebergPartitionUtils
                 .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
-        Assertions.assertEquals(Arrays.asList(111L, 111L, 111L),
-                current.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+        Assertions.assertEquals(Arrays.asList(100L, 10L, 1L),
+                current.stream().map(ConnectorMvccPartition::getEstimatedRowCount).collect(Collectors.toList()));
         List<ConnectorMvccPartition> unpinned =
                 IcebergPartitionUtils.buildMvccPartitionView(table, -1).getPartitions();
         Assertions.assertEquals(3, unpinned.size());
-        Assertions.assertTrue(unpinned.stream().allMatch(part -> part.getRowCount() == ConnectorPartitionInfo.UNKNOWN));
+        Assertions.assertTrue(unpinned.stream()
+                .allMatch(part -> part.getEstimatedRowCount() == ConnectorPartitionInfo.UNKNOWN));
         List<ConnectorMvccPartition> pinned =
                 IcebergPartitionUtils.buildMvccPartitionView(table, beforeAppend).getPartitions();
-        Assertions.assertEquals(Arrays.asList(110L, 110L),
-                pinned.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+        Assertions.assertEquals(Arrays.asList(100L, 10L),
+                pinned.stream().map(ConnectorMvccPartition::getEstimatedRowCount).collect(Collectors.toList()));
+    }
+
+    @Test
+    public void oneManifestCanContainSeveralFilesAndPartitions() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        table.newFastAppend()
+                .appendFile(rangeFile(day, "ts_day=2024-01-01", 50))
+                .appendFile(rangeFile(day, "ts_day=2024-01-01", 30))
+                .appendFile(rangeFile(day, "ts_day=2024-01-01", 20))
+                .appendFile(rangeFile(day, "ts_day=2024-01-02", 7)).commit();
+        Assertions.assertEquals(1, table.currentSnapshot().dataManifests(table.io()).size());
+        Assertions.assertEquals(List.of(100L, 7L), IcebergPartitionUtils
+                .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions()
+                .stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList());
     }
 
     @Test
@@ -110,9 +126,9 @@ public class IcebergPartitionUtilsTest {
         Assertions.assertEquals(Collections.singletonList("0000-01-01"), nullRange.getLowerBound());
         Assertions.assertTrue(nullRange.getUpperBound().isEmpty());
         Assertions.assertEquals(Arrays.asList(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
-                parts.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+                parts.stream().map(ConnectorMvccPartition::getEstimatedRowCount).collect(Collectors.toList()));
         Assertions.assertEquals(1, IcebergPartitionUtils.buildMvccPartitionView(table, beforeNull)
-                .getPartitions().get(0).getRowCount());
+                .getPartitions().get(0).getEstimatedRowCount());
     }
 
     @Test
@@ -126,18 +142,18 @@ public class IcebergPartitionUtilsTest {
 
         List<ConnectorMvccPartition> parts = IcebergPartitionUtils
                 .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
-        Assertions.assertEquals(Arrays.asList(2001L, 2001L),
-                parts.stream().map(ConnectorMvccPartition::getRowCount).collect(Collectors.toList()));
+        Assertions.assertEquals(Arrays.asList(2000L, 1L),
+                parts.stream().map(ConnectorMvccPartition::getEstimatedRowCount).collect(Collectors.toList()));
     }
 
     @Test
-    public void positionDeletesKeepPreDeleteUpperBound() {
-        assertDeleteKeepsPreDeleteBound(false);
+    public void positionDeletesKeepPreDeleteEstimate() {
+        assertDeleteKeepsPreDeleteEstimate(false);
     }
 
     @Test
-    public void equalityDeletesKeepPreDeleteUpperBound() {
-        assertDeleteKeepsPreDeleteBound(true);
+    public void equalityDeletesKeepPreDeleteEstimate() {
+        assertDeleteKeepsPreDeleteEstimate(true);
     }
 
     private static DataFile appendRangeFile(Table table, PartitionSpec spec, String partitionPath, long rows) {
@@ -153,17 +169,17 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
-    public void wrappedAddedCounterInOneManifestReturnsUnknown() {
+    public void zeroRecordsWithLiveDataFilesReturnsUnknown() {
         PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
         Table table = tableWith(RELATED_SCHEMA, spec);
         String day = "ts_day=2024-01-02";
         table.newFastAppend().appendFile(rangeFile(spec, day, Long.MAX_VALUE))
                 .appendFile(rangeFile(spec, day, Long.MAX_VALUE - 1))
-                .appendFile(rangeFile(spec, day, 7)).commit();
+                .appendFile(rangeFile(spec, day, 3)).commit();
         var manifests = table.currentSnapshot().dataManifests(table.io());
         Assertions.assertEquals(1, manifests.size());
         Assertions.assertEquals(3, manifests.get(0).addedFilesCount());
-        Assertions.assertEquals(4L, manifests.get(0).addedRowsCount(), "the stored sum wrapped to a positive value");
+        Assertions.assertEquals(0L, manifests.get(0).addedRowsCount(), "the stored sum wrapped to zero");
         assertSingleRangeRowCount(table, ConnectorPartitionInfo.UNKNOWN);
     }
 
@@ -181,7 +197,7 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
-    public void existingCounterRequiresAtMostOneLiveFile() {
+    public void rewritingManifestsPreservesThePartitionEstimate() {
         PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
         Table table = tableWith(RELATED_SCHEMA, spec);
         String day = "ts_day=2024-01-02";
@@ -197,16 +213,16 @@ public class IcebergPartitionUtilsTest {
         var merged = table.currentSnapshot().dataManifests(table.io());
         Assertions.assertEquals(1, merged.size());
         Assertions.assertEquals(2, merged.get(0).existingFilesCount());
-        assertSingleRangeRowCount(table, ConnectorPartitionInfo.UNKNOWN);
+        assertSingleRangeRowCount(table, 110);
     }
 
     @Test
     public void oneAddedAndOneExistingFileInTheSameManifestRequireARepresentableSum() {
-        assertMergedManifestBound(100, 10, 110);
-        assertMergedManifestBound(Long.MAX_VALUE, 1, ConnectorPartitionInfo.UNKNOWN);
+        assertMergedManifestEstimate(100, 10, 110);
+        assertMergedManifestEstimate(Long.MAX_VALUE, 1, ConnectorPartitionInfo.UNKNOWN);
     }
 
-    private static void assertMergedManifestBound(long existingRows, long addedRows, long expected) {
+    private static void assertMergedManifestEstimate(long existingRows, long addedRows, long expected) {
         PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
         Table table = tableWith(RELATED_SCHEMA, spec);
         String day = "ts_day=2024-01-02";
@@ -222,12 +238,64 @@ public class IcebergPartitionUtilsTest {
     }
 
     @Test
-    public void singleEvolvedSpecReturnsUnknownWithOneLiveFile() {
+    public void singleEvolvedSpecUsesItsOwnRecordCount() {
         PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
         Table table = tableWith(RELATED_SCHEMA, day);
         table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
         Assertions.assertEquals(1, table.spec().specId());
         appendRangeFile(table, table.spec(), "ts_month=649", 5000);
+        assertSingleRangeRowCount(table, 5000);
+    }
+
+    @Test
+    public void adjacentSpecsKeepSeparateEstimatesAfterNonzeroOriginExpires() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        appendRangeFile(table, day, "ts_day=2024-01-31", 100);
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        appendRangeFile(table, table.spec(), "ts_month=649", 5000);
+        long february = table.currentSnapshot().snapshotId();
+        appendRangeFile(table, table.spec(), "ts_month=650", 7);
+        long pin = table.currentSnapshot().snapshotId();
+
+        assertAdjacentEstimates(table, pin);
+        table.expireSnapshots().expireSnapshotId(february).cleanExpiredFiles(false).commit();
+        Assertions.assertNull(table.snapshot(february));
+        assertAdjacentEstimates(table, pin);
+    }
+
+    private static void assertAdjacentEstimates(Table table, long pin) {
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils.buildMvccPartitionView(table, pin).getPartitions();
+        Assertions.assertEquals(List.of("ts_day=19753", "ts_month=649", "ts_month=650"),
+                parts.stream().map(ConnectorMvccPartition::getName).toList());
+        Assertions.assertEquals(List.of(100L, 5000L, 7L),
+                parts.stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList());
+    }
+
+    @Test
+    public void overflowingOrUnknownMemberOnlyDisablesTheMergedRange() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        appendRangeFile(table, day, "ts_day=2024-01-02", Long.MAX_VALUE);
+        appendRangeFile(table, day, "ts_day=2024-02-02", Long.MAX_VALUE);
+        appendRangeFile(table, day, "ts_day=2024-02-02", 1);
+        table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
+        appendRangeFile(table, table.spec(), "ts_month=648", 1);
+        appendRangeFile(table, table.spec(), "ts_month=649", 10);
+        appendRangeFile(table, table.spec(), "ts_month=650", 7);
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils
+                .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
+        Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN, 7L),
+                parts.stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList());
+    }
+
+    @Test
+    public void activeAliasesForOneFieldDisableEstimates() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        appendRangeFile(table, day, "ts_day=2024-01-02", 100);
+        table.updateSpec().renameField("ts_day", "renamed_day").commit();
+        appendRangeFile(table, table.spec(), "renamed_day=2024-01-02", 10);
         assertSingleRangeRowCount(table, ConnectorPartitionInfo.UNKNOWN);
     }
 
@@ -235,10 +303,10 @@ public class IcebergPartitionUtilsTest {
         List<ConnectorMvccPartition> parts = IcebergPartitionUtils
                 .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
         Assertions.assertEquals(1, parts.size());
-        Assertions.assertEquals(expected, parts.get(0).getRowCount());
+        Assertions.assertEquals(expected, parts.get(0).getEstimatedRowCount());
     }
 
-    private void assertDeleteKeepsPreDeleteBound(boolean equality) {
+    private void assertDeleteKeepsPreDeleteEstimate(boolean equality) {
         PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test-deletes", Collections.emptyMap());
@@ -255,7 +323,8 @@ public class IcebergPartitionUtilsTest {
         List<ConnectorMvccPartition> parts = IcebergPartitionUtils
                 .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
         Assertions.assertEquals(2, parts.size());
-        Assertions.assertEquals(List.of(11L, 11L), parts.stream().map(ConnectorMvccPartition::getRowCount).toList());
+        Assertions.assertEquals(List.of(10L, 1L),
+                parts.stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList());
     }
 
     private static final ZoneId SHANGHAI = ZoneId.of("Asia/Shanghai");

@@ -279,15 +279,14 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
         Assertions.assertAll(
                 () -> Assertions.assertEquals(List.of("ts_day=19724"), mvccNames(Optional.of(embedded))),
-                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN),
-                        embedded.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()),
+                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN), rowCounts(embedded)),
                 () -> Assertions.assertEquals(List.of("ts_day=19724", "ts_day=19754"), mvccNames(Optional.of(listed))),
                 () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
-                        listed.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()));
+                        rowCounts(listed)));
     }
 
     @Test
-    public void countedLegacyV1ManifestKeepsUnknownBoundsAfterUpgrade() throws IOException {
+    public void countedLegacyV1ManifestKeepsUnknownEstimatesAfterUpgrade() throws IOException {
         Table table = legacyV1RenamedDayTable();
 
         Snapshot original = table.currentSnapshot();
@@ -319,12 +318,10 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         ConnectorMvccPartitionView modern = IcebergPartitionUtils.buildMvccPartitionView(table, upgraded.snapshotId());
 
         Assertions.assertAll(
-                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN),
-                        legacy.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()),
-                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN),
-                        upgradedLegacy.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()),
+                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN), rowCounts(legacy)),
+                () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN), rowCounts(upgradedLegacy)),
                 () -> Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
-                        modern.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList()));
+                        rowCounts(modern)));
     }
 
     private static String copyV1ListWithSyntheticSpec(FileIO io, Snapshot snapshot, boolean keepRowTotals)
@@ -427,7 +424,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(1, historyLoads.get(), "resolve the unreferenced S1 snapshot once");
         Assertions.assertNotSame(beforePlanning, refsOnly.snapshot(f.s2), "history loading replaces S2");
         Assertions.assertEquals(1, opens.get(), "use the list already read by PARTITIONS");
-        Assertions.assertEquals(List.of(2L, 2L), rowCounts(view));
+        Assertions.assertEquals(List.of(1L, 1L), rowCounts(view));
 
         ConnectorMvccPartitionView cached = md.getMvccPartitionView(session, pin).orElseThrow();
         int opensAfterLoad = opens.get();
@@ -468,7 +465,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
     }
 
     @Test
-    public void mixedSpecsHaveUnknownBoundsAcrossCacheEviction() {
+    public void mixedSpecsKeepMergedEstimatesAcrossCacheEviction() {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("test", Collections.emptyMap());
         catalog.createNamespace(Namespace.of("db1"));
@@ -501,13 +498,12 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         String beforeVersion = md.getPartitionViewVersion(before, pinned).orElseThrow();
         ConnectorMvccPartitionView beforeView = md.getMvccPartitionView(before, pinned).orElseThrow();
         Assertions.assertEquals(List.of("ts_month=648", "ts_month=649"), mvccNames(Optional.of(beforeView)));
-        // February does not overlap the day range. Its count independently tests the manifest proof.
-        Assertions.assertEquals(List.of(ConnectorPartitionInfo.UNKNOWN, ConnectorPartitionInfo.UNKNOWN),
-                beforeView.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList());
-        // A historical snapshot whose manifests all belong to spec 0 still has a proven bound.
+        // January contains both the original day and the new month. February is independent.
+        Assertions.assertEquals(List.of(110L, 1L), rowCounts(beforeView));
+        // The historical pin predates the month spec.
         IcebergTableHandle historical = handle().withSnapshot(origin, null, schemaId);
         Assertions.assertEquals(100, IcebergPartitionUtils.buildMvccPartitionView(ops.table,
-                historical.getSnapshotId()).getPartitions().get(0).getRowCount());
+                historical.getSnapshotId()).getPartitions().get(0).getEstimatedRowCount());
         Assertions.assertEquals(1, raw.loadCountForTest());
 
         table.expireSnapshots().expireSnapshotId(origin).cleanExpiredFiles(false).commit();
@@ -536,7 +532,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
             ConnectorMvccPartition coldPartition = cold.getPartitions().get(i);
             Assertions.assertEquals(warmPartition.getLowerBound(), coldPartition.getLowerBound());
             Assertions.assertEquals(warmPartition.getUpperBound(), coldPartition.getUpperBound());
-            Assertions.assertEquals(warmPartition.getRowCount(), coldPartition.getRowCount());
+            Assertions.assertEquals(warmPartition.getEstimatedRowCount(), coldPartition.getEstimatedRowCount());
         }
     }
 
@@ -548,13 +544,13 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
         Assertions.assertEquals(2, IcebergPartitionUtils.listPartitionNames(f.table, id, raw).size());
         Assertions.assertEquals(2, IcebergPartitionUtils.listPartitions(f.table, id, raw).size());
-        Assertions.assertEquals(List.of(2L, 2L),
+        Assertions.assertEquals(List.of(1L, 1L),
                 rowCounts(IcebergPartitionUtils.buildMvccPartitionView(f.table, f.s2, id, raw)));
         Assertions.assertEquals(1, raw.loadCountForTest());
     }
 
     @Test
-    public void unusedSpecCleanupKeepsTheSharedSnapshotBound() {
+    public void unusedSpecCleanupKeepsTheSharedSnapshotEstimates() {
         TwoSnap f = twoSnapshotTable();
         f.table.updateSpec().removeField("ts_day").addNonDefaultSpec().commit();
         Assertions.assertEquals(2, f.table.specs().size());
@@ -570,13 +566,13 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(f.s2, f.table.currentSnapshot().snapshotId());
         Assertions.assertEquals(f.schemaId, f.table.schema().schemaId());
         Assertions.assertTrue(IcebergPartitionUtils.isValidRelatedTable(f.table));
-        Assertions.assertEquals(List.of(2L, 2L),
+        Assertions.assertEquals(List.of(1L, 1L),
                 rowCounts(IcebergPartitionUtils.buildMvccPartitionView(f.table, f.s2, id, raw)));
         Assertions.assertEquals(1, raw.loadCountForTest());
     }
 
     @Test
-    public void reusedDefaultSpecIdKeepsTheSharedSnapshotBound() {
+    public void reusedDefaultSpecIdKeepsTheSharedSnapshotEstimates() {
         TwoSnap f = twoSnapshotTable();
         // Spec 1 has two fields. Warm SHOW while it is the default and has no files.
         f.table.updateSpec().addField("id").commit();
@@ -596,13 +592,13 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(f.s2, f.table.currentSnapshot().snapshotId());
         Assertions.assertEquals(f.schemaId, f.table.schema().schemaId());
         Assertions.assertTrue(IcebergPartitionUtils.isValidRelatedTable(f.table));
-        Assertions.assertEquals(List.of(2L, 2L),
+        Assertions.assertEquals(List.of(1L, 1L),
                 rowCounts(IcebergPartitionUtils.buildMvccPartitionView(f.table, f.s2, id, raw)));
         Assertions.assertEquals(1, raw.loadCountForTest());
     }
 
     @Test
-    public void metadataOnlyUpgradeSuppressesCachedRangeBound() {
+    public void metadataOnlyUpgradeSuppressesCachedRangeEstimates() {
         TwoSnap f = twoSnapshotTable();
         f.table.updateProperties().set(TableProperties.FORMAT_VERSION, "3").commit();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -617,7 +613,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         IcebergStatementScopeTest.ScopeSession oldV3 = new IcebergStatementScopeTest.ScopeSession(
                 1L, "old-v3", new TestStatementScope());
         String v3Version = md.getPartitionViewVersion(oldV3, pin).orElseThrow();
-        Assertions.assertEquals(List.of(2L, 2L), rowCounts(md.getMvccPartitionView(null, pin).orElseThrow()));
+        Assertions.assertEquals(List.of(1L, 1L), rowCounts(md.getMvccPartitionView(null, pin).orElseThrow()));
 
         f.table.updateProperties().set(TableProperties.FORMAT_VERSION, "4").commit();
         Assertions.assertEquals(f.s2, f.table.currentSnapshot().snapshotId());
@@ -636,13 +632,13 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
         Assertions.assertEquals(2, md.listPartitionNames(newV4, pin).size(), "warm the raw cache from v4 first");
         Assertions.assertEquals(unknown, rowCounts(md.getMvccPartitionView(newV4, pin).orElseThrow()));
         Assertions.assertEquals(v3Version, md.getPartitionViewVersion(oldV3, pin).orElseThrow());
-        Assertions.assertEquals(List.of(2L, 2L),
+        Assertions.assertEquals(List.of(1L, 1L),
                 rowCounts(md.getMvccPartitionView(oldV3, pin).orElseThrow()));
         Assertions.assertEquals(2, raw.loadCountForTest(), "v3 must also reuse the raw cache warmed by v4");
     }
 
     private static List<Long> rowCounts(ConnectorMvccPartitionView view) {
-        return view.getPartitions().stream().map(ConnectorMvccPartition::getRowCount).toList();
+        return view.getPartitions().stream().map(ConnectorMvccPartition::getEstimatedRowCount).toList();
     }
 
     @Test
@@ -670,7 +666,7 @@ public class IcebergConnectorMetadataPartitionViewCacheTest {
 
         ConnectorMvccPartitionView recovered = md.getMvccPartitionView(session, pinned).orElseThrow();
         Assertions.assertEquals(version, md.getPartitionViewVersion(session, pinned).orElseThrow());
-        Assertions.assertEquals(List.of(2L, 2L), rowCounts(recovered));
+        Assertions.assertEquals(List.of(1L, 1L), rowCounts(recovered));
         Assertions.assertEquals(1, raw.size());
         Assertions.assertSame(recovered, md.getMvccPartitionView(session, pinned).orElseThrow());
     }

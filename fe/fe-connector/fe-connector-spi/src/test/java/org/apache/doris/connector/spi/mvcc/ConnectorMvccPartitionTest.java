@@ -35,16 +35,16 @@ public class ConnectorMvccPartitionTest {
     public void oldConstructorLeavesRowsUnknown() {
         ConnectorMvccPartition partition = new ConnectorMvccPartition("p1", Collections.singletonList("2024-01-01"),
                 Collections.singletonList("2024-01-02"), 1);
-        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, partition.getRowCount());
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, partition.getEstimatedRowCount());
     }
 
     @Test
-    public void knownZeroDiffersFromUnavailableRows() {
+    public void zeroEstimateDiffersFromUnavailableRows() {
         ConnectorMvccPartition zero = new ConnectorMvccPartition("p1", Collections.singletonList("2024-01-01"),
                 Collections.singletonList("2024-01-02"), 1, 0);
         ConnectorMvccPartition unavailable = new ConnectorMvccPartition("p1",
                 zero.getLowerBound(), zero.getUpperBound(), 1);
-        Assertions.assertEquals(0, zero.getRowCount());
+        Assertions.assertEquals(0, zero.getEstimatedRowCount());
         Assertions.assertNotEquals(zero, unavailable);
     }
 }
