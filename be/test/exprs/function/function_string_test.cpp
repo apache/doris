@@ -24,11 +24,19 @@
 #include <string>
 #include <vector>
 
+#include "core/block/block.h"
+#include "core/column/column_const.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_string.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/field.h"
 #include "core/types.h"
 #include "exprs/function/function_test_util.h"
+#include "exprs/function/simple_function_factory.h"
+#include "testutil/column_helper.h"
 #include "util/defer_op.h"
 #include "util/encryption_util.h"
 #include "util/md5.h"
@@ -4201,6 +4209,253 @@ TEST(function_string_test, function_regexp_count_mixed_const_test) {
     };
 
     check_function_all_arg_comb<DataTypeInt32, true>(func_name, input_types, data_set);
+}
+
+TEST(function_string_test, function_export_set_null_and_zero_bits_test) {
+    auto int128_type = std::make_shared<DataTypeInt128>();
+    auto nullable_int128_type = make_nullable(int128_type);
+    auto string_type = std::make_shared<DataTypeString>();
+    auto nullable_string_type = make_nullable(string_type);
+    auto int32_type = std::make_shared<DataTypeInt32>();
+    auto nullable_int32_type = make_nullable(int32_type);
+
+    auto run_export_set = [](Block& block, const DataTypePtr& return_type) {
+        const size_t arg_count = block.columns();
+        ColumnNumbers arg_nums(arg_count);
+        for (size_t i = 0; i < arg_count; ++i) {
+            arg_nums[i] = static_cast<uint32_t>(i);
+        }
+        FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
+                "export_set", block.get_columns_with_type_and_name(), return_type);
+        EXPECT_NE(func, nullptr);
+        block.insert({nullptr, return_type, "result"});
+        return func->execute(nullptr, block, arg_nums, static_cast<uint32_t>(arg_count),
+                             block.rows());
+    };
+
+    // Nullable types still require a full result mask when no row is NULL.
+    {
+        Block block;
+        block.insert({ColumnHelper::create_nullable_column<DataTypeInt128>({1, 2}, {0, 0}),
+                      nullable_int128_type, "bits"});
+        block.insert({ColumnHelper::create_nullable_column<DataTypeString>({"Y", "1"}, {0, 0}),
+                      nullable_string_type, "on"});
+        block.insert({ColumnHelper::create_nullable_column<DataTypeString>({"N", "0"}, {0, 0}),
+                      nullable_string_type, "off"});
+        block.insert({ColumnHelper::create_nullable_column<DataTypeString>({",", "-"}, {0, 0}),
+                      nullable_string_type, "sep"});
+        block.insert({ColumnHelper::create_nullable_column<DataTypeInt32>({2, 2}, {0, 0}),
+                      nullable_int32_type, "num_bits"});
+        ASSERT_TRUE(run_export_set(block, nullable_string_type).ok());
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(5).column);
+        EXPECT_EQ(res.get_null_map_data().size(), 2);
+        EXPECT_FALSE(res.has_null());
+        EXPECT_EQ(res.get_nested_column().get_data_at(0).to_string(), "Y,N");
+        EXPECT_EQ(res.get_nested_column().get_data_at(1).to_string(), "0-1");
+    }
+
+    // 5-argument mixed NULL batch: NULLs across bits, on, off, separator, and num_of_bits must
+    // skip concatenation (writing empty string on NULL rows) and leave shared inputs untouched.
+    {
+        auto bits_nested = ColumnHelper::create_column<DataTypeInt128>({5, 999, 5, 5, 5, 5, 6});
+        ColumnPtr bits_col = ColumnNullable::create(
+                bits_nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 0, 0, 0, 0}));
+        auto on_col = ColumnHelper::create_nullable_column<DataTypeString>(
+                {"Y", "Y", "Y", "Y", "Y", "Y", "1"}, {0, 0, 1, 0, 0, 0, 0});
+        auto off_col = ColumnHelper::create_nullable_column<DataTypeString>(
+                {"N", "N", "N", "N", "N", "N", "0"}, {0, 0, 0, 1, 0, 0, 0});
+        auto sep_col = ColumnHelper::create_nullable_column<DataTypeString>(
+                {",", ",", ",", ",", ",", ",", "-"}, {0, 0, 0, 0, 1, 0, 0});
+        auto num_bits_col = ColumnHelper::create_nullable_column<DataTypeInt32>(
+                {4, 64, 64, 64, 64, 64, 4}, {0, 0, 0, 0, 0, 1, 0});
+
+        Block block;
+        block.insert({bits_col, nullable_int128_type, "bits"});
+        block.insert({on_col, nullable_string_type, "on"});
+        block.insert({off_col, nullable_string_type, "off"});
+        block.insert({sep_col, nullable_string_type, "sep"});
+        block.insert({num_bits_col, nullable_int32_type, "num_bits"});
+
+        Status st = run_export_set(block, nullable_string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(5).column);
+        const auto& res_str = assert_cast<const ColumnString&>(res.get_nested_column());
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_EQ(res_str.get_data_at(0).to_string(), "Y,N,Y,N");
+        for (size_t idx : {size_t {1}, size_t {2}, size_t {3}, size_t {4}, size_t {5}}) {
+            EXPECT_TRUE(res.is_null_at(idx)) << "row " << idx;
+            EXPECT_EQ(res_str.get_data_at(idx).size, 0) << "row " << idx;
+        }
+        EXPECT_FALSE(res.is_null_at(6));
+        EXPECT_EQ(res_str.get_data_at(6).to_string(), "0-1-1-0");
+        EXPECT_FALSE(bits_col->is_null_at(2));
+        EXPECT_FALSE(on_col->is_null_at(1));
+        EXPECT_EQ(assert_cast<const ColumnInt128&>(*bits_nested).get_data()[1], 999);
+    }
+
+    // Only bits contributes a mask. The constant arguments must not force a copy.
+    {
+        Block block;
+        block.insert({ColumnHelper::create_nullable_column<DataTypeInt128>({5, 6}, {0, 1}),
+                      nullable_int128_type, "bits"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"Y"}), 2),
+                      string_type, "on"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"N"}), 2),
+                      string_type, "off"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({","}), 2),
+                      string_type, "sep"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt32>({1}), 2),
+                      int32_type, "num_bits"});
+
+        Status st = run_export_set(block, nullable_string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(5).column);
+        EXPECT_EQ(res.get_null_map_column_ptr().get(),
+                  block.get_by_position(0).get_nullable_null_map_column().get());
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_EQ(res.get_nested_column().get_data_at(0).to_string(), "Y");
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_EQ(res.get_nested_column().get_data_at(1).size, 0);
+    }
+
+    // Zero-bit regression test: separator.size * (num_of_bits - 1) must not underflow size_t
+    // (including 32-byte and 64-byte separators that previously wrapped PODArray allocation to 0).
+    for (size_t sep_len : {size_t {1}, size_t {32}, size_t {64}}) {
+        Block block;
+        block.insert({ColumnHelper::create_column<DataTypeInt128>({5, 0}), int128_type, "bits"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"Y"}), 2),
+                      string_type, "on"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"N"}), 2),
+                      string_type, "off"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>(
+                                                  {std::string(sep_len, ',')}),
+                                          2),
+                      string_type, "sep"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeInt32>({0}), 2),
+                      int32_type, "num_bits"});
+
+        Status st = run_export_set(block, string_type);
+        ASSERT_TRUE(st.ok()) << "sep_len=" << sep_len << ": " << st.to_string();
+        const auto& res_str = assert_cast<const ColumnString&>(*block.get_by_position(5).column);
+        EXPECT_EQ(res_str.get_data_at(0).to_string(), "");
+        EXPECT_EQ(res_str.get_data_at(1).to_string(), "");
+    }
+
+    // 3-arg all-NULL and 0-row batches.
+    {
+        Block block;
+        block.insert({ColumnHelper::create_nullable_column<DataTypeInt128>({5, 6}, {1, 1}),
+                      nullable_int128_type, "bits"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"Y"}), 2),
+                      string_type, "on"});
+        block.insert({ColumnConst::create(ColumnHelper::create_column<DataTypeString>({"N"}), 2),
+                      string_type, "off"});
+
+        Status st = run_export_set(block, nullable_string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_TRUE(block.get_by_position(3).column->only_null());
+        EXPECT_EQ(block.get_by_position(3).column->size(), 2);
+    }
+
+    {
+        Block block;
+        block.insert({nullable_int128_type->create_column(), nullable_int128_type, "bits"});
+        block.insert({string_type->create_column(), string_type, "on"});
+        block.insert({string_type->create_column(), string_type, "off"});
+        block.insert({string_type->create_column(), string_type, "sep"});
+
+        Status st = run_export_set(block, nullable_string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_EQ(block.get_by_position(4).column->size(), 0);
+        EXPECT_TRUE(is_column_nullable(*block.get_by_position(4).column));
+    }
+}
+
+TEST(function_string_test, function_format_number_null_payload_test) {
+    auto double_type = std::make_shared<DataTypeFloat64>();
+    auto nullable_double_type = make_nullable(double_type);
+    auto string_type = std::make_shared<DataTypeString>();
+    auto nullable_string_type = make_nullable(string_type);
+
+    auto run_format_number = [](Block& block, const DataTypePtr& return_type) {
+        FunctionBasePtr func = SimpleFunctionFactory::instance().get_function(
+                "format_number", block.get_columns_with_type_and_name(), return_type);
+        EXPECT_NE(func, nullptr);
+        block.insert({nullptr, return_type, "result"});
+        return func->execute(nullptr, block, {0}, 1, block.rows());
+    };
+
+    // Format a masked value as 0.0 without modifying the shared input containing 1e300.
+    {
+        auto nested = ColumnHelper::create_column<DataTypeFloat64>({1000.0, 1e300, -1239.0, 0.0});
+        ColumnPtr input_col = ColumnNullable::create(
+                nested, ColumnHelper::create_column<DataTypeUInt8>({0, 1, 0, 1}));
+
+        Block block;
+        block.insert({input_col, nullable_double_type, "x"});
+        Status st = run_format_number(block, nullable_string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        const auto& res_str = assert_cast<const ColumnString&>(res.get_nested_column());
+        EXPECT_FALSE(res.is_null_at(0));
+        EXPECT_EQ(res_str.get_data_at(0).to_string(), "1K");
+        EXPECT_TRUE(res.is_null_at(1));
+        EXPECT_EQ(res_str.get_data_at(1).to_string(), "0.00");
+        EXPECT_FALSE(res.is_null_at(2));
+        EXPECT_EQ(res_str.get_data_at(2).to_string(), "-1.24K");
+        EXPECT_TRUE(res.is_null_at(3));
+        EXPECT_EQ(res_str.get_data_at(3).to_string(), "0.00");
+        EXPECT_DOUBLE_EQ(assert_cast<const ColumnFloat64&>(*nested).get_data()[1], 1e300);
+    }
+
+    // A nullable batch can have no NULLs. Keep the nullable result on the clean path.
+    {
+        Block block;
+        block.insert(
+                {ColumnHelper::create_nullable_column<DataTypeFloat64>({1000.0, 1239.0}, {0, 0}),
+                 nullable_double_type, "x"});
+        ASSERT_TRUE(run_format_number(block, nullable_string_type).ok());
+        const auto& res = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
+        EXPECT_FALSE(res.has_null());
+        EXPECT_EQ(res.get_nested_column().get_data_at(1).to_string(), "1.24K");
+    }
+
+    // All-NULL constant.
+    {
+        Block block;
+        block.insert(
+                {ColumnConst::create(
+                         ColumnHelper::create_nullable_column<DataTypeFloat64>({1e300}, {1}), 3),
+                 nullable_double_type, "x"});
+        Status st = run_format_number(block, nullable_string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_TRUE(block.get_by_position(1).column->only_null());
+        EXPECT_EQ(block.get_by_position(1).column->size(), 3);
+    }
+
+    // Empty 0-row batch.
+    {
+        Block block;
+        block.insert({nullable_double_type->create_column(), nullable_double_type, "x"});
+        Status st = run_format_number(block, nullable_string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_EQ(block.get_by_position(1).column->size(), 0);
+    }
+
+    // Non-nullable input returns non-nullable ColumnString.
+    {
+        Block block;
+        block.insert(
+                {ColumnHelper::create_column<DataTypeFloat64>({1000.0, 1239.0}), double_type, "x"});
+        Status st = run_format_number(block, string_type);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        EXPECT_FALSE(is_column_nullable(*block.get_by_position(1).column));
+        const auto& res_str = assert_cast<const ColumnString&>(*block.get_by_position(1).column);
+        EXPECT_EQ(res_str.get_data_at(0).to_string(), "1K");
+        EXPECT_EQ(res_str.get_data_at(1).to_string(), "1.24K");
+    }
 }
 
 } // namespace doris
