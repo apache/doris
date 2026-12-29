@@ -58,7 +58,6 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.EnumMap;
 import java.util.EnumSet;
-import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -322,7 +321,7 @@ public class HiveConnector implements Connector {
     /**
      * Invalidates exactly the named partitions on a partition add/drop/alter, mirroring legacy
      * {@code HiveExternalMetaCache}'s per-partition invalidation. The partition NAMES are parsed into VALUES
-     * purely ({@link HiveWriteUtils#toPartitionValues}, no metastore round-trip), which key both connector
+     * purely ({@link CachingHmsClient#invalidatePartitions}, no metastore round-trip), which key both connector
      * caches: the directory-listing cache ({@link HiveFileListingCache#invalidatePartitions}) and the metastore
      * partition-metadata cache. Deriving values from the name
      * (rather than looking the partition up) is exactly what stops an evicted partition-metadata entry from
@@ -332,11 +331,7 @@ public class HiveConnector implements Connector {
      */
     @Override
     public void invalidatePartition(String dbName, String tableName, List<String> partitionNames) {
-        Set<List<String>> partitionValues = new HashSet<>();
-        for (String name : partitionNames) {
-            partitionValues.add(HiveWriteUtils.toPartitionValues(name));
-        }
-        metaCache.invalidatePartitions(dbName, tableName, partitionValues);
+        CachingHmsClient.invalidatePartitions(metaCache, dbName, tableName, partitionNames);
         forEachBuiltSibling(sibling -> sibling.invalidatePartition(dbName, tableName, partitionNames));
     }
 

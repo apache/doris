@@ -35,6 +35,11 @@ public final class HmsPartitionIdentity {
         return parseParts(partitionName, null, true);
     }
 
+    /** Decode exactly one HMS escaping layer, in the same order as the partition cache key. */
+    public static List<String> valuesFromName(String partitionName) {
+        return parseParts(partitionName, null, false);
+    }
+
     static ParsedPartitionName parse(String partitionName, List<String> expectedKeys) {
         return new ParsedPartitionName(partitionName,
                 Collections.unmodifiableList(parseParts(partitionName, expectedKeys, false)));

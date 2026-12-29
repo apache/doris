@@ -447,6 +447,24 @@ public class CachingHmsClientTest {
     }
 
     @Test
+    public void invalidateRenderedPartitionsUsesOrderedValuesAndKeepsOtherEntries() {
+        Assertions.assertEquals(Arrays.asList("a%2Fb", "c/d"),
+                HmsPartitionIdentity.valuesFromName("p=a%252Fb/q=c%2Fd"));
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            CachingHmsClient cache = new CachingHmsClient(owner, new RecordingHmsClient(), Collections.emptyMap());
+            cache.getPartitions("db", "t", Arrays.asList("p=1", "p=2"));
+            CachingHmsClient.invalidatePartitions(owner, "db", "t", Collections.singletonList("p=1"));
+            Assertions.assertFalse(cache.getCachedPartitionsWithStats("db", "t",
+                    Collections.singletonList("p=1")).isPresent());
+            Assertions.assertTrue(cache.getCachedPartitionsWithStats("db", "t",
+                    Collections.singletonList("p=2")).isPresent());
+            CachingHmsClient.invalidatePartitions(owner, "db", "t", Collections.singletonList("invalid"));
+            Assertions.assertFalse(cache.getCachedPartitionsWithStats("db", "t",
+                    Collections.singletonList("p=2")).isPresent());
+        }
+    }
+
+    @Test
     public void cachedPartitionProbeNeverLoadsAndRespectsInvalidation() {
         RecordingHmsClient delegate = new RecordingHmsClient();
         CatalogMetaCache owner = CatalogMetaCache.unmanaged();

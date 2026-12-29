@@ -292,8 +292,8 @@ public class HudiConnector implements Connector {
 
     @Override
     public void invalidatePartition(String dbName, String tableName, List<String> partitionNames) {
-        // The listing may change without advancing the timeline. Keep table metadata and statistics warm.
-        metaCache.invalidatePartitionCollection(dbName, tableName);
+        // Encoded partition names are resolved through cached HMS locations during pruning.
+        CachingHmsClient.invalidatePartitions(metaCache, dbName, tableName, partitionNames);
     }
 
     /**

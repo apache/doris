@@ -197,7 +197,7 @@ final class HudiFileSystemViewCache {
         }
         HoodieTableFileSystemView view = config.isIncrementalTimelineSyncEnabled()
                 ? new HudiIncrementalFileSystemView(metadata, client,
-                        client.getActiveTimeline().filterCompletedAndCompactionInstants())
+                        client.getActiveTimeline().filterCompletedOrMajorOrMinorCompactionInstants())
                 : new HoodieTableFileSystemView(metadata, client,
                         client.getActiveTimeline().getCommitsAndCompactionTimeline()
                                 .filterCompletedAndCompactionInstants());
@@ -230,11 +230,17 @@ final class HudiFileSystemViewCache {
                 syncing = refresh;
             }
             boolean acquired = false;
+            boolean unchanged = false;
             try {
                 if (refresh) {
                     try {
                         checkInterrupted();
-                        view.sync();
+                        // Even an empty native sync allocates a new timeline retained by newly listed groups.
+                        // An explicitly retained full-sync view must still relist on every refresh.
+                        unchanged = view instanceof HudiIncrementalFileSystemView && sameTimeline(statement, client);
+                        if (!unchanged) {
+                            view.sync();
+                        }
                         // Native replay can catch an interrupted read and report a successful rebuild.
                         checkInterrupted();
                     } catch (RuntimeException | Error e) {
@@ -251,7 +257,7 @@ final class HudiFileSystemViewCache {
                         syncing = false;
                     }
                 }
-                if (!sameTimeline(statement, client)) {
+                if (!unchanged && !sameTimeline(statement, client)) {
                     return null;
                 }
                 Lease lease = new Lease(view, this::release);

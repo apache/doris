@@ -27,6 +27,7 @@ import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.apache.commons.lang3.exception.ExceptionUtils;
+import org.apache.commons.lang3.reflect.FieldUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.FileStatus;
@@ -574,6 +575,9 @@ class HudiFileSystemViewCacheTest {
             HudiFileSystemViewCache cache = new HudiFileSystemViewCache(owner, HudiCatalogProperties.of(enabled()));
             if (!cold) {
                 Assertions.assertEquals(1L, countFiles(cache, seed));
+                // Force a real sync even when unchanged snapshots skip the reload.
+                addFile("20261212190100000");
+                seed.reloadActiveTimeline();
             }
             HoodieTableMetaClient frozen = cold || fault.equals("read") ? seed : HoodieTableMetaClient.reload(meta);
             frozen.getActiveTimeline();
@@ -848,6 +852,94 @@ class HudiFileSystemViewCacheTest {
                 Assertions.assertEquals(2, ids.size());
             }
         }
+    }
+
+    @Test
+    void retryAfterListingCannotReuseTheDeletedAttempt() throws Exception {
+        String id = init(HoodieTableType.COPY_ON_WRITE, 8, FIRST);
+        Map<String, String> settings = enabled();
+        settings.put("fs.file.impl", RecordingFileSystem.class.getName());
+        RecordingFileSystem.LISTINGS.set(0);
+        try (HudiConnector connector = connector(settings)) {
+            // The first listing sees the unfinished attempt, but only FIRST is visible.
+            HoodieInstant requested = meta.createNewInstant(HoodieInstant.State.REQUESTED,
+                    HoodieTimeline.COMMIT_ACTION, LATE);
+            meta.getActiveTimeline().createNewInstant(requested);
+            meta.getActiveTimeline().transitionRequestedToInflight(requested, Option.empty());
+            Path partition = root.resolve("p=1");
+            Path failed = Files.write(partition.resolve(id + "_0-2-3_" + LATE + ".parquet"), new byte[] {2});
+            Assertions.assertTrue(scan(connector, handle).get(0).getPath().orElseThrow().contains(FIRST));
+            int listings = RecordingFileSystem.LISTINGS.get();
+
+            String winner = id + "_0-2-4_" + LATE + ".parquet";
+            Files.write(partition.resolve(winner), new byte[] {3});
+            Files.delete(failed);
+            HoodieCommitMetadata replacement = new HoodieCommitMetadata();
+            replacement.setOperationType(WriteOperationType.UPSERT);
+            recordWrite(replacement, "p=1", id, winner);
+            meta.getActiveTimeline().saveAsComplete(false, meta.createNewInstant(
+                    HoodieInstant.State.INFLIGHT, HoodieTimeline.COMMIT_ACTION, LATE), Option.of(replacement));
+            List<ConnectorScanRange> ranges = scan(connector, handle);
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertTrue(ranges.get(0).getPath().orElseThrow().endsWith(winner));
+            // Even if the native hash order happens to choose the winner, the stale group must be discarded.
+            Assertions.assertEquals(listings + 1, RecordingFileSystem.LISTINGS.get());
+            scan(connector, handle);
+            Assertions.assertEquals(listings + 1, RecordingFileSystem.LISTINGS.get());
+        }
+    }
+
+    @Test
+    void unchangedScansOfDifferentPartitionsShareOneTimeline() throws Exception {
+        init(HoodieTableType.COPY_ON_WRITE, 8, FIRST);
+        HoodieCommitMetadata commit = new HoodieCommitMetadata();
+        commit.setOperationType(WriteOperationType.INSERT);
+        writeFile(LATE, commit, "p=2", ".parquet");
+        complete(LATE, HoodieTimeline.COMMIT_ACTION, commit);
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            HudiFileSystemViewCache cache = new HudiFileSystemViewCache(owner, HudiCatalogProperties.of(enabled()));
+            HoodieTimeline first;
+            try (HudiFileSystemViewCache.Lease lease = HudiFileSystemViewCache.acquire(cache, handle, meta)) {
+                first = lease.view.getAllFileGroups("p=1").findFirst().orElseThrow().getTimeline();
+            }
+            HoodieTableMetaClient next = HoodieTableMetaClient.reload(meta);
+            try (HudiFileSystemViewCache.Lease lease = HudiFileSystemViewCache.acquire(cache, handle, next)) {
+                HoodieTimeline second = lease.view.getAllFileGroups("p=2").findFirst().orElseThrow().getTimeline();
+                Assertions.assertSame(first, second);
+            }
+        }
+    }
+
+    @Test
+    void archiveRetiresReplacementIdsForUnscannedPartitions() throws Exception {
+        init(HoodieTableType.COPY_ON_WRITE, 8, FIRST);
+        try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+            HudiFileSystemViewCache cache = new HudiFileSystemViewCache(owner, HudiCatalogProperties.of(enabled()));
+            Assertions.assertEquals(1, countFiles(cache, meta));
+            HoodieReplaceCommitMetadata replace = new HoodieReplaceCommitMetadata();
+            replace.setOperationType(WriteOperationType.INSERT_OVERWRITE);
+            replace.getPartitionToReplaceFileIds().put("p=2", List.of("retired"));
+            writeFile(LATE, replace, "p=2", ".parquet");
+            complete(LATE, HoodieTimeline.REPLACE_COMMIT_ACTION, replace);
+            HoodieInstant replaced = meta.getActiveTimeline().lastInstant().get();
+            addFile(LATEST);
+            try (HudiFileSystemViewCache.Lease lease = HudiFileSystemViewCache.acquire(cache, handle, meta)) {
+                Assertions.assertEquals(1, replacementCount(lease));
+            }
+            // Keep an overlapping write so the native diff still takes its incremental path.
+            forgetInstant(meta.getActiveTimeline().firstInstant().get());
+            forgetInstant(replaced);
+            meta.reloadActiveTimeline();
+            try (HudiFileSystemViewCache.Lease lease = HudiFileSystemViewCache.acquire(cache, handle, meta)) {
+                Assertions.assertEquals(0, replacementCount(lease));
+                Assertions.assertEquals(2, lease.view.getLatestBaseFiles("p=1").count());
+            }
+        }
+    }
+
+    private int replacementCount(HudiFileSystemViewCache.Lease lease) throws IllegalAccessException {
+        // The public replaced-group API loads the partition, masking retention of IDs for unvisited partitions.
+        return ((Map<?, ?>) FieldUtils.readField(lease.view, "fgIdToReplaceInstants", true)).size();
     }
 
     @Test

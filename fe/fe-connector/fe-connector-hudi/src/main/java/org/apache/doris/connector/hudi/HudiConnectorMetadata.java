@@ -19,6 +19,7 @@ package org.apache.doris.connector.hudi;
 
 import org.apache.doris.connector.hms.HmsClient;
 import org.apache.doris.connector.hms.HmsClientException;
+import org.apache.doris.connector.hms.HmsPartitionIdentity;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
 import org.apache.doris.connector.hms.HmsTableInfo;
 import org.apache.doris.connector.spi.ConnectorColumn;
@@ -62,7 +63,6 @@ import java.net.URI;
 import java.time.LocalDateTime;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
-import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
@@ -965,10 +965,7 @@ public class HudiConnectorMetadata implements ConnectorMetadata {
                 handle.getDbName(), handle.getTableName(), encodedNames);
         Map<List<String>, String> namesByValues = new HashMap<>();
         for (String name : encodedNames) {
-            List<String> values = Arrays.stream(name.split("/"))
-                    .map(part -> HudiScanPlanProvider.unescapePathName(part.substring(part.indexOf('=') + 1)))
-                    .collect(Collectors.toList());
-            namesByValues.put(values, name);
+            namesByValues.put(HmsPartitionIdentity.valuesFromName(name), name);
         }
         Map<String, String> paths = new HashMap<>();
         for (HmsPartitionInfo partition : partitions) {

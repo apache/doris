@@ -219,6 +219,21 @@ public class CachingHmsClient implements HmsClient {
         return delegate.getTableFresh(dbName, tableName);
     }
 
+    /** Invalidate the name collection and its changed objects in the same publication fence. */
+    public static void invalidatePartitions(CatalogMetaCache owner, String db, String table, List<String> names) {
+        Set<List<String>> values = new HashSet<>();
+        try {
+            for (String name : names) {
+                values.add(HmsPartitionIdentity.valuesFromName(name));
+            }
+        } catch (IllegalArgumentException malformedName) {
+            // A legacy HMS event may not identify the changed object reliably.
+            owner.invalidateTable(db, table);
+            return;
+        }
+        owner.invalidatePartitions(db, table, values);
+    }
+
     @Override
     public List<String> listPartitionNames(String dbName, String tableName, int maxParts) {
         return partitionNamesCache.get(new PartitionNamesKey(dbName, tableName, maxParts));
