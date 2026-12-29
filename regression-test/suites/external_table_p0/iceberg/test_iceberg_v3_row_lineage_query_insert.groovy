@@ -366,6 +366,32 @@ suite("test_iceberg_v3_row_lineage_query_insert", "p0,external,iceberg,external_
     sql """set show_hidden_columns = false"""
 
     try {
+        // V2 allows physical columns with these names. An upgrade must not hide their existing values.
+        ["_row_id", "_LAST_UPDATED_SEQUENCE_NUMBER"].eachWithIndex { name, index ->
+            String conflict = "upgrade_collision_${index}"
+            String remote = "demo.${dbName}.${conflict}"
+            spark_iceberg_multi """
+                drop table if exists ${remote};
+                create table ${remote} (id int, ${name} bigint) using iceberg
+                    tblproperties ('format-version'='2');
+                insert into ${remote} values (1, 73);
+            """
+            sql "refresh catalog ${catalogName}"
+            test {
+                sql "alter table ${conflict} set ('format-version'='3')"
+                exception "reserved row lineage column"
+            }
+            check_sqls_result_equal "select * from ${conflict}", "select 1, 73"
+            check_sqls_result_equal "select ${name} from ${conflict} where ${name}=73", "select 73"
+            spark_iceberg "alter table ${remote} set tblproperties ('format-version'='3')"
+            sql "refresh table ${conflict}"
+            ["*", name, "count(*)"].each { projection ->
+                test {
+                    sql "select ${projection} from ${conflict}"
+                    exception "reserved row lineage column"
+                }
+            }
+        }
         formats.each { format ->
             String unpartitionedTable = "test_row_lineage_query_insert_unpartitioned_${format}"
             String partitionedTable = "test_row_lineage_query_insert_partitioned_${format}"

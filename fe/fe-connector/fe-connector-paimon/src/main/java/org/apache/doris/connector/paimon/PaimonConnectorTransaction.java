@@ -23,9 +23,11 @@ import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.thrift.TPaimonCommitMessage;
 
 import com.google.common.base.Preconditions;
+import com.google.common.util.concurrent.Striped;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.io.DataInputDeserializer;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageSerializer;
 import org.apache.paimon.table.sink.InnerTableCommit;
@@ -42,6 +44,7 @@ import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.locks.Lock;
 
 /** Connector-SPI transaction for one Paimon write statement. */
 public class PaimonConnectorTransaction implements ConnectorTransaction {
@@ -49,6 +52,8 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
     private static final Logger LOG = LogManager.getLogger(PaimonConnectorTransaction.class);
     private static final int COMMIT_HEADER_SIZE = 12;
     private static final byte[] COMMIT_MAGIC = new byte[] {'D', 'P', 'C', 'M'};
+
+    private static final Striped<Lock> SNAPSHOT_LOCKS = Striped.lazyWeakLock(4096);
 
     enum CommitState {
         PREPARED,
@@ -127,12 +132,29 @@ public class PaimonConnectorTransaction implements ConnectorTransaction {
         }
         try {
             List<CommitMessage> messages = deserializePayloads(payloads);
-            doCommitWithReconciliation(writeBinding, messages);
+            FileStoreTable table = writeBinding.getTable();
+            if (table.fileIO().isObjectStore() && !table.catalogEnvironment().supportsVersionManagement()
+                    && table.catalogEnvironment().lockFactory() == null) {
+                // Object-store rename can overwrite a competing snapshot after both writers see
+                // the same free ID. Coordinate local publishers only. Other FEs need a catalog lock.
+                Lock lock = SNAPSHOT_LOCKS.get(table.location());
+                lock.lockInterruptibly();
+                try {
+                    doCommitWithReconciliation(writeBinding, messages);
+                } finally {
+                    lock.unlock();
+                }
+            } else {
+                doCommitWithReconciliation(writeBinding, messages);
+            }
         } catch (Exception e) {
             // The engine deregisters this transaction before invoking commit(), so its
             // later rollback cannot reach us. Clean up failures before publication here;
             // rollback preserves COMMITTING/OUTCOME_UNKNOWN files that may be visible.
             rollback();
+            if (e instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
+            }
             throw new DorisConnectorException("Failed to commit Paimon transaction on FE", e);
         }
     }

@@ -393,7 +393,7 @@ suite ("test_modify_struct") {
             trigger_and_wait_compaction(tableName, "cumulative")
             int rowCount = 0
             for (def tablet in tablets) {
-                def (code, out, err) = curl("GET", tablet.CompactionStatus)
+                def (code, out, err) = opsGet(tablet.CompactionStatus)
                 logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
                 assertEquals(code, 0)
                 def tabletJson = parseJson(out.trim())

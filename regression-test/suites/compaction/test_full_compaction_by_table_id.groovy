@@ -111,7 +111,7 @@ suite("test_full_compaction_by_table_id") {
         // before full compaction, there are 7 rowsets in all tablets.
         for (def tablet : tablets) {
             int rowsetCount = 0
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())
@@ -126,7 +126,7 @@ suite("test_full_compaction_by_table_id") {
         // after full compaction, there is only 1 rowset.
         for (def tablet : tablets) {
             int rowsetCount = 0
-            def (code, out, err) = curl("GET", tablet.CompactionStatus)
+            def (code, out, err) = opsGet(tablet.CompactionStatus)
             logger.info("Show tablets status: code=" + code + ", out=" + out + ", err=" + err)
             assertEquals(code, 0)
             def tabletJson = parseJson(out.trim())

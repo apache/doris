@@ -44,7 +44,7 @@ suite("test_paimon_write_thread_lifecycle", "p0,external,paimon,nonConcurrent") 
     // PaimonJniWriter's "doris-paimon-compaction-thread-N" after truncation.
     def writerThreadCounts = {
         backendEndpoints.collectEntries { backendId, endpoint ->
-            def body = Http.GET("http://${endpoint[0]}:${endpoint[1]}/api/be_process_thread_num",
+            def body = Http.opsGet("http://${endpoint[0]}:${endpoint[1]}/api/be_process_thread_num",
                     false, false).toString()
             def rows = parseJson(body)
             def total = rows.find { row -> row[0].toString() == "total_thread_count" }

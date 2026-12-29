@@ -32,6 +32,7 @@ public class StatisticsBuilder {
     private double deltaRowCount = 0.0;
 
     private boolean isFromHbo = false;
+    private boolean unknownSnapshotRowCount;
 
     public StatisticsBuilder() {
         this.expressionToColumnStats = new HashMap<>();
@@ -44,6 +45,8 @@ public class StatisticsBuilder {
         this.expressionToColumnStats = new HashMap<>();
         this.expressionToColumnStats.putAll(statistics.columnStatistics());
         this.isFromHbo = statistics.isFromHbo();
+        // LIMIT and TopN cap the estimate but cannot turn a one-row placeholder into a measured count.
+        this.unknownSnapshotRowCount = statistics.hasUnknownSnapshotRowCount();
     }
 
     public StatisticsBuilder setRowCount(double rowCount) {
@@ -77,6 +80,7 @@ public class StatisticsBuilder {
     }
 
     public Statistics build() {
-        return new Statistics(rowCount, widthInJoinCluster, expressionToColumnStats, deltaRowCount, isFromHbo);
+        return new Statistics(rowCount, widthInJoinCluster, expressionToColumnStats,
+                deltaRowCount, isFromHbo, unknownSnapshotRowCount);
     }
 }

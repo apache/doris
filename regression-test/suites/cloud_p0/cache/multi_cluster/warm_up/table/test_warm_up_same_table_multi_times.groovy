@@ -67,7 +67,7 @@ suite("test_warm_up_same_table_multi_times", "nonConcurrent") {
     def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func

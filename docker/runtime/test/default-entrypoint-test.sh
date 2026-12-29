@@ -22,7 +22,9 @@
 # - in FQDN mode the FE writes enable_fqdn_mode on every start, nodes register by host name, and
 #   a node whose host name does not match its address stops with a message;
 # - the conf block from FE_CONFIG_EXTRA, BE_CONFIG_EXTRA and FE_HEAP is replaced on every start;
-# - registration goes through any FE that answers, and nodes are matched by whole host names.
+# - registration goes through any FE that answers, and nodes are matched by whole host names;
+# - the BE entry script waits until an FE lists the BE as alive, longer in FQDN mode, and gives up
+#   at once when the BE has ended.
 #
 # The functions of the scripts run against a fake FE (the mysql command), fake name resolution
 # (hostname, getent) and fake start scripts, so the tests need neither Docker nor Doris.
@@ -411,12 +413,39 @@ echo 'FE start checks passed'
     reset_fake be-status
     touch "${FAKE}/fe-up/fe-2"
     printf 'my-be-1\t9050\ttrue\n' >"${FAKE}/backends"
-    if check_be_status >/dev/null; then
+    if check_be_status "$$" >/dev/null; then
         fail "my-be-1 is another BE"
     fi
     printf 'be-1\t9050\ttrue\n' >>"${FAKE}/backends"
-    check_be_status >/dev/null || fail "fe-2 lists be-1 as alive while fe-1 is down"
+    check_be_status "$$" >/dev/null || fail "fe-2 lists be-1 as alive while fe-1 is down"
 
+    # An FE can need more than MAX_RETRY_TIMES attempts to find the new address of a BE by name
+    for ADDRESS_MODE in fqdn ip; do
+        reset_fake "be-status-late-${ADDRESS_MODE}"
+        touch "${FAKE}/fe-up/fe-1"
+        attempts=0
+        sleep() {
+            attempts=$((attempts + 1))
+            if ((attempts == MAX_RETRY_TIMES)); then
+                printf 'be-1\t9050\ttrue\n' >"${FAKE}/backends"
+            fi
+        }
+        if check_be_status "$$" >/dev/null; then status=alive; else status=failed; fi
+        [[ "${ADDRESS_MODE}:${status}" == fqdn:alive || "${ADDRESS_MODE}:${status}" == ip:failed ]] ||
+            fail "${ADDRESS_MODE} mode: the BE is ${status} when an FE finds it after ${MAX_RETRY_TIMES} attempts"
+    done
+
+    # A BE that cannot start is reported at once, however long the wait for a running one is
+    ADDRESS_MODE=fqdn
+    reset_fake be-status-ended
+    touch "${FAKE}/fe-up/fe-1"
+    attempts=0
+    true &
+    wait "$!"
+    if check_be_status "$!" >/dev/null; then
+        fail "the BE counts as ready after init_be.sh has ended"
+    fi
+    [[ "${attempts}" == 0 ]] || fail "${attempts} attempts after init_be.sh has ended"
 )
 echo 'BE address checks passed'
 

@@ -23,6 +23,8 @@ import org.apache.doris.catalog.AIResource;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.Resource;
 import org.apache.doris.common.Config;
+import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.scan.BlobReadResourcePlanner;
 import org.apache.doris.datasource.scan.FileQueryScanNode;
 import org.apache.doris.datasource.split.FileScanRangeCompactor;
 import org.apache.doris.nereids.StatementContext;
@@ -55,6 +57,7 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.CoordinatorContext;
 import org.apache.doris.thrift.PaloInternalServiceVersion;
 import org.apache.doris.thrift.TAIResource;
+import org.apache.doris.thrift.TBlobReadResource;
 import org.apache.doris.thrift.TDataSink;
 import org.apache.doris.thrift.TDataSinkType;
 import org.apache.doris.thrift.TExpr;
@@ -130,12 +133,15 @@ public class ThriftPlansBuilder {
                 = topNFilterToThrift(coordinatorContext.topnFilters);
 
         Multiset<DistributedPlanWorker> workerProcessInstanceNum = computeInstanceNumPerWorker(distributedPlans);
+        disableLocalExchangeForRemoteWorkers(coordinatorContext.queryOptions, workerProcessInstanceNum.elementSet());
         Map<DistributedPlanWorker, TPipelineFragmentParamsList> fragmentsGroupByWorker = Maps.newLinkedHashMap();
         int currentInstanceIndex = 0;
-        Map<Integer, TFileScanRangeParams> sharedFileScanRangeParams = Maps.newLinkedHashMap();
+        // Freeze resource IDs before serializing any scan or consumer fragment.
+        Map<Integer, TBlobReadResource> blobReadResources = BlobReadResourcePlanner.plan(
+                distributedPlans.stream().flatMap(plan -> plan.getFragmentJob().getScanNodes().stream())
+                        .collect(Collectors.toList()));
+        Map<Integer, TFileScanRangeParams> sharedFileScanRangeParams = computeFileScanRangeParams(distributedPlans);
         for (PipelineDistributedPlan currentFragmentPlan : distributedPlans) {
-            sharedFileScanRangeParams.putAll(computeFileScanRangeParams(currentFragmentPlan));
-
             Map<Integer, Integer> exchangeSenderNum = computeExchangeSenderNum(currentFragmentPlan);
             ListMultimap<DistributedPlanWorker, AssignedJob> instancesPerWorker
                     = groupInstancePerWorker(currentFragmentPlan);
@@ -183,6 +189,9 @@ public class ThriftPlansBuilder {
                     fragmentParams.unsetQueryGlobals();
                     fragmentParams.unsetResourceInfo();
                     fragmentParams.setIsSimplifiedParam(true);
+                } else if (!blobReadResources.isEmpty()) {
+                    // The first fragment installs query resources even on consumer-only BEs.
+                    fragmentParams.setBlobReadResources(blobReadResources);
                 }
                 isFirstFragmentInCurrentBackend = false;
             }
@@ -332,6 +341,14 @@ public class ThriftPlansBuilder {
         TDataSink copiedOutputSink = sinkParam.getFragment().getOutputSink().deepCopy();
         sinkParam.getFragment().setOutputSink(copiedOutputSink);
         return copiedOutputSink.getOlapTableSink();
+    }
+
+    static void disableLocalExchangeForRemoteWorkers(TQueryOptions options, Collection<DistributedPlanWorker> workers) {
+        // A remote Doris catalog can point to the same BE as the internal catalog. Separate prepare
+        // RPCs for the two workers cannot guarantee that the receiver is ready before the sender.
+        if (workers.stream().anyMatch(worker -> worker.getCatalogId() != InternalCatalog.INTERNAL_CATALOG_ID)) {
+            options.setEnableLocalExchange(false);
+        }
     }
 
     private static Multiset<DistributedPlanWorker> computeInstanceNumPerWorker(
@@ -569,17 +586,20 @@ public class ThriftPlansBuilder {
     }
 
     private static Map<Integer, TFileScanRangeParams> computeFileScanRangeParams(
-            PipelineDistributedPlan distributedPlan) {
-        // scan node id -> TFileScanRangeParams
-        Map<Integer, TFileScanRangeParams> fileScanRangeParamsMap = Maps.newLinkedHashMap();
-        for (ScanNode scanNode : distributedPlan.getFragmentJob().getScanNodes()) {
-            if (scanNode instanceof FileQueryScanNode) {
-                TFileScanRangeParams fileScanRangeParams = ((FileQueryScanNode) scanNode).getFileScanRangeParams();
-                fileScanRangeParamsMap.put(scanNode.getId().asInt(), fileScanRangeParams);
+            List<PipelineDistributedPlan> distributedPlans) {
+        Map<Integer, FileQueryScanNode> fileScans = new TreeMap<>();
+        for (PipelineDistributedPlan plan : distributedPlans) {
+            for (ScanNode scan : plan.getFragmentJob().getScanNodes()) {
+                if (scan instanceof FileQueryScanNode) {
+                    fileScans.put(scan.getId().asInt(), (FileQueryScanNode) scan);
+                }
             }
         }
-
-        return fileScanRangeParamsMap;
+        Map<Integer, TFileScanRangeParams> result = Maps.newLinkedHashMap();
+        for (Entry<Integer, FileQueryScanNode> entry : fileScans.entrySet()) {
+            result.put(entry.getKey(), entry.getValue().getFileScanRangeParams());
+        }
+        return result;
     }
 
     private static TPipelineInstanceParams instanceToThrift(

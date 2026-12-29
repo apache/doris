@@ -15,9 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-import org.codehaus.groovy.runtime.IOGroovyMethods
 
-import org.apache.doris.regression.util.Http
 
 suite("test_mow_compaction_and_rowset_not_exist", "nonConcurrent") {
     if (!isCloudMode()) {
@@ -26,48 +24,8 @@ suite("test_mow_compaction_and_rowset_not_exist", "nonConcurrent") {
     def testTable = "test_mow_compaction_and_rowset_not_exist"
     def backendId_to_backendIP = [:]
     def backendId_to_backendHttpPort = [:]
-    def backendId_to_params = [string: [:]]
+    def originalParams = [:]
     getBackendIpHttpPort(backendId_to_backendIP, backendId_to_backendHttpPort)
-
-    def set_be_param = { paramName, paramValue ->
-        // for eache be node, set paramName=paramValue
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, paramValue))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def reset_be_param = { paramName ->
-        // for eache be node, reset paramName to default
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            def original_value = backendId_to_params.get(id).get(paramName)
-            def (code, out, err) = curl("POST", String.format("http://%s:%s/api/update_config?%s=%s", beIp, bePort, paramName, original_value))
-            assertTrue(out.contains("OK"))
-        }
-    }
-
-    def get_be_param = { paramName ->
-        // for eache be node, get param value by default
-        def paramValue = ""
-        for (String id in backendId_to_backendIP.keySet()) {
-            def beIp = backendId_to_backendIP.get(id)
-            def bePort = backendId_to_backendHttpPort.get(id)
-            // get the config value from be
-            def (code, out, err) = curl("GET", String.format("http://%s:%s/api/show_config?conf_item=%s", beIp, bePort, paramName))
-            assertTrue(code == 0)
-            assertTrue(out.contains(paramName))
-            // parsing
-            def resultList = parseJson(out)[0]
-            assertTrue(resultList.size() == 4)
-            // get original value
-            paramValue = resultList[2]
-            backendId_to_params.get(id, [:]).put(paramName, paramValue)
-        }
-    }
 
     def triggerCompactionByType = { tablet, compact_type ->
         String tablet_id = tablet.TabletId
@@ -103,23 +61,7 @@ suite("test_mow_compaction_and_rowset_not_exist", "nonConcurrent") {
         String trigger_backend_id = tablet.BackendId
         def be_host = backendId_to_backendIP[trigger_backend_id]
         def be_http_port = backendId_to_backendHttpPort[trigger_backend_id]
-        StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/show?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
+        def (code, out) = be_show_tablet_status(be_host, be_http_port, tablet_id.toString())
         logger.info("Get tablet status:  =" + code + ", out=" + out)
         assertEquals(code, 0)
         def tabletStatus = parseJson(out.trim())
@@ -134,23 +76,7 @@ suite("test_mow_compaction_and_rowset_not_exist", "nonConcurrent") {
         def running = true
         do {
             Thread.sleep(1000)
-            StringBuilder sb = new StringBuilder();
-        Boolean enableTls = (context.config.otherConfigs.get("enableTLS")?.toString()?.equalsIgnoreCase("true")) ?: false
-        def protocol = enableTls ? "https" : "http"
-        sb.append("curl -X GET ${protocol}://${be_host}:${be_http_port}")
-        sb.append("/api/compaction/run_status?tablet_id=")
-        sb.append(tablet_id)
-        if (enableTls) {
-            sb.append(" --cert ${context.config.otherConfigs.get("trustCert")}")
-            sb.append(" --key ${context.config.otherConfigs.get("trustCAKey")}")
-            sb.append(" --cacert ${context.config.otherConfigs.get("trustCACert")}")
-        }
-
-            String command = sb.toString()
-            logger.info(command)
-            def process = command.execute()
-            def code = process.waitFor()
-            def out = process.getText()
+            def (code, out) = be_get_compaction_status(be_host, be_http_port, tablet_id.toString())
             logger.info("Get compaction status: code=" + code + ", out=" + out)
             assertEquals(code, 0)
             def compactionStatus = parseJson(out.trim())
@@ -164,8 +90,7 @@ suite("test_mow_compaction_and_rowset_not_exist", "nonConcurrent") {
         String trigger_backend_id = tablet.BackendId
         def be_host = backendId_to_backendIP[trigger_backend_id]
         def be_http_port = backendId_to_backendHttpPort[trigger_backend_id]
-        boolean running = true
-        return Http.GET("http://${be_host}:${be_http_port}/api/delete_bitmap/count_local?verbose=true&tablet_id=${tablet_id}", true, false)
+        return be_get_delete_bitmap(be_host, be_http_port, tablet_id, "local", true)
     }
 
     def getMsDeleteBitmapStatus = { tablet ->
@@ -173,26 +98,12 @@ suite("test_mow_compaction_and_rowset_not_exist", "nonConcurrent") {
         String trigger_backend_id = tablet.BackendId
         def be_host = backendId_to_backendIP[trigger_backend_id]
         def be_http_port = backendId_to_backendHttpPort[trigger_backend_id]
-        boolean running = true
-        StringBuilder sb = new StringBuilder();
-        sb.append("curl -X GET http://${be_host}:${be_http_port}")
-        sb.append("/api/delete_bitmap/count_ms?verbose=true&tablet_id=")
-        sb.append(tablet_id)
-
-        String command = sb.toString()
-        logger.info(command)
-        def process = command.execute()
-        def code = process.waitFor()
-        def out = process.getText()
-        logger.info("Get ms delete bitmap count status:  =" + code + ", out=" + out)
-        assertEquals(code, 0)
-        def deleteBitmapStatus = parseJson(out.trim())
-        return deleteBitmapStatus
+        return be_get_delete_bitmap(be_host, be_http_port, tablet_id, "ms", true)
     }
 
     GetDebugPoint().clearDebugPointsForAllBEs()
-    get_be_param("compaction_promotion_version_count")
-    get_be_param("tablet_rowset_stale_sweep_time_sec")
+    originalParams["compaction_promotion_version_count"] = get_be_param("compaction_promotion_version_count")
+    originalParams["tablet_rowset_stale_sweep_time_sec"] = get_be_param("tablet_rowset_stale_sweep_time_sec")
     set_be_param("compaction_promotion_version_count", "5")
     set_be_param("tablet_rowset_stale_sweep_time_sec", "0")
 
@@ -310,8 +221,8 @@ suite("test_mow_compaction_and_rowset_not_exist", "nonConcurrent") {
         // check ms update_delete_bitmap log contains skip
         // check recycler checker abnormal_rowsets_num=0
     } finally {
-        reset_be_param("compaction_promotion_version_count")
-        reset_be_param("tablet_rowset_stale_sweep_time_sec")
+        set_original_be_param("compaction_promotion_version_count", originalParams["compaction_promotion_version_count"])
+        set_original_be_param("tablet_rowset_stale_sweep_time_sec", originalParams["tablet_rowset_stale_sweep_time_sec"])
         GetDebugPoint().clearDebugPointsForAllBEs()
     }
 }

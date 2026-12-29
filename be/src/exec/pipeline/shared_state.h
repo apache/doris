@@ -411,7 +411,8 @@ struct SpillSortSharedState : public BasicSharedState,
 
     SortSharedState* in_mem_shared_state = nullptr;
     bool enable_spill = false;
-    bool is_spilled = false;
+    // The scheduler can check the source while the sink is still spilling.
+    std::atomic<bool> is_spilled = false;
     int64_t limit = -1;
     int64_t offset = 0;
     std::atomic_bool is_closed = false;
@@ -511,8 +512,6 @@ struct HashJoinSharedState : public JoinSharedState {
     // Typed AsofIndexGroups stored in a variant (uint32_t for DateV2, uint64_t for
     // DateTimeV2/TimestampTZ, int64_t for TimestampNs)
     AsofIndexVariant asof_index_groups;
-    // build_row_index -> bucket_id for O(1) reverse lookup
-    std::vector<uint32_t> asof_build_row_to_bucket;
 };
 
 struct PartitionedHashJoinSharedState

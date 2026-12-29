@@ -284,9 +284,34 @@ class LanceConnectorSearchTest {
         Assertions.assertEquals(LanceScanPlanProvider.ADDITIONAL_TYPES_SEMANTICS,
                 provider().getScanNodePropertiesResult(session, lazy, scanned, Optional.empty())
                         .getProperties().get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
-        // A plain table's handle is the connector's to keep.
-        Assertions.assertSame(TABLE, metadata().applyTopnLazyMaterialization(session, TABLE,
-                Collections.singletonList("null_col")));
+    }
+
+    @Test
+    void plainTopnPreservesPinnedSnapshotAndDeferredColumnRequirements() {
+        LanceTableHandle pinned = TABLE.withVersion(Optional.of("dev"), 7);
+        String branchUri = URI + "/tree/dev";
+        LanceTableAccess access = new LanceTableAccess(URI, Collections.emptyMap(), false).onBranch("dev", branchUri);
+        LanceStatementScope.sharedMetadata(session, pinned, () -> new LanceTableMetadata(access, 7, SCHEMA,
+                Collections.singletonList(new LanceFragmentInfo(1, 8, 8)), Collections.emptyList()));
+
+        LanceTableHandle lazy = (LanceTableHandle) metadata().applyTopnLazyMaterialization(session, pinned,
+                Collections.singletonList("null_col"));
+        Assertions.assertTrue(pinned.getLazyColumns().isEmpty());
+        Assertions.assertNotEquals(pinned, lazy);
+        Assertions.assertEquals(Optional.of("dev"), lazy.getBranch());
+        Assertions.assertEquals(7, lazy.getVersion().getAsLong());
+        Assertions.assertEquals(Collections.singletonList("null_col"), lazy.getLazyColumns());
+        Assertions.assertEquals(lazy.getLazyColumns(), lazy.unpinned().getLazyColumns());
+
+        LanceScanPlanProvider provider = provider();
+        Map<String, String> props = provider.getScanNodePropertiesResult(session, lazy,
+                Collections.singletonList(new NamedColumnHandle("id")), Optional.empty()).getProperties();
+        Assertions.assertEquals(LanceScanPlanProvider.ADDITIONAL_TYPES_SEMANTICS,
+                props.get(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
+        TFileScanRangeParams params = new TFileScanRangeParams();
+        provider.populateScanLevelParams(params, props);
+        Assertions.assertEquals(branchUri, params.getLanceScanParams().getDatasetUri());
+        Assertions.assertEquals(7, params.getLanceScanParams().getVersion());
     }
 
     @Test
@@ -313,7 +338,8 @@ class LanceConnectorSearchTest {
     private void readInThisStatement(Schema schema, LanceIndexMetadata indexes) {
         LanceTableMetadata metadata = new LanceTableMetadata(new LanceTableAccess(URI,
                 Collections.singletonMap("aws_region", "us-east-1"), false), 3, schema,
-                Arrays.asList(new LanceFragmentInfo(1, 8, 8), new LanceFragmentInfo(2, 7, 7)));
+                Arrays.asList(new LanceFragmentInfo(1, 8, 8), new LanceFragmentInfo(2, 7, 7)),
+                Collections.emptyList());
         LanceStatementScope.sharedMetadata(session, TABLE, () -> metadata);
         if (indexes != null) {
             LanceStatementScope.sharedIndexMetadata(session, TABLE.withVersion(3), metadata, () -> indexes);

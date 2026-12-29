@@ -56,7 +56,7 @@ suite("test_ttl_expired_tablet") {
     def clearFileCache = { check_func ->
         httpTest {
             endpoint ""
-            uri url
+            opsUri url
             op "get"
             body ""
             check check_func

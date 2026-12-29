@@ -34,9 +34,14 @@ inline bool fits(const uint8_t* chars, size_t end, size_t length, size_t max_len
 }
 
 template <typename Offset>
-size_t max_build_key_length(const uint8_t* chars, const Offset* offsets, size_t rows) {
+size_t max_build_key_length(const uint8_t* chars, const Offset* offsets, size_t rows,
+                            const uint8_t* null_map = nullptr) {
     size_t max_length = 1;
     for (size_t i = 1; i < rows; ++i) {
+        // As in prepare(), NULL uses a separate bucket, so its bytes need not fit the key.
+        if (null_map && null_map[i]) {
+            continue;
+        }
         const size_t length = offsets[i + 1] - offsets[i];
         if (!fits(chars, offsets[i + 1], length, MAX_WIDTH)) {
             return 0;

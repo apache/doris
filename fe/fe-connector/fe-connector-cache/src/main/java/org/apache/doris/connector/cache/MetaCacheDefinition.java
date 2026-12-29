@@ -42,6 +42,8 @@ public final class MetaCacheDefinition<K, V> {
     private final BiConsumer<K, V> discardListener;
     private final Duration refreshAfterWrite;
     private final Executor refreshExecutor;
+    private final boolean autoRefresh;
+    private final boolean expireAtRefreshInterval;
     private final MetaCacheSizeEstimator<K, V> sizeEstimator;
     private final Predicate<V> retentionPredicate;
     private final ToLongFunction<V> accessTtlSeconds;
@@ -56,11 +58,19 @@ public final class MetaCacheDefinition<K, V> {
         discardListener = builder.discardListener;
         refreshAfterWrite = builder.refreshAfterWrite;
         refreshExecutor = builder.refreshExecutor;
+        autoRefresh = builder.autoRefresh;
+        expireAtRefreshInterval = builder.expireAtRefreshInterval;
         sizeEstimator = builder.sizeEstimator;
         retentionPredicate = builder.retentionPredicate;
         accessTtlSeconds = builder.accessTtlSeconds;
-        if (refreshAfterWrite != null && loader == null) {
+        if ((refreshAfterWrite != null || autoRefresh) && loader == null) {
             throw new IllegalArgumentException("refresh-after-write requires a default loader");
+        }
+        if (refreshAfterWrite != null && autoRefresh) {
+            throw new IllegalArgumentException("a fixed refresh-after-write excludes the automatic one");
+        }
+        if (expireAtRefreshInterval && (autoRefresh || refreshAfterWrite != null || accessTtlSeconds != null)) {
+            throw new IllegalArgumentException("expiring at the refresh interval excludes refresh and per-value TTLs");
         }
     }
 
@@ -107,6 +117,14 @@ public final class MetaCacheDefinition<K, V> {
         return refreshExecutor;
     }
 
+    boolean autoRefresh() {
+        return autoRefresh;
+    }
+
+    boolean expireAtRefreshInterval() {
+        return expireAtRefreshInterval;
+    }
+
     MetaCacheSizeEstimator<K, V> sizeEstimator() {
         return sizeEstimator;
     }
@@ -136,6 +154,8 @@ public final class MetaCacheDefinition<K, V> {
         private BiConsumer<K, V> discardListener;
         private Duration refreshAfterWrite;
         private Executor refreshExecutor;
+        private boolean autoRefresh;
+        private boolean expireAtRefreshInterval;
         private MetaCacheSizeEstimator<K, V> sizeEstimator;
         private Predicate<V> retentionPredicate = value -> true;
         private ToLongFunction<V> accessTtlSeconds;
@@ -147,6 +167,11 @@ public final class MetaCacheDefinition<K, V> {
             this.scopeResolver = scopeResolver;
         }
 
+        /**
+         * The catalog-level loader: {@link MetaCache#get(Object)} misses and every background refresh run it. A
+         * refresh never runs the loader a caller passed to {@link MetaCache#get(Object, Function)}, because that
+         * one may hold the caller's request state; so this loader needs nothing but the key.
+         */
         public Builder<K, V> loader(Function<K, V> loader) {
             this.loader = Objects.requireNonNull(loader, "loader can not be null");
             return this;
@@ -173,6 +198,29 @@ public final class MetaCacheDefinition<K, V> {
             }
             this.refreshAfterWrite = nonNullDuration;
             this.refreshExecutor = Objects.requireNonNull(executor, "refreshExecutor can not be null");
+            return this;
+        }
+
+        /**
+         * Refreshes with FE's interval and executor ({@link MetaCacheGovernance#configureAutoRefresh}): a value
+         * that is read again once it is older than the interval is reloaded in the background with the default
+         * {@link #loader}, and the read returns the current value meanwhile. A value whose TTL is "no
+         * expiration" ({@link CacheSpec#CACHE_NO_TTL}, or a negative {@link #accessTtlSeconds}) is never
+         * refreshed; it changes only when it is invalidated.
+         */
+        public Builder<K, V> autoRefresh() {
+            this.autoRefresh = true;
+            return this;
+        }
+
+        /**
+         * For a cache that only its readers can fill (streaming or bulk loads, no default {@link #loader}): a value
+         * expires once it is older than FE's refresh interval ({@link MetaCacheGovernance#configureAutoRefresh}),
+         * so the next reader loads it again through its own path. A TTL of "no expiration"
+         * ({@link CacheSpec#CACHE_NO_TTL}) sets no such limit.
+         */
+        public Builder<K, V> expireAtRefreshInterval() {
+            this.expireAtRefreshInterval = true;
             return this;
         }
 

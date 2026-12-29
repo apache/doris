@@ -50,6 +50,32 @@ done < <(grep -E '^[[:space:]]*image:' "${ROOT}/docker-compose/iceberg/iceberg.y
 grep -Eq 'postgres:14@sha256:[0-9a-f]{64}' "${ROOT}/run-thirdparties-docker.sh" \
     || fail "Darwin postgres:14 fallback in run-thirdparties-docker.sh is not pinned by digest"
 
+# Check each service's healthcheck independently. The fixed indentation is
+# shared by both templates, so the check needs no YAML package or Docker daemon.
+check_rest_healthchecks() {
+    local template=$1
+    shift
+    local service
+    for service in "$@"; do
+        awk -v service="$service" '
+            $0 == "  " service ":" { in_service = 1; next }
+            in_service && /^[^ ]|^  [^ #]/ { in_service = 0; in_healthcheck = 0 }
+            in_service && /^    healthcheck:$/ { in_healthcheck = 1; next }
+            in_service && /^    [^ #]/ { in_healthcheck = 0 }
+            in_healthcheck && /^      test: / { test = 1 }
+            in_healthcheck && /^      start_period: 60s$/ { grace_period = 1 }
+            in_healthcheck && /^      interval: 10s$/ { interval = 1 }
+            in_healthcheck && /^      timeout: [0-9]+s$/ { timeout = $2 + 0 }
+            in_healthcheck && /^      retries: [0-9]+$/ { retries = $2 + 0 }
+            END { exit !(test && grace_period && interval && timeout >= 15 && retries >= 15) }
+        ' "$template" || fail "$service has an incomplete or too strict healthcheck in $template"
+    done
+}
+
+check_rest_healthchecks "${ROOT}/docker-compose/iceberg-rest/docker-compose.yaml.tpl" \
+    iceberg-rest-{s3,oss,cos,obs,gcs,hdfs}
+check_rest_healthchecks "${ROOT}/docker-compose/iceberg/iceberg.yaml.tpl" rest rest-scan-planning
+
 # Build an isolated copy of the launcher and Iceberg fixture directory.
 fixture="${test_dir}/thirdparties"
 mkdir -p "${fixture}" "${test_dir}/bin" "${test_dir}/mirror"

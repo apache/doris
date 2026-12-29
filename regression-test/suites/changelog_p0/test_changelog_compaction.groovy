@@ -196,7 +196,7 @@ suite("test_changelog_compaction", "nonConcurrent") {
                 "SHOW TABLETS FROM test_changelog_compaction_mow_seq_historical").findAll { it.IsChangelog == "true" }
         assertEquals(1, seqChangelogTablets.size())
         def seqChangelogCompaction = {
-            def (code, out, err) = curl("GET", seqChangelogTablets[0].CompactionStatus)
+            def (code, out, err) = opsGet(seqChangelogTablets[0].CompactionStatus)
             assertEquals(0, code)
             return parseJson(out.trim())
         }

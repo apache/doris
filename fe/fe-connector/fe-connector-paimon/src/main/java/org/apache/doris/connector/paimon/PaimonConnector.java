@@ -54,6 +54,7 @@ import org.apache.logging.log4j.Logger;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.CatalogFactory;
+import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
 import org.apache.paimon.hive.HiveCatalog;
@@ -135,7 +136,7 @@ public class PaimonConnector implements Connector {
     private volatile boolean pluginAuthComputed;
 
     // FIX-4: per-catalog (long-lived) cache of each table's latest snapshot id, sized by
-    // meta.cache.paimon.table.ttl-second (<=0 disables -> always live, the no-cache catalog). getMetadata()
+    // meta.cache.paimon.table.ttl-second (0 disables -> always live, the no-cache catalog). getMetadata()
     // returns a fresh metadata per query, so this lives on the connector and is injected into the metadata so
     // beginQuerySnapshot pins a stable id across queries. Cleared wholesale on REFRESH CATALOG (connector rebuilt).
     private final PaimonLatestSnapshotCache latestSnapshotCache;
@@ -182,7 +183,8 @@ public class PaimonConnector implements Connector {
         this.schemaAtMemo = new PaimonSchemaAtMemo(metaCache, PaimonSchemaAtMemo.DEFAULT_MAX_SIZE);
         this.latestSnapshotCache =
                 new PaimonLatestSnapshotCache(
-                        metaCache, resolveTableCacheTtlSecond(properties), DEFAULT_TABLE_CACHE_CAPACITY);
+                        metaCache, resolveTableCacheTtlSecond(properties), DEFAULT_TABLE_CACHE_CAPACITY,
+                        this::loadLatestPin);
         // Reads its own meta.cache.paimon.partition_view.(enable|ttl-second|capacity) from the catalog
         // properties via the framework's CacheSpec (default ON / 24h / 1000).
         this.partitionViewCache = new ConnectorMetadataCache<>(
@@ -258,9 +260,10 @@ public class PaimonConnector implements Connector {
     }
 
     /**
-     * Parses {@code meta.cache.paimon.table.ttl-second} (legacy default 24h; {@code <= 0} disables caching ->
-     * the no-cache catalog reads live). An unparseable value falls back to the default rather than failing
-     * catalog creation (validation of the knob is best-effort; the legacy CacheSpec check was dropped at cutover).
+     * Parses {@code meta.cache.paimon.table.ttl-second} (legacy default 24h; {@code 0} disables caching -> the
+     * no-cache catalog reads live; {@code -1} keeps entries without expiry or background refresh). An unparseable
+     * value falls back to the default rather than failing catalog creation (validation of the knob is best-effort;
+     * the legacy CacheSpec check was dropped at cutover).
      */
     private static long resolveTableCacheTtlSecond(Map<String, String> properties) {
         String raw = properties.get(TABLE_CACHE_TTL_SECOND);
@@ -273,6 +276,23 @@ public class PaimonConnector implements Connector {
             LOG.warn("Invalid {}={}, falling back to default {}s",
                     TABLE_CACHE_TTL_SECOND, raw, DEFAULT_TABLE_CACHE_TTL_SECOND);
             return DEFAULT_TABLE_CACHE_TTL_SECOND;
+        }
+    }
+
+    /**
+     * The background refresh of {@link #latestSnapshotCache}: the same read as a query's miss
+     * ({@code PaimonConnectorMetadata#readLatestPin}), from the identifier alone, under the connector's
+     * authenticated, plugin-pinned context.
+     */
+    private PaimonLatestSnapshotCache.LatestPin loadLatestPin(Identifier identifier) {
+        try {
+            return context.executeAuthenticated(() -> {
+                PaimonCatalogOps ops = new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(
+                        ensureCatalog(), tableOptions);
+                return PaimonConnectorMetadata.readLatestPin(ops, ops.getTable(identifier));
+            });
+        } catch (Exception e) {
+            throw new RuntimeException("Failed to refresh the latest snapshot of Paimon table: " + identifier, e);
         }
     }
 

@@ -21,7 +21,7 @@ suite("test_row_ttl_compaction", "nonConcurrent") {
             return null
         }
         def metaUrl = sql_return_maparray("SHOW TABLETS FROM ${table}").get(0).MetaUrl
-        def (code, out, err) = curl("GET", metaUrl)
+        def (code, out, err) = opsGet(metaUrl)
         logger.info("tablet meta response: code=${code}, err=${err}")
         assertEquals(0, code)
         def tabletMeta = parseJson(out.trim())

@@ -30,8 +30,6 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.InfoSchemaDb;
 import org.apache.doris.catalog.TableIf;
-import org.apache.doris.cloud.datasource.CloudInternalCatalog;
-import org.apache.doris.cloud.proto.Cloud;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.AuthenticationException;
 import org.apache.doris.common.AuthorizationException;
@@ -75,6 +73,7 @@ import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import com.google.common.collect.Sets;
 import org.apache.commons.collections4.CollectionUtils;
+import org.apache.commons.collections4.MapUtils;
 import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -91,8 +90,8 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
+import java.util.function.UnaryOperator;
 import java.util.stream.Collectors;
-
 
 public class Auth implements Writable {
     private static final Logger LOG = LogManager.getLogger(Auth.class);
@@ -115,7 +114,7 @@ public class Auth implements Writable {
     private UserRoleManager userRoleManager = new UserRoleManager();
     private UserPropertyMgr propertyMgr = new UserPropertyMgr();
 
-    private LdapInfo ldapInfo = new LdapInfo();
+    private volatile LdapInfo ldapInfo = new LdapInfo();
 
     private LdapManager ldapManager = new LdapManager();
 
@@ -568,6 +567,11 @@ public class Auth implements Writable {
 
     // ==== Table ====
     protected boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted) {
+        return checkTblPriv(currentUser, ctl, db, tbl, wanted, null);
+    }
+
+    boolean checkTblPriv(UserIdentity currentUser, String ctl, String db, String tbl, PrivPredicate wanted,
+            UnaryOperator<String> tableNameKey) {
         if (wanted.getPrivs().containsNodePriv()) {
             if (LOG.isDebugEnabled()) {
                 LOG.debug("should check NODE priv in GLOBAL level. user: {}, db: {}, tbl: {}", currentUser, db, tbl);
@@ -579,7 +583,9 @@ public class Auth implements Writable {
             Set<Role> roles = getRolesByUserWithLdap(currentUser);
             PrivBitSet savedPrivs = PrivBitSet.of();
             for (Role role : roles) {
-                if (role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs)) {
+                boolean allowed = tableNameKey == null ? role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs)
+                        : role.checkTblPriv(ctl, db, tbl, wanted, savedPrivs, tableNameKey);
+                if (allowed) {
                     return true;
                 }
             }
@@ -817,8 +823,6 @@ public class Auth implements Writable {
     private void dropUserInternal(UserIdentity userIdent, boolean ignoreIfNonExists, boolean isReplay)
             throws DdlException {
         writeLock();
-        String mysqlUserName = userIdent.getUser();
-        String toDropMysqlUserId;
         try {
             // check if user exists
             if (!doesUserExist(userIdent)) {
@@ -830,9 +834,6 @@ public class Auth implements Writable {
                 throw new DdlException(String.format("User `%s`@`%s` does not exist.",
                         userIdent.getQualifiedUser(), userIdent.getHost()));
             }
-            // must get user id before drop user
-            toDropMysqlUserId = Env.getCurrentEnv().getAuth().getUserId(mysqlUserName);
-
             // drop default role
             roleManager.removeDefaultRole(userIdent);
             // drop user role
@@ -850,38 +851,6 @@ public class Auth implements Writable {
             LOG.info("finished to drop user: {}, is replay: {}", userIdent.getQualifiedUser(), isReplay);
         } finally {
             writeUnlock();
-        }
-
-        if (Config.isNotCloudMode()) {
-            LOG.info("run in non-cloud mode, does not need notify Ms");
-            return;
-        }
-
-        String reason = String.format("drop user notify to meta service, userName [%s], userId [%s]",
-                mysqlUserName, toDropMysqlUserId);
-        LOG.info(reason);
-        int retryTime = 0;
-        // if notify ms failed, at least wait 5 mins, default 1 day
-        int maxRetryTimes = Config.drop_user_notify_ms_max_times > 300 ? Config.drop_user_notify_ms_max_times : 300;
-        while (retryTime < maxRetryTimes) {
-            try {
-                ((CloudInternalCatalog) Env.getCurrentInternalCatalog()).dropStage(Cloud.StagePB.StageType.INTERNAL,
-                        mysqlUserName, toDropMysqlUserId, null, reason, true);
-                break;
-            } catch (DdlException e) {
-                LOG.warn("drop user failed, try again, user: [{}-{}], retryTimes: {}",
-                        mysqlUserName, toDropMysqlUserId, retryTime);
-            }
-            try {
-                Thread.sleep(1000);
-                ++retryTime;
-            } catch (InterruptedException e) {
-                LOG.info("InterruptedException: ", e);
-            }
-        }
-        if (retryTime >= Config.drop_user_notify_ms_max_times) {
-            LOG.warn("drop user failed, tried {} times, but still failed, plz check",
-                    Config.drop_user_notify_ms_max_times);
         }
     }
 
@@ -1144,8 +1113,9 @@ public class Auth implements Writable {
             if (role == null) {
                 role = roleManager.getUserDefaultRoleName(userIdent);
             }
-            // revoke privs from role
-            roleManager.revokePrivs(role, tblPattern, privs, colPrivileges, errOnNonExist);
+            // Historical mixed revokes could be logged without a matching table grant.
+            boolean allowMissingTableGrant = isReplay && MapUtils.isNotEmpty(colPrivileges) && !privs.isEmpty();
+            roleManager.revokePrivs(role, tblPattern, privs, colPrivileges, errOnNonExist, allowMissingTableGrant);
 
             if (!isReplay) {
                 PrivInfo info = new PrivInfo(userIdent, tblPattern, privs, null, role, colPrivileges);
@@ -1376,9 +1346,20 @@ public class Auth implements Writable {
         LOG.info("finished to discard old password for {}. is replay: {}", userIdent, isReplay);
     }
 
-    public void setLdapPassword(String ldapPassword) {
-        ldapInfo = new LdapInfo(ldapPassword);
-        Env.getCurrentEnv().getEditLog().logSetLdapPassword(ldapInfo);
+    public void setLdapPassword(String ldapPassword) throws DdlException {
+        LdapInfo newInfo;
+        try {
+            newInfo = new LdapInfo(ldapPassword);
+        } catch (IOException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        writeLock();
+        try {
+            Env.getCurrentEnv().getEditLog().logSetLdapPassword(newInfo);
+            ldapInfo = newInfo;
+        } finally {
+            writeUnlock();
+        }
         LOG.info("finished to set ldap password.");
     }
 

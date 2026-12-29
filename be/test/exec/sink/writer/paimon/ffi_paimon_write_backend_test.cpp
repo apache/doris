@@ -26,12 +26,15 @@
 
 #include "common/config.h"
 #include "common/metrics/doris_metrics.h"
+#include "core/column/column_array.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_string.h"
 #include "core/column/column_vector.h"
+#include "core/data_type/data_type_array.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
+#include "core/data_type/data_type_variant_v2.h"
 #include "exec/common/endian.h"
 #include "exec/sink/writer/paimon/jni_paimon_write_backend.h"
 #include "runtime/exec_env.h"
@@ -512,8 +515,180 @@ TEST_F(FfiPaimonWriteBackendTest, NullableInputUsesPinnedArrowSchema) {
     EXPECT_EQ(file_count(), 0);
 }
 
+TEST_F(FfiPaimonWriteBackendTest, UncompressedOrcReleasesPreparedFilesOnAbort) {
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"id","type":"INT"}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"orc","file.compression":"none"},
+        "timeMillis":0
+    })");
+    ASSERT_TRUE(open().ok());
+    auto block = input();
+    for (int i = 0; i < 3; ++i) {
+        auto status = write(block);
+        ASSERT_TRUE(status.ok()) << status;
+    }
+    std::vector<TPaimonCommitMessage> messages;
+    auto prepared = _writer->prepare_commit(messages);
+    ASSERT_TRUE(prepared.ok()) << prepared;
+    ASSERT_FALSE(messages.empty());
+    bool found_orc = false;
+    for (const auto& entry : std::filesystem::recursive_directory_iterator(_root)) {
+        if (entry.is_regular_file() && entry.path().extension() == ".orc") {
+            EXPECT_GT(entry.file_size(), 0);
+            found_orc = true;
+        }
+    }
+    EXPECT_TRUE(found_orc);
+    ASSERT_TRUE(_writer->abort().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
+TEST_F(FfiPaimonWriteBackendTest, ReportsNullInRequiredVariantColumn) {
+    _sink.__set_column_names({"payload"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"payload","type":"VARIANT NOT NULL"}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":0
+    })");
+    auto opened = open();
+    ASSERT_TRUE(opened.ok()) << opened;
+    auto type = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto data = type->create_column();
+    data->insert_default();
+    Block block({{std::move(data), type, "payload"}});
+    auto status = write(block);
+    ASSERT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("Paimon Rust write failed, SDK error code=4"),
+              std::string::npos)
+            << status;
+    EXPECT_NE(status.to_string().find("Cannot write null to non-null column(payload)"),
+              std::string::npos)
+            << status;
+    ASSERT_TRUE(_writer->abort().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, RejectsOversizedNullVectorBeforeArrowAllocation) {
+    config::paimon_rust_writer_memory_limit_bytes = 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, RejectsOversizedNullVectorBeforeArrowAllocation) {
+    _sink.__set_column_names({"embedding"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"embedding",
+        "type":{"type":"VECTOR","element":"FLOAT","length":300000}}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":0
+    })");
+    auto opened = open();
+    ASSERT_TRUE(opened.ok()) << opened;
+    auto type = make_nullable(std::make_shared<DataTypeArray>(std::make_shared<DataTypeFloat32>()));
+    auto data = type->create_column();
+    data->insert_default();
+    Block block({{std::move(data), type, "embedding"}});
+    auto status = write(block);
+    EXPECT_EQ(status.code(), ErrorCode::QUERY_MEMORY_EXCEEDED) << status;
+    EXPECT_NE(status.to_string().find("exceeds writer budget"), std::string::npos) << status;
+    // Live bytes also return to zero after conversion releases its temporary buffers.
+    EXPECT_EQ(counter("PeakArrowBufferBytes"), 0);
+    EXPECT_EQ(counter("ArrowBufferBytes"), 0);
+    ASSERT_TRUE(_writer->abort().ok());
+}
+
+TEST_F(FfiPaimonWriteBackendTest, FixedSizeVectorPreservesNullParentsAndRejectsWrongWidth) {
+    _sink.__set_column_names({"embedding"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"embedding",
+        "type":{"type":"VECTOR","element":"FLOAT","length":2}}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":0
+    })");
+    auto opened = open();
+    ASSERT_TRUE(opened.ok()) << opened;
+    auto element = make_nullable(std::make_shared<DataTypeFloat32>());
+    auto type = make_nullable(std::make_shared<DataTypeArray>(element));
+    auto data = type->create_column();
+    data->insert_default();
+    data->insert(Field::create_field<TYPE_ARRAY>(
+            Array {Field::create_field<TYPE_FLOAT>(1.5f), Field::create_field<TYPE_FLOAT>(-3.5f)}));
+    Block block({{std::move(data), type, "embedding"}});
+    auto written = write(block);
+    ASSERT_TRUE(written.ok()) << written;
+    auto invalid = type->create_column();
+    invalid->insert(Field::create_field<TYPE_ARRAY>(Array {Field::create_field<TYPE_FLOAT>(1.5f)}));
+    Block short_vector({{std::move(invalid), type, "embedding"}});
+    auto status = write(short_vector);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("dimension"), std::string::npos) << status;
+    ASSERT_TRUE(_writer->abort().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
+TEST_F(FfiPaimonWriteBackendTest, RejectsNullElementInFullWidthVector) {
+    _sink.__set_column_names({"embedding"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"embedding",
+        "type":{"type":"VECTOR","element":"FLOAT","length":2}}],
+        "highestFieldId":0,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet"},"timeMillis":0
+    })");
+    ASSERT_TRUE(open().ok());
+    auto type = std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>()));
+    auto data = type->create_column();
+    data->insert(Field::create_field<TYPE_ARRAY>(
+            Array {Field::create_field<TYPE_FLOAT>(1.5f), Field()}));
+    Block block({{std::move(data), type, "embedding"}});
+    auto status = write(block);
+    EXPECT_FALSE(status.ok());
+    EXPECT_NE(status.to_string().find("null element"), std::string::npos) << status;
+    ASSERT_TRUE(_writer->abort().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
+TEST_F(FfiPaimonWriteBackendTest, IndexedNestedOverwriteReleasesFilesAfterRejectedReport) {
+    _sink.__set_write_mode(TPaimonWriteMode::OVERWRITE);
+    _sink.__set_column_names({"id", "items"});
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,"fields":[{"id":0,"name":"id","type":"INT","defaultValue":"42"},
+        {"id":1,"name":"items","type":{"type":"ARRAY","element":"INT"}}],
+        "highestFieldId":1,"partitionKeys":[],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"parquet","file-index.bloom-filter.columns":"id",
+                   "row-tracking.enabled":"true","data-evolution.enabled":"true"},
+        "timeMillis":0
+    })");
+    ASSERT_TRUE(open().ok());
+    auto number = make_nullable(std::make_shared<DataTypeInt32>());
+    auto ids = number->create_column();
+    ids->insert_default();
+    ids->insert(Field::create_field<TYPE_INT>(7));
+    auto elements = number->create_column();
+    elements->insert(Field::create_field<TYPE_INT>(11));
+    elements->insert_default();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+    offsets->insert_value(2);
+    offsets->insert_value(2);
+    Block block({{std::move(ids), number, "id"},
+                 {ColumnArray::create(std::move(elements), std::move(offsets)),
+                  std::make_shared<DataTypeArray>(number), "items"}});
+    auto status = write(block);
+    ASSERT_TRUE(status.ok()) << status;
+    std::vector<TPaimonCommitMessage> messages;
+    auto prepared = _writer->prepare_commit(messages);
+    ASSERT_TRUE(prepared.ok()) << prepared;
+    ASSERT_FALSE(messages.empty());
+    EXPECT_GT(file_count(), 0);
+    _writer.reset();
+    ASSERT_TRUE(_backend.close().ok());
+    _state->finalize_external_file_report_cleanup(ExternalFileReportOutcome::REJECTED);
+    EXPECT_EQ(file_count(), 0);
+    EXPECT_EQ(counter("ArrowBufferBytes"), 0);
+}
+
 TEST_F(FfiPaimonWriteBackendTest, WideRowsUseIndividualBatches) {
     auto json = _sink.table_desc.schema_json;
+    // An unused log option must not lower a Parquet append writer's input limit.
+    json.insert(json.find("\"bucket\""), R"("changelog-file.format":"row",)");
     json.replace(json.find("\"INT\""), 5, "\"STRING\"");
     json.replace(json.find("\"1 b\""), 5, "\"128 mb\"");
     _sink.table_desc.__set_schema_json(json);
@@ -537,6 +712,192 @@ TEST_F(FfiPaimonWriteBackendTest, WideRowsUseIndividualBatches) {
     ASSERT_TRUE(_backend.close().ok());
     EXPECT_EQ(file_count(), 0);
     EXPECT_EQ(counter("ArrowBufferBytes"), 0);
+    EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
+}
+
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, EncoderScratchIsPartOfWriterCredit) {
+    config::paimon_rust_writer_memory_limit_bytes = 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, EncoderScratchIsPartOfWriterCredit) {
+    for (const auto& format : {"AVRO", "Row"}) {
+        auto sink = _sink;
+        auto& json = sink.table_desc.schema_json;
+        json.replace(json.find("\"INT\""), 5, "\"STRING\"");
+        json.replace(json.find("parquet"), 7, format);
+        RuntimeProfile profile {format};
+        FfiPaimonWriteBackend backend;
+        ASSERT_TRUE(backend.open(sink, _state.get(), &profile).ok());
+        std::unique_ptr<IPaimonWriter> writer;
+        ASSERT_TRUE(backend.create_writer(&writer).ok());
+        const auto before = _state->query_mem_tracker()->consumption();
+        auto values = ColumnString::create();
+        // Input alone fits. Two encoder copies already exceed the admitted writer credit.
+        std::string large(600 * 1024, 'x');
+        values->insert_data(large.data(), large.size());
+        Block block({{std::move(values), std::make_shared<DataTypeString>(), "id"}});
+        {
+            SCOPED_ATTACH_TASK(_state.get());
+            auto status = writer->write(_state.get(), block);
+            EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status;
+            EXPECT_NE(status.to_string().find("exceeds writer budget"), std::string::npos);
+        }
+        EXPECT_EQ(profile.get_child("RustPaimonWriteBackend")
+                          ->get_counter("PeakArrowBufferBytes")
+                          ->value(),
+                  0);
+        EXPECT_EQ(_state->query_mem_tracker()->consumption(), before);
+        ASSERT_TRUE(writer->abort().ok());
+        writer.reset();
+        ASSERT_TRUE(backend.close().ok());
+        EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
+        EXPECT_EQ(file_count(), 0);
+    }
+}
+
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, KeyedAvroFlushSharesSdkCredit) {
+    config::paimon_rust_writer_memory_limit_bytes = 64 * 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, KeyedAvroFlushSharesSdkCredit) {
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,
+        "fields":[{"id":0,"name":"id","type":"INT NOT NULL"},
+                  {"id":1,"name":"v","type":"STRING"}],
+        "highestFieldId":1,"partitionKeys":[],"primaryKeys":["id"],
+        "options":{"bucket":"2","file.format":"avro","avro.codec":"null","metadata.stats-mode":"none",
+                   "write-only":"true","changelog-producer":"input","write-buffer-size":"1048576 b"},
+        "timeMillis":0
+    })");
+    _sink.__set_column_names({"id", "v"});
+    ASSERT_TRUE(open().ok());
+    auto keys = ColumnInt32::create();
+    auto values = ColumnString::create();
+    std::string value(1280, 'v');
+    for (int i = 0; i < 4096; ++i) {
+        keys->insert_value(i);
+        values->insert_data(value.data(), value.size());
+    }
+    Block block({{std::move(keys), std::make_shared<DataTypeInt32>(), "id"},
+                 {std::move(values), std::make_shared<DataTypeString>(), "v"}});
+    ASSERT_TRUE(write(block).ok());
+    std::vector<TPaimonCommitMessage> messages;
+    ASSERT_TRUE(_writer->prepare_commit(messages).ok());
+    EXPECT_EQ(counter("InputRows"), 4096);
+    EXPECT_GT(messages.size(), 1);
+    EXPECT_GT(file_count(), 2);
+    _writer.reset();
+    ASSERT_TRUE(_backend.close().ok());
+    _state->finalize_external_file_report_cleanup(ExternalFileReportOutcome::REJECTED);
+    EXPECT_EQ(file_count(), 0);
+}
+
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, PostponedAvroRetainsPartitionCredit) {
+    config::paimon_rust_writer_memory_limit_bytes = 8 * 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, PostponedAvroRetainsPartitionCredit) {
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,
+        "fields":[{"id":0,"name":"id","type":"INT NOT NULL"},
+                  {"id":1,"name":"p","type":"INT NOT NULL"}],
+        "highestFieldId":1,"partitionKeys":["p"],"primaryKeys":["id","p"],
+        "options":{"bucket":"-2","file.format":"avro","metadata.stats-mode":"none",
+                   "write-only":"true","postpone.default-bucket-num":"2"},
+        "timeMillis":0
+    })");
+    _sink.__set_column_names({"id", "p"});
+    ASSERT_TRUE(open().ok());
+    auto keys = ColumnInt32::create();
+    auto partitions = ColumnInt32::create();
+    for (int i = 0; i < 32; ++i) {
+        keys->insert_value(i);
+        partitions->insert_value(i);
+    }
+    Block block({{std::move(keys), std::make_shared<DataTypeInt32>(), "id"},
+                 {std::move(partitions), std::make_shared<DataTypeInt32>(), "p"}});
+    // Each destination survives prepare and must still count towards the next batch.
+    auto status = write(block);
+    EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status.to_string();
+    EXPECT_GT(counter("PreparedCommitMessages"), 0);
+    ASSERT_TRUE(_writer->abort().ok());
+    _writer.reset();
+    ASSERT_TRUE(_backend.close().ok());
+    EXPECT_EQ(file_count(), 0);
+}
+
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, AvroStagingAcrossPartitions) {
+    config::paimon_rust_writer_memory_limit_bytes = 64 * 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, AvroStagingAcrossPartitions) {
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,
+        "fields":[{"id":0,"name":"s","type":"STRING"},
+                  {"id":1,"name":"p","type":"INT"}],
+        "highestFieldId":1,"partitionKeys":["p"],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"avro","avro.codec":"null","metadata.stats-mode":"none"},
+        "timeMillis":0
+    })");
+    _sink.__set_column_names({"s", "p"});
+    ASSERT_TRUE(open().ok());
+    // Each file can retain its own output chunk even after the input batch drains.
+    std::string value(4 * 1024 * 1024, 'x');
+    for (int i = 0; i < 12; ++i) {
+        auto values = ColumnString::create();
+        values->insert_data(value.data(), value.size());
+        auto partitions = ColumnInt32::create();
+        partitions->insert_value(i);
+        Block block({{std::move(values), std::make_shared<DataTypeString>(), "s"},
+                     {std::move(partitions), std::make_shared<DataTypeInt32>(), "p"}});
+        ASSERT_TRUE(write(block).ok());
+    }
+    // Files closed at an internal prepare still belong to the same uncommitted operation.
+    EXPECT_GT(file_count(), 0);
+    EXPECT_GT(counter("PreparedCommitMessages"), 0);
+    ASSERT_TRUE(_writer->abort().ok());
+    _writer.reset();
+    ASSERT_TRUE(_backend.close().ok());
+    EXPECT_EQ(file_count(), 0);
+    EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
+}
+
+DORIS_TEST_CONFIG(FfiPaimonWriteBackendTest, SkewedRowPartitionTailsStayWithinCredit) {
+    config::paimon_rust_writer_memory_limit_bytes = 8 * 1024 * 1024;
+}
+
+TEST_F(FfiPaimonWriteBackendTest, SkewedRowPartitionTailsStayWithinCredit) {
+    _sink.table_desc.__set_schema_json(R"({
+        "version":3,"id":0,
+        "fields":[{"id":0,"name":"s","type":"STRING"},
+                  {"id":1,"name":"p","type":"INT"}],
+        "highestFieldId":1,"partitionKeys":["p"],"primaryKeys":[],
+        "options":{"bucket":"-1","file.format":"row","metadata.stats-mode":"none"},
+        "timeMillis":0
+    })");
+    _sink.__set_column_names({"s", "p"});
+    ASSERT_TRUE(open().ok());
+    // Small rows fill a block. The last row keeps most of the bytes in each partition.
+    for (int i = 0; i <= 8; ++i) {
+        auto values = ColumnString::create();
+        auto partitions = ColumnInt32::create();
+        for (int row = 0; row < 128; ++row) {
+            std::string value(row == 127 ? 60 * 1024 : 507, 'x');
+            values->insert_data(value.data(), value.size());
+            partitions->insert_value(i);
+        }
+        Block block({{std::move(values), std::make_shared<DataTypeString>(), "s"},
+                     {std::move(partitions), std::make_shared<DataTypeInt32>(), "p"}});
+        ASSERT_TRUE(write(block).ok());
+    }
+    std::vector<TPaimonCommitMessage> messages;
+    ASSERT_TRUE(_writer->prepare_commit(messages).ok());
+    EXPECT_GT(messages.size(), 1);
+    EXPECT_GE(counter("PreparedCommitMessages"), 9);
+    ASSERT_TRUE(_writer->abort().ok());
+    _writer.reset();
+    ASSERT_TRUE(_backend.close().ok());
+    EXPECT_EQ(file_count(), 0);
     EXPECT_EQ(_state->query_mem_tracker()->consumption(), _initial_query_memory);
 }
 
@@ -707,7 +1068,7 @@ TEST_F(FfiPaimonWriteBackendTest, ResourceExhaustionReleasesBudgetAndAllowsRetry
     ASSERT_TRUE(open().ok());
     auto block = input();
     ASSERT_TRUE(write(block).ok());
-    // A second batch exceeds the native budget while the first file may still be closing.
+    // The values alone exceed 128 KiB in one Arrow batch, even after the first file closes.
     auto values = ColumnInt32::create();
     for (int row = 0; row < 40000; ++row) {
         values->insert_value(row);
@@ -715,6 +1076,7 @@ TEST_F(FfiPaimonWriteBackendTest, ResourceExhaustionReleasesBudgetAndAllowsRetry
     Block over_budget({{std::move(values), std::make_shared<DataTypeInt32>(), "id"}});
     auto status = write(over_budget);
     EXPECT_TRUE(status.is<ErrorCode::QUERY_MEMORY_EXCEEDED>()) << status;
+    EXPECT_EQ(counter("InputBatches"), 1);
     EXPECT_EQ(counter("FailedOperations"), 1);
     ASSERT_TRUE(_writer->abort().ok());
     _writer.reset();

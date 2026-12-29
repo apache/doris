@@ -42,10 +42,17 @@ hive_download_verified() (
     mkdir -p "$(dirname "$target")" || exit 1
     tmp=$(mktemp "$target.tmp.XXXXXXXX") || exit 1
     trap 'rm -f "$tmp"' EXIT
+    local source_type=url
+    if [[ ${1:-} == --local ]]; then
+        source_type=file
+        shift
+    fi
     for url; do
-        echo "Downloading Hive fixture ${target##*/}" >&2
-        if ! curl -fsSL --retry 2 --connect-timeout 10 --max-time 1800 -o "$tmp" "$url"; then
-            continue
+        if [[ $source_type == file ]]; then
+            cp -- "$url" "$tmp" || continue
+        else
+            echo "Downloading Hive fixture ${target##*/}" >&2
+            curl -fsSL --retry 2 --connect-timeout 10 --max-time 1800 -o "$tmp" "$url" || continue
         fi
         if [[ $(hive_sha256 "$tmp") == "$expected" ]]; then
             chmod 0444 "$tmp" && mv -f "$tmp" "$target"
@@ -60,7 +67,27 @@ hive_fixture_prefix() {
     if [[ -z ${HIVE_FIXTURE_URL_PREFIX:-} && ( -z ${s3BucketName:-} || -z ${s3Endpoint:-} ) ]]; then
         . "$(dirname "${BASH_SOURCE[0]}")/../../../custom_settings.env"
     fi
-    printf '%s\n' "${HIVE_FIXTURE_URL_PREFIX:-https://${s3BucketName}.${s3Endpoint}}"
+    if [[ -n ${HIVE_FIXTURE_URL_PREFIX:-} ]]; then
+        printf '%s\n' "$HIVE_FIXTURE_URL_PREFIX"
+    elif [[ -n ${s3BucketName:-} && -n ${s3Endpoint:-} ]]; then
+        printf 'https://%s.%s\n' "$s3BucketName" "$s3Endpoint"
+    fi
+}
+
+# CI may stage private objects under their bucket-relative keys. A cache hit
+# still works without coordinates. All sources use the manifest digest.
+hive_download_fixture() {
+    local target=$1 sha=$2 prefix=$3 object=$4
+    local staged="${HIVE_FIXTURE_ARTIFACT_DIR:-}/$object"
+    if [[ -n ${HIVE_FIXTURE_ARTIFACT_DIR:-} && -f $staged ]]; then
+        hive_download_verified "$target" "$sha" --local "$staged"
+    elif [[ -n $prefix ]]; then
+        hive_download_verified "$target" "$sha" "${prefix%/}/$object"
+    else
+        hive_download_verified "$target" "$sha" && return 0
+        echo "Set s3BucketName and s3Endpoint or stage $object in HIVE_FIXTURE_ARTIFACT_DIR" >&2
+        return 1
+    fi
 }
 
 # Manifests use OSS object paths relative to the bucket, independent of region.

@@ -94,8 +94,8 @@ public class IcebergRestScanPlanningTest {
         for (boolean serverOverride : new boolean[] {false, true}) {
             for (boolean populated : new boolean[] {false, true}) {
                 try (RestFixture fixture = new RestFixture(serverOverride, populated, true)) {
-                    for (CacheSpec spec : List.of(CacheSpec.ofConnectorTtl(0, 10),
-                            CacheSpec.ofConnectorTtl(100, 10), CacheSpec.ofWeight(true, 100, 1000, 1000000))) {
+                    for (CacheSpec spec : List.of(CacheSpec.of(true, 0, 10),
+                            CacheSpec.of(true, 100, 10), CacheSpec.ofWeight(true, 100, 1000, 1000000))) {
                         AtomicInteger tableCleanups = new AtomicInteger();
                         AtomicInteger catalogCleanups = new AtomicInteger();
                         IcebergCatalogResourceTracker tracker = new IcebergCatalogResourceTracker();

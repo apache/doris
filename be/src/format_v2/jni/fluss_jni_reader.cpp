@@ -109,8 +109,10 @@ Status FlussJniReader::finalize_jni_block(Block* jni_block, Block* output_block,
             continue;
         }
         output_block->get_by_position(i).type = table_column.type;
-        output_block->replace_by_position(
-                i, table_column.type->create_column_const(original_rows, *partition_value));
+        // A local shuffle (e.g. GROUP BY dt) gathers rows by index into a regular column.
+        // Its source must have the same physical type, even when dt is constant in this range.
+        auto value = table_column.type->create_column_const(original_rows, *partition_value);
+        output_block->replace_by_position(i, value->convert_to_full_column_if_const());
     }
     DORIS_CHECK(output_block->rows() == original_rows);
     if (!_conjuncts.empty()) {

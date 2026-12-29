@@ -101,6 +101,7 @@ suite("test_streaming_mysql_job_errormsg", "p0,external,mysql,external_docker,ex
         def jobFailMsg = sql """select errorMsg  from jobs("type"="insert") where Name = '${jobName}' and ExecuteType='STREAMING'"""
         log.info("jobFailMsg: " + jobFailMsg)
         // stream load error: [DATA_QUALITY_ERROR]too many filtered rows
+        assert jobFailMsg.get(0).get(0).contains("Target table ${currentDb}.${table1}")
         assert jobFailMsg.get(0).get(0).contains("stream load error")
         // FirstErrorMsg (first rejected row detail) must be surfaced to the user, not just an URL
         assert jobFailMsg.get(0).get(0).contains("first_error_msg")

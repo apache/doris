@@ -102,7 +102,7 @@ suite("regression_test_variant_var_index", "p0, nonConcurrent"){
         String backend_id = tablets[0].BackendId
         String ip = backendId_to_backendIP.get(backend_id)
         String port = backendId_to_backendHttpPort.get(backend_id)
-        def (code, out, err) = http_client("GET", String.format("http://%s:%s/api/show_nested_index_file?tablet_id=%s", ip, port, tablet_id))
+        def (code, out, err) = be_show_nested_index_file(ip, port, tablet_id)
         logger.info("Run show_nested_index_file_on_tablet: code=" + code + ", out=" + out + ", err=" + err)
         if (parseJson(out.trim()).status == "E-6003") {
             return 0

@@ -52,6 +52,7 @@ import org.apache.doris.connector.spi.ConnectorProvider;
 import org.apache.doris.connector.spi.ConnectorSecuritySurface;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorTestResult;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPath;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
@@ -992,6 +993,28 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     }
 
     /**
+     * Writes Doris SQL into an external view for {@code ALTER VIEW ... ADD/MODIFY DIALECT} through the SPI's
+     * {@code ConnectorViewOps.alterViewDialect}, which commits it only if the view is still at the version the caller
+     * validated the SQL against. On success the view is refreshed here and, through the edit log, on the other FEs,
+     * as after the other external DDL ({@link #afterExternalDdl}). A failure changes nothing here: a commit that
+     * the connector rejected or cannot account for is reported to the caller, who reads the view again before
+     * retrying.
+     */
+    public void alterViewDialect(ExternalTable view, ConnectorViewDialectChange change) throws DdlException {
+        ConnectorSession session = buildConnectorSession();
+        ConnectorMetadata metadata = PluginDrivenMetadata.get(session, connector);
+        long updateTime = System.currentTimeMillis();
+        try {
+            metadata.alterViewDialect(session, view.getRemoteDbName(), view.getRemoteName(), change);
+        } catch (DorisConnectorException e) {
+            throw new DdlException(e.getMessage(), e);
+        }
+        afterExternalDdl(view, updateTime);
+        LOG.info("finished to {} dialect {} of view {}.{}.{} on version {}", change.operation(), change.dialect(),
+                getName(), view.getDbName(), view.getName(), change.base().versionId());
+    }
+
+    /**
      * Routes {@code ALTER TABLE ... RENAME} through the SPI's {@code ConnectorTableOps.renameTable} instead of
      * the base {@link ExternalCatalog#renameTable} (which throws on {@code metadataOps == null}).
      *
@@ -1728,8 +1751,10 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     private boolean supportsUserSession() {
         // Deliberately the raw field, NOT hasConnectorCapability(): this runs while building a session and on
         // the cache-bypass path, where forcing initialization would be an init-order inversion.
-        return connector != null
-                && connector.getCapabilities().contains(ConnectorCapability.SUPPORTS_USER_SESSION);
+        // Snapshot the volatile field into a local so a concurrent catalog reset cannot cause an NPE.
+        Connector currentConnector = connector;
+        return currentConnector != null
+                && currentConnector.getCapabilities().contains(ConnectorCapability.SUPPORTS_USER_SESSION);
     }
 
     /**
@@ -1752,6 +1777,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     @Override
     protected boolean shouldBypassDbNameCache(SessionContext ctx) {
         return supportsUserSession() && ctx != null && ctx.hasDelegatedCredential();
+    }
+
+    @Override
+    public boolean usesLiveCaseInsensitiveLookup() {
+        return supportsUserSession();
     }
 
     /**

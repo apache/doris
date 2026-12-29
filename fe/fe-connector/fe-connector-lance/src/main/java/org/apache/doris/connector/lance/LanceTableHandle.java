@@ -19,6 +19,9 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
@@ -40,21 +43,34 @@ final class LanceTableHandle implements ConnectorTableHandle {
     /** The branch the pinned version belongs to; null for the main chain. */
     private final String branch;
     private final long version;
+    private final List<String> lazyColumns;
 
     LanceTableHandle(String dbName, String tableName) {
-        this(dbName, tableName, null, LATEST);
+        this(dbName, tableName, null, LATEST, Collections.emptyList());
     }
 
-    private LanceTableHandle(String dbName, String tableName, String branch, long version) {
+    private LanceTableHandle(String dbName, String tableName, String branch, long version,
+            List<String> lazyColumns) {
         this.dbName = Objects.requireNonNull(dbName, "dbName");
         this.tableName = Objects.requireNonNull(tableName, "tableName");
         this.branch = branch;
         this.version = version;
+        this.lazyColumns = lazyColumns;
+    }
+
+    LanceTableHandle withLazyColumns(List<String> columns) {
+        return new LanceTableHandle(dbName, tableName, branch, version,
+                Collections.unmodifiableList(new ArrayList<>(columns)));
+    }
+
+    List<String> getLazyColumns() {
+        return lazyColumns;
     }
 
     /** The same table and chain pinned to {@code pinnedVersion}; this handle itself when it is already pinned there. */
     LanceTableHandle withVersion(long pinnedVersion) {
-        return pinnedVersion == version ? this : new LanceTableHandle(dbName, tableName, branch, pinnedVersion);
+        return pinnedVersion == version ? this
+                : new LanceTableHandle(dbName, tableName, branch, pinnedVersion, lazyColumns);
     }
 
     /**
@@ -63,7 +79,7 @@ final class LanceTableHandle implements ConnectorTableHandle {
      */
     LanceTableHandle withVersion(Optional<String> pinnedBranch, long pinnedVersion) {
         return Objects.equals(pinnedBranch.orElse(null), branch) ? withVersion(pinnedVersion)
-                : new LanceTableHandle(dbName, tableName, pinnedBranch.orElse(null), pinnedVersion);
+                : new LanceTableHandle(dbName, tableName, pinnedBranch.orElse(null), pinnedVersion, lazyColumns);
     }
 
     /** The same table without a pin, reading the newest version of the main chain. */
@@ -100,12 +116,12 @@ final class LanceTableHandle implements ConnectorTableHandle {
         }
         LanceTableHandle that = (LanceTableHandle) o;
         return version == that.version && dbName.equals(that.dbName) && tableName.equals(that.tableName)
-                && Objects.equals(branch, that.branch);
+                && Objects.equals(branch, that.branch) && lazyColumns.equals(that.lazyColumns);
     }
 
     @Override
     public int hashCode() {
-        return Objects.hash(dbName, tableName, branch, version);
+        return Objects.hash(dbName, tableName, branch, version, lazyColumns);
     }
 
     @Override

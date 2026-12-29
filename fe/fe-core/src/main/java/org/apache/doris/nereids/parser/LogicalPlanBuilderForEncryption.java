@@ -35,6 +35,7 @@ import org.antlr.v4.runtime.ParserRuleContext;
 import org.apache.commons.collections4.MapUtils;
 
 import java.util.HashMap;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -54,6 +55,22 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
         super(selectHintMap);
         this.indexInSqlToString = Objects.requireNonNull(indexInSqlToString, "indexInSqlToString is null");
         this.preserveFormatting = preserveFormatting;
+    }
+
+    @Override
+    public LogicalPlan visitCreateView(DorisParser.CreateViewContext ctx) {
+        // The execution builder stores the query as text for deferred analysis.
+        visitQuery(ctx.query());
+        return super.visitCreateView(ctx);
+    }
+
+    @Override
+    public LogicalPlan visitAlterView(DorisParser.AlterViewContext ctx) {
+        // ALTER VIEW ... MODIFY COMMENT has no query body.
+        if (ctx.query() != null) {
+            visitQuery(ctx.query());
+        }
+        return super.visitAlterView(ctx);
     }
 
     @Override
@@ -320,7 +337,10 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
 
     private void encryptProperty(Map<String, String> properties, int start, int stop) {
         if (!preserveFormatting && MapUtils.isNotEmpty(properties)) {
-            DatasourcePrintableMap<String, String> printableMap = new DatasourcePrintableMap<>(properties, "=",
+            Map<String, String> masked = new LinkedHashMap<>(properties);
+            masked.replaceAll((key, value) -> AuditSqlRedactor.isAdditionalCredentialProperty(key)
+                    ? DatasourcePrintableMap.PASSWORD_MASK : value);
+            DatasourcePrintableMap<String, String> printableMap = new DatasourcePrintableMap<>(masked, "=",
                     true, false, true);
             indexInSqlToString.put(Pair.of(start, stop), printableMap.toString());
         }

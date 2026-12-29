@@ -20,6 +20,7 @@ import com.amazonaws.auth.BasicAWSCredentials
 import com.amazonaws.client.builder.AwsClientBuilder.EndpointConfiguration
 import com.amazonaws.services.s3.AmazonS3ClientBuilder
 import com.amazonaws.services.s3.model.ListObjectsV2Request
+import org.apache.doris.regression.action.ProfileAction
 import org.apache.doris.regression.util.DebugPoint
 import org.apache.doris.regression.util.NodeType
 import org.apache.doris.regression.util.Http
@@ -81,7 +82,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
         }
     }
     def hasPaimonTask = { backend ->
-        Http.GET("http://${hosts[backend]}:${ports[backend]}/api/running_pipeline_tasks", false, false)
+        Http.opsGet("http://${hosts[backend]}:${ports[backend]}/api/running_pipeline_tasks", false, false)
                 .toString().toLowerCase().contains("paimon")
     }
     def master = sql_return_maparray("SHOW FRONTENDS").find { it.IsMaster.toString().equalsIgnoreCase("true") }
@@ -94,6 +95,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
         }
         return events
     }
+    def originalProfile = sql "SELECT @@enable_profile"
     def originalRust = sql "SELECT @@enable_paimon_rust_writer"
     def originalScanner = sql "SELECT @@force_jni_scanner"
     def originalParallelism = sql "SELECT @@parallel_pipeline_task_num"
@@ -102,6 +104,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
     def healthy = backends[0]
     def failing = backends[1]
     try {
+        sql "SET enable_profile=true"
         sql "SWITCH internal"
         sql "CREATE DATABASE IF NOT EXISTS regression_test"
         sql "USE regression_test"
@@ -129,6 +132,16 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
                 CREATE TABLE paimon.test_paimon_rust_distributed_db.${table} (id BIGINT, payload STRING)
                 USING paimon TBLPROPERTIES (${tableOptions}, 'file.format'='parquet',
                     'target-file-size'='1 b');
+            """
+        }
+        def logFormats = [avro: "row", row: "avro"]
+        logFormats.each { data, log ->
+            spark_paimon_multi """
+                DROP TABLE IF EXISTS paimon.test_paimon_rust_distributed_db.retry_${data};
+                CREATE TABLE paimon.test_paimon_rust_distributed_db.retry_${data} (id BIGINT, payload STRING)
+                USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                    'file.format'='${data}', 'metadata.stats-mode'='none',
+                    'changelog-producer'='input', 'changelog-file.format'='${log}');
             """
         }
         sql "DROP CATALOG IF EXISTS test_paimon_rust_distributed_catalog"
@@ -239,6 +252,75 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
         assertEquals(2L, afterEvents.aborted - beforeEvents.aborted)
         assertEquals(1L, afterEvents.outcome_unknown - beforeEvents.outcome_unknown)
         assertEquals(2L, afterEvents.commit_retry - beforeEvents.commit_retry)
+
+        // Check data and input log files together. A retry can produce a correct deduplicated
+        // snapshot while still publishing duplicate log events or leaking prepared files.
+        setBeConfigTemporary([paimon_rust_writer_memory_limit_bytes: 67108864]) {
+            logFormats.each { data, log ->
+                def name = "retry_${data}"
+                def snapshotIds = { sql("SELECT snapshot_id FROM ${name}\$snapshots ORDER BY snapshot_id") }
+                sql "INSERT INTO ${name} SELECT -1,'seed'"
+                def initial = snapshotIds()
+                def files = keys(name, "bucket-0")
+                assertTrue(files.any { it.contains("/data-") && it.endsWith(".${data}") })
+                assertTrue(files.any { it.contains("/changelog-") && it.endsWith(".${log}") })
+                // One source and one bucket make each extra message a separate prepare.
+                def batch = { int start ->
+                    """INSERT INTO ${name} SELECT number + ${start}, repeat('x',1024)
+                        FROM numbers('number'='4096')"""
+                }
+                try {
+                    GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.before", [timeout:120])
+                    test {
+                        sql batch(0)
+                        exception "Injected Paimon failure before commit"
+                    }
+                } finally {
+                    GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.before")
+                }
+                awaitCondition("aborted ${data} commit removes both sets of files") {
+                    keys(name, "bucket-0") == files
+                }
+                assertEquals(initial, snapshotIds())
+                assertEquals([[-1L,"seed"]], sql("SELECT * FROM ${name}"))
+                try {
+                    GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.after", [timeout:120])
+                    sql batch(0)
+                    String queryId = sql("SELECT last_query_id()")[0][0].toString()
+                    def profile = new ProfileAction(context).getProfile(queryId, ["PaimonWriteBackend: Rust FFI", "RustWriteTime",
+                            "PaimonTransactionState: COMMITTED", "Profile Completion State: COMPLETE"])
+                    assertTrue((profile =~ /PreparedCommitMessages:\s*([0-9]+)/).findAll().any {
+                        (it[1] as long) > 1
+                    }, "Mixed writer did not prepare the same bucket twice")
+                } finally {
+                    GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.after")
+                }
+                def published = snapshotIds()
+                assertEquals(initial.size() + 1, published.size())
+                assertEquals([[4097L,4097L]], sql("SELECT count(*),count(distinct id) FROM ${name}"))
+                assertEquals([[4096L,4096L,0L,4095L,4096L]], sql("""SELECT count(*),count(distinct id),min(id),max(id),
+                               sum(if(rowkind='+I' AND payload=repeat('x',1024),1,0))
+                        FROM ${name}\$audit_log @incr('startSnapshotId'=${initial.last()[0]},
+                            'endSnapshotId'=${published.last()[0]}, 'incrementalBetweenScanMode'='changelog')"""))
+
+                files = keys(name, "bucket-0")
+                try {
+                    GetDebugPoint().enableDebugPointForAllFEs("PaimonTransaction.commit.unknown", [timeout:120])
+                    test {
+                        sql batch(4096)
+                        exception "Injected Paimon commit failure with unknown outcome"
+                    }
+                } finally {
+                    GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.unknown")
+                }
+                // Until publication is resolved, both data and log files must remain available.
+                def pending = keys(name, "bucket-0") - files
+                assertTrue(pending.any { it.contains("/data-") && it.endsWith(".${data}") })
+                assertTrue(pending.any { it.contains("/changelog-") && it.endsWith(".${log}") })
+                assertEquals(published, snapshotIds())
+                assertEquals([[0L]], sql("SELECT count(*) FROM ${name} WHERE id >= 4096"))
+            }
+        }
     } finally {
         GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.before")
         GetDebugPoint().disableDebugPointForAllFEs("PaimonTransaction.commit.after")
@@ -246,6 +328,7 @@ suite("test_paimon_rust_write_distributed_failures", "p0,external,paimon,nonConc
         bePoint(healthy, blockPoint, false)
         bePoint(failing, blockPoint, false)
         bePoint(failing, failPoint, false)
+        sql "SET enable_profile=${originalProfile[0][0]}"
         sql "SET enable_paimon_rust_writer=${originalRust[0][0]}"
         sql "SET force_jni_scanner=${originalScanner[0][0]}"
         sql "SET parallel_pipeline_task_num=${originalParallelism[0][0]}"

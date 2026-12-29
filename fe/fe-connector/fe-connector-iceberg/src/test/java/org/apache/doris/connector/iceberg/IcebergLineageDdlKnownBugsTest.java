@@ -18,43 +18,82 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.iceberg.IcebergCatalogOps.CatalogBackedIcebergCatalogOps;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
+import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
-import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
+import java.util.Map;
 
 public class IcebergLineageDdlKnownBugsTest {
     private static final TableIdentifier IDENTIFIER = TableIdentifier.of("db", "events");
     private static final IcebergTableHandle HANDLE = new IcebergTableHandle("db", "events");
 
-    @Test
-    @Disabled("Known issue: a V2-to-V3 upgrade permits a user column to collide with row lineage.")
-    public void upgradeDoesNotExposeDuplicateRowIdColumns() {
-        assertUpgradePreservesUniqueMetadataNames("_row_id");
-    }
-
-    @Test
-    @Disabled("Known issue: a V2-to-V3 upgrade permits a user column to collide with row lineage.")
-    public void upgradeDoesNotExposeDuplicateSequenceColumns() {
-        assertUpgradePreservesUniqueMetadataNames("_last_updated_sequence_number");
-    }
-
-    private void assertUpgradePreservesUniqueMetadataNames(String reservedName) {
+    @ParameterizedTest
+    @ValueSource(strings = {"_row_id", "_ROW_ID", "_last_updated_sequence_number", "_Last_Updated_Sequence_Number"})
+    public void upgradeRejectsConflictsAtomically(String name) {
         InMemoryCatalog catalog = catalog();
-        catalog.createTable(IDENTIFIER, new Schema(
-                Types.NestedField.optional(1, reservedName, Types.LongType.get())),
-                PartitionSpec.unpartitioned(), Collections.singletonMap("format-version", "2"));
+        createV2(catalog, name);
         IcebergConnectorMetadata metadata = metadata(catalog);
-        metadata.setTableProperties(null, HANDLE, Collections.singletonMap("format-version", "3"));
-        assertUniqueColumnName(metadata, reservedName);
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                () -> metadata.setTableProperties(null, HANDLE, Map.of("format-version", "3", "marker", "changed")));
+        Assertions.assertTrue(error.getMessage().contains("reserved row lineage column: " + name));
+        Table unchanged = catalog.loadTable(IDENTIFIER);
+        Assertions.assertEquals(2, IcebergWriterHelper.getFormatVersion(unchanged));
+        Assertions.assertFalse(unchanged.properties().containsKey("marker"));
+        assertUniqueColumnName(metadata, name);
+        Assertions.assertTrue(metadata.getTableSchema(null, HANDLE).getColumns().get(0).isVisible());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"_Row_Id", "_last_updated_sequence_number"})
+    public void externalUpgradeRejectsAmbiguousSchemaAndHandles(String name) {
+        InMemoryCatalog catalog = catalog();
+        Table table = createV2(catalog, name);
+        table.updateProperties().set("format-version", "3").commit();
+        IcebergConnectorMetadata metadata = metadata(catalog);
+        Assertions.assertThrows(DorisConnectorException.class, () -> metadata.getTableSchema(null, HANDLE));
+        Assertions.assertThrows(DorisConnectorException.class, () -> metadata.getColumnHandles(null, HANDLE));
+    }
+
+    @Test
+    public void renameBeforeUpgradeLeavesOnlyTheHistoricalSchemaAmbiguous() {
+        InMemoryCatalog catalog = catalog();
+        Table table = createV2(catalog, "_row_id");
+        table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath("first.parquet")
+                .withFileSizeInBytes(10).withRecordCount(1).build()).commit();
+        table.manageSnapshots().createTag("before", table.currentSnapshot().snapshotId()).commit();
+        table.updateSchema().renameColumn("_row_id", "business_id").commit();
+        IcebergConnectorMetadata metadata = metadata(catalog);
+        metadata.setTableProperties(null, HANDLE, Map.of("format-version", "3"));
+        assertUniqueColumnName(metadata, "_row_id");
+        assertUniqueColumnName(metadata, "_last_updated_sequence_number");
+        Assertions.assertTrue(metadata.getColumnHandles(null, HANDLE).containsKey("business_id"));
+        ConnectorMvccSnapshot tag = metadata.resolveTimeTravel(null, HANDLE,
+                ConnectorTimeTravelSpec.tag("before")).orElseThrow();
+        Assertions.assertThrows(DorisConnectorException.class, () -> metadata.getTableSchema(null, HANDLE, tag));
+        Assertions.assertThrows(DorisConnectorException.class, () -> metadata.getColumnHandles(null, HANDLE, tag));
+    }
+
+    private static Table createV2(InMemoryCatalog catalog, String name) {
+        return catalog.createTable(IDENTIFIER, new Schema(
+                Types.NestedField.optional(1, name, Types.LongType.get()),
+                Types.NestedField.optional(2, "details", Types.StructType.of(
+                        Types.NestedField.optional(3, "_row_id", Types.LongType.get())))),
+                PartitionSpec.unpartitioned(), Collections.singletonMap("format-version", "2"));
     }
 
     private static void assertUniqueColumnName(IcebergConnectorMetadata metadata, String reservedName) {

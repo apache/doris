@@ -17,6 +17,9 @@
 
 #include "storage/index/inverted/snii/snii_bkd_index_reader.h"
 
+#include <fmt/format.h>
+
+#include "common/cast_set.h"
 #include "common/check.h"
 #include "runtime/runtime_state.h"
 #include "storage/index/bkd_field_encoding.h"
@@ -77,7 +80,8 @@ Status SniiBkdIndexReader::_get_searcher(const IndexQueryContextPtr& context,
     context->stats->inverted_index_searcher_cache_miss++;
     RETURN_IF_ERROR(
             _index_file_reader->init(config::inverted_index_read_buffer_size, context->io_ctx));
-    auto opened = DORIS_TRY(_index_file_reader->open_snii_bkd_index(&_index_meta, context->io_ctx));
+    auto opened = DORIS_TRY(_index_file_reader->open_snii_bkd_index(
+            &_index_meta, context->io_ctx, cast_set<uint32_t>(_rows_of_segment)));
 
     if (!enable_searcher_cache) {
         *searcher = opened.get();
@@ -107,6 +111,11 @@ Status SniiBkdIndexReader::_encode_query_value(const ::doris::snii::bkd::BkdSear
                 "unsupported bkd index type {}", static_cast<int>(type));
     }
     return encode_bkd_field_ascending(type, query_value, get_key_coder(type), out);
+}
+
+Status SniiBkdIndexReader::_name_index_file(Status status) const {
+    return status.prepend(fmt::format("SNII BKD index {} in {}: ", _index_meta.index_id(),
+                                      _index_file_reader->get_index_file_path(&_index_meta)));
 }
 
 Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
@@ -140,8 +149,11 @@ Status SniiBkdIndexReader::query(const IndexQueryContextPtr& context,
         return Status::OK();
     }
 
-    RETURN_IF_ERROR(searcher->reader->range(bounds.lower, bounds.lower_inclusive, bounds.upper,
-                                            bounds.upper_inclusive, bit_map.get()));
+    if (Status status = searcher->reader->range(bounds.lower, bounds.lower_inclusive, bounds.upper,
+                                                bounds.upper_inclusive, bit_map.get());
+        !status.ok()) {
+        return _name_index_file(std::move(status));
+    }
     bit_map->runOptimize();
     // insert_query_cache, not cache->insert: it is the one that honours
     // enable_inverted_index_query_cache, so a query that opted out of the cache
@@ -201,11 +213,16 @@ Status SniiBkdIndexReader::read_null_bitmap(const IndexQueryContextPtr& context,
         // different axes, so a surviving searcher paired with a reloaded segment
         // is ordinary under memory pressure, and it produced
         // INVERTED_INDEX_FILE_NOT_FOUND for a file that is open right there.
-        RETURN_IF_ERROR(searcher->reader->reader()->read_at(searcher->null_bitmap_offset,
-                                                            searcher->null_bitmap_length, &bytes));
+        Status status = searcher->reader->reader()->read_at(searcher->null_bitmap_offset,
+                                                            searcher->null_bitmap_length, &bytes);
         ::doris::snii::format::NullBitmapReader reader;
-        RETURN_IF_ERROR(::doris::snii::format::NullBitmapReader::open(::doris::snii::Slice(bytes),
-                                                                      &reader));
+        if (status.ok()) {
+            status = ::doris::snii::format::NullBitmapReader::open(::doris::snii::Slice(bytes),
+                                                                   &reader);
+        }
+        if (!status.ok()) {
+            return _name_index_file(std::move(status));
+        }
         reader.copy_to(null_bitmap.get());
         null_bitmap->runOptimize();
     }

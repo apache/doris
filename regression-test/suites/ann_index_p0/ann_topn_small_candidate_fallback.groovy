@@ -24,8 +24,8 @@ def getProfileList = {
 }
 
 def getProfile = { id ->
-    return Http.GET("http://${context.config.feHttpAddress}/api/profile/text/?query_id=$id", false, false,
-            context.config.feHttpUser, context.config.feHttpPassword)
+    return Http.opsGet("http://${context.config.feHttpAddress}/api/profile/text/?query_id=$id", false, false,
+                context.config.feHttpUser, context.config.feHttpPassword)
 }
 
 def extractCounterValue = { String profileText, String counterName ->
