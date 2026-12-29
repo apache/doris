@@ -187,10 +187,10 @@ Status VIcebergMergeSink::write(RuntimeState* state, Block& block) {
         if (!all_delete) {
             Block::filter_block_internal(&delete_block, delete_filter);
         }
-        // An unchecked MERGE can repeat a target position. Only blocks with standalone DELETEs
-        // need to distinguish their actions from UPDATEs in the delete writer.
+        // A delete-only plan can deduplicate every action in the physical position bitmap.
+        // Use the plan flag: a mixed MERGE may send UPDATE replacement rows to another writer.
         ColumnPtr unchecked_operations;
-        if (!_require_merge_cardinality_check && delete_only_rows != 0) {
+        if (_writes_data_files && !_require_merge_cardinality_check && delete_only_rows != 0) {
             unchecked_operations =
                     all_delete ? op_data : op_data->filter(delete_filter, delete_rows);
         }
@@ -342,8 +342,9 @@ Status VIcebergMergeSink::close(Status close_status) {
         table_status = _table_writer->close(close_status);
     }
     if (_delete_writer) {
-        delete_status =
-                _delete_writer->close(close_status, static_cast<int64_t>(_delete_only_row_count));
+        const bool count_from_files = !_writes_data_files && !_require_merge_cardinality_check;
+        delete_status = _delete_writer->close(
+                close_status, static_cast<int64_t>(_delete_only_row_count), count_from_files);
     }
 
     if (_written_rows_counter != nullptr) {

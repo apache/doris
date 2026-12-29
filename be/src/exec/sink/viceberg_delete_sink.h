@@ -59,7 +59,7 @@ struct IcebergFileDeletion {
     int32_t partition_spec_id = 0;
     std::string partition_data_json;
     roaring::Roaring64Map rows_to_delete;
-    // Only unchecked MERGE needs a second bitmap, for DELETEs with no matching UPDATE.
+    // Only unchecked MERGE plans that can write data need to distinguish DELETE from UPDATE.
     std::unique_ptr<roaring::Roaring64Map> standalone_deletes;
 };
 
@@ -88,7 +88,8 @@ public:
 
     Status close(Status) override;
 
-    Status close(Status close_status, std::optional<int64_t> delete_only_rows);
+    Status close(Status close_status, std::optional<int64_t> delete_only_rows,
+                 bool count_from_files = false);
 
     void defer_file_cleanup_until_outer_close() { _defer_file_cleanup_until_outer_close = true; }
 

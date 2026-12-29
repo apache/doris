@@ -263,7 +263,8 @@ Status VIcebergDeleteSink::close(Status close_status) {
     return close(std::move(close_status), std::nullopt);
 }
 
-Status VIcebergDeleteSink::close(Status close_status, std::optional<int64_t> delete_only_rows) {
+Status VIcebergDeleteSink::close(Status close_status, std::optional<int64_t> delete_only_rows,
+                                 bool count_from_files) {
     SCOPED_TIMER(_close_timer);
 
     if (!close_status.ok()) {
@@ -302,6 +303,16 @@ Status VIcebergDeleteSink::close(Status close_status, std::optional<int64_t> del
     // MERGE supplies its sink-wide action count, including zero for UPDATE-only input. Ordinary
     // DELETE leaves it unset. Attach it to one item so multiple files do not multiply the count.
     if (delete_only_rows.has_value() && !_commit_data_list.empty()) {
+        if (count_from_files) {
+            // Unchecked delete-only MERGE may repeat a target. Both writers report distinct
+            // positions in affected_rows. A V3 row_count also includes prior deletions.
+            int64_t distinct_deletes = 0;
+            for (const auto& commit : _commit_data_list) {
+                DCHECK(commit.__isset.affected_rows);
+                distinct_deletes += commit.affected_rows;
+            }
+            delete_only_rows = distinct_deletes;
+        }
         _commit_data_list.front().__set_delete_only_rows(*delete_only_rows);
     }
 

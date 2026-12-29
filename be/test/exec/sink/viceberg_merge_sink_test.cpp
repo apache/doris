@@ -629,9 +629,69 @@ TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeCountsDistinctStandaloneDeletes)
     // The insert-only block passes through. A mixed block must filter operations with row ids.
     ASSERT_NO_FATAL_FAILURE(check({kInsertOperation, kInsertOperation},
                                   {kInsertOperation, kDeleteOperation, kUpdateOperation}, 4, 2, 1));
+    // A mixed plan can send the two halves of an UPDATE to different writers. A writer
+    // receiving only its delete half must still exclude that position from standalone DELETEs.
+    ASSERT_NO_FATAL_FAILURE(check({kDeleteOperation}, {kUpdateDeleteOperation}, 0, 1, 0));
+    ASSERT_NO_FATAL_FAILURE(check({kUpdateDeleteOperation}, {kUpdateInsertOperation}, 1, 1, 0));
     // Equal row positions in different files are independent. Only one file carries the count.
     ASSERT_NO_FATAL_FAILURE(
             check({kDeleteOperation}, {kUpdateOperation, kDeleteOperation}, 1, 3, 2, true));
+}
+
+TEST_F(VIcebergMergeSinkTest, TestUncheckedDeleteOnlyMergeReusesPositionBitmap) {
+    auto* env = ExecEnv::GetInstance();
+    auto* previous_pool = env->_arrow_memory_pool;
+    env->_arrow_memory_pool = arrow::default_memory_pool();
+    Defer restore_pool([&] { env->_arrow_memory_pool = previous_pool; });
+
+    for (int version : {2, 3}) {
+        SCOPED_TRACE(version);
+        ObjectPool pool;
+        IcebergWriteMockRuntimeState state;
+        state.set_be_exec_version(SUPPORT_ICEBERG_MERGE_CARDINALITY_VERSION - 1);
+        const std::vector<int8_t> operations(3, kDeleteOperation);
+        Block first = build_block_with_ops(operations);
+        MockRowDescriptor row_desc(first.get_data_types(), &pool);
+        auto output_exprs = build_output_exprs(&pool, &state, row_desc);
+        const doris::test::ScopedTempDirectory dir("iceberg_delete_only_merge");
+        auto t_sink = build_sink();
+        auto& merge = t_sink.iceberg_merge_sink;
+        merge.__set_writes_data_files(false);
+        merge.__set_format_version(version);
+        merge.__set_output_path(dir.path().string());
+        merge.__set_original_output_path(dir.path().string());
+        merge.__set_table_location(dir.path().string());
+        VIcebergMergeSink sink(t_sink, output_exprs, nullptr, nullptr);
+        ASSERT_TRUE(sink.init_properties(&pool, row_desc).ok());
+        RuntimeProfile profile("iceberg_delete_only_merge");
+        ASSERT_TRUE(sink.open(&state, &profile).ok());
+
+        // Each block deletes the same position in each of three different files.
+        ASSERT_TRUE(sink.write(&state, first).ok());
+        Block second = build_block_with_ops(operations);
+        ASSERT_TRUE(sink.write(&state, second).ok());
+        ASSERT_EQ(3, sink._delete_writer->_file_deletions.size());
+        for (const auto& [path, deletion] : sink._delete_writer->_file_deletions) {
+            EXPECT_EQ(nullptr, deletion.standalone_deletes);
+            EXPECT_EQ(1, deletion.rows_to_delete.cardinality());
+        }
+        ASSERT_TRUE(sink.close(Status::OK()).ok());
+
+        std::vector<TIcebergCommitData> commits;
+        state.append_iceberg_commit_datas(&commits);
+        ASSERT_EQ(3, commits.size());
+        int markers = 0;
+        for (const auto& commit : commits) {
+            EXPECT_EQ(version == 2 ? TFileContent::POSITION_DELETES : TFileContent::DELETION_VECTOR,
+                      commit.file_content);
+            EXPECT_EQ(1, commit.affected_rows);
+            if (commit.__isset.delete_only_rows) {
+                ++markers;
+                EXPECT_EQ(3, commit.delete_only_rows);
+            }
+        }
+        EXPECT_EQ(1, markers);
+    }
 }
 
 TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeWriterOmissionFenceIsVariantOnly) {
