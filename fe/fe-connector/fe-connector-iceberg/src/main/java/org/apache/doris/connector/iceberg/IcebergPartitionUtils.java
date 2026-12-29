@@ -1000,8 +1000,7 @@ final class IcebergPartitionUtils {
         for (int i = 0; i < unifiedPartitionType.fields().size(); i++) {
             partitionFieldOrdinals.put(unifiedPartitionType.fields().get(i).fieldId(), i);
         }
-        Table selected = IcebergSnapshotTableOperations.hasV4Resolver(table)
-                ? IcebergSnapshotTableOperations.forSnapshot(table, table.snapshot(snapshotId)) : table;
+        Table selected = IcebergSnapshotTableOperations.forSnapshot(table, () -> table.snapshot(snapshotId));
         Table partitionsTable = MetadataTableUtils.createMetadataTableInstance(selected, MetadataTableType.PARTITIONS);
         List<IcebergRawPartition> partitions = new ArrayList<>();
         try (CloseableIterable<FileScanTask> tasks = partitionsTable.newScan().useSnapshot(snapshotId).planFiles()) {

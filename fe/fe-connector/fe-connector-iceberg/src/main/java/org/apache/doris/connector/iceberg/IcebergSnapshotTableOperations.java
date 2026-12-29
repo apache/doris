@@ -71,19 +71,24 @@ final class IcebergSnapshotTableOperations implements TableOperations {
                 table.name(), base.reporter(), base.labels());
     }
 
-    static boolean hasV4Resolver(Table table) {
-        // Only v4ReadTable installs this resolver. Other Table implementations can defer or reject io().
-        return table instanceof BaseTable && table.io() instanceof IcebergV4FileIO;
-    }
-
-    static Table forSnapshot(Table table, Snapshot snapshot) {
+    static Table forSnapshot(Table table, Supplier<Snapshot> selection) {
+        // Other Table implementations can defer or reject io(). Only v4 reads need the producer here.
+        if (!(table instanceof BaseTable)) {
+            return table;
+        }
+        FileIO io = table.io();
+        IcebergV4FileIO paths = IcebergV4FileIO.find(io);
+        if (paths == null) {
+            return table;
+        }
+        Snapshot snapshot = selection.get();
         if (snapshot == null || snapshot.manifestListLocation() == null
                 || !snapshot.manifestListLocation().startsWith("/")) {
             return table;
         }
         // Two sides of a self-join can share the frozen table but select different producers for the same path.
         BaseTable base = (BaseTable) table;
-        IcebergV4FileIO view = ((IcebergV4FileIO) table.io()).forSnapshot(snapshot);
+        FileIO view = IcebergScanFileIO.replaceResolver(io, paths.forSnapshot(snapshot));
         return new BaseTable(new IcebergAuthenticatedTableOperations(base.operations(), view),
                 table.name(), base.reporter(), base.labels());
     }

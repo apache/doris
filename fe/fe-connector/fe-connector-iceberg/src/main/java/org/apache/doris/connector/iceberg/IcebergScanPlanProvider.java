@@ -1644,12 +1644,12 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private static Table selectManifestList(Table table, IcebergTableHandle handle) {
-        if (!isSnapshotScoped(handle) || !IcebergSnapshotTableOperations.hasV4Resolver(table)) {
+        if (!isSnapshotScoped(handle)) {
             return table;
         }
-        Snapshot snapshot = handle.getRef() != null ? table.snapshot(handle.getRef())
-                : handle.hasSnapshotSelection() ? table.snapshot(handle.getSnapshotId()) : table.currentSnapshot();
-        return IcebergSnapshotTableOperations.forSnapshot(table, snapshot);
+        return IcebergSnapshotTableOperations.forSnapshot(table, () -> handle.getRef() != null
+                ? table.snapshot(handle.getRef())
+                : handle.hasSnapshotSelection() ? table.snapshot(handle.getSnapshotId()) : table.currentSnapshot());
     }
 
     /** Whether this table type's scan can actually honor Iceberg's snapshot/ref selection APIs. */
@@ -4315,7 +4315,8 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (paths != null) {
             // Keep authentication below path resolution so native version probes neither nest resolvers
             // nor bypass doAs. The captured operations retain this metadata generation's location.
-            scanIO = paths.withDelegate(new IcebergAuthenticatedFileIO(paths.delegate(), auth));
+            scanIO = IcebergScanFileIO.replaceResolver(scanIO,
+                    paths.withDelegate(new IcebergAuthenticatedFileIO(paths.delegate(), auth)));
         } else {
             scanIO = new IcebergAuthenticatedFileIO(scanIO, auth);
         }

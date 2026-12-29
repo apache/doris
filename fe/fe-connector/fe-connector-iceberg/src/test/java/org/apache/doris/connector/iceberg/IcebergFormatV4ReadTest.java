@@ -52,6 +52,7 @@ import org.apache.iceberg.ManifestReader;
 import org.apache.iceberg.ManifestWriter;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
@@ -425,12 +426,26 @@ class IcebergFormatV4ReadTest {
         IcebergTableHandle earlier = latest.withSnapshot(legacyId, null, table.schema().schemaId());
         String legacyFile = "/data/correct.parquet";
         String currentFile = table.location() + "/data/current.parquet";
-        for (TableMetadata read : List.of(cold, DorisReadTableMetadata.copy(cold))) {
+        // The encryption flag installs the real scan guard even when both lists predate encryption.
+        TableMetadata encrypted = DorisReadTableMetadata.copy(TableMetadata.buildFrom(cold)
+                .setProperties(Map.of(TableProperties.ENCRYPTION_TABLE_KEY, "fixture-master-key")).build());
+        for (TableMetadata read : List.of(cold, DorisReadTableMetadata.copy(cold), encrypted)) {
             Table view = IcebergSnapshotTableOperations.v4ReadTable(
                     new BaseTable(new StaticTableOperations(read, table.io()), table.name()));
             IcebergScanPlanProvider planner = provider(view, false);
             // Both sides share the frozen table. The second scan must not inherit the first list binding.
             for (boolean past : new boolean[] {historical, !historical}) {
+                if (read == encrypted) {
+                    Snapshot selected = past ? view.snapshot(legacyId) : view.currentSnapshot();
+                    Table scoped = IcebergSnapshotTableOperations.forSnapshot(view, () -> selected);
+                    Assertions.assertEquals("false", scoped.io().properties()
+                            .get(CatalogProperties.IO_MANIFEST_CACHE_ENABLED));
+                    Set<Long> producers = selected.allManifests(scoped.io()).stream()
+                            .map(ManifestFile::snapshotId).collect(Collectors.toSet());
+                    Assertions.assertEquals(!past && inherit ? Set.of(legacyId, selected.snapshotId())
+                            : Set.of(selected.snapshotId()), producers);
+                    continue;
+                }
                 List<ConnectorScanRange> ranges = planner.planScan(listReadSession(), ConnectorScanRequest.builder(
                         past ? earlier : latest, Collections.emptyList()).build());
                 Set<String> expected = past ? Set.of(legacyFile)
@@ -441,8 +456,17 @@ class IcebergFormatV4ReadTest {
             }
             // With both snapshots loaded, a path alone cannot select the correct list.
             read.snapshots();
-            IcebergV4FileIO unbound = new IcebergV4FileIO(table.io(), table.location(), read);
-            Assertions.assertThrows(IllegalArgumentException.class, () -> unbound.newInputFile(shared));
+            Assertions.assertThrows(IllegalArgumentException.class, () -> view.io().newInputFile(shared));
+            if (read == encrypted) {
+                IllegalStateException cancelled = new IllegalStateException("cancelled");
+                FileIO guarded = new IcebergScanFileIO(view.io(), () -> {
+                    throw cancelled;
+                });
+                Table request = new BaseTable(new StaticTableOperations(read, guarded), table.name());
+                Table scoped = IcebergSnapshotTableOperations.forSnapshot(request, request::currentSnapshot);
+                Assertions.assertSame(cancelled, Assertions.assertThrows(IllegalStateException.class,
+                        () -> scoped.io().newInputFile(shared)));
+            }
         }
     }
 
