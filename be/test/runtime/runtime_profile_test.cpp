@@ -98,6 +98,30 @@ TEST(RuntimeProfileTest, RootHierarchySurvivesMergeAndLateRegistration) {
     EXPECT_FALSE(tree.at("parent").contains("late"));
 }
 
+TEST(RuntimeProfileTest, UpdatesPreserveLocalAndIncomingRoots) {
+    RuntimeProfile source("source");
+    source.add_counter("parent", TUnit::UNIT);
+    source.add_counter("child", TUnit::UNIT, "parent");
+    source.add_shared_counter("shared", TUnit::UNIT);
+    auto check = [&](const auto& snapshot) {
+        RuntimeProfile target("target");
+        target.add_counter("local", TUnit::UNIT);
+        target.update(snapshot);
+        TRuntimeProfileTree tree;
+        target.to_thrift(&tree, 3);
+        const auto& links = tree.nodes.at(0).child_counters_map;
+        EXPECT_EQ((std::set<std::string> {"local", "parent", "shared"}),
+                  links.at(RuntimeProfile::ROOT_COUNTER));
+        EXPECT_EQ((std::set<std::string> {"child"}), links.at("parent"));
+    };
+    TRuntimeProfileTree thrift;
+    source.to_thrift(&thrift, 3);
+    check(thrift);
+    PRuntimeProfileTree proto;
+    source.to_proto(&proto, 3);
+    check(proto);
+}
+
 TEST(RuntimeProfileTest, ConcurrentRootRegistrationAndSnapshot) {
     RuntimeProfile profile("registration");
     constexpr int kCount = 128;
