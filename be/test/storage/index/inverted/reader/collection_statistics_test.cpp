@@ -2804,6 +2804,65 @@ TEST_F(CollectionStatisticsTest, CollectsKeywordIndexValueAsOneTerm) {
     }
 }
 
+// FE sends no analyzer for a column whose first index has "parser" = "none", and the reader still
+// prefers the analyzed index declared after it. The reader looks the whole value up there, without
+// the slop of a phrase, so that is the term collected.
+TEST_F(CollectionStatisticsTest, MatchWithoutAnalyzerCollectsTheWholeValueOnAnalyzedIndex) {
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    TabletColumn column;
+    column.set_unique_id(1);
+    column.set_name("content");
+    column.set_type(FieldType::OLAP_FIELD_TYPE_STRING);
+    tablet_schema->append_column(column);
+    for (const auto& [index_id, parser] : {std::pair<int64_t, std::string> {10, "none"},
+                                           std::pair<int64_t, std::string> {20, "english"}}) {
+        TabletIndex index;
+        index._index_id = index_id;
+        index._index_type = IndexType::INVERTED;
+        index._col_unique_ids.push_back(1);
+        index._properties["parser"] = parser;
+        index._properties["support_phrase"] = "true";
+        tablet_schema->append_index(std::move(index));
+    }
+
+    struct Case {
+        TExprOpcode::type op;
+        std::string value;
+        std::vector<std::string> terms;
+    };
+    for (const auto& c : {Case {TExprOpcode::MATCH_ANY, "Hello World", {"Hello World"}},
+                          Case {TExprOpcode::MATCH_ALL, "Hello World", {"Hello World"}},
+                          Case {TExprOpcode::MATCH_PHRASE, "Hello World", {"Hello World"}},
+                          Case {TExprOpcode::MATCH_PHRASE, "Hello World ~1", {"Hello World"}},
+                          Case {TExprOpcode::MATCH_ANY, "Hello World ~1", {"Hello World ~1"}},
+                          // A prefix alone scores a constant.
+                          Case {TExprOpcode::MATCH_PHRASE_PREFIX, "Hello World", {}}}) {
+        SCOPED_TRACE(to_string(c.op) + " " + c.value);
+        auto match_expr =
+                std::make_shared<collection_statistics::MockVExpr>(TExprNodeType::MATCH_PRED);
+        match_expr->_children.push_back(
+                std::make_shared<collection_statistics::MockVSlotRef>("content", SlotId(1)));
+        match_expr->_children.push_back(
+                std::make_shared<collection_statistics::MockVLiteral>(c.value));
+        auto analyzer_ctx = std::make_shared<InvertedIndexAnalyzerCtx>();
+        analyzer_ctx->parser_type = InvertedIndexParserType::PARSER_NONE;
+        match_expr->set_analyzer_ctx(std::move(analyzer_ctx));
+        match_expr->set_opcode(c.op);
+
+        MatchPredicateCollector collector;
+        CollectInfoMap collect_infos;
+        auto status =
+                collector.collect(runtime_state_.get(), tablet_schema, match_expr, &collect_infos);
+        ASSERT_TRUE(status.ok()) << status;
+        ASSERT_EQ(collect_infos.size(), 1U);
+        const auto& collect_info = collect_infos.begin()->second;
+        ASSERT_NE(collect_info.index_meta, nullptr);
+        EXPECT_EQ(collect_info.index_meta->index_id(), 20);
+        EXPECT_EQ(collect_info.unique_terms, c.terms);
+        EXPECT_TRUE(collect_info.scoring_prefixes.empty());
+    }
+}
+
 // A keyword MATCH_PHRASE reads a trailing " ~N" or " ~N+" as its slop and looks up the rest, so the
 // statistics must be collected for that term too; any other MATCH looks up the whole value.
 TEST_F(CollectionStatisticsTest, KeywordPhraseCollectsTermWithoutSlop) {

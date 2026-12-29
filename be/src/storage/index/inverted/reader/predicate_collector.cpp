@@ -288,18 +288,20 @@ Result<std::vector<TermInfo>> match_scoring_terms(const std::string& value,
                                                   InvertedIndexQueryType query_type,
                                                   const TabletIndex& index_meta,
                                                   const InvertedIndexAnalyzerCtx& analyzer_ctx) {
-    if (!inverted_index::InvertedIndexAnalyzer::should_analyzer(index_meta.properties())) {
-        // A keyword phrase reads a trailing " ~N" as its slop, as lower_match does before the
-        // reader looks the term up: tag MATCH_PHRASE 'BP ~1' looks up BP. Collecting "BP ~1"
-        // would leave the scorer without statistics for BP and fail the query.
-        std::string_view term = value;
-        if (query_type == InvertedIndexQueryType::MATCH_PHRASE_QUERY) {
-            index_query::logical::take_slop(&term);
-        }
-        return std::vector<TermInfo> {TermInfo(std::string(term))};
+    // The reader takes a trailing " ~N" of a phrase as its slop before it looks anything up: tag
+    // MATCH_PHRASE 'BP ~1' looks up BP. Collecting "BP ~1" would leave the scorer without
+    // statistics for BP and fail the query.
+    std::string_view text = value;
+    if (query_type == InvertedIndexQueryType::MATCH_PHRASE_QUERY) {
+        index_query::logical::take_slop(&text);
     }
-    DORIS_CHECK(analyzer_ctx.analyzer_provider != nullptr);
-    return analyze_plain_query(value, analyzer_ctx);
+    // Without an analyzer the reader looks the whole value up in an analyzed index too. FE sends
+    // none for a column whose first index has "parser" = "none", even if another one is analyzed.
+    if (!inverted_index::InvertedIndexAnalyzer::should_analyzer(index_meta.properties()) ||
+        !analyzer_ctx.requires_analysis()) {
+        return std::vector<TermInfo> {TermInfo(std::string(text))};
+    }
+    return analyze_plain_query(std::string(text), analyzer_ctx);
 }
 
 } // namespace
