@@ -389,6 +389,9 @@ For lazy scans, FE uses the serialized size of each range to limit batching
 and queueing. A single range larger than the batch or queue target can enter
 an empty queue and is returned on its own. Both plaintext and encrypted
 ranges still need to fit the RPC transport, including the message envelope.
+With FE `thrift_server_type=THREADED_SELECTOR`, Thrift buffers the full response
+before sending it. FE keeps the existing per-range limit of 100 MiB minus 64 KiB
+in this mode and reports `SCAN_RANGE_TOO_LARGE` before queueing a larger range.
 
 Partition aggregation has a separate 64 MiB retained-byte budget, checked before
 each distinct partition enters the map. `$partitions` fails with

@@ -17,6 +17,8 @@
 
 package org.apache.doris.datasource.split;
 
+import org.apache.doris.common.Config;
+import org.apache.doris.common.ThriftServer;
 import org.apache.doris.thrift.TScanRangeLocations;
 
 import org.apache.thrift.TException;
@@ -33,6 +35,10 @@ final class FileScanRangeSize {
     static final long MAX_BATCH_BYTES = (8L << 20) - (64L << 10);
     static final long MAX_QUEUE_BYTES = 32L << 20;
 
+    // THREADED_SELECTOR buffers the entire response twice before the client can enforce its limit.
+    // Keep the existing sender bound and leave space for the Thrift envelopes on that transport.
+    private static final long MAX_FRAMED_RANGE_BYTES = (100L << 20) - (64L << 10);
+
     private FileScanRangeSize() {
     }
 
@@ -42,12 +48,13 @@ final class FileScanRangeSize {
             range.write(new TBinaryProtocol(new TIOStreamTransport(counter)) {
                 @Override
                 public void writeString(String value) throws TException {
-                    counter.bytes += 4 + utf8Length(value);
+                    counter.check(4L + value.length());
+                    counter.add(4L + utf8Length(value));
                 }
 
                 @Override
                 public void writeBinary(ByteBuffer value) {
-                    counter.bytes += 4L + value.remaining();
+                    counter.add(4L + value.remaining());
                 }
             });
         } catch (TException failure) {
@@ -80,16 +87,29 @@ final class FileScanRangeSize {
     }
 
     private static final class Counter extends OutputStream {
+        private final boolean framed = ThriftServer.THREADED_SELECTOR.equalsIgnoreCase(Config.thrift_server_type);
         private long bytes;
+
+        private void check(long additional) {
+            if (framed && additional > MAX_FRAMED_RANGE_BYTES - bytes) {
+                throw new IllegalArgumentException("File scan [SCAN_RANGE_TOO_LARGE]: "
+                        + "one split exceeds the supported RPC byte budget");
+            }
+        }
+
+        private void add(long additional) {
+            check(additional);
+            bytes += additional;
+        }
 
         @Override
         public void write(int value) {
-            bytes++;
+            add(1);
         }
 
         @Override
         public void write(byte[] value, int offset, int length) {
-            bytes += length;
+            add(length);
         }
     }
 }

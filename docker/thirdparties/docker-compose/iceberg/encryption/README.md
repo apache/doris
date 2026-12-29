@@ -62,6 +62,8 @@ with `ENCRYPTION_PLAN_TOO_LARGE` before resolving more delete footers. Lazy
 responses target less than 8 MiB of serialized ranges, and backend queues target
 32 MiB of serialized ranges. A range larger than either target travels alone.
 The range and its RPC envelope must still fit the transport message limit.
+With FE `thrift_server_type=THREADED_SELECTOR`, each range must also fit
+the existing 100 MiB minus 64 KiB sender limit.
 Producer batches also stop at 8 MiB of estimated connector metadata, including
 the split that crosses the threshold; one oversized split can still progress.
 Protected eager fragments stop serialization at 64 MiB with `FRAGMENT_TOO_LARGE`;

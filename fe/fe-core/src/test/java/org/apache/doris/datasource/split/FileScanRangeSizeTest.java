@@ -109,7 +109,7 @@ class FileScanRangeSizeTest {
         ByteArrayOutputStream output = new ByteArrayOutputStream() {
             @Override
             public void write(byte[] bytes, int offset, int length) {
-                Assertions.assertTrue(length <= 32 * 1024, "Unexpected full-field UTF-8 allocation");
+                Assertions.assertTrue(bytes.length <= 32 * 1024, "Unexpected full-field UTF-8 allocation");
                 super.write(bytes, offset, length);
             }
         };

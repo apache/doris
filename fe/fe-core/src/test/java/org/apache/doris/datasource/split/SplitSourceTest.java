@@ -18,6 +18,8 @@
 package org.apache.doris.datasource.split;
 
 import org.apache.doris.catalog.Env;
+import org.apache.doris.common.Config;
+import org.apache.doris.common.ThriftServer;
 import org.apache.doris.common.UserException;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
 import org.apache.doris.qe.SessionVariable;
@@ -164,14 +166,34 @@ public class SplitSourceTest {
         }
     }
 
-    @Test
-    void largePlaintextRangeCanEnterAnEmptyQueueAndLeaveAlone() throws Exception {
+    private TScanRangeLocations largePlaintextRange() {
         // Repeated descriptors keep the fixture small while the serialized range exceeds 100 MiB.
         TIcebergDeleteFileDesc delete = new TIcebergDeleteFileDesc().setPath("x".repeat(1024));
         TScanRangeLocations large = ranges.get(0);
         large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0).setTableFormatParams(
                 new TTableFormatFileDesc().setIcebergParams(new TIcebergFileDesc()
                         .setDeleteFiles(Collections.nCopies(105000, delete))));
+        return large;
+    }
+
+    @Test
+    void framedServerRejectsLargeRangeBeforePublishingReadiness() throws Exception {
+        largePlaintextRange();
+        String previous = Config.thrift_server_type;
+        try {
+            Config.thrift_server_type = ThriftServer.THREADED_SELECTOR;
+            UserException failure = Assertions.assertThrows(UserException.class,
+                    () -> assignment.createScanRanges(backend, splits.subList(0, 1)));
+            Assertions.assertTrue(failure.getMessage().contains("SCAN_RANGE_TOO_LARGE"));
+            Assertions.assertNull(assignment.getSampleSplit());
+        } finally {
+            Config.thrift_server_type = previous;
+        }
+    }
+
+    @Test
+    void largePlaintextRangeCanEnterAnEmptyQueueAndLeaveAlone() throws Exception {
+        TScanRangeLocations large = largePlaintextRange();
         List<TScanRangeLocations> batch = assignment.createScanRanges(backend, splits.subList(0, 2));
         SplitAssignment.AssignmentQueue queue = assignment.getAssignedSplits(backend);
         Assertions.assertEquals(1, queue.offer(batch, 0));
