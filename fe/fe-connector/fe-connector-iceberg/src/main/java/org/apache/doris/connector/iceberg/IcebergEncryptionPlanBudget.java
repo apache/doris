@@ -76,8 +76,10 @@ final class IcebergEncryptionPlanBudget {
         // Keep accounting before the first encrypted delete without restricting existing plaintext tasks.
         retained = bytes > limit - retained ? limit + 1 : retained + bytes;
         if (encrypted && retained > limit) {
-            throw new IllegalArgumentException("Iceberg encryption [ENCRYPTION_PLAN_TOO_LARGE]: "
-                    + "key material and delete descriptors exceed the scan planning budget");
+            String reason = retainedKeys == null
+                    ? "key material and delete descriptors exceed the per-task planning budget"
+                    : "retained key material exceeds the eager scan planning budget";
+            throw new IllegalArgumentException("Iceberg encryption [ENCRYPTION_PLAN_TOO_LARGE]: " + reason);
         }
     }
 }

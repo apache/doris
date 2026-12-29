@@ -926,7 +926,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                     IcebergScanRange range = buildRangeForTask(
                             iterator.next(), table, scanSnapshot, scanSchema, formatVersion, partitioned,
                             orderedPartitionKeys, zone, uriNormalizer, sliceSize, coarseSplitSize,
-                            rewriteScope, null, null, scratch, scanContext::checkCancelled);
+                            rewriteScope, null, scratch, scanContext::checkCancelled);
                     if (range != null) {
                         validateAvroReader(supportsAvro, range);
                         if (requiresRowId) {
@@ -1070,8 +1070,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         // a data file's consecutive byte-slices so partition JSON / identity map / delete carriers are computed
         // once per file, not per slice. The streaming source below holds its own.
         List<ConnectorScanRange> ranges = new ArrayList<>();
-        IcebergEncryptionPlanBudget retainedKeys = encrypted ? newEncryptionPlanBudget(true) : null;
-        try (PerFileScratch scratch = new PerFileScratch();
+        try (PerFileScratch scratch = new PerFileScratch(encrypted ? newEncryptionPlanBudget(true) : null);
                 SplitPlan plan = planFileScanTask(scan, session, table, filter, iceHandle, coarseSplitSize)) {
             if (partitioned && filter.isPresent()) {
                 scratch.partitionFilters = new IcebergPartitionFilterEvaluator(scanSchema, zone, filter.get());
@@ -1082,7 +1081,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 IcebergScanRange range = buildRangeForTask(
                         task, table, scan.snapshot(), scanSchema, formatVersion, partitioned,
                         orderedPartitionKeys, zone, uriNormalizer, plan.targetSplitSize, plan.coarseSplitSize,
-                        rewriteScope, rewritableDeleteSupply, retainedKeys, scratch, scanContext::checkCancelled);
+                        rewriteScope, rewritableDeleteSupply, scratch, scanContext::checkCancelled);
                 if (range != null) {
                     ranges.add(range);
                 }
@@ -1142,7 +1141,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
             int formatVersion, boolean partitioned, List<String> orderedPartitionKeys, ZoneId zone,
             UnaryOperator<String> uriNormalizer, long targetSplitSize, long coarseSplitSize, Set<String> rewriteScope,
             Map<String, List<TIcebergDeleteFileDesc>> rewritableDeleteSupply,
-            IcebergEncryptionPlanBudget retainedKeys, PerFileScratch scratch, Runnable checkCancelled) {
+            PerFileScratch scratch, Runnable checkCancelled) {
         checkCancelled.run();
         DataFile dataFile = task.file();
         if (rewriteScope != null && !rewriteScope.contains(dataFile.path().toString())) {
@@ -1162,11 +1161,6 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 table, scanSchema, dataFile, task, formatVersion, partitioned, orderedPartitionKeys,
                 zone, uriNormalizer, -1, selectFeSplitSize(task, targetSplitSize, coarseSplitSize),
                 scratch, checkCancelled);
-        if (retainedKeys != null && firstSliceOfFile) {
-            // Every slice shares this file's delete list. Walking it once avoids quadratic work
-            // while still charging separate key objects retained after a cache eviction.
-            range.accountRetainedEncryption(retainedKeys);
-        }
         if (rewritableDeleteSupply != null && firstSliceOfFile) {
             // Record this data file's non-equality delete supply keyed on its RAW path (the exact string the BE
             // matches a rewritable set against). An empty list (no old non-eq deletes) contributes nothing.
@@ -1444,12 +1438,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         UnaryOperator<String> uriNormalizer = newUriNormalizer(metadataTable, vendedToken);
 
         List<ConnectorScanRange> ranges = new ArrayList<>();
-        IcebergEncryptionPlanBudget retainedKeys = newEncryptionPlanBudget(false);
-        try (PerFileScratch scratch = new PerFileScratch()) {
+        try (PerFileScratch scratch = new PerFileScratch(newEncryptionPlanBudget(false))) {
             for (PositionDeletesScanTask task : tasks) {
                 appendPositionDeleteRanges(task, targetSplitSize, metadataTable, outputPartitionFields,
-                        enableMappingVarbinary, zone, uriNormalizer, scanContext::checkCancelled, ranges, scratch,
-                        retainedKeys);
+                        enableMappingVarbinary, zone, uriNormalizer, scanContext::checkCancelled, ranges, scratch);
             }
         }
         LOG.debug("Iceberg planScan produced {} position_deletes splits for {}.{}", ranges.size(),
@@ -1460,17 +1452,16 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     void appendPositionDeleteRanges(PositionDeletesScanTask task, long targetSplitSize, Table metadataTable,
             List<NestedField> outputPartitionFields, boolean enableMappingVarbinary, ZoneId zone,
             UnaryOperator<String> uriNormalizer, Runnable checkCancelled, List<ConnectorScanRange> ranges) {
-        try (PerFileScratch scratch = new PerFileScratch()) {
+        try (PerFileScratch scratch = new PerFileScratch(newEncryptionPlanBudget(false))) {
             appendPositionDeleteRanges(task, targetSplitSize, metadataTable, outputPartitionFields,
-                    enableMappingVarbinary, zone, uriNormalizer, checkCancelled, ranges, scratch,
-                    newEncryptionPlanBudget(false));
+                    enableMappingVarbinary, zone, uriNormalizer, checkCancelled, ranges, scratch);
         }
     }
 
     private void appendPositionDeleteRanges(PositionDeletesScanTask task, long targetSplitSize, Table metadataTable,
             List<NestedField> outputPartitionFields, boolean enableMappingVarbinary, ZoneId zone,
             UnaryOperator<String> uriNormalizer, Runnable checkCancelled, List<ConnectorScanRange> ranges,
-            PerFileScratch scratch, IcebergEncryptionPlanBudget retainedKeys) {
+            PerFileScratch scratch) {
         checkCancelled.run();
         DeleteFile deleteFile = task.file();
         if (deleteFile.keyMetadata() != null && !IcebergEncryptionRead.isEncrypted(metadataTable)) {
@@ -1479,8 +1470,6 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         }
         // An overweight cache entry can be evicted between slices; keep one parent-owned key carrier instead.
         IcebergFileEncryption encryption = fileEncryption(deleteFile, metadataTable, scratch, checkCancelled);
-        // Native position_deletes is eager too; count the parent once across its byte slices.
-        retainedKeys.addRetainedEncryption(encryption);
         for (PositionDeletesScanTask splitTask : splitPositionDeleteScanTask(task, targetSplitSize)) {
             ranges.add(buildPositionDeleteRange(splitTask, metadataTable, outputPartitionFields,
                     enableMappingVarbinary, zone, uriNormalizer, encryption, checkCancelled));
@@ -2112,6 +2101,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private Map<Integer, Schema> visitedEqualitySchemas;
         private IcebergPartitionFilterEvaluator partitionFilters;
         private Set<Integer> enforced = Collections.emptySet();
+        private final IcebergEncryptionPlanBudget retainedKeys;
         private IcebergParquetColumnKeys.Reader keyReader;
         private DataFile file;
         private Integer partitionSpecId;
@@ -2128,6 +2118,14 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         private Long lastUpdatedSequenceNumber;
         private String rawDataPath;
         private String normalizedPath;
+
+        PerFileScratch() {
+            this(null);
+        }
+
+        PerFileScratch(IcebergEncryptionPlanBudget retainedKeys) {
+            this.retainedKeys = retainedKeys;
+        }
 
         NestedField findHistoricalEqualityKey(Table table, Snapshot scanSnapshot, int fieldId) {
             if (remainingEqualitySchemas == null) {
@@ -2412,6 +2410,17 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     private IcebergFileEncryption fileEncryption(ContentFile<?> file, Table table, PerFileScratch scratch,
+            Runnable checkCancelled) {
+        IcebergFileEncryption key = resolveFileEncryption(file, table, scratch, checkCancelled);
+        if (scratch.retainedKeys != null) {
+            // An eager scan can exhaust its remaining budget partway through a task. Charge each
+            // resolved key before the next delete can open another footer or invoke KMS.
+            scratch.retainedKeys.addRetainedEncryption(key);
+        }
+        return key;
+    }
+
+    private IcebergFileEncryption resolveFileEncryption(ContentFile<?> file, Table table, PerFileScratch scratch,
             Runnable checkCancelled) {
         checkCancelled.run();
         IcebergFileEncryption key = file instanceof DeleteFile ? deleteFileEncryption((DeleteFile) file)

@@ -485,6 +485,43 @@ public class IcebergScanPlanProviderTest {
     }
 
     @Test
+    public void exhaustedEagerBudgetStopsBeforeResolvingTheNextDelete() {
+        String name = "eager_key_order";
+        Table table = createTable(name, SCHEMA, PartitionSpec.unpartitioned(), Map.of("format-version", "3"));
+        String path = "s3://bucket/data.parquet";
+        table.newAppend().appendFile(DataFiles.builder(table.spec()).withPath(path).withFileSizeInBytes(100)
+                .withRecordCount(4).withEncryptionKeyMetadata(ByteBuffer.wrap(testKeyMetadata())).build()).commit();
+        // Invalid metadata makes any attempt to resolve this delete observable.
+        table.newRowDelta().addDeletes(FileMetadata.deleteFileBuilder(table.spec()).ofPositionDeletes()
+                .withReferencedDataFile(path).withPath("s3://bucket/dv.puffin").withFormat(FileFormat.PUFFIN)
+                .withFileSizeInBytes(100).withRecordCount(1).withContentOffset(4L).withContentSizeInBytes(40L)
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(new byte[] {1})).build()).commit();
+        try (EncryptedManifestFixture fixture = new EncryptedManifestFixture()) {
+            IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                    IcebergCatalogProperties.of(Map.of("iceberg.catalog.type", "hms")),
+                    opsReturning(fixture.importedTable(table)), EncryptedManifestFixture.verifiedContext()) {
+                private boolean firstBudget = true;
+
+                @Override
+                IcebergEncryptionPlanBudget newEncryptionPlanBudget(boolean encryptedFiles) {
+                    if (firstBudget) {
+                        // Earlier ranges have used all but one byte of the eager scan's budget.
+                        firstBudget = false;
+                        return new IcebergEncryptionPlanBudget(1, true);
+                    }
+                    return super.newEncryptionPlanBudget(encryptedFiles);
+                }
+            };
+            ConnectorScanRequest request = ConnectorScanRequest.builder(
+                    new IcebergTableHandle("db1", name), List.of()).build();
+            IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> provider.planScan(null, request));
+            Assertions.assertTrue(error.getMessage().contains("ENCRYPTION_PLAN_TOO_LARGE"), error.getMessage());
+            Assertions.assertTrue(error.getMessage().contains("eager scan planning budget"));
+        }
+    }
+
+    @Test
     public void eagerBudgetIncludesDeletionVectorKeysOnPlaintextData() {
         exerciseEagerKeyBudget(1, false, true, 1024);
         exerciseEagerKeyBudget(8, false, true, 1024);

@@ -217,6 +217,7 @@ class IcebergParquetColumnKeysTest {
                     IllegalArgumentException failure = Assertions.assertThrows(
                             IllegalArgumentException.class, source::hasNext);
                     Assertions.assertTrue(failure.getMessage().contains("ENCRYPTION_PLAN_TOO_LARGE"));
+                    Assertions.assertTrue(failure.getMessage().contains("per-task planning budget"));
                 } else {
                     Assertions.assertThrows(java.util.concurrent.CancellationException.class, source::hasNext);
                 }
