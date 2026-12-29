@@ -45,6 +45,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.stream.Collectors;
 
 /** Compatibility checks for the pinned paimon-rust reader, beyond storage capabilities. */
 final class PaimonRustReaderCapabilities {
@@ -68,6 +69,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean deletionVectors;
     private final boolean requiresReduction;
     private final boolean incompatibleRetractions;
+    private final Set<Integer> readInputs;
     private final Set<Integer> requiredInputs;
     private final boolean distinctMaps;
     private final boolean requiresJavaMerge;
@@ -75,9 +77,8 @@ final class PaimonRustReaderCapabilities {
     private final Map<Long, FileSupport> fileSchemas = new ConcurrentHashMap<>();
     private final FileSupport currentFile;
 
-    private record FileSupport(boolean compatible, Set<String> requiredNames) {
-        private static final FileSupport INCOMPATIBLE = new FileSupport(false, Set.of());
-        private static final FileSupport COMPATIBLE = new FileSupport(true, Set.of());
+    private record FileSupport(boolean compatible, boolean readsTimestamp, Set<String> requiredNames) {
+        private static final FileSupport INCOMPATIBLE = new FileSupport(false, false, Set.of());
 
         boolean supplies(int count, List<String> writeCols) {
             return requiredNames.size() == count
@@ -101,11 +102,15 @@ final class PaimonRustReaderCapabilities {
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
         List<DataField> inputs = mergeInputs(schema, options, readFieldIds);
+        readInputs = inputs.stream().map(DataField::id).collect(Collectors.toSet());
         Set<Integer> required = new HashSet<>();
         MergeSupport support = schema == null || schema.primaryKeys().isEmpty()
                 ? MergeSupport.FULL : mergeSupport(schema, options, requiresReduction, inputs, required);
         requiredInputs = Set.copyOf(required);
-        requiresJavaMerge = options.snapshotSequenceOrdering() || support == MergeSupport.JAVA;
+        // Lookup compaction can leave a premerged value alongside its base. Rust only
+        // skips that base when the changelog producer explicitly enables lookup.
+        requiresJavaMerge = options.snapshotSequenceOrdering() || support == MergeSupport.JAVA
+                || (options.forceLookup() && options.changelogProducer() != CoreOptions.ChangelogProducer.LOOKUP);
         List<DataField> reducers = requiresReduction && schema != null
                 ? reducerInputs(schema, options, inputs) : List.of();
         currentFile = fileSupport(schema);
@@ -120,12 +125,11 @@ final class PaimonRustReaderCapabilities {
     }
 
     private static List<DataField> mergeInputs(TableSchema schema, CoreOptions options, Set<Integer> readFieldIds) {
-        // Aggregation instantiates reducers only for projected and filter columns
-        // plus hidden ordering and key fields. Partial updates validate all groups.
+        // Include hidden ordering and key fields in the physical read. Partial updates validate all groups.
         if (schema == null) {
             return List.of();
         }
-        if (readFieldIds.isEmpty() || options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
+        if (readFieldIds.isEmpty() || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             return schema.fields();
         }
         Set<String> hidden = new HashSet<>(schema.primaryKeys());
@@ -238,10 +242,6 @@ final class PaimonRustReaderCapabilities {
                 .anyMatch(child -> !child.isNullable() || hasRequiredChild(child));
     }
 
-    boolean requiresDeleteCounts() {
-        return ignorePersistedDeletes || incompatibleRetractions;
-    }
-
     boolean canRead(DataSplit split) {
         if (!tableCompatible) {
             return false;
@@ -283,7 +283,9 @@ final class PaimonRustReaderCapabilities {
             }
             FileSupport source = file.schemaId() == schema.id() ? currentFile
                     : fileSchemas.computeIfAbsent(file.schemaId(), this::checkFileSchema);
-            if (!source.compatible()) {
+            // The pinned ORC decoder converts even millisecond timestamps to i64 nanoseconds
+            // before a cast or merge. Values outside 1677-2262 can overflow at that step.
+            if (!source.compatible() || (source.readsTimestamp() && "orc".equalsIgnoreCase(file.fileFormat()))) {
                 return false;
             }
             if (merge && ((incompatibleRetractions && file.deleteRowCount().orElse(-1L) != 0L)
@@ -301,18 +303,21 @@ final class PaimonRustReaderCapabilities {
     }
 
     private FileSupport fileSupport(TableSchema source) {
-        if (requiredInputs.isEmpty()) {
-            return FileSupport.COMPATIBLE;
+        if (source == null) {
+            return FileSupport.INCOMPATIBLE;
         }
         // File projections use historical names. Match by ID first so unrelated schema changes
         // and renames preserve eligibility, but a dropped and re-added column cannot supply a value.
         Set<String> names = new HashSet<>();
+        boolean readsTimestamp = false;
         for (DataField field : source.fields()) {
+            readsTimestamp |= readInputs.contains(field.id())
+                    && PaimonScanPlanProvider.containsTimestampType(field.type());
             if (requiredInputs.contains(field.id()) && !field.type().isNullable()) {
                 names.add(field.name());
             }
         }
-        return new FileSupport(true, Set.copyOf(names));
+        return new FileSupport(true, readsTimestamp, Set.copyOf(names));
     }
 
     private FileSupport checkFileSchema(long schemaId) {

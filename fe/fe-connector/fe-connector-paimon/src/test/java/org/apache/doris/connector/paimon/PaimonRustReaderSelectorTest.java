@@ -259,11 +259,30 @@ public class PaimonRustReaderSelectorTest {
                 false, false, false);
         long id = table.schema().id();
         DataFileMeta clean = keyedFile("clean.parquet", id, 0L);
+        Assertions.assertEquals("partial-update".equals(engine), reader.canPlanVectorSearch());
         Assertions.assertTrue(reader.canRead(split(clean)));
         // A raw snapshot rejects retracts independently. Use a merge to isolate the ignore-delete check.
         Assertions.assertTrue(reader.canRead(split(false, false, clean, keyedFile("next.parquet", id, 0L))));
         Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("deleted.parquet", id, 1L))));
         Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("unknown.parquet", id, null))));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"aggregation", "partial-update"})
+    public void auditRequiresJavaForLookupReducers(String engine) throws Exception {
+        Path location = new Path(fileLocation("audit-lookup-" + engine));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", DataTypes.INT())
+                .primaryKey("id").option("bucket", "1").option("deletion-vectors.enabled", "false")
+                .option("merge-engine", engine)
+                .option("changelog-producer", "lookup").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataSplit split = split(false, false, keyedFile("a.parquet", 0, 0L), keyedFile("b.parquet", 0, 0L));
+        Assertions.assertTrue(reader.canRead(split));
+        // Even level-zero inputs can turn a singleton UPDATE_AFTER into INSERT in Rust audit.
+        Assertions.assertFalse(reader.canReadAudit(split));
     }
 
     @ParameterizedTest

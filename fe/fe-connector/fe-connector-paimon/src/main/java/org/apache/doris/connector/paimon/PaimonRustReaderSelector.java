@@ -66,6 +66,7 @@ final class PaimonRustReaderSelector {
     private final boolean incrementalRead;
     private final boolean projectedVariant;
     private final boolean partialUpdateOrAggregateWithDeletionVectors;
+    private final boolean deduplicateIgnoreDelete;
     private final boolean usesReducer;
     private final boolean deletionVectorsMergeOnRead;
 
@@ -99,9 +100,9 @@ final class PaimonRustReaderSelector {
         boolean forceJniScanner = session != null && "true".equalsIgnoreCase(
                 session.getSessionProperties().get(FORCE_JNI_SCANNER));
         boolean restTokenTable = PaimonTableDescriptor.usesRestDataToken(table);
-        boolean unsupportedMergeOption = (mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
-                || mergeEngine == CoreOptions.MergeEngine.AGGREGATE)
-                && hasRustUnsupportedMergeOption(schema.options(), mergeEngine);
+        boolean unsupportedMergeOption = usesReducer && hasRustUnsupportedMergeOption(schema.options(), mergeEngine);
+        deduplicateIgnoreDelete = mergeEngine == CoreOptions.MergeEngine.DEDUPLICATE
+                && options.ignoreDelete();
         String scanMode = PaimonScanParams.withoutTimeTravelSelectors(schema)
                 .options().get(CoreOptions.SCAN_MODE.key());
         boolean scanModeSupported = scanMode == null || "default".equalsIgnoreCase(scanMode)
@@ -121,15 +122,21 @@ final class PaimonRustReaderSelector {
     }
 
     boolean canPlanVectorSearch() {
-        return scanCompatible && !incrementalRead && !projectedVariant && !capabilities.requiresDeleteCounts();
+        // Vector search plans its own files. A split-level delete check cannot reject the entire table.
+        return scanCompatible && !incrementalRead && !projectedVariant && !deduplicateIgnoreDelete;
     }
 
     boolean canReadAudit(DataSplit split) {
-        // Rust's aggregation and partial-update reducers omit lone deletes. Audit reads
-        // must retain their row kind, sequence number and original payload.
-        return !split.isStreaming() && (!usesReducer
-                || split.dataFiles().stream().allMatch(file -> file.deleteRowCount().orElse(-1L) == 0L))
-                && canRead(split);
+        if (split.isStreaming()) {
+            return false;
+        }
+        // Rust audit skips the lookup wrapper and can reduce a premerged value twice.
+        // Its reducers also omit lone deletes and can return the previous sequence number.
+        if (usesReducer && (table.coreOptions().changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP
+                || split.dataFiles().stream().anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L))) {
+            return false;
+        }
+        return canRead(split);
     }
 
     boolean canRead(DataSplit split) {

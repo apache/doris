@@ -78,6 +78,7 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.TimeZone;
 import java.util.function.Function;
 import java.util.stream.IntStream;
@@ -188,6 +189,70 @@ public class PaimonRustReaderCompatibilityTest {
         } finally {
             TimeZone.setDefault(previous);
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "lookup"})
+    public void lookupCompactionDoesNotSumTheBaseTwice(String producer) throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Map.of("write-only", "false", "merge-engine", "aggregation",
+                "fields.v.aggregate-function", "sum", "force-lookup", "true", "changelog-producer", producer,
+                "num-levels", "5"));
+        for (boolean base : List.of(true, false)) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (IOManager io = IOManager.create(temporaryFolder.resolve("spill").toString());
+                    BatchTableWrite write = builder.newWrite().withIOManager(io);
+                    BatchTableCommit commit = builder.newCommit()) {
+                if (base) {
+                    for (int i = 1; i <= 2000; i++) {
+                        write.write(GenericRow.of(i, 10));
+                    }
+                    write.compact(BinaryRow.EMPTY_ROW, 0, true);
+                } else {
+                    write.write(GenericRow.of(1, 3));
+                }
+                commit.commit(write.prepareCommit());
+            }
+        }
+        ReadBuilder builder = table.newReadBuilder();
+        DataSplit split = (DataSplit) builder.newScan().plan().splits().get(0);
+        // Lookup compaction has already folded the old 10 into 13 in the newer file.
+        Assertions.assertEquals(2, split.dataFiles().size());
+        Assertions.assertTrue(split.dataFiles().stream().allMatch(file -> file.level() > 0));
+        List<Integer> values = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = builder.newRead().createReader(split)) {
+            reader.forEachRemaining(row -> {
+                if (row.getInt(0) == 1) {
+                    values.add(row.getInt(1));
+                }
+            });
+        }
+        Assertions.assertEquals(List.of(13), values);
+        Assertions.assertEquals("lookup".equals(producer), new PaimonRustReaderCapabilities(table).canRead(split));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"orc", "parquet"})
+    public void wideTimestampRangeDependsOnPhysicalEncoding(String format) throws Exception {
+        Timestamp value = Timestamp.fromLocalDateTime(LocalDateTime.parse("2500-01-01T00:00"));
+        boolean rust = "parquet".equals(format);
+        FileStoreTable history = table(Schema.newBuilder().column("id", DataTypes.INT())
+                .column("v", DataTypes.TIMESTAMP(3)), Map.of("bucket", "-1", "file.format", format));
+        commit(history, GenericRow.of(1, value));
+        history.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.STRING(), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(history.fileIO(), history.location());
+        assertRead(evolved, rust, row -> row.getString(1).toString(), List.of("2500-01-01 00:00:00.000"));
+        DataSplit old = (DataSplit) evolved.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(evolved, Set.of(0)).canRead(old));
+
+        FileStoreTable keyed = table(DataTypes.TIMESTAMP(3), Map.of("file.format", format, "sequence.field", "v"));
+        for (int i = 0; i < 5; i++) {
+            commit(keyed, GenericRow.of(1, value));
+        }
+        assertRead(keyed, rust, row -> row.getTimestamp(1, 3), List.of(value));
+        // A hidden sequence field must still be decoded to choose the winning row.
+        DataSplit merge = (DataSplit) keyed.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertEquals(5, merge.dataFiles().size());
+        Assertions.assertEquals(rust, new PaimonRustReaderCapabilities(keyed, Set.of(0)).canRead(merge));
     }
 
     @Test
