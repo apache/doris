@@ -187,9 +187,15 @@ under the License.
                         <descriptor>src/main/resources/package.xml</descriptor>
                     </descriptors>
                     <archive>
-                        <manifest>
-                            <mainClass></mainClass>
-                        </manifest>
+                        <!-- Hudi checks Schema's package version when copying Avro field defaults. -->
+                        <manifestSections>
+                            <manifestSection>
+                                <name>org/apache/avro/</name>
+                                <manifestEntries>
+                                    <Implementation-Version>${avro.version}</Implementation-Version>
+                                </manifestEntries>
+                            </manifestSection>
+                        </manifestSections>
                     </archive>
                 </configuration>
                 <executions>
@@ -201,6 +207,24 @@ under the License.
                         </goals>
                     </execution>
                 </executions>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-failsafe-plugin</artifactId>
+                <executions>
+                    <execution>
+                        <goals>
+                            <goal>integration-test</goal>
+                            <goal>verify</goal>
+                        </goals>
+                    </execution>
+                </executions>
+                <configuration>
+                    <systemPropertyVariables>
+                        <scanner.jar>${project.build.directory}/${project.build.finalName}-jar-with-dependencies.jar</scanner.jar>
+                        <avro.version>${avro.version}</avro.version>
+                    </systemPropertyVariables>
+                </configuration>
             </plugin>
         </plugins>
     </build>
