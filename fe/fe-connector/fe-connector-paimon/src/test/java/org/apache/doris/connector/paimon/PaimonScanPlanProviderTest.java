@@ -2561,6 +2561,114 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void pinnedSequenceUsesItsHistoricalName(@TempDir Path warehouse) throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        TableSchema initial = manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("seq", DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()),
+                        DataTypes.FIELD(3, "b", DataTypes.INT())))
+                .primaryKey("id").option("bucket", "1").option("sequence.field", "seq").build());
+        manager.commitChanges(List.of(SchemaChange.renameColumn("seq", "ord")));
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = FileStoreTableFactory.create(io, location);
+        ops.schemaAt = new PaimonCatalogOps.PaimonSchemaSnapshot(
+                initial.id(), initial.fields(), List.of(), initial.primaryKeys());
+        PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(ops, PaimonCatalogProperties.of(Map.of()),
+                new RecordingConnectorContext());
+        PaimonTableHandle handle = new PaimonTableHandle("db", "ordered", List.of(), initial.primaryKeys());
+        ConnectorMvccSnapshot pin = ConnectorMvccSnapshot.builder().snapshotId(2L).schemaId(initial.id())
+                .property("scan.snapshot-id", "2").build();
+        Assertions.assertFalse(metadata.getTableSchema(null, handle, pin).getTableCapabilities()
+                .contains(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"collect,false", "nested_update,false", "nested_update,true", "nested_partial_update,true"})
+    public void validateOnlyComparedEventFields(String function, boolean keyed, @TempDir Path warehouse)
+            throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull()).primaryKey("id")
+                .column("events", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()),
+                        DataTypes.FIELD(3, "detail", DataTypes.ROW(DataTypes.FIELD(4, "a", DataTypes.INT()))))))
+                .option("write-only", "true").option("bucket", "1").option("merge-engine", "aggregation")
+                .option("aggregation.remove-record-on-delete", "false")
+                .option("fields.events.aggregate-function", function);
+        if (keyed) {
+            schema.option("fields.events.nested-key", "k");
+        }
+        manager.createTable(schema.build());
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of("id"));
+        ConnectorColumnHandle size = new PaimonColumnHandle("events", 1)
+                .withLogicalReadPaths(Map.of(List.of("events"), false));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(size)).build();
+        ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", "true"));
+        for (int i = 0; i < 3; i++) {
+            if (i == 1) {
+                manager.commitChanges(List.of(SchemaChange.addColumn(
+                        new String[] {"events", "element", "detail", "b"}, DataTypes.INT(), null, null)));
+                manager.commitChanges(List.of(SchemaChange.dropColumn(
+                        new String[] {"events", "element", "detail", "a"})));
+            }
+            FileStoreTable table = FileStoreTableFactory.create(io, location);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                GenericRow event = GenericRow.of(i == 1 ? 8 : 7, i == 0 ? GenericRow.of(11) : null);
+                write.write(GenericRow.ofKind(i == 2 ? RowKind.DELETE : RowKind.INSERT, 1,
+                        new org.apache.paimon.data.GenericArray(new Object[] {event})));
+                commit.commit(write.prepareCommit());
+            }
+            ops.table = table;
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            if (i == 2 && !keyed) {
+                // Losing detail would turn the old (7, ROW(11)) into a match for DELETE (7, NULL).
+                Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(session, request)).getMessage().contains("no common child"));
+            } else {
+                Assertions.assertFalse(provider.planScan(session, request).isEmpty());
+            }
+        }
+    }
+
+    @Test
+    public void timedMapMergeDoesNotComparePayload(@TempDir Path warehouse) throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull()).primaryKey("id")
+                .column("m", DataTypes.MAP(DataTypes.INT(), DataTypes.ROW(
+                        DataTypes.FIELD(2, "detail", DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT()))),
+                        DataTypes.FIELD(4, "ts", DataTypes.STRING()))))
+                .option("write-only", "true").option("bucket", "1").option("merge-engine", "aggregation")
+                .option("fields.m.aggregate-function", "merge_map_with_keytime").build());
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        for (int i = 1; i <= 2; i++) {
+            if (i == 2) {
+                manager.commitChanges(List.of(SchemaChange.addColumn(
+                        new String[] {"m", "value", "detail", "b"}, DataTypes.INT(), null, null)));
+                manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"m", "value", "detail", "a"})));
+            }
+            FileStoreTable table = FileStoreTableFactory.create(io, location);
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                GenericRow value = GenericRow.of(GenericRow.of(i), BinaryString.fromString(Integer.toString(i)));
+                write.write(GenericRow.of(1, new org.apache.paimon.data.GenericMap(Map.of(1, value))));
+                commit.commit(write.prepareCommit());
+            }
+            ops.table = table;
+        }
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        ConnectorColumnHandle size = new PaimonColumnHandle("m", 1).withLogicalReadPaths(Map.of(List.of("m"), false));
+        PaimonTableHandle handle = new PaimonTableHandle("db", "timed", List.of(), List.of("id"));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(size)).build();
+        Assertions.assertFalse(provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")), request)
+                .isEmpty());
+    }
+
+    @Test
     public void blobAnchorValidatesProjectedNestedFields(@TempDir Path warehouse) throws Exception {
         RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
         ops.table = evolvedSiblingTable(warehouse, true);

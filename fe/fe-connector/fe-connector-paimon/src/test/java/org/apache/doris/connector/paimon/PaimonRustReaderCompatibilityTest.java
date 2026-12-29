@@ -41,6 +41,7 @@ import org.apache.paimon.reader.RecordReader;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
+import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.sink.BatchTableCommit;
@@ -55,6 +56,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowKind;
 import org.apache.paimon.utils.HllSketchUtil;
 import org.apache.paimon.utils.InstantiationUtil;
+import org.apache.paimon.utils.JsonSerdeUtil;
 import org.apache.paimon.utils.RoaringBitmap32;
 import org.apache.paimon.utils.RoaringBitmap64;
 import org.apache.paimon.utils.ThetaSketch;
@@ -629,6 +631,8 @@ public class PaimonRustReaderCompatibilityTest {
             Map<String, String> options = new HashMap<>(aggregate("nested_update"));
             options.put("fields.v." + key, key.equals("count-limit") ? "２" : ",");
             FileStoreTable table = table(nested, options);
+            Assertions.assertEquals(table.schema().options(), PaimonRustReaderCapabilities.scanSchema(
+                    table.schema()).options());
             for (int i = 1; i <= 5; i++) {
                 commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(i)})));
             }
@@ -1329,6 +1333,35 @@ public class PaimonRustReaderCompatibilityTest {
         List<Split> splits = table.newReadBuilder().newScan().plan().splits();
         Assertions.assertEquals(1, splits.size());
         Assertions.assertTrue(capabilities.canRead((DataSplit) splits.get(0)));
+    }
+
+    @Test
+    public void distinctRowCollectionUsesEqualityAcrossRetractions() throws Exception {
+        for (boolean limited : List.of(false, true)) {
+            Map<String, String> options = new HashMap<>(Map.of("merge-engine", "aggregation",
+                    "fields.default-aggregate-function", "collect", "fields.v.distinct", "true",
+                    "aggregation.remove-record-on-delete", "false"));
+            if (limited) {
+                options.put("fields.v.count-limit", "1");
+            }
+            FileStoreTable table = table(DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.DOUBLE()))),
+                    options);
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {null})));
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7.0)})));
+            PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table);
+            for (boolean retract : List.of(false, true)) {
+                if (retract) {
+                    commit(table, GenericRow.ofKind(RowKind.DELETE, 1, new GenericArray(new Object[0])));
+                }
+                List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+                Assertions.assertEquals(1, splits.size());
+                Assertions.assertTrue(capabilities.canRead((DataSplit) splits.get(0)));
+            }
+            TableSchema scan = JsonSerdeUtil.fromJson(PaimonTableDescriptor.describeForScan(
+                    table, "db", "events", Map.of()).getSchemaJson(), TableSchema.class);
+            Assertions.assertFalse(scan.options().containsKey("fields.v.count-limit"));
+            Assertions.assertEquals(limited, table.schema().options().containsKey("fields.v.count-limit"));
+        }
     }
 
     @Test

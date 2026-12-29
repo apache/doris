@@ -82,7 +82,8 @@ final class PaimonRustReaderCapabilities {
                         && needsJavaMergeTypes(schema, options, requiresReduction));
         // Partial-update sequence groups run the same field reducers as aggregation.
         incompatibleRetractions = schema != null && requiresReduction
-                && schema.fields().stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
+                && schema.fields().stream().filter(field -> !schema.primaryKeys().contains(field.name()))
+                        .anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema);
@@ -316,7 +317,31 @@ final class PaimonRustReaderCapabilities {
         // An empty floating sum must negate +0.0. Array retractions can compare nested
         // maps in entry order (nested_update) or scan every pair of keys (collect).
         return ("sum".equals(function) && field.type().is(DataTypeFamily.APPROXIMATE_NUMERIC))
-                || "nested_update".equals(function) || "collect".equals(function);
+                || "nested_update".equals(function)
+                || ("collect".equals(function) && !isDistinctRow(field.type(), "fields." + field.name(), options));
+    }
+
+    private static boolean isDistinctRow(DataType type, String prefix, Map<String, String> options) {
+        return type instanceof ArrayType array && array.getElementType() instanceof RowType
+                && Boolean.parseBoolean(options.get(prefix + ".distinct"));
+    }
+
+    static TableSchema scanSchema(TableSchema schema) {
+        Map<String, String> options = schema.options();
+        if (options.keySet().stream().noneMatch(key -> key.endsWith(".count-limit"))) {
+            return schema;
+        }
+        // Java applies count-limit to nested_update only. Rust also truncates
+        // collect, so remove the limit only for that reducer in the scan descriptor.
+        Map<String, String> scan = new HashMap<>(options);
+        for (DataField field : schema.fields()) {
+            String prefix = "fields." + field.name();
+            if ("collect".equals(options.getOrDefault(prefix + ".aggregate-function",
+                    options.get("fields.default-aggregate-function")))) {
+                scan.remove(prefix + ".count-limit");
+            }
+        }
+        return schema.copy(scan);
     }
 
     static boolean hasCompatibleAggregates(TableSchema schema) {
@@ -436,11 +461,11 @@ final class PaimonRustReaderCapabilities {
             case "product":
                 return type.isAnyOf(DataTypeFamily.INTEGER_NUMERIC, DataTypeFamily.APPROXIMATE_NUMERIC);
             case "collect":
-                // Java uses an unordered set for scalars. ROW uses ordered equality,
-                // but Java's generated comparator dereferences a prior null element.
-                return type instanceof ArrayType array && !options.containsKey(prefix + ".count-limit")
-                        && (!Boolean.parseBoolean(options.get(prefix + ".distinct"))
-                                || (array.getElementType() instanceof RowType row && !needsJavaComparison(row)));
+                // Java's scalar set is unordered and its ROW comparator dereferences
+                // prior nulls. Rust uses null-safe Java equality here, not sort order.
+                return isDistinctRow(type, prefix, options) || (type instanceof ArrayType
+                        && !Boolean.parseBoolean(options.get(prefix + ".distinct"))
+                        && !options.containsKey(prefix + ".count-limit"));
             case "merge_map":
                 // Rust scans the accumulated keys for each new entry, even for disjoint maps.
                 return false;

@@ -114,6 +114,11 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             Function function = generators.get(i);
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(
                     generatorOutput.getExprId().asInt());
+            if (logicalOnly) {
+                // An unused generated value contributes only cardinality. Drop its
+                // marker before interpreting paths as fields of a synthetic tuple.
+                accessPaths = accessPaths.stream().filter(access -> !access.isUnused()).toList();
+            }
             if (function instanceof Explode || function instanceof ExplodeOuter) {
                 if (accessPaths.isEmpty()) {
                     function.children().forEach(exprCollector::collectGeneratorCardinality);

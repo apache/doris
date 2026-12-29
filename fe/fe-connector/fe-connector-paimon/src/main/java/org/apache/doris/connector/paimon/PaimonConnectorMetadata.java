@@ -527,6 +527,11 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
                 return false;
             }
             if (!source.primaryKeys().isEmpty()) {
+                // A rename updates live sequence.field, but a pinned scan restores
+                // the historical name. Do not prune its comparison inputs by live names.
+                if (schemaId != source.schema().id()) {
+                    return false;
+                }
                 CoreOptions options = source.coreOptions();
                 List<String> sequence = options.sequenceField();
                 boolean reduction = options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE

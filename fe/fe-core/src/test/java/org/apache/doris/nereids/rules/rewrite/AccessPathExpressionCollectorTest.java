@@ -23,6 +23,7 @@ import org.apache.doris.nereids.rules.rewrite.NestedColumnPruning.DataTypeAccess
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.LargeIntLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.types.IntegerType;
@@ -42,6 +43,24 @@ import java.util.List;
 import java.util.Locale;
 
 public class AccessPathExpressionCollectorTest {
+
+    @Test
+    public void unnormalizedOrdinalRetainsPhysicalPositions() {
+        StructType type = new StructType(List.of(new StructField("a", IntegerType.INSTANCE, true, ""),
+                new StructField("b", IntegerType.INSTANCE, true, ""),
+                new StructField("c", IntegerType.INSTANCE, true, "")));
+        SlotReference slot = new SlotReference("s", type);
+        for (boolean logical : List.of(false, true)) {
+            Multimap<Integer, CollectAccessPathResult> paths = ArrayListMultimap.create();
+            AccessPathExpressionCollector collector = new AccessPathExpressionCollector(null, paths, true, false,
+                    logical);
+            collector.collect(new ElementAt(slot, new IntegerLiteral(2)));
+            collector.collect(new ElementAt(slot, new StringLiteral("c")));
+            List<CollectAccessPathResult> results = new ArrayList<>(paths.get(slot.getExprId().asInt()));
+            Assertions.assertEquals(logical ? List.of("s", "b") : List.of("s"), results.get(0).getPath());
+            Assertions.assertEquals(List.of("s", "c"), results.get(1).getPath());
+        }
+    }
 
     @Test
     public void testWideOrdinalDoesNotPruneToWrappedField() {

@@ -149,6 +149,7 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiPredicate;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -3184,7 +3185,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final Set<Long> checkedFullSchemas = new HashSet<>();
         private final Map<Long, RowType> nestedSchemas = new HashMap<>();
         private final Map<Long, Set<Integer>> checkedNestedFields = new HashMap<>();
-        private NativeCastChecks mergeChecks;
+        private final Map<Boolean, Consumer<DataSplit>> mergeChecks = new HashMap<>();
 
         NativeCastChecks(PaimonTableHandle handle, FileStoreTable branch, Map<Long, Boolean> casts,
                 Supplier<RowType> projection) {
@@ -3211,7 +3212,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
 
-        private RowType mergeInputs() {
+        private Consumer<DataSplit> mergeValidator(boolean retracts) {
+            List<DataField> inputs = new ArrayList<>();
+            Map<String, Map<List<String>, Boolean>> comparisons = new HashMap<>();
             CoreOptions options = branch.coreOptions();
             Set<String> required = new HashSet<>(options.sequenceField());
             required.addAll(branch.primaryKeys());
@@ -3238,33 +3241,74 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     }
                 });
             }
-            List<DataField> inputs = new ArrayList<>();
             for (DataField field : branch.rowType().getFields()) {
                 if (!field.type().is(DataTypeFamily.CONSTRUCTED)) {
                     continue;
                 }
-                if (required.contains(field.name()) || (projected.contains(field.id())
-                        && (partial || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE)
-                        && comparesChildren(field.name(), branch.options()))) {
+                if (required.contains(field.name())) {
                     inputs.add(field);
+                } else if (projected.contains(field.id())
+                        && (partial || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE)) {
+                    Map<List<String>, Boolean> paths = comparisonPaths(field, options, retracts);
+                    if (!paths.isEmpty()) {
+                        inputs.add(field);
+                        comparisons.put(field.name().toLowerCase(Locale.ROOT), paths);
+                    }
                 }
             }
-            return new RowType(inputs);
+            NativeCastChecks checks = new NativeCastChecks(handle, branch, casts, () -> new RowType(inputs));
+            return split -> {
+                if (!inputs.isEmpty()) {
+                    for (DataFileMeta file : split.dataFiles()) {
+                        checks.validateNestedFile(file, null, comparisons, 0);
+                    }
+                }
+            };
         }
 
-        private static boolean comparesChildren(String name, Map<String, String> options) {
-            String prefix = "fields." + name;
-            String function = options.getOrDefault(prefix + ".aggregate-function",
-                    options.getOrDefault("fields.default-aggregate-function", ""));
-            // Equality, nested keys and ordering affect which elements survive, even
-            // when the final projection only asks for the size or another child.
-            return switch (function) {
-                case "collect" -> Boolean.parseBoolean(options.get(prefix + ".distinct"));
-                case "nested_update", "nested_partial_update" -> options.containsKey(prefix + ".nested-key")
-                        || options.containsKey(prefix + ".nested-sequence-field");
-                case "min", "max", "merge_map_with_keytime" -> true;
-                default -> false;
-            };
+        private Map<List<String>, Boolean> comparisonPaths(DataField field, CoreOptions options, boolean retracts) {
+            String name = field.name();
+            String function = branch.options().getOrDefault("fields." + name + ".aggregate-function",
+                    branch.options().getOrDefault("fields.default-aggregate-function", ""));
+            // Keyless retractions compare entire elements. Keyed reducers inspect only
+            // keys and ordering fields, so an unrelated payload may still be unreadable.
+            retracts = retracts && !options.fieldAggIgnoreRetract(name);
+            Map<List<String>, Boolean> whole = Map.of(List.of(), true);
+            switch (function) {
+                case "collect":
+                    return options.fieldCollectAggDistinct(name) || retracts ? whole : Map.of();
+                case "nested_update":
+                case "nested_partial_update":
+                    List<String> keys = options.fieldNestedUpdateAggNestedKey(name);
+                    if (keys.isEmpty()) {
+                        return retracts ? whole : Map.of();
+                    }
+                    Map<List<String>, Boolean> paths = new HashMap<>();
+                    for (String key : keys) {
+                        paths.put(List.of("*", key), true);
+                    }
+                    if ("nested_update".equals(function)) {
+                        for (String order : options.fieldNestedUpdateAggNestedSequenceField(name)) {
+                            paths.put(List.of("*", order), true);
+                        }
+                    }
+                    return paths;
+                case "merge_map":
+                    return Map.of(List.of("KEYS"), true);
+                case "merge_map_with_keytime":
+                    if (field.type() instanceof MapType map && map.getValueType() instanceof RowType row) {
+                        String ts = options.fieldMergeMapTsField(name);
+                        // A map lookup consumes its keys as well as the selected value field.
+                        return Map.of(List.of("*", ts == null ? row.getFieldNames().get(row.getFieldCount() - 1) : ts),
+                                true);
+                    }
+                    return whole;
+                case "min":
+                case "max":
+                    return whole;
+                default:
+                    return Map.of();
+            }
         }
 
         private void validateNestedProjection(DataSplit split,
@@ -3276,14 +3320,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
             if (!split.isStreaming() && !split.rawConvertible() && !branch.primaryKeys().isEmpty()) {
                 // A narrower raw read of the same schema cannot certify a merge input.
-                if (mergeChecks == null) {
-                    mergeChecks = new NativeCastChecks(handle, branch, casts, this::mergeInputs);
-                }
-                if (mergeChecks.projection.get().getFieldCount() > 0) {
-                    for (DataFileMeta file : split.dataFiles()) {
-                        mergeChecks.validateNestedFile(file, null, Map.of(), 0);
-                    }
-                }
+                boolean retracts = split.dataFiles().stream().anyMatch(f -> f.deleteRowCount().orElse(-1L) != 0);
+                mergeChecks.computeIfAbsent(retracts, this::mergeValidator).accept(split);
             }
             if (branch.coreOptions().dataEvolutionEnabled() && split.dataFiles().size() > 1
                     && split.dataFiles().stream().allMatch(file -> file.firstRowId() != null)) {

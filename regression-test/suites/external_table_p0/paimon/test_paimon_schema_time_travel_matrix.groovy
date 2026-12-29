@@ -207,6 +207,12 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 (1, array(named_struct('ignored', 0, 'detail', 7))),
                 (2, array(named_struct('ignored', 7, 'detail', 0)));
 
+            DROP TABLE IF EXISTS paimon.${dbName}.ordinal_events;
+            CREATE TABLE paimon.${dbName}.ordinal_events (
+                id INT, events ARRAY<STRUCT<a: INT, b: INT, c: INT>>
+            ) USING paimon;
+            INSERT INTO paimon.${dbName}.ordinal_events SELECT 1, array(struct(0,7,9));
+
             DROP TABLE IF EXISTS paimon.${dbName}.shape_history;
             CREATE TABLE paimon.${dbName}.shape_history (
                 id INT, events ARRAY<STRUCT<keep: INT, detail: STRUCT<a: INT>>>
@@ -219,10 +225,14 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
 
             DROP TABLE IF EXISTS paimon.${dbName}.pair_history;
             CREATE TABLE paimon.${dbName}.pair_history (
-                id INT, m MAP<STRING, STRUCT<keep: INT, detail: STRUCT<a: INT>>>
+                id INT, m MAP<STRING, STRUCT<keep: INT, detail: STRUCT<a: INT>>>,
+                indexed MAP<INT, STRUCT<keep: INT, detail: STRUCT<a: INT>>>
             ) USING paimon;
             INSERT INTO paimon.${dbName}.pair_history VALUES
-                (1, map('k', named_struct('keep', 7, 'detail', named_struct('a', 11))));
+                (1, map('k', named_struct('keep', 7, 'detail', named_struct('a', 11))),
+                    map(7, named_struct('keep', 7, 'detail', named_struct('a', 11))));
+            ALTER TABLE paimon.${dbName}.pair_history ADD COLUMN indexed.value.detail.b INT;
+            ALTER TABLE paimon.${dbName}.pair_history DROP COLUMN indexed.value.detail.a;
             ALTER TABLE paimon.${dbName}.pair_history ADD COLUMN m.value.detail.b INT;
             ALTER TABLE paimon.${dbName}.pair_history DROP COLUMN m.value.detail.a;
 
@@ -658,12 +668,24 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("""select size(cast(events as array<struct<keep:bigint,detail:struct<b:int>>>)),
                         size(array_map(x -> x,events)), size(array_map(x -> 1,array_map(y -> 1,events)))
                         from shape_history""", [[2,2,2]])
+                check("select array_map(x -> size(array_repeat(x,2)),events)[1] from shape_history", [[2]])
+                check("select size(array_map(x -> named_struct('item',x),events)) from shape_history", [[2]])
+                test {
+                    sql """select size(array_repeat(assert_true(events[1].detail is null,'unexpected detail'),2))
+                            from shape_history"""
+                    exception "no common child"
+                }
+                check("""select /*+ SET_VAR(disable_nereids_expression_rules='NORMALIZE_ELEMENT_AT') */ id
+                        from ordinal_events inner join unnest(events) as x(e)
+                        on struct_element(e,2)=7 and struct_element(e,'c')=9""", [[1]])
                 check("select count(payload) from sibling_history", [[2]])
                 check('select 1 from cardinality_history$ro', [[1]])
                 check("""select size(events), if(events[1] is null,1,0), events[1].b,
                                 if(events[2] is null,1,0), events[2].b from anchored_history""",
                         [[2,0,null,0,null]], ["parquet"], ["rust"])
                 check("select count(events[1]), count(size(events)) from shape_history", [[1,1]])
+                check("""select map_keys(cast(indexed as map<bigint,struct<keep:int,detail:struct<b:int>>>))[1]
+                        from pair_history""", [[7]])
                 check("select count(map_size(m)) from pair_history", [[1]])
                 check("select array_enumerate(events)[2] from shape_history", [[2]])
                 check("""select size(array_zip(events,events)), size(array_split(events,[false,true])),
@@ -708,6 +730,10 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                         on struct_element(e,'keep')=7""", [[1]])
                 check("""select if(pair is null,1,0) from shape_history
                         lateral view explode(events,[10,20]) x as pair""", [[0],[0]])
+                check("""select size(array_repeat(pair,2)) from pair_history
+                        lateral view explode_map(m) x as pair""", [[2]])
+                check("""select size(array_repeat(pair,2)) from shape_history
+                        lateral view explode(events,[10,20]) x as pair""", [[2],[2]])
                 check("""select if(pair is null,1,0) from pair_history
                         lateral view explode_map(m) x as pair""", [[0]])
                 test {

@@ -194,12 +194,12 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                     'sequence.field'='seq', 'fields.v.aggregate-function'='last_value');
             INSERT INTO paimon.${database}.ordered_rows SELECT 1, struct(2,1.0D), 10;
             INSERT INTO paimon.${database}.ordered_rows SELECT 1, struct(1,2.0D), 20;
-            CREATE TABLE paimon.${database}.distinct_rows (id INT, v ARRAY<STRUCT<k:INT,b:INT>>)
+            CREATE TABLE paimon.${database}.distinct_rows (id INT, v ARRAY<STRUCT<k:INT,b:DOUBLE>>)
                 USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
                     'deletion-vectors.enabled'='false', 'merge-engine'='aggregation',
-                    'fields.v.aggregate-function'='collect', 'fields.v.distinct'='true');
-            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(1,5));
-            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(2,5));
+                    'fields.v.aggregate-function'='collect', 'fields.v.distinct'='true', 'fields.v.count-limit'='1');
+            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(1,5.0D));
+            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(2,5.0D));
         """
         // Only the old partition needs SDK string casts. New files must remain eligible.
         sql "ALTER TABLE mixed_history MODIFY COLUMN v VARCHAR(3) NULL"
@@ -288,7 +288,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             }
             // The unselected first child decides both the winner and row equality.
             check("select struct_element(seq,'b'),v from ordered_rows", [[1.0,10]], ["jni"], ["jni"])
-            check("select struct_element(v[2],'b') from distinct_rows", [[5]], ["jni"], ["rust"])
+            check("select struct_element(v[2],'b') from distinct_rows", [[5.0]], ["jni"], ["rust"])
             check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
             check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["jni"])
             check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["jni"])
@@ -431,8 +431,8 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
         // Java's ROW equaliser cannot compare a prior null with a non-null element.
         // Append that group only after checking the non-null case through both readers.
         spark_paimon_multi """
-            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(cast(null as struct<k:int,b:int>));
-            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(struct(7,5));
+            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(cast(null as struct<k:int,b:double>));
+            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(struct(7,5.0D));
         """
         sql "refresh table distinct_rows"
         def settings = ["enable_file_scanner_v2", "enable_profile", "force_jni_scanner", "enable_paimon_rust_reader"]
