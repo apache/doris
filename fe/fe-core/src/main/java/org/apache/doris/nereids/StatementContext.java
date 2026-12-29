@@ -428,13 +428,23 @@ public class StatementContext implements Closeable {
                 return Pair.of(key.getJdbcClient(), new HashMap<>());
             }).second.computeIfAbsent(query, catalog::getColumnsFromQuery);
         }
+        synchronized (catalog) {
+            validateQueryBinding(catalog, query);
+            return querySchemas.get(catalog).second.get(query);
+        }
+    }
+
+    /** Call under the catalog monitor so reset cannot retire the client during binding or scan setup. */
+    public void validateQueryBinding(JdbcExternalCatalog catalog, String query) {
+        if (querySchemas == null) {
+            return;
+        }
         // DROP/CREATE can replace the catalog and ALTER can replace just its client. Never
         // prepare a cache miss under the planner's table locks or reuse the old client's columns.
         Pair<JdbcClient, Map<String, List<Column>>> cached = querySchemas.get(catalog);
         if (cached == null || cached.first != catalog.getJdbcClient() || !cached.second.containsKey(query)) {
             throw new AnalysisException("JDBC query catalog changed during planning, please retry");
         }
-        return cached.second.get(query);
     }
 
     private boolean hasAnyPlanReadLockTable() {
