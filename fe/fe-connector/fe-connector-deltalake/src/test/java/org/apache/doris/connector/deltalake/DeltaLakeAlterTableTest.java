@@ -540,7 +540,7 @@ class DeltaLakeAlterTableTest {
         ddl.addColumn(null, handle, column("x,y"), null);
         ddl.setClusteringColumns(null, handle, List.of("x,y", "KEY"));
         Snapshot clustered = latest();
-        Assertions.assertEquals(List.of("x,y", "Key"), DeltaKernelCompat.clusteringColumns(clustered).stream()
+        Assertions.assertEquals(List.of("x,y", "Key"), clustered.getClusteringColumnInfos().orElseThrow().stream()
                 .map(info -> info.getLogicalColumn().getNames()[0]).toList());
         String property = DeltaLakeSchemaBuilder.build("table", clustered,
                 DeltaLakeCatalogProperties.of(Map.of("warehouse", warehouse.toString())))
@@ -552,7 +552,7 @@ class DeltaLakeAlterTableTest {
                 () -> ddl.setClusteringColumns(null, handle, List.of("missing")));
         Assertions.assertEquals(2, latest().getVersion());
         ddl.setClusteringColumns(null, handle, List.of());
-        Assertions.assertTrue(DeltaKernelCompat.clusteringColumns(latest()).isEmpty());
+        Assertions.assertTrue(latest().getClusteringColumnInfos().orElse(List.of()).isEmpty());
         Assertions.assertEquals(3, latest().getVersion());
     }
 
@@ -565,11 +565,11 @@ class DeltaLakeAlterTableTest {
         Assertions.assertEquals(1, snapshot.getVersion());
         Assertions.assertEquals("true", snapshot.getTableProperties().get("delta.appendOnly"));
         Assertions.assertFalse(snapshot.getTableProperties().containsKey(DeltaLakeDdl.CLUSTERING_COLUMNS));
-        Assertions.assertEquals(List.of("Part", "Key"), DeltaKernelCompat.clusteringColumns(snapshot).stream()
+        Assertions.assertEquals(List.of("Part", "Key"), snapshot.getClusteringColumnInfos().orElseThrow().stream()
                 .map(info -> info.getLogicalColumn().getNames()[0]).toList());
         Assertions.assertThrows(DorisConnectorException.class, () -> ddl.dropColumn(null, handle, "Part"));
         ddl.setTableProperties(null, handle, Map.of(DeltaLakeDdl.CLUSTERING_COLUMNS, ""));
-        Assertions.assertTrue(DeltaKernelCompat.clusteringColumns(latest()).isEmpty());
+        Assertions.assertTrue(latest().getClusteringColumnInfos().orElse(List.of()).isEmpty());
         ddl.dropColumn(null, handle, "Part");
         Assertions.assertEquals(3, latest().getVersion());
     }
