@@ -489,30 +489,6 @@ bool ColumnMapping::reads_nullability_only() const {
            remove_nullable(file_type)->get_primitive_type() == TYPE_BOOLEAN;
 }
 
-bool ColumnMapping::requires_string_truncation() const {
-    if (table_type == nullptr) {
-        return false;
-    }
-    const auto target = remove_nullable(table_type);
-    const auto primitive = target->get_primitive_type();
-    if (primitive != TYPE_VARCHAR && primitive != TYPE_CHAR) {
-        return false;
-    }
-    const auto target_len = assert_cast<const DataTypeString&>(*target).len();
-    if (target_len <= 0) {
-        return false;
-    }
-    if (file_type == nullptr) {
-        return true;
-    }
-    const auto source = remove_nullable(file_type);
-    if (!is_string_type(source->get_primitive_type())) {
-        return true;
-    }
-    const auto file_len = assert_cast<const DataTypeString&>(*source).len();
-    return file_len < 0 || target_len < file_len;
-}
-
 std::string ColumnDefinition::debug_string() const {
     std::ostringstream out;
     out << "ColumnDefinition{name=" << name << ", identifier=" << field_debug_string(identifier)
@@ -1539,11 +1515,8 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
 
     if (expr->node_type() == TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR) {
         // The reader evaluates the entire conjunct. A sibling of the lambda can also
-        // reference a column that changes during table materialization.
+        // reference a nested column whose layout differs from the table.
         const auto& indices = rewrite_context->predicate_indices;
-        const auto* state = rewrite_context->runtime_state;
-        const bool truncate =
-                state != nullptr && state->query_options().truncate_char_or_varchar_columns;
         for (const auto& mapping : filter_mappings) {
             if (!mapping.file_local_id.has_value() ||
                 std::ranges::find(indices, mapping.global_index) == indices.end()) {
@@ -1554,7 +1527,7 @@ static VExprSPtr rewrite_table_expr_to_file_expr(
             const bool needs_table_layout =
                     nested && (!mapping.is_trivial ||
                                !same_struct_field_names(mapping.table_type, mapping.file_type));
-            if (needs_table_layout || (truncate && mapping.requires_string_truncation())) {
+            if (needs_table_layout) {
                 *can_localize = false;
                 return expr;
             }

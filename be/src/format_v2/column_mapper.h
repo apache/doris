@@ -175,9 +175,6 @@ struct ColumnMapping {
     // Derive this from the current shape so real-value dependencies can widen it later.
     bool reads_nullability_only() const;
 
-    // Whether the table's CHAR/VARCHAR bound requires truncation when the option is enabled.
-    bool requires_string_truncation() const;
-
     std::string debug_string() const;
 };
 
