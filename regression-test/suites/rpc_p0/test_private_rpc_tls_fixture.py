@@ -27,6 +27,7 @@ from unittest.mock import patch
 from private_rpc_tls_fixture import Fixture, PORTS, engine_environment, package_root, reserve_ports
 
 
+@patch.dict(os.environ, {"DORIS_JDK_21": "/test/jdk21"})
 class PrivateRpcTlsFixtureTest(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
@@ -180,9 +181,9 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
 
     def test_engines_do_not_inherit_runner_credentials(self):
         with patch.dict(os.environ, {"GH_TOKEN": "test-only", "AWS_SECRET_ACCESS_KEY": "test-only",
-                                     "JAVA_HOME": "/test/jdk", "BASH_ENV": "/test/startup"}):
+                                     "JAVA_HOME": "/test/jdk17", "BASH_ENV": "/test/startup"}):
             environment = engine_environment()
-            self.assertEqual("/test/jdk", environment["JAVA_HOME"])
+            self.assertEqual("/test/jdk21", environment["JAVA_HOME"])
             self.assertNotIn("GH_TOKEN", environment)
             self.assertNotIn("AWS_SECRET_ACCESS_KEY", environment)
             self.assertNotIn("BASH_ENV", environment)
