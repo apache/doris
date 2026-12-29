@@ -173,8 +173,7 @@ public class ExpressionUtils {
         return expression.anyMatch(expr -> expr instanceof NonNullable
                         && ((NonNullable) expr).child().nullable())
                 && input.anyMatch(plan -> plan instanceof Filter || plan instanceof Join || plan instanceof Limit
-                        || plan instanceof Except || plan instanceof Intersect || plan instanceof Generate
-                        || plan instanceof LogicalCTEConsumer || plan instanceof PhysicalCTEConsumer);
+                        || plan instanceof Except || plan instanceof Intersect || plan instanceof Generate);
     }
 
     private static boolean isUnsafeDateArithmetic(Expression expression) {

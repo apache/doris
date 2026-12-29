@@ -151,6 +151,7 @@ suite("partition_union_nullability") {
         contains "VUNION"
         contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
         contains "CBO."
+        contains "-> dim_metric"
         contains "runtime filters:"
     }
     order_qt_union_rewrite_probe_not_in_rbo probeQuery
@@ -191,6 +192,24 @@ suite("partition_union_nullability") {
           AND concat(d.marker, l.tag) = 'd1x'
     """
 
+    // Exercise virtual-column CSE guard: repeated NonNullable over nullable MV column must not be
+    // extracted into a scan virtual column while safe sibling expressions remain eligible.
+    def cseQuery = """
+        SELECT /*+ USE_MV(mtmv_union_nullability_mv) */
+               f.event_date, f.row_id,
+               d.metric AS m1, d.metric AS m2,
+               concat(d.marker, md5(cast(f.row_id as varchar))) AS tag1,
+               md5(cast(f.row_id as varchar)) AS tag2
+        FROM mtmv_union_nullability_fact f
+        INNER JOIN mtmv_union_nullability_dim d ON f.dim_id = d.dim_id
+        INNER JOIN mtmv_union_nullability_lookup l ON d.metric = l.metric
+        WHERE f.event_date >= '2026-02-01'
+          AND f.event_date < '2026-02-04'
+          AND f.selected_flag = 1
+          AND d.metric > d.dim_id
+          AND l.keep_flag = 1
+    """
+
     sql "SET pre_materialized_view_rewrite_strategy = FORCE_IN_RBO"
     explain {
         sql unionQuery
@@ -205,6 +224,7 @@ suite("partition_union_nullability") {
         contains "VUNION"
         contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
         contains "RBO."
+        contains "-> dim_metric"
         contains "runtime filters:"
     }
     order_qt_union_rewrite_probe_force_in_rbo probeQuery
@@ -219,9 +239,22 @@ suite("partition_union_nullability") {
     }
     order_qt_union_rewrite_filter_pushdown_force_in_rbo filterPushdownQuery
 
+    sql "SET experimental_enable_virtual_slot_for_cse = true"
+    explain {
+        sql cseQuery
+        contains "VUNION"
+        contains "mtmv_union_nullability_mv(mtmv_union_nullability_mv)"
+        contains "RBO."
+        contains "-> dim_metric"
+        notContains "VIRTUAL COLUMNS:"
+    }
+    order_qt_union_rewrite_cse_force_in_rbo cseQuery
+    sql "SET experimental_enable_virtual_slot_for_cse = false"
+
     sql "SET enable_materialized_view_rewrite = false"
     order_qt_base_query unionQuery
     order_qt_base_probe_query probeQuery
     qt_base_topn_query topnQuery
     order_qt_base_filter_pushdown_query filterPushdownQuery
+    order_qt_base_cse_query cseQuery
 }

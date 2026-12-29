@@ -84,8 +84,13 @@ abstract class AbstractRuntimeFilterPushDownVisitor<C> extends PlanVisitor<Boole
 
     static boolean hasSensitiveExpressions(Plan plan) {
         // A scan filter can remove rows before any expression on this operator is evaluated.
-        // For example, assert_true on an unrelated Project output must still see those rows.
-        return plan.getExpressions().stream().anyMatch(Expression::containsVolatileOrNoneMovableExpression);
+        // For example, assert_true or a user-written non_nullable(nullable_expr) on an unrelated
+        // Project output must still see those rows.
+        return plan.getExpressions().stream().anyMatch(
+                expr -> expr.containsVolatileOrNoneMovableExpression()
+                        || expr.anyMatch(e -> e instanceof NonNullable
+                                && ((NonNullable) e).child().nullable()
+                                && !((NonNullable) e).isFromOptimizer()));
     }
 
     @Override
@@ -129,7 +134,8 @@ abstract class AbstractRuntimeFilterPushDownVisitor<C> extends PlanVisitor<Boole
         }
         for (Slot slot : probeExpr.getInputSlots()) {
             Expression virtualExpr = virtualColumnMap.get(slot.getExprId());
-            if (virtualExpr != null && virtualExpr.containsType(NonNullable.class)) {
+            if (virtualExpr != null && virtualExpr.anyMatch(
+                    e -> e instanceof NonNullable && ((NonNullable) e).child().nullable())) {
                 return true;
             }
         }
