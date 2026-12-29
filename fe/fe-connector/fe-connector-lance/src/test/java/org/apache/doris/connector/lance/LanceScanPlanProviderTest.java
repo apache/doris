@@ -134,6 +134,12 @@ class LanceScanPlanProviderTest {
         Assertions.assertFalse(plainProperties.containsKey(ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS));
         provider.populateScanLevelParams(params, plainProperties);
         Assertions.assertFalse(params.isSetBlobReadResources());
+
+        Map<String, String> lazyProperties = provider.getScanNodePropertiesResult(session,
+                handle.withLazyColumns(Collections.singletonList("IMAGE")),
+                Collections.singletonList(new NamedColumnHandle("id")), Optional.empty()).getProperties();
+        provider.populateScanLevelParams(params, lazyProperties);
+        Assertions.assertEquals(3, params.getBlobReadResources().get("Image").getLanceResource().getVersion());
     }
 
     @Test

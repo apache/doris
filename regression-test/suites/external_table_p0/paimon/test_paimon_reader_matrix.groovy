@@ -258,7 +258,6 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 check("select id from ${gone} where v <=> null", [[2]])
                 check("select id from ${gone} where v is not null", [[3]])
                 String zeros = "zeros_${fmt}"
-                // Raw Avro splits also have a native file reader when Rust is disabled.
                 check("select id from ${zeros} order by id", [[1],[2],[3],[4],[5]], [fmt], ["rust"])
                 ["cast('0.0' as double)", "cast('-0.0' as double)"].each { z ->
                     ["d = ${z}", "d <=> ${z}", "d in (${z},42)", "d between ${z} and ${z}"].each { pred ->

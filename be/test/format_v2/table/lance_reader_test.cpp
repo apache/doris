@@ -1439,6 +1439,20 @@ TEST(LanceTableReaderSnapshotTest, RejectsSearchSplitsAndRowIdFetchesWithoutFixe
         EXPECT_TRUE(reader.close().ok());
     }
 
+    RuntimeProfile scan_profile("lance_unpinned_row_id_scan");
+    TFileScanRangeParams plain_params;
+    LanceTableReader plain;
+    const Columns row_id_columns {projected_column(
+            BeConsts::GLOBAL_ROWID_COL + std::string("plain"), TYPE_STRING, false)};
+    ASSERT_TRUE(init_reader(&plain, row_id_columns, &state, &scan_profile, &plain_params).ok());
+    const auto scan_status =
+            prepare_range(&plain, make_lance_range(dataset_uri, 0, fixture.fragment_ids),
+                          GlobalRowIdContext {.backend_id = 1, .file_id = 2});
+    ASSERT_FALSE(scan_status.ok());
+    EXPECT_NE(scan_status.to_string().find("row-id scan requires a fixed positive dataset version"),
+              std::string::npos);
+    EXPECT_TRUE(plain.close().ok());
+
     RuntimeProfile fetch_profile("lance_unpinned_fetch");
     TFileScanRangeParams scan_params;
     const Columns payload_columns {projected_column("row_id", TYPE_BIGINT, false)};
@@ -2128,7 +2142,7 @@ TEST(LanceTableReaderVectorSearchTest, SearchesMultipleFragmentSplits) {
     EXPECT_TRUE(reader.close().ok());
 }
 
-TEST(LanceTableReaderVectorSearchTest, ReturnsStableGlobalRowIdsAndFetchesPayload) {
+static void check_row_id_fetch(TFileScanRangeParams scan_params) {
     const std::filesystem::path dataset_uri =
             "./be/test/format_v2/table/lance/data/all_types.lance";
     LanceFixtureInfo fixture;
@@ -2144,8 +2158,7 @@ TEST(LanceTableReaderVectorSearchTest, ReturnsStableGlobalRowIdsAndFetchesPayloa
     TQueryGlobals query_globals;
     RuntimeState state(TQueryOptions(), query_globals);
     state.set_query_options(query_options);
-    RuntimeProfile profile("lance_vector_search_global_rowid_fixture");
-    auto scan_params = make_float32_vector_search_params({0.0F, 0.0F, 0.0F}, 4, 0);
+    RuntimeProfile profile("lance_global_rowid_fixture");
     const GlobalRowIdContext context {.backend_id = 123456789, .file_id = 42};
 
     LanceTableReader reader;
@@ -2197,7 +2210,7 @@ TEST(LanceTableReaderVectorSearchTest, ReturnsStableGlobalRowIdsAndFetchesPayloa
             projected_column("row_id", TYPE_BIGINT, false),
             projected_column("label", TYPE_STRING, true),
     };
-    RuntimeProfile fetch_profile("lance_vector_search_rowid_fetch_fixture");
+    RuntimeProfile fetch_profile("lance_rowid_fetch_fixture");
     LanceTableReader payload_reader;
     ASSERT_TRUE(init_reader(&payload_reader, payload_columns, &state, &fetch_profile, &scan_params)
                         .ok());
@@ -2245,6 +2258,14 @@ TEST(LanceTableReaderVectorSearchTest, ReturnsStableGlobalRowIdsAndFetchesPayloa
                         .ok());
     EXPECT_EQ(2, fetch_profile.get_counter("LanceRowIdFetchCalls")->value());
     EXPECT_TRUE(payload_reader.close().ok());
+}
+
+TEST(LanceTableReaderVectorSearchTest, ReturnsStableGlobalRowIdsAndFetchesPayload) {
+    check_row_id_fetch(make_float32_vector_search_params({0.0F, 0.0F, 0.0F}, 4, 0));
+}
+
+TEST(LanceTableReaderSnapshotTest, PlainScanReturnsStableGlobalRowIdsAndFetchesPayload) {
+    check_row_id_fetch(TFileScanRangeParams {});
 }
 
 TEST(LanceTableReaderVectorSearchTest, ReadsOnlyGlobalRowIdVirtualColumn) {

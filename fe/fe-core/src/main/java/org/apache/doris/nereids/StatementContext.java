@@ -81,9 +81,11 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.InPredicate;
 import org.apache.doris.nereids.trees.expressions.Placeholder;
+import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.functions.table.Query;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.plans.ObjectId;
 import org.apache.doris.nereids.trees.plans.PlaceholderId;
@@ -407,6 +409,7 @@ public class StatementContext implements Closeable {
     private final Map<MvccTableInfo, Map<String, String>> resolvedSnapshotScanParams = Maps.newHashMap();
     // Record external tables that can be preloaded before internal table locks are acquired.
     private final Map<Long, ExternalTablePreloadInfo> externalTablePreloadInfos = new LinkedHashMap<>();
+    private final Set<Properties> queryTableFunctions = new LinkedHashSet<>();
     private ExternalMetadataPreloadResult externalMetadataPreloadResult;
 
     private boolean privChecked;
@@ -474,6 +477,7 @@ public class StatementContext implements Closeable {
     private boolean queryStatsRecorded = false;
 
     private final Set<CTEId> mustInlineCTE = new HashSet<>();
+    private final Set<CTEId> ivmGeneratedCteIds = new HashSet<>();
     private final Set<String> usedAIResourceNames = new LinkedHashSet<>();
     private final Set<TableNameInfo> excludedTriggerTables = new HashSet<>();
 
@@ -1578,6 +1582,7 @@ public class StatementContext implements Closeable {
         partitionPolicyPlanner = null;
         partitionPolicyEpoch++;
         externalTablePreloadInfos.clear();
+        queryTableFunctions.clear();
         // The next attempt re-runs collection and must run the metadata preload pass again; the replaced
         // attempt's completion latch would otherwise suppress it and push schema loading under planner locks.
         externalMetadataPreloadResult = null;
@@ -1904,6 +1909,7 @@ public class StatementContext implements Closeable {
 
     /** releasePlannerResources */
     public synchronized void releasePlannerResources() {
+        queryTableFunctions.clear();
         readLocksTaken = false;
         readLockedTables.clear();
         try {
@@ -2479,6 +2485,22 @@ public class StatementContext implements Closeable {
         return externalTablePreloadInfos.size();
     }
 
+    public void registerQueryTableFunction(Properties properties) {
+        queryTableFunctions.add(properties);
+    }
+
+    /** Resolve query() after collecting all relations, including insert targets and tables in later join inputs. */
+    public void preloadQueryTableFunctionsBeforeLock() {
+        if (queryTableFunctions.isEmpty() || !needLockTables || !hasAnyPlanReadLockTable()) {
+            return;
+        }
+        // JDBC prepares the remote SQL to discover its columns. Warm its statement-scoped schema through
+        // the normal privilege-checked path so a slow prepare cannot block partition writers during binding.
+        for (Properties properties : queryTableFunctions) {
+            new Query(properties).getTable();
+        }
+    }
+
     public boolean hasAnyPlanReadLockTable() {
         return containsPlanReadLockTable(tables.values())
                 || containsPlanReadLockTable(mtmvRelatedTables.values())
@@ -2750,6 +2772,14 @@ public class StatementContext implements Closeable {
 
     public Set<CTEId> getMustInlineCTEs() {
         return mustInlineCTE;
+    }
+
+    public void addIvmGeneratedCteId(CTEId cteId) {
+        ivmGeneratedCteIds.add(cteId);
+    }
+
+    public Set<CTEId> getIvmGeneratedCteIds() {
+        return ivmGeneratedCteIds;
     }
 
     public void addForceMaterializeCTE(CTEId cteId) {
