@@ -1456,6 +1456,11 @@ public class PaimonRustReaderCompatibilityTest {
         Assertions.assertTrue(reader.canRead(split));
         commit(relaxed, GenericRow.of(2, new GenericArray(new Object[0]), null, null));
         List<Split> updated = relaxed.newReadBuilder().newScan().plan().splits();
+        // The new nullable row is alone in its key range and bypasses reduction.
+        Assertions.assertEquals(1, updated.size());
+        Assertions.assertTrue(reader.canRead((DataSplit) updated.get(0)));
+        commit(relaxed, GenericRow.of(2, new GenericArray(new Object[0]), null, null));
+        updated = relaxed.newReadBuilder().newScan().plan().splits();
         Assertions.assertTrue(updated.stream().anyMatch(part -> !reader.canRead((DataSplit) part)));
     }
 
@@ -1495,13 +1500,16 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"first_value", "last_value", "primary-key"})
-    public void requiredChildrenCanUseSourceRowsUntilRetraction(String function) throws Exception {
+    @CsvSource({"first_value,false,false", "last_value,false,false", "primary-key,false,true",
+            "primary-key,true,false"})
+    public void requiredChildrenUseDecodedCells(String function, boolean ignore, boolean supportsRetract)
+            throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
                 .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
                 .column("w", DataTypes.ARRAY(DataTypes.INT().notNull())).primaryKey("id"), Map.of(
                         "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
                         "fields.v.distinct", "true", "fields.w.aggregate-function", function,
+                        "fields.w.ignore-retract", Boolean.toString(ignore),
                         "aggregation.remove-record-on-delete", "false"));
         commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), new GenericArray(new int[] {1})),
                 GenericRow.of(2, new GenericArray(new Object[0]), null));
@@ -1510,12 +1518,17 @@ public class PaimonRustReaderCompatibilityTest {
         PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
         for (boolean retract : List.of(false, true)) {
             if (retract) {
+                // A lone delete in another key range does not retract any aggregate value.
+                commit(table, GenericRow.ofKind(RowKind.DELETE, 3, new GenericArray(new Object[0]), null));
+                List<Split> disjoint = table.newReadBuilder().newScan().plan().splits();
+                Assertions.assertEquals(1, disjoint.size());
+                Assertions.assertTrue(reader.canRead((DataSplit) disjoint.get(0)));
                 commit(table, GenericRow.ofKind(RowKind.DELETE, 1,
                         new GenericArray(new Object[] {GenericRow.of(7)}), new GenericArray(new int[] {2})));
             }
             List<Split> splits = table.newReadBuilder().newScan().plan().splits();
             Assertions.assertEquals(1, splits.size());
-            Assertions.assertEquals(!retract, reader.canRead((DataSplit) splits.get(0)));
+            Assertions.assertEquals(!retract || supportsRetract, reader.canRead((DataSplit) splits.get(0)));
         }
     }
 

@@ -246,6 +246,17 @@ public class LogicalFileScanTest {
                         statement.getConnectorReadPaths(payload.getExprId()), function.toSql());
                 statement.resetConnectorStatementScope();
             }
+            for (Expression selector : List.of(new Lag(keep, new IntegerLiteral(1), detail),
+                    new Lead(keep, new IntegerLiteral(1), detail))) {
+                Alias value = new Alias(new WindowExpression(selector, List.of(),
+                        List.of(new OrderExpression(new OrderKey(keep, true, true)))));
+                LogicalWindow<?> window = new LogicalWindow<>(List.of(value), scan);
+                Alias countRows = new Alias(new Cardinality(new ArrayRepeat(value.toSlot(), keep)));
+                collectAndPrune(new LogicalProject<>(List.of(countRows), window), job);
+                Assertions.assertEquals(Map.of(List.of("payload", "keep"), true, List.of(), false),
+                        statement.getConnectorReadPaths(payload.getExprId()), selector.toSql());
+                statement.resetConnectorStatementScope();
+            }
             // Partition and order expressions are independent of the field selected from the output.
             for (boolean partition : List.of(false, true)) {
                 Alias result = new Alias(new WindowExpression(new FirstValue(payload),
@@ -735,6 +746,23 @@ public class LogicalFileScanTest {
                 statement.resetConnectorStatementScope();
             }
         }
+        Alias second = new Alias(new Nullable(left));
+        LogicalRecursiveUnionAnchor<?> seed = new LogicalRecursiveUnionAnchor<>(id,
+                new LogicalProject<>(List.of(left, second), scan.withCachedOutput(List.of(left))));
+        LogicalWorkTableReference rows = new LogicalWorkTableReference(new RelationId(3), id,
+                seed.getOutput(), List.of("r"));
+        Alias p = new Alias(new Nullable(rows.getOutput().get(1)));
+        Alias q = new Alias(new Nullable(rows.getOutput().get(0)));
+        Plan swap = new LogicalRecursiveUnionProducer<>("r", new LogicalProject<>(List.of(p, q), rows));
+        Plan swapped = new LogicalRecursiveUnion<>("r", Qualifier.ALL,
+                List.of(output, new SlotReference("q", type)), List.of(List.of(left, (SlotReference) second.toSlot()),
+                        List.of((SlotReference) p.toSlot(), (SlotReference) q.toSlot())), List.of(seed, swap));
+        collectAndPrune(new LogicalProject<>(
+                List.of(new Alias(new ElementAt(output, new StringLiteral("keep")))), swapped), job);
+        Assertions.assertEquals(Boolean.TRUE, statement.getConnectorReadPaths(left.getExprId())
+                .get(List.of("payload", "keep")));
+        Assertions.assertFalse(statement.getConnectorReadPaths(left.getExprId()).containsKey(List.of("payload")));
+        statement.resetConnectorStatementScope();
         Alias scalar = new Alias(new ElementAt(left, new StringLiteral("detail")));
         LogicalProject<?> branch = new LogicalProject<>(List.of(scalar), scan.withCachedOutput(List.of(left)));
         SlotReference result = new SlotReference("v", IntegerType.INSTANCE, true);

@@ -700,6 +700,12 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("""with recursive r(n,p) as (select id,payload from sibling_history union all
                         select cast(n+1 as int),p from r where n<2)
                         select n,struct_element(p,'keep') k from r order by n,k""", [[1,7],[2,7],[2,8]])
+                check("""with recursive r(n,p,q) as (
+                        select id,payload,if(id=1,payload,null) from sibling_history union all
+                        select cast(n+1 as int),q,p from r where n<2)
+                        select n,struct_element(p,'keep') k from r order by n,k""", [[1,7],[2,7],[2,8]])
+                check("""select size(array_repeat(lag(id,1,payload.detail.b) over (order by id),id))
+                        from sibling_history order by id""", [[1],[2]])
                 check("select map_size(map_agg(id,payload)) from sibling_history", [[2]])
                 check("select size(nullable(events)),size(non_nullable(events)) from shape_history", [[2,2]])
                 check("select size(cast(events as array<string>)) from shape_history", [[2]])

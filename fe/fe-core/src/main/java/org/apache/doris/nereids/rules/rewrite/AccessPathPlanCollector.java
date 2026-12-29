@@ -474,6 +474,17 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 plan -> plan instanceof LogicalWorkTableReference work && work.getCteId().equals(anchor.getCteId()));
         AccessPathExpressionCollector expressions = new AccessPathExpressionCollector(
                 context, allSlotToAccessPaths, false, skipMetaPath, true);
+        // A later iteration can swap a projected column with an initially unused one.
+        // Start the latter as a discarded copy so its alias cannot force a whole-value read.
+        if (union.getOutput().stream().anyMatch(slot -> allSlotToAccessPaths.containsKey(slot.getExprId().asInt()))) {
+            for (Slot slot : union.getOutput()) {
+                int id = slot.getExprId().asInt();
+                if (!allSlotToAccessPaths.containsKey(id)) {
+                    allSlotToAccessPaths.put(id, new CollectAccessPathResult(
+                            List.of(slot.getName()), false, ColumnAccessPathType.META));
+                }
+            }
+        }
         // A recursive filter or expression can read additional fields of the previous iteration.
         // Feed those demands back into both branches before collecting the anchor.
         while (true) {

@@ -68,10 +68,8 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
-import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -79,8 +77,6 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
-import org.apache.paimon.mergetree.SortedRun;
-import org.apache.paimon.mergetree.compact.IntervalPartition;
 import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.options.Options;
@@ -139,7 +135,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
-import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -3196,13 +3191,20 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final Set<Long> checkedFullSchemas = new HashSet<>();
         private final Map<Long, RowType> nestedSchemas = new HashMap<>();
         private final Map<Long, Set<Integer>> checkedNestedFields = new HashMap<>();
-        private final Map<Boolean, Consumer<DataSplit>> mergeChecks = new HashMap<>();
+        private final Map<Boolean, Optional<Consumer<DataFileMeta>>> mergeChecks = new HashMap<>();
+        private final PaimonMergeSections mergeSections;
+        private final Supplier<NativeCastChecks> keyChecks;
 
         NativeCastChecks(PaimonTableHandle handle, FileStoreTable branch, Map<Long, Boolean> casts,
                 Supplier<RowType> projection) {
             this.handle = handle;
             this.branch = branch;
             this.currentSchemaId = branch.schema().id();
+            this.mergeSections = new PaimonMergeSections(branch);
+            this.keyChecks = com.google.common.base.Suppliers.memoize(() -> new NativeCastChecks(
+                    handle, branch, casts, () -> new RowType(branch.rowType().getFields().stream()
+                            .filter(f -> branch.primaryKeys().contains(f.name())
+                                    && f.type().is(DataTypeFamily.CONSTRUCTED)).toList())));
             this.casts = casts;
             this.projection = com.google.common.base.Suppliers.memoize(projection::get);
             this.fieldIds = com.google.common.base.Suppliers.memoize(() -> this.projection.get().getFields().stream()
@@ -3223,13 +3225,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
 
-        private Consumer<DataSplit> mergeValidator(boolean retracts) {
+        private Optional<Consumer<DataFileMeta>> mergeValidator(boolean retracts) {
             List<DataField> inputs = new ArrayList<>();
             Map<String, Map<List<String>, Boolean>> comparisons = new HashMap<>();
             CoreOptions options = branch.coreOptions();
-            Set<String> required = new HashSet<>(branch.primaryKeys());
-            Set<String> sequence = new HashSet<>(options.sequenceField());
-            List<DataField> ordering = new ArrayList<>();
+            Set<String> required = new HashSet<>(options.sequenceField());
             Set<Integer> projected = fieldIds.get();
             boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
             if (partial) {
@@ -3237,7 +3237,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 // same SDK factory as the reader resolve it and any delete groups.
                 RowType read = new RowType(branch.rowType().getFields().stream()
                         .filter(field -> projected.contains(field.id()) || required.contains(field.name())
-                                || sequence.contains(field.name())).toList());
+                                || branch.primaryKeys().contains(field.name())).toList());
                 RowType adjusted = PrimaryKeyTableUtils.createMergeFunctionFactory(branch.schema())
                         .adjustReadType(read);
                 Set<String> groupOrdering = branch.options().keySet().stream()
@@ -3252,8 +3252,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 if (required.contains(field.name())) {
                     inputs.add(field);
-                } else if (sequence.contains(field.name())) {
-                    ordering.add(field);
                 } else if (projected.contains(field.id())
                         && (partial || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE)) {
                     Map<List<String>, Boolean> paths = comparisonPaths(field, options, retracts);
@@ -3263,33 +3261,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     }
                 }
             }
+            if (inputs.isEmpty()) {
+                return Optional.empty();
+            }
             NativeCastChecks checks = new NativeCastChecks(handle, branch, casts, () -> new RowType(inputs));
-            NativeCastChecks sequences = new NativeCastChecks(handle, branch, casts, () -> new RowType(ordering));
-            Supplier<Comparator<InternalRow>> comparator = com.google.common.base.Suppliers.memoize(
-                    () -> branch.store() instanceof KeyValueFileStore store ? store.newKeyComparator() : null);
-            return split -> {
-                if (!inputs.isEmpty()) {
-                    for (DataFileMeta file : split.dataFiles()) {
-                        checks.validateNestedFile(file, null, comparisons, 0);
-                    }
-                }
-                // One split can pack disjoint sections. Only overlapping runs can compare a
-                // hidden global sequence. Sequence groups and explicit reads are checked separately.
-                if (ordering.isEmpty() || split.dataFiles().size() < 2) {
-                    return;
-                }
-                if (comparator.get() == null) {
-                    split.dataFiles().forEach(file -> sequences.validateNestedFile(file, null, Map.of(), 0));
-                    return;
-                }
-                for (List<SortedRun> section : new IntervalPartition(split.dataFiles(), comparator.get()).partition()) {
-                    if (section.size() > 1) {
-                        for (SortedRun run : section) {
-                            run.files().forEach(file -> sequences.validateNestedFile(file, null, Map.of(), 0));
-                        }
-                    }
-                }
-            };
+            return Optional.of(file -> checks.validateNestedFile(file, null, comparisons, 0));
         }
 
         private Map<List<String>, Boolean> comparisonPaths(DataField field, CoreOptions options, boolean retracts) {
@@ -3348,9 +3324,20 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 return;
             }
             if (!split.isStreaming() && !split.rawConvertible() && !branch.primaryKeys().isEmpty()) {
-                // A narrower raw read of the same schema cannot certify a merge input.
-                boolean retracts = split.dataFiles().stream().anyMatch(f -> f.deleteRowCount().orElse(-1L) != 0);
-                mergeChecks.computeIfAbsent(retracts, this::mergeValidator).accept(split);
+                // Keys are used to form sections even when no two versions compete.
+                NativeCastChecks keys = keyChecks.get();
+                if (!keys.fieldIds.get().isEmpty()) {
+                    split.dataFiles().forEach(file -> keys.validateNestedFile(file, null, Map.of(), 0));
+                }
+                // A DELETE can only compare values within its own section. Keep separate
+                // caches so an insert-only read cannot certify a later retraction.
+                boolean deletes = split.dataFiles().stream().anyMatch(f -> f.deleteRowCount().orElse(-1L) != 0);
+                if (mergeChecks.computeIfAbsent(deletes, this::mergeValidator).isPresent()) {
+                    for (List<DataFileMeta> files : mergeSections.reductions(split.dataFiles())) {
+                        boolean retracts = deletes && files.stream().anyMatch(f -> f.deleteRowCount().orElse(-1L) != 0);
+                        mergeChecks.computeIfAbsent(retracts, this::mergeValidator).ifPresent(files::forEach);
+                    }
+                }
             }
             if (branch.coreOptions().dataEvolutionEnabled() && split.dataFiles().size() > 1
                     && split.dataFiles().stream().allMatch(file -> file.firstRowId() != null)) {

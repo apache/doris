@@ -2552,15 +2552,22 @@ public class PaimonScanPlanProviderTest {
         }
     }
 
-    @Test
-    public void disjointMergeSectionsDoNotCompareHiddenSequences(@TempDir Path warehouse) throws Exception {
+    @ParameterizedTest
+    @ValueSource(strings = {"deduplicate", "partial-update"})
+    public void disjointMergeSectionsDoNotCompareHiddenSequences(String engine, @TempDir Path warehouse)
+            throws Exception {
         org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
         LocalFileIO io = LocalFileIO.create();
         FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
-        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
                 .column("v", DataTypes.INT()).column("seq", DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT())))
-                .primaryKey("id").option("bucket", "1").option("write-only", "true")
-                .option("sequence.field", "seq").build());
+                .primaryKey("id").option("bucket", "1").option("write-only", "true").option("merge-engine", engine);
+        if ("partial-update".equals(engine)) {
+            schema.option("fields.seq.sequence-group", "v");
+        } else {
+            schema.option("sequence.field", "seq");
+        }
+        manager.createTable(schema.build());
         for (int id = 1; id <= 2; id++) {
             if (id == 2) {
                 manager.commitChanges(List.of(SchemaChange.addColumn(
@@ -2756,9 +2763,10 @@ public class PaimonScanPlanProviderTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"collect,false", "nested_update,false", "nested_update,true", "nested_partial_update,true"})
-    public void validateOnlyComparedEventFields(String function, boolean keyed, @TempDir Path warehouse)
-            throws Exception {
+    @CsvSource({"collect,false,false", "collect,false,true", "nested_update,false,false",
+            "nested_update,true,false", "nested_partial_update,true,false"})
+    public void validateOnlyComparedEventFields(String function, boolean keyed, boolean distinct,
+            @TempDir Path warehouse) throws Exception {
         LocalFileIO io = LocalFileIO.create();
         org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
         FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
@@ -2768,6 +2776,9 @@ public class PaimonScanPlanProviderTest {
                 .option("write-only", "true").option("bucket", "1").option("merge-engine", "aggregation")
                 .option("aggregation.remove-record-on-delete", "false")
                 .option("fields.events.aggregate-function", function);
+        if (distinct) {
+            schema.option("fields.events.distinct", "true");
+        }
         if (keyed) {
             schema.option("fields.events.nested-key", "k");
         }
@@ -2778,7 +2789,7 @@ public class PaimonScanPlanProviderTest {
                 .withLogicalReadPaths(Map.of(List.of("events"), false));
         ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(size)).build();
         ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", "true"));
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 5; i++) {
             if (i == 1) {
                 manager.commitChanges(List.of(SchemaChange.addColumn(
                         new String[] {"events", "element", "detail", "b"}, DataTypes.INT(), null, null)));
@@ -2789,18 +2800,22 @@ public class PaimonScanPlanProviderTest {
             BatchWriteBuilder builder = table.newBatchWriteBuilder();
             try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
                 GenericRow event = GenericRow.of(i == 1 ? 8 : 7, i == 0 ? GenericRow.of(11) : null);
-                write.write(GenericRow.ofKind(i == 2 ? RowKind.DELETE : RowKind.INSERT, 1,
+                // DISTINCT needs the lost child only when two runs can supply the same key.
+                int id = (distinct && i == 1) || i == 2 || i == 3 ? 2 : 1;
+                RowKind kind = i == 3 || (i == 4 && !distinct) ? RowKind.DELETE : RowKind.INSERT;
+                write.write(GenericRow.ofKind(kind, id,
                         new org.apache.paimon.data.GenericArray(new Object[] {event})));
                 commit.commit(write.prepareCommit());
             }
             ops.table = table;
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
-            if (i == 2 && !keyed) {
-                // Losing detail would turn the old (7, ROW(11)) into a match for DELETE (7, NULL).
+            if (i == 4 && !keyed) {
+                // Losing detail would equate the old (7, ROW(11)) and the new (7, NULL).
                 Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
                         () -> provider.planScan(session, request)).getMessage().contains("no common child"));
             } else {
-                Assertions.assertFalse(provider.planScan(session, request).isEmpty());
+                // A DELETE for key 2 in the same split does not compare values for key 1.
+                Assertions.assertEquals(1, provider.planScan(session, request).size());
             }
         }
     }

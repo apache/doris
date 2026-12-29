@@ -235,8 +235,12 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             collectUnused(collectWindowKeys(window));
         } else if (copiesValue(input)) {
             collectUnused(input.child(0));
-            for (int i = 1; i < input.arity(); i++) {
-                collect(input.child(i));
+            if (input.arity() > 1) {
+                collect(input.child(1));
+            }
+            if (input instanceof Lag || input instanceof Lead) {
+                // A default is a second source for the discarded result, unlike the offset.
+                collectUnused(input.child(2));
             }
         } else if (input instanceof NonNullable && input.child(0).nullable()) {
             // A discarded assertion can still fail on a null input.

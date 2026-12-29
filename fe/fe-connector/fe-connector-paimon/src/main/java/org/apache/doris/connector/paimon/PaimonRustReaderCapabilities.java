@@ -37,8 +37,10 @@ import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -61,6 +63,7 @@ final class PaimonRustReaderCapabilities {
             "rbm32", "rbm64", "hll_sketch", "theta_sketch", "primary-key");
     private final FileStoreTable table;
     private final TableSchema schema;
+    private final PaimonMergeSections mergeSections;
     private final boolean tableCompatible;
     private final boolean deletionVectors;
     private final boolean requiresReduction;
@@ -89,6 +92,7 @@ final class PaimonRustReaderCapabilities {
     PaimonRustReaderCapabilities(FileStoreTable table, Set<Integer> readFieldIds) {
         this.table = table;
         this.schema = table.schema();
+        this.mergeSections = new PaimonMergeSections(table);
         CoreOptions options = table.coreOptions();
         deletionVectors = options.deletionVectorsEnabled();
         ignorePersistedDeletes = options.ignoreDelete()
@@ -179,8 +183,12 @@ final class PaimonRustReaderCapabilities {
             if (options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
                 return MergeSupport.JAVA;
             }
+            // Unlike last_value, primary-key replaces its cell on DELETE too. Ignoring
+            // retracts can still leave a key with no decoded cell to supply required children.
+            if ("primary-key".equals(function) && !options.fieldAggIgnoreRetract(field.name())) {
+                continue;
+            }
             support = MergeSupport.INSERT_ONLY;
-            // The primary-key reducer also keeps a decoded cell, including a null last input.
             if ("first_value".equals(function) || "last_value".equals(function) || "primary-key".equals(function)) {
                 continue;
             }
@@ -252,6 +260,7 @@ final class PaimonRustReaderCapabilities {
         long rows = 0;
         long bytes = 0;
         boolean retracts = false;
+        Set<DataFileMeta> unsupported = null;
         for (DataFileMeta file : split.dataFiles()) {
             // Historical retracts can predate ignore-delete. Java seeds sparse updates
             // from the first such row, while Rust drops it before initializing the merge.
@@ -268,9 +277,6 @@ final class PaimonRustReaderCapabilities {
                 retracts |= file.deleteRowCount().orElse(-1L) != 0L;
                 // Until paimon-rust #1882 reaches our SDK, a pending output row can
                 // retain decoded batches from every file across a run of deleted keys.
-                if (retracts && incompatibleRetractions) {
-                    return false;
-                }
                 if ((retracts || distinctMaps) && (rows > MAX_SMALL_MERGE_ROWS || bytes > MAX_SMALL_MERGE_BYTES)) {
                     return false;
                 }
@@ -280,11 +286,18 @@ final class PaimonRustReaderCapabilities {
             if (!source.compatible()) {
                 return false;
             }
-            if (merge && !requiredInputs.isEmpty() && !source.supplies(requiredInputs.size(), file.writeCols())) {
-                return false;
+            if (merge && ((incompatibleRetractions && file.deleteRowCount().orElse(-1L) != 0L)
+                    || (!requiredInputs.isEmpty() && !source.supplies(requiredInputs.size(), file.writeCols())))) {
+                if (unsupported == null) {
+                    unsupported = Collections.newSetFromMap(new IdentityHashMap<>());
+                }
+                unsupported.add(file);
             }
         }
-        return true;
+        // A lone version bypasses the reducers, even on DELETE. Resource limits
+        // above still apply to the entire split, including non-overlapping files.
+        return unsupported == null || mergeSections.reductions(split.dataFiles()).stream()
+                .flatMap(List::stream).noneMatch(unsupported::contains);
     }
 
     private FileSupport fileSupport(TableSchema source) {
