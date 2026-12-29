@@ -25,6 +25,7 @@
 #include <sys/uio.h>
 #endif
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <future>
@@ -2102,7 +2103,7 @@ protected:
                     "LocalFileReader::pread_nowait",
                     [](auto&& args) {
                         auto* ret = try_any_cast_ret<ssize_t>(args);
-                        ret->first = -1;
+                        ret->first = -EAGAIN;
                         ret->second = true;
                     },
                     &guard);
@@ -2798,7 +2799,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, nowait_legacy_open_error_does_not_inv
     }
 }
 
-TEST_F(AdaptiveCachedRemoteFileReaderTest, resident_cross_block_hit_avoids_remote_bypass) {
+TEST_F(AdaptiveCachedRemoteFileReaderTest, resident_switch_toggles_cross_block_hit_on_same_reader) {
     create_cache("adaptive_resident_hit");
     auto remote = std::make_shared<CountingFileReader>(open_remote_file());
     auto reader = external_reader(remote);
@@ -2837,6 +2838,31 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, resident_cross_block_hit_avoids_remot
             &guard);
     sync_point->enable_processing();
     Defer cleanup {[&] { sync_point->disable_processing(); }};
+    // With only resident reads disabled, the same adaptor/reader must issue the original GET.
+    const char* key = "enable_file_cache_io_adaptor_resident_read";
+    const bool previous_setting = config::get_enable_file_cache_io_adaptor_resident_read();
+    Defer restore {[&] {
+        EXPECT_TRUE(config::set_config(key, previous_setting ? "true" : "false", false).ok());
+    }};
+    ASSERT_TRUE(config::set_config(key, "false", false).ok());
+    const auto before_disabled = remote->read_count();
+    FileCacheStatistics disabled;
+    context.file_cache_stats = &disabled;
+    std::string disabled_result(expected.size(), '\xff');
+    ASSERT_TRUE(reader->read_at(offset, Slice(disabled_result), &count, &context).ok());
+    EXPECT_EQ(disabled_result, expected);
+    EXPECT_EQ(count, expected.size());
+    EXPECT_EQ(remote->read_count(), before_disabled + 1);
+    EXPECT_EQ(remote->last_offset(), offset);
+    EXPECT_EQ(remote->last_size(), expected.size());
+    EXPECT_EQ(resident_reads, 0);
+    EXPECT_EQ(disabled.io_adaptor_bypass_count, 1);
+    EXPECT_EQ(disabled.io_adaptor_resident_read_attempts, 0);
+    EXPECT_EQ(disabled.io_adaptor_resident_read_full_hits, 0);
+    EXPECT_EQ(disabled.io_adaptor_resident_read_discarded_bytes, 0);
+    EXPECT_EQ(disabled.io_adaptor_resident_read_time_ns, 0);
+
+    ASSERT_TRUE(config::set_config(key, "true", false).ok());
     const auto previous_reads = remote->read_count();
     const auto disk_reads = cache()->_num_read_blocks->get_value();
     const auto disk_hits = cache()->_num_hit_blocks->get_value();
@@ -2851,6 +2877,11 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, resident_cross_block_hit_avoids_remot
     EXPECT_EQ(actual, expected);
     EXPECT_EQ(count, expected.size());
     EXPECT_EQ(resident_reads, 2);
+    EXPECT_EQ(stats.io_adaptor_resident_read_attempts, 1);
+    EXPECT_EQ(stats.io_adaptor_resident_read_full_hits, 1);
+    EXPECT_EQ(stats.io_adaptor_resident_read_discarded_bytes, 0);
+    EXPECT_GT(stats.io_adaptor_resident_read_time_ns, 0);
+    EXPECT_EQ(stats.local_io_timer, stats.io_adaptor_resident_read_time_ns);
     EXPECT_EQ(remote->read_count(), previous_reads);
     EXPECT_EQ(cache()->_num_read_blocks->get_value(), disk_reads + 2);
     EXPECT_EQ(cache()->_num_hit_blocks->get_value(), disk_hits + 2);
@@ -2875,7 +2906,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, incomplete_resident_read_retries_enti
     ASSERT_TRUE(reader->read_at(offset, Slice(expected), &count, &context).ok());
     ASSERT_EQ(count, expected.size());
     context.enable_file_cache_io_adaptor = true;
-    for (ssize_t short_result : {ssize_t(-1), ssize_t(0), ssize_t(3)}) {
+    for (ssize_t short_result : {ssize_t(-EAGAIN), ssize_t(0), ssize_t(3)}) {
         reset_adaptor();
         seed_slow_disk();
         size_t resident_reads = 0;
@@ -2917,9 +2948,53 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, incomplete_resident_read_retries_enti
         EXPECT_EQ(stats.io_adaptor_bypass_count, 1);
         EXPECT_EQ(stats.io_adaptor_local_reads, 0);
         EXPECT_EQ(stats.io_adaptor_local_time_ns, 0);
+        EXPECT_EQ(stats.io_adaptor_resident_read_attempts, 1);
+        EXPECT_EQ(stats.io_adaptor_resident_read_full_hits, 0);
+        EXPECT_EQ(stats.io_adaptor_resident_read_discarded_bytes, short_result > 0 ? 20 : 17);
+        EXPECT_GT(stats.io_adaptor_resident_read_time_ns, 0);
+        EXPECT_EQ(stats.local_io_timer, stats.io_adaptor_resident_read_time_ns);
         EXPECT_EQ(stats.bytes_read_from_local, 0);
         EXPECT_EQ(stats.bytes_read_from_remote, count);
         EXPECT_EQ(stats.bytes_write_into_cache, 0);
+    }
+}
+
+TEST_F(AdaptiveCachedRemoteFileReaderTest, nowait_unsupported_is_remembered_only_by_that_reader) {
+    auto* sync = SyncPoint::get_instance();
+    SyncPoint::CallbackGuard guard;
+    ssize_t next_result = 0;
+    size_t calls = 0;
+    sync->set_call_back(
+            "LocalFileReader::pread_nowait",
+            [&](auto&& args) {
+                ++calls;
+                auto* ret = try_any_cast_ret<ssize_t>(args);
+                ret->first = next_result;
+                ret->second = true;
+            },
+            &guard);
+    sync->enable_processing();
+    Defer cleanup {[&] { sync->disable_processing(); }};
+    std::string data(8, '\0');
+    for (ssize_t unsupported : {-EOPNOTSUPP, -ENOSYS}) {
+        auto first = open_remote_file();
+        auto second = open_remote_file();
+        ASSERT_TRUE(first && second);
+        const auto before = calls;
+        next_result = unsupported;
+        EXPECT_EQ(first->try_read_cached(0, Slice(data)), 0);
+        EXPECT_EQ(calls, before + 1);
+        next_result = data.size();
+        EXPECT_EQ(first->try_read_cached(0, Slice(data)), 0);
+        EXPECT_EQ(calls, before + 1);
+        // A separate open of the same file stays eligible, even after transient failures.
+        for (ssize_t transient : {-EAGAIN, -EINTR, -EINVAL, 0, 3}) {
+            next_result = transient;
+            EXPECT_EQ(second->try_read_cached(0, Slice(data)), transient > 0 ? 3 : 0);
+        }
+        next_result = data.size();
+        EXPECT_EQ(second->try_read_cached(0, Slice(data)), data.size());
+        EXPECT_EQ(calls, before + 7);
     }
 }
 
@@ -2939,7 +3014,9 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, real_nowait_reads_warmed_file_when_su
     ASSERT_EQ(::pread(fd, expected.data(), expected.size(), offset), expected.size());
     ASSERT_EQ(expected, std::string(17, '0') + std::string(47, '1'));
     std::string independent(expected.size(), '\0');
-    struct iovec iov {independent.data(), independent.size()};
+    struct iovec iov {
+        independent.data(), independent.size()
+    };
     const auto control = preadv2_fn(fd, &iov, 1, offset, RWF_NOWAIT);
     if (control != static_cast<ssize_t>(expected.size())) {
         GTEST_SKIP() << "Independent NOWAIT read did not return a complete resident range";
@@ -2947,7 +3024,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, real_nowait_reads_warmed_file_when_su
     ASSERT_EQ(independent, expected);
     ASSERT_TRUE(LocalFileReader::supports_read_cached());
     std::string actual(expected.size(), '\xff');
-    ASSERT_TRUE(reader->try_read_cached(offset, Slice(actual)));
+    ASSERT_EQ(reader->try_read_cached(offset, Slice(actual)), actual.size());
     EXPECT_EQ(actual, expected);
 #else
     GTEST_SKIP() << "RWF_NOWAIT is unavailable on this build";
@@ -3001,6 +3078,7 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, resident_range_does_not_consume_remot
     EXPECT_EQ(resident_reads, 0);
     EXPECT_EQ(remote->read_count(), before + 1);
     EXPECT_EQ(stats.io_adaptor_remote_probes, 1);
+    EXPECT_EQ(stats.io_adaptor_resident_read_attempts, 0);
     EXPECT_EQ(stats.bytes_read_from_remote, count);
     EXPECT_FALSE(adaptor._probe_inflight);
     EXPECT_EQ(adaptor._requests_since_probe, 0);

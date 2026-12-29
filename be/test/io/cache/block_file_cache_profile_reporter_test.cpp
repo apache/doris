@@ -58,6 +58,10 @@ io::FileCacheStatistics make_file_cache_stats(int64_t multiplier) {
     stats.io_adaptor_lookup_time_ns = multiplier * 61;
     stats.io_adaptor_local_reads = multiplier * 62;
     stats.io_adaptor_local_time_ns = multiplier * 63;
+    stats.io_adaptor_resident_read_attempts = multiplier * 72;
+    stats.io_adaptor_resident_read_full_hits = multiplier * 73;
+    stats.io_adaptor_resident_read_discarded_bytes = multiplier * 74;
+    stats.io_adaptor_resident_read_time_ns = multiplier * 75;
     stats.io_adaptor_bypass_count = multiplier * 64;
     stats.io_adaptor_bypass_bytes = multiplier * 65;
     stats.io_adaptor_remote_bytes = multiplier * 66;
@@ -102,6 +106,12 @@ void expect_file_cache_stats_eq(const io::FileCacheStatistics& actual,
     EXPECT_EQ(actual.io_adaptor_lookup_time_ns, expected.io_adaptor_lookup_time_ns);
     EXPECT_EQ(actual.io_adaptor_local_reads, expected.io_adaptor_local_reads);
     EXPECT_EQ(actual.io_adaptor_local_time_ns, expected.io_adaptor_local_time_ns);
+    EXPECT_EQ(actual.io_adaptor_resident_read_attempts, expected.io_adaptor_resident_read_attempts);
+    EXPECT_EQ(actual.io_adaptor_resident_read_full_hits,
+              expected.io_adaptor_resident_read_full_hits);
+    EXPECT_EQ(actual.io_adaptor_resident_read_discarded_bytes,
+              expected.io_adaptor_resident_read_discarded_bytes);
+    EXPECT_EQ(actual.io_adaptor_resident_read_time_ns, expected.io_adaptor_resident_read_time_ns);
     EXPECT_EQ(actual.io_adaptor_bypass_count, expected.io_adaptor_bypass_count);
     EXPECT_EQ(actual.io_adaptor_bypass_bytes, expected.io_adaptor_bypass_bytes);
     EXPECT_EQ(actual.io_adaptor_remote_bytes, expected.io_adaptor_remote_bytes);
@@ -220,6 +230,9 @@ TEST(FileCacheProfileReporterTest, ReporterAggregatesDeltaReportsToExactFinalTot
     const auto second_delta =
             io::diff_file_cache_statistics(after_second_report, after_first_report);
     reporter.update(&second_delta);
+    const auto unchanged_delta =
+            io::diff_file_cache_statistics(after_second_report, after_second_report);
+    reporter.update(&unchanged_delta);
 
     EXPECT_EQ(profile->get_counter("IOAdaptorLookupCount")->value(),
               after_second_report.io_adaptor_lookup_count);
@@ -229,6 +242,14 @@ TEST(FileCacheProfileReporterTest, ReporterAggregatesDeltaReportsToExactFinalTot
               after_second_report.io_adaptor_local_reads);
     EXPECT_EQ(profile->get_counter("IOAdaptorLocalReadTime")->value(),
               after_second_report.io_adaptor_local_time_ns);
+    EXPECT_EQ(profile->get_counter("IOAdaptorResidentReadAttempts")->value(),
+              after_second_report.io_adaptor_resident_read_attempts);
+    EXPECT_EQ(profile->get_counter("IOAdaptorResidentReadFullHits")->value(),
+              after_second_report.io_adaptor_resident_read_full_hits);
+    EXPECT_EQ(profile->get_counter("IOAdaptorResidentReadDiscardedBytes")->value(),
+              after_second_report.io_adaptor_resident_read_discarded_bytes);
+    EXPECT_EQ(profile->get_counter("IOAdaptorResidentReadTime")->value(),
+              after_second_report.io_adaptor_resident_read_time_ns);
     EXPECT_EQ(profile->get_counter("IOAdaptorBypassCount")->value(),
               after_second_report.io_adaptor_bypass_count);
     EXPECT_EQ(profile->get_counter("IOAdaptorBypassBytes")->value(),

@@ -21,6 +21,7 @@
 #include <gtest/gtest-test-part.h>
 
 #include <cstdint>
+#include <fstream>
 #include <map>
 #include <ostream>
 #include <string>
@@ -28,6 +29,7 @@
 
 #include "common/status.h"
 #include "gtest/gtest_pred_impl.h"
+#include "testutil/scoped_temp_dir.h"
 #include "util/defer_op.h"
 
 namespace doris {
@@ -38,6 +40,12 @@ class ConfigTest : public testing::Test {
     void TearDown() override { _saved_fields.swap(*config::Register::_s_field_map); }
 
     std::map<std::string, config::Register::Field> _saved_fields;
+
+protected:
+    // Let init() load one production field without resetting unrelated configuration.
+    void include_registered_field(const char* key) {
+        config::Register::_s_field_map->emplace(key, _saved_fields.at(key));
+    }
 };
 
 TEST_F(ConfigTest, DumpAllConfigs) {
@@ -149,6 +157,34 @@ TEST_F(ConfigTest, UpdateConfigs) {
     EXPECT_TRUE(s.to_string().find("'cfg_std_string' is not support to modify") !=
                 std::string::npos);
     EXPECT_EQ(cfg_std_string, "doris_config_test_string");
+}
+
+TEST_F(ConfigTest, ResidentReadSwitchPublishesStartupAndRuntimeValues) {
+    const char* key = "enable_file_cache_io_adaptor_resident_read";
+    include_registered_field(key);
+    const auto saved_value = config::get_enable_file_cache_io_adaptor_resident_read();
+    auto* saved_config_map = config::full_conf_map;
+    config::full_conf_map = nullptr;
+    Defer restore {[&] {
+        EXPECT_TRUE(config::set_config(key, saved_value ? "true" : "false", false).ok());
+        config::full_conf_map = saved_config_map;
+    }};
+
+    ASSERT_TRUE(config::set_config(key, "true", false).ok());
+    EXPECT_TRUE(config::get_enable_file_cache_io_adaptor_resident_read());
+
+    // Startup/custom configuration is published even though init() does not invoke
+    // ordinary runtime update callbacks. Only this field is in the test registry.
+    test::ScopedTempDirectory temp("resident_read_switch");
+    const auto path = temp.path() / "be_custom.conf";
+    std::ofstream(path) << key << "=false\n";
+    ASSERT_TRUE(config::init(path.c_str(), false, true, false));
+    EXPECT_FALSE(config::get_enable_file_cache_io_adaptor_resident_read());
+
+    EXPECT_FALSE(config::set_config(key, "invalid", false).ok());
+    EXPECT_FALSE(config::get_enable_file_cache_io_adaptor_resident_read());
+    ASSERT_TRUE(config::set_config(key, "true", false).ok());
+    EXPECT_TRUE(config::get_enable_file_cache_io_adaptor_resident_read());
 }
 
 TEST(S3WriteBufferConfigTest, ValidateRuntimeUpdates) {

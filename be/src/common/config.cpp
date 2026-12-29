@@ -1372,6 +1372,15 @@ DEFINE_Int32(file_cache_downloader_thread_num_max, "32");
 DEFINE_mDouble(file_cache_io_adaptor_skip_read_factor, "1.0");
 DEFINE_Validator(file_cache_io_adaptor_skip_read_factor,
                  [](double v) { return std::isfinite(v) && v > 0; });
+DEFINE_mBool(enable_file_cache_io_adaptor_resident_read, "true");
+static std::atomic<bool> atomic_enable_file_cache_io_adaptor_resident_read {true};
+DEFINE_ON_UPDATE(enable_file_cache_io_adaptor_resident_read, [](bool, bool value) {
+    atomic_enable_file_cache_io_adaptor_resident_read.store(value, std::memory_order_relaxed);
+});
+
+bool get_enable_file_cache_io_adaptor_resident_read() {
+    return atomic_enable_file_cache_io_adaptor_resident_read.load(std::memory_order_relaxed);
+}
 
 // async file cache write
 DEFINE_mBool(enable_async_file_cache_write, "true");
@@ -2545,6 +2554,8 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     atomic_lookup_connection_cache_block_pool_size.store(
             static_cast<size_t>(lookup_connection_cache_block_pool_size),
             std::memory_order_relaxed);
+    atomic_enable_file_cache_io_adaptor_resident_read.store(
+            enable_file_cache_io_adaptor_resident_read, std::memory_order_relaxed);
 
     if (config::is_cloud_mode()) {
         auto st = config::set_config("enable_file_cache", "true", true, true);

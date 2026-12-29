@@ -1409,6 +1409,10 @@ DECLARE_mBool(enable_evaluate_shadow_queue_diff);
 DECLARE_mBool(file_cache_enable_only_warm_up_idx);
 
 DECLARE_mDouble(file_cache_io_adaptor_skip_read_factor);
+// Attempt resident reads before ordinary remote bypasses; does not affect IOAdaptor probes.
+DECLARE_mBool(enable_file_cache_io_adaptor_resident_read);
+// Read the published snapshot rather than the mutable config storage in request paths.
+bool get_enable_file_cache_io_adaptor_resident_read();
 
 // async file cache write
 DECLARE_mBool(enable_async_file_cache_write);

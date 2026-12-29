@@ -108,7 +108,7 @@ public:
 
     // read data from cache file
     [[nodiscard]] Status read(Slice buffer, size_t read_offset);
-    [[nodiscard]] bool try_read_cached(Slice buffer, size_t read_offset);
+    [[nodiscard]] size_t try_read_cached(Slice buffer, size_t read_offset);
     [[nodiscard]] Status read_to_iobuf(butil::IOBuf* out, size_t read_offset, size_t bytes_req,
                                        size_t* bytes_read);
 

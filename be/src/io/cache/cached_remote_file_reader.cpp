@@ -1396,13 +1396,20 @@ bool read_adaptor_cached_blocks(BlockFileCache* cache, const UInt128Wrapper& has
                                 ReadStatistics& stats, bool nowait = false) {
     const auto bytes_req = result.size;
     const auto local_start = MonotonicNanos();
-    bool count_local_time = !nowait;
-    if (!nowait) {
+    // One attempt per covered request. A single duration includes any FD lookup/open
+    // but stops before remote fallback. Only complete resident hits count as local reads.
+    size_t copied = 0;
+    if (nowait) {
+        ++stats.io_adaptor_resident_read_attempts;
+    } else {
         ++stats.io_adaptor_local_reads;
     }
     Defer local_timer {[&] {
         const auto elapsed = MonotonicNanos() - local_start;
-        if (count_local_time) {
+        if (nowait) {
+            stats.io_adaptor_resident_read_time_ns += elapsed;
+        }
+        if (!nowait || copied == bytes_req) {
             stats.io_adaptor_local_time_ns += elapsed;
         }
         stats.local_read_timer += elapsed;
@@ -1413,7 +1420,10 @@ bool read_adaptor_cached_blocks(BlockFileCache* cache, const UInt128Wrapper& has
         const Slice part(result.data + (left - offset), right - left + 1);
         const auto block_offset = left - block->range().left;
         if (nowait) {
-            if (!block->try_read_cached(part, block_offset)) {
+            const size_t n = block->try_read_cached(part, block_offset);
+            copied += n;
+            if (n != part.size) {
+                stats.io_adaptor_resident_read_discarded_bytes += copied;
                 return false;
             }
             continue;
@@ -1428,12 +1438,11 @@ bool read_adaptor_cached_blocks(BlockFileCache* cache, const UInt128Wrapper& has
             return false;
         }
     }
-    const auto elapsed = MonotonicNanos() - local_start;
     if (nowait) {
         ++stats.io_adaptor_local_reads;
-        count_local_time = true;
+        ++stats.io_adaptor_resident_read_full_hits;
     } else {
-        cache->io_adaptor().record_local(bytes_req, elapsed / 1000);
+        cache->io_adaptor().record_local(bytes_req, (MonotonicNanos() - local_start) / 1000);
     }
     return true;
 }
@@ -1531,6 +1540,7 @@ Status CachedRemoteFileReader::_try_read_with_io_adaptor(
         // A complete resident read can avoid an ordinary remote bypass, but it must not
         // consume a scheduled remote probe or bias the normal local latency samples.
         if (cache_recovered && !decision.is_probe() &&
+            config::get_enable_file_cache_io_adaptor_resident_read() &&
             read_adaptor_cached_blocks(_cache, _cache_hash, blocks, offset,
                                        Slice(result.data, bytes_req), stats, true)) {
             _cache->record_query_cache_hit(blocks);
@@ -1814,6 +1824,11 @@ void CachedRemoteFileReader::_update_stats(const ReadStatistics& read_stats,
     statis->io_adaptor_lookup_time_ns += read_stats.io_adaptor_lookup_time_ns;
     statis->io_adaptor_local_reads += read_stats.io_adaptor_local_reads;
     statis->io_adaptor_local_time_ns += read_stats.io_adaptor_local_time_ns;
+    statis->io_adaptor_resident_read_attempts += read_stats.io_adaptor_resident_read_attempts;
+    statis->io_adaptor_resident_read_full_hits += read_stats.io_adaptor_resident_read_full_hits;
+    statis->io_adaptor_resident_read_discarded_bytes +=
+            read_stats.io_adaptor_resident_read_discarded_bytes;
+    statis->io_adaptor_resident_read_time_ns += read_stats.io_adaptor_resident_read_time_ns;
     statis->io_adaptor_bypass_count += read_stats.io_adaptor_bypass_count;
     statis->io_adaptor_bypass_bytes += read_stats.io_adaptor_bypass_bytes;
     statis->io_adaptor_remote_bytes += read_stats.io_adaptor_remote_bytes;

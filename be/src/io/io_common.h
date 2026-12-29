@@ -93,6 +93,10 @@ struct FileCacheStatistics {
     int64_t io_adaptor_lookup_time_ns = 0;
     int64_t io_adaptor_local_reads = 0;
     int64_t io_adaptor_local_time_ns = 0;
+    int64_t io_adaptor_resident_read_attempts = 0;
+    int64_t io_adaptor_resident_read_full_hits = 0;
+    int64_t io_adaptor_resident_read_discarded_bytes = 0;
+    int64_t io_adaptor_resident_read_time_ns = 0;
     int64_t io_adaptor_bypass_count = 0;
     int64_t io_adaptor_bypass_bytes = 0;
     int64_t io_adaptor_remote_bytes = 0;
@@ -184,6 +188,10 @@ struct FileCacheStatistics {
         io_adaptor_lookup_time_ns += other.io_adaptor_lookup_time_ns;
         io_adaptor_local_reads += other.io_adaptor_local_reads;
         io_adaptor_local_time_ns += other.io_adaptor_local_time_ns;
+        io_adaptor_resident_read_attempts += other.io_adaptor_resident_read_attempts;
+        io_adaptor_resident_read_full_hits += other.io_adaptor_resident_read_full_hits;
+        io_adaptor_resident_read_discarded_bytes += other.io_adaptor_resident_read_discarded_bytes;
+        io_adaptor_resident_read_time_ns += other.io_adaptor_resident_read_time_ns;
         io_adaptor_bypass_count += other.io_adaptor_bypass_count;
         io_adaptor_bypass_bytes += other.io_adaptor_bypass_bytes;
         io_adaptor_remote_bytes += other.io_adaptor_remote_bytes;

@@ -340,11 +340,11 @@ Status FSFileCacheStorage::read(const FileCacheKey& key, size_t value_offset, Sl
     return Status::OK();
 }
 
-bool FSFileCacheStorage::try_read_cached(const FileCacheKey& key, size_t value_offset, Slice buffer,
-                                         bool& all_paths_missing) {
+size_t FSFileCacheStorage::try_read_cached(const FileCacheKey& key, size_t value_offset,
+                                           Slice buffer, bool& all_paths_missing) {
     all_paths_missing = false;
     if (!LocalFileReader::supports_read_cached()) {
-        return false;
+        return 0;
     }
     auto* fd_cache = FDCache::instance();
     auto file_reader = fd_cache->get_file_reader({key.hash, key.offset});
@@ -354,7 +354,7 @@ bool FSFileCacheStorage::try_read_cached(const FileCacheKey& key, size_t value_o
         const auto limit = config::file_cache_max_file_reader_cache_size;
         if (limit <= 0 || fd_cache->file_reader_cache_size() >= static_cast<size_t>(limit) ||
             !get_or_open_file_reader(key, &file_reader, &all_paths_missing).ok()) {
-            return false;
+            return 0;
         }
     }
     return file_reader->try_read_cached(value_offset, buffer);
