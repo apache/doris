@@ -20,6 +20,7 @@ package org.apache.doris.connector.paimon;
 import org.apache.doris.connector.spi.DorisConnectorException;
 
 import com.google.common.hash.Hashing;
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.paimon.Snapshot;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.schema.TableSchema;
@@ -30,10 +31,12 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.utils.SnapshotManager;
 
+import java.io.FileNotFoundException;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.LongSupplier;
 
 /** Immutable file coordinates carried by the MVCC pin, including across INSERT planning attempts. */
@@ -84,6 +87,25 @@ final class PaimonSchemaPin {
                 pin.put(PREFIX + path + "snapshot", snapshotDigest(data, snapshotId));
             }
         }
+    }
+
+    static String historyGeneration(Map<String, String> options) {
+        // IDs can be reused after DROP/CREATE. Keep cached history scoped to the same
+        // immutable schema and snapshot files that were validated for this statement.
+        String schema = options.get(PREFIX + "schema");
+        String snapshot = options.get(PREFIX + "snapshot");
+        if (!"data".equals(options.get(PREFIX + "shape")) || schema == null
+                || !options.containsKey(PREFIX + "schema-id")
+                || (options.containsKey(PREFIX + "snapshot-id") && snapshot == null)) {
+            return null;
+        }
+        return schema + ":" + snapshot;
+    }
+
+    // Only internal file coordinates participate. They include schema and snapshot digests,
+    // branch shape and fallback history. Map iteration order must not affect a cross-FE fetch.
+    static String fingerprint(Map<String, String> coordinates) {
+        return digest(new TreeMap<>(coordinates).toString());
     }
 
     static void validate(Table table, Map<String, String> pin) {
@@ -245,9 +267,27 @@ final class PaimonSchemaPin {
         return pinned == null ? defaultId.getAsLong() : Long.parseLong(pinned);
     }
 
+    /**
+     * Whether capturing or checking a pin failed because the schema or snapshot file it names was replaced or removed,
+     * rather than could not be read.
+     */
+    static boolean isOutdated(RuntimeException failure) {
+        return failure instanceof GenerationChangedException
+                || ExceptionUtils.indexOfType(failure, FileNotFoundException.class) >= 0;
+    }
+
     private static DorisConnectorException changed() {
-        return new DorisConnectorException(
-                "Paimon table generation changed after the statement was pinned; retry the statement");
+        return changed(null);
+    }
+
+    static DorisConnectorException changed(Throwable cause) {
+        return new GenerationChangedException(cause);
+    }
+
+    private static final class GenerationChangedException extends DorisConnectorException {
+        private GenerationChangedException(Throwable cause) {
+            super("Paimon table generation changed after the statement was pinned; retry the statement", cause);
+        }
     }
 
     private static String digest(String value) {

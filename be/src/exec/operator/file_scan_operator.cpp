@@ -125,10 +125,13 @@ bool FileScanLocalState::_can_generate_physical_splits(bool is_load,
         return false;
     }
     const auto format = range.__isset.format_type ? range.format_type : scan_params.format_type;
+    // Avro AGS1 keeps OCF ranges and cannot refine columnar row groups.
     // PME retains Parquet row groups: one coarse encrypted range must not cap the scan to one
     // scanner before refinement can publish its row-group children.
     if (format == TFileFormatType::FORMAT_PARQUET ||
-        format == TFileFormatType::FORMAT_PARQUET_PME || format == TFileFormatType::FORMAT_ORC) {
+        format == TFileFormatType::FORMAT_PARQUET_PME ||
+        format == TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES ||
+        format == TFileFormatType::FORMAT_ORC) {
         // Keep scanner creation aligned with the downstream refinement guard. Otherwise an
         // Iceberg delete split creates idle scanners even though it can never publish children.
         return FileScannerV2::can_refine_source_split(range);
@@ -173,10 +176,10 @@ Status FileScanLocalState::_init_scanners(std::list<ScannerSPtr>* scanners) {
     _parquet_profile_cache =
             std::make_unique<format::parquet::ParquetProfileCache>(_scanner_profile.get());
     for (int i = 0; i < _max_scanners; ++i) {
-        ScannerSPtr scanner = FileScannerV2::create_shared(
-                state(), this, p._limit, _split_source, _scanner_profile.get(), p._kv_cache.get(),
-                &p._colname_to_slot_id);
-        RETURN_IF_ERROR(scanner->init(state(), _conjuncts));
+        auto scanner = FileScannerV2::create_shared(state(), this, p._limit, _split_source,
+                                                    _scanner_profile.get(), p._kv_cache.get(),
+                                                    &p._colname_to_slot_id);
+        RETURN_IF_ERROR(scanner->init(state()));
         scanners->push_back(std::move(scanner));
     }
     return Status::OK();

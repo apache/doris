@@ -42,6 +42,10 @@ constexpr inline int SUPPORT_MAP_AGG_V2_EXACT_FRAME_VERSION = 17;
 constexpr inline int SUPPORT_ICEBERG_TRANSFORM_ROUTING_VERSION = 18;
 constexpr inline int SUPPORT_VARBINARY_SHUFFLE_HASH_VERSION = 19;
 constexpr inline int SUPPORT_LANCE_ROW_LOCATION_VERSION = 20;
+// Versions below 21 retain their existing nullable intermediate column protocols:
+// unary requests with the old V2 flag use native columns; other nullable requests use String.
+// Version 21 unifies the native protocol for unary and variadic nullable aggregation.
+constexpr inline int USE_UNIFIED_NULLABLE_AGGREGATION_VERSION = 21;
 
 class BeExecVersionManager {
 public:

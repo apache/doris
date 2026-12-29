@@ -533,13 +533,16 @@ class IcebergFormatV4ReadTest {
     }
 
     @ParameterizedTest
-    @CsvSource({"refresh,false,4,rewrite_manifests", "refresh,true,4,rewrite_manifests",
-            "commit,false,4,rewrite_manifests", "commit,true,4,rewrite_manifests",
-            "commit,false,3,rewrite_manifests", "commit,true,3,rewrite_manifests",
-            "after_commit,false,4,rewrite_manifests", "after_commit,true,4,rewrite_manifests",
-            "after_commit,false,4,expire_snapshots", "after_commit,true,4,expire_snapshots"})
-    void procedureRejectsConcurrentFormatUpgrade(String phase, boolean authenticated, int targetVersion,
-            String procedure) throws Exception {
+    @CsvSource({"refresh,false,4,rewrite_manifests,false", "refresh,true,4,rewrite_manifests,false",
+            "commit,false,4,rewrite_manifests,false", "commit,true,4,rewrite_manifests,false",
+            "commit,false,3,rewrite_manifests,false", "commit,true,3,rewrite_manifests,false",
+            "after_commit,false,4,rewrite_manifests,false", "after_commit,true,4,rewrite_manifests,false",
+            "after_commit,false,4,expire_snapshots,false", "after_commit,true,4,expire_snapshots,false",
+            "refresh,false,3,rewrite_manifests,true", "refresh,true,3,rewrite_manifests,true",
+            "commit,false,3,rewrite_manifests,true", "commit,true,3,rewrite_manifests,true",
+            "after_commit,false,3,rewrite_manifests,true", "after_commit,false,3,expire_snapshots,true"})
+    void procedureFencesConcurrentFormatOrEncryptionChange(String phase, boolean authenticated, int targetVersion,
+            String procedure, boolean encryptionChange) throws Exception {
         InMemoryCatalog catalog = new InMemoryCatalog();
         catalog.initialize("race", Map.of(CatalogProperties.WAREHOUSE_LOCATION, tempDir.toUri().toString()));
         catalog.createNamespace(Namespace.of("db"));
@@ -561,8 +564,14 @@ class IcebergFormatV4ReadTest {
         TableOperations racing = new TableOperations() {
             private void upgrade(String at) {
                 if (phase.equals(at) && upgraded.compareAndSet(false, true)) {
-                    concurrent.updateProperties().set(TableProperties.FORMAT_VERSION, Integer.toString(targetVersion))
-                            .set("test.concurrent-commit", "true").commit();
+                    org.apache.iceberg.UpdateProperties update = concurrent.updateProperties()
+                            .set("test.concurrent-commit", "true");
+                    if (encryptionChange) {
+                        update.set(TableProperties.ENCRYPTION_TABLE_KEY, "fixture-master-key");
+                    } else {
+                        update.set(TableProperties.FORMAT_VERSION, Integer.toString(targetVersion));
+                    }
+                    update.commit();
                 }
             }
 
@@ -611,7 +620,7 @@ class IcebergFormatV4ReadTest {
                 authenticated ? new RecordingConnectorContext() : null);
         Map<String, String> arguments = "expire_snapshots".equals(procedure)
                 ? Map.of("snapshot_ids", Long.toString(expiredSnapshot)) : Map.of();
-        if (targetVersion == 3 || "after_commit".equals(phase)) {
+        if ((targetVersion == 3 && !encryptionChange) || "after_commit".equals(phase)) {
             procedures.execute(null, new IcebergTableHandle("db", "race"), procedure,
                     arguments, null, List.of());
             Table committed = catalog.loadTable(identifier);
@@ -633,24 +642,26 @@ class IcebergFormatV4ReadTest {
         RuntimeException failure = Assertions.assertThrows(RuntimeException.class,
                 () -> procedures.execute(null, new IcebergTableHandle("db", "race"), procedure,
                         arguments, null, List.of()));
-        Assertions.assertTrue(failure.getMessage().contains("format"));
+        Assertions.assertTrue(failure.getMessage().contains(encryptionChange ? "WRITE_UNAVAILABLE" : "format"));
         Assertions.assertTrue(upgraded.get());
         table.refresh();
-        Assertions.assertEquals(4, ((BaseTable) table).operations().current().formatVersion());
+        Assertions.assertEquals(targetVersion, ((BaseTable) table).operations().current().formatVersion());
         Assertions.assertEquals(snapshot, table.currentSnapshot().snapshotId());
         if ("commit".equals(phase)) {
             Assertions.assertTrue(stagedMetadata.size() >= 2, "A real staged manifest and list must be checked");
             for (String path : stagedMetadata) {
                 Assertions.assertFalse(((org.apache.iceberg.inmemory.InMemoryFileIO) delegate.io()).fileExists(path),
-                        "Definite precommit format rejection must clean staged metadata: " + path);
+                        "Definite precommit rejection must clean staged metadata: " + path);
             }
             for (String path : originalManifests) {
                 Assertions.assertTrue(delegate.io().newInputFile(path).exists());
             }
         }
-        Assertions.assertEquals(Set.of("/data/first.parquet", "/data/second.parquet"),
-                provider(coldMetadata(table), false).planScan(null, request()).stream()
-                        .map(range -> range.getPath().orElseThrow()).collect(Collectors.toSet()));
+        if (!encryptionChange) {
+            Assertions.assertEquals(Set.of("/data/first.parquet", "/data/second.parquet"),
+                    provider(coldMetadata(table), false).planScan(null, request()).stream()
+                            .map(range -> range.getPath().orElseThrow()).collect(Collectors.toSet()));
+        }
     }
 
     @ParameterizedTest

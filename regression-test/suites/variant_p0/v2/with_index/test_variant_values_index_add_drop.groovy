@@ -23,6 +23,8 @@ suite("test_variant_values_index_add_drop", "p0,nonConcurrent") {
     sql "SET enable_query_cache=false"
     sql "SET enable_condition_cache=false"
     sql "SET debug_variant_enable_nested_group=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
+    sql "SET debug_variant_max_subcolumns_count=10"
     def waitColumn = {
         waitForSchemaChangeDone {
             sql "SHOW ALTER TABLE COLUMN WHERE TableName='vvi_add_drop' ORDER BY CreateTime DESC LIMIT 1"
@@ -31,7 +33,7 @@ suite("test_variant_values_index_add_drop", "p0,nonConcurrent") {
     }
     def rowsets = {
         sql_return_maparray("SHOW TABLETS FROM vvi_add_drop").collectMany { tablet ->
-            def (code, out, err) = curl("GET", tablet.MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
+            def (code, out, err) = opsGet(tablet.MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
             assertEquals(0, code, err)
             parseJson(out).rs_metas
         }

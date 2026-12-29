@@ -28,6 +28,7 @@
 #include "storage/segment/variant/variant_column_writer_impl.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_schema.h"
+#include "testutil/tmp_file_dirs_util.h"
 
 using namespace doris;
 
@@ -40,6 +41,9 @@ constexpr static std::string_view dest_dir = "/ut_dir/schema_util_test";
 constexpr static std::string_view tmp_dir = "./ut_dir/tmp";
 
 class SchemaUtilRowsetTest : public testing::Test {
+    // Puts back the TmpFileDirs that SetUp replaces; first member, so destroyed last.
+    test::ScopedTmpFileDirs _tmp_file_dirs_scope;
+
 protected:
     void SetUp() override {
         // absolute dir
@@ -57,7 +61,7 @@ protected:
         paths.emplace_back(std::string(tmp_dir), 1024000000);
         auto tmp_file_dirs = std::make_unique<segment_v2::TmpFileDirs>(paths);
         EXPECT_TRUE(tmp_file_dirs->init().ok());
-        ExecEnv::GetInstance()->set_tmp_file_dir(std::move(tmp_file_dirs));
+        _tmp_file_dirs_scope.install(std::move(tmp_file_dirs));
 
         // storage engine
         doris::EngineOptions options;
@@ -181,14 +185,13 @@ static void fill_block_with_test_data(Block* block, int size) {
     block->set_columns(std::move(columns));
 }
 static int64_t inc_id = 1000;
-static RowsetWriterContext rowset_writer_context(const std::unique_ptr<DataDir>& data_dir,
+static RowsetWriterContext rowset_writer_context(StorageEngine& engine,
+                                                 const std::unique_ptr<DataDir>& data_dir,
                                                  const TabletSchemaSPtr& schema,
                                                  const std::string& tablet_path,
                                                  const TabletSharedPtr& tablet) {
     RowsetWriterContext context;
-    RowsetId rowset_id;
-    rowset_id.init(inc_id);
-    context.rowset_id = rowset_id;
+    context.rowset_id = engine.next_rowset_id();
     context.rowset_type = BETA_ROWSET;
     context.data_dir = data_dir.get();
     context.rowset_state = VISIBLE;
@@ -254,7 +257,8 @@ TEST_F(SchemaUtilRowsetTest, check_path_stats_agg_key) {
     for (int i = 0; i < 5; i++) {
         const auto& res = RowsetFactory::create_rowset_writer(
                 *_engine_ref,
-                rowset_writer_context(_data_dir, tablet_schema, _tablet->tablet_path(), _tablet),
+                rowset_writer_context(*_engine_ref, _data_dir, tablet_schema,
+                                      _tablet->tablet_path(), _tablet),
                 false);
         EXPECT_TRUE(res.has_value()) << res.error();
         const auto& rowset_writer = res.value();
@@ -306,7 +310,8 @@ TEST_F(SchemaUtilRowsetTest, check_path_stats_agg_delete) {
     for (int i = 0; i < 5; i++) {
         const auto& res = RowsetFactory::create_rowset_writer(
                 *_engine_ref,
-                rowset_writer_context(_data_dir, tablet_schema, _tablet->tablet_path(), _tablet),
+                rowset_writer_context(*_engine_ref, _data_dir, tablet_schema,
+                                      _tablet->tablet_path(), _tablet),
                 false);
         EXPECT_TRUE(res.has_value()) << res.error();
         const auto& rowset_writer = res.value();
@@ -357,7 +362,8 @@ TEST_F(SchemaUtilRowsetTest, mixed_external_segment_meta_old_new) {
     auto create_and_add_rowset = [&](int /*idx*/) {
         const auto& res = RowsetFactory::create_rowset_writer(
                 *_engine_ref,
-                rowset_writer_context(data_dir, tablet_schema, tablet->tablet_path(), tablet),
+                rowset_writer_context(*_engine_ref, data_dir, tablet_schema, tablet->tablet_path(),
+                                      tablet),
                 false);
         EXPECT_TRUE(res.has_value()) << res.error();
         const auto& rowset_writer = res.value();
@@ -418,7 +424,8 @@ TEST_F(SchemaUtilRowsetTest, collect_path_stats_and_get_extended_compaction_sche
     for (int i = 0; i < 5; i++) {
         const auto& res = RowsetFactory::create_rowset_writer(
                 *_engine_ref,
-                rowset_writer_context(_data_dir, tablet_schema, _tablet->tablet_path(), _tablet),
+                rowset_writer_context(*_engine_ref, _data_dir, tablet_schema,
+                                      _tablet->tablet_path(), _tablet),
                 false);
         EXPECT_TRUE(res.has_value()) << res.error();
         const auto& rowset_writer = res.value();
@@ -465,11 +472,8 @@ TEST_F(SchemaUtilRowsetTest, collect_path_stats_and_get_extended_compaction_sche
     auto create_rowset_writer_context = [this](TabletSchemaSPtr tablet_schema,
                                                const SegmentsOverlapPB& overlap,
                                                uint32_t max_rows_per_segment, Version version) {
-        static int64_t inc_id = 12345;
         RowsetWriterContext rowset_writer_context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        rowset_writer_context.rowset_id = rowset_id;
+        rowset_writer_context.rowset_id = _engine_ref->next_rowset_id();
         rowset_writer_context.rowset_type = BETA_ROWSET;
         rowset_writer_context.rowset_state = VISIBLE;
         rowset_writer_context.tablet_schema = tablet_schema;
@@ -481,7 +485,6 @@ TEST_F(SchemaUtilRowsetTest, collect_path_stats_and_get_extended_compaction_sche
         rowset_writer_context.segments_overlap = overlap;
         rowset_writer_context.max_rows_per_segment = max_rows_per_segment;
         rowset_writer_context.write_type = DataWriteType::TYPE_COMPACTION;
-        inc_id++;
         return rowset_writer_context;
     };
     auto writer_context = create_rowset_writer_context(tablet_schema, NONOVERLAPPING, 3456,
@@ -643,7 +646,8 @@ TabletSchemaSPtr create_compaction_schema_common(StorageEngine* _engine_ref,
     for (int i = 0; i < 1; i++) {
         const auto& res = RowsetFactory::create_rowset_writer(
                 *_engine_ref,
-                rowset_writer_context(_data_dir, tablet_schema, _tablet->tablet_path(), _tablet),
+                rowset_writer_context(*_engine_ref, _data_dir, tablet_schema,
+                                      _tablet->tablet_path(), _tablet),
                 false);
         EXPECT_TRUE(res.has_value()) << res.error();
         const auto& rowset_writer = res.value();
@@ -770,7 +774,8 @@ TEST_F(SchemaUtilRowsetTest, typed_path_to_sparse_column) {
     for (int i = 0; i < 5; i++) {
         const auto& res = RowsetFactory::create_rowset_writer(
                 *_engine_ref,
-                rowset_writer_context(_data_dir, tablet_schema, _tablet->tablet_path(), _tablet),
+                rowset_writer_context(*_engine_ref, _data_dir, tablet_schema,
+                                      _tablet->tablet_path(), _tablet),
                 false);
         EXPECT_TRUE(res.has_value()) << res.error();
         const auto& rowset_writer = res.value();
@@ -820,11 +825,8 @@ TEST_F(SchemaUtilRowsetTest, typed_path_to_sparse_column) {
     auto create_rowset_writer_context = [this](TabletSchemaSPtr tablet_schema,
                                                const SegmentsOverlapPB& overlap,
                                                uint32_t max_rows_per_segment, Version version) {
-        static int64_t inc_id = 1000;
         RowsetWriterContext rowset_writer_context;
-        RowsetId rowset_id;
-        rowset_id.init(inc_id);
-        rowset_writer_context.rowset_id = rowset_id;
+        rowset_writer_context.rowset_id = _engine_ref->next_rowset_id();
         rowset_writer_context.rowset_type = BETA_ROWSET;
         rowset_writer_context.rowset_state = VISIBLE;
         rowset_writer_context.tablet_schema = tablet_schema;
@@ -836,7 +838,6 @@ TEST_F(SchemaUtilRowsetTest, typed_path_to_sparse_column) {
         rowset_writer_context.segments_overlap = overlap;
         rowset_writer_context.max_rows_per_segment = max_rows_per_segment;
         rowset_writer_context.write_type = DataWriteType::TYPE_COMPACTION;
-        inc_id++;
         return rowset_writer_context;
     };
     auto writer_context = create_rowset_writer_context(tablet_schema, NONOVERLAPPING, 3456,
@@ -863,4 +864,140 @@ TEST_F(SchemaUtilRowsetTest, typed_path_to_sparse_column) {
     // 7. check output rowset
     EXPECT_TRUE(variant_util::VariantCompactionUtil::check_path_stats(rowsets, out_rowset, _tablet)
                         .ok());
+}
+
+static RowsetSharedPtr write_v2_json_rowset(
+        StorageEngine* engine, DataDir* data_dir, const TabletSchemaSPtr& schema,
+        const TabletSharedPtr& tablet, Version version,
+        const std::vector<std::pair<int32_t, std::string>>& rows) {
+    RowsetWriterContext ctx;
+    ctx.rowset_id = engine->next_rowset_id();
+    ctx.rowset_type = BETA_ROWSET;
+    ctx.data_dir = data_dir;
+    ctx.rowset_state = VISIBLE;
+    ctx.tablet_schema = schema;
+    ctx.tablet_path = tablet->tablet_path();
+    ctx.tablet_id = tablet->tablet_id();
+    ctx.tablet = tablet;
+    ctx.version = version;
+    ctx.max_rows_per_segment = 200;
+    auto writer_res = RowsetFactory::create_rowset_writer(*engine, ctx, false);
+    DORIS_CHECK(writer_res.has_value());
+    auto& writer = writer_res.value();
+    Block tmp_block = schema->create_storage_block();
+    auto columns = std::move(tmp_block).mutate_columns();
+    Block block = schema->create_storage_block();
+    DataTypeVariantV2SerDe serde;
+    DataTypeSerDe::FormatOptions options;
+    for (const auto& [k, json_str] : rows) {
+        columns[0]->insert(Field::create_field<PrimitiveType::TYPE_INT>(k));
+        Slice slice(json_str.data(), json_str.size());
+        DORIS_CHECK(serde.deserialize_one_cell_from_json(*columns[1], slice, options).ok());
+    }
+    block.set_columns(std::move(columns));
+    DORIS_CHECK(writer->add_block(&block).ok());
+    DORIS_CHECK(writer->flush().ok());
+    RowsetSharedPtr rowset;
+    DORIS_CHECK(writer->build(rowset).ok());
+    return rowset;
+}
+
+static Status merge_v2_rowsets_for_test(StorageEngine* engine, DataDir* data_dir,
+                                        const TabletSharedPtr& tablet,
+                                        const std::vector<RowsetSharedPtr>& rowsets,
+                                        RowsetSharedPtr* out_rowset) {
+    TabletSchemaSPtr compaction_schema = tablet->tablet_schema();
+    VariantCompactionPathsMap compaction_paths;
+    RETURN_IF_ERROR(variant_util::VariantCompactionUtil::get_extended_compaction_schema(
+            rowsets, compaction_schema, compaction_paths));
+    std::vector<RowsetReaderSharedPtr> input_rs_readers;
+    for (const auto& rs : rowsets) {
+        RowsetReaderSharedPtr rs_reader;
+        RETURN_IF_ERROR(rs->create_reader(&rs_reader));
+        input_rs_readers.push_back(std::move(rs_reader));
+    }
+    RowsetWriterContext out_ctx;
+    out_ctx.rowset_id = engine->next_rowset_id();
+    out_ctx.rowset_type = BETA_ROWSET;
+    out_ctx.rowset_state = VISIBLE;
+    out_ctx.tablet_schema = compaction_schema;
+    out_ctx.variant_compaction_paths =
+            std::make_shared<VariantCompactionPathsMap>(std::move(compaction_paths));
+    out_ctx.tablet_path = tablet->tablet_path();
+    out_ctx.data_dir = data_dir;
+    out_ctx.tablet_id = tablet->tablet_id();
+    out_ctx.tablet = tablet;
+    out_ctx.version = {2, 3};
+    out_ctx.segments_overlap = NONOVERLAPPING;
+    out_ctx.max_rows_per_segment = 200;
+    out_ctx.write_type = DataWriteType::TYPE_COMPACTION;
+    auto out_writer_res = RowsetFactory::create_rowset_writer(*engine, out_ctx, true);
+    DORIS_CHECK(out_writer_res.has_value());
+    auto out_writer = std::move(out_writer_res).value();
+    Merger::Statistics merge_stats;
+    RowIdConversion rowid_conversion;
+    merge_stats.rowid_conversion = &rowid_conversion;
+    RETURN_IF_ERROR(Merger::vertical_merge_rowsets(tablet, ReaderType::READER_FULL_COMPACTION,
+                                                   *compaction_schema, input_rs_readers,
+                                                   out_writer.get(), 100, 5, &merge_stats));
+    return out_writer->build(*out_rowset);
+}
+
+static Status run_v2_count_zero_capped_sparse_compaction(StorageEngine* engine, DataDir* data_dir,
+                                                         int32_t shard_count) {
+    std::string first_path = "a";
+    std::string second_path = "b";
+    if (shard_count > 1) {
+        std::vector<std::string> shard0_paths;
+        for (int idx = 0; idx < 64 && shard0_paths.size() < 2; ++idx) {
+            std::string candidate = "p_" + std::to_string(idx);
+            if (variant_util::variant_binary_shard_of(StringRef(candidate.data(), candidate.size()),
+                                                      shard_count) == 0) {
+                shard0_paths.push_back(candidate);
+            }
+        }
+        DORIS_CHECK(shard0_paths.size() == 2);
+        std::ranges::sort(shard0_paths);
+        first_path = shard0_paths[0];
+        second_path = shard0_paths[1];
+    }
+    TabletSchemaPB schema_pb;
+    schema_pb.set_keys_type(DUP_KEYS);
+    construct_column(schema_pb.add_column(), 0, "INT", "key", true);
+    ColumnPB* v_col = schema_pb.add_column();
+    construct_column(v_col, 1, "VARIANT", "v");
+    v_col->set_variant_serialize_type(VariantSerializeTypePB::VARIANT_SERIALIZE_V2);
+    v_col->set_variant_max_subcolumns_count(0);
+    v_col->set_variant_max_sparse_column_statistics_size(1);
+    v_col->set_variant_sparse_hash_shard_count(shard_count);
+    auto tablet_schema = std::make_shared<TabletSchema>();
+    tablet_schema->init_from_pb(schema_pb);
+    tablet_schema->set_storage_format(TabletStorageFormatPB::TABLET_STORAGE_FORMAT_V3);
+    TabletMetaSharedPtr tablet_meta(new TabletMeta(tablet_schema));
+    tablet_meta->_tablet_id = 30000 + shard_count;
+    auto tablet = std::make_shared<Tablet>(*engine, tablet_meta, data_dir);
+    RETURN_IF_ERROR(tablet->init());
+    RETURN_IF_ERROR(io::global_local_filesystem()->create_directory(tablet->tablet_path()));
+    RowsetSharedPtr rs1 = write_v2_json_rowset(
+            engine, data_dir, tablet_schema, tablet, {2, 2},
+            {{1, "{\"" + first_path + "\":1}"}, {3, "{\"" + first_path + "\":2}"}});
+    RowsetSharedPtr rs2 = write_v2_json_rowset(
+            engine, data_dir, tablet_schema, tablet, {3, 3},
+            {{2, "{\"" + second_path + "\":2}"}, {4, "{\"" + first_path + "\":3}"}});
+    RETURN_IF_ERROR(tablet->add_rowset(rs1));
+    RETURN_IF_ERROR(tablet->add_rowset(rs2));
+    std::vector<RowsetSharedPtr> rowsets {rs1, rs2};
+    RowsetSharedPtr out_rowset;
+    RETURN_IF_ERROR(merge_v2_rowsets_for_test(engine, data_dir, tablet, rowsets, &out_rowset));
+    DORIS_CHECK(out_rowset != nullptr && out_rowset->num_segments() == 1);
+    return variant_util::VariantCompactionUtil::check_path_stats(rowsets, out_rowset, tablet);
+}
+
+TEST_F(SchemaUtilRowsetTest, check_path_stats_v2_count_zero_capped_sparse_stats) {
+    Status single_shard_st =
+            run_v2_count_zero_capped_sparse_compaction(_engine_ref, _data_dir.get(), 1);
+    EXPECT_TRUE(single_shard_st.ok()) << single_shard_st;
+    Status multi_shard_st =
+            run_v2_count_zero_capped_sparse_compaction(_engine_ref, _data_dir.get(), 2);
+    EXPECT_TRUE(multi_shard_st.ok()) << multi_shard_st;
 }

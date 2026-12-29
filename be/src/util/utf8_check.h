@@ -17,11 +17,12 @@
 
 #pragma once
 
-#include <gen_cpp/PlanNodes_types.h>
-
 #include <cstddef>
 
 namespace doris {
+
+class TFileScanRangeParams;
+
 // Validate UTF-8 with simdutf runtime CPU dispatch. Empty input is valid.
 bool validate_utf8(const char* src, size_t len);
 

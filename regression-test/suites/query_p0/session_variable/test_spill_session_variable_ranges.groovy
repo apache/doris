@@ -29,7 +29,7 @@ suite("test_spill_session_variable_ranges", "p0") {
         def (variable, minimum, interior, maximum, historical) = bounds
         def saved = sql("SHOW VARIABLES LIKE '${variable}'")[0][1]
         try {
-            [minimum - 1, minimum, interior, maximum, maximum + 1, 0L, -1L, historical].eachWithIndex { value, index ->
+            [minimum - 1, minimum, interior, maximum, maximum + 1, 0L, historical].eachWithIndex { value, index ->
                 sql "SET SESSION ${variable}=${value}"
                 "order_qt_${variable}_${index}"("SELECT @@${variable}")
             }

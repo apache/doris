@@ -574,21 +574,30 @@ public class MTMVTest {
         MTMVTask legacy = endedTask(master, TaskStatus.FAILED, IvmRefreshMethod.NONE, null, null);
         withMockedEditLog(Lists.newArrayList(),
                 () -> Assertions.assertTrue(master.addTaskResult(taskResult(master, legacy), true)));
-        Assertions.assertEquals(new IvmRefreshSummary.MetricValues(1, 0, 0, true, 1000),
+        Assertions.assertEquals(new IvmRefreshSummary.MetricValues(1, 0, 0, true, 1000, 0, 0, 0),
                 master.getIvmRefreshMetricValues());
 
         JsonObject oldImage = JsonParser.parseString(GsonUtils.GSON.toJson(master)).getAsJsonObject();
         oldImage.getAsJsonObject("irs").remove("ftc");
         oldImage.getAsJsonObject("irs").remove("lass");
+        oldImage.getAsJsonObject("irs").remove("tid");
+        oldImage.getAsJsonObject("irs").remove("trd");
+        oldImage.getAsJsonObject("irs").remove("trw");
         MTMV follower = GsonUtils.GSON.fromJson(oldImage, MTMV.class);
         Assertions.assertEquals(master.getIvmRefreshMetricValues(), follower.getIvmRefreshMetricValues());
 
         MTMVTask failed = endedTask(master, TaskStatus.FAILED, IvmRefreshMethod.COMPLETE, null,
                 IvmFailureReason.CHANGELOG_BROKEN.name());
         failed.setTaskId(99L);
+        Deencapsulation.setField(failed, "ivmIncrementalDurationMs", 40L);
+        Deencapsulation.setField(failed, "ivmRebuildDurationMs", 260L);
+        Deencapsulation.setField(failed, "ivmRefreshRows", 120L);
         MTMVTask recovered = endedTask(master, TaskStatus.SUCCESS, IvmRefreshMethod.NONE, null, null);
         recovered.setTaskId(3L);
         recovered.setFinishTimeMs(1125L);
+        Deencapsulation.setField(recovered, "ivmIncrementalDurationMs", 15L);
+        Deencapsulation.setField(recovered, "ivmRebuildDurationMs", 0L);
+        Deencapsulation.setField(recovered, "ivmRefreshRows", 30L);
         List<AlterMTMV> records = Lists.newArrayList();
         int historyCount = Config.max_persistence_task_count;
         try {
@@ -601,7 +610,8 @@ public class MTMVTest {
         } finally {
             Config.max_persistence_task_count = historyCount;
         }
-        IvmRefreshSummary.MetricValues expected = new IvmRefreshSummary.MetricValues(0, 1, 1, true, 125);
+        IvmRefreshSummary.MetricValues expected = new IvmRefreshSummary.MetricValues(
+                0, 1, 1, true, 125, 55L, 260L, 150L);
         Assertions.assertEquals(expected, master.getIvmRefreshMetricValues());
         Assertions.assertEquals(1L, failed.getIvmSummarySeq());
         Assertions.assertEquals(2L, recovered.getIvmSummarySeq());
@@ -615,6 +625,7 @@ public class MTMVTest {
         Assertions.assertEquals(expected, follower.getIvmRefreshMetricValues());
 
         MTMV promoted = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(follower), MTMV.class);
+        Assertions.assertEquals(expected, promoted.getIvmRefreshMetricValues());
         MTMVTask next = endedTask(promoted, TaskStatus.FAILED, IvmRefreshMethod.NONE, null, null);
         withMockedEditLog(Lists.newArrayList(),
                 () -> Assertions.assertTrue(promoted.addTaskResult(taskResult(promoted, next), false)));

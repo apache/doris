@@ -35,6 +35,39 @@
 
 namespace doris {
 
+TEST(VLiteralDigestTest, TypedNullDoesNotAliasScalarValues) {
+    auto int_type = std::make_shared<DataTypeInt32>();
+    auto string_type = std::make_shared<DataTypeString>();
+    auto int_null = VLiteral::create_shared(make_nullable(int_type), Field());
+    auto string_null = VLiteral::create_shared(make_nullable(string_type), Field());
+    auto zero = VLiteral::create_shared(int_type, Field::create_field<TYPE_INT>(0));
+    auto nullable_zero =
+            VLiteral::create_shared(make_nullable(int_type), Field::create_field<TYPE_INT>(0));
+    auto empty = VLiteral::create_shared(string_type, Field::create_field<TYPE_STRING>(String("")));
+
+    for (uint64_t seed : {0ULL, 1ULL, 42ULL, 0x123456789abcdef0ULL}) {
+        SCOPED_TRACE(seed);
+        auto digest = int_null->get_digest(seed);
+        EXPECT_NE(digest, 0);
+        EXPECT_NE(digest, zero->get_digest(seed));
+        EXPECT_EQ(zero->get_digest(seed), nullable_zero->get_digest(seed));
+        EXPECT_NE(digest, string_null->get_digest(seed));
+        EXPECT_NE(string_null->get_digest(seed), empty->get_digest(seed));
+    }
+
+    auto type_id = VLiteral::create_shared(int_type, Field::create_field<TYPE_INT>(TYPE_INT));
+    // Moving NULL past the values 0 and its primitive type ID must change the parent digest.
+    auto first = MockFnCall::create("array");
+    first->add_child(int_null);
+    first->add_child(zero);
+    first->add_child(type_id);
+    auto last = MockFnCall::create("array");
+    last->add_child(zero);
+    last->add_child(type_id);
+    last->add_child(int_null);
+    EXPECT_NE(first->get_digest(42), last->get_digest(42));
+}
+
 TEST(VLiteralDigestTest, ComplexNullDisablesParentDigest) {
     for (auto type : {TYPE_BITMAP, TYPE_HLL, TYPE_QUANTILE_STATE, TYPE_VARBINARY}) {
         SCOPED_TRACE(type_to_string(type));
@@ -108,15 +141,16 @@ TEST(VLiteralDigestTest, NestedUnsupportedColumnsDisableDigest) {
 
 TEST(VLiteralDigestTest, AggStateDigestUsesSerializedColumn) {
     const auto version = BeExecVersionManager::get_newest_version();
-    auto sum_type = std::make_shared<DataTypeAggState>(
-            DataTypes {std::make_shared<DataTypeInt32>()}, false, "sum", version);
+    auto sum_type =
+            std::make_shared<DataTypeAggState>(DataTypes {std::make_shared<DataTypeInt32>()}, false,
+                                               "sum", version, std::make_shared<DataTypeInt64>());
     auto sum_null = VLiteral::create_shared(make_nullable(sum_type), Field());
     EXPECT_EQ(sum_null->get_digest(42), 0);
 
     // HLL aggregate states serialize as ColumnString, unlike direct HLL literals.
     auto hll_type = DataTypeFactory::instance().create_data_type(TYPE_HLL, false);
-    auto hll_state_type =
-            std::make_shared<DataTypeAggState>(DataTypes {hll_type}, false, "hll_union", version);
+    auto hll_state_type = std::make_shared<DataTypeAggState>(DataTypes {hll_type}, false,
+                                                             "hll_union", version, hll_type);
     auto hll_state_null = VLiteral::create_shared(make_nullable(hll_state_type), Field());
     EXPECT_NE(hll_state_null->get_digest(42), 0);
     EXPECT_EQ(hll_state_null->get_digest(42), hll_state_null->get_digest(42));

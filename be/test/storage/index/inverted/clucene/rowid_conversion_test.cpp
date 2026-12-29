@@ -105,7 +105,7 @@ struct IndexSnapshot {
 
 IndexSnapshot read_index(RAMDirectory& dir) {
     IndexSnapshot snapshot;
-    auto* reader = IndexReader::open(&dir);
+    auto* reader = lucene::index::IndexReader::open(&dir);
     snapshot.documents = reader->maxDoc();
     auto* terms = reader->terms();
     while (terms->next()) {

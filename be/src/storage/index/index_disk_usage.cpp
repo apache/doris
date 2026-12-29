@@ -317,7 +317,8 @@ void classify_clucene_file(std::string_view name, int64_t length, IndexDiskUsage
         record->posting_bytes += length;
     } else if (extension == "prx") {
         record->position_bytes += length;
-    } else if (extension == "nrm") {
+    } else if (extension == "nrm" || extension == "nrs") {
+        // dense norms, or sparse norms that hold only the rows with the field
         record->stats_bytes += length;
     } else {
         record->other_bytes += length;
@@ -474,7 +475,8 @@ Status IndexDiskUsageCollector::_collect_snii(const IndexDiskUsageOptions& optio
             record.structure = IndexDiskUsageStructure::kTerm;
             record.dict_bytes =
                     cast_set<int64_t>(refs.dict_region.length + entry.sampled_term_index.length +
-                                      entry.dict_block_directory.length + refs.bsbf.length);
+                                      entry.dict_block_directory.length + refs.bsbf.length +
+                                      refs.dict_gram_summary.length);
             record.posting_bytes = cast_set<int64_t>(refs.posting_region.length);
             record.stats_bytes = cast_set<int64_t>(entry.core_metadata.length + refs.norms.length +
                                                    refs.sparse_norms.length);

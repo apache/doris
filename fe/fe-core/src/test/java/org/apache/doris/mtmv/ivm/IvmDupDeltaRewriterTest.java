@@ -79,6 +79,37 @@ class IvmDupDeltaRewriterTest extends IvmDeltaTestBase {
     }
 
     @Test
+    void testInnerJoinSwapsSnapshotsWhenRightSideIsLarger() {
+        LogicalOlapScan smallLeft = buildScanForTable(791, "dup_swap_small_left");
+        LogicalOlapScan largeRight = buildScanForTable(792, "dup_swap_large_right");
+        OlapTable leftTable = (OlapTable) smallLeft.getTable();
+        OlapTable rightTable = (OlapTable) largeRight.getTable();
+        leftTable.getPartitions().forEach(p -> p.getIndex(leftTable.getBaseIndexId()).setRowCount(10L));
+        rightTable.getPartitions().forEach(p -> p.getIndex(rightTable.getBaseIndexId()).setRowCount(10_000L));
+        Plan query = buildInnerJoin(smallLeft, largeRight);
+        MTMV mtmv = dupMtmvWithPendingRows(query, 791_001L, ImmutableList.of(leftTable, rightTable));
+        setStreamOffset(leftTable, getRegisteredStream(leftTable, mtmv.getId()), 1L);
+        setStreamOffset(rightTable, getRegisteredStream(rightTable, mtmv.getId()), 1L);
+
+        Plan delta = generateDelta(query, mtmv);
+        List<LogicalUnion> unions = collect(delta, LogicalUnion.class);
+        Assertions.assertEquals(1, unions.size());
+        LogicalUnion union = unions.get(0);
+        Assertions.assertEquals(2, union.children().size());
+        // Branch 0: preSnapshot(dup_swap_small_left) JOIN delta(dup_swap_large_right)
+        Assertions.assertTrue(collect(union.child(0), LogicalOlapTableStreamScan.class).stream()
+                .anyMatch(s -> s.isSnapshot()
+                        && "dup_swap_small_left".equals(s.getTable().getBaseTable().getName())));
+        // Branch 1: delta(dup_swap_small_left) JOIN postSnapshot(dup_swap_large_right)
+        Assertions.assertTrue(collect(union.child(1), LogicalOlapScan.class).stream()
+                .filter(s -> !(s instanceof LogicalOlapTableStreamScan))
+                .anyMatch(s -> "dup_swap_large_right".equals(s.getTable().getName())));
+        Assertions.assertFalse(collect(union.child(1), LogicalOlapTableStreamScan.class).stream()
+                .anyMatch(s -> s.isSnapshot()
+                        && "dup_swap_large_right".equals(s.getTable().getBaseTable().getName())));
+    }
+
+    @Test
     void testInnerJoinContributesOneArmPerSideThatAppended() {
         LogicalOlapScan leftScan = buildScanForTable(702, "dup_left");
         LogicalOlapScan rightScan = buildScanForTable(703, "dup_right");

@@ -28,15 +28,32 @@ inline const char* file_encryption_validation_error(const TFileEncryptionInfo& i
     if (!info.__isset.version) {
         return "File encryption [INVALID_DESCRIPTOR]";
     }
-    if (info.version != 1) {
+    if (info.version != 1 && info.version != 2) {
         return "File encryption [UNSUPPORTED_VERSION]";
     }
     const auto length = info.key.size();
     if (!info.__isset.key || (length != 16 && length != 24 && length != 32) ||
-        !info.__isset.aad_prefix) {
+        !info.__isset.aad_prefix || info.aad_prefix.size() > 65536) {
         return "File encryption [INVALID_DESCRIPTOR]";
     }
+    if (info.__isset.column_keys) {
+        if (info.version != 2 || info.column_keys.size() > 65536) {
+            return "File encryption [INVALID_COLUMN_KEYS]";
+        }
+        for (const auto& [ordinal, key] : info.column_keys) {
+            if (ordinal < 0 || (ordinal & 65535) > 32767 ||
+                (key.size() != 16 && key.size() != 24 && key.size() != 32)) {
+                return "File encryption [INVALID_COLUMN_KEYS]";
+            }
+        }
+    }
     return nullptr;
+}
+
+inline bool is_file_encryption_format(TFileFormatType::type format) {
+    return format == TFileFormatType::FORMAT_PARQUET_PME ||
+           format == TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES ||
+           format == TFileFormatType::FORMAT_AVRO_ENCRYPTED;
 }
 
 inline Status validate_file_scan_support(const TFileScanRangeParams& params,
@@ -55,6 +72,9 @@ inline Status validate_file_scan_support(const TFileScanRangeParams& params,
         if (table.__isset.iceberg_params) {
             const auto& iceberg = table.iceberg_params;
             bool encrypted = iceberg.__isset.encryption_info;
+            if (encrypted && format == TFileFormatType::FORMAT_ORC_ENCRYPTED_DELETES) {
+                return Status::NotSupported("File encryption [UNSUPPORTED_FILE_FORMAT]");
+            }
             if (encrypted) {
                 if (const auto* error = file_encryption_validation_error(iceberg.encryption_info)) {
                     return Status::InvalidArgument(error);
@@ -73,7 +93,7 @@ inline Status validate_file_scan_support(const TFileScanRangeParams& params,
             }
             // A plaintext data file can have encrypted deletes. Older readers ignore optional keys,
             // so every such range must use the explicit native-encryption wire format.
-            if (encrypted && format != TFileFormatType::FORMAT_PARQUET_PME) {
+            if (encrypted && !is_file_encryption_format(format)) {
                 return Status::NotSupported("File encryption [READ_UNAVAILABLE]");
             }
         }
@@ -85,12 +105,8 @@ inline Status validate_file_scan_support(const TFileScanRangeParams& params,
     if (range != nullptr && range->__isset.table_format_params) {
         RETURN_IF_ERROR(validate_table(range->table_format_params));
     }
-    if (format == TFileFormatType::FORMAT_PARQUET_PME &&
-        !rpc_tls::supports_native_file_encryption()) {
+    if (is_file_encryption_format(format) && !rpc_tls::supports_native_file_encryption()) {
         return Status::NotSupported("File encryption [READ_UNAVAILABLE]");
-    }
-    if (format == TFileFormatType::FORMAT_AVRO) {
-        return Status::NotSupported("Avro file reads are no longer supported");
     }
     return Status::OK();
 }

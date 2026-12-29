@@ -19,6 +19,7 @@ package org.apache.doris.connector.iceberg;
 
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.inmemory.InMemoryFileIO;
@@ -73,7 +74,14 @@ class IcebergV4FileIOTest {
 
             @Override
             public InputFile newInputFile(DataFile file) {
-                Assertions.assertNotNull(file.keyMetadata());
+                Assertions.assertEquals(ByteBuffer.wrap(new byte[] {1}), file.keyMetadata());
+                typedFactories.incrementAndGet();
+                return new InMemoryFileIO().newInputFile(file.location());
+            }
+
+            @Override
+            public InputFile newInputFile(DeleteFile file) {
+                Assertions.assertEquals(ByteBuffer.wrap(new byte[] {1}), file.keyMetadata());
                 typedFactories.incrementAndGet();
                 return new InMemoryFileIO().newInputFile(file.location());
             }
@@ -107,10 +115,12 @@ class IcebergV4FileIOTest {
         Assertions.assertEquals(encrypted.location(), view.newInputFile(encrypted).location());
         DataFile relative = DataFiles.builder(PartitionSpec.unpartitioned()).copy(encrypted)
                 .withPath("data/file.parquet").build();
-        IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
-                () -> view.newInputFile(relative));
-        Assertions.assertTrue(failure.getMessage().contains("Cannot decrypt data file"));
-        Assertions.assertEquals(1, typedFactories.get());
+        Assertions.assertEquals(encrypted.location(), view.newInputFile(relative).location());
+        DeleteFile relativeDelete = FileMetadata.deleteFileBuilder(PartitionSpec.unpartitioned())
+                .ofPositionDeletes().withPath("data/file.parquet").withFileSizeInBytes(1).withRecordCount(1)
+                .withEncryptionKeyMetadata(ByteBuffer.wrap(new byte[] {1})).build();
+        Assertions.assertEquals(encrypted.location(), view.newInputFile(relativeDelete).location());
+        Assertions.assertEquals(3, typedFactories.get());
         view.close();
         Assertions.assertEquals(0, closes.get());
     }

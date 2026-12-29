@@ -37,6 +37,7 @@
 #include "exprs/function/simple_function_factory.h"
 #include "runtime/runtime_profile.h"
 #include "testutil/column_helper.h"
+#include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
 #include "testutil/mock/obj_storage_client_test_stub.h"
 
@@ -346,6 +347,11 @@ TEST(EMBED_TEST, select_resource_properties_by_input_type) {
             embed_function.select_ai_resource(ai_resource, PrimitiveType::TYPE_JSONB);
     EXPECT_EQ(multimodal_resource.endpoint, "multimodal-endpoint");
     EXPECT_EQ(multimodal_resource.provider_type, "GEMINI");
+
+    AIResource fused_resource =
+            embed_function.select_ai_resource(ai_resource, PrimitiveType::TYPE_ARRAY);
+    EXPECT_EQ(fused_resource.endpoint, "multimodal-endpoint");
+    EXPECT_EQ(fused_resource.provider_type, "GEMINI");
 }
 
 TEST(EMBED_TEST, multimodal_resource_fallback) {
@@ -947,8 +953,8 @@ TEST(EMBED_TEST, embed_function_invalid_input_type) {
             embed_func->execute_impl(ctx.get(), block, arguments, result_idx, resources.size());
 
     ASSERT_FALSE(exec_status.ok());
-    ASSERT_NE(exec_status.to_string().find(
-                      "Function EMBED expects the second argument to be STRING or JSON"),
+    ASSERT_NE(exec_status.to_string().find("Function EMBED expects the second argument to be "
+                                           "STRING, JSON, or ARRAY<JSON>"),
               std::string::npos);
 }
 
@@ -1796,6 +1802,429 @@ TEST(EMBED_TEST, minimax_adapter_embedding_request) {
     ASSERT_TRUE(doc["texts"].IsArray()) << "Texts field is not an array";
     ASSERT_EQ(doc["texts"].Size(), 1);
     ASSERT_STREQ(doc["texts"][0].GetString(), "embed with minimax");
+}
+
+TEST(EMBED_TEST, embed_function_multimodal_text_input) {
+    auto runtime_state = std::make_unique<MockRuntimeState>();
+    auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
+
+    std::vector<std::string> resources = {"mock_resource", "mock_resource", "mock_resource"};
+    std::vector<std::string> file_json_rows = {
+            R"({"content_type":"text","text":"hello multimodal"})",
+            R"({"content_type":"TEXT","text":"plain text input"})",
+            R"({"content_type":"image/png","uri":"https://example.com/a.png"})"};
+
+    auto col_resource = ColumnHelper::create_column<DataTypeString>(resources);
+    auto col_file = create_jsonb_column(file_json_rows);
+
+    Block block;
+    block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+    block.insert({std::move(col_file), std::make_shared<DataTypeJsonb>(), "file"});
+    block.insert(
+            {nullptr,
+             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>())),
+             "result"});
+
+    class CapturingMultimodalMockAdapter : public MockAdapter {
+    public:
+        Status build_multimodal_embedding_request(
+                const std::vector<MultimodalType>& media_types,
+                const std::vector<std::string>& media_urls,
+                const std::vector<std::string>& media_content_types,
+                std::string& request_body) const override {
+            captured_types = media_types;
+            captured_inputs = media_urls;
+            captured_content_types = media_content_types;
+            request_body = "{}";
+            return Status::OK();
+        }
+
+        mutable std::vector<MultimodalType> captured_types;
+        mutable std::vector<std::string> captured_inputs;
+        mutable std::vector<std::string> captured_content_types;
+    };
+
+    TAIResource config;
+    config.provider_type = "MOCK";
+    auto capturing_adapter = std::make_shared<CapturingMultimodalMockAdapter>();
+    std::shared_ptr<AIAdapter> adapter = capturing_adapter;
+    adapter->init(config);
+
+    FunctionEmbed embed_func;
+    Status exec_status =
+            embed_func.execute(ctx.get(), block, {0, 1}, 2, file_json_rows.size(), config, adapter);
+
+    ASSERT_TRUE(exec_status.ok()) << exec_status.to_string();
+    EXPECT_THAT(capturing_adapter->captured_types,
+                ::testing::ElementsAre(MultimodalType::TEXT, MultimodalType::TEXT,
+                                       MultimodalType::IMAGE));
+    EXPECT_THAT(capturing_adapter->captured_inputs,
+                ::testing::ElementsAre("hello multimodal", "plain text input",
+                                       "https://example.com/a.png"));
+    EXPECT_THAT(capturing_adapter->captured_content_types,
+                ::testing::ElementsAre("text", "TEXT", "image/png"));
+
+    const auto& col_array = assert_cast<const ColumnArray&>(*block.get_by_position(2).column);
+    assert_mock_embedding_column(col_array, file_json_rows.size());
+}
+
+TEST(EMBED_TEST, embed_function_multimodal_text_missing_or_empty) {
+    auto runtime_state = std::make_unique<MockRuntimeState>();
+    auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
+
+    for (const std::string& json_row : {std::string(R"({"content_type":"text"})"),
+                                        std::string(R"({"content_type":"text","text":""})")}) {
+        auto col_resource = ColumnHelper::create_column<DataTypeString>(
+                std::vector<std::string> {"mock_resource"});
+        auto col_file = create_jsonb_column({json_row});
+
+        Block block;
+        block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+        block.insert({std::move(col_file), std::make_shared<DataTypeJsonb>(), "file"});
+        block.insert({nullptr,
+                      std::make_shared<DataTypeArray>(
+                              make_nullable(std::make_shared<DataTypeFloat32>())),
+                      "result"});
+
+        TAIResource config;
+        config.provider_type = "MOCK";
+        auto adapter = std::make_shared<CountingMultimodalMockAdapter>();
+        std::shared_ptr<AIAdapter> base_adapter = adapter;
+        base_adapter->init(config);
+
+        FunctionEmbed embed_func;
+        Status exec_status =
+                embed_func.execute(ctx.get(), block, {0, 1}, 2, 1, config, base_adapter);
+        ASSERT_FALSE(exec_status.ok()) << json_row;
+        ASSERT_NE(exec_status.to_string().find("field 'text'"), std::string::npos)
+                << exec_status.to_string();
+    }
+}
+
+TEST(EMBED_TEST, embed_function_fused_multimodal_batch_and_nullable) {
+    TQueryOptions query_options = create_fake_query_options();
+    query_options.__set_embed_max_batch_size(2);
+    auto query_ctx = MockQueryContext::create(TUniqueId(), ExecEnv::GetInstance(), query_options);
+    TQueryGlobals query_globals;
+    RuntimeState runtime_state(TUniqueId(), 0, query_options, query_globals, nullptr,
+                               query_ctx.get());
+    auto ctx = FunctionContext::create_context(&runtime_state, {}, {});
+
+    class CapturingFusedMockAdapter : public MockAdapter {
+    public:
+        Status build_fused_multimodal_embedding_request(
+                const std::vector<std::vector<MultimodalInputItem>>& fused_inputs,
+                std::string& request_body) const override {
+            batches.push_back(fused_inputs);
+            request_body = "{}";
+            return Status::OK();
+        }
+
+        mutable std::vector<std::vector<std::vector<MultimodalInputItem>>> batches;
+    };
+
+    auto nested_json = ColumnString::create();
+    auto nested_null = ColumnUInt8::create();
+    auto offsets = ColumnArray::ColumnOffsets::create();
+
+    auto append_json = [&](const std::string& json) {
+        JsonBinaryValue jsonb_value;
+        Status st = jsonb_value.from_json_string(json);
+        EXPECT_TRUE(st.ok()) << st.to_string();
+        nested_json->insert_data(jsonb_value.value(), jsonb_value.size());
+        nested_null->insert_value(0);
+    };
+
+    // Row 0: NULL row (placeholder 1 element)
+    append_json(R"({"content_type":"text","text":"ignored"})");
+    offsets->insert_value(1);
+    // Row 1: text + image
+    append_json(R"({"content_type":"text","text":"row1 text"})");
+    append_json(R"({"content_type":"image/png","uri":"https://example.com/1.png"})");
+    offsets->insert_value(3);
+    // Row 2: video
+    append_json(R"({"content_type":"video/mp4","uri":"https://example.com/2.mp4"})");
+    offsets->insert_value(4);
+    // Row 3: text
+    append_json(R"({"content_type":"text","text":"row3 text"})");
+    offsets->insert_value(5);
+
+    auto col_array = ColumnArray::create(
+            ColumnNullable::create(std::move(nested_json), std::move(nested_null)),
+            std::move(offsets));
+    std::vector<UInt8> row_null_map = {1, 0, 0, 0};
+    auto null_col = ColumnUInt8::create();
+    for (UInt8 v : row_null_map) {
+        null_col->insert_value(v);
+    }
+    auto col_nullable_array = ColumnNullable::create(std::move(col_array), std::move(null_col));
+
+    auto col_resource = ColumnHelper::create_column<DataTypeString>(std::vector<std::string> {
+            "mock_resource", "mock_resource", "mock_resource", "mock_resource"});
+    auto array_data_type = make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeJsonb>())));
+    auto return_type = make_nullable(
+            std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>())));
+
+    Block block;
+    block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+    block.insert({std::move(col_nullable_array), array_data_type, "fused"});
+    block.insert({nullptr, return_type, "result"});
+
+    TAIResource config;
+    config.provider_type = "MOCK";
+    auto capturing_adapter = std::make_shared<CapturingFusedMockAdapter>();
+    std::shared_ptr<AIAdapter> adapter = capturing_adapter;
+    adapter->init(config);
+
+    FunctionEmbed embed_func;
+    Status exec_status =
+            embed_func.execute(ctx.get(), block, {0, 1}, 2, row_null_map.size(), config, adapter);
+    ASSERT_TRUE(exec_status.ok()) << exec_status.to_string();
+
+    ASSERT_EQ(capturing_adapter->batches.size(), 2);
+    ASSERT_EQ(capturing_adapter->batches[0].size(), 2);
+    ASSERT_EQ(capturing_adapter->batches[1].size(), 1);
+    ASSERT_EQ(capturing_adapter->batches[0][0].size(), 2);
+    EXPECT_EQ(capturing_adapter->batches[0][0][0].type, MultimodalType::TEXT);
+    EXPECT_EQ(capturing_adapter->batches[0][0][0].value, "row1 text");
+    EXPECT_EQ(capturing_adapter->batches[0][0][1].type, MultimodalType::IMAGE);
+    EXPECT_EQ(capturing_adapter->batches[0][0][1].value, "https://example.com/1.png");
+    EXPECT_EQ(capturing_adapter->batches[0][1][0].type, MultimodalType::VIDEO);
+    EXPECT_EQ(capturing_adapter->batches[1][0][0].type, MultimodalType::TEXT);
+    EXPECT_EQ(capturing_adapter->batches[1][0][0].value, "row3 text");
+
+    assert_mock_nullable_embedding_column(*block.get_by_position(2).column, row_null_map);
+}
+
+TEST(EMBED_TEST, embed_function_fused_multimodal_const_and_errors) {
+    auto runtime_state = std::make_unique<MockRuntimeState>();
+    auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
+
+    // 1. Const ARRAY<JSON>
+    {
+        auto nested_json = create_jsonb_column(
+                {R"({"content_type":"text","text":"const text"})",
+                 R"({"content_type":"image/png","uri":"https://example.com/c.png"})"});
+        auto offsets = ColumnArray::ColumnOffsets::create();
+        offsets->insert_value(2);
+        auto single_array = ColumnArray::create(std::move(nested_json), std::move(offsets));
+        auto const_array = ColumnConst::create(std::move(single_array), 2);
+        auto col_resource = ColumnHelper::create_column<DataTypeString>(
+                std::vector<std::string> {"mock_resource", "mock_resource"});
+        auto array_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeJsonb>());
+        auto return_type =
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>()));
+
+        Block block;
+        block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+        block.insert({std::move(const_array), array_type, "fused"});
+        block.insert({nullptr, return_type, "result"});
+
+        TAIResource config;
+        config.provider_type = "MOCK";
+        auto adapter = std::make_shared<MockAdapter>();
+        std::shared_ptr<AIAdapter> base_adapter = adapter;
+        base_adapter->init(config);
+
+        FunctionEmbed embed_func;
+        Status st = embed_func.execute(ctx.get(), block, {0, 1}, 2, 2, config, base_adapter);
+        ASSERT_TRUE(st.ok()) << st.to_string();
+        assert_mock_embedding_column(
+                assert_cast<const ColumnArray&>(*block.get_by_position(2).column), 2);
+    }
+
+    // 2. Empty array error
+    {
+        auto nested_json = ColumnString::create();
+        auto offsets = ColumnArray::ColumnOffsets::create();
+        offsets->insert_value(0);
+        auto empty_array = ColumnArray::create(std::move(nested_json), std::move(offsets));
+        auto col_resource = ColumnHelper::create_column<DataTypeString>(
+                std::vector<std::string> {"mock_resource"});
+        auto array_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeJsonb>());
+        auto return_type =
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>()));
+
+        Block block;
+        block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+        block.insert({std::move(empty_array), array_type, "fused"});
+        block.insert({nullptr, return_type, "result"});
+
+        TAIResource config;
+        config.provider_type = "MOCK";
+        std::shared_ptr<AIAdapter> adapter = std::make_shared<MockAdapter>();
+        adapter->init(config);
+        FunctionEmbed embed_func;
+        Status st = embed_func.execute(ctx.get(), block, {0, 1}, 2, 1, config, adapter);
+        ASSERT_FALSE(st.ok());
+        ASSERT_NE(st.to_string().find("can not be empty"), std::string::npos);
+    }
+
+    // 3. NULL element inside array error
+    {
+        auto nested_json = ColumnString::create();
+        nested_json->insert_default();
+        auto nested_null = ColumnUInt8::create();
+        nested_null->insert_value(1);
+        auto offsets = ColumnArray::ColumnOffsets::create();
+        offsets->insert_value(1);
+        auto arr = ColumnArray::create(
+                ColumnNullable::create(std::move(nested_json), std::move(nested_null)),
+                std::move(offsets));
+        auto col_resource = ColumnHelper::create_column<DataTypeString>(
+                std::vector<std::string> {"mock_resource"});
+        auto array_type =
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeJsonb>()));
+        auto return_type =
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>()));
+
+        Block block;
+        block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+        block.insert({std::move(arr), array_type, "fused"});
+        block.insert({nullptr, return_type, "result"});
+
+        TAIResource config;
+        config.provider_type = "MOCK";
+        std::shared_ptr<AIAdapter> adapter = std::make_shared<MockAdapter>();
+        adapter->init(config);
+        FunctionEmbed embed_func;
+        Status st = embed_func.execute(ctx.get(), block, {0, 1}, 2, 1, config, adapter);
+        ASSERT_FALSE(st.ok());
+        ASSERT_NE(st.to_string().find("NULL element"), std::string::npos);
+    }
+
+    // 4. Non-JSON array error
+    {
+        auto nested_str =
+                ColumnHelper::create_column<DataTypeString>(std::vector<std::string> {"not json"});
+        auto offsets = ColumnArray::ColumnOffsets::create();
+        offsets->insert_value(1);
+        auto arr = ColumnArray::create(std::move(nested_str), std::move(offsets));
+        auto col_resource = ColumnHelper::create_column<DataTypeString>(
+                std::vector<std::string> {"mock_resource"});
+        auto array_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeString>());
+        auto return_type =
+                std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>()));
+
+        Block block;
+        block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+        block.insert({std::move(arr), array_type, "fused"});
+        block.insert({nullptr, return_type, "result"});
+
+        TAIResource config;
+        config.provider_type = "MOCK";
+        std::shared_ptr<AIAdapter> adapter = std::make_shared<MockAdapter>();
+        adapter->init(config);
+        FunctionEmbed embed_func;
+        Status st = embed_func.execute(ctx.get(), block, {0, 1}, 2, 1, config, adapter);
+        ASSERT_FALSE(st.ok());
+        ASSERT_NE(st.to_string().find("ARRAY<JSON>"), std::string::npos);
+    }
+}
+
+TEST(EMBED_TEST, embed_function_multimodal_non_object_json_errors) {
+    auto runtime_state = std::make_unique<MockRuntimeState>();
+    auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
+
+    for (const std::string& bad_json :
+         {std::string("null"), std::string("123"), std::string("[1, 2]")}) {
+        // Scalar JSON
+        {
+            auto col_resource = ColumnHelper::create_column<DataTypeString>(
+                    std::vector<std::string> {"mock_resource"});
+            auto col_file = create_jsonb_column({bad_json});
+            auto return_type = std::make_shared<DataTypeArray>(
+                    make_nullable(std::make_shared<DataTypeFloat32>()));
+
+            Block block;
+            block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+            block.insert({std::move(col_file), std::make_shared<DataTypeJsonb>(), "file"});
+            block.insert({nullptr, return_type, "result"});
+
+            TAIResource config;
+            config.provider_type = "MOCK";
+            std::shared_ptr<AIAdapter> adapter = std::make_shared<MockAdapter>();
+            adapter->init(config);
+            FunctionEmbed embed_func;
+            Status st = embed_func.execute(ctx.get(), block, {0, 1}, 2, 1, config, adapter);
+            ASSERT_FALSE(st.ok()) << bad_json;
+            ASSERT_NE(st.to_string().find("JSON object"), std::string::npos) << st.to_string();
+        }
+
+        // Fused ARRAY<JSON>
+        {
+            auto nested_json = create_jsonb_column({bad_json});
+            auto offsets = ColumnArray::ColumnOffsets::create();
+            offsets->insert_value(1);
+            auto arr = ColumnArray::create(std::move(nested_json), std::move(offsets));
+            auto col_resource = ColumnHelper::create_column<DataTypeString>(
+                    std::vector<std::string> {"mock_resource"});
+            auto array_type = std::make_shared<DataTypeArray>(std::make_shared<DataTypeJsonb>());
+            auto return_type = std::make_shared<DataTypeArray>(
+                    make_nullable(std::make_shared<DataTypeFloat32>()));
+
+            Block block;
+            block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+            block.insert({std::move(arr), array_type, "fused"});
+            block.insert({nullptr, return_type, "result"});
+
+            TAIResource config;
+            config.provider_type = "MOCK";
+            std::shared_ptr<AIAdapter> adapter = std::make_shared<MockAdapter>();
+            adapter->init(config);
+            FunctionEmbed embed_func;
+            Status st = embed_func.execute(ctx.get(), block, {0, 1}, 2, 1, config, adapter);
+            ASSERT_FALSE(st.ok()) << bad_json;
+            ASSERT_NE(st.to_string().find("JSON object"), std::string::npos) << st.to_string();
+        }
+    }
+}
+
+TEST(EMBED_TEST, embed_function_multimodal_preserves_embedded_nul) {
+    auto runtime_state = std::make_unique<MockRuntimeState>();
+    auto ctx = FunctionContext::create_context(runtime_state.get(), {}, {});
+
+    class CapturingNulAdapter : public MockAdapter {
+    public:
+        Status build_multimodal_embedding_request(
+                const std::vector<MultimodalType>& media_types,
+                const std::vector<std::string>& media_urls,
+                const std::vector<std::string>& /*media_content_types*/,
+                std::string& request_body) const override {
+            captured_types = media_types;
+            captured_inputs = media_urls;
+            request_body = "{}";
+            return Status::OK();
+        }
+
+        mutable std::vector<MultimodalType> captured_types;
+        mutable std::vector<std::string> captured_inputs;
+    };
+
+    auto col_resource =
+            ColumnHelper::create_column<DataTypeString>(std::vector<std::string> {"mock_resource"});
+    auto col_file = create_jsonb_column({R"({"content_type":"text","text":"ab\u0000cd"})"});
+
+    Block block;
+    block.insert({std::move(col_resource), std::make_shared<DataTypeString>(), "resource"});
+    block.insert({std::move(col_file), std::make_shared<DataTypeJsonb>(), "file"});
+    block.insert(
+            {nullptr,
+             std::make_shared<DataTypeArray>(make_nullable(std::make_shared<DataTypeFloat32>())),
+             "result"});
+
+    TAIResource config;
+    config.provider_type = "MOCK";
+    auto capturing_adapter = std::make_shared<CapturingNulAdapter>();
+    std::shared_ptr<AIAdapter> adapter = capturing_adapter;
+    adapter->init(config);
+
+    FunctionEmbed embed_func;
+    Status st = embed_func.execute(ctx.get(), block, {0, 1}, 2, 1, config, adapter);
+    ASSERT_TRUE(st.ok()) << st.to_string();
+    ASSERT_EQ(capturing_adapter->captured_inputs.size(), 1);
+    EXPECT_EQ(capturing_adapter->captured_inputs[0], std::string("ab\0cd", 5));
 }
 
 } // namespace doris

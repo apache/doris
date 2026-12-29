@@ -30,6 +30,7 @@
 #include "core/column/column_string.h"
 #include "core/data_type/data_type_string.h"
 #include "exprs/function/simple_function_factory.h"
+#include "testutil/test_config.h"
 
 namespace doris {
 
@@ -315,10 +316,10 @@ TEST_F(FunctionTokenizeTest, InvalidParser) {
 // A missing dictionary fails tokenize() with INVERTED_INDEX_ANALYZER_ERROR.
 TEST_F(FunctionTokenizeTest, MissingChineseDictionary) {
     const std::string saved = config::inverted_index_dict_path;
-    config::inverted_index_dict_path = "./ut_dir/no_such_dictionary";
+    test::set_config(config::inverted_index_dict_path, "./ut_dir/no_such_dictionary");
     Block block = create_test_block({"中文分词"}, "'parser'='chinese'");
     const Status status = _function->execute(nullptr, block, {0, 1}, 2, 1);
-    config::inverted_index_dict_path = saved;
+    test::set_config(config::inverted_index_dict_path, saved);
     EXPECT_EQ(status.code(), ErrorCode::INVERTED_INDEX_ANALYZER_ERROR) << status;
 }
 

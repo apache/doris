@@ -131,3 +131,47 @@
 8	[8]	8	\N	\N	[{"x":8},{"y":"8"}]
 8	[8]	8	\N	\N	[{"x":8},{"y":"8"}]
 
+-- !empty_array --
+1	{"a":[]}	[]	\N
+2	{}	\N	\N
+3	{}	\N	\N
+4	{"a":[null],"x":{"b":[]}}	[null]	{"b":[]}
+5	{"a":[1]}	[1]	\N
+
+-- !empty_array --
+1	{"a":[]}	[]	\N
+2	{}	\N	\N
+3	{}	\N	\N
+4	{"a":[null],"x":{"b":[]}}	[null]	{"b":[]}
+5	{"a":[1]}	[1]	\N
+
+-- !prefix --
+1	{"a":"sentinel"}	sentinel	[]
+2	{"a":{"b":[]}}	{"b":[]}	[]
+3	{"a":{"b":[7]}}	{"b":[7]}	[7]
+4	{"a":{"b":[],"c":1}}	{"b":[],"c":1}	[]
+5	{"a":"sentinel"}	sentinel	\N
+
+-- !match_prefix --
+1
+5
+
+-- !match_prefix --
+1
+5
+
+-- !prefix --
+1	{"a":"sentinel"}	sentinel	[]
+2	{"a":{"b":[]}}	{"b":[]}	[]
+3	{"a":{"b":[7]}}	{"b":[7]}	[7]
+4	{"a":{"b":[],"c":1}}	{"b":[],"c":1}	[]
+5	{"a":"sentinel"}	sentinel	\N
+
+-- !match_prefix --
+1
+5
+
+-- !match_prefix --
+1
+5
+

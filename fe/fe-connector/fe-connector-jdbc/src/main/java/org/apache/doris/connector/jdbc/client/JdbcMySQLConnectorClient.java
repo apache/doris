@@ -311,6 +311,10 @@ public class JdbcMySQLConnectorClient extends JdbcConnectorClient {
     @Override
     public ConnectorType jdbcTypeToConnectorType(JdbcFieldInfo fieldInfo) {
         String rawTypeName = fieldInfo.getDataTypeName().orElse("unknown");
+        // MariaDB exposes native UUID by name even when JDBC reports OTHER or CHAR.
+        if ("UUID".equalsIgnoreCase(rawTypeName)) {
+            return ConnectorType.of("UUID");
+        }
         if (isDoris) {
             return dorisTypeToConnectorType(rawTypeName, fieldInfo);
         }
@@ -344,6 +348,9 @@ public class JdbcMySQLConnectorClient extends JdbcConnectorClient {
         String baseType = (openParen == -1) ? upperType : upperType.substring(0, openParen);
 
         switch (baseType) {
+            // Recursive ARRAY mapping calls this method directly, bypassing the scalar entry point.
+            case "UUID":
+                return ConnectorType.of("UUID");
             case "BOOL":
             case "BOOLEAN":
                 return ConnectorType.of("BOOLEAN");

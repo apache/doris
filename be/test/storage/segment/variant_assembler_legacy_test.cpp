@@ -44,10 +44,10 @@
 #include "core/value/timestamp_ns_value.h"
 #include "core/value/timestamptz_value.h"
 #include "core/value/uuid_value.h"
+#include "core/value/variant/variant_assembler.h"
+#include "core/value/variant/variant_storage_cell.h"
 #include "exprs/function/parse/variant_string_parse.h"
-#include "storage/segment/variant/v2/variant_assembler.h"
 #include "storage/segment/variant/v2/variant_column_reader.h"
-#include "storage/segment/variant/v2/variant_storage_cell.h"
 #include "util/variant/variant_test_utils.h"
 
 namespace doris::segment_v2::variant_v2 {
@@ -1051,6 +1051,21 @@ TEST(VariantAssemblerLegacyTest, MixedDocRowsPreserveMaterializedAndRootPreceden
             }
         }
     }
+}
+
+TEST(VariantAssemblerLegacyTest, LegacyBlockReadsDocAndSparseRows) {
+    const auto cell = fixed_storage_cell<int32_t>(FieldType::OLAP_FIELD_TYPE_INT, 20);
+    auto sparse = map_column_rows({{{"s", cell}}, {{"s", cell}}, {}});
+    auto doc = map_column_rows({{}, {{"d", cell}}, {}});
+    VariantAssemblerOptions options;
+    options.storage_map_kind = StorageMapKind::SPARSE;
+    auto assembler = create_assembler(std::move(options));
+    expect_assembled_rows(*assembler,
+                          {.num_rows = 3,
+                           .materialized_columns = {},
+                           .storage_map = sparse.get(),
+                           .legacy_doc_map = doc.get()},
+                          {R"({"s":20})", R"({"d":20})", "{}"});
 }
 
 TEST(VariantAssemblerLegacyTest, VisibleSlotsResetAcrossBatchBoundaries) {

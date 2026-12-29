@@ -65,7 +65,7 @@ public class HiveConnectorProcedureOpsDivertTest {
         HiveConnector connector = new HiveConnector(props(), context);
         // Pre-build the owning sibling, mirroring production: getTableHandle builds the sibling before it produces
         // a foreign handle, so the per-handle router only ever PEEKS an already-built one.
-        connector.getOrCreateIcebergSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
         ForeignHandle foreign = new ForeignHandle();
 
         ConnectorProcedureOps ops = connector.getProcedureOps(foreign);

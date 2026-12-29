@@ -16,6 +16,7 @@
 // under the License.
 
 suite ("ivf_on_disk_index_test") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "set enable_segment_limit_pushdown=true;"
 
     // ========== IVF_ON_DISK with L2 distance ==========
@@ -50,8 +51,8 @@ suite ("ivf_on_disk_index_test") {
 
     // ========== Error: missing nlist for ivf_on_disk ==========
     sql "drop table if exists tbl_ivf_on_disk_l2"
-    test {
-        sql """
+    // nlist omitted: FE persists the default ivf_cluster_rows (see ivf_cluster_rows_test)
+    sql """
         CREATE TABLE tbl_ivf_on_disk_l2 (
             id INT NOT NULL,
             embedding ARRAY<FLOAT> NOT NULL,
@@ -65,8 +66,8 @@ suite ("ivf_on_disk_index_test") {
         DISTRIBUTED BY HASH(id) BUCKETS 1
         PROPERTIES ("replication_num" = "1");
         """
-        exception """nlist of ann index must be specified for ivf/ivf_on_disk type"""
-    }
+    assertTrue((sql "show create table tbl_ivf_on_disk_l2")[0][1].contains('"ivf_cluster_rows" = "384"'))
+    sql "drop table if exists tbl_ivf_on_disk_l2"
 
     // Not enough training points: should not throw exception anymore, just skip index building.
     sql """

@@ -44,6 +44,9 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
+import org.apache.thrift.TBase;
+import org.apache.thrift.protocol.TBinaryProtocol;
+import org.apache.thrift.transport.TIOStreamTransport;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
@@ -53,6 +56,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
+import java.io.OutputStream;
 import java.lang.management.ManagementFactory;
 import java.lang.reflect.Field;
 import java.time.Duration;
@@ -73,8 +77,134 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 
 public class SplitSourceTest {
+    @Test
+    void largeMetadataHasByteBackpressureAndBoundedLosslessFetches() throws Exception {
+        Backend target = Mockito.mock(Backend.class);
+        SplitAssignment owner = new SplitAssignment(Mockito.mock(FederationBackendPolicy.class),
+                Mockito.mock(SplitGenerator.class), Mockito.mock(SplitToScanRange.class),
+                Collections.emptyMap(), Collections.emptyList(), true, 8, 1024);
+        SplitAssignment.AssignmentQueue queue = owner.getAssignedSplits(target);
+        String payload = "A".repeat(3 << 20);
+        List<TScanRangeLocations> input = new ArrayList<>();
+        for (int index = 0; index < 40; index++) {
+            TFileRangeDesc file = new TFileRangeDesc().setPath("metadata-" + index)
+                    .setFormatType(TFileFormatType.FORMAT_JNI).setTableFormatParams(
+                            new TTableFormatFileDesc().setIcebergParams(
+                                    new TIcebergFileDesc().setSerializedSplit(payload)));
+            input.add(new TScanRangeLocations().setLocations(Collections.emptyList()).setScanRange(
+                    new TScanRange().setExtScanRange(new TExternalScanRange().setFileScanRange(
+                            new TFileScanRange().setRanges(new ArrayList<>(List.of(file)))))));
+        }
+        CountDownLatch offered = new CountDownLatch(1);
+        AtomicInteger firstOffer = new AtomicInteger();
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            Future<?> producer = executor.submit(() -> {
+                try {
+                    int offset = queue.offer(input, 0);
+                    firstOffer.set(offset);
+                    offered.countDown();
+                    while (offset < input.size() && owner.needMoreSplit()) {
+                        offset += queue.offer(input, offset, 100, TimeUnit.MILLISECONDS);
+                    }
+                    owner.finishSchedule();
+                } catch (InterruptedException failure) {
+                    Thread.currentThread().interrupt();
+                    throw new RuntimeException(failure);
+                }
+            });
+            Assertions.assertTrue(offered.await(10, TimeUnit.SECONDS));
+            SplitSource source = new SplitSource(target, owner, 5000, 64);
+            List<String> paths = new ArrayList<>();
+            for (List<TScanRangeLocations> batch = source.getNextBatch(1000); !batch.isEmpty();
+                    batch = source.getNextBatch(1000)) {
+                Assertions.assertTrue(wireBytes(new TFetchSplitBatchResult().setSplits(batch)) < (8L << 20),
+                        "Individually valid metadata tasks must not combine into an oversized RPC");
+                for (TScanRangeLocations location : batch) {
+                    location.getScanRange().getExtScanRange().getFileScanRange().getRanges()
+                            .forEach(file -> paths.add(file.getPath()));
+                }
+            }
+            producer.get(10, TimeUnit.SECONDS);
+            Assertions.assertTrue(firstOffer.get() < input.size(),
+                    "Count-only queues can retain gigabytes of individually bounded metadata rows");
+            Assertions.assertEquals(java.util.stream.IntStream.range(0, 40)
+                    .mapToObj(index -> "metadata-" + index).collect(java.util.stream.Collectors.toList()), paths);
+        } finally {
+            owner.stop();
+            executor.shutdownNow();
+            Assertions.assertTrue(executor.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void byteBackpressureResumesAndObservesTerminalCallbacks(boolean fail) throws Exception {
+        TScanRangeLocations large = ranges.get(0).deepCopy();
+        large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
+                .setPath("A".repeat(9 << 20));
+        List<TScanRangeLocations> batch = Collections.nCopies(4, large);
+        Assertions.assertEquals(3, assignment.offerBatch(backend, batch, 0, () -> { }));
+        Assertions.assertTrue(assignment.getAssignedSplits(backend).remainingCapacity() > 0);
+        Assertions.assertEquals(0, assignment.offerBatch(backend, batch, 3, () -> {
+            if (fail) {
+                assignment.setException(new UserException("byte-limited producer failure"));
+            } else {
+                assignment.stop();
+            }
+        }));
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        if (fail) {
+            UserException error = Assertions.assertThrows(UserException.class, () -> source.getNextBatch(1000));
+            Assertions.assertTrue(error.getMessage().contains("byte-limited producer failure"));
+        } else {
+            Assertions.assertTrue(source.getNextBatch(1000).isEmpty());
+            Assertions.assertTrue(source.getNextBatch(1000).isEmpty());
+        }
+    }
+
+    @Test
+    void oversizedSingleRangeFailsBeforeEnteringTheQueue() throws Exception {
+        TScanRangeLocations large = ranges.get(0).deepCopy();
+        large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
+                .setPath("A".repeat(101 << 20));
+        IllegalArgumentException failure = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> assignment.getAssignedSplits(backend).offer(List.of(large), 0));
+        Assertions.assertTrue(failure.getMessage().contains("SCAN_RANGE_TOO_LARGE"));
+    }
+
+    @Test
+    void existingLargeSingleRangeIsSentAloneWithoutBlockingTheNextRange() throws Exception {
+        TScanRangeLocations large = ranges.get(0).deepCopy();
+        large.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
+                .setPath("A".repeat(9 << 20));
+        assignment.getAssignedSplits(backend).offer(List.of(large, ranges.get(1)), 0);
+        assignment.finishSchedule();
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        Assertions.assertEquals(List.of(large), source.getNextBatch(1000));
+        Assertions.assertEquals(List.of(ranges.get(1)), source.getNextBatch(1000));
+        Assertions.assertTrue(source.getNextBatch(1000).isEmpty());
+    }
+
+    private static long wireBytes(TBase<?, ?> value) throws Exception {
+        long[] bytes = {0};
+        value.write(new TBinaryProtocol(new TIOStreamTransport(new OutputStream() {
+            @Override
+            public void write(int value) {
+                bytes[0]++;
+            }
+
+            @Override
+            public void write(byte[] value, int offset, int length) {
+                bytes[0] += length;
+            }
+        })));
+        return bytes[0];
+    }
+
     private Backend backend;
     private SplitAssignment assignment;
+    private SplitGenerator generator;
     private List<Split> splits;
     private List<TScanRangeLocations> ranges;
 
@@ -104,7 +234,8 @@ public class SplitSourceTest {
             ranges.add(range);
             locations.put(split, range);
         }
-        assignment = new SplitAssignment(policy, Mockito.mock(SplitGenerator.class),
+        generator = Mockito.mock(SplitGenerator.class);
+        assignment = new SplitAssignment(policy, generator,
                 (be, properties, split, keys, admission) -> locations.get(split),
                 Collections.emptyMap(), Collections.emptyList(), true, 3, 8);
     }
@@ -225,6 +356,37 @@ public class SplitSourceTest {
     }
 
     @Test
+    void bindsResourcesAtDispatchAfterRangesWereQueued() throws Exception {
+        assignment.addToQueue(splits);
+        Mockito.doAnswer(invocation -> {
+            for (TScanRangeLocations location : invocation.<List<TScanRangeLocations>>getArgument(0)) {
+                location.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
+                        .setPath("bound-content");
+            }
+            return null;
+        }).when(generator).bindBlobReadResources(Mockito.anyList());
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        List<TScanRangeLocations> dispatched = source.getNextBatch(2);
+        Assertions.assertEquals(2, dispatched.size());
+        for (TScanRangeLocations location : dispatched) {
+            Assertions.assertEquals("bound-content", location.getScanRange().getExtScanRange()
+                    .getFileScanRange().getRanges().get(0).getPath());
+        }
+        Mockito.verify(generator).bindBlobReadResources(ranges.subList(0, 2));
+    }
+
+    @Test
+    void bindingFailureStopsLazyDispatch() throws Exception {
+        assignment.addToQueue(splits);
+        Mockito.doThrow(new IllegalStateException("unassigned content source"))
+                .when(generator).bindBlobReadResources(Mockito.anyList());
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        UserException error = Assertions.assertThrows(UserException.class, () -> source.getNextBatch(2));
+        Assertions.assertTrue(error.getMessage().contains("unassigned content source"));
+        Assertions.assertTrue(assignment.isStop());
+    }
+
+    @Test
     void bulkDrainRespectsRequestAndResumesBackpressuredProducer() throws Exception {
         assignment.addToQueue(splits);
         AtomicInteger resumed = new AtomicInteger();
@@ -268,7 +430,7 @@ public class SplitSourceTest {
         CountDownLatch waiting = new CountDownLatch(1);
         Mockito.doAnswer(invocation -> {
             waiting.countDown();
-            TScanRangeLocations split = (TScanRangeLocations) invocation.callRealMethod();
+            SplitAssignment.QueuedSplit split = (SplitAssignment.QueuedSplit) invocation.callRealMethod();
             if (fail) {
                 assignment.setException(new UserException("awaited split failure"));
             } else {

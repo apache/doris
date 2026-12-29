@@ -25,6 +25,9 @@ import org.apache.doris.catalog.KeysType;
 import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.TableIf.TableType;
+import org.apache.doris.catalog.Type;
+import org.apache.doris.catalog.View;
 import org.apache.doris.catalog.info.TableNameInfo;
 import org.apache.doris.catalog.stream.OlapTableStream;
 import org.apache.doris.changelog.ChangelogUtils;
@@ -51,8 +54,8 @@ import org.apache.doris.mtmv.ivm.IvmIncrRefreshContext;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshManager;
 import org.apache.doris.mtmv.ivm.IvmIncrRefreshResult;
 import org.apache.doris.mtmv.ivm.IvmInfo;
+import org.apache.doris.mtmv.ivm.IvmPlanSignGenerator;
 import org.apache.doris.mtmv.ivm.IvmPlanSignature;
-import org.apache.doris.mtmv.ivm.IvmPlanSignatureGenerator;
 import org.apache.doris.mtmv.ivm.IvmRefreshFailureStage;
 import org.apache.doris.mtmv.ivm.IvmRefreshMethod;
 import org.apache.doris.mtmv.ivm.IvmRewriteResult;
@@ -60,12 +63,17 @@ import org.apache.doris.mtmv.ivm.IvmUtil;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
+import org.apache.doris.nereids.trees.expressions.Slot;
+import org.apache.doris.nereids.trees.plans.Plan;
+import org.apache.doris.nereids.trees.plans.commands.CreateMTMVCommand;
 import org.apache.doris.nereids.trees.plans.commands.UpdateMvByPartitionCommand;
+import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.info.RefreshMTMVInfo.RefreshMode;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.trees.plans.logical.LogicalOlapTableSink;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
-import org.apache.doris.nereids.trees.plans.logical.LogicalResultSink;
 import org.apache.doris.nereids.util.PlanConstructor;
 import org.apache.doris.persist.EditLog.EditLogItem;
 import org.apache.doris.persist.gson.GsonUtils;
@@ -73,9 +81,11 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TCell;
+import org.apache.doris.thrift.TPartialUpdateNewRowPolicy;
 import org.apache.doris.thrift.TRow;
 import org.apache.doris.thrift.TUniqueId;
 
+import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
@@ -1552,7 +1562,8 @@ public class MTMVTaskTest {
         try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenReturn(mtmvCtx);
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -1850,6 +1861,65 @@ public class MTMVTaskTest {
                 Deencapsulation.getField(task, "ivmFallbackReason"));
     }
 
+    @Test
+    public void testMinMaxAndBitmapDeleteFallbackAllowsPartitionRefresh() throws Exception {
+        Mockito.when(mtmv.isIvm()).thenReturn(true);
+        Mockito.when(mtmv.getName()).thenReturn("test_mv");
+        MTMVRefreshContext refreshContext = mockIvmIncrRefreshContext();
+
+        for (IvmFailureReason reason : Lists.newArrayList(
+                IvmFailureReason.MIN_MAX_BOUNDARY_HIT, IvmFailureReason.BITMAP_AGG_DELETE)) {
+            MTMVTask task = new MTMVTask(mtmv, relation, MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null,
+                    RefreshMode.INCREMENTAL, true, null));
+            try (MockedConstruction<IvmIncrRefreshManager> ignored = Mockito.mockConstruction(
+                    IvmIncrRefreshManager.class,
+                    (mock, context) -> Mockito.when(mock.doRefresh(Mockito.any()))
+                            .thenReturn(IvmIncrRefreshResult.fallback(reason, "boundary delete")))) {
+                Object request = Deencapsulation.invoke(task, "resolveRefreshRequest");
+                Object result = Deencapsulation.invoke(task, "executeIvmAttempt", refreshContext, request,
+                        new ConnectContext(), Lists.newArrayList());
+                Assertions.assertEquals("FALLBACK_ALLOWED", result.toString(),
+                        reason + " should allow PARTITIONS fallback before COMPLETE");
+                Assertions.assertEquals(reason.name(), Deencapsulation.getField(task, "ivmFallbackReason"));
+            }
+        }
+    }
+
+    @Test
+    public void testCanUsePartialPartitionFallbackRequiresMultiPartitionPctSubset() {
+        MTMVTask task = new MTMVTask(mtmv, relation, MTMVTaskContext.of(MTMVTaskTriggerMode.MANUAL, null,
+                RefreshMode.INCREMENTAL, true, null));
+        MTMVPartitionInfo followInfo = new MTMVPartitionInfo(MTMVPartitionType.FOLLOW_BASE_TABLE);
+        Mockito.when(mtmv.getMvPartitionInfo()).thenReturn(followInfo);
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1", "p2", "p3"));
+
+        // Strict subset on multi-partition FOLLOW_BASE_TABLE MV -> allowed.
+        Assertions.assertTrue((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p2")));
+        // Duplicate base table scan (e.g. UNION ALL of the same PCT table) -> escalate to COMPLETE.
+        Deencapsulation.setField(task, "hasDuplicateBaseTable", true);
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p2")));
+        Deencapsulation.setField(task, "hasDuplicateBaseTable", false);
+        // All partitions (e.g. non-PCT base table changed) -> escalate to COMPLETE.
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1", "p2", "p3")));
+        // Empty (NOT_REFRESH) -> escalate to COMPLETE.
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList()));
+
+        // Single-partition FOLLOW_BASE_TABLE MV -> escalate to COMPLETE.
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1"));
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1")));
+
+        // SELF_MANAGE MV -> escalate to COMPLETE.
+        Mockito.when(mtmv.getMvPartitionInfo()).thenReturn(new MTMVPartitionInfo(MTMVPartitionType.SELF_MANAGE));
+        Mockito.when(mtmv.getPartitionNames()).thenReturn(Sets.newHashSet("p1", "p2"));
+        Assertions.assertFalse((boolean) Deencapsulation.invoke(task, "canUsePartialPartitionFallback",
+                Lists.newArrayList("p1")));
+    }
+
     /** A request that may not fall back fails instead, with the reason it would have fallen back for. */
     @Test
     public void testExpiredOffsetInTheRebuildBeforeTheDeltaFailsAStrictRequest() {
@@ -1918,7 +1988,8 @@ public class MTMVTaskTest {
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class);
                 MockedConstruction<IvmIncrRefreshManager> delta
                         = Mockito.mockConstruction(IvmIncrRefreshManager.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenReturn(mtmvCtx);
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -1976,7 +2047,7 @@ public class MTMVTaskTest {
             Config.enable_debug_points = true;
             DebugPointUtil.clearDebugPoints();
             IvmPlanSignature storedSignature = signatureForDebugDriftTest();
-            DebugPointUtil.addDebugPointWithValue(IvmPlanSignatureGenerator.DEBUG_POINT_SIGNATURE_SALT,
+            DebugPointUtil.addDebugPointWithValue(IvmPlanSignGenerator.DEBUG_POINT_SIGNATURE_SALT,
                     "plan_changed");
             IvmPlanSignature currentSignature = signatureForDebugDriftTest();
             Assertions.assertNotEquals(storedSignature.getSha256(), currentSignature.getSha256());
@@ -2107,8 +2178,8 @@ public class MTMVTaskTest {
         try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(
-                    Mockito.eq(mtmv), Mockito.anyList())).thenReturn(mtmvCtx);
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap())).thenReturn(mtmvCtx);
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
                     .thenReturn(command);
@@ -2172,18 +2243,30 @@ public class MTMVTaskTest {
     private IvmPlanSignature signatureForDebugDriftTest() {
         IvmRewriteResult rewriteResult = new IvmRewriteResult();
         rewriteResult.setNormalizedPlan(buildSignaturePlan());
-        return new IvmPlanSignatureGenerator().generate(rewriteResult.getNormalizedPlan());
+        return new IvmPlanSignGenerator().generate(rewriteResult.getNormalizedPlan());
     }
 
-    private LogicalResultSink<?> buildSignaturePlan() {
+    private Plan buildSignaturePlan() {
         OlapTable table = PlanConstructor.newOlapTable(100L, "signature_t", 0, KeysType.UNIQUE_KEYS);
         table.setQualifiedDbName("test_db");
         LogicalOlapScan scan = new LogicalOlapScan(PlanConstructor.getNextRelationId(), table,
                 Lists.newArrayList("test_db"));
-        List<NamedExpression> outputs = Lists.newArrayList();
-        outputs.addAll(scan.getOutput());
+        Slot idSlot = scan.getOutput().get(0);
+        Alias rowIdAlias = new Alias(idSlot, Column.IVM_ROW_ID_COL);
+        List<NamedExpression> outputs = Lists.newArrayList(rowIdAlias, idSlot);
         LogicalProject<?> project = new LogicalProject<>(outputs, scan);
-        return new LogicalResultSink<>(outputs, project);
+        OlapTable targetTable = Mockito.mock(OlapTable.class);
+        Mockito.when(targetTable.getName()).thenReturn("signature_mv");
+        List<Column> targetColumns = Lists.newArrayList(
+                new Column(Column.IVM_ROW_ID_COL, Type.INT, true, null, false, null, ""),
+                new Column(idSlot.getName(), Type.INT, false, null, true, null, ""));
+        Mockito.when(targetTable.getBaseSchema(true)).thenReturn(targetColumns);
+        List<Slot> projectOutputs = project.getOutput();
+        LogicalOlapTableSink<Plan> sink = new LogicalOlapTableSink<>(
+                new Database(), targetTable, targetColumns, Collections.emptyList(),
+                ImmutableList.copyOf(projectOutputs), false, TPartialUpdateNewRowPolicy.APPEND,
+                DMLCommandType.INSERT, project);
+        return sink.withChildAndUpdateOutput(project, ImmutableList.of(), ImmutableMap.of(), projectOutputs);
     }
 
     private void executeCompleteRefresh(MTMVTask task, IvmPlanSignature firstBatchSignature,
@@ -2209,7 +2292,8 @@ public class MTMVTaskTest {
         try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenReturn(mtmvCtx);
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -2324,7 +2408,8 @@ public class MTMVTaskTest {
                 MockedConstruction<IvmIncrRefreshManager> delta = Mockito.mockConstruction(
                         IvmIncrRefreshManager.class, (mock, context) -> Mockito.when(mock.doRefresh(Mockito.any()))
                                 .thenReturn(IvmIncrRefreshResult.success()))) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenAnswer(invocation -> contextWithQueryId());
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -2384,7 +2469,8 @@ public class MTMVTaskTest {
         try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenAnswer(invocation -> contextWithQueryId());
             updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
                     Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
@@ -2468,7 +2554,8 @@ public class MTMVTaskTest {
                 MockedStatic<MTMVRefreshContext> refreshContextStatic = Mockito.mockStatic(MTMVRefreshContext.class);
                 MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
                         = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
-            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVContext(Mockito.eq(mtmv), Mockito.anyList()))
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.anyMap()))
                     .thenAnswer(invocation -> contextWithQueryId());
             mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.generateMTMVRelation(Mockito.anySet(), Mockito.anySet()))
                     .thenReturn(relation);
@@ -2588,5 +2675,245 @@ public class MTMVTaskTest {
         ConnectContext context = new ConnectContext();
         context.setQueryId(new TUniqueId(1L, 2L));
         return context;
+    }
+
+    @Test
+    public void testRefreshPartitionsForwardsTaskSessionVariables() throws Exception {
+        Mockito.when(mtmv.getQuerySql()).thenReturn("select k1 from test_db.base_table");
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+        Mockito.when(mtmvPartitionInfo.getPartitionType()).thenReturn(MTMVPartitionType.SELF_MANAGE);
+
+        Map<String, String> hintVars = ImmutableMap.of("query_timeout", "600", "parallel_pipeline_task_num", "4");
+        MTMVTaskContext taskCtx = MTMVTaskContext.of(
+                MTMVTaskTriggerMode.MANUAL, Collections.emptyList(), RefreshMode.COMPLETE, false, null, hintVars);
+        MTMVTask task = new MTMVTask(mtmv, relation, taskCtx);
+        ConnectContext mtmvCtx = contextWithQueryId();
+        mtmvCtx.setThreadLocalInfo();
+        UpdateMvByPartitionCommand command = Mockito.mock(UpdateMvByPartitionCommand.class);
+
+        try (MockedStatic<MTMVPlanUtil> mtmvPlanUtilStatic = Mockito.mockStatic(MTMVPlanUtil.class);
+                MockedStatic<UpdateMvByPartitionCommand> updateMvStatic
+                        = Mockito.mockStatic(UpdateMvByPartitionCommand.class)) {
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.eq(hintVars)))
+                    .thenReturn(mtmvCtx);
+            updateMvStatic.when(() -> UpdateMvByPartitionCommand.from(
+                    Mockito.eq(mtmv), Mockito.anySet(), Mockito.anyMap(), Mockito.any(StatementContext.class)))
+                    .thenReturn(command);
+            mtmvPlanUtilStatic.when(() -> MTMVPlanUtil.executeCommand(
+                    Mockito.eq(mtmvCtx), Mockito.eq(command), Mockito.any(StatementContext.class),
+                    Mockito.anyString(), Mockito.any(Consumer.class))).thenAnswer(invocation -> null);
+
+            Deencapsulation.invoke(task, "refreshPartitions",
+                    Collections.singleton("p1"), Collections.emptyMap(), Optional.empty(), RefreshMode.COMPLETE);
+
+            mtmvPlanUtilStatic.verify(() -> MTMVPlanUtil.createMTMVRefreshContext(
+                    Mockito.eq(mtmv), Mockito.anyList(), Mockito.eq(hintVars)));
+        } finally {
+            ConnectContext.remove();
+        }
+    }
+
+    @Test
+    public void testReconcileIvmStreamsSkipsExcludedNonOlapTable() throws Exception {
+        Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
+        Mockito.when(mtmv.getId()).thenReturn(100L);
+        Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
+
+        MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
+        BaseTableInfo excludedExtInfo = new BaseTableInfo(new TableNameInfo("ext_ctl", "ext_db", "dim_ext"));
+        BaseTableInfo olapInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "fact_olap"));
+        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+                ImmutableList.of(excludedExtInfo, olapInfo)));
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
+                new TableNameInfo("ext_ctl", "ext_db", "dim_ext")));
+
+        View excludedExtTable = Mockito.mock(View.class);
+        Mockito.when(excludedExtTable.getFullQualifiers()).thenReturn(
+                ImmutableList.of("ext_ctl", "ext_db", "dim_ext"));
+        OlapTable olapTable = Mockito.mock(OlapTable.class);
+        Mockito.when(olapTable.getFullQualifiers()).thenReturn(ImmutableList.of("internal", "test_db", "fact_olap"));
+        Mockito.when(mvDb.getTableNullable(Mockito.anyString())).thenReturn(null);
+
+        MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
+        MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
+        ConnectContext ctx = new ConnectContext();
+
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableNamelike(Mockito.any(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(excludedExtInfo)).thenReturn(excludedExtTable);
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(olapInfo)).thenReturn(olapTable);
+
+        try (MockedStatic<CreateMTMVCommand> createCmdStatic = Mockito.mockStatic(CreateMTMVCommand.class)) {
+            Deencapsulation.invoke(task, "reconcileIvmStreams", ctx);
+
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(excludedExtInfo));
+            createCmdStatic.verify(() -> CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, olapTable));
+        }
+    }
+
+    @Test
+    public void testReconcileIvmStreamsUsesLiveQualifiersWhenCaseChanges() throws Exception {
+        Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
+        Mockito.when(mtmv.getId()).thenReturn(100L);
+        Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
+
+        // Under lower_case_table_names=2, recorded qualifier 'src' matches excluded_trigger_tables
+        // ('src'), while the live resolved table was renamed in case to 'SRC' (not excluded).
+        // Reconciliation must resolve the live table first and provision its stream.
+        MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
+        BaseTableInfo recordedLower = new BaseTableInfo(new TableNameInfo("internal", "test_db", "src"));
+        Mockito.when(testRelation.getBaseTables()).thenReturn(Collections.singleton(recordedLower));
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
+                new TableNameInfo("internal", "test_db", "src")));
+
+        OlapTable liveUpper = Mockito.mock(OlapTable.class);
+        Mockito.when(liveUpper.getFullQualifiers()).thenReturn(ImmutableList.of("internal", "test_db", "SRC"));
+        Mockito.when(mvDb.getTableNullable(Mockito.anyString())).thenReturn(null);
+
+        MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
+        MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
+        ConnectContext ctx = new ConnectContext();
+
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableNamelike(Mockito.any(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(recordedLower)).thenReturn(liveUpper);
+
+        try (MockedStatic<CreateMTMVCommand> createCmdStatic = Mockito.mockStatic(CreateMTMVCommand.class)) {
+            Deencapsulation.invoke(task, "reconcileIvmStreams", ctx);
+
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(recordedLower));
+            createCmdStatic.verify(() -> CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, liveUpper));
+        }
+    }
+
+    @Test
+    public void testReconcileIvmStreamsSkipsRenamedExcludedNonOlapTable() throws Exception {
+        Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
+        Mockito.when(mtmv.getId()).thenReturn(100L);
+        Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
+
+        MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
+        BaseTableInfo renamedInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "old_name"));
+        BaseTableInfo olapInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "fact_olap"));
+        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+                ImmutableList.of(renamedInfo, olapInfo)));
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
+                new TableNameInfo("internal", "test_db", "new_excluded_view")));
+
+        View view = Mockito.mock(View.class);
+        Mockito.when(view.getFullQualifiers()).thenReturn(
+                ImmutableList.of("internal", "test_db", "new_excluded_view"));
+        OlapTable olapTable = Mockito.mock(OlapTable.class);
+        Mockito.when(olapTable.getFullQualifiers()).thenReturn(
+                ImmutableList.of("internal", "test_db", "fact_olap"));
+        Mockito.when(mvDb.getTableNullable(Mockito.anyString())).thenReturn(null);
+
+        MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
+        MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
+        ConnectContext ctx = new ConnectContext();
+
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableNamelike(Mockito.any(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(renamedInfo)).thenReturn(view);
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(olapInfo)).thenReturn(olapTable);
+
+        try (MockedStatic<CreateMTMVCommand> createCmdStatic = Mockito.mockStatic(CreateMTMVCommand.class)) {
+            Deencapsulation.invoke(task, "reconcileIvmStreams", ctx);
+
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(renamedInfo));
+            createCmdStatic.verify(() -> CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, olapTable));
+        }
+    }
+
+    @Test
+    public void testReconcileIvmStreamsHandlesLegacyIdOnlyBaseTableInfo() throws Exception {
+        Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
+        Mockito.when(mtmv.getId()).thenReturn(100L);
+        Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
+
+        MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
+        BaseTableInfo legacyExcludedInfo = Mockito.mock(BaseTableInfo.class);
+        BaseTableInfo legacyOlapInfo = Mockito.mock(BaseTableInfo.class);
+        Mockito.when(testRelation.getBaseTables()).thenReturn(Sets.newLinkedHashSet(
+                ImmutableList.of(legacyExcludedInfo, legacyOlapInfo)));
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.singleton(
+                new TableNameInfo("ext_ctl", "ext_db", "legacy_excluded_ext")));
+
+        View excludedTable = Mockito.mock(View.class);
+        Mockito.when(excludedTable.getFullQualifiers()).thenReturn(
+                ImmutableList.of("ext_ctl", "ext_db", "legacy_excluded_ext"));
+        OlapTable olapTable = Mockito.mock(OlapTable.class);
+        Mockito.when(olapTable.getFullQualifiers()).thenReturn(
+                ImmutableList.of("internal", "test_db", "legacy_olap"));
+        Mockito.when(mvDb.getTableNullable(Mockito.anyString())).thenReturn(null);
+
+        MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
+        MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
+        ConnectContext ctx = new ConnectContext();
+
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableNamelike(Mockito.any(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(legacyExcludedInfo)).thenReturn(excludedTable);
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(legacyOlapInfo)).thenReturn(olapTable);
+
+        try (MockedStatic<CreateMTMVCommand> createCmdStatic = Mockito.mockStatic(CreateMTMVCommand.class)) {
+            Deencapsulation.invoke(task, "reconcileIvmStreams", ctx);
+
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(legacyExcludedInfo));
+            mtmvUtilStatic.verify(() -> MTMVUtil.getTable(legacyOlapInfo));
+            createCmdStatic.verify(() -> CreateMTMVCommand.createTableStream(ctx, mvDb, mtmv, olapTable));
+        }
+    }
+
+    @Test
+    public void testReconcileIvmStreamsRejectsUnexcludedNonOlapTableWithJobException() {
+        Database mvDb = Mockito.mock(Database.class);
+        Mockito.when(mtmv.getDatabase()).thenReturn(mvDb);
+        Mockito.when(mtmv.getName()).thenReturn("mv_ivm");
+
+        MTMVRelation testRelation = Mockito.mock(MTMVRelation.class);
+        BaseTableInfo viewInfo = new BaseTableInfo(new TableNameInfo("internal", "test_db", "replaced_with_view"));
+        Mockito.when(testRelation.getBaseTables()).thenReturn(Collections.singleton(viewInfo));
+        Mockito.when(mtmv.getExcludedTriggerTables()).thenReturn(Collections.emptySet());
+
+        View view = Mockito.mock(View.class);
+        Mockito.when(view.getFullQualifiers()).thenReturn(
+                ImmutableList.of("internal", "test_db", "replaced_with_view"));
+        Mockito.when(view.getName()).thenReturn("replaced_with_view");
+        Mockito.when(view.getType()).thenReturn(TableType.VIEW);
+
+        MTMVTaskContext taskCtx = new MTMVTaskContext(MTMVTaskTriggerMode.MANUAL);
+        MTMVTask task = new MTMVTask(mtmv, testRelation, taskCtx);
+        ConnectContext ctx = new ConnectContext();
+
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableExcluded(Mockito.anySet(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvPartitionUtilStatic.when(() -> MTMVPartitionUtil.isTableNamelike(Mockito.any(), Mockito.any()))
+                .thenCallRealMethod();
+        mtmvUtilStatic.when(() -> MTMVUtil.getTable(viewInfo)).thenReturn(view);
+
+        JobException ex = Assertions.assertThrows(JobException.class,
+                () -> Deencapsulation.invoke(task, "reconcileIvmStreams", ctx));
+        Assertions.assertTrue(ex.getMessage().contains("mv=mv_ivm"),
+                "unexpected message: " + ex.getMessage());
+        Assertions.assertTrue(ex.getMessage().contains("replaced_with_view"),
+                "unexpected message: " + ex.getMessage());
+        Assertions.assertTrue(ex.getMessage().contains("is not an OlapTable"),
+                "unexpected message: " + ex.getMessage());
+        Assertions.assertTrue(ex.getMessage().contains("VIEW"),
+                "unexpected message: " + ex.getMessage());
     }
 }

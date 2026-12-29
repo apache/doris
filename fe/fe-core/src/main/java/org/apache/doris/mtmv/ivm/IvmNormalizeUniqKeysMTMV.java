@@ -230,7 +230,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                             + result.getClass().getSimpleName());
         }
 
-        IvmPlanSignature signature = new IvmPlanSignatureGenerator().generate(result);
+        IvmPlanSignature signature = new IvmPlanSignGenerator().generate(result);
         if (ivmRewriteContext.isIncrementalRefresh() || ivmRewriteContext.isPartitionsRefresh()) {
             validatePlanSignature(ivmRewriteContext.getMtmv(), signature);
         }

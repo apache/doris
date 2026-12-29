@@ -50,6 +50,7 @@
 #include "storage/index/inverted/common/inverted_index_desc.h"
 #include "storage/tablet/tablet_schema.h"
 #include "testutil/golden_file.h"
+#include "testutil/test_config.h"
 #include "testutil/tmp_file_dirs_util.h"
 #include "util/debug_points.h"
 #include "util/hash_util.hpp"
@@ -222,12 +223,12 @@ std::string write_format(const Format& format, const std::string& name, const Ta
         return write_index(name, format.format, meta, batches);
     }
     const bool debug_points_were_enabled = config::enable_debug_points;
-    config::enable_debug_points = true;
+    test::set_config(config::enable_debug_points, true);
     DebugPoints::instance()->clear();
     DebugPoints::instance()->add("LogicalIndexWriter::build_norms_section.dense_norms");
     std::string prefix = write_index(name, format.format, meta, batches);
     DebugPoints::instance()->clear();
-    config::enable_debug_points = debug_points_were_enabled;
+    test::set_config(config::enable_debug_points, debug_points_were_enabled);
     return prefix;
 }
 
@@ -329,29 +330,24 @@ protected:
         test::ensure_tmp_file_dirs();
         assert_ok(io::global_local_filesystem()->delete_directory(kTestDir));
         assert_ok(io::global_local_filesystem()->create_directory(kTestDir));
-        // Pin what the SNII writer reads from the configuration, as SniiWriterGoldenBytes does,
-        // so a changed default does not move the digests.
-        _saved = {config::snii_dict_block_zstd_level, config::snii_prx_zstd_level,
-                  config::snii_prx_zstd_level_direct_load,
-                  config::snii_prx_zstd_min_saving_percent};
-        config::snii_dict_block_zstd_level = 3;
-        config::snii_prx_zstd_level = 3;
-        config::snii_prx_zstd_level_direct_load = 3;
-        config::snii_prx_zstd_min_saving_percent = 0;
     }
 
     void TearDown() override {
-        config::snii_dict_block_zstd_level = _saved[0];
-        config::snii_prx_zstd_level = _saved[1];
-        config::snii_prx_zstd_level_direct_load = _saved[2];
-        config::snii_prx_zstd_min_saving_percent = _saved[3];
         EXPECT_TRUE(io::global_local_filesystem()->delete_directory(kTestDir).ok());
     }
 
     const std::vector<GoldenConfig> _configs = golden_configs();
     GoldenEnvironment _environment;
-    std::vector<int32_t> _saved;
 };
+
+// Pin what the SNII writer reads from the configuration, as SniiWriterGoldenBytes does, so a
+// changed default does not move the digests.
+DORIS_TEST_SUITE_CONFIG(AnalysisWriteGolden) {
+    config::snii_dict_block_zstd_level = 3;
+    config::snii_prx_zstd_level = 3;
+    config::snii_prx_zstd_level_direct_load = 3;
+    config::snii_prx_zstd_min_saving_percent = 0;
+}
 
 TEST_F(AnalysisWriteGolden, MatchesTheFrozenDigests) {
     const std::vector<std::vector<std::string>> batches =

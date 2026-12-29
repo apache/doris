@@ -18,6 +18,7 @@
 package org.apache.doris.tablefunction;
 
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.connector.spi.search.ConnectorSearch;
 import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
 
 import java.util.Collections;
@@ -35,5 +36,14 @@ public class FullTextSearchTableValuedFunction extends ExternalSearchTableValued
     public FullTextSearchTableValuedFunction(Map<String, String> properties, Set<String> deferredArguments)
             throws AnalysisException {
         super(ConnectorSearchFunction.FULL_TEXT_SEARCH, properties, deferredArguments);
+    }
+
+    private FullTextSearchTableValuedFunction(FullTextSearchTableValuedFunction source, ConnectorSearch search) {
+        super(source, search);
+    }
+
+    @Override
+    protected FullTextSearchTableValuedFunction withSearch(ConnectorSearch search) {
+        return new FullTextSearchTableValuedFunction(this, search);
     }
 }

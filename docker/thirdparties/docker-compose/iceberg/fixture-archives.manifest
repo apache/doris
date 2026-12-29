@@ -1,0 +1,22 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Pinned remote fixture archives for the Iceberg Docker Compose environment.
+# When updating an archive on OSS, publish a new immutable object path (or retain
+# the previous object) and update its SHA-256 here in the same PR.
+# Format: <logical_name> <object_path> <sha256>
+iceberg_data regression/datalake/pipeline_data/iceberg_data_spark40_paimon142.zip 4ab395d4cec99c9e0b95b2b76b888fe5cf9bec5232c922ca488fc5cb94aa0afc

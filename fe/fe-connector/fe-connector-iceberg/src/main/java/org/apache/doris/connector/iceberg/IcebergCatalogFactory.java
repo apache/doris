@@ -18,6 +18,8 @@
 package org.apache.doris.connector.iceberg;
 
 import org.apache.doris.connector.cache.CacheSpec;
+import org.apache.doris.connector.iceberg.glue.ConfigurationAWSCredentialsProvider2x;
+import org.apache.doris.connector.iceberg.glue.GlueAwsClientFactory;
 import org.apache.doris.connector.metastore.iceberg.glue.IcebergGlueMetaStoreProperties;
 import org.apache.doris.connector.metastore.iceberg.jdbc.IcebergJdbcMetaStoreProperties;
 import org.apache.doris.connector.metastore.iceberg.rest.IcebergRestMetaStoreProperties;
@@ -40,6 +42,7 @@ import org.apache.iceberg.aws.AwsProperties;
 import org.apache.iceberg.aws.HttpClientProperties;
 import org.apache.iceberg.aws.s3.S3FileIOProperties;
 import org.apache.iceberg.io.NativeGcsResolvingFileIO;
+import org.apache.iceberg.io.ResolvingFileIO;
 import org.apache.iceberg.rest.auth.AuthProperties;
 import org.apache.iceberg.rest.auth.OAuth2Properties;
 
@@ -119,9 +122,6 @@ public final class IcebergCatalogFactory {
     private static final String REST_GOOGLE_USER_PROJECT_HEADER = "header.x-goog-user-project";
 
     // GLUE.
-    private static final String GLUE_CREDENTIALS_PROVIDER_KEY = "client.credentials-provider";
-    private static final String GLUE_CREDENTIALS_PROVIDER_2X =
-            "org.apache.doris.connector.iceberg.glue.ConfigurationAWSCredentialsProvider2x";
     private static final String GLUE_CREDENTIALS_PROVIDER_ACCESS_KEY =
             "client.credentials-provider.glue.access_key";
     private static final String GLUE_CREDENTIALS_PROVIDER_SECRET_KEY =
@@ -424,6 +424,8 @@ public final class IcebergCatalogFactory {
     public static Map<String, String> buildCatalogProperties(IcebergCatalogProperties catalogProps,
             Optional<S3CompatibleFileSystemProperties> chosenS3, boolean metaCacheWeightLimited) {
         Map<String, String> props = catalogProps.getRaw();
+        // Replayed catalogs bypass statement validation; check before credential JSON reaches the SDK.
+        IcebergGoogleCredentialValidator.validate(props);
         String flavor = catalogProps.getFlavor();
         Map<String, String> opts = buildBaseCatalogProperties(props, metaCacheWeightLimited);
         opts.put(CatalogProperties.CATALOG_IMPL, resolveCatalogImpl(flavor));
@@ -511,6 +513,28 @@ public final class IcebergCatalogFactory {
         // The iceberg SDK forbids both "type" and "catalog-impl"; legacy buildIcebergCatalog removes "type".
         opts.remove(CatalogUtil.ICEBERG_CATALOG_TYPE);
         return opts;
+    }
+
+    static void preserveHadoopGcsFileIO(IcebergCatalogProperties catalogProps,
+            Map<String, String> options, Configuration conf) {
+        boolean rest = IcebergCatalogProperties.TYPE_REST.equals(catalogProps.getFlavor());
+        String ioImpl = options.get(CatalogProperties.FILE_IO_IMPL);
+        if (!ResolvingFileIO.class.getName().equals(ioImpl) && !(rest && ioImpl == null)) {
+            return;
+        }
+        if (rest) {
+            // Generic resolvers must validate table-load credentials, which arrive after catalog initialization.
+            options.put(CatalogProperties.FILE_IO_IMPL, NativeGcsResolvingFileIO.class.getName());
+            return;
+        }
+        // Effective configuration includes XML resources absent from the raw catalog map. An explicit
+        // generic resolver must consume that configured identity rather than silently switching to ADC.
+        for (Map.Entry<String, String> entry : conf) {
+            if (entry.getKey().startsWith("fs.gs.")) {
+                options.put(CatalogProperties.FILE_IO_IMPL, NativeGcsResolvingFileIO.class.getName());
+                return;
+            }
+        }
     }
 
     private static boolean hasRawGcsHadoopProperties(Map<String, String> props) {
@@ -639,7 +663,11 @@ public final class IcebergCatalogFactory {
         opts.put(REST_SIGNING_NAME_KEY, signingName);
         opts.put(REST_SIGV4_ENABLED_KEY, rest.getSigV4Enabled());
         opts.put(REST_SIGNING_REGION_KEY, rest.getSigningRegion());
-        if (rest.usesS3CredentialsForRestSigning()) {
+        // Managed REST and FileIO can have different principals; storage binding must not replace
+        // an explicit metadata signing tuple when its aliases lose to the storage aliases.
+        if (StringUtils.isNotBlank(rest.getAccessKeyId()) && StringUtils.isNotBlank(rest.getSecretAccessKey())) {
+            putRestExplicitCredentials(opts, rest.getAccessKeyId(), rest.getSecretAccessKey(), rest.getSessionToken());
+        } else if (rest.usesS3CredentialsForRestSigning()) {
             // glue/s3tables/osstables: credentials come from the chosen S3-compatible store, switching on its type
             // (legacy getCredentialType precedence: EXPLICIT before ASSUME_ROLE before PROVIDER_CHAIN).
             if (chosenS3.isPresent()) {
@@ -657,15 +685,9 @@ public final class IcebergCatalogFactory {
                 }
             }
         } else {
-            // other signing-name: explicit iceberg.rest.* credentials, else the non-DEFAULT provider chain (F14).
-            String restAccessKey = rest.getAccessKeyId();
-            String restSecretKey = rest.getSecretAccessKey();
-            if (StringUtils.isNotBlank(restAccessKey) && StringUtils.isNotBlank(restSecretKey)) {
-                putRestExplicitCredentials(opts, restAccessKey, restSecretKey, rest.getSessionToken());
-            } else {
-                putIfNotBlank(opts, AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER,
-                        AwsCredentialsProviderModes.classNameForMode(rest.getCredentialsProviderType()));
-            }
+            // With no explicit REST pair, other signing names retain the selected provider chain.
+            putIfNotBlank(opts, AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER,
+                    AwsCredentialsProviderModes.classNameForMode(rest.getCredentialsProviderType()));
         }
     }
 
@@ -685,14 +707,10 @@ public final class IcebergCatalogFactory {
     // ---------------------------------------------------------------------
 
     /**
-     * Mirrors legacy {@code IcebergGlueMetaStoreProperties}: the 5 {@code s3.*} FileIO keys emitted
-     * UNCONDITIONALLY from the chosen S3 store (legacy plain puts allow empty strings), {@code glue.endpoint},
-     * exactly one credential branch (AK/SK provider OR assume-role), {@code client.region} (always, with the
-     * endpoint-regex / us-east-1 fallback), and a {@code putIfAbsent} warehouse placeholder. {@code conf=null}.
-     * PURE. NOTE (D-061): the s3.* values come from the fe-filesystem typed store, not legacy's
-     * {@code S3Properties.of(origProps)}; for a glue catalog whose creds were supplied ONLY via {@code glue.*}
-     * aliases (which fe-filesystem does not read into the S3 store) the s3.* FileIO creds may be absent — a
-     * UT-invisible edge handled at the P6.6 docker gate (the glue-client creds below still come from glue.*).
+     * Emits bound S3 FileIO options and configures Glue metadata authentication separately.
+     * The storage binder selects AK/SK/token from one source; Glue-only credentials remain the fallback.
+     * Connection options retain legacy endpoint/region derivation and the warehouse placeholder.
+     * PURE: reads only the supplied options, Glue properties and bound storage.
      */
     public static void appendGlueProperties(Map<String, String> opts, IcebergGlueMetaStoreProperties glue,
             Optional<S3CompatibleFileSystemProperties> chosenS3) {
@@ -709,8 +727,31 @@ public final class IcebergCatalogFactory {
         String glueAccessKey = glue.getGlueAccessKey();
         String glueSecretKey = glue.getGlueSecretKey();
         if (StringUtils.isNotBlank(glueAccessKey) && StringUtils.isNotBlank(glueSecretKey)) {
-            opts.put(GLUE_CREDENTIALS_PROVIDER_KEY,
-                    GLUE_CREDENTIALS_PROVIDER_2X);
+            // Iceberg gives a global credentials provider precedence over explicit S3 keys. Scope the
+            // Glue provider to metadata clients and keep the FE-only factory out of serialized S3 FileIO.
+            String clientFactory = opts.get(AwsProperties.CLIENT_FACTORY);
+            String s3Factory = opts.get(S3FileIOProperties.CLIENT_FACTORY);
+            boolean defaultS3Factory = StringUtils.isEmpty(s3Factory)
+                    || DorisS3FileIOAwsClientFactory.class.getName().equals(s3Factory);
+            // Lake Formation requires its own factory type. Explicit S3 factories also own the
+            // provider inputs to initialize(Map), so preserve their legacy global Glue mapping.
+            if (!Boolean.parseBoolean(opts.get(AwsProperties.GLUE_LAKEFORMATION_ENABLED)) && defaultS3Factory
+                    && (clientFactory == null || GlueAwsClientFactory.class.getName().equals(clientFactory))) {
+                // Glue-only catalogs historically reuse Glue keys for S3; explicit S3 keys still win.
+                if (StringUtils.isBlank(opts.get(S3FileIOProperties.ACCESS_KEY_ID))
+                        && StringUtils.isBlank(opts.get(S3FileIOProperties.SECRET_ACCESS_KEY))) {
+                    opts.put(S3FileIOProperties.ACCESS_KEY_ID, glueAccessKey);
+                    opts.put(S3FileIOProperties.SECRET_ACCESS_KEY, glueSecretKey);
+                    opts.put(S3FileIOProperties.SESSION_TOKEN, nullToEmpty(glue.getGlueSessionToken()));
+                }
+                opts.put(AwsProperties.CLIENT_FACTORY, GlueAwsClientFactory.class.getName());
+                // Iceberg treats an empty selector as unset, including during lazy BE reconstruction.
+                opts.put(S3FileIOProperties.CLIENT_FACTORY, DorisS3FileIOAwsClientFactory.class.getName());
+            } else {
+                // Explicit factories own client construction; retain their existing Glue provider contract.
+                opts.put(AwsClientProperties.CLIENT_CREDENTIALS_PROVIDER,
+                        ConfigurationAWSCredentialsProvider2x.class.getName());
+            }
             opts.put(GLUE_CREDENTIALS_PROVIDER_ACCESS_KEY, glueAccessKey);
             opts.put(GLUE_CREDENTIALS_PROVIDER_SECRET_KEY, glueSecretKey);
             putIfNotBlank(opts, GLUE_CREDENTIALS_PROVIDER_SESSION_TOKEN,
@@ -809,7 +850,12 @@ public final class IcebergCatalogFactory {
 
     /** Builds the plugin-local Hadoop configuration consumed by the DLF metastore client. */
     public static Configuration buildDlfConfiguration(Map<String, String> dlfCatalogConf) {
-        Configuration conf = new Configuration();
+        return buildDlfConfiguration("", dlfCatalogConf);
+    }
+
+    static Configuration buildDlfConfiguration(String confResources, Map<String, String> dlfCatalogConf) {
+        Configuration conf = StringUtils.isBlank(confResources)
+                ? new Configuration() : assembleHiveConf(confResources, Map.of());
         conf.setClassLoader(IcebergCatalogFactory.class.getClassLoader());
         dlfCatalogConf.forEach(conf::set);
         conf.set("hive.metastore.type", "dlf");

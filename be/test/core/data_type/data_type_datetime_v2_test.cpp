@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <gen_cpp/Exprs_types.h>
 #include <gen_cpp/Types_types.h>
 #include <gtest/gtest-message.h>
 #include <gtest/gtest-test-part.h>
@@ -33,6 +34,7 @@
 #include "core/data_type/data_type_date_or_datetime_v2.h"
 #include "core/data_type/data_type_time.h"
 #include "core/types.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
 #include "util/date_func.h"
 
@@ -127,7 +129,7 @@ TEST_F(DataTypeDateTimeV2Test, simple_func_test) {
 }
 
 TEST_F(DataTypeDateTimeV2Test, get_field) {
-    config::allow_zero_date = true;
+    test::set_config(config::allow_zero_date, true);
     {
         TExprNode expr_node;
         expr_node.date_literal.value = "abc";
@@ -626,7 +628,6 @@ TEST_F(DataTypeDateTimeV2Test, get_field) {
         EXPECT_EQ(date_value.second(), 59);
         EXPECT_EQ(date_value.microsecond(), 0);
     }
-    config::allow_zero_date = false;
 }
 
 TEST_F(DataTypeDateTimeV2Test, ser_deser) {

@@ -145,6 +145,7 @@ private:
 enum class CachePriority { NORMAL = 0, DURABLE = 1 };
 
 using CachePrunePredicate = std::function<bool(const LRUHandle*)>;
+using CacheEntryVisitor = std::function<void(const LRUHandle*)>;
 // CacheValueTimeExtractor can extract timestamp
 // in cache value through the specified function,
 // such as last_visit_time in InvertedIndexSearcherCache::CacheValue
@@ -187,6 +188,10 @@ public:
     // must call this->release(handle) when the returned mapping is no
     // longer needed.
     virtual Handle* lookup(const CacheKey& key) = 0;
+
+    // Inspect a resident entry without recording a read or changing eviction order.
+    // The visitor runs under the shard lock and must not retain the handle or reenter the cache.
+    virtual void visit_if_present(const CacheKey& key, const CacheEntryVisitor& visitor) = 0;
 
     // Release a mapping returned by a previous Lookup().
     // REQUIRES: handle must not have been released yet.
@@ -233,6 +238,9 @@ public:
 
     virtual PrunedInfo set_capacity(size_t capacity) = 0;
     virtual size_t get_capacity() = 0;
+
+    // Effective max charge accepted by the target shard for `key` (excluding handle overhead).
+    virtual size_t max_entry_charge(const CacheKey& key) { return 0; }
 
     virtual size_t get_element_count() = 0;
 
@@ -351,6 +359,7 @@ public:
     Cache::Handle* insert(const CacheKey& key, uint32_t hash, void* value, size_t charge,
                           CachePriority priority = CachePriority::NORMAL);
     Cache::Handle* lookup(const CacheKey& key, uint32_t hash);
+    void visit_if_present(const CacheKey& key, uint32_t hash, const CacheEntryVisitor& visitor);
     void release(Cache::Handle* handle);
     void update_charge(Cache::Handle* handle, size_t charge);
     void erase(const CacheKey& key, uint32_t hash);
@@ -368,6 +377,7 @@ public:
 
     size_t get_usage();
     size_t get_capacity();
+    size_t max_entry_charge(const CacheKey& key);
     size_t get_element_count();
 
 private:
@@ -424,6 +434,7 @@ public:
     Handle* insert(const CacheKey& key, void* value, size_t charge,
                    CachePriority priority = CachePriority::NORMAL) override;
     Handle* lookup(const CacheKey& key) override;
+    void visit_if_present(const CacheKey& key, const CacheEntryVisitor& visitor) override;
     void release(Handle* handle) override;
     void update_charge(Handle* handle, size_t charge) override;
     void erase(const CacheKey& key) override;
@@ -436,6 +447,7 @@ public:
     size_t get_element_count() override;
     PrunedInfo set_capacity(size_t capacity) override;
     size_t get_capacity() override;
+    size_t max_entry_charge(const CacheKey& key) override;
 
 private:
     // LRUCache can only be created and managed with LRUCachePolicy.
@@ -489,6 +501,7 @@ public:
     Handle* insert(const CacheKey& key, void* value, size_t charge,
                    CachePriority priority = CachePriority::NORMAL) override;
     Handle* lookup(const CacheKey& key) override { return nullptr; };
+    void visit_if_present(const CacheKey&, const CacheEntryVisitor&) override {}
     void release(Handle* handle) override;
     void update_charge(Handle* handle, size_t charge) override {}
     void erase(const CacheKey& key) override {};

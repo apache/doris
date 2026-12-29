@@ -25,21 +25,31 @@ import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
+import org.apache.doris.connector.spi.mvcc.ConnectorSnapshotStatistics.ColumnNdv;
 import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.BlobMetadata;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileFormat;
+import org.apache.iceberg.GenericBlobMetadata;
+import org.apache.iceberg.GenericStatisticsFile;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.StatisticsFile;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
+import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import java.util.Collections;
 import java.util.List;
@@ -197,6 +207,116 @@ public class IcebergConnectorMetadataMvccTest {
     // ---------------------------------------------------------------------
     // beginQuerySnapshot
     // ---------------------------------------------------------------------
+
+    private static BlobMetadata theta(Table table, long snapshot, String ndv, Integer... fields) {
+        return new GenericBlobMetadata(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1, snapshot,
+                table.snapshot(snapshot).sequenceNumber(), List.of(fields), Map.of("ndv", ndv));
+    }
+
+    private static void setStatistics(Table table, long snapshot, BlobMetadata... blobs) {
+        // The file deliberately does not exist. All estimates must come from table metadata alone.
+        table.updateStatistics().setStatistics(new GenericStatisticsFile(snapshot,
+                "unused.puffin", 100, 10, List.of(blobs))).commit();
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void readsAllStatisticsFilesForAppendAndRewrite(boolean rewrite) {
+        Fixture f = fixture();
+        if (rewrite) {
+            f.table.newRewrite().deleteFile(dataFile("s3://b/db1/t1/f2.parquet"))
+                    .addFile(dataFile("rewritten.parquet")).commit();
+        }
+        // The Java writer replaces statistics for a snapshot. A reader can receive a list
+        // with multiple descriptors, including unrelated or malformed blobs.
+        Table table = new BaseTable(((HasTableOperations) f.table).operations(), "multi") {
+            @Override
+            public List<StatisticsFile> statisticsFiles() {
+                long id = currentSnapshot().snapshotId();
+                return List.of(
+                        new GenericStatisticsFile(id, "first.puffin", 100, 10,
+                                List.of(theta(this, id, "1", 1), theta(this, id, "bad", 2))),
+                        new GenericStatisticsFile(id, "second.puffin", 100, 10,
+                                List.of(theta(this, id, "2", 2))));
+            }
+        };
+        long time = table.currentSnapshot().timestampMillis();
+        Assertions.assertEquals(Map.of(1, new ColumnNdv(1, time), 2, new ColumnNdv(2, time)),
+                IcebergPuffinStatistics.read(table, table.currentSnapshot()).columnNdvs());
+    }
+
+    @Test
+    public void snapshotCarriesPuffinNdvs() {
+        Fixture f = fixture();
+        setStatistics(f.table, f.s1, theta(f.table, f.s1, "1", 2));
+        setStatistics(f.table, f.s2, theta(f.table, f.s2, "2", 2), theta(f.table, f.s1, "1", 1),
+                theta(f.table, f.s2, "broken", 1), theta(f.table, f.s2, "-1", 1),
+                theta(f.table, f.s2, "8", 1, 2),
+                new GenericBlobMetadata("other", f.s2, 2, List.of(1), Map.of("ndv", "8")));
+        IcebergConnectorMetadata md = metadataFor(f.table, new RecordingIcebergCatalogOps());
+        ConnectorMvccSnapshot latest = md.beginQuerySnapshot(null, handle()).orElseThrow();
+        Assertions.assertEquals(2, latest.getStatistics().rowCount());
+        Assertions.assertEquals(Map.of(2, new ColumnNdv(2, f.tsS2)), latest.getStatistics().columnNdvs());
+        for (ConnectorTimeTravelSpec spec : List.of(ConnectorTimeTravelSpec.snapshotId(String.valueOf(f.s1)),
+                ConnectorTimeTravelSpec.tag("tag1"))) {
+            ConnectorMvccSnapshot pin = md.resolveTimeTravel(null, handle(), spec).orElseThrow();
+            Assertions.assertEquals(1, pin.getStatistics().rowCount());
+            Assertions.assertEquals(Map.of(2, new ColumnNdv(1, f.table.snapshot(f.s1).timestampMillis())),
+                    pin.getStatistics().columnNdvs());
+        }
+    }
+
+    @Test
+    public void onlyDataPreservingRewritesInheritNdvs() {
+        Fixture f = fixture();
+        setStatistics(f.table, f.s1, theta(f.table, f.s1, "1", 1));
+        IcebergConnectorMetadata md = metadataFor(f.table, new RecordingIcebergCatalogOps());
+        Assertions.assertTrue(md.beginQuerySnapshot(null, handle()).orElseThrow()
+                .getStatistics().columnNdvs().isEmpty());
+        setStatistics(f.table, f.s2, theta(f.table, f.s2, "2", 1));
+        f.table.newRewrite().deleteFile(dataFile("s3://b/db1/t1/f2.parquet"))
+                .addFile(dataFile("rewritten.parquet")).commit();
+        Map<Integer, ColumnNdv> expected = Map.of(1, new ColumnNdv(2, f.tsS2));
+        Assertions.assertEquals(expected, md.beginQuerySnapshot(null, handle()).orElseThrow()
+                .getStatistics().columnNdvs());
+        // Only the copied descriptor can supply the estimate now. Its source snapshot still exists.
+        f.table.updateStatistics().removeStatistics(f.s2).commit();
+        setStatistics(f.table, f.table.currentSnapshot().snapshotId(), theta(f.table, f.s2, "2", 1));
+        Assertions.assertEquals(expected, md.beginQuerySnapshot(null, handle()).orElseThrow()
+                .getStatistics().columnNdvs());
+    }
+
+    @Test
+    public void copiedSketchCannotMaskANewerSourceOnTheRewriteChain() {
+        Fixture f = fixture();
+        f.table.newRewrite().deleteFile(dataFile("s3://b/db1/t1/f2.parquet"))
+                .addFile(dataFile("first.parquet")).commit();
+        long first = f.table.currentSnapshot().snapshotId();
+        long time = f.table.currentSnapshot().timestampMillis();
+        setStatistics(f.table, first, theta(f.table, first, "2", 1));
+        f.table.newRewrite().deleteFile(dataFile("first.parquet")).addFile(dataFile("second.parquet")).commit();
+        setStatistics(f.table, f.table.currentSnapshot().snapshotId(), theta(f.table, f.s2, "2", 1));
+        Assertions.assertEquals(new ColumnNdv(2, time),
+                IcebergPuffinStatistics.read(f.table, f.table.currentSnapshot()).columnNdvs().get(1));
+    }
+
+    @Test
+    public void rewriteInheritsMissingAndMalformedFieldsOnly() {
+        Fixture f = fixture();
+        setStatistics(f.table, f.s2, theta(f.table, f.s2, "1", 1), theta(f.table, f.s2, "2", 2));
+        f.table.newRewrite().deleteFile(dataFile("s3://b/db1/t1/f2.parquet"))
+                .addFile(dataFile("rewritten.parquet")).commit();
+        long rewrite = f.table.currentSnapshot().snapshotId();
+        BlobMetadata current = theta(f.table, rewrite, "2", 1);
+        Map<Integer, ColumnNdv> expected = Map.of(1, new ColumnNdv(2, f.table.snapshot(rewrite).timestampMillis()),
+                2, new ColumnNdv(2, f.tsS2));
+        setStatistics(f.table, rewrite, current);
+        Assertions.assertEquals(expected,
+                IcebergPuffinStatistics.read(f.table, f.table.currentSnapshot()).columnNdvs());
+        setStatistics(f.table, rewrite, current, theta(f.table, rewrite, "broken", 2));
+        Assertions.assertEquals(expected,
+                IcebergPuffinStatistics.read(f.table, f.table.currentSnapshot()).columnNdvs());
+    }
 
     @Test
     public void beginQuerySnapshotPinsCurrentSnapshotAndLatestSchema() {

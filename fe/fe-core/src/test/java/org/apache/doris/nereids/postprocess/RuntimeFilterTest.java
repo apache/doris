@@ -45,8 +45,10 @@ import org.apache.doris.nereids.trees.expressions.NullSafeEqual;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.Subtract;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.NullLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.DistributeType;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.PartitionTopnPhase;
@@ -66,7 +68,15 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalRelation;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalRepeat;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSetOperation;
 import org.apache.doris.nereids.trees.plans.physical.RuntimeFilter;
+import org.apache.doris.nereids.types.ArrayType;
+import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.GeographyType;
+import org.apache.doris.nereids.types.GeometryType;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.MapType;
+import org.apache.doris.nereids.types.StringType;
+import org.apache.doris.nereids.types.StructField;
+import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.nereids.types.VariantType;
 import org.apache.doris.nereids.util.MemoTestUtils;
 import org.apache.doris.nereids.util.PlanChecker;
@@ -901,6 +911,22 @@ public class RuntimeFilterTest extends SSBTestBase {
     }
 
     @Test
+    public void testJoinFilterStopsAtNondeterministicAliasAboveAggregate() {
+        PhysicalPlan grouped = planAfterPostProcess(
+                "SELECT lo_custkey, count(*) FROM lineorder GROUP BY lo_custkey");
+        Alias alias = new Alias(new Cast(new AIFilter(new StringLiteral("resource"),
+                new Cast(grouped.getOutput().get(0), StringType.INSTANCE)), IntegerType.INSTANCE), "p");
+        PhysicalProject<?> project = new PhysicalProject<>(List.of(alias), null, grouped);
+        RuntimeFilterContext context = new RuntimeFilterContext(connectContext.getSessionVariable(),
+                RuntimeFilterId.createGenerator());
+        PushDownContext pushDown = PushDownContext.createPushDownContext(context, newHashJoinBuilder(false),
+                new SlotReference("source_key", IntegerType.INSTANCE), alias.toSlot(), TRuntimeFilterType.IN,
+                false, 1, 0);
+        Assertions.assertFalse(new RuntimeFilterPushDownVisitor().pushDown(project, pushDown));
+        Assertions.assertTrue(context.getNereidsRuntimeFilter().isEmpty());
+    }
+
+    @Test
     public void testFunctionExprAllowedOnNumericType() {
         // abs() on numeric columns should still generate RF
         String sql = "SELECT * FROM lineorder JOIN customer"
@@ -1363,6 +1389,30 @@ public class RuntimeFilterTest extends SSBTestBase {
     }
 
     @Test
+    public void testDecoupledRuntimeFilterWithProjectedSource() {
+        boolean oldDecoupled = connectContext.getSessionVariable().enableDecoupledRuntimeFilter;
+        long oldMinRows = connectContext.getSessionVariable().minDecoupledRfTargetRows;
+        connectContext.getSessionVariable().enableDecoupledRuntimeFilter = true;
+        connectContext.getSessionVariable().minDecoupledRfTargetRows = 0;
+        try {
+            String sql = "select * from (select %s as p from lineorder "
+                    + "join [broadcast] customer on lo_custkey = c_custkey where c_region = 'ASIA') t "
+                    + "join [broadcast] supplier on p = s_suppkey where s_region = 'ASIA'";
+            List<RuntimeFilter> deterministic = getRuntimeFilters(String.format(sql, "c_custkey + 1")).get();
+            Assertions.assertTrue(deterministic.stream().anyMatch(rf -> rf.getExprOrder() == -1
+                    && rf.getTargetSlot().getName().equals("s_suppkey")));
+
+            List<RuntimeFilter> nondeterministic = getRuntimeFilters(String.format(sql,
+                    "cast(rand() * c_custkey as int)")).get();
+            Assertions.assertTrue(nondeterministic.stream().noneMatch(rf -> rf.getExprOrder() == -1),
+                    () -> "Unexpected decoupled filter: " + nondeterministic);
+        } finally {
+            connectContext.getSessionVariable().enableDecoupledRuntimeFilter = oldDecoupled;
+            connectContext.getSessionVariable().minDecoupledRfTargetRows = oldMinRows;
+        }
+    }
+
+    @Test
     public void testDecoupledRuntimeFilter() {
         connectContext.getSessionVariable().enableDecoupledRuntimeFilter = true;
         // join1(c_custkey=s_suppkey) probe=join2(lo_custkey=c_custkey)
@@ -1420,6 +1470,48 @@ public class RuntimeFilterTest extends SSBTestBase {
                 "SELECT * FROM (SELECT CAST(k AS VARIANT) vv FROM variant_rf_a) x "
                         + "JOIN variant_rf_b b ON x.vv = b.v")) {
             Assertions.assertTrue(getRuntimeFilters(sql).get().isEmpty(), sql);
+        }
+    }
+
+    @Test
+    public void testSpatialRuntimeFiltersAreSuppressedAtCreationAndScan() {
+        RuntimeFilterContext context = new RuntimeFilterContext(
+                connectContext.getSessionVariable(), RuntimeFilterId.createGenerator());
+        AbstractPhysicalPlan builder = Mockito.mock(AbstractPhysicalPlan.class);
+        SlotReference scalar = new SlotReference("scalar", IntegerType.INSTANCE);
+        RuntimeFilterPushDownVisitor visitor = new RuntimeFilterPushDownVisitor();
+        PhysicalRelation scalarScan = Mockito.mock(PhysicalRelation.class);
+        Mockito.when(scalarScan.canPushDownRuntimeFilter()).thenReturn(true);
+        Mockito.when(scalarScan.getOutputSet()).thenReturn(ImmutableSet.of(scalar));
+        Assertions.assertTrue(visitor.visitPhysicalRelation(scalarScan,
+                PushDownContext.createPushDownContext(context, builder, scalar, scalar, TRuntimeFilterType.IN)));
+        List<DataType> spatialTypes = new ArrayList<>();
+        for (DataType leaf : List.of(new GeometryType("OGC:CRS84"),
+                new GeographyType("OGC:CRS84", "spherical"))) {
+            DataType struct = new StructType(List.of(
+                    new StructField("id", IntegerType.INSTANCE, false, ""),
+                    new StructField("shape", leaf, true, "")));
+            spatialTypes.addAll(List.of(leaf, ArrayType.of(leaf),
+                    MapType.of(IntegerType.INSTANCE, leaf), struct,
+                    ArrayType.of(MapType.of(IntegerType.INSTANCE, struct))));
+        }
+        for (DataType spatial : spatialTypes) {
+            SlotReference shape = new SlotReference("shape", spatial);
+            PhysicalRelation scan = Mockito.mock(PhysicalRelation.class);
+            Mockito.when(scan.canPushDownRuntimeFilter()).thenReturn(true);
+            Mockito.when(scan.getOutputSet()).thenReturn(ImmutableSet.of(shape));
+            for (TRuntimeFilterType type : List.of(TRuntimeFilterType.IN, TRuntimeFilterType.BLOOM,
+                    TRuntimeFilterType.MIN_MAX, TRuntimeFilterType.IN_OR_BLOOM)) {
+                Assertions.assertFalse(PushDownContext.createPushDownContext(
+                        context, builder, shape, scalar, type).isValid());
+                Assertions.assertFalse(PushDownContext.createPushDownContext(
+                        context, builder, scalar, shape, type).isValid());
+                Assertions.assertFalse(visitor.visitPhysicalRelation(scan,
+                        PushDownContext.createPushDownContext(context, builder, shape, shape, type)));
+                PushDownContext rewritten = PushDownContext.createPushDownContext(
+                        context, builder, scalar, scalar, type).withNewProbeExpression(shape);
+                Assertions.assertFalse(visitor.visitPhysicalRelation(scan, rewritten));
+            }
         }
     }
 

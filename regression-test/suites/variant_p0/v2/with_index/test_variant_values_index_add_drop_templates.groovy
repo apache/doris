@@ -23,6 +23,8 @@ suite("test_variant_values_index_add_drop_templates", "p0,nonConcurrent") {
     sql "SET enable_inverted_index_query_cache=false"
     sql "SET debug_variant_enable_doc_mode=false"
     sql "SET debug_variant_enable_nested_group=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
+    sql "SET debug_variant_max_subcolumns_count=10"
     def waitColumn = {
         waitForSchemaChangeDone {
             sql "SHOW ALTER TABLE COLUMN WHERE TableName='vvi_add_drop_templates' ORDER BY CreateTime DESC LIMIT 1"
@@ -32,7 +34,7 @@ suite("test_variant_values_index_add_drop_templates", "p0,nonConcurrent") {
     boolean cloud = isCloudMode()
     def rowsets = {
         sql_return_maparray("SHOW TABLETS FROM vvi_add_drop_templates").collectMany { tablet ->
-            def (code, out, err) = curl("GET", tablet.MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
+            def (code, out, err) = opsGet(tablet.MetaUrl + "?byte_to_base64=true&include_cloud_rowsets=true")
             assertEquals(0, code, err)
             // Cloud full compaction deliberately keeps the initial [0-1] rowset.
             parseJson(out).rs_metas.findAll { !cloud || (it.start_version ?: 0) != 0 }
@@ -58,10 +60,10 @@ suite("test_variant_values_index_add_drop_templates", "p0,nonConcurrent") {
             inverted_index_compaction_enable: typedSparse
         ]) {
             sql "DROP TABLE IF EXISTS vvi_add_drop_templates"
+            sql "SET debug_variant_enable_typed_paths_to_sparse=${typedSparse}"
             sql """CREATE TABLE vvi_add_drop_templates(id INT,
                 v VARIANT<'n':INT,'s':STRING,'tag*':STRING,PROPERTIES(
-                    "variant_max_subcolumns_count"="1","variant_sparse_hash_shard_count"="4",
-                    "variant_enable_typed_paths_to_sparse"="${typedSparse}")>,other VARIANT,
+                    "variant_max_subcolumns_count"="1","variant_doc_hash_shard_count"="4")>,other VARIANT,
                 INDEX english_idx(v) USING INVERTED PROPERTIES("parser"="english","lower_case"="false"),
                 INDEX unicode_idx(v) USING INVERTED PROPERTIES("parser"="unicode"),
                 INDEX number_idx(v) USING INVERTED PROPERTIES("field_pattern"="n"),
@@ -69,6 +71,7 @@ suite("test_variant_values_index_add_drop_templates", "p0,nonConcurrent") {
                 DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1
                 PROPERTIES("replication_num"="1","disable_auto_compaction"="true",
                            "inverted_index_storage_format"="SNII")"""
+            sql "SET debug_variant_enable_typed_paths_to_sparse=false"
             sql """INSERT INTO vvi_add_drop_templates VALUES
                 (1,parse_to_variant('{"s":"HELLO","n":"00042","tagA":"CAFÉ","obj":{"s":"WORLD"}}'),parse_to_variant('{"s":"UPPER"}')),
                 (2,parse_to_variant('{"s":"other","n":7,"tagB":"quiet"}'),parse_to_variant('{"s":"upper"}'))"""

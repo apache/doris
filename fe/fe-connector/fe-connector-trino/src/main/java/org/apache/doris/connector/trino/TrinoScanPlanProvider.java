@@ -52,6 +52,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -109,6 +110,11 @@ public class TrinoScanPlanProvider implements ConnectorScanPlanProvider {
 
             // Build constraint from filter expression
             Constraint constraint = buildConstraint(filter, trinoHandle);
+
+            // Trino's applyFilter contract excludes an unsatisfiable constraint.
+            if (constraint.getSummary().isNone()) {
+                return Collections.emptyList();
+            }
 
             // Apply filter pushdown
             Optional<ConstraintApplicationResult<io.trino.spi.connector.ConnectorTableHandle>>

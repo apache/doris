@@ -19,6 +19,12 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 
 suite("test_query_sys_rowsets", "query,p0") {
+    if (isCloudMode()) {
+        // Cloud only lists cached tablets, so a new tablet may have no visible rowsets.
+        logger.info("Skipping local rowset checks in cloud mode. See test_query_sys_scan_rowsets.")
+        return
+    }
+
     def dbName1 = "test_query_sys_rowsets"
 
     sql("CREATE DATABASE IF NOT EXISTS ${dbName1}")

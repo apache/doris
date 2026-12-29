@@ -64,8 +64,11 @@ suite("test_paimon_write_failures", "p0,external,paimon") {
     """
     sql """switch ${catalogName}"""
     sql """use ${dbName}"""
+    def originalRustWriter = sql "SELECT @@enable_paimon_rust_writer"
 
     try {
+        // This suite checks Java validation messages and JNI writer cleanup.
+        sql "SET enable_paimon_rust_writer=false"
         def assertTableEquals = { String tableName, String orderBy ->
             def sparkRows = spark_paimon """SELECT * FROM paimon.${dbName}.${tableName} ${orderBy}"""
             def dorisRows = sql """SELECT * FROM ${tableName} ${orderBy}"""
@@ -181,6 +184,7 @@ suite("test_paimon_write_failures", "p0,external,paimon") {
         """
         assertTableEquals("t_pk_not_null", "ORDER BY id")
     } finally {
+        sql "SET enable_paimon_rust_writer=${originalRustWriter[0][0]}"
         sql """drop catalog if exists ${catalogName}"""
     }
 }

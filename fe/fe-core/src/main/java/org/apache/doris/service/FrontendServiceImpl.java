@@ -95,6 +95,7 @@ import org.apache.doris.datasource.CatalogIf;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalDatabase;
 import org.apache.doris.datasource.InternalCatalog;
+import org.apache.doris.datasource.doris.RemoteOlapTable;
 import org.apache.doris.datasource.split.SplitSource;
 import org.apache.doris.encryption.EncryptionKey;
 import org.apache.doris.info.TableRefInfo;
@@ -110,6 +111,7 @@ import org.apache.doris.load.routineload.RoutineLoadManager;
 import org.apache.doris.master.MasterImpl;
 import org.apache.doris.meta.MetaContext;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.mysql.privilege.AuthenticationProtocol;
 import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.nereids.trees.plans.PlanNodeAndHash;
 import org.apache.doris.nereids.trees.plans.commands.RestoreCommand;
@@ -1153,6 +1155,14 @@ public class FrontendServiceImpl implements FrontendService.Iface {
     @Override
     public TFetchSplitBatchResult fetchSplitBatch(TFetchSplitBatchRequest request) throws TException {
         TFetchSplitBatchResult result = new TFetchSplitBatchResult();
+        // Source ids restart from zero with the FE. An old query must not drain a new query's
+        // same-numbered source after reconnecting; absent/zero UUIDs preserve legacy callers.
+        if (request.isSetFeProcessUuid() && request.getFeProcessUuid() != 0
+                && request.getFeProcessUuid() != exeEnv.getProcessUUID()) {
+            result.status = new TStatus(TStatusCode.NOT_FOUND);
+            result.status.addToErrorMsgs("Split source belongs to a different frontend process");
+            return result;
+        }
         SplitSource splitSource =
                 Env.getCurrentEnv().getSplitSourceManager().getSplitSource(request.getSplitSourceId());
         if (splitSource == null) {
@@ -1488,6 +1498,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         if (certDecision.shouldSkipPasswordVerification()
                 && !Env.getCurrentEnv().getAuth().isAuthenticationBound(certDecision.getUserIdentity())) {
+            Env.getCurrentEnv().getAuth().checkBootstrapAuthentication(
+                    certDecision.getUserIdentity(), clientIp, AuthenticationProtocol.OTHER);
             return certDecision.getUserIdentity();
         }
 
@@ -1618,10 +1630,20 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (request.isSetToken()) {
             txnCoord.isFromInternal = true;
         }
-        long txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
-                db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
-                txnCoord,
-                TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        long txnId;
+        if (request.isSetTxnInsertSchemaVersions()) {
+            if (!request.isSetTableId() || request.getTableId() != table.getId()) {
+                throw new AnalysisException("Target table changed before transaction begin");
+            }
+            txnId = Env.getCurrentGlobalTransactionMgr().beginTransactionForValues(
+                    db.getId(), table.getId(), request.getLabel(), request.getRequestId(), txnCoord,
+                    TransactionState.LoadJobSourceType.BACKEND_STREAMING, timeoutSecond,
+                    request.getTxnInsertSchemaVersions());
+        } else {
+            txnId = Env.getCurrentGlobalTransactionMgr().beginTransaction(
+                    db.getId(), Lists.newArrayList(table.getId()), request.getLabel(), request.getRequestId(),
+                    txnCoord, TransactionState.LoadJobSourceType.BACKEND_STREAMING, -1, timeoutSecond);
+        }
         TLoadTxnBeginResult result = new TLoadTxnBeginResult();
         result.setTxnId(txnId).setDbId(db.getId());
         return result;
@@ -2444,20 +2466,26 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         return result;
     }
 
+    private OlapTable getRemoteWriteTarget(Database db, String name) throws UserException {
+        if (StringUtils.isEmpty(name)) {
+            throw new AnalysisException("table name is empty");
+        }
+        OlapTable target = (OlapTable) db.getTableOrMetaException(name, TableType.OLAP);
+        if (target.hasChangelog()) {
+            throw new AnalysisException(RemoteOlapTable.CHANGELOG_WRITE_ERROR);
+        }
+        return target;
+    }
+
     private long beginRemoteTxnImpl(TBeginRemoteTxnRequest request)
-            throws AnalysisException, LabelAlreadyUsedException, BeginTransactionException, DuplicatedRequestException,
-            QuotaExceedException, MetaNotFoundException {
+            throws UserException {
 
         String fullDbName = request.getDb();
         Database db = Env.getCurrentInternalCatalog().getDbNullable(fullDbName);
         if (db == null) {
             throw new MetaNotFoundException("unknown database, database=" + fullDbName);
         }
-        if (StringUtils.isEmpty(request.getTbl())) {
-            throw new AnalysisException("table name is empty");
-        }
-        TableIf tableIf = db.getTableOrMetaException(request.getTbl(), TableType.OLAP);
-        OlapTable table = (OlapTable) tableIf;
+        OlapTable table = getRemoteWriteTarget(db, request.getTbl());
 
         long timeoutMs = request.getTimeoutMs();
         long timeoutSecond = timeoutMs > 0 ? TimeUnit.MILLISECONDS.toSeconds(timeoutMs)
@@ -2514,11 +2542,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         if (db == null) {
             throw new MetaNotFoundException("unknown database, database=" + dbName);
         }
-        if (StringUtils.isEmpty(request.getTbl())) {
-            throw new AnalysisException("table name is empty");
-        }
-        TableIf tableIf = db.getTableOrMetaException(request.getTbl(), TableType.OLAP);
-        OlapTable table = (OlapTable) tableIf;
+        OlapTable table = getRemoteWriteTarget(db, request.getTbl());
+        // The destination checks every local index. A sender's cached metadata can predate a completed rollup.
         return Env.getCurrentGlobalTransactionMgr().commitAndPublishTransaction(
                 db, Lists.newArrayList(table),
                 request.getTxnId(),
@@ -3147,11 +3172,11 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             status.setStatusCode(TStatusCode.NOT_FOUND);
             status.addToErrorMsgs(e.getMessage());
         } catch (UserException e) {
-            LOG.warn("failed to get stream load plan, label: {}", request.getLabel(), e);
+            logStreamLoadPlanFailure("failed to get stream load plan, label: {}", request, e);
             status.setStatusCode(TStatusCode.ANALYSIS_ERROR);
             status.addToErrorMsgs(e.getMessage());
         } catch (Throwable e) {
-            LOG.warn("stream load catch unknown result, label: {}", request.getLabel(), e);
+            logStreamLoadPlanFailure("stream load catch unknown result, label: {}", request, e);
             status.setStatusCode(TStatusCode.INTERNAL_ERROR);
             status.addToErrorMsgs(e.getClass().getSimpleName() + ": " + Strings.nullToEmpty(e.getMessage()));
             return result;
@@ -3159,6 +3184,15 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             ConnectContext.remove();
         }
         return result;
+    }
+
+    private static void logStreamLoadPlanFailure(String message, TStreamLoadPutRequest request, Throwable error) {
+        if (Strings.isNullOrEmpty(request.getLoadSql())) {
+            LOG.warn(message, request.getLabel(), error);
+        } else {
+            // SQL planning exceptions can repeat the original input in their message and cause.
+            LOG.warn(message + " ({})", request.getLabel(), error.getClass().getSimpleName());
+        }
     }
 
     private void deleteMultiTableStreamLoadJobIndex(long txnId) {
@@ -3239,10 +3273,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             // coord.getQueryOptions().setNewVersionUnixTimestamp(true);
             httpStreamParams.setParams(coord.getStreamLoadPlan());
         } catch (UserException e) {
-            LOG.warn("exec sql error", e);
+            LOG.warn("exec sql error ({})", e.getClass().getSimpleName());
             throw e;
         } catch (Throwable e) {
-            LOG.warn("exec sql: {} catch unknown result. ", originStmt, e);
+            LOG.warn("exec sql error catch unknown result ({})", e.getClass().getSimpleName());
             throw new UserException("exec sql error catch unknown result. " + e.getMessage());
         }
         return httpStreamParams;
@@ -3280,7 +3314,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         } else {
             ctx.getSessionVariable().enableMemtableOnSinkNode = Config.stream_load_default_memtable_on_sink_node;
         }
-        ctx.getSessionVariable().groupCommit = request.getGroupCommitMode();
+        ctx.getSessionVariable().setGroupCommit(request.getGroupCommitMode());
         ctx.getSessionVariable().setEnableInsertStrict(false);
         if (request.isSetPartialUpdate() && !request.isPartialUpdate()) {
             ctx.getSessionVariable().setEnableUniqueKeyPartialUpdate(false);
@@ -3322,10 +3356,10 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             setHttpStreamLoadTableProperties(httpStreamParams, result);
             result.setWaitInternalGroupCommitFinish(Config.wait_internal_group_commit_finish);
         } catch (UserException e) {
-            LOG.warn("exec sql error", e);
+            LOG.warn("exec sql error ({})", e.getClass().getSimpleName());
             throw e;
         } catch (Throwable e) {
-            LOG.warn("exec sql error catch unknown result.", e);
+            LOG.warn("exec sql error catch unknown result ({})", e.getClass().getSimpleName());
             throw new UserException("exec sql error catch unknown result." + e);
         }
     }
@@ -6254,8 +6288,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
                             + "fallback to currentBeId={}, tableId={}, queryId={}",
                     partition.getId(), currentBeId, tableId, queryId);
         }
-        if (LOG.isInfoEnabled()) {
-            LOG.info("Adaptive random bucket replanning partition={}, currentBeId={}, tableId={}, queryId={}, "
+        if (LOG.isDebugEnabled()) {
+            LOG.debug("Adaptive random bucket replanning partition={}, currentBeId={}, tableId={}, queryId={}, "
                             + "sinkBackendIds={}, sinkInstanceNum={}",
                     partition.getId(), currentBeId, tableId, queryId, sinkContext.sinkBackendIds,
                     sinkContext.sinkInstanceNum);
@@ -6275,8 +6309,8 @@ public class FrontendServiceImpl implements FrontendService.Iface {
         }
         if (partitionAssignments != null && partitionAssignments.containsKey(partition.getId())) {
             OlapTableSink.AdaptiveBucketAssignment assignment = partitionAssignments.get(partition.getId());
-            if (LOG.isInfoEnabled()) {
-                LOG.info("Adaptive random bucket replan result partition={}, currentBeId={}, tableId={}, "
+            if (LOG.isDebugEnabled()) {
+                LOG.debug("Adaptive random bucket replan result partition={}, currentBeId={}, tableId={}, "
                                 + "bucketBeId={}, loadTabletIdx={}, localBucketSeqs={}",
                         partition.getId(), currentBeId, tableId, assignment.getBucketBeId(),
                         assignment.getLoadTabletIdx(), assignment.getLocalBucketSeqs());

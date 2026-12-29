@@ -1819,12 +1819,12 @@ TEST_F(ColumnZoneMapTest, FromProtoGivesUpTheRangeForAMaxThatCarriedPastItsEnd) 
         return zone_map.pass_all;
     };
 
-    // A carry that stopped inside the bound left 0x00 in the last byte, but an earlier byte went
-    // up, so the max still stands above the rows. Only an all-zero max covers nothing.
+    // A carry that stopped inside the bound left 0x00 in the last byte. The max still stands above
+    // the rows, but an older writer's wrap also ends in 0x00, so the zone gives up its range.
     std::string carried(MAX_ZONE_MAP_INDEX_SIZE - 2, 'a');
     carried.push_back('b');
     carried.push_back('\0');
-    EXPECT_FALSE(reads_back_as_pass_all("aaa", carried));
+    EXPECT_TRUE(reads_back_as_pass_all("aaa", carried));
 
     // A max raised from a plain byte keeps its range.
     EXPECT_FALSE(
@@ -1856,6 +1856,42 @@ TEST_F(ColumnZoneMapTest, FromProtoGivesUpTheRangeForAMaxThatCarriedPastItsEnd) 
     std::string short_ff = "abc";
     short_ff.push_back(static_cast<char>(0xff));
     EXPECT_FALSE(reads_back_as_pass_all("abc", short_ff));
+}
+
+// A writer before the carry fix raised a cut max p + "\xff" (p being 511 bytes) to p + "\x00",
+// which sits below the rows it covers. Every such max ends in 0x00, whatever the min is.
+TEST_F(ColumnZoneMapTest, FromProtoGivesUpTheRangeForAWrappedCutMax) {
+    auto data_type = DataTypeFactory::instance().create_data_type(TYPE_STRING, true, 0, 0, -1);
+
+    auto reads_back_as_pass_all = [&](const std::string& min, const std::string& max) {
+        ZoneMapPB pb;
+        pb.set_min(min);
+        pb.set_max(max);
+        pb.set_has_null(false);
+        pb.set_has_not_null(true);
+        pb.set_pass_all(false);
+        ZoneMap zone_map;
+        EXPECT_TRUE(ZoneMap::from_proto(pb, data_type, zone_map).ok());
+        return zone_map.pass_all;
+    };
+
+    const std::string p(MAX_ZONE_MAP_INDEX_SIZE - 1, 'b');
+    const std::string wrapped = p + '\0';
+
+    // Rows p + "\x00" and p + "\xff" left min = max = p + "\x00".
+    EXPECT_TRUE(reads_back_as_pass_all(wrapped, wrapped));
+
+    // Rows of p + "\xff" alone left the max below the min.
+    EXPECT_TRUE(reads_back_as_pass_all(p + "\xff", wrapped));
+
+    // Rows "a" and p + "\xff" left the max above the min but below the second row.
+    EXPECT_TRUE(reads_back_as_pass_all("a", wrapped));
+
+    // A raise that did not wrap ends in another byte, and the zone keeps its range.
+    EXPECT_FALSE(reads_back_as_pass_all("a", p + "\x01"));
+
+    // Bounds shorter than the cut are exact, even when they end in 0x00.
+    EXPECT_FALSE(reads_back_as_pass_all("abc", std::string("abc") + '\0'));
 }
 
 } // namespace segment_v2

@@ -16,12 +16,17 @@ SCHEMA = "doris-repo-review/v1"
 MAX_BASE_LAG = dt.timedelta(hours=48)
 
 ALLOWED_EFFORTS_BY_MODEL = {
+    "claude-opus-5-6": frozenset({"xhigh", "max"}),
+    "claude-opus-5-6[1m]": frozenset({"xhigh", "max"}),
+    "claude-fable-5-2": frozenset({"xhigh", "max"}),
+    "claude-fable-5-2[1m]": frozenset({"xhigh", "max"}),
     "claude-opus-5-5": frozenset({"xhigh", "max"}),
     "claude-opus-5-5[1m]": frozenset({"xhigh", "max"}),
     "claude-fable-5": frozenset({"xhigh", "max"}),
     "claude-fable-5[1m]": frozenset({"xhigh", "max"}),
     "claude-fable-5-1": frozenset({"xhigh", "max"}),
     "claude-fable-5-1[1m]": frozenset({"xhigh", "max"}),
+    "gpt-6.3-astra": frozenset({"xhigh", "max", "ultra"}),
     "gpt-6.2-sol": frozenset({"xhigh", "max", "ultra"}),
     "gpt-6.2-astra": frozenset({"xhigh", "max", "ultra"}),
     "gpt-6.1-sol": frozenset({"xhigh", "max", "ultra"}),

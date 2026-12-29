@@ -83,7 +83,7 @@ suite("test_changelog_ttl_publication", "nonConcurrent") {
             // Compaction preserves the version; refresh other BEs that still cache old rowsets.
             for (def backend : sql_return_maparray("SHOW BACKENDS")) {
                 def url = "http://${backend.Host}:${backend.HttpPort}/api/compaction_score?sync_meta=true&top_n=0"
-                def (code, out, err) = curl("GET", url)
+                def (code, out, err) = opsGet(url)
                 assertEquals(0, code)
                 assertTrue(parseJson(out) instanceof List)
             }

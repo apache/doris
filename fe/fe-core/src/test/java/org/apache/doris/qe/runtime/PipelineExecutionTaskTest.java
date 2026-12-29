@@ -65,6 +65,7 @@ class PipelineExecutionTaskTest {
         BackendHbResponse heartbeat = new BackendHbResponse(1, 9060, 8040, 8060, now, now,
                 "fixture-version", Tag.VALUE_MIX, 0, 0, false, 8070);
         heartbeat.setNativeFileEncryptionSupported(true);
+        heartbeat.setNativeFileEncryptionVersion(2);
         backend.handleHbResponse(heartbeat, false);
         backend.setBrpcPort(8060);
         service.addBackend(backend);

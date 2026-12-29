@@ -152,6 +152,9 @@ bvar::Status<int64_t> g_bvar_recycler_task_max_concurrency("recycler_task_max_co
 // current status of recycle task (submitted, completed, error)
 mBvarIntAdder g_bvar_recycler_instance_recycle_task_status("recycler_instance_recycle_task_status", { "status"});
 // recycler's mbvars
+// 1 while the local Recycler is running a task for the instance, 0 when idle.
+mBvarStatus<int64_t> g_bvar_recycler_instance_recycle_task_active(
+        "recycler_instance_recycle_task_active", {"instance_id"});
 // cost time of the last whole recycle process
 mBvarStatus<int64_t> g_bvar_recycler_instance_last_round_recycle_duration("recycler_instance_last_round_recycle_duration",{"instance_id"});
 mBvarStatus<int64_t> g_bvar_recycler_instance_next_ts("recycler_instance_next_ts",{"instance_id"});
@@ -211,6 +214,11 @@ BvarStatusWithTag<int64_t> g_bvar_recycler_batch_delete_rowset_plan_count(
         "recycler", "batch_delete_rowset_plan_count");
 BvarStatusWithTag<int64_t> g_bvar_recycler_batch_delete_failures(
         "recycler", "batch_delete_failures");
+
+mBvarInt64Adder g_bvar_compaction_recycle_rowset_kv_put_total(
+        "compaction_recycle_rowset_kv_put_total", {"instance_id"});
+mBvarInt64Adder g_bvar_compaction_recycle_rowset_kv_remove_total(
+        "compaction_recycle_rowset_kv_remove_total", {"instance_id"});
 
 // Operation Log Recycler BVars
 mBvarStatus<int64_t> g_bvar_recycler_oplog_last_round_total_num(

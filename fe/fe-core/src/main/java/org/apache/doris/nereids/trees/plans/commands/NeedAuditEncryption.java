@@ -18,6 +18,7 @@
 package org.apache.doris.nereids.trees.plans.commands;
 
 import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.parser.AuditSqlRedactor;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.commands.info.BaseViewInfo;
 
@@ -27,6 +28,8 @@ import java.util.TreeMap;
  * NeedAuditEncryption
  */
 public interface NeedAuditEncryption {
+    String AUDIT_SQL_UNAVAILABLE = "/* audit SQL unavailable */";
+
     boolean needAuditEncryption();
 
     /**
@@ -39,12 +42,19 @@ public interface NeedAuditEncryption {
         return maskSql(sql, false);
     }
 
+    /** Keep the audit event when SQL masking cannot safely recover the statement. */
+    static String maskSqlForAudit(String sql) {
+        try {
+            TreeMap<Pair<Integer, Integer>, String> ranges = new TreeMap<>(new Pair.PairComparator<>());
+            new NereidsParser().parseAuditStatementsForEncryption(sql, ranges);
+            return BaseViewInfo.rewriteSql(ranges, sql);
+        } catch (RuntimeException e) {
+            return AUDIT_SQL_UNAVAILABLE;
+        }
+    }
+
     /** Apply audit masking rules, optionally retaining source formatting for FE logs. */
     static String maskSql(String sql, boolean preserveFormatting) {
-        TreeMap<Pair<Integer, Integer>, String> indexInSqlToString = new TreeMap<>(new Pair.PairComparator<>());
-        NereidsParser parser = new NereidsParser();
-        parser.parseForEncryption(sql, indexInSqlToString, preserveFormatting);
-        // Parser ranges count code points; the shared rewriter converts them to UTF-16 exactly once.
-        return BaseViewInfo.rewriteSql(indexInSqlToString, sql);
+        return AuditSqlRedactor.redactStatements(sql, !preserveFormatting).sql();
     }
 }

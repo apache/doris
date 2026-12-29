@@ -42,6 +42,7 @@
 #include "storage/rowset/rowset_factory.h"
 #include "storage/storage_engine.h"
 #include "storage/tablet/tablet_manager.h"
+#include "testutil/test_config.h"
 #include "util/threadpool.h"
 #include "util/time.h"
 
@@ -310,8 +311,8 @@ TEST_F(CumulativeCompactionTest, TestShouldDelayLargeTask) {
               Status::OK());
 
     // Configure parameters
-    config::large_cumu_compaction_task_min_thread_num = 3;
-    config::large_cumu_compaction_task_row_num_threshold = 10;
+    test::set_config(config::large_cumu_compaction_task_min_thread_num, 3);
+    test::set_config(config::large_cumu_compaction_task_row_num_threshold, 10);
 
     // Set thread pool max threads
     EXPECT_EQ(storage_engine._cumu_compaction_thread_pool->set_max_threads(3), Status::OK());

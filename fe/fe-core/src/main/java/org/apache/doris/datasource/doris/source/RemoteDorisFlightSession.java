@@ -21,9 +21,12 @@ import org.apache.doris.common.Pair;
 import org.apache.doris.common.UserException;
 
 import com.google.common.annotations.VisibleForTesting;
+import io.grpc.ManagedChannel;
+import io.grpc.netty.NettyChannelBuilder;
 import org.apache.arrow.flight.CallOptions;
 import org.apache.arrow.flight.CloseSessionRequest;
 import org.apache.arrow.flight.FlightClient;
+import org.apache.arrow.flight.FlightGrpcUtils;
 import org.apache.arrow.flight.FlightInfo;
 import org.apache.arrow.flight.Location;
 import org.apache.arrow.flight.grpc.CredentialCallOption;
@@ -90,7 +93,7 @@ class RemoteDorisFlightSession implements Closeable {
         FlightClient flightClient = null;
         try {
             URI uri = new URI("grpc", null, hostAndPort.first, hostAndPort.second, null, null, null);
-            flightClient = FlightClient.builder(allocator, new Location(uri)).build();
+            flightClient = newClient(allocator, new Location(uri));
             Optional<CredentialCallOption> credential = flightClient.authenticateBasicToken(user, password);
             if (!credential.isPresent()) {
                 throw new UserException("Authenticates with a username and password failure");
@@ -101,6 +104,18 @@ class RemoteDorisFlightSession implements Closeable {
             closeQuietly(flightClient, allocator, hostAndPort);
             throw t;
         }
+    }
+
+    static FlightClient newClient(BufferAllocator allocator, Location location) {
+        // Keep Arrow 19's direct socket address and Flight limits. With a host:port target gRPC can
+        // interpret a host such as "dns" as a resolver scheme or route the call via the JVM proxy.
+        ManagedChannel channel = NettyChannelBuilder.forAddress(location.toSocketAddress())
+                .usePlaintext()
+                .maxTraceEvents(0)
+                .maxInboundMessageSize(Integer.MAX_VALUE)
+                .maxInboundMetadataSize(Integer.MAX_VALUE)
+                .build();
+        return FlightGrpcUtils.createFlightClient(allocator, channel);
     }
 
     /** Runs {@code sql} on the remote frontend; the endpoints of the result are where the BE reads it. */

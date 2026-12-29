@@ -49,6 +49,7 @@ import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.OptionalLong;
 import java.util.Set;
 import java.util.function.Function;
 import java.util.function.Supplier;
@@ -208,6 +209,10 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
         // DorisConnectorException verbatim (not wrapped by executeAuthenticated's catch).
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
         Function<Table, ConnectorProcedureResult> execute = table -> {
+            // Some maintenance actions delete directly through FileIO without a transaction/CAS.
+            // Apply the read-only encryption boundary before any action can open or stage objects.
+            IcebergEncryptionRead.checkWrite(table);
+            checkRestManifestWrite(table, action.getActionType());
             Table guarded = fenceProcedureFormat(wrapTableForProcedure(table));
             IcebergWriterHelper.validateWriteFormat(guarded);
             return action.execute(guarded, session);
@@ -243,11 +248,14 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
     private List<ConnectorRewriteGroup> planInAuthScopeUntracked(IcebergTableHandle handle,
             IcebergRewriteDataFilesAction action, ConnectorSession session) {
         ZoneId sessionZone = IcebergTimeUtils.resolveSessionZone(session);
-        RewriteDataFilePlanner planner = new RewriteDataFilePlanner(action.buildRewriteParameters(), sessionZone);
+        RewriteDataFilePlanner.Parameters parameters = action.buildRewriteParameters();
+        RewriteDataFilePlanner planner = new RewriteDataFilePlanner(parameters, sessionZone);
         // Resolve the per-request ops before the auth scope (see runInAuthScope): a session=user fail-closed
         // surfaces verbatim.
         IcebergCatalogOps ops = catalogOpsResolver.apply(session);
         Function<Table, List<RewriteDataGroup>> planTasks = table -> {
+            IcebergEncryptionRead.checkWrite(table);
+            checkRestManifestWrite(table, IcebergExecuteActionFactory.REWRITE_DATA_FILES);
             IcebergWriterHelper.validateWriteFormat(table);
             IcebergSchemaUtils.validateNoUnknownForWrite(table.schema());
             return planner.planAndOrganizeTasks(IcebergScanPlanning.requiresServerSideScanPlanning(table)
@@ -269,7 +277,18 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
                         + handle.getDbName() + "." + handle.getTableName() + ": " + e.getMessage(), e);
             }
         }
-        return groups.stream().map(IcebergProcedureOps::toConnectorRewriteGroup).collect(Collectors.toList());
+        return groups.stream().map(IcebergProcedureOps::toConnectorRewriteGroup)
+                .collect(Collectors.toList());
+    }
+
+    private void checkRestManifestWrite(Table table, String procedure) {
+        if (Set.of(IcebergExecuteActionFactory.REWRITE_MANIFESTS,
+                        IcebergExecuteActionFactory.REWRITE_DATA_FILES,
+                        IcebergExecuteActionFactory.CHERRYPICK_SNAPSHOT,
+                        IcebergExecuteActionFactory.PUBLISH_CHANGES).contains(procedure)) {
+            // These maintenance actions can create plaintext manifests even without a native data sink.
+            IcebergEncryptionRead.checkRestWrite(table, IcebergCatalogProperties.of(properties).getFlavor(), context);
+        }
     }
 
     /**
@@ -324,6 +343,8 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
 
         private TableMetadata validate(TableMetadata metadata) {
             Objects.requireNonNull(metadata, "Procedure table no longer exists");
+            // A concurrent encryption change also revokes maintenance on refresh and CAS replay.
+            IcebergEncryptionRead.checkWrite(metadata);
             if (metadata.formatVersion() != admittedFormat) {
                 // A definite precommit refusal must be CleanableFailure so the SDK deletes staged metadata.
                 throw new ValidationException("Iceberg table format changed during procedure: admitted %s, found %s",
@@ -412,6 +433,6 @@ public class IcebergProcedureOps implements ConnectorProcedureOps {
                 .map(dataFile -> dataFile.path().toString())
                 .collect(Collectors.toCollection(LinkedHashSet::new));
         return new ConnectorRewriteGroup(dataFilePaths, group.getDataFiles().size(),
-                group.getTotalSize(), group.getDeleteFileCount());
+                group.getTotalSize(), group.getDeleteFileCount(), OptionalLong.of(group.getTargetFileSizeBytes()));
     }
 }

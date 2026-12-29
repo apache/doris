@@ -16,6 +16,7 @@
 // under the License.
 
 suite("scalar_quantization") {
+    sql "set ann_index_max_distance_computations = 0;"
     sql "drop table if exists scalar_quantization"
     sql """create table scalar_quantization (
             id int not null,

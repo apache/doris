@@ -298,6 +298,23 @@ void ColumnStr<T>::update_crcs_with_value(uint32_t* __restrict hashes, doris::Pr
 }
 
 template <typename T>
+void ColumnStr<T>::update_equal_flags(EqualFlags& flags, const uint8_t* __restrict null_map) const {
+    const size_t rows = size();
+    DCHECK_EQ(flags.size(), rows);
+    // Strings are compared one at a time anyway: skip the rows that already differ.
+    for (size_t row = 1; row < rows; ++row) {
+        if (!flags[row]) {
+            continue;
+        }
+        if (null_map != nullptr && (null_map[row - 1] != 0 || null_map[row] != 0)) {
+            flags[row] = null_map[row - 1] != 0 && null_map[row] != 0;
+            continue;
+        }
+        flags[row] = get_data_at(row - 1) == get_data_at(row);
+    }
+}
+
+template <typename T>
 void ColumnStr<T>::update_crc32c_batch(uint32_t* __restrict hashes,
                                        const uint8_t* __restrict null_map) const {
     auto s = size();
@@ -569,11 +586,8 @@ struct ColumnStr<T>::less {
     const ColumnStr<T>& parent;
     explicit less(const ColumnStr<T>& parent_) : parent(parent_) {}
     bool operator()(size_t lhs, size_t rhs) const {
-        int res = memcmp_small_allow_overflow15(
-                parent.chars.data() + parent.offset_at(lhs), parent.size_at(lhs),
-                parent.chars.data() + parent.offset_at(rhs), parent.size_at(rhs));
-
-        return positive ? (res < 0) : (res > 0);
+        const int cmp = parent.compare_at(lhs, rhs, parent, -1);
+        return positive ? cmp < 0 : cmp > 0;
     }
 };
 

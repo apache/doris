@@ -41,6 +41,8 @@ import org.apache.doris.connector.spi.ConnectorColumn;
 import org.apache.doris.connector.spi.ConnectorMetadata;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.ConnectorViewDialectChange;
+import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.ddl.BranchChange;
 import org.apache.doris.connector.spi.ddl.ConnectorColumnPosition;
@@ -600,6 +602,46 @@ public class PluginDrivenExternalCatalogDdlRoutingTest {
                 () -> catalog.dropTable("db1", "v1", false, false, false, false, false, false));
         Assertions.assertTrue(ex.getMessage().contains("boom"));
         Mockito.verify(mockEditLog, Mockito.never()).logDropTable(Mockito.any());
+    }
+
+    // ==================== ALTER VIEW ... ADD/MODIFY DIALECT ====================
+
+    private static ConnectorViewDialectChange dialectChange() {
+        return new ConnectorViewDialectChange(ConnectorViewDialectChange.Operation.ADD, "doris", "SELECT 1",
+                new ConnectorViewMetadata.Version("uuid-1", 2, 0, "hdfs://w/v1/metadata/00002-a.metadata.json",
+                        Map.of()), "doris", "doris-5.0.0-0123abc");
+    }
+
+    @Test
+    public void testAlterViewDialectRoutesByRemoteNameAndRefreshesEveryFe() throws Exception {
+        // WHY: the connector names the view by its REMOTE names, and every FE must drop what it cached of the view,
+        // as after the other external DDL. MUTATION: pass the local names, or skip afterExternalDdl -> red.
+        ExternalTable view = mockAlterTable();
+        ConnectorViewDialectChange change = dialectChange();
+
+        catalog.alterViewDialect(view, change);
+
+        Mockito.verify(metadata).alterViewDialect(session, "DB1", "TBL1", change);
+        ArgumentCaptor<ExternalObjectLog> logCap = ArgumentCaptor.forClass(ExternalObjectLog.class);
+        Mockito.verify(mockEditLog).logRefreshExternalTable(logCap.capture());
+        Assertions.assertEquals("db1", logCap.getValue().getDbName());
+        Assertions.assertEquals("t1", logCap.getValue().getTableName());
+        Mockito.verify(mockRefreshManager).refreshTableInternal(Mockito.any(), Mockito.eq(view), Mockito.anyLong());
+    }
+
+    @Test
+    public void testAlterViewDialectFailureChangesNothingHere() {
+        ExternalTable view = mockAlterTable();
+        ConnectorViewDialectChange change = dialectChange();
+        Mockito.doThrow(new DorisConnectorException("View db1.v1 changed after the query was validated"))
+                .when(metadata).alterViewDialect(session, "DB1", "TBL1", change);
+
+        DdlException ex = Assertions.assertThrows(DdlException.class, () -> catalog.alterViewDialect(view, change));
+        Assertions.assertTrue(ex.getMessage().contains("View db1.v1 changed after the query was validated"),
+                ex.getMessage());
+        Mockito.verify(mockEditLog, Mockito.never()).logRefreshExternalTable(Mockito.any());
+        Mockito.verify(mockRefreshManager, Mockito.never())
+                .refreshTableInternal(Mockito.any(), Mockito.any(), Mockito.anyLong());
     }
 
     // ==================== RENAME TABLE ====================

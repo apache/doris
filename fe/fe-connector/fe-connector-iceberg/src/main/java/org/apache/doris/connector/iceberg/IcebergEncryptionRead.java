@@ -28,6 +28,7 @@ import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.encryption.PlaintextEncryptionManager;
 import org.apache.iceberg.encryption.StandardEncryptionManager;
+import org.apache.iceberg.exceptions.ValidationException;
 
 /** Read admission requires verified execution; native writes remain restricted to plaintext targets. */
 final class IcebergEncryptionRead {
@@ -47,14 +48,28 @@ final class IcebergEncryptionRead {
     }
 
     static void checkWrite(TableMetadata metadata) {
-        checkWrite(metadata.properties().containsKey(TableProperties.ENCRYPTION_TABLE_KEY)
-                || !metadata.encryptionKeys().isEmpty());
+        if (hasEncryptionMetadata(metadata)) {
+            // SDK retries clean staged manifests/lists only for CleanableFailure. A definite
+            // encryption refusal at the metadata boundary must retain that cleanup contract.
+            throw new ValidationException("Iceberg encryption [WRITE_UNAVAILABLE]");
+        }
     }
 
     private static void checkWrite(boolean encrypted) {
         // SDK manifest encryption does not encrypt the physical files emitted by native Doris sinks.
         if (encrypted) {
             throw failure("WRITE_UNAVAILABLE", "Native writes to encrypted Iceberg tables are not supported");
+        }
+    }
+
+    static void checkRestWrite(Table table, String catalogFlavor, ConnectorContext context) {
+        if (IcebergConf.encryptionReadEnabled(context) && IcebergCatalogProperties.TYPE_REST.equals(catalogFlavor)
+                && IcebergWriterHelper.getFormatVersion(table) >= 3) {
+            // Preserve default plaintext writers. PME opt-in cannot rely on REST UUID/ref requirements
+            // to detect a later encryption-only switch, so it rejects these writers before staging.
+            throw failure("REST_ENCRYPTION_FENCE_UNAVAILABLE",
+                    "REST Iceberg format v3 or later writes are unavailable when enable_encryption_read is enabled; "
+                            + "standard REST lacks an atomic encryption-state fence");
         }
     }
 
@@ -99,8 +114,8 @@ final class IcebergEncryptionRead {
                 && !IcebergCatalogProperties.TYPE_REST.equals(catalog.getFlavor())) {
             throw failure("UNSUPPORTED_CATALOG", "Encrypted Iceberg reads require an HMS or REST catalog");
         }
-        if (metadata == null || metadata.formatVersion() != 3) {
-            throw failure("UNSUPPORTED_TABLE_FORMAT", "Encrypted Iceberg reads require table format v3");
+        if (metadata == null || metadata.formatVersion() < 3 || metadata.formatVersion() > 4) {
+            throw failure("UNSUPPORTED_TABLE_FORMAT", "Encrypted Iceberg reads require table format v3 or v4");
         }
         // A declared table needs no KMS initialization just to reject an unverified execution path.
         // Custom managers observed during detection can already be classified without resolving any keys.

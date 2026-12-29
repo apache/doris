@@ -55,8 +55,8 @@ public class InvertedIndexProperties {
 
     // Whether an analyzed index stores BM25 norms, which default to being stored. Norms cost one
     // byte per row of the segment for every indexed path, so the BE config
-    // inverted_index_skip_norms_for_variant (off by default) can leave them out for every index on
-    // a variant path, which it does whatever this property says.
+    // inverted_index_skip_norms_for_variant (off by default) can omit them by default on variant
+    // paths. An explicit norms property takes precedence over that BE default.
     public static String INVERTED_INDEX_NORMS_KEY = "norms";
 
     public static String INVERTED_INDEX_PARSER_IGNORE_ABOVE_KEY = "ignore_above";

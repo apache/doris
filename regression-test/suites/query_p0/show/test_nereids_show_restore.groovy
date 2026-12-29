@@ -16,6 +16,11 @@
 // under the License.
 
 suite("test_nereids_show_restore") {
+    // Cloud mode does not support the BACKUP SNAPSHOT required by this suite.
+    if (isCloudMode()) {
+        return
+    }
+
     String suiteName = "test_show_restore"
     String repoName = "repo_" + UUID.randomUUID().toString().replace("-", "")
     String dbName = "${suiteName}_db"

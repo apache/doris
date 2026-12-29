@@ -13,22 +13,25 @@ restart the FE after changes. It is neither a catalog property nor a session
 variable. Enabling it expresses operator intent; it does not override missing
 execution capabilities or enable encrypted writes.
 
-Plaintext tables retain their existing paths, including metadata-only counts.
+Plaintext tables retain their existing read paths, including metadata-only counts.
 For encrypted tables the same check applies to metadata binding, snapshot
 resolution, ordinary scans, metadata tables, streaming scans and COUNT pushdown.
 The check runs against the base table before constructing a metadata table or
 reading its manifests. An empty snapshot does not exempt an encrypted table.
 
-The initial target matrix is:
+The read matrix is:
 
-| Dimension | Initial target | Current admission |
+| Dimension | Supported scope | Current admission |
 | --- | --- | --- |
 | Catalog | HMS or REST with the SDK standard encryption manager and an operator-configured KMS | Both use the same native reader, protected transport and per-file validation |
-| Table format | Iceberg v3 | Other versions are rejected for encrypted reads |
-| Data and delete files | Native Parquet modular encryption, `AES_GCM_V1` | Independent data, position-delete and equality-delete keys |
-| Manifest/list files | SDK-managed encryption | No plaintext fallback is allowed |
+| Table format | Iceberg v3 and v4 | Other versions are rejected for encrypted reads |
+| Parquet data and legacy delete files | `AES_GCM_V1` and `AES_GCM_CTR_V1`, encrypted or signed plaintext footer | Independent data, position-delete and equality-delete keys; optional independent column keys |
+| Avro data and legacy delete files | SDK AGS1 authenticated streams | Independent AES-128/192/256 data, position-delete and equality-delete keys; trusted ciphertext size and logical OCF ranges |
+| Puffin deletion vectors | SDK AGS1 authenticated streams, v3 and v4 | Logical byte ranges, independent file keys and shared Puffin files |
+| Manifest/list files | SDK-managed encrypted Avro and Parquet manifests; encrypted Avro manifest lists | V4 relative descriptors preserve their encryption chain; no plaintext fallback |
+| Metadata tables | FE-authenticated, bounded detached rows | File-key metadata is removed before JNI serialization; `$position_deletes` retains the native reader |
 | Backend | Native encrypted reader and protected FE/BE key transport | Fresh runtime capability required on every selectable live BE |
-| Writes | Outside this read contract | Encrypted targets are rejected before native sink dispatch and through transaction refresh/commit |
+| Writes | Outside this read contract | Encrypted targets are rejected; PME-enabled mode also rejects REST v3+ writers before staging |
 | SQL result cache | Plaintext tables retain existing behavior | Encrypted tables reject cache admission and replay, even with both SQL cache settings enabled |
 
 Table encryption is recognized from `encryption.key-id`, retained v3
@@ -40,9 +43,10 @@ KMS credentials or key material.
 The writer's `write.format.default` is not evidence of the format of existing
 files. File format, algorithm, key metadata and AAD must be validated on the
 actual data/delete tasks. Imported files with per-file keys but no table-level
-declaration still pass the full deployment, HMS/REST v3 and standard-manager check
+declaration still pass the full deployment, HMS/REST v3/v4 and standard-manager check
 when encountered. Unsupported encrypted file formats fail explicitly. Encrypted
-JNI metadata tables are rejected; native `$position_deletes` remains supported.
+ORC data remains unsupported. Plaintext Avro or ORC data with encrypted
+Parquet/Avro deletes or Puffin DVs uses protected transport and physical COUNT.
 
 ## Failure classification
 
@@ -52,16 +56,17 @@ Errors contain a stable `Iceberg encryption [CLASSIFICATION]` prefix:
 | --- | --- |
 | `READ_DISABLED` | Encrypted reads were not enabled in the plugin configuration |
 | `UNSUPPORTED_CATALOG` | The catalog is outside the supported HMS/REST execution scope |
-| `UNSUPPORTED_TABLE_FORMAT` | The encrypted table is not v3 |
+| `UNSUPPORTED_TABLE_FORMAT` | The encrypted table is neither v3 nor v4 |
 | `UNSUPPORTED_ENCRYPTION_MANAGER` | Encryption detection observed a custom SDK encryption manager |
 | `BACKEND_CAPABILITY_UNAVAILABLE` | The engine cannot prove encrypted-read support |
-| `UNSUPPORTED_METADATA_TABLE` | The encrypted metadata table would use JNI outside the native key contract |
+| `COLUMN_KEY_RESOLUTION_FAILED` | The configured independent column-key provider or bounded authenticated footer validation failed |
 | `UNSUPPORTED_FILE_FORMAT` | A keyed task does not use the supported native file format |
 | `WRITE_UNAVAILABLE` | The write target is encrypted; native sinks cannot produce encrypted physical objects |
+| `REST_ENCRYPTION_FENCE_UNAVAILABLE` | With PME enabled, REST v3+ native writes and manifest-writing maintenance lack an atomic encryption-state precondition |
 | `SQL_CACHE_UNAVAILABLE` | Stable table metadata cannot attest current file-key authorization |
 
-Read admission returns the first applicable failure. The write and result-cache
-guards apply independently of the read switch. For a table with an
+Read admission returns the first applicable failure. The encrypted-target write
+and result-cache guards apply independently of the read switch. For a table with an
 encryption declaration, backend admission fails without initializing its KMS
 manager. After admission, the SDK manager and each physical descriptor are
 validated before use. A rejected read must
@@ -80,8 +85,10 @@ Public SQL/HTTP protocols have their own authentication settings.
 Only the selected concrete OSS providers prove this contract automatically;
 custom providers default to unavailable and must explicitly implement the
 capability contract. A running FE TLS split listener is required. Backends
-advertise `supports_native_file_encryption=true` only with the native dependency
-and supported private transports. FE uses a fresh, process-local heartbeat lease;
+advertise `supports_native_file_encryption=true` and `native_file_encryption_version=2`
+only with the native dependency and supported private transports. An older
+boolean-only heartbeat cannot authorize expanded encrypted reads.
+FE uses a fresh, process-local heartbeat lease;
 images, failed/missing capabilities and stale heartbeats cannot grant support. Failed
 heartbeats revoke encryption support immediately while preserving the configured
 backend liveness tolerance on every FE. Admission requires every backend in the
@@ -90,8 +97,9 @@ compute group and the scheduler's availability rules.
 Default scans and admission reuse the candidate subset selected once per statement
 and compute group; capability checks still read the current backend state.
 
-Initial fragments use `FORMAT_PARQUET_PME` (wire value 22), including shared scan
-parameters. Assigned targets are checked before serialization and again before
+Initial fragments use `FORMAT_PARQUET_PME` (wire value 22), or
+`FORMAT_ORC_ENCRYPTED_DELETES` (23) for plaintext ORC with encrypted deletes,
+including shared scan parameters. Assigned targets are checked before serialization and again before
 sending and before returning lazy split batches. Before sending fragment keys, FE
 resolves the bound backend ID again and verifies that its registered BRPC address
 still matches the bound RPC target and its capability remains current. FE, BE and
@@ -230,7 +238,22 @@ retained keys must never make the SDK select a plaintext manager.
 Encrypted REST writes and maintenance operations remain unsupported. Native REST
 reads use the same explicit read switch, verified backend/private-transport proof
 and standard-manager/per-file checks as HMS. Metadata support alone does not grant
-execution when those prerequisites are missing. V4 encrypted tables remain rejected.
+execution when those prerequisites are missing. Encrypted v3 and v4 reads use the
+native path described above.
+
+Standard REST commit requirements cannot atomically compare encryption state.
+With the operator setting `enable_encryption_read=true`, native writes and
+manifest-writing maintenance (`rewrite_manifests`,
+`rewrite_data_files`, `cherrypick_snapshot` and `publish_changes`) therefore reject
+REST tables at format v3 or later before staging, including currently plaintext
+tables. This prevents a concurrent encryption-only change from accepting staged
+plaintext files in PME-enabled mode. The default `false` setting preserves existing
+plaintext REST writes; it does not guarantee safety if another writer enables table
+encryption concurrently. Do not enable table encryption during Doris writes in this
+mode. REST Catalogs must enforce Iceberg's requirement that `encryption.key-id` stay
+immutable throughout the table lifetime. Already encrypted targets remain read-only
+regardless of this setting. HMS and v1/v2 REST behavior is unchanged; the existing v1/v2
+format-upgrade fence still depends on `iceberg.rest.enable-format-version-fence`.
 
 `test_iceberg_encrypted_rest_metadata` reuses the mandatory encryption fixture's
 `/rest` endpoint and existing ports; no extra enable flag is required. Its dedicated
@@ -301,8 +324,20 @@ establish complete deployment interoperability.
 
 ## Opt-in native SQL integration
 
-Run the separate enabled suite against a cluster configured for the supported
-private transports and with `enable_encryption_read=true` in every FE's plugin:
+The enabled suites create their own isolated Linux FE/BE child with
+`withIcebergEncryptionCluster`. They require compatible local FE and native BE
+packages, including Java plugins, plus JDK 17, Python 3 and OpenSSL on the
+regression host. Build with `bash build.sh --fe --be` first. By default the helper
+looks for `output/fe` and `output/be` in the regression repository; it also accepts
+a root containing `fe` and `be` directly. Override the package location in the
+regression configuration with
+`icebergEncryptionPackageHome = "/path/to/doris-package"`.
+
+The fixture sets private mutual TLS and `enable_encryption_read=true` in the
+child, assigns isolated ports/metadata and stops it after the suite. Leave the
+runner's parent cluster at the default `enable_encryption_read=false`: default-off
+suites execute REST V3 plaintext seed writes, which an enabled parent rejects
+with `REST_ENCRYPTION_FENCE_UNAVAILABLE`. Run the enabled suite with:
 
 ```sh
 bash run-regression-test.sh --run -d external_table_p0/iceberg \
@@ -316,7 +351,7 @@ It covers both HMS and REST against the same physical fixtures, SDK/Spark
 historical results, independent data/delete keys, cache,
 batch and pruning toggles, physical COUNT, joins, native position deletes,
 multi-file/row-group scans and same-endpoint warm-cache KMS revocation/restoration.
-Run the default-off admission suites in a separate deployment phase. The mock KMS
+The default-off admission suites keep using the parent cluster. The mock KMS
 validates protocol/error propagation and does not establish live AWS IAM policy
 acceptance. The read switch remains off by default and grants no encrypted writes.
 
@@ -325,18 +360,49 @@ The separate `test_iceberg_encryption_native_read_guards` suite explicitly enabl
 `PhysicalSqlCache`, while warmed encrypted COUNT/SUM queries must still contact
 KMS after permission revocation and recover after restoration. It also checks
 rejected encrypted INSERT/OVERWRITE and a successful plaintext write. Run it with
-the same native-read fixture and deployment settings:
+the same local package and fixture prerequisites:
 
 ```sh
 bash run-regression-test.sh --run -d external_table_p0/iceberg \
     -s test_iceberg_encryption_native_read_guards -g p0
 ```
 
-V3 scan planning remains synchronous in this stage. Changing the external batch
-session setting does not enable V3 streaming. Lazy split capability checks are
-covered independently, including plaintext scans; authenticated Thrift
-RPC tests round-trip independent binary data/delete payloads through cached and
-reopened connections. This does not claim encrypted V3 lazy SQL execution.
+Encrypted V3/V4 scans can plan lazily with external batch planning enabled.
+Plaintext V3/V4 scans remain eager to preserve write-side delete rewrite state.
+Both initial fragments and lazy batches revalidate current target capabilities;
+physical encrypted COUNT follows the ordinary row-reading path.
+Encrypted metadata rows are limited to 4 MiB each and serialized batches to
+6 MiB. Synchronous planning retains at most 64 MiB of estimated batch memory;
+larger metadata results require external batch planning. This bounds both row
+copying and eager accumulation when the batch setting is disabled.
+Partition aggregation has a separate 64 MiB retained-byte budget, checked before
+each distinct partition enters the map. `$partitions` fails with
+`METADATA_PLAN_TOO_LARGE` on exceeding it even with batch planning enabled.
+
+## Independent Parquet column keys
+
+File keys use the Iceberg SDK's standard metadata. A foreign producer may also
+use opaque, producer-specific Parquet column-key metadata. To interpret that
+metadata, install an implementation of `IcebergParquetColumnKeyProvider` in the
+local Iceberg plugin classpath and set `parquet_column_key_provider_class` in
+`iceberg.conf` on every FE. The default is unset. Catalog, table, REST-vended
+properties and session settings cannot select a provider or download code.
+
+Each callback receives the physical column path as a list of segments, the file
+location, optional opaque bytes, and a restricted KMS unwrap callback. A dotted
+physical field name is one segment, distinct from a nested path. Absent metadata
+and an empty byte array remain distinct. Returned AES keys must contain 16, 24
+or 32 bytes. The provider must preserve its producer's key authorization rules.
+
+FE authenticates the footer before invoking the provider, then authenticates
+each independent column's metadata and path. Repeated references within a file
+are resolved once; the provider and any owned KMS client close after success or
+failure. A bounded statement-owned cache coalesces repeated file/delete keys.
+No provider object, credentials or opaque lookup request is sent to BE. Its
+wire descriptor carries only bounded per-physical-column keys and is redacted
+by the same diagnostic rules as the footer key. A missing/wrong key never falls
+back to the footer key. Without a provider, footer-key-encrypted files retain
+the ordinary native path and independent-key files fail explicitly.
 
 ## Integration validation
 

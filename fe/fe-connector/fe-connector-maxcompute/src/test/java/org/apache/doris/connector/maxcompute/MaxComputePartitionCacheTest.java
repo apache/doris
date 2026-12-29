@@ -34,6 +34,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.lang.reflect.Constructor;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.time.Duration;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -41,6 +45,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Queue;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -186,6 +191,42 @@ public class MaxComputePartitionCacheTest {
         // WHY: a hit must serve the cached listing without re-listing ODPS.
         Assertions.assertSame(a, b);
         Assertions.assertEquals(1, lister.totalCalls);
+    }
+
+    @Test
+    public void hotListingIsRefreshedInTheBackgroundWithThePluginClassLoaderPinned() throws Exception {
+        // A listing read again after the refresh interval is re-listed in the background. That runs on an FE thread
+        // whose context class loader is not the plugin's, so the refresh pins it, as a query's calling thread has
+        // it. MUTATION: no pin -> the lister sees the foreign loader -> red; no autoRefresh -> nothing queued -> red.
+        Queue<Runnable> refreshes = new ArrayDeque<>();
+        MetaCacheGovernance.configureAutoRefresh(Duration.ofNanos(1), refreshes::add);
+        try {
+            CountingPartitionLister lister = new CountingPartitionLister();
+            List<ClassLoader> seen = new ArrayList<>();
+            MaxComputePartitionCache cache = new MaxComputePartitionCache(Collections.emptyMap(), (db, table) -> {
+                seen.add(Thread.currentThread().getContextClassLoader());
+                return lister.list(db, table);
+            });
+            List<?> first = cache.getPartitions("db", "t");
+            Thread.sleep(2);
+            Assertions.assertSame(first, cache.getPartitions("db", "t"), "the stale listing serves meanwhile");
+            Assertions.assertEquals(1, refreshes.size());
+            Thread thread = Thread.currentThread();
+            ClassLoader previous = thread.getContextClassLoader();
+            ClassLoader foreign = new URLClassLoader(new URL[0], null);
+            thread.setContextClassLoader(foreign);
+            try {
+                refreshes.poll().run();
+                Assertions.assertSame(foreign, thread.getContextClassLoader(), "the pin is restored afterwards");
+            } finally {
+                thread.setContextClassLoader(previous);
+            }
+            Assertions.assertEquals(2, lister.totalCalls);
+            Assertions.assertSame(MaxComputePartitionCache.class.getClassLoader(), seen.get(1));
+            Assertions.assertNotSame(first, cache.getPartitions("db", "t"), "the refreshed listing replaced it");
+        } finally {
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
     }
 
     @Test

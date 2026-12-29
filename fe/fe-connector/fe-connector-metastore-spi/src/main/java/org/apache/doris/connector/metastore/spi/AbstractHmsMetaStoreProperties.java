@@ -125,6 +125,11 @@ public abstract class AbstractHmsMetaStoreProperties extends AbstractMetaStorePr
         if (StringUtils.isBlank(uri)) {
             throw new IllegalArgumentException("hive.metastore.uris or uri is required");
         }
+        validateAuthentication();
+    }
+
+    /** HMS authentication rules also apply to proxies whose URI can come from hive-site.xml. */
+    protected void validateAuthentication() {
         // forbidIf(authType, "simple", {clientPrincipal, clientKeytab}) — legacy HMSBaseProperties.buildRules
         // uses CASE-SENSITIVE Objects.equals (the paimon hand-copy omits this rule; restored here — D-4).
         if ("simple".equals(authType)

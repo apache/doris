@@ -71,6 +71,7 @@
 #include "common/daemon.h"
 #include "common/logging.h"
 #include "common/signal_handler.h"
+#include "common/spill_storage_type.h"
 #include "common/status.h"
 #include "io/cache/block_file_cache_factory.h"
 #include "io/fs/read_io_trace.h"
@@ -81,6 +82,7 @@
 #include "service/arrow_flight/flight_sql_service.h"
 #include "service/backend_options.h"
 #include "service/backend_service.h"
+#include "service/http/http_token_manager.h"
 #include "service/http_service.h"
 #include "service/server/be_server_starter_factory.h"
 #include "storage/options.h"
@@ -441,6 +443,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "error read custom config file. \n");
         return -1;
     }
+    doris::HttpTokenManager::instance().init(doris::config::http_token);
 
     doris::init_be_version_metrics();
 
@@ -535,9 +538,10 @@ int main(int argc, char** argv) {
             ++it;
         }
     }
-    // With spill_storage_type=s3 query spill goes to object storage (validated by
+    // With spill_storage_type=remote query spill goes to object storage (validated by
     // SpillFileManager::init()), so local spill paths are optional.
-    if (doris::config::spill_storage_type != "s3" && spill_paths.empty()) {
+    if (!doris::spill_storage_type::is_remote(doris::config::spill_storage_type) &&
+        spill_paths.empty()) {
         LOG(ERROR) << "All spill disks are broken, exit.";
         exit(-1);
     }

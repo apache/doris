@@ -582,12 +582,14 @@ public class FileTypeExpressionTest extends TestWithFeService {
                     new MinMap(mapWithFileKey), new MaxMap(mapWithFileKey),
                     new GroupArrayIntersect(new SlotReference("a", ArrayType.of(file.getDataType()))),
                     new GroupArrayUnion(new SlotReference("a", ArrayType.of(file.getDataType()))),
-                    new Greatest(file, file), new Least(file, file), new NullIf(file, file),
-                    StateCombinator.create(new CollectSet(file)))) {
+                    new Greatest(file, file), new Least(file, file), new NullIf(file, file))) {
                 assertAnalysisError("Can not find the compatibility function signature",
                         () -> TypeCoercionUtils.processBoundFunction(rejectedBySignature),
                         rejectedBySignature.getName() + " " + sqlType);
             }
+            assertAnalysisError("Can not find the compatibility function signature",
+                    () -> TypeCoercionUtils.processBoundFunction(StateCombinator.create(new CollectSet(file))),
+                    "collect_set_state " + sqlType);
         }
         Expression arrayOfFile = new SlotReference("af", type("ARRAY<FILE>"));
         assertAnalysisError("Can not find the compatibility function signature",
@@ -647,18 +649,20 @@ public class FileTypeExpressionTest extends TestWithFeService {
                     signature, intermediateType, Function.NullableMode.ALWAYS_NULLABLE,
                     FunctionVolatility.IMMUTABLE, Udf.createVolatileIdentity(FunctionVolatility.IMMUTABLE),
                     null, "Agg", null, null, null, null, null, null, null, false, "", false, 360,
-                    "3.10.2", "", argument);
+                    "3.10.2", "", 3, Function.DEFAULT_AUTO_SUSPEND_SECONDS, argument);
         }
         if (kind.equals("table")) {
             return new PythonUdtf("py_table", 1, "db1", Function.BinaryType.PYTHON_UDF,
                     signature, Function.NullableMode.ALWAYS_NULLABLE, FunctionVolatility.IMMUTABLE,
                     Udf.createVolatileIdentity(FunctionVolatility.IMMUTABLE),
-                    null, "evaluate", null, null, "", false, 360, "3.10.2", "", argument);
+                    null, "evaluate", null, null, "", false, 360, "3.10.2", "",
+                    3, Function.DEFAULT_AUTO_SUSPEND_SECONDS, argument);
         }
         return new PythonUdf("py_scalar", 1, "db1", Function.BinaryType.PYTHON_UDF,
                 signature, Function.NullableMode.ALWAYS_NULLABLE, FunctionVolatility.IMMUTABLE,
                 Udf.createVolatileIdentity(FunctionVolatility.IMMUTABLE),
-                null, "evaluate", null, null, "", false, 360, "3.10.2", "", argument);
+                null, "evaluate", null, null, "", false, 360, "3.10.2", "",
+                3, Function.DEFAULT_AUTO_SUSPEND_SECONDS, argument);
     }
 
     @Test

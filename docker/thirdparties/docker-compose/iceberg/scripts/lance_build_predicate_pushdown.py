@@ -74,6 +74,7 @@ COMMITTED_TABLES = {
     "vs_ivf_flat_f16_cosine": "f7cc802a_doris$vs_ivf_flat_f16_cosine",
     "vs_ivf_flat_u8": "3c75792e_doris$vs_ivf_flat_u8",
     "vs_index_matrix": "198a557b_doris$vs_index_matrix",
+    "nested_index": "482a6218_doris$nested_index",
 }
 TABLE = "predicate_pushdown"
 

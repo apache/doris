@@ -89,6 +89,9 @@ public class ConnectorSearchValuesTest {
         ConnectorSearch search = new ConnectorSearch(HANDLE, columns, 10, 0, ConnectorSearchLazyMaterialization.NONE);
         columns.clear();
 
+        Assertions.assertTrue(search.isWhereFiltersCandidates());
+        Assertions.assertFalse(search.getEngineFilter().isPresent());
+        Assertions.assertFalse(search.getVectorSearch().isPresent());
         Assertions.assertSame(HANDLE, search.getScanHandle());
         Assertions.assertEquals(1, search.getColumns().size());
         Assertions.assertEquals(10, search.getTopK());

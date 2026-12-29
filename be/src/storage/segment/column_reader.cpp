@@ -24,6 +24,7 @@
 #include <glog/logging.h>
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <ostream>
@@ -539,13 +540,18 @@ Status ColumnReader::create(const ColumnReaderOptions& opts, const ColumnMetaPB&
 
 ColumnReader::ColumnReader() = default;
 
+ColumnReader::ColumnReader(FieldType type, FieldType item_type)
+        : _meta_type(type), _meta_children_column_type(item_type), _type(type) {}
+
 ColumnReader::ColumnReader(const ColumnReaderOptions& opts, const ColumnMetaPB& meta,
                            uint64_t num_rows, io::FileReaderSPtr file_reader)
-        : _use_index_page_cache(!config::disable_storage_page_cache),
-          _opts(opts),
+        : _opts(opts),
           _num_rows(num_rows),
-          _file_reader(std::move(file_reader)),
-          _dict_encoding_type(DictEncodingType::UNKNOWN_DICT_ENCODING) {
+          // The protobuf UID is unsigned and represents the invalid -1 UID as UINT32_MAX.
+          _raw_data_bytes(meta.has_unique_id() && meta.unique_id() != static_cast<uint32_t>(-1)
+                                  ? meta.raw_data_bytes()
+                                  : 0),
+          _file_reader(std::move(file_reader)) {
     _meta_length = meta.length();
     _meta_type = (FieldType)meta.type();
     if (_meta_type == FieldType::OLAP_FIELD_TYPE_ARRAY) {
@@ -697,6 +703,34 @@ Status ColumnReader::new_index_iterator(const std::shared_ptr<IndexFileReader>& 
     return Status::OK();
 }
 
+Status ConstantColumnReader::new_index_iterator(
+        const std::shared_ptr<IndexFileReader>& index_file_reader, const TabletIndex* index_meta,
+        const std::string& rowset_id, uint32_t segment_id, size_t rows_of_segment,
+        std::unique_ptr<IndexIterator>* iterator) {
+    // BUILD INDEX can write an inverted index for a default column without writing column pages.
+    // A call without an index meta, e.g. new_index_iterator(nullptr, nullptr, ...), asks for no
+    // index and gets no iterator.
+    if (index_meta == nullptr || !index_meta->is_inverted_index()) {
+        return Status::OK();
+    }
+    // Before BUILD INDEX, the segment may have no index container at all.
+    auto status = index_file_reader->init(config::inverted_index_read_buffer_size);
+    if (status.is<ErrorCode::INVERTED_INDEX_FILE_NOT_FOUND>() ||
+        status.is<ErrorCode::INVERTED_INDEX_BYPASS>()) {
+        return Status::OK();
+    }
+    RETURN_IF_ERROR(status);
+
+    // A container created for another column can exist before this index is built.
+    bool exists = false;
+    RETURN_IF_ERROR(index_file_reader->index_file_exist(index_meta, &exists));
+    if (!exists) {
+        return Status::OK();
+    }
+    return ColumnReader::new_index_iterator(index_file_reader, index_meta, rowset_id, segment_id,
+                                            rows_of_segment, iterator);
+}
+
 Status ColumnReader::read_page(const ColumnIteratorOptions& iter_opts, const PagePointer& pp,
                                PageHandle* handle, Slice* page_body, PageFooterPB* footer,
                                BlockCompressionCodec* codec,
@@ -816,7 +850,8 @@ Status ColumnReader::_get_filtered_pages(
         const AndBlockColumnPredicate* col_predicates,
         const std::vector<std::shared_ptr<const ColumnPredicate>>* delete_predicates,
         std::vector<uint32_t>* page_indexes, const ColumnIteratorOptions& iter_opts) {
-    RETURN_IF_ERROR(_load_zone_map_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(
+            _load_zone_map_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
 
     const std::vector<ZoneMapPB>& zone_maps = _zone_map_index->page_zone_maps();
     size_t page_size = _zone_map_index->num_pages();
@@ -854,7 +889,7 @@ Status ColumnReader::_calculate_row_ranges(const std::vector<uint32_t>& page_ind
                                            RowRanges* row_ranges,
                                            const ColumnIteratorOptions& iter_opts) {
     row_ranges->clear();
-    RETURN_IF_ERROR(_load_ordinal_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(_load_ordinal_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     for (auto i : page_indexes) {
         ordinal_t page_first_id = _ordinal_index->get_first_ordinal(i);
         ordinal_t page_last_id = _ordinal_index->get_last_ordinal(i);
@@ -867,13 +902,13 @@ Status ColumnReader::_calculate_row_ranges(const std::vector<uint32_t>& page_ind
 Status ColumnReader::get_row_ranges_by_bloom_filter(const AndBlockColumnPredicate* col_predicates,
                                                     RowRanges* row_ranges,
                                                     const ColumnIteratorOptions& iter_opts) {
-    RETURN_IF_ERROR(_load_ordinal_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(_load_ordinal_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     RETURN_IF_ERROR(
-            _load_bloom_filter_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+            _load_bloom_filter_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     RowRanges bf_row_ranges;
     std::unique_ptr<BloomFilterIndexIterator> bf_iter;
-    RETURN_IF_ERROR(
-            _bloom_filter_index->new_iterator(&bf_iter, iter_opts.stats, &iter_opts.io_ctx));
+    RETURN_IF_ERROR(_bloom_filter_index->new_iterator(&bf_iter, iter_opts.use_page_cache,
+                                                      iter_opts.stats, &iter_opts.io_ctx));
     size_t range_size = row_ranges->range_size();
     // get covered page ids
     std::set<uint32_t> page_ids;
@@ -945,7 +980,8 @@ Status ColumnReader::get_page_zone_maps(const ColumnIteratorOptions& iter_opts,
         *zone_maps = nullptr;
         return Status::OK();
     }
-    RETURN_IF_ERROR(_load_zone_map_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(
+            _load_zone_map_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     *zone_maps = &_zone_map_index->page_zone_maps();
     return Status::OK();
 }
@@ -954,7 +990,7 @@ Status ColumnReader::get_row_range_for_page(uint32_t page_index,
                                             const ColumnIteratorOptions& iter_opts,
                                             RowRange* row_range) {
     DORIS_CHECK(row_range != nullptr);
-    RETURN_IF_ERROR(_load_ordinal_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(_load_ordinal_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     DORIS_CHECK(page_index < _ordinal_index->num_data_pages());
     *row_range = RowRange(_ordinal_index->get_first_ordinal(page_index),
                           _ordinal_index->get_last_ordinal(page_index) + 1);
@@ -1003,7 +1039,10 @@ Status ColumnReader::_load_index(const std::shared_ptr<IndexFileReader>& index_f
                     index_meta, index_file_reader, reader_type, rows_of_segment,
                     _meta_type == FieldType::OLAP_FIELD_TYPE_ARRAY);
         } else if (field_is_numeric_type(type)) {
-            index_reader = SniiBkdIndexReader::create_shared(index_meta, index_file_reader);
+            // A column inside a nested array is indexed by element, so it can have more doc ids than
+            // the segment has rows.
+            index_reader = SniiBkdIndexReader::create_shared(
+                    index_meta, index_file_reader, std::max<uint64_t>(rows_of_segment, _num_rows));
         } else {
             return Status::Error<ErrorCode::INVERTED_INDEX_NOT_SUPPORTED>(
                     "SNII inverted index storage format does not support index type {}", type);
@@ -1075,7 +1114,7 @@ Status ColumnReader::_load_bloom_filter_index(bool use_page_cache, bool kept_in_
 
 Status ColumnReader::seek_at_or_before(ordinal_t ordinal, OrdinalPageIndexIterator* iter,
                                        const ColumnIteratorOptions& iter_opts) {
-    RETURN_IF_ERROR(_load_ordinal_index(_use_index_page_cache, _opts.kept_in_memory, iter_opts));
+    RETURN_IF_ERROR(_load_ordinal_index(iter_opts.use_page_cache, _opts.kept_in_memory, iter_opts));
     *iter = _ordinal_index->seek_at_or_before(ordinal);
     if (!iter->valid()) {
         return Status::NotFound("Failed to seek to ordinal {}, ", ordinal);
@@ -1083,12 +1122,12 @@ Status ColumnReader::seek_at_or_before(ordinal_t ordinal, OrdinalPageIndexIterat
     return Status::OK();
 }
 
-Status ColumnReader::get_ordinal_index_reader(OrdinalIndexReader*& reader,
+Status ColumnReader::get_ordinal_index_reader(OrdinalIndexReader*& reader, bool use_page_cache,
                                               OlapReaderStatistics* index_load_stats) {
     CHECK(_ordinal_index) << fmt::format("ordinal index is null for column reader of type {}",
                                          std::to_string(int(_meta_type)));
     RETURN_IF_ERROR(_load_with_health_check([&] {
-        return _ordinal_index->load(_use_index_page_cache, _opts.kept_in_memory, index_load_stats);
+        return _ordinal_index->load(use_page_cache, _opts.kept_in_memory, index_load_stats);
     }));
     reader = _ordinal_index.get();
     return Status::OK();
@@ -1099,12 +1138,18 @@ Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColu
 }
 
 Status ColumnReader::new_iterator(ColumnIteratorUPtr* iterator, const TabletColumn* tablet_column,
-                                  const StorageReadOptions* opt, bool enable_read_ahead) {
+                                  const StorageReadOptions* opt) {
     if (is_empty()) {
         *iterator = std::make_unique<EmptyFileColumnIterator>();
         return Status::OK();
     }
     if (is_scalar_type(_meta_type)) {
+        // Recursive child factories have no read options. Only a top-level scan's bound
+        // file binding selects read-ahead; point reads retain ordinary iterators.
+        const bool enable_read_ahead =
+                opt != nullptr && opt->file_read_ahead != nullptr &&
+                opt->io_ctx.reader_type == ReaderType::READER_QUERY &&
+                (tablet_column == nullptr || !tablet_column->is_extracted_column());
         if (is_string_type(_meta_type)) {
             if (enable_read_ahead) {
                 *iterator = std::make_unique<ReadAheadStringColumnIterator>(shared_from_this());
@@ -2865,9 +2910,6 @@ Status FileColumnIterator::init(const ColumnIteratorOptions& opts) {
         return Status::OK();
     }
 
-    if (!_opts.use_page_cache) {
-        _reader->disable_index_meta_cache();
-    }
     RETURN_IF_ERROR(get_block_compression_codec(_reader->get_compression(), &_compress_codec));
     if (config::enable_low_cardinality_optimize &&
         opts.io_ctx.reader_type == ReaderType::READER_QUERY &&
@@ -2938,8 +2980,9 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
         return Status::OK();
     }
 
-    ordinal_t pos_in_data = offset_in_page;
-    if (_page.has_null) {
+    if (page->has_null) {
+        // Commit the bitmap cursor only after the data decoder has also reached the target.
+        auto null_decoder = page->null_decoder;
         ordinal_t offset_in_data = 0;
         ordinal_t skips = offset_in_page;
 
@@ -2949,15 +2992,24 @@ Status FileColumnIterator::_seek_to_pos_in_page(ParsedPage* page, ordinal_t offs
             offset_in_data = page->data_decoder->current_index();
         } else {
             // rewind null bitmap, and
-            page->null_decoder = RleDecoder<bool>((const uint8_t*)page->null_bitmap.data,
-                                                  cast_set<int>(page->null_bitmap.size), 1);
+            null_decoder = RleDecoder<bool>((const uint8_t*)page->null_bitmap.data,
+                                            cast_set<int>(page->null_bitmap.size), 1);
         }
 
-        auto skip_nulls = page->null_decoder.Skip(skips);
-        pos_in_data = offset_in_data + skips - skip_nulls;
+        size_t skip_nulls = 0;
+        RETURN_IF_CATCH_EXCEPTION({
+            if (!null_decoder.SkipAndCount(skips, &skip_nulls)) [[unlikely]] {
+                return Status::Corruption("Truncated null bitmap while seeking to position {}",
+                                          offset_in_page);
+            }
+        });
+        RETURN_IF_ERROR(
+                page->data_decoder->seek_to_position_in_page(offset_in_data + skips - skip_nulls));
+        page->null_decoder = null_decoder;
+    } else {
+        RETURN_IF_ERROR(page->data_decoder->seek_to_position_in_page(offset_in_page));
     }
 
-    RETURN_IF_ERROR(page->data_decoder->seek_to_position_in_page(pos_in_data));
     page->offset_in_page = offset_in_page;
     return Status::OK();
 }
@@ -3269,6 +3321,7 @@ Status FileColumnIterator::read_by_rowids(const rowid_t* rowids, const size_t co
                 return _page.data_decoder->read_by_rowids(
                         &rowids[total_read_count], _page.first_ordinal, &nrows_to_read, values);
             }));
+            _page.offset_in_page = cast_set<ordinal_t>(_page.data_decoder->current_index());
             total_read_count += nrows_to_read;
             remaining -= nrows_to_read;
         }

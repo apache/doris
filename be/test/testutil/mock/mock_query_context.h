@@ -17,6 +17,7 @@
 
 #pragma once
 #include "runtime/query_context.h"
+#include "runtime/workload_management/query_task_controller.h"
 
 namespace doris {
 
@@ -43,7 +44,7 @@ struct MockQueryContext : public QueryContext {
             QuerySource query_type = QuerySource::GROUP_COMMIT_LOAD) {
         auto ctx = MockQueryContext::create_shared(query_id, exec_env, query_options, coord_address,
                                                    is_nereids, current_connect_fe_addr, query_type);
-        ctx->init_query_task_controller();
+        ctx->resource_ctx()->set_task_controller(QueryTaskController::create(ctx));
         return ctx;
     }
 

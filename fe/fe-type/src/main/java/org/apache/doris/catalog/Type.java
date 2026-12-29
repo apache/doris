@@ -18,6 +18,7 @@
 package org.apache.doris.catalog;
 
 import org.apache.doris.common.util.SqlUtils;
+import org.apache.doris.thrift.TAggStateSignature;
 import org.apache.doris.thrift.TColumnType;
 import org.apache.doris.thrift.TPrimitiveType;
 import org.apache.doris.thrift.TScalarType;
@@ -416,6 +417,15 @@ public abstract class Type {
         return toSql(0);
     }
 
+    /** Render for a caller's SQL mode without changing the stable metastore representation. */
+    public final String toSql(boolean noBackslashEscapes) {
+        return toSql(0, noBackslashEscapes);
+    }
+
+    protected String toSql(int depth, boolean noBackslashEscapes) {
+        return toSql(depth);
+    }
+
     /**
      * Recursive helper for toSql() to be implemented by subclasses. Keeps track of the
      * nesting depth and terminates the recursion if MAX_NESTING_DEPTH is reached.
@@ -441,6 +451,24 @@ public abstract class Type {
 
     public boolean isUnsupported() {
         return isScalarType(PrimitiveType.UNSUPPORTED);
+    }
+
+    /** Whether this type contains an external type that BE cannot execute. */
+    public boolean typeContainsUnsupported() {
+        // An external ARRAY<UNSUPPORTED>, for example, must not become a scan fallback column.
+        if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getType().typeContainsUnsupported());
+        } else if (isMapType()) {
+            MapType mapType = (MapType) this;
+            return mapType.getKeyType().typeContainsUnsupported()
+                    || mapType.getValueType().typeContainsUnsupported();
+        } else if (isArrayType()) {
+            return ((ArrayType) this).getItemType().typeContainsUnsupported();
+        } else if (isAggStateType()) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(Type::typeContainsUnsupported);
+        }
+        return isUnsupported();
     }
 
     public boolean isValid() {
@@ -473,6 +501,25 @@ public abstract class Type {
                     || PrimitiveType.typeWithPrecision.contains(((MapType) this).getValueType().getPrimitiveType());
         } else if (isArrayType()) {
             return PrimitiveType.typeWithPrecision.contains(((ArrayType) this).getItemType().getPrimitiveType());
+        }
+        return false;
+    }
+
+    /** Whether this type or a nested complex type contains spatial values. */
+    public boolean typeContainsSpatialType() {
+        if (getPrimitiveType() == PrimitiveType.GEOMETRY || getPrimitiveType() == PrimitiveType.GEOGRAPHY) {
+            return true;
+        } else if (isStructType()) {
+            return ((StructType) this).getFields().stream()
+                    .anyMatch(field -> field.getType().typeContainsSpatialType());
+        } else if (isMapType()) {
+            MapType mapType = (MapType) this;
+            return mapType.getKeyType().typeContainsSpatialType()
+                    || mapType.getValueType().typeContainsSpatialType();
+        } else if (isArrayType()) {
+            return ((ArrayType) this).getItemType().typeContainsSpatialType();
+        } else if (isAggStateType()) {
+            return ((AggStateType) this).getSubTypes().stream().anyMatch(Type::typeContainsSpatialType);
         }
         return false;
     }
@@ -585,7 +632,7 @@ public abstract class Type {
             }
             return "struct<" + StringUtils.join(fieldDesc, ",") + ">";
         } else if (isToSql) {
-            return this.toSql();
+            return this.toSql(noBackslashEscapes);
         }
         return this.toString();
     }
@@ -1031,10 +1078,33 @@ public abstract class Type {
         Type type = null;
         int tmpNodeIdx = nodeIdx;
         switch (node.getType()) { // CHECKSTYLE IGNORE THIS LINE: missing switch default
+            case AGG_STATE: {
+                TAggStateSignature signature = node.getAggState();
+                List<Type> args = new ArrayList<>();
+                List<Boolean> nullables = new ArrayList<>();
+                for (TTypeDesc arg : signature.getSubTypes()) {
+                    args.add(fromThrift(arg));
+                    nullables.add(arg.isIsNullable());
+                }
+                type = new AggStateType(signature.function_name, signature.result_is_nullable, args, nullables,
+                        signature.isSetResultType() ? fromThrift(signature.result_type) : null);
+                ++tmpNodeIdx;
+                break;
+            }
             case SCALAR: {
                 Preconditions.checkState(node.isSetScalarType());
                 TScalarType scalarType = node.getScalarType();
-                if (scalarType.getType() == TPrimitiveType.CHAR) {
+                if (scalarType.getType() == TPrimitiveType.GEOMETRY) {
+                    Preconditions.checkArgument(scalarType.isSetSpatialCrs(), "Missing geometry CRS");
+                    Preconditions.checkArgument(!scalarType.isSetSpatialAlgorithm(),
+                            "Geometry must not specify a geography algorithm");
+                    type = ScalarType.createGeometryType(scalarType.getSpatialCrs());
+                } else if (scalarType.getType() == TPrimitiveType.GEOGRAPHY) {
+                    Preconditions.checkArgument(scalarType.isSetSpatialCrs()
+                            && scalarType.isSetSpatialAlgorithm(), "Missing geography CRS or algorithm");
+                    type = ScalarType.createGeographyType(scalarType.getSpatialCrs(),
+                            scalarType.getSpatialAlgorithm());
+                } else if (scalarType.getType() == TPrimitiveType.CHAR) {
                     Preconditions.checkState(scalarType.isSetLen());
                     type = ScalarType.createCharType(scalarType.getLen());
                 } else if (scalarType.getType() == TPrimitiveType.VARCHAR) {
@@ -1287,7 +1357,9 @@ public abstract class Type {
     public static boolean matchExactType(Type type1, Type type2, boolean ignorePrecision) {
         // we should make type decide to match other for itself to impl matchesType instead of switch case types
         if (type1.matchesType(type2)) {
-            if (type1.isArrayType()) {
+            if (type1.isAggStateType() && type2.isAggStateType()) {
+                return type1.equals(type2);
+            } else if (type1.isArrayType()) {
                 return matchExactType(((ArrayType) type1).getItemType(), ((ArrayType) type2).getItemType(),
                         ignorePrecision);
             } else if (type1.isMapType()) {

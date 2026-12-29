@@ -96,6 +96,24 @@ public class FlightSqlSchemaHelper {
 
     private static final byte[] EMPTY_SERIALIZED_SCHEMA = getSerializedSchema(Collections.emptyList());
 
+    // Choose the representation from the session, never from the rows in a particular batch.
+    static Field withMapAsList(Field field) {
+        List<Field> children = field.getChildren().stream()
+                .map(FlightSqlSchemaHelper::withMapAsList).collect(Collectors.toList());
+        FieldType fieldType = field.getFieldType();
+        if (field.getType() instanceof ArrowType.Map) {
+            Field entries = children.get(0);
+            List<Field> pair = new ArrayList<>(entries.getChildren());
+            Field key = pair.get(0);
+            pair.set(0, new Field(key.getName(),
+                    new FieldType(true, key.getType(), key.getDictionary(), key.getMetadata()), key.getChildren()));
+            children.set(0, new Field(entries.getName(), entries.getFieldType(), pair));
+            fieldType = new FieldType(field.isNullable(), new ArrowType.List(),
+                    field.getDictionary(), field.getMetadata());
+        }
+        return new Field(field.getName(), fieldType, children);
+    }
+
     static Field withDorisTypeMetadata(Field field, Type type) {
         if (type.isVariantType()) {
             if (field.getMetadata() == null
@@ -274,7 +292,8 @@ public class FlightSqlSchemaHelper {
             Integer tableOffset = describeTablesResult.getTablesOffset().get(tableIndex);
             for (; columnIndex < tableOffset; columnIndex++) {
                 TColumnDef columnDef = describeTablesResult.getColumns().get(columnIndex);
-                fields.add(buildField(dbName, tableName, columnDef.getColumnDesc()));
+                Field field = buildField(dbName, tableName, columnDef.getColumnDesc());
+                fields.add(ctx.getSessionVariable().isArrowFlightSqlMapAsList() ? withMapAsList(field) : field);
             }
             tableToFields.put(tableName, fields);
         }

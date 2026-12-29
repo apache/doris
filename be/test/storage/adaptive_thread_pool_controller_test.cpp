@@ -28,6 +28,7 @@
 #include "common/metrics/metrics.h"
 #include "common/metrics/system_metrics.h"
 #include "cpp/sync_point.h"
+#include "testutil/test_config.h"
 #include "testutil/test_util.h"
 #include "util/defer_op.h"
 #include "util/threadpool.h"
@@ -47,8 +48,6 @@ std::string get_stat_test_data_path(const std::string& file_name) {
 class AdaptiveThreadPoolControllerTest : public testing::Test {
 protected:
     void SetUp() override {
-        _original_enable_adaptive = config::enable_adaptive_flush_threads;
-
         int num_cpus = std::thread::hardware_concurrency();
         if (num_cpus <= 0) num_cpus = 1;
         int max_threads = std::max(64, num_cpus * 4);
@@ -67,13 +66,12 @@ protected:
     }
 
     void TearDown() override {
-        config::enable_adaptive_flush_threads = _original_enable_adaptive;
         if (_pool) _pool->shutdown();
         if (_pool2) _pool2->shutdown();
     }
 
     void check_cancel_race(const std::string& point) {
-        config::enable_adaptive_flush_threads = true;
+        test::set_config(config::enable_adaptive_flush_threads, true);
         auto* sp = SyncPoint::get_instance();
         sp->enable_processing();
         Defer disable_sync_points {[&] { sp->disable_processing(); }};
@@ -137,7 +135,6 @@ protected:
         std::this_thread::sleep_for(std::chrono::milliseconds(20));
     }
 
-    bool _original_enable_adaptive;
     std::unique_ptr<ThreadPool> _pool;
     std::unique_ptr<ThreadPool> _pool2;
 };
@@ -179,7 +176,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, TestMultiplePoolGroups) {
 
 // Test that when adaptive is disabled, adjust_once is a no-op (config guard in _fire_group)
 TEST_F(AdaptiveThreadPoolControllerTest, TestAdaptiveDisabled) {
-    config::enable_adaptive_flush_threads = false;
+    test::set_config(config::enable_adaptive_flush_threads, false);
 
     AdaptiveThreadPoolController controller;
     controller.init(nullptr, nullptr);
@@ -195,7 +192,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, TestAdaptiveDisabled) {
 
 // Test adjust_once calls the custom adjust function
 TEST_F(AdaptiveThreadPoolControllerTest, TestCustomAdjustFunc) {
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
 
     AdaptiveThreadPoolController controller;
     controller.init(nullptr, nullptr);
@@ -216,7 +213,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, TestCustomAdjustFunc) {
 
 // Test that result is clamped to [min, max]
 TEST_F(AdaptiveThreadPoolControllerTest, TestClampToMinMax) {
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
 
     AdaptiveThreadPoolController controller;
     controller.init(nullptr, nullptr);
@@ -243,7 +240,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, TestClampToMinMax) {
 
 // Test adjust_once with no change keeps current threads
 TEST_F(AdaptiveThreadPoolControllerTest, TestAdjustOnceNoChange) {
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
 
     AdaptiveThreadPoolController controller;
     controller.init(nullptr, nullptr);
@@ -258,7 +255,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, TestAdjustOnceNoChange) {
 
 // Test stop lifecycle
 TEST_F(AdaptiveThreadPoolControllerTest, TestStartStopLifecycle) {
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
 
     AdaptiveThreadPoolController controller;
     controller.init(nullptr, nullptr);
@@ -275,7 +272,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, TestStartStopLifecycle) {
 
 // Test destructor stops the controller (cancels all timer events)
 TEST_F(AdaptiveThreadPoolControllerTest, TestDestructorStops) {
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
 
     {
         AdaptiveThreadPoolController controller;
@@ -300,7 +297,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, TestConstants) {
 
 // Test add after controller is already running
 TEST_F(AdaptiveThreadPoolControllerTest, TestAddAfterStart) {
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
 
     AdaptiveThreadPoolController controller;
     controller.init(nullptr, nullptr);
@@ -387,7 +384,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, TestCpuBusyInvalidSampleDoesNotAdvanceB
 
 // Test adjust function that uses controller's is_io_busy/is_cpu_busy
 TEST_F(AdaptiveThreadPoolControllerTest, TestAdjustFuncWithControllerMethods) {
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
 
     AdaptiveThreadPoolController controller;
     controller.init(nullptr, nullptr);
@@ -441,7 +438,7 @@ TEST_F(AdaptiveThreadPoolControllerTest, StopRejectsNewRegistrations) {
 }
 
 TEST_F(AdaptiveThreadPoolControllerTest, ReplacingRegistrationDrainsOldTimer) {
-    config::enable_adaptive_flush_threads = true;
+    test::set_config(config::enable_adaptive_flush_threads, true);
     auto* sp = SyncPoint::get_instance();
     sp->enable_processing();
     Defer disable_sync_points {[&] { sp->disable_processing(); }};

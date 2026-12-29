@@ -24,7 +24,11 @@
 #include <string>
 #include <vector>
 
+#include "core/column/column_map.h"
+#include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/data_type_file.h"
+#include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_struct.h"
 #include "core/data_type/data_type_varbinary.h"
@@ -33,6 +37,7 @@
 #include "exprs/mock_vexpr.h"
 #include "exprs/table_function/vexplode.h"
 #include "exprs/table_function/vexplode_bitmap.h"
+#include "exprs/table_function/vexplode_map.h"
 #include "exprs/table_function/vexplode_numbers.h"
 #include "exprs/table_function/vexplode_v2.h"
 #include "exprs/table_function/vjson_each.h"
@@ -41,6 +46,7 @@
 #include "runtime/runtime_state.h"
 #include "testutil/any_type.h"
 #include "testutil/desc_tbl_builder.h"
+#include "testutil/poisoned_storage.h"
 #include "util/jsonb_parser_simd.h"
 #include "util/jsonb_utils.h"
 #include "util/jsonb_writer.h"
@@ -1562,6 +1568,208 @@ TEST_F(TableFunctionTest, vexplode_bitmap_cardinality_exceeds_int_max) {
     }
 
     fn.process_close();
+}
+
+TEST_F(TableFunctionTest, vexplode_outer_first_row_null) {
+    init_expr_context(1);
+    PoisonedStorage<VExplodeTableFunction> explode_outer_storage(0xAA);
+    auto& explode_outer = *explode_outer_storage;
+    EXPECT_EQ(explode_outer.test_array_offset(), 0u);
+    explode_outer.set_outer();
+    explode_outer.set_nullable();
+    explode_outer.set_expr_context(_ctx);
+
+    auto elem_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto arr_type = make_nullable(std::make_shared<DataTypeArray>(elem_type));
+
+    auto elem_col = elem_type->create_column();
+    elem_col->insert(Field::create_field<TYPE_INT>(10));
+    elem_col->insert(Field::create_field<TYPE_INT>(20));
+    elem_col->insert(Field::create_field<TYPE_INT>(30));
+    auto offsets_col = ColumnOffset64::create();
+    offsets_col->insert_value(0);
+    offsets_col->insert_value(2);
+    offsets_col->insert_value(3);
+    auto arr_nested = ColumnArray::create(std::move(elem_col), std::move(offsets_col));
+    auto arr_null_map = ColumnUInt8::create();
+    arr_null_map->insert_value(1);
+    arr_null_map->insert_value(0);
+    arr_null_map->insert_value(0);
+    auto input_col = ColumnNullable::create(std::move(arr_nested), std::move(arr_null_map));
+
+    auto block = Block::create_unique();
+    block->insert({std::move(input_col), arr_type, "arr"});
+
+    TQueryOptions q_opts;
+    TQueryGlobals q_globals;
+    RuntimeState rs(q_opts, q_globals);
+    ASSERT_TRUE(explode_outer.process_init(block.get(), &rs).ok());
+
+    explode_outer.process_row(0);
+    EXPECT_TRUE(explode_outer.current_empty());
+    EXPECT_EQ(explode_outer.test_array_offset(), 0u);
+
+    auto same_col = elem_type->create_column();
+    explode_outer.get_same_many_values(same_col, 2);
+    ASSERT_EQ(same_col->size(), 2u);
+    EXPECT_TRUE(same_col->is_null_at(0));
+    EXPECT_TRUE(same_col->is_null_at(1));
+
+    auto out_col = elem_type->create_column();
+    int step0 = explode_outer.get_value(out_col, 10);
+    EXPECT_EQ(step0, 1);
+    EXPECT_TRUE(explode_outer.eos());
+    ASSERT_EQ(out_col->size(), 1u);
+    EXPECT_TRUE(out_col->is_null_at(0));
+
+    explode_outer.process_row(1);
+    EXPECT_FALSE(explode_outer.current_empty());
+    int step1 = explode_outer.get_value(out_col, 10);
+    EXPECT_EQ(step1, 2);
+    EXPECT_TRUE(explode_outer.eos());
+    ASSERT_EQ(out_col->size(), 3u);
+    EXPECT_TRUE(out_col->is_null_at(0));
+    EXPECT_FALSE(out_col->is_null_at(1));
+    EXPECT_FALSE(out_col->is_null_at(2));
+    const auto& out_nullable = assert_cast<const ColumnNullable&>(*out_col);
+    const auto& out_data =
+            assert_cast<const ColumnInt32&>(out_nullable.get_nested_column()).get_data();
+    EXPECT_EQ(out_data[1], 10);
+    EXPECT_EQ(out_data[2], 20);
+
+    explode_outer.process_row(2);
+    EXPECT_FALSE(explode_outer.current_empty());
+    ASSERT_EQ(explode_outer.test_array_offset(), 2u);
+    int step2 = explode_outer.get_value(out_col, 10);
+    EXPECT_EQ(step2, 1);
+    EXPECT_TRUE(explode_outer.eos());
+    ASSERT_EQ(out_col->size(), 4u);
+    EXPECT_FALSE(out_col->is_null_at(3));
+    EXPECT_EQ(assert_cast<const ColumnInt32&>(out_nullable.get_nested_column()).get_data()[3], 30);
+
+    explode_outer.process_close();
+    EXPECT_EQ(explode_outer.test_array_offset(), 0u);
+}
+
+TEST_F(TableFunctionTest, vexplode_map_outer_first_row_null) {
+    init_expr_context(1);
+    PoisonedStorage<VExplodeMapTableFunction> explode_map_outer_storage(0xAA);
+    auto& explode_map_outer = *explode_map_outer_storage;
+    EXPECT_EQ(explode_map_outer.test_collection_offset(), 0u);
+    explode_map_outer.set_outer();
+    explode_map_outer.set_nullable();
+    explode_map_outer.set_expr_context(_ctx);
+
+    auto key_type = make_nullable(std::make_shared<DataTypeString>());
+    auto val_type = make_nullable(std::make_shared<DataTypeInt32>());
+    auto map_type = make_nullable(std::make_shared<DataTypeMap>(key_type, val_type));
+
+    auto key_col = key_type->create_column();
+    key_col->insert(Field::create_field<TYPE_STRING>("k1"));
+    key_col->insert(Field::create_field<TYPE_STRING>("k2"));
+    key_col->insert(Field::create_field<TYPE_STRING>("k3"));
+    auto val_col = val_type->create_column();
+    val_col->insert(Field::create_field<TYPE_INT>(10));
+    val_col->insert(Field::create_field<TYPE_INT>(20));
+    val_col->insert(Field::create_field<TYPE_INT>(30));
+    auto offsets_col = ColumnOffset64::create();
+    offsets_col->insert_value(0);
+    offsets_col->insert_value(2);
+    offsets_col->insert_value(3);
+    auto map_nested =
+            ColumnMap::create(std::move(key_col), std::move(val_col), std::move(offsets_col));
+    auto map_null_map = ColumnUInt8::create();
+    map_null_map->insert_value(1);
+    map_null_map->insert_value(0);
+    map_null_map->insert_value(0);
+    auto input_col = ColumnNullable::create(std::move(map_nested), std::move(map_null_map));
+
+    auto block = Block::create_unique();
+    block->insert({std::move(input_col), map_type, "m"});
+
+    TQueryOptions q_opts;
+    TQueryGlobals q_globals;
+    RuntimeState rs(q_opts, q_globals);
+    ASSERT_TRUE(explode_map_outer.process_init(block.get(), &rs).ok());
+
+    auto struct_type =
+            make_nullable(std::make_shared<DataTypeStruct>(DataTypes {key_type, val_type}));
+    auto same_col = struct_type->create_column();
+    auto out_col = struct_type->create_column();
+
+    explode_map_outer.process_row(0);
+    EXPECT_TRUE(explode_map_outer.current_empty());
+    EXPECT_EQ(explode_map_outer.test_collection_offset(), 0u);
+
+    explode_map_outer.get_same_many_values(same_col, 2);
+    ASSERT_EQ(same_col->size(), 2u);
+    EXPECT_TRUE(same_col->is_null_at(0));
+    EXPECT_TRUE(same_col->is_null_at(1));
+
+    int step0 = explode_map_outer.get_value(out_col, 10);
+    EXPECT_EQ(step0, 1);
+    EXPECT_TRUE(explode_map_outer.eos());
+    ASSERT_EQ(out_col->size(), 1u);
+    EXPECT_TRUE(out_col->is_null_at(0));
+
+    explode_map_outer.process_row(1);
+    EXPECT_FALSE(explode_map_outer.current_empty());
+
+    explode_map_outer.get_same_many_values(same_col, 2);
+    ASSERT_EQ(same_col->size(), 4u);
+    {
+        const auto& nullable_same = assert_cast<const ColumnNullable&>(*same_col);
+        const auto& struct_same =
+                assert_cast<const ColumnStruct&>(nullable_same.get_nested_column());
+        const auto& k_col = assert_cast<const ColumnNullable&>(struct_same.get_column(0));
+        const auto& v_col = assert_cast<const ColumnNullable&>(struct_same.get_column(1));
+        for (size_t i = 2; i < 4; ++i) {
+            EXPECT_FALSE(nullable_same.is_null_at(i));
+            EXPECT_EQ(k_col.get_nested_column().get_data_at(i).to_string(), "k1");
+            EXPECT_EQ(assert_cast<const ColumnInt32&>(v_col.get_nested_column()).get_data()[i], 10);
+        }
+    }
+
+    int step1 = explode_map_outer.get_value(out_col, 10);
+    EXPECT_EQ(step1, 2);
+    EXPECT_TRUE(explode_map_outer.eos());
+    ASSERT_EQ(out_col->size(), 3u);
+    EXPECT_TRUE(out_col->is_null_at(0));
+    {
+        const auto& nullable_out = assert_cast<const ColumnNullable&>(*out_col);
+        const auto& struct_out = assert_cast<const ColumnStruct&>(nullable_out.get_nested_column());
+        const auto& k_col = assert_cast<const ColumnNullable&>(struct_out.get_column(0));
+        const auto& v_col = assert_cast<const ColumnNullable&>(struct_out.get_column(1));
+        EXPECT_FALSE(nullable_out.is_null_at(1));
+        EXPECT_FALSE(nullable_out.is_null_at(2));
+        EXPECT_EQ(k_col.get_nested_column().get_data_at(1).to_string(), "k1");
+        EXPECT_EQ(k_col.get_nested_column().get_data_at(2).to_string(), "k2");
+        const auto& v_data = assert_cast<const ColumnInt32&>(v_col.get_nested_column()).get_data();
+        EXPECT_EQ(v_data[1], 10);
+        EXPECT_EQ(v_data[2], 20);
+    }
+
+    explode_map_outer.process_row(2);
+    EXPECT_FALSE(explode_map_outer.current_empty());
+    ASSERT_EQ(explode_map_outer.test_collection_offset(), 2u);
+
+    int step2 = explode_map_outer.get_value(out_col, 10);
+    EXPECT_EQ(step2, 1);
+    EXPECT_TRUE(explode_map_outer.eos());
+    ASSERT_EQ(out_col->size(), 4u);
+    {
+        const auto& nullable_out = assert_cast<const ColumnNullable&>(*out_col);
+        const auto& struct_out = assert_cast<const ColumnStruct&>(nullable_out.get_nested_column());
+        const auto& k_col = assert_cast<const ColumnNullable&>(struct_out.get_column(0));
+        const auto& v_col = assert_cast<const ColumnNullable&>(struct_out.get_column(1));
+        EXPECT_FALSE(nullable_out.is_null_at(3));
+        EXPECT_EQ(k_col.get_nested_column().get_data_at(3).to_string(), "k3");
+        const auto& v_data = assert_cast<const ColumnInt32&>(v_col.get_nested_column()).get_data();
+        EXPECT_EQ(v_data[3], 30);
+    }
+
+    explode_map_outer.process_close();
+    EXPECT_EQ(explode_map_outer.test_collection_offset(), 0u);
 }
 
 } // namespace doris

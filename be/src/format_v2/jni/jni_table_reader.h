@@ -22,16 +22,17 @@
 #include <vector>
 
 #include "common/status.h"
+#include "core/block/block.h"
 #include "core/data_type/data_type.h"
 #include "format/jni/jni_data_bridge.h"
-#include "format_v2/table_reader.h"
+#include "format_v2/table_reader_runtime.h"
 #include "runtime/runtime_profile.h"
 #include "util/jni-util.h"
 #include "util/jni_plugin_registry.h"
 
 namespace doris::format {
 
-class JniTableReader : public TableReader {
+class JniTableReader : public TableReaderRuntime {
 public:
     struct JniColumn {
         std::string java_name;

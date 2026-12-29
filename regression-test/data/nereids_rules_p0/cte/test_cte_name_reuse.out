@@ -8,3 +8,13 @@
 -- !reuse_name_with_self_outer_cte --
 1	1
 
+-- !case_colliding_producers --
+2
+
+-- !case_colliding_chain --
+3
+
+-- !case_colliding_shared_producer --
+2
+2
+

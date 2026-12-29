@@ -24,22 +24,34 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 public class AdminCompactTabletParserTest {
     private final NereidsParser parser = new NereidsParser();
 
     @Test
     public void testParseTabletCompaction() {
-        LogicalPlan plan = parser.parseSingle(
-                "ADMIN COMPACT TABLET 12345 WHERE TYPE = 'CUMULATIVE'");
+        LogicalPlan plan = parser.parseSingle("ADMIN COMPACT TABLET 12345 PROPERTIES (\"type\" = \"full\")");
         Assertions.assertInstanceOf(AdminCompactTabletCommand.class, plan);
         Assertions.assertEquals(StmtType.ADMIN, plan.stmtType());
         Assertions.assertEquals(12345L, ((AdminCompactTabletCommand) plan).getTabletId());
     }
 
-    @Test
-    public void testRejectTabletCompactionWithoutType() {
+    @ParameterizedTest
+    @ValueSource(strings = {
+            "",
+            "WHERE TYPE = 'full'",
+            "PROPERTIES ()",
+            "PROPERTIES ('mode' = 'full')",
+            "PROPERTIES ('type' = 'base', 'type' = 'full')",
+            "PROPERTIES ('type' = 'full', 'mode' = 'base')",
+            "PROPERTIES ('type' = 'base') WHERE TYPE = 'full'"
+    })
+    public void testRejectInvalidCompactionClauses(String clause) {
         Assertions.assertThrows(ParseException.class,
-                () -> parser.parseSingle("ADMIN COMPACT TABLET 12345"));
+                () -> parser.parseSingle("ADMIN COMPACT TABLE t PARTITION (p) " + clause));
+        Assertions.assertThrows(ParseException.class,
+                () -> parser.parseSingle("ADMIN COMPACT TABLET 12345 " + clause));
     }
 }

@@ -17,6 +17,7 @@
 
 package org.apache.doris.paimon;
 
+import org.apache.arrow.c.ArrowSchema;
 import org.apache.arrow.memory.RootAllocator;
 import org.apache.arrow.vector.TimeStampVector;
 import org.apache.arrow.vector.VarBinaryVector;
@@ -54,6 +55,8 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.CloseableIterator;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.condition.EnabledOnOs;
+import org.junit.jupiter.api.condition.OS;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayInputStream;
@@ -65,6 +68,12 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 
 public class PaimonArrowBatchAdapterTest {
+
+    @Test
+    @EnabledOnOs(value = OS.MAC, architectures = "x86_64")
+    public void testIntelMacCDataLibrary() {
+        Assertions.assertNotNull(ArrowSchema.class.getResource("/arrow_cdata_jni/x86_64/libarrow_cdata_jni.dylib"));
+    }
 
     @Test
     public void testAllRegularPaimonTypesUseOfficialColumnarAdapter() throws Exception {

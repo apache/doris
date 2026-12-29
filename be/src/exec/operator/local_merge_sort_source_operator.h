@@ -22,6 +22,7 @@
 #include "common/status.h"
 #include "exec/operator/operator.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exprs/vexpr_fwd.h"
 
 namespace doris {

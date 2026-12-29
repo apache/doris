@@ -259,11 +259,12 @@ suite("test_ivm_refresh_method_metrics", "nonConcurrent") {
                   'doris_fe_ivm_refresh_failures_total{reason="min_max_boundary_hit"}': 1.0d], strictCounted)
     waitForSummary(1, 1, 0, true)
 
-    // 4. Allowed to fall back, the same refresh rebuilds the MV: a fallback, for the reason the delta gave up.
+    // 4. Allowed to fall back, the same refresh rebuilds only the affected PCT partition: a fallback,
+    //    for the reason the delta gave up.
     def (fallbackTask, fallbackCounted, fallbackSeconds) =
             refresh("REFRESH MATERIALIZED VIEW ${mvName} INCREMENTAL FALLBACK")
     qt_fallback_task taskQuery(fallbackTask)
-    assertEquals([(tasks("success", "complete")): 1.0d,
+    assertEquals([(tasks("success", "partition_rebuild")): 1.0d,
                   'doris_fe_ivm_fallbacks_total{reason="min_max_boundary_hit"}': 1.0d], fallbackCounted)
     waitForSummary(0, 1, 1, true)
     order_qt_mv_after_fallback """SELECT dt, min_v, max_v, cnt FROM ${mvName}"""

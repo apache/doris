@@ -31,6 +31,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
+import org.apache.doris.nereids.types.coercion.ComplexDataType;
 import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.annotations.VisibleForTesting;
@@ -92,13 +93,30 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
         if (olapTable.hasVariantColumns() || olapTable.hasRowTtl()) {
             return false;
         }
-        return olapTable.getEnableLightSchemaChange() && olapTable.getEnableUniqueKeyMergeOnWrite()
-                        && olapTable.storeRowColumn();
+        if (!olapTable.getEnableLightSchemaChange() || !olapTable.getEnableUniqueKeyMergeOnWrite()
+                || !olapTable.storeRowColumn()) {
+            return false;
+        }
+        // The point query executor only fills visible key columns from the predicates, so a table
+        // with hidden key columns (unique-key IVM MVs carry __DORIS_IVM_ROW_ID_COL__) cannot build
+        // a complete BE key.
+        return olapTable.getBaseSchema(true).stream().noneMatch(column -> column.isKey() && !column.isVisible());
     }
 
-    // Queries reading hidden columns do not use the short circuit.
-    private boolean readsHiddenColumn(Set<Slot> slots) {
-        return slots.stream().anyMatch(slot -> !((SlotReference) slot).isVisible());
+    private boolean supportsProjection(Set<Slot> slots) {
+        // Row-store blobs can predate a nested schema change. Check input columns, since even
+        // a scalar result can decode an old layout. Binary aggregate states have no nested fields.
+        for (Slot slot : slots) {
+            if (!(slot instanceof SlotReference)) {
+                return false;
+            }
+            SlotReference ref = (SlotReference) slot;
+            if (!ref.isVisible() || ref.hasSubColPath() || ref.getDataType() instanceof ComplexDataType
+                    || ref.getOriginalColumn().map(c -> c.getType().isComplexType()).orElse(false)) {
+                return false;
+            }
+        }
+        return true;
     }
 
     // set short circuit flag and return the original plan
@@ -126,7 +144,7 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         logicalResultSink(logicalProject(logicalFilter(logicalOlapScan()
                             .when(this::scanMatchShortCircuitCondition)
                     ).when(this::filterMatchShortCircuitCondition))
-                        .when(project -> !readsHiddenColumn(project.getInputSlots())))
+                        .when(project -> supportsProjection(project.getInputSlots())))
                         .thenApply(ctx -> {
                             return shortCircuit(ctx.root, ctx.root.child().child().child().getTable(),
 
@@ -136,7 +154,7 @@ public class LogicalResultSinkToShortCircuitPointQuery implements RewriteRuleFac
                         logicalResultSink(logicalFilter(logicalOlapScan()
                                 .when(this::scanMatchShortCircuitCondition)
                         ).when(this::filterMatchShortCircuitCondition))
-                                .when(sink -> !readsHiddenColumn(sink.getInputSlots()))
+                                .when(sink -> supportsProjection(sink.getInputSlots()))
                                 .thenApply(ctx -> {
                                     return shortCircuit(ctx.root, ctx.root.child().child().getTable(),
                                             ctx.root.child().getConjuncts(), ctx.statementContext);

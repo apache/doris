@@ -124,7 +124,7 @@ enum TFileFormatType {
     FORMAT_JSON = 9,
     FORMAT_PROTO = 10,
     FORMAT_JNI = 11,
-    FORMAT_AVRO = 12, // Deprecated: reading this format is no longer supported.
+    FORMAT_AVRO = 12,
     FORMAT_CSV_LZ4BLOCK = 13,
     FORMAT_CSV_SNAPPYBLOCK = 14,
     FORMAT_WAL = 15,
@@ -135,7 +135,11 @@ enum TFileFormatType {
     FORMAT_ES_HTTP = 20,
     FORMAT_MONGODB = 21,
     // Older readers must reject this format instead of ignoring optional file or delete keys.
-    FORMAT_PARQUET_PME = 22
+    FORMAT_PARQUET_PME = 22,
+    // Plaintext ORC data with independently encrypted delete resources.
+    FORMAT_ORC_ENCRYPTED_DELETES = 23,
+    // AGS1 Avro data, or plaintext Avro data with independently encrypted delete resources.
+    FORMAT_AVRO_ENCRYPTED = 24
 }
 
 // In previous versions, the data compression format and file format were stored together, as TFileFormatType,
@@ -330,12 +334,17 @@ struct TFileAttributes {
 // redact_file_encryption.py runs after code generation to hide these fields in diagnostics.
 // Only binary/compact RPC preserves this payload; diagnostic JSON is deliberately lossy.
 struct TFileEncryptionInfo {
-    // Version 1: Parquet AES_GCM_V1, with an unwrapped file key and the exact SDK AAD prefix.
+    // Version 1: Parquet AES_GCM_V1. Version 2: GCM/CTR and signed plaintext footers, independent
+    // column keys, or AGS1 for Puffin deletion vectors. The physical descriptor selects the reader.
     1: optional i32 version;
     // Unwrapped file data-encryption key for the BE reader; never a KMS master key.
     2: optional binary key;
-    // Presence is required by version 1, including when the prefix is empty.
+    // Presence is required, including when the prefix is empty.
     3: optional binary aad_prefix;
+    // Version 2 only: independent Parquet column keys. Index = (row-group ordinal << 16) | leaf ordinal;
+    // each ordinal is 0..32767. AGS1 deletion-vector descriptors never carry column keys.
+    // Kept inside this redacted carrier so diagnostics and JSON cannot expose map values.
+    4: optional map<i32, binary> column_keys;
 }
 
 struct TIcebergDeleteFileDesc {
@@ -399,6 +408,8 @@ enum TPaimonReaderType {
     // Deprecated wire value kept during rolling upgrades. New plans never emit it.
     PAIMON_CPP = 2,
     PAIMON_RUST = 3,
+    // Audit scans must retain winning retract rows and emit rowkind.
+    PAIMON_RUST_AUDIT = 4,
 }
 
 // Reserved for Paimon primary-key vector search. Keep wire values aligned with branch-4.2.
@@ -445,8 +456,8 @@ struct TPaimonFileDesc {
     // Reader implementation for logical paimon split. Native file split uses range format type.
     17: optional TPaimonReaderType reader_type;
     // Reserved for the Paimon Rust reader. Keep these ids aligned with branch-4.1.
-    18: optional string paimon_table_schema_json
-    19: optional string paimon_branch
+    18: optional string paimon_table_schema_json // deprecated; use scan-level paimon_table_desc
+    19: optional string paimon_branch // deprecated; use scan-level paimon_table_desc
     // Original Paimon RawFile.path() before Doris storage path normalization. Native readers use this
     // to materialize the public file-location metadata column. This master-only field is appended after
     // the branch-4.1 fields instead of reusing field 18.
@@ -460,6 +471,10 @@ struct TPaimonFileDesc {
     23: optional i64 anchor_row_count
     // Reserved for the per-split Paimon primary-key vector search payload in #69493.
     24: optional TPaimonVectorPayload vector_payload;
+    // Physical BLOB descriptors in primary-key Parquet files, aligned with branch-4.1.
+    25: optional list<i32> blob_descriptor_field_ids;
+    // Query-scoped BLOB resource selected by FE for this split's cache policy.
+    26: optional i32 blob_read_source_id;
 }
 
 struct TTrinoConnectorFileDesc {
@@ -633,6 +648,12 @@ struct TSearchFilter {
 
 // Optional vector search tuning. Logical query fields stay in TVectorSearchParams so providers
 // can reuse the same request and interpret the supported tuning fields independently.
+enum TVectorApproxMode {
+    FAST = 0,
+    NORMAL = 1,
+    ACCURATE = 2
+}
+
 struct TVectorSearchOptions {
     1: optional i32 nprobes
     2: optional i32 refine_factor
@@ -640,9 +661,7 @@ struct TVectorSearchOptions {
     4: optional bool use_index
     // Lance: -1 uses available CPU parallelism, 0 selects automatically, positive values cap it.
     5: optional i32 query_parallelism
-    // Reserved for branch-4.2 (#69852) until approx_mode is introduced on master:
-    // 6: optional TVectorApproxMode approx_mode
-    //    with enum TVectorApproxMode { FAST = 0, NORMAL = 1, ACCURATE = 2 }
+    6: optional TVectorApproxMode approx_mode
 }
 
 // The active union field identifies the logical search kind. A future hybrid field can contain both
@@ -655,10 +674,12 @@ union TExternalSearchQuery {
 // A catalog/S3 range reads fragments from a fixed snapshot. A local TVF range uses version zero
 // without fragment_ids to open the latest snapshot and scan the whole dataset on its selected BE.
 struct TLanceFileDesc {
+    // Deprecated: use TLanceScanParams.dataset_uri. Kept for legacy readers and old-FE plans.
     // URI of the Lance dataset (s3://..., file:///..., etc.)
     1: optional string dataset_uri
     // Specific fragment IDs to read (for split-level parallelism)
     2: optional list<i64> fragment_ids
+    // Deprecated: use TLanceScanParams.version. Kept for legacy readers and old-FE plans.
     // Dataset version for time travel
     3: optional i64 version
     // Per-split row limit pushed down from the query LIMIT. Each scanner returns at
@@ -871,6 +892,41 @@ struct TLanceScanParams {
     // with a static option set, so credentials that expire mid-scan are not re-vended. Renewal
     // needs a refresh channel of its own, which this field is not.
     3: optional map<string, string> lance_storage_options
+    // Common dataset identity and fixed snapshot used by query-scoped BLOB resources.
+    4: optional string dataset_uri
+    5: optional i64 version
+}
+
+// Query-local BLOB read configuration, sent to every participating BE.
+struct TLanceBlobResource {
+    1: optional string dataset_uri
+    2: optional i64 version
+    3: optional string column_name
+    4: optional map<string, string> storage_options
+}
+
+// Native and JNI Paimon descriptors read raw payload ranges through FileFactory.
+struct TPaimonBlobResource {
+    1: optional Types.TFileType file_type
+    2: optional map<string, string> properties
+    3: optional THdfsParams hdfs_params
+    4: optional list<Types.TNetworkAddress> broker_addresses
+    6: optional bool file_cache_admission = true
+}
+
+enum TBlobReadProvider {
+    LANCE = 1,
+    PAIMON = 2
+}
+
+// A connector declares resources in its scan params; FE assigns query-wide IDs before serialization.
+// Exactly one provider must be set. The public FILE fields carry Paimon ranges, while Lance uses
+// the existing internal row-ID column. Access configuration never travels in FILE values.
+struct TBlobReadResource {
+    1: optional i32 source_id
+    2: optional TBlobReadProvider provider
+    3: optional TLanceBlobResource lance_resource
+    4: optional TPaimonBlobResource paimon_resource
 }
 
 struct TFileScanRangeParams {
@@ -971,6 +1027,10 @@ struct TFileScanRangeParams {
     // Reserved for the scan-level Paimon vector search request in #69493.
     // The per-split physical payload stays in TPaimonFileDesc.vector_payload.
     42: optional TExternalSearchRequest external_search_request
+    // FE-pinned Paimon table, shared by all Rust splits in this scan node.
+    43: optional Descriptors.TPaimonTableDesc paimon_table_desc
+    // Provider-owned keys (e.g. a column name); values receive query-wide source IDs from FE.
+    44: optional map<string, TBlobReadResource> blob_read_resources
 }
 
 struct TFileRangeDesc {
@@ -1088,6 +1148,7 @@ struct TFrontendsMetadataParams {
 struct TMaterializedViewsMetadataParams {
   1: optional string database
   2: optional Types.TUserIdentity current_user_ident
+  3: optional set<string> current_roles
 }
 
 struct TPartitionsMetadataParams {
@@ -1096,20 +1157,33 @@ struct TPartitionsMetadataParams {
   3: optional string table
 }
 
+// Portable data and schema versions for a partition_values() metadata fetch.
+// The fingerprint distinguishes tables which reuse both IDs after replacement.
+struct TPartitionValuesSnapshot {
+  1: optional i64 snapshot_id
+  2: optional i64 schema_id
+  3: optional string fingerprint
+}
+
 struct TPartitionValuesMetadataParams {
   1: optional string catalog
   2: optional string database
   3: optional string table
+  // In BE scan slot order, aligned with columns_name in the metadata request.
+  4: optional list<Types.TTypeDesc> projected_types
+  5: optional TPartitionValuesSnapshot snapshot
 }
 
 struct TJobsMetadataParams {
   1: optional string type
   2: optional Types.TUserIdentity current_user_ident
+  3: optional set<string> current_roles
 }
 
 struct TTasksMetadataParams {
   1: optional string type
   2: optional Types.TUserIdentity current_user_ident
+  3: optional set<string> current_roles
 }
 
 struct TQueriesMetadataParams {
@@ -1184,6 +1258,17 @@ struct TLanceIndexMetadataParams {
   3: optional string table
 }
 
+// One call of a metadata table function a connector plugin declares, over the table it names. The BE relays it to
+// the master FE, which reads the rows through the connector of the table's catalog.
+struct TConnectorTableFunctionParams {
+  1: optional string function_name
+  2: optional string catalog
+  3: optional string database
+  4: optional string table
+  // The arguments besides 'table', by lower-case name.
+  5: optional map<string, string> properties
+}
+
 // A tablet to inspect and the partition visible version to read.
 struct TIndexDiskUsageTablet {
   1: optional i64 tablet_id
@@ -1229,6 +1314,7 @@ struct TMetaScanRange {
   17: optional TParquetMetadataParams parquet_params;
   18: optional TLanceIndexMetadataParams lance_index_params;
   19: optional TIndexDiskUsageMetadataParams index_disk_usage_params;
+  20: optional TConnectorTableFunctionParams connector_table_function_params;
 }
 
 // Specification of an individual data range which is held in its entirety
@@ -1390,9 +1476,10 @@ struct TSchemaScanNode {
   14: optional string catalog
   15: optional list<Types.TNetworkAddress> fe_addr_list
   16: optional string frontend_conjuncts
+  17: optional set<string> current_roles
   // Captured from the session at plan time, because the FE cannot see the session of the
   // query when the BE calls back into it for schema metadata.
-  17: optional bool mysql_compatible_index_metadata = false
+  18: optional bool mysql_compatible_index_metadata = false
 }
 
 struct TMetaScanNode {
@@ -1476,6 +1563,7 @@ struct TOlapScanNode {
   // equals the sole HASH distribution key, and all scan ranges carry bucket metadata.
   // BE may prune only final inclusive point ranges; absent means disabled.
   29: optional bool enable_scan_key_bucket_prune
+  30: optional Descriptors.TChangelogReadColumnMappings changelog_column_mappings
 }
 
 struct TEqJoinCondition {
@@ -1927,6 +2015,14 @@ struct TTableFunctionNode {
     1: optional list<Exprs.TExpr> fnCallExprList
     2: optional list<Types.TSlotId> outputSlotIds
     3: optional list<Exprs.TExpr> expand_conjuncts
+    // TPlanNode.row_tuples describes the expanded row before projection. All
+    // generator results follow the child columns, even when outputSlotIds is empty.
+    //   Unset   Keep the full child layout. Use outputSlotIds to decide which
+    //           child values to copy and fill unused columns with defaults.
+    //   []      Output only generator results.
+    //   [a, b]  Copy child slot IDs a and b to output positions 0 and 1.
+    //           The destination slots have their own IDs in row_tuples.
+    4: optional list<Types.TSlotId> child_slot_ids
 }
 
 // This contains all of the information computed by the plan as part of the resource
@@ -2007,6 +2103,9 @@ struct TTopnFilterDesc {
   3: required bool null_first 
   // scan node id -> expr on scan node
   4: required map<Types.TPlanNodeId, Exprs.TExpr> target_node_id_to_target_expr
+  // Targets whose complete path from a single-key heap TopN permits dropping boundary ties.
+  // Absent (old FE) or empty means inclusive bounds for every target.
+  5: optional list<Types.TPlanNodeId> strict_target_node_ids
 }
 
 // Specification of a runtime filter.

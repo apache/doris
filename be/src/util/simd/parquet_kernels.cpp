@@ -235,6 +235,37 @@ constexpr auto make_expand_permute_lut() {
 constexpr auto EXPAND_PERMUTE_32 = make_expand_permute_lut<8>();
 constexpr auto EXPAND_PERMUTE_64 = make_expand_permute_lut<4>();
 
+// Each expand-load reads only valid values before the wider in-place store.
+__attribute__((target("avx512f"))) void expand_nullable_avx512(uint8_t* values, size_t compact,
+                                                               const uint8_t* nulls, size_t count,
+                                                               size_t width) {
+    const size_t lanes = 64 / width;
+    while (count >= lanes) {
+        count -= lanes;
+        const auto bytes =
+                width == 4 ? _mm_loadu_si128(reinterpret_cast<const __m128i*>(nulls + count))
+                           : _mm_loadl_epi64(reinterpret_cast<const __m128i*>(nulls + count));
+        const unsigned mask = _mm_movemask_epi8(_mm_cmpeq_epi8(bytes, _mm_setzero_si128())) &
+                              (width == 4 ? 0xffffU : 0xffU);
+        compact -= std::popcount(mask);
+        const auto expanded = width == 4
+                                      ? _mm512_maskz_expandloadu_epi32(static_cast<__mmask16>(mask),
+                                                                       values + compact * width)
+                                      : _mm512_maskz_expandloadu_epi64(static_cast<__mmask8>(mask),
+                                                                       values + compact * width);
+        _mm512_storeu_si512(values + count * width, expanded);
+    }
+    while (count > 0) {
+        --count;
+        if (nulls[count]) {
+            memset(values + count * width, 0, width);
+        } else {
+            --compact;
+            memmove(values + count * width, values + compact * width, width);
+        }
+    }
+}
+
 __attribute__((target("avx2"))) void expand_nullable_avx2(uint8_t* bytes, size_t compact_count,
                                                           const uint8_t* nulls, size_t output_count,
                                                           size_t value_width) {
@@ -582,6 +613,11 @@ void dictionary_gather(const uint8_t* dictionary, const uint32_t* indices, size_
 void expand_nullable_values(uint8_t* values, size_t compact_count, const uint8_t* nulls,
                             size_t output_count, size_t value_width) {
 #ifdef DORIS_PARQUET_X86_SIMD
+    if (__builtin_cpu_supports("avx512f") && output_count >= 64 &&
+        (value_width == 4 || value_width == 8)) {
+        expand_nullable_avx512(values, compact_count, nulls, output_count, value_width);
+        return;
+    }
     if (has_avx2() &&
         ((value_width == 4 && output_count >= 8) || (value_width == 8 && output_count >= 4))) {
         // Backward expansion is required because the compact input and expanded output alias.

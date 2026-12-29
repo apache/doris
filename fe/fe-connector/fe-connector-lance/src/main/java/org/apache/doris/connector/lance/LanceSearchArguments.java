@@ -18,6 +18,7 @@
 package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
 import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
 import org.apache.doris.thrift.TExternalSearchQuery;
@@ -29,6 +30,7 @@ import org.apache.doris.thrift.TFullTextSearchParams;
 import org.apache.doris.thrift.TSearchFilter;
 import org.apache.doris.thrift.TSearchFilterFormat;
 import org.apache.doris.thrift.TSearchVector;
+import org.apache.doris.thrift.TVectorApproxMode;
 import org.apache.doris.thrift.TVectorMetric;
 import org.apache.doris.thrift.TVectorSearchOptions;
 import org.apache.doris.thrift.TVectorSearchParams;
@@ -43,6 +45,7 @@ import java.util.Collections;
 import java.util.HashSet;
 import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 
 /**
@@ -83,14 +86,19 @@ final class LanceSearchArguments {
     static final String OPERATOR = "operator";
     static final String MAX_FUZZY_DISTANCE = "max_fuzzy_distance";
     static final String SLOP = "slop";
+    static final String APPROX_MODE = "approx_mode";
+    private static final String VERSION = "version";
+    private static final String TIMESTAMP = "timestamp";
+    private static final String TAG = "tag";
+    private static final String BRANCH = "branch";
 
     /** lance-c takes {@code top_k + offset} as a uint32. */
     private static final long UINT32_MAX = 0xFFFF_FFFFL;
     private static final Set<String> VECTOR_ARGUMENTS = setOf(COLUMN, QUERY_VECTOR, TOP_K, OFFSET, METRIC, FILTER,
             PREFILTER, NPROBES, REFINE_FACTOR, EF, USE_INDEX, QUERY_PARALLELISM, DISTANCE_LOWER_BOUND,
-            DISTANCE_UPPER_BOUND);
+            DISTANCE_UPPER_BOUND, APPROX_MODE, VERSION, TIMESTAMP, TAG, BRANCH);
     private static final Set<String> FULL_TEXT_ARGUMENTS = setOf(COLUMN, QUERY, TOP_K, OFFSET, FILTER, PREFILTER,
-            COVERAGE_MODE, QUERY_TYPE, OPERATOR, MAX_FUZZY_DISTANCE, SLOP);
+            COVERAGE_MODE, QUERY_TYPE, OPERATOR, MAX_FUZZY_DISTANCE, SLOP, VERSION, TIMESTAMP, TAG, BRANCH);
     /** The vector_search arguments a prepared statement may leave to parameters; none changes the columns. */
     private static final Set<String> VECTOR_DEFERRABLE_ARGUMENTS = setOf(QUERY_VECTOR, TOP_K, OFFSET, FILTER,
             DISTANCE_LOWER_BOUND, DISTANCE_UPPER_BOUND);
@@ -105,9 +113,11 @@ final class LanceSearchArguments {
     private final boolean searchesIndex;
     private final long topK;
     private final long offset;
+    private final ConnectorTimeTravelSpec timeTravel;
 
     private LanceSearchArguments(ConnectorSearchFunction function, TExternalSearchRequest request, String column,
-            String queryVector, int refineFactor, boolean searchesIndex, long topK, long offset) {
+            String queryVector, int refineFactor, boolean searchesIndex, long topK, long offset,
+            Map<String, String> arguments) {
         this.function = function;
         this.request = request;
         this.column = column;
@@ -116,6 +126,7 @@ final class LanceSearchArguments {
         this.searchesIndex = searchesIndex;
         this.topK = topK;
         this.offset = offset;
+        this.timeTravel = searchTimeTravel(arguments);
     }
 
     /**
@@ -180,6 +191,53 @@ final class LanceSearchArguments {
         return offset;
     }
 
+    Optional<ConnectorTimeTravelSpec> getTimeTravel() {
+        return Optional.ofNullable(timeTravel);
+    }
+
+    private static ConnectorTimeTravelSpec searchTimeTravel(Map<String, String> arguments) {
+        for (String key : Arrays.asList(VERSION, TIMESTAMP, TAG, BRANCH)) {
+            if (arguments.containsKey(key) && arguments.get(key).trim().isEmpty()) {
+                throw new DorisConnectorException("Lance search property '" + key + "' must not be empty");
+            }
+        }
+        boolean version = arguments.containsKey(VERSION);
+        boolean timestamp = arguments.containsKey(TIMESTAMP);
+        boolean tag = arguments.containsKey(TAG);
+        boolean branch = arguments.containsKey(BRANCH);
+        if (version && timestamp) {
+            throw new DorisConnectorException("'version' and 'timestamp' are mutually exclusive");
+        }
+        if (tag && (version || timestamp || branch)) {
+            String other = branch ? BRANCH : version ? VERSION : TIMESTAMP;
+            throw new DorisConnectorException("'tag' and '" + other + "' are mutually exclusive");
+        }
+        if (tag) {
+            return ConnectorTimeTravelSpec.tag(arguments.get(TAG).trim());
+        }
+        ConnectorTimeTravelSpec spec = null;
+        if (version) {
+            String value = arguments.get(VERSION).trim();
+            try {
+                LanceSnapshotResolver.parseVersion(value);
+            } catch (DorisConnectorException e) {
+                throw new DorisConnectorException("'version' must be a positive integer, but was '" + value + "'");
+            }
+            spec = ConnectorTimeTravelSpec.snapshotId(value);
+        } else if (timestamp) {
+            String value = arguments.get(TIMESTAMP).trim();
+            if (!LanceSnapshotResolver.parseTimestamp(value, java.time.ZoneOffset.UTC).isPresent()) {
+                throw new DorisConnectorException("'timestamp' must be " + LanceSnapshotResolver.TIMESTAMP_FORMATS);
+            }
+            spec = ConnectorTimeTravelSpec.timestamp(value, false);
+        }
+        if (branch) {
+            String value = arguments.get(BRANCH).trim();
+            return spec == null ? ConnectorTimeTravelSpec.branch(value) : spec.withinBranch(value);
+        }
+        return spec;
+    }
+
     /** A search whose column is resolved in the schema of the version it reads. */
     static final class Bound {
         private final TExternalSearchRequest request;
@@ -232,7 +290,7 @@ final class LanceSearchArguments {
         setSearchFilter(searchRequest, arguments);
         int refineFactor = options != null && options.isSetRefineFactor() ? options.getRefineFactor() : 1;
         return new LanceSearchArguments(request.getFunction(), searchRequest, column, queryVector, refineFactor,
-                useIndex, topK, offset);
+                useIndex, topK, offset, arguments);
     }
 
     private static LanceSearchArguments parseFullTextSearch(ConnectorSearchRequest request) {
@@ -282,7 +340,8 @@ final class LanceSearchArguments {
                 .setSchemaVersion(1)
                 .setSearchQuery(TExternalSearchQuery.full_text_search(fullTextParams));
         setSearchFilter(searchRequest, arguments);
-        return new LanceSearchArguments(request.getFunction(), searchRequest, column, null, 1, true, topK, offset);
+        return new LanceSearchArguments(request.getFunction(), searchRequest, column, null, 1, true, topK,
+                offset, arguments);
     }
 
     private static void checkArgumentNames(ConnectorSearchRequest request, Set<String> allowed) {
@@ -365,7 +424,15 @@ final class LanceSearchArguments {
     /** The vector search options the user set; null when none is set, so the request carries none. */
     static TVectorSearchOptions buildVectorSearchOptions(Map<String, String> arguments, boolean useIndex) {
         TVectorSearchOptions options = new TVectorSearchOptions();
-        boolean configured = false;
+        if (arguments.containsKey(APPROX_MODE)) {
+            try {
+                options.setApproxMode(TVectorApproxMode.valueOf(arguments.get(APPROX_MODE).trim()
+                        .toUpperCase(Locale.ROOT)));
+            } catch (IllegalArgumentException e) {
+                throw new DorisConnectorException("'approx_mode' must be fast, normal, or accurate");
+            }
+        }
+        boolean configured = arguments.containsKey(APPROX_MODE);
         if (arguments.containsKey(QUERY_PARALLELISM)) {
             options.setQueryParallelism((int) parseLong(arguments.get(QUERY_PARALLELISM), QUERY_PARALLELISM, -1,
                     Integer.MAX_VALUE));

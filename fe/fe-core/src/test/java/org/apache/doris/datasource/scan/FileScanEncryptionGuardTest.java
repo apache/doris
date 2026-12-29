@@ -40,6 +40,8 @@ import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 
 import java.util.List;
 import java.util.Map;
@@ -86,11 +88,12 @@ class FileScanEncryptionGuardTest {
         assertUnavailable(() -> FileScanEncryptionGuard.checkFragments(scan, () -> false));
     }
 
-    @Test
-    void markerOnlyFilePlanStillRequiresCapabilityWithoutInitialRanges() {
+    @ParameterizedTest
+    @EnumSource(value = TFileFormatType.class, names = {"FORMAT_PARQUET_PME", "FORMAT_AVRO_ENCRYPTED"})
+    void markerOnlyFilePlanStillRequiresCapabilityWithoutInitialRanges(TFileFormatType protectedFormat) {
         TPipelineFragmentParams scan = new TPipelineFragmentParams()
                 .setFragment(plan(1, TPlanNodeType.FILE_SCAN_NODE)).setFileScanParams(Map.of(1,
-                        new TFileScanRangeParams().setFormatType(TFileFormatType.FORMAT_PARQUET_PME)));
+                        new TFileScanRangeParams().setFormatType(protectedFormat)));
         TPipelineFragmentParamsList request = new TPipelineFragmentParamsList().setParamsList(List.of(scan));
         Assertions.assertTrue(FileScanEncryptionGuard.checkFragments(request, () -> true));
         assertUnavailable(() -> FileScanEncryptionGuard.checkFragments(request, () -> false));
@@ -177,15 +180,16 @@ class FileScanEncryptionGuardTest {
         }
     }
 
-    @Test
-    void markedNativeKeysRequireAVerifiedTarget() {
+    @ParameterizedTest
+    @EnumSource(value = TFileFormatType.class, names = {"FORMAT_PARQUET_PME", "FORMAT_AVRO_ENCRYPTED"})
+    void markedNativeKeysRequireAVerifiedTarget(TFileFormatType protectedFormat) {
         for (int content : List.of(0, 1, 2)) {
             TIcebergFileDesc iceberg = content == 0 ? new TIcebergFileDesc().setEncryptionInfo(info())
                     : new TIcebergFileDesc().setDeleteFiles(List.of(new TIcebergDeleteFileDesc()
                             .setContent(content).setEncryptionInfo(info())));
             TScanRangeLocations location = location(iceberg);
             TFileRangeDesc file = location.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0);
-            file.setFormatType(TFileFormatType.FORMAT_PARQUET_PME);
+            file.setFormatType(protectedFormat);
             Assertions.assertTrue(FileScanEncryptionGuard.checkBatch(List.of(location), () -> true));
             assertUnavailable(() -> FileScanEncryptionGuard.checkBatch(List.of(location), () -> false));
             file.setFormatType(TFileFormatType.FORMAT_PARQUET);
@@ -193,11 +197,12 @@ class FileScanEncryptionGuardTest {
         }
     }
 
-    @Test
-    void markerOnlyFragmentsRecheckCapabilityBeforeEverySerialization() {
+    @ParameterizedTest
+    @EnumSource(value = TFileFormatType.class, names = {"FORMAT_PARQUET_PME", "FORMAT_AVRO_ENCRYPTED"})
+    void markerOnlyFragmentsRecheckCapabilityBeforeEverySerialization(TFileFormatType protectedFormat) {
         TPipelineFragmentParams fragment = new TPipelineFragmentParams().setFragment(plan(1, TPlanNodeType.FILE_SCAN_NODE))
                 .setFileScanParams(Map.of(1,
-                        new TFileScanRangeParams().setFormatType(TFileFormatType.FORMAT_PARQUET_PME)));
+                        new TFileScanRangeParams().setFormatType(protectedFormat)));
         TPipelineFragmentParamsList fragments = new TPipelineFragmentParamsList().setParamsList(List.of(fragment));
         AtomicBoolean supported = new AtomicBoolean(true);
         Assertions.assertTrue(FileScanEncryptionGuard.checkFragments(fragments, supported::get));
@@ -209,6 +214,29 @@ class FileScanEncryptionGuardTest {
     void plaintextBatchDoesNotRequireEncryptionCapability() {
         Assertions.assertFalse(FileScanEncryptionGuard.checkBatch(
                 List.of(location(new TIcebergFileDesc())), () -> false));
+    }
+
+    @Test
+    void plaintextOrcWithEncryptedDeletesRequiresProtectedInitialAndLazyTransport() {
+        TIcebergFileDesc iceberg = new TIcebergFileDesc().setDeleteFiles(List.of(
+                new TIcebergDeleteFileDesc().setContent(3).setEncryptionInfo(info().setVersion(2))));
+        TScanRangeLocations location = location(iceberg);
+        TFileRangeDesc range = location.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0);
+        range.setFormatType(TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES);
+        Assertions.assertTrue(FileScanEncryptionGuard.checkBatch(List.of(location), () -> true));
+        assertUnavailable(() -> FileScanEncryptionGuard.checkBatch(List.of(location), () -> false));
+        TPipelineFragmentParamsList fragments = fragments(location);
+        fragments.getParamsList().get(0).setFileScanParams(Map.of(1,
+                new TFileScanRangeParams().setFormatType(TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES)));
+        Assertions.assertTrue(FileScanEncryptionGuard.checkFragments(fragments, () -> true, true));
+        assertUnavailable(() -> FileScanEncryptionGuard.checkFragments(fragments, () -> false, true));
+        IllegalStateException remote = Assertions.assertThrows(IllegalStateException.class,
+                () -> FileScanEncryptionGuard.checkFragments(fragments, () -> true, false));
+        Assertions.assertEquals("File encryption [KEY_TRANSPORT_UNAVAILABLE]", remote.getMessage());
+        iceberg.setEncryptionInfo(info().setVersion(2));
+        IllegalStateException unsupported = Assertions.assertThrows(IllegalStateException.class,
+                () -> FileScanEncryptionGuard.checkBatch(List.of(location), () -> true));
+        Assertions.assertEquals("File encryption [UNSUPPORTED_FILE_FORMAT]", unsupported.getMessage());
     }
 
     @Test

@@ -45,12 +45,15 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 
 import java.io.File;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashSet;
 import java.util.List;
 import java.util.PriorityQueue;
@@ -58,6 +61,8 @@ import java.util.Random;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -155,6 +160,72 @@ class ProfileManagerTest {
                 createReportParam("FragmentLevelProfile-" + suffix, true),
                 createReportParam("PipelineProfile-" + suffix, false, counterValue)));
         return queryProfile;
+    }
+
+    @Test
+    void summaryAndRetryReleaseProfileBeforeCallingManager() throws Exception {
+        Profile profile = constructProfile("retry");
+        ProfileManager manager = Mockito.mock(ProfileManager.class);
+        ExecutorService reader = Executors.newSingleThreadExecutor();
+        try (MockedStatic<ProfileManager> managers = Mockito.mockStatic(ProfileManager.class)) {
+            managers.when(ProfileManager::getInstance).thenReturn(manager);
+            Answer<Void> checkProfileAvailable = invocation -> {
+                Assertions.assertFalse(Thread.holdsLock(profile));
+                reader.submit(profile::getProfileCompletionState).get(10, TimeUnit.SECONDS);
+                return null;
+            };
+            Mockito.doAnswer(checkProfileAvailable).when(manager).pushProfile(profile);
+            Mockito.doAnswer(checkProfileAvailable).when(manager).removeProfile(profile);
+
+            profile.updateSummary(Collections.emptyMap(), false, null);
+            profile.clearExecutionProfiles();
+            profile.autoProfileDurationMs = Long.MAX_VALUE;
+            profile.getSummaryProfile().setQueryBeginTime(System.currentTimeMillis());
+            profile.updateSummary(Collections.emptyMap(), true, null);
+
+            Mockito.verify(manager).pushProfile(profile);
+            Mockito.verify(manager, Mockito.times(2)).removeProfile(profile);
+        } finally {
+            reader.shutdownNow();
+            Assertions.assertTrue(reader.awaitTermination(10, TimeUnit.SECONDS));
+        }
+    }
+
+    @Test
+    void profileOperationsAllowUnrelatedManagerWrites() throws Exception {
+        String id = DebugUtil.printId(new TUniqueId(1, 2));
+        Profile profile = Mockito.spy(constructProfile(id));
+        Profile other = constructProfile("other");
+        ExecutorService writer = Executors.newSingleThreadExecutor();
+        try {
+            // Each callback runs where the manager enters the profile. A nested manager
+            // read or write lock would prevent another thread from publishing a profile.
+            Answer<Object> checkManagerAvailable = invocation -> {
+                Assertions.assertDoesNotThrow(() -> {
+                    writer.submit(() -> profileManager.pushProfile(other)).get(10, TimeUnit.SECONDS);
+                });
+                return invocation.callRealMethod();
+            };
+            Mockito.doAnswer(checkManagerAvailable).when(profile).snapshotSummary();
+            Mockito.doAnswer(checkManagerAvailable).when(profile).getProfileByLevel();
+            Mockito.doAnswer(checkManagerAvailable).when(profile).getProfileBrief();
+            Mockito.doAnswer(checkManagerAvailable).when(profile).getProfileCompletionState();
+            Mockito.doAnswer(checkManagerAvailable).when(profile).shouldStoreToStorage();
+            Mockito.doAnswer(checkManagerAvailable).when(profile).releaseMemory();
+
+            profileManager.pushProfile(profile);
+            Assertions.assertTrue(profileManager.getProfile(id).contains("Profile Completion State: RUNNING"));
+            Assertions.assertNotNull(profileManager.getProfileBrief(id));
+            profileManager.getQueryInfoByColumnNameList(List.of(SummaryProfile.PROFILE_COMPLETION_STATE));
+            Mockito.verify(profile).getProfileCompletionState();
+            profile.markQueryFinished();
+            profileManager.writeProfileToStorage();
+            Mockito.verify(profile).releaseMemory();
+            Assertions.assertTrue(profile.profileHasBeenStored());
+        } finally {
+            writer.shutdownNow();
+            Assertions.assertTrue(writer.awaitTermination(10, TimeUnit.SECONDS));
+        }
     }
 
     @Test

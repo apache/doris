@@ -36,6 +36,7 @@ import org.apache.doris.connector.spi.write.ConnectorWritePlanProvider;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
@@ -72,14 +73,44 @@ public class HiveConnectorThreeWayRoutingTest {
     private static final class HudiLikeHandle implements ConnectorTableHandle {
     }
 
+    private static final class PaimonLikeHandle implements ConnectorTableHandle {
+    }
+
+    @Test
+    public void allThreeSiblingsCanServeTheSameGateway() throws IOException {
+        RoutingSibling iceberg = new RoutingSibling("iceberg", IcebergLikeHandle.class);
+        RoutingSibling hudi = new RoutingSibling("hudi", HudiLikeHandle.class);
+        RoutingSibling paimon = new RoutingSibling("paimon", PaimonLikeHandle.class);
+        Map<String, Connector> plugins = Map.of("iceberg", iceberg, "hudi", hudi, "paimon", paimon);
+        FakeConnectorContext context = new FakeConnectorContext() {
+            @Override
+            public Connector createSiblingConnector(String type, Map<String, String> properties) {
+                return plugins.get(type);
+            }
+        };
+        try (HiveConnector gateway = new HiveConnector(props(), context)) {
+            gateway.getOrCreateSibling(HiveTableType.PAIMON);
+            gateway.getOrCreateSibling(HiveTableType.HUDI);
+            gateway.getOrCreateSibling(HiveTableType.ICEBERG);
+            PaimonLikeHandle handle = new PaimonLikeHandle();
+            Assertions.assertSame(paimon.scanProvider, gateway.getScanPlanProvider(handle));
+            Assertions.assertSame(paimon.writeProvider, gateway.getWritePlanProvider(handle));
+            Assertions.assertSame(paimon.procedureOps, gateway.getProcedureOps(handle));
+            Assertions.assertSame(handle, paimon.lastScanHandle);
+            Assertions.assertSame(handle, paimon.lastProcedureHandle);
+            Assertions.assertSame(iceberg.scanProvider, gateway.getScanPlanProvider(new IcebergLikeHandle()));
+            Assertions.assertSame(hudi.scanProvider, gateway.getScanPlanProvider(new HudiLikeHandle()));
+        }
+    }
+
     @Test
     public void icebergHandleRoutesToIcebergSiblingAcrossAllSeams() {
         RoutingSibling iceberg = new RoutingSibling("iceberg", IcebergLikeHandle.class);
         RoutingSibling hudi = new RoutingSibling("hudi", HudiLikeHandle.class);
         TwoSiblingContext ctx = new TwoSiblingContext(iceberg, hudi);
         HiveConnector connector = new HiveConnector(props(), ctx);
-        connector.getOrCreateIcebergSibling();
-        connector.getOrCreateHudiSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
         IcebergLikeHandle handle = new IcebergLikeHandle();
 
         Assertions.assertSame(iceberg.scanProvider, connector.getScanPlanProvider(handle),
@@ -97,8 +128,8 @@ public class HiveConnectorThreeWayRoutingTest {
         RoutingSibling hudi = new RoutingSibling("hudi", HudiLikeHandle.class);
         TwoSiblingContext ctx = new TwoSiblingContext(iceberg, hudi);
         HiveConnector connector = new HiveConnector(props(), ctx);
-        connector.getOrCreateIcebergSibling();
-        connector.getOrCreateHudiSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
         HudiLikeHandle handle = new HudiLikeHandle();
 
         Assertions.assertSame(hudi.scanProvider, connector.getScanPlanProvider(handle),
@@ -116,8 +147,8 @@ public class HiveConnectorThreeWayRoutingTest {
         RoutingSibling hudi = new RoutingSibling("hudi", HudiLikeHandle.class);
         TwoSiblingContext ctx = new TwoSiblingContext(iceberg, hudi);
         HiveConnector connector = new HiveConnector(props(), ctx);
-        connector.getOrCreateIcebergSibling();
-        connector.getOrCreateHudiSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
         HiveTableHandle hive = new HiveTableHandle.Builder("db", "t", HiveTableType.HIVE).build();
 
         // getProcedureOps needs no HmsClient: a hive handle inherits the connector-level null (plain-hive has none).
@@ -132,8 +163,8 @@ public class HiveConnectorThreeWayRoutingTest {
         RoutingSibling hudi = new RoutingSibling("hudi", HudiLikeHandle.class);
         TwoSiblingContext ctx = new TwoSiblingContext(iceberg, hudi);
         HiveConnector connector = new HiveConnector(props(), ctx);
-        connector.getOrCreateIcebergSibling();
-        connector.getOrCreateHudiSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
+        connector.getOrCreateSibling(HiveTableType.HUDI);
 
         // A foreign handle owned by NEITHER built sibling is an orphan (a bug, not a route) — fail loud, do not
         // silently hand it to an arbitrary sibling.
@@ -151,7 +182,7 @@ public class HiveConnectorThreeWayRoutingTest {
         RoutingSibling hudi = new RoutingSibling("hudi", HudiLikeHandle.class);
         TwoSiblingContext ctx = new TwoSiblingContext(null, hudi);
         HiveConnector connector = new HiveConnector(props(), ctx);
-        connector.getOrCreateHudiSibling();
+        connector.getOrCreateSibling(HiveTableType.HUDI);
 
         Assertions.assertSame(hudi.scanProvider, connector.getScanPlanProvider(new HudiLikeHandle()),
                 "a hudi handle must route to the hudi sibling even with no iceberg plugin present");
@@ -166,7 +197,7 @@ public class HiveConnectorThreeWayRoutingTest {
         RoutingSibling iceberg = new RoutingSibling("iceberg", IcebergLikeHandle.class);
         TwoSiblingContext ctx = new TwoSiblingContext(iceberg, null);
         HiveConnector connector = new HiveConnector(props(), ctx);
-        connector.getOrCreateIcebergSibling();
+        connector.getOrCreateSibling(HiveTableType.ICEBERG);
 
         Assertions.assertSame(iceberg.scanProvider, connector.getScanPlanProvider(new IcebergLikeHandle()),
                 "an iceberg handle must route to the iceberg sibling with no hudi plugin present");
@@ -175,35 +206,22 @@ public class HiveConnectorThreeWayRoutingTest {
     }
 
     @Test
-    public void getMetadataWiresEachByTypeSupplierToItsOwnSibling() {
-        // The by-HANDLE routing above is one brain (resolveSiblingOwner). getTableHandle instead diverts BY TYPE
-        // (no handle exists yet), and HiveConnector.newMetadata (extracted from getMetadata) is the SOLE production
-        // point that wires those two by-TYPE suppliers: `this::getOrCreateIcebergSibling,
-        // this::getOrCreateHudiSibling`. They share the static type Supplier<Connector>, so a transposition compiles
-        // clean and would silently send getTableHandle's ICEBERG arm to the hudi sibling (and vice versa) at flip.
-        // The per-handle DivertTest builds the metadata DIRECTLY with hand-labeled lambdas and cannot observe this
-        // order — guard it here, at the real wiring. newMetadata(null) exercises that wiring without getMetadata's
-        // eager ThriftHmsClient build (whose Hadoop stack is absent from unit tests); the null client is never
-        // dereferenced because only the by-TYPE sibling arms are driven.
+    public void metadataBuildsOnlyTheRequestedFormat() {
+        // Exercise the production factory without opening a Thrift client.
         RoutingSibling iceberg = new RoutingSibling("iceberg", IcebergLikeHandle.class);
         RoutingSibling hudi = new RoutingSibling("hudi", HudiLikeHandle.class);
         TwoSiblingContext ctx = new TwoSiblingContext(iceberg, hudi);
         HiveConnector connector = new HiveConnector(props(), ctx);
 
         HiveConnectorMetadata md = connector.newMetadata(null);
-        // A NONE-scope session: the by-TYPE helpers now route through the per-statement metadata funnel (which
-        // reads session.getStatementScope()/getCatalogId()), so a null session would NPE after the force-build we
-        // assert. NONE makes the funnel run its factory straight through — the force-build order is unchanged.
         ConnectorSession session = new ScopeSession(1L, "q1", ConnectorStatementScope.NONE);
 
-        // The getTableHandle ICEBERG arm resolves BY TYPE via icebergSiblingMetadata, which force-builds the
-        // iceberg sibling (createSiblingConnector("iceberg")). A transposed getMetadata would build hudi here.
-        md.icebergSiblingMetadata(session);
+        md.siblingFor(HiveTableType.ICEBERG).forward(session, metadata -> null);
         Assertions.assertEquals(1, ctx.icebergBuilds, "the iceberg by-TYPE arm must force-build the iceberg sibling");
         Assertions.assertEquals(0, ctx.hudiBuilds, "the iceberg by-TYPE arm must NOT build the hudi sibling");
 
         // Symmetrically the HUDI arm must resolve the hudi sibling, not rebuild iceberg.
-        md.hudiSiblingMetadata(session);
+        md.siblingFor(HiveTableType.HUDI).forward(session, metadata -> null);
         Assertions.assertEquals(1, ctx.hudiBuilds, "the hudi by-TYPE arm must force-build the hudi sibling");
         Assertions.assertEquals(1, ctx.icebergBuilds, "the hudi by-TYPE arm must not rebuild the iceberg sibling");
     }

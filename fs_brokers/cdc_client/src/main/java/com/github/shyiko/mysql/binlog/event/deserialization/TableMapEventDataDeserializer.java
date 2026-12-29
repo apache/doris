@@ -29,13 +29,23 @@ import static com.github.shyiko.mysql.binlog.event.deserialization.ColumnType.TY
 /**
  * Copied from Flink CDC 3.6.0-1.20 (flink-connector-mysql-cdc).
  *
- * <p>Line 104: read the one-byte VECTOR column metadata in readMetadata; retain the existing
+ * <p>Line 114: read the one-byte VECTOR column metadata in readMetadata; retain the existing
  * typed-array and length-prefixed metadata handling.
+ *
+ * <p>Lines 42-48: pass the connection-scoped tag-12 vector flag to the metadata deserializer;
+ * the no-argument constructor retains the default MySQL format.
  */
 public class TableMapEventDataDeserializer implements EventDataDeserializer<TableMapEventData> {
 
-    private final TableMapEventMetadataDeserializer metadataDeserializer =
-            new TableMapEventMetadataDeserializer();
+    private final TableMapEventMetadataDeserializer metadataDeserializer;
+
+    public TableMapEventDataDeserializer() {
+        this(false);
+    }
+
+    public TableMapEventDataDeserializer(boolean vectorMetadataUsesTag12) {
+        metadataDeserializer = new TableMapEventMetadataDeserializer(vectorMetadataUsesTag12);
+    }
 
     @Override
     public TableMapEventData deserialize(ByteArrayInputStream inputStream) throws IOException {

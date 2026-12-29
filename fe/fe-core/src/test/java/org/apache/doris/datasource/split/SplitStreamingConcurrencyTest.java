@@ -25,6 +25,7 @@ import org.apache.doris.thrift.TExternalScanRange;
 import org.apache.doris.thrift.TFileRangeDesc;
 import org.apache.doris.thrift.TFileScanRange;
 import org.apache.doris.thrift.TFileScanRangeParams;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TScanRange;
 import org.apache.doris.thrift.TScanRangeLocation;
 import org.apache.doris.thrift.TScanRangeLocations;
@@ -84,12 +85,14 @@ class SplitStreamingConcurrencyTest {
                         queuesFilled.countDown();
                     }
                     // Preserve a unique split identity through assignment and residual batches.
+                    // Wire-size validation requires a complete backend location, even in the concurrency fixture.
                     TFileScanRange files = new TFileScanRange().setParams(new TFileScanRangeParams())
                             .setRanges(Collections.singletonList(new TFileRangeDesc().setPath("file-" + split.getStart())));
                     return new TScanRangeLocations().setScanRange(new TScanRange().setExtScanRange(
                             new TExternalScanRange().setFileScanRange(files)))
                             .setLocations(Collections.singletonList(
-                                    new TScanRangeLocation().setBackendId(split.getStart())));
+                                    new TScanRangeLocation().setBackendId(split.getStart())
+                                        .setServer(new TNetworkAddress("127.0.0.1", 9050))));
                 }, Collections.emptyMap(), Collections.emptyList(), true, producerBatchSize, queueCapacity);
         List<Split> splits = new ArrayList<>();
         LocationPath path = LocationPath.of("s3://bucket/file.parquet");

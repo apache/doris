@@ -16,7 +16,6 @@
 // under the License.
 
 #pragma once
-#include <gen_cpp/Types_types.h>
 #include <glog/logging.h>
 
 #include <cstddef>

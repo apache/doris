@@ -32,9 +32,10 @@ class SniiBkdIndexReader final : public InvertedIndexReader {
     ENABLE_FACTORY_CREATOR(SniiBkdIndexReader);
 
 public:
+    // Every doc id in the index is below `num_rows`.
     SniiBkdIndexReader(const TabletIndex* index_meta,
-                       const std::shared_ptr<IndexFileReader>& index_file_reader)
-            : InvertedIndexReader(index_meta, index_file_reader) {}
+                       const std::shared_ptr<IndexFileReader>& index_file_reader, uint64_t num_rows)
+            : InvertedIndexReader(index_meta, index_file_reader, num_rows) {}
     ~SniiBkdIndexReader() override = default;
 
     Status new_iterator(std::unique_ptr<IndexIterator>* iterator) override;
@@ -57,6 +58,10 @@ private:
                          InvertedIndexCacheHandle* cache_handle,
                          std::unique_ptr<::doris::snii::bkd::BkdSearcher>* uncached,
                          const ::doris::snii::bkd::BkdSearcher** searcher);
+
+    // The segment iterator only logs a failed status before it evaluates the predicate row by row,
+    // so the status names the file to rebuild.
+    Status _name_index_file(Status status) const;
 
     // Encodes `query_value` with the key coder of the INDEX's OWN field type
     // (INV-1) -- the one read out of the header, never the query's own type.

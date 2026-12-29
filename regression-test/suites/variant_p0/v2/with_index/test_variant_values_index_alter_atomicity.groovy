@@ -19,6 +19,8 @@ suite("test_variant_values_index_alter_atomicity", "p0,nonConcurrent") {
     sql "SET enable_add_index_for_new_data=true"
     sql "SET debug_variant_enable_doc_mode=false"
     sql "SET debug_variant_enable_nested_group=false"
+    sql "SET debug_variant_doc_materialization_min_rows=0"
+    sql "SET debug_variant_max_subcolumns_count=10"
     sql "SET enable_match_without_inverted_index=false"
     sql "SET enable_sql_cache=false"
     sql "SET enable_query_cache=false"
@@ -26,7 +28,7 @@ suite("test_variant_values_index_alter_atomicity", "p0,nonConcurrent") {
     def dbId = sql("SHOW PROC '/dbs'").find { it[1] == database }[0]
     def state = { table ->
         def tablet = sql_return_maparray("SHOW TABLETS FROM ${table}")[0]
-        def (code,out,err) = curl("GET",tablet.MetaUrl+"?byte_to_base64=true")
+        def (code,out,err) = opsGet(tablet.MetaUrl+"?byte_to_base64=true")
         assertEquals(0,code,err)
         def meta = parseJson(out)
         [create: sql("SHOW CREATE TABLE ${table}"), columns: sql("DESC ${table}"),

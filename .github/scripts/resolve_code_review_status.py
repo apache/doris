@@ -42,8 +42,31 @@ def completed_counts(pr, description):
                         description)
 
 
-def cloud_sources(statuses, repo_url):
-    # Replayed POSTs keep their first status ID, so an older run cannot displace a later verdict.
+def cloud_requests(statuses, repo_url):
+    # A rerun reuses the same durable request. Order distinct runs by the
+    # first pending status each one wrote, regardless of API page order.
+    first = {}
+    workflow_run = re.compile(re.escape(repo_url) + r"/actions/runs/[1-9][0-9]*")
+    for item in statuses:
+        if (isinstance(item, dict) and item.get("state") == "pending"
+                and re.fullmatch(r"code-review/source/automated/pr-[1-9][0-9]*/base-[0-9a-f]{40}", item.get("context") or "")
+                and (item.get("creator") or {}).get("login") == "github-actions[bot]"
+                and workflow_run.fullmatch(item.get("target_url") or "")):
+            key = (item["context"], item["target_url"])
+            if key not in first or item["id"] < first[key]["id"]:
+                first[key] = item
+    latest = {}
+    for (context, _), item in first.items():
+        # Legacy dispatchers submitted before polling. A poll was never proof
+        # that every subsequent submission had registered a pending status.
+        if item.get("description") != "Waiting for the cloud review receipt.":
+            continue
+        if context not in latest or item["id"] > latest[context]["id"]:
+            latest[context] = item
+    return first, latest
+
+
+def cloud_sources(statuses, repo_url, requests_by_run, requests):
     bot = os.getenv("DORIS_REVIEW_APP_BOT")
     receipts = {}
     for item in statuses:
@@ -51,9 +74,22 @@ def cloud_sources(statuses, repo_url):
             continue
         match = re.fullmatch(r"code-review/cloud/([1-9][0-9]*)/pr-([1-9][0-9]*)/base-([0-9a-f]{40})",
                              item.get("context") or "")
-        if not match or item.get("state") not in ("failure", "success"):
+        if not match or item.get("state") not in ("failure", "success", "error"):
             continue
         run, pr, base = match.groups()
+        context = f"code-review/source/automated/pr-{pr}/base-{base}"
+        run_url = f"{repo_url}/actions/runs/{run}"
+        key = (context, run_url)
+        latest = requests.get(context)
+        if item["state"] == "error":
+            # Operational failures belong to their submission, even on retry.
+            origin = requests_by_run.get(key)
+            if (origin and (not latest or latest["target_url"] == run_url) and item.get("target_url") == run_url
+                    and item.get("description") == f"Cloud review failed before a verdict for PR #{pr}."):
+                receipts.setdefault(key, dict(item, id=origin["id"], context=context))
+            continue
+        if item["state"] == "success" and latest and latest["target_url"] != run_url:
+            continue
         if not re.fullmatch(re.escape(f"{repo_url}/pull/{pr}#pullrequestreview-") + r"[1-9][0-9]*",
                             item.get("target_url") or ""):
             continue
@@ -68,9 +104,7 @@ def cloud_sources(statuses, repo_url):
             continue
         if item["state"] != expected:
             continue
-        context = f"code-review/source/automated/pr-{pr}/base-{base}"
-        key = (context, f"{repo_url}/actions/runs/{run}")
-        if key not in receipts or item["id"] < receipts[key]["id"]:
+        if key not in receipts or receipts[key]["state"] == "error" or item["id"] < receipts[key]["id"]:
             receipts[key] = dict(item, context=context)
     return receipts
 
@@ -105,7 +139,8 @@ def resolve_status(
             "pending", f"No open pull request currently uses {head_sha[:12]}."
         )
 
-    receipts = cloud_sources(statuses, repo_url)
+    requests_by_run, requests = cloud_requests(statuses, repo_url)
+    receipts = cloud_sources(statuses, repo_url, requests_by_run, requests)
     receipt_ids = {receipt["id"] for receipt in receipts.values()}
     latest_by_context: dict[str, dict[str, object]] = {}
     for item in [*statuses, *receipts.values()]:
@@ -118,8 +153,21 @@ def resolve_status(
             raise ResolutionError("commit status context or id is invalid")
         if not isinstance(state, str):
             raise ResolutionError("commit status state is invalid")
+        # Replaying an old submission must not reset a newer request on the
+        # same snapshot. Keep legacy non-run URLs and verified blockers intact.
+        latest = requests.get(context)
+        # The async dispatcher completes its automated source only through
+        # a verified cloud receipt. A rerun of the old poller can repost its PASS.
+        if latest and state == "success" and status_id not in receipt_ids:
+            continue
+        if (latest and state in ("pending", "error")
+                and (item.get("creator") or {}).get("login") == "github-actions[bot]"
+                and (context, item.get("target_url")) in requests_by_run
+                and item["target_url"] != latest["target_url"]):
+            continue
         # A cached running response may arrive after this run's terminal receipt.
-        if state == "pending" and (context, item.get("target_url")) in receipts:
+        terminal = receipts.get((context, item.get("target_url")))
+        if state in ("pending", "error") and terminal and item is not terminal:
             continue
         previous = latest_by_context.get(context)
         if previous is None or status_id > int(previous["id"]):
@@ -139,10 +187,15 @@ def resolve_status(
     approved_contexts: set[tuple[int, str]] = set()
     blocked_contexts: set[tuple[int, str]] = set()
     incomplete_contexts: set[tuple[int, str]] = set()
+    error_contexts = {}
     for context, item in latest_by_context.items():
         match = SOURCE_CONTEXT_RE.fullmatch(context)
         if match is not None and item["state"] == "success":
             approved_contexts.add((int(match.group(1)), match.group(2).casefold()))
+        elif match is not None and item["state"] == "error" and context.startswith("code-review/source/automated/"):
+            key = (int(match.group(1)), match.group(2).casefold())
+            blocked_contexts.add(key)
+            error_contexts[key] = item.get("target_url") or ""
         elif (match is not None and item["state"] == "failure"
               and context.startswith("code-review/source/automated/")):
             key = (int(match.group(1)), match.group(2).casefold())
@@ -166,6 +219,9 @@ def resolve_status(
     blocked = sorted((open_contexts - approved_contexts) & blocked_contexts)
     if blocked:
         number, base_sha = blocked[0]
+        if (number, base_sha) in error_contexts:
+            return Resolution("error", f"Cloud review failed for PR #{number} at {base_sha[:12]}. Retry /review.",
+                              error_contexts[(number, base_sha)])
         if (number, base_sha) in incomplete_contexts:
             return Resolution(
                 "failure", f"Review did not converge for PR #{number} at {base_sha[:12]}.",
