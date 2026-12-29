@@ -65,6 +65,10 @@ public class JdbcQueryTableValueFunction extends QueryTableValueFunction {
                 statement.validateQueryBinding(catalog, query);
             }
             catalog.configureJdbcTable(jdbcTable, desc.getTable().getName());
+            if (catalog.queryConnectionChanged(jdbcTable)) {
+                throw new org.apache.doris.nereids.exceptions.AnalysisException(
+                        "JDBC query catalog changed during planning, please retry");
+            }
         }
         desc.setTable(jdbcTable);
         return new JdbcScanNode(id, desc, true, query,

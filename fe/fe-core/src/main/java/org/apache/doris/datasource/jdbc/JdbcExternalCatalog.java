@@ -65,6 +65,7 @@ import java.io.IOException;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 
@@ -81,6 +82,8 @@ public class JdbcExternalCatalog extends ExternalCatalog {
     // Must add "transient" for Gson to ignore this field,
     // or Gson will throw exception with HikariCP
     private transient volatile JdbcClient jdbcClient;
+    private transient JdbcClientConfig queryClientConfig;
+    private transient String queryDriverChecksum;
     private volatile IdentifierMapping identifierMapping;
     private ExternalFunctionRules functionRules;
 
@@ -186,6 +189,8 @@ public class JdbcExternalCatalog extends ExternalCatalog {
         if (jdbcClient != null) {
             jdbcClient.closeClient();
             jdbcClient = null;
+            queryClientConfig = null;
+            queryDriverChecksum = null;
         }
     }
 
@@ -302,13 +307,18 @@ public class JdbcExternalCatalog extends ExternalCatalog {
 
     @Override
     protected void initLocalObjectsImpl() {
-        jdbcClient = createJdbcClient();
+        JdbcClientConfig config = createJdbcClientConfig();
+        String checksum = getCheckSum();
+        JdbcClient client = JdbcClient.createJdbcClient(config);
+        queryClientConfig = config;
+        queryDriverChecksum = checksum;
+        jdbcClient = client;
         this.functionRules = ExternalFunctionRules.create(jdbcClient.getDbType(),
                 catalogProperty.getOrDefault(JdbcResource.FUNCTION_RULES, ""));
     }
 
-    private JdbcClient createJdbcClient() {
-        JdbcClientConfig jdbcClientConfig = new JdbcClientConfig()
+    private JdbcClientConfig createJdbcClientConfig() {
+        return new JdbcClientConfig()
                 .setCatalog(this.name)
                 .setUser(getJdbcUser())
                 .setPassword(getJdbcPasswd())
@@ -324,8 +334,6 @@ public class JdbcExternalCatalog extends ExternalCatalog {
                 .setConnectionPoolMaxWaitTime(getConnectionPoolMaxWaitTime())
                 .setConnectionPoolKeepAlive(isConnectionPoolKeepAlive())
                 .setEnableMappingTimestampTz(getEnableMappingTimestampTz());
-
-        return JdbcClient.createJdbcClient(jdbcClientConfig);
     }
 
     @Override
@@ -428,6 +436,18 @@ public class JdbcExternalCatalog extends ExternalCatalog {
         setCommonJdbcTableProperties(jdbcTable, tableName, this.jdbcClient);
     }
 
+    // ALTER stages properties before resetting the live client. Check the values actually
+    // copied to the scan, since the candidate can be rolled back before we read the catalog again.
+    public boolean queryConnectionChanged(JdbcTable table) {
+        JdbcClientConfig config = queryClientConfig;
+        return config == null || !Objects.equals(config.getJdbcUrl(), table.getJdbcUrl())
+                || !Objects.equals(config.getUser(), table.getJdbcUser())
+                || !Objects.equals(config.getPassword(), table.getJdbcPasswd())
+                || !Objects.equals(config.getDriverClass(), table.getDriverClass())
+                || !Objects.equals(config.getDriverUrl(), table.getDriverUrl())
+                || !Objects.equals(queryDriverChecksum, table.getCheckSum());
+    }
+
     private void setCommonJdbcTableProperties(JdbcTable jdbcTable, String tableName, JdbcClient jdbcClient) {
         jdbcTable.setCatalogId(this.getId());
         jdbcTable.setExternalTableName(tableName);
@@ -454,7 +474,7 @@ public class JdbcExternalCatalog extends ExternalCatalog {
         if (isTestConnection()) {
             JdbcClient testClient = null;
             try {
-                testClient = createJdbcClient();
+                testClient = JdbcClient.createJdbcClient(createJdbcClientConfig());
                 testFeToJdbcConnection(testClient);
                 testBeToJdbcConnection(testClient);
             } finally {
