@@ -26,6 +26,7 @@ import org.apache.doris.catalog.MaterializedIndexMeta;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Type;
+import org.apache.doris.datasource.CatalogProperty;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
 import org.apache.doris.datasource.jdbc.client.JdbcClientConfig;
@@ -124,7 +125,13 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
     }
 
     @Test
-    public void rollbackRetiresClientInitializedFromTentativeUrl() throws Exception {
+    public void rollbackRetiresClientInitializedFromTentativeProperties() throws Exception {
+        checkRollback(ImmutableMap.of(JdbcResource.JDBC_URL, "jdbc:mysql://example.invalid/other"));
+        checkRollback(ImmutableMap.of(CatalogProperty.ENABLE_MAPPING_VARBINARY, "true"));
+        checkRollback(ImmutableMap.of(CatalogProperty.ENABLE_MAPPING_TIMESTAMP_TZ, "true"));
+    }
+
+    private void checkRollback(Map<String, String> changes) throws Exception {
         JdbcExternalCatalog catalog = new JdbcExternalCatalog(902L, "remote", null,
                 ImmutableMap.of(JdbcResource.JDBC_URL, "jdbc:mysql://example.invalid/source"), "");
         Map<String, String> original = catalog.getProperties();
@@ -135,7 +142,7 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
         try (MockedStatic<JdbcClient> clients = Mockito.mockStatic(JdbcClient.class)) {
             clients.when(() -> JdbcClient.createJdbcClient(Mockito.any(JdbcClientConfig.class)))
                     .thenReturn(candidate, restored);
-            catalog.tryModifyCatalogProps(ImmutableMap.of(JdbcResource.JDBC_URL, "jdbc:mysql://example.invalid/other"));
+            catalog.tryModifyCatalogProps(changes);
             catalog.makeSureInitialized();
             Assertions.assertSame(candidate, catalog.getJdbcClient());
             catalog.rollBackCatalogProps(original);

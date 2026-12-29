@@ -80,6 +80,8 @@ public class JdbcExternalCatalog extends ExternalCatalog {
     private transient volatile JdbcClient jdbcClient;
     private transient JdbcClientConfig queryClientConfig;
     private transient String queryDriverChecksum;
+    private transient long clientGeneration;
+    private transient long generationBeforeAlter;
     private IdentifierMapping identifierMapping;
     private ExternalFunctionRules functionRules;
 
@@ -137,12 +139,17 @@ public class JdbcExternalCatalog extends ExternalCatalog {
     }
 
     @Override
+    public synchronized void tryModifyCatalogProps(Map<String, String> props) {
+        // Stage under the same monitor as lazy initialization so rollback can identify any
+        // client built from tentative properties, even if only a type mapping changed.
+        generationBeforeAlter = clientGeneration;
+        super.tryModifyCatalogProps(props);
+    }
+
+    @Override
     public synchronized void rollBackCatalogProps(Map<String, String> props) {
         super.rollBackCatalogProps(props);
-        // A first query can initialize the client from a tentative ALTER. Retaining that client
-        // would make every retry compare the rejected connection with the restored properties.
-        if (jdbcClient != null && queryConnectionChanged(getJdbcUrl(), getJdbcUser(), getJdbcPasswd(),
-                getDriverClass(), getDriverUrl(), getCheckSum())) {
+        if (jdbcClient != null && clientGeneration != generationBeforeAlter) {
             resetToUninitialized(false);
         }
     }
@@ -252,6 +259,7 @@ public class JdbcExternalCatalog extends ExternalCatalog {
         JdbcClient client = JdbcClient.createJdbcClient(config);
         queryClientConfig = config;
         queryDriverChecksum = checksum;
+        clientGeneration++;
         jdbcClient = client;
         this.functionRules = ExternalFunctionRules.create(jdbcClient.getDbType(),
                 catalogProperty.getOrDefault(JdbcResource.FUNCTION_RULES, ""));
@@ -381,19 +389,13 @@ public class JdbcExternalCatalog extends ExternalCatalog {
     // ALTER stages properties before resetting the live client. Check the values actually
     // copied to the scan, since the candidate can be rolled back before we read the catalog again.
     public boolean queryConnectionChanged(JdbcTable table) {
-        return queryConnectionChanged(table.getJdbcUrl(), table.getJdbcUser(), table.getJdbcPasswd(),
-                table.getDriverClass(), table.getDriverUrl(), table.getCheckSum());
-    }
-
-    private boolean queryConnectionChanged(String url, String user, String password, String driverClass,
-            String driverUrl, String checksum) {
         JdbcClientConfig config = queryClientConfig;
-        return config == null || !Objects.equals(config.getJdbcUrl(), url)
-                || !Objects.equals(config.getUser(), user)
-                || !Objects.equals(config.getPassword(), password)
-                || !Objects.equals(config.getDriverClass(), driverClass)
-                || !Objects.equals(config.getDriverUrl(), driverUrl)
-                || !Objects.equals(queryDriverChecksum, checksum);
+        return config == null || !Objects.equals(config.getJdbcUrl(), table.getJdbcUrl())
+                || !Objects.equals(config.getUser(), table.getJdbcUser())
+                || !Objects.equals(config.getPassword(), table.getJdbcPasswd())
+                || !Objects.equals(config.getDriverClass(), table.getDriverClass())
+                || !Objects.equals(config.getDriverUrl(), table.getDriverUrl())
+                || !Objects.equals(queryDriverChecksum, table.getCheckSum());
     }
 
     private void setCommonJdbcTableProperties(JdbcTable jdbcTable, String tableName, JdbcClient jdbcClient) {
