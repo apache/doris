@@ -19,8 +19,10 @@ package org.apache.doris.connector.lance;
 
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Operation;
 import org.apache.doris.connector.lance.LanceMetadataMetrics.Stage;
+import org.apache.doris.connector.lance.LanceStatementScope.ZoneMapCache;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ColumnZoneMapStatistics;
 import org.apache.doris.connector.lance.LanceZoneMapPruner.ZoneMapStatistics;
+import org.apache.doris.connector.lance.LanceZoneMapStatisticsReader.ZoneMapIndexReadPlan;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.index.ConnectorIndex;
@@ -327,23 +329,39 @@ final class LanceCatalogClient implements AutoCloseable {
         if (maxIndexReadBytes == 0) {
             return ZoneMapStatistics.EMPTY;
         }
+        ZoneMapCache cache = LanceStatementScope.zoneMapCache(session, handle, metadata);
+        Map<String, ZoneMapIndexReadPlan> plans = LanceZoneMapStatisticsReader.planIndexReads(
+                indexMetadata, pruningColumnNames, maxIndexReadBytes, cache::needsRead);
+        if (plans.values().stream().noneMatch(plan -> plan.needsRead)) {
+            return LanceZoneMapStatisticsReader.readCachedStatistics(plans, maxIndexReadBytes, predicates, cache);
+        }
         ReadState readState = new ReadState(LanceRefSelector.version(metadata.getBranch(), metadata.getVersion()),
                 handle.getDbName() + "." + handle.getTableName());
         readState.access = metadata.getAccess();
         readState.version = OptionalLong.of(metadata.getVersion());
         readState.branchExists = true;
-        return readTable(readState, metrics, (generation, readAllocator, timer) -> {
-            try (Dataset dataset = openDataset(generation, readAllocator, readState.access, readState.version, timer)) {
-                return timer.measure(Stage.ZONEMAP_STATISTICS,
-                        () -> LanceZoneMapStatisticsReader.readZoneMapStatistics(dataset, metadata.getSchema(),
-                                indexMetadata, pruningColumnNames, maxIndexReadBytes, predicates,
-                                (name, loader) -> LanceStatementScope.sharedZoneMapStatistics(session, handle,
-                                        metadata, name, () -> loadZoneMapColumn(readState, metadata, loader))));
-            } catch (Exception e) {
-                handleZoneMapFailure(readState, metadata, e);
-                return ZoneMapStatistics.EMPTY;
-            }
-        });
+        try {
+            return readTable(readState, metrics, (generation, readAllocator, timer) -> {
+                try (Dataset dataset = openDataset(generation, readAllocator, readState.access,
+                        readState.version, timer)) {
+                    return timer.measure(Stage.ZONEMAP_STATISTICS,
+                            () -> LanceZoneMapStatisticsReader.readZoneMapStatistics(dataset, metadata.getSchema(),
+                                    plans, maxIndexReadBytes, predicates, (name, loader) -> cache.getOrLoad(name,
+                                            () -> loadZoneMapColumn(readState, metadata, loader))));
+                } catch (Exception e) {
+                    // Preserve cancellation before the general metadata read sanitizes provider exceptions.
+                    if (isZoneMapCancellation(e)) {
+                        throw new DorisConnectorException("Lance ZoneMap statistics read cancelled",
+                                new CancellationException());
+                    }
+                    throw e;
+                }
+            });
+        } catch (DorisConnectorException e) {
+            // Includes retirement before readTable enters the callback.
+            handleZoneMapFailure(readState, metadata, e);
+            return LanceZoneMapStatisticsReader.readCachedStatistics(plans, maxIndexReadBytes, predicates, cache);
+        }
     }
 
     private Optional<ColumnZoneMapStatistics> loadZoneMapColumn(ReadState state, LanceTableMetadata metadata,
@@ -357,11 +375,16 @@ final class LanceCatalogClient implements AutoCloseable {
         }
     }
 
-    private void handleZoneMapFailure(ReadState state, LanceTableMetadata metadata, Exception e) {
+    private static boolean isZoneMapCancellation(Exception e) {
         if (ExceptionUtils.indexOfType(e, InterruptedException.class) >= 0) {
             Thread.currentThread().interrupt();
         }
-        if (Thread.currentThread().isInterrupted() || ExceptionUtils.indexOfType(e, CancellationException.class) >= 0) {
+        return Thread.currentThread().isInterrupted()
+                || ExceptionUtils.indexOfType(e, CancellationException.class) >= 0;
+    }
+
+    private void handleZoneMapFailure(ReadState state, LanceTableMetadata metadata, Exception e) {
+        if (isZoneMapCancellation(e)) {
             throw new CancellationException("Lance ZoneMap statistics read cancelled");
         }
         LOG.warn("Failed to read Lance ZoneMap statistics for {} at version {}: {}", state.displayName(),

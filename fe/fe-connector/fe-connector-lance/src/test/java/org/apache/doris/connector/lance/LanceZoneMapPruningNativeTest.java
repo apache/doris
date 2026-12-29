@@ -86,14 +86,20 @@ class LanceZoneMapPruningNativeTest {
     Path warehouse;
 
     private Path createIndexedTable() throws Exception {
+        return createIndexedTable("value");
+    }
+
+    private Path createIndexedTable(String name) throws Exception {
         LanceNativeTestSupport.requireNativeLibraries();
         String uri = warehouse.resolve("failure.lance").toString();
         try (BufferAllocator allocator = new RootAllocator()) {
-            List<FragmentMetadata> fragments = writeIntegerFragments(uri, allocator, null, null, null, 100L, 20L, 30L);
-            new FragmentOperation.Overwrite(fragments, valueSchema())
+            Schema schema = valueSchema(name);
+            List<FragmentMetadata> fragments = writeIntegerFragments(schema, uri, allocator,
+                    null, null, null, 100L, 20L, 30L);
+            new FragmentOperation.Overwrite(fragments, schema)
                     .commit(allocator, uri, Optional.empty(), Collections.emptyMap()).close();
             try (Dataset indexed = Dataset.open(uri, allocator)) {
-                indexed.createIndex(Collections.singletonList("value"), IndexType.ZONEMAP,
+                indexed.createIndex(Collections.singletonList(name), IndexType.ZONEMAP,
                         Optional.of("value_zonemap"), IndexParams.builder()
                                 .setScalarIndexParams(ScalarIndexParams.create("zonemap", "{\"rows_per_zone\":3}"))
                                 .build(), true);
@@ -119,8 +125,12 @@ class LanceZoneMapPruningNativeTest {
     }
 
     private static ConnectorScanRequest nonNullRequest(LanceTableHandle handle) {
+        return nonNullRequest(handle, "value");
+    }
+
+    private static ConnectorScanRequest nonNullRequest(LanceTableHandle handle, String name) {
         ConnectorIsNull predicate = new ConnectorIsNull(
-                new ConnectorColumnRef("value", ConnectorType.of("BIGINT")), true);
+                new ConnectorColumnRef(name, ConnectorType.of("BIGINT")), true);
         return ConnectorScanRequest.builder(handle, Collections.emptyList()).filter(Optional.of(predicate)).build();
     }
 
@@ -165,7 +175,33 @@ class LanceZoneMapPruningNativeTest {
     }
 
     @Test
-    void failedStatisticsReopenKeepsFragmentsButRequiredSnapshotStillFails() throws Exception {
+    void hyphenatedColumnUsesCanonicalSdkPath() throws Exception {
+        createIndexedTable("value-text");
+        LanceTableHandle handle = new LanceTableHandle("default", "failure");
+        try (LanceCatalogClient client = newClient()) {
+            LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
+            Assertions.assertEquals(Collections.singletonList(1),
+                    scanFragments(provider.planScan(pruningSession(), nonNullRequest(handle, "value-text"))));
+        }
+    }
+
+    @Test
+    void retiredClientKeepsPinnedRangesWhenOptionalStatisticsAreCold() throws Exception {
+        createIndexedTable();
+        LanceTableHandle handle = new LanceTableHandle("default", "failure");
+        ConnectorScanRequest request = nonNullRequest(handle);
+        LanceTestSession session = new LanceTestSession();
+        LanceScanPlanProvider provider;
+        try (LanceCatalogClient client = newClient()) {
+            provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
+            provider.getScanNodePropertiesResult(session, handle, Collections.emptyList(), request.getFilter());
+        }
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        Assertions.assertEquals(Arrays.asList(0, 1), scanFragments(provider.planScan(session, request)));
+    }
+
+    @Test
+    void pinnedStatisticsSurviveDatasetRemovalButRequiredSnapshotStillFails() throws Exception {
         createIndexedTable();
         LanceTableHandle handle = new LanceTableHandle("default", "failure");
         ConnectorScanRequest request = nonNullRequest(handle);
@@ -176,12 +212,12 @@ class LanceZoneMapPruningNativeTest {
                     Collections.emptyList(), request.getFilter()).getProperties();
             Assertions.assertEquals("1", props.get(LanceScanPlan.PROP_ZONEMAP_PRUNED_FRAGMENT_COUNT));
         }
-        // Keep the statement's required metadata, but force a cold dataset open for the optional read.
+        // The range pass must use the evidence already reported by EXPLAIN without reopening the dataset.
         Path table = warehouse.resolve("failure.lance");
         Path hidden = Files.move(table, warehouse.resolve("hidden.lance"));
         try (LanceCatalogClient client = newClient()) {
             LanceScanPlanProvider provider = new LanceScanPlanProvider(client, "filesystem", Collections::emptyMap);
-            Assertions.assertEquals(Arrays.asList(0, 1), scanFragments(provider.planScan(session, request)));
+            Assertions.assertEquals(Collections.singletonList(1), scanFragments(provider.planScan(session, request)));
             Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(pruningSession(), request));
         } finally {
             Files.move(hidden, table);
@@ -207,8 +243,8 @@ class LanceZoneMapPruningNativeTest {
                     .collect(Collectors.toCollection(LinkedHashSet::new));
             Map<String, LanceZoneMapStatisticsReader.ZoneMapIndexReadPlan> readPlans = new LinkedHashMap<>();
             for (String column : columns) {
-                readPlans.put(column, LanceZoneMapStatisticsReader.planColumnIndexRead(dataset.getIndexes(),
-                        indexes.getLanceFieldId(column).getAsInt(), 8L * 1024 * 1024).get());
+                readPlans.put(column, LanceZoneMapStatisticsReader.planColumnIndexRead(indexes,
+                        indexes.getLanceFieldId(column).getAsInt(), 8L * 1024 * 1024, true).get());
             }
             Map<Long, Long> physicalRows = new LinkedHashMap<>();
             dataset.getFragments().forEach(fragment -> physicalRows.put(Integer.toUnsignedLong(fragment.getId()),
@@ -437,12 +473,21 @@ class LanceZoneMapPruningNativeTest {
     }
 
     private static Schema valueSchema() {
-        return new Schema(Collections.singletonList(Field.nullable("value", new ArrowType.Int(64, true))));
+        return valueSchema("value");
+    }
+
+    private static Schema valueSchema(String name) {
+        return new Schema(Collections.singletonList(Field.nullable(name, new ArrowType.Int(64, true))));
     }
 
     private static List<FragmentMetadata> writeIntegerFragments(String uri, BufferAllocator allocator, Long... values) {
-        try (VectorSchemaRoot root = VectorSchemaRoot.create(valueSchema(), allocator)) {
-            BigIntVector column = (BigIntVector) root.getVector("value");
+        return writeIntegerFragments(valueSchema(), uri, allocator, values);
+    }
+
+    private static List<FragmentMetadata> writeIntegerFragments(Schema schema, String uri, BufferAllocator allocator,
+            Long... values) {
+        try (VectorSchemaRoot root = VectorSchemaRoot.create(schema, allocator)) {
+            BigIntVector column = (BigIntVector) root.getVector(0);
             column.allocateNew(values.length);
             for (int row = 0; row < values.length; row++) {
                 if (values[row] == null) {

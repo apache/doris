@@ -594,9 +594,19 @@ class LanceScanPlanProviderTest {
 
     @Test
     void zeroConnectorBudgetSkipsTheExtraDatasetOpenEvenWhenSessionEnablesPruning() {
+        assertNoZoneMapOpen("0");
+    }
+
+    @Test
+    void oversizedZoneMapIsRejectedBeforeOpeningOrEnumeratingFragments() {
+        // The pinned index description records a 100-byte zonemap.lance.
+        assertNoZoneMapOpen("99");
+    }
+
+    private void assertNoZoneMapOpen(String budget) {
         readZoneMapMetadataInThisStatement();
         session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
-        LanceTestContext context = new LanceTestContext().withConf("lance_zonemap_pruning_max_bytes", "0");
+        LanceTestContext context = new LanceTestContext().withConf("lance_zonemap_pruning_max_bytes", budget);
         Map<String, String> properties = new HashMap<>();
         properties.put("type", "lance");
         properties.put("warehouse", "s3://warehouse/lance");
@@ -640,6 +650,18 @@ class LanceScanPlanProviderTest {
         Assertions.assertThrows(AssertionError.class, () -> plan(provider, request));
         session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "false");
         Assertions.assertEquals(2, plan(provider, request).size());
+    }
+
+    @Test
+    void forcedGroupingSkipsOptionalStatisticsEvenWithPruningEnabled() {
+        readZoneMapMetadataInThisStatement();
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_ENABLE_ZONEMAP_PRUNING, "true");
+        session.setSessionProperty(LanceScanPlanProvider.SESSION_FRAGMENTS_PER_SPLIT, "2");
+        // The client fails on any uncached read, including the otherwise eligible ZoneMap.
+        List<ConnectorScanRange> ranges = plan(provider(Collections.emptyMap()),
+                request().filter(Optional.of(ID_IS_5)));
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(Arrays.asList(0L, 1L), rangeParams(ranges.get(0)).getFragmentIds());
     }
 
     @Test
@@ -773,7 +795,7 @@ class LanceScanPlanProviderTest {
         readInThisStatement(metadata);
         LanceIndexMetadata indexMetadata = new LanceIndexMetadata(Collections.singletonMap("id", 7),
                 Collections.singletonList(new LanceIndexSegmentInfo(new UUID(1, 2), "id_zonemap",
-                        Collections.singletonList(7), Arrays.asList(0L, 1L), IndexType.ZONEMAP)));
+                        Collections.singletonList(7), Arrays.asList(0L, 1L), IndexType.ZONEMAP, null, 100)));
         LanceStatementScope.sharedIndexMetadata(session, handle, metadata, () -> indexMetadata);
         return metadata;
     }

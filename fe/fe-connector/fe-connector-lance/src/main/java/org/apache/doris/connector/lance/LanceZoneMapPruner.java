@@ -28,7 +28,6 @@ import org.apache.doris.connector.spi.pushdown.ConnectorOr;
 
 import org.apache.arrow.vector.types.pojo.ArrowType;
 import org.apache.arrow.vector.types.pojo.Field;
-import org.lance.index.IndexType;
 import org.lance.index.scalar.ZoneStats;
 
 import java.util.Collections;
@@ -46,7 +45,7 @@ import java.util.stream.Collectors;
 
 /** Whole-fragment pruning only: unknown bounds always retain the fragment and BE rechecks the full filter. */
 final class LanceZoneMapPruner {
-    private static final int MAX_PRUNING_COLUMNS = 4;
+    static final int MAX_PRUNING_COLUMNS = 4;
     private static final int MAX_PREDICATE_DEPTH = 32;
     private static final int MAX_IN_VALUES = 64;
     // Charge expression visits, zone visits and each comparison (including every IN option).
@@ -75,13 +74,7 @@ final class LanceZoneMapPruner {
                 continue;
             }
             int columnFieldId = indexMetadata.getLanceFieldId(field.getName()).orElse(-1);
-            long logicalZoneMapIndexCount = indexMetadata.getIndexes().stream().filter(indexGroup -> {
-                LanceIndexSegmentInfo firstSegment = indexGroup.getSegments().get(0);
-                return firstSegment.getIndexType() == IndexType.ZONEMAP
-                        && !firstSegment.getFieldIds().isEmpty() && firstSegment.getFieldIds().get(0) == columnFieldId;
-            }).count();
-            // getZonemapStats(column) chooses the first logical ZoneMap without identifying it in its result.
-            if (logicalZoneMapIndexCount == 1) {
+            if (indexMetadata.zoneMapIndex(columnFieldId).isPresent()) {
                 pruningColumnNames.add(field.getName());
             }
         }
@@ -204,6 +197,10 @@ final class LanceZoneMapPruner {
             this.predicateEvaluator = new LanceZoneMapPredicateEvaluator(
                     LanceZoneMapValueComparator.forArrowType(columnType).orElseThrow(
                             () -> new IllegalArgumentException("Unsupported ZoneMap column type: " + columnType)));
+        }
+
+        int zoneCount() {
+            return zonesByFragmentId.values().stream().mapToInt(List::size).sum();
         }
     }
 

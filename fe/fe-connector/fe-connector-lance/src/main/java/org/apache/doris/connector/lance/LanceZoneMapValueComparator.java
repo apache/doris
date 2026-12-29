@@ -92,15 +92,20 @@ final class LanceZoneMapValueComparator<T> {
         return Optional.empty();
     }
 
-    Optional<BoundsComparison> compareBounds(ZoneStats zone, ConnectorLiteral literal, EvaluationContext context) {
-        Optional<T> value = convertLiteral.apply(literal, context);
+    /** Decode once per predicate and zone. In particular, IN options share the two UTF-8 byte arrays. */
+    ZoneBounds bounds(ZoneStats zone, EvaluationContext context) {
         Optional<T> min = decodeBound.apply(zone.getMin());
         Optional<T> max = decodeBound.apply(zone.getMax());
-        if (!value.isPresent() || !min.isPresent() || !max.isPresent()) {
-            return Optional.empty();
+        if (!min.isPresent() || !max.isPresent()) {
+            return literal -> Optional.empty();
         }
-        return Optional.of(new BoundsComparison(comparator.compare(min.get(), value.get()),
-                comparator.compare(max.get(), value.get())));
+        return literal -> convertLiteral.apply(literal, context).map(value ->
+                new BoundsComparison(comparator.compare(min.get(), value), comparator.compare(max.get(), value)));
+    }
+
+    @FunctionalInterface
+    interface ZoneBounds {
+        Optional<BoundsComparison> compare(ConnectorLiteral literal);
     }
 
     private static <B, T> LanceZoneMapValueComparator<T> create(Class<B> boundClass,

@@ -24,6 +24,7 @@ import org.apache.doris.connector.spi.ConnectorStatementScopes;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
@@ -101,23 +102,48 @@ final class LanceStatementScope {
                 loader);
     }
 
-    static Optional<ColumnZoneMapStatistics> sharedZoneMapStatistics(ConnectorSession session, LanceTableHandle handle,
-            LanceTableMetadata metadata, String columnName, Supplier<Optional<ColumnZoneMapStatistics>> loader) {
+    static ZoneMapCache zoneMapCache(ConnectorSession session, LanceTableHandle handle, LanceTableMetadata metadata) {
+        // One full four-column scan fits. All snapshots and catalogs in the statement share this allowance.
+        int limit = LanceZoneMapPruner.MAX_PRUNING_COLUMNS * LanceZoneMapStatisticsReader.MAX_ZONES_PER_COLUMN;
         if (session == null) {
-            return loader.get();
+            return new ZoneMapCache(new AtomicInteger(limit));
         }
-        // Share across planning passes, then drop the decoded zones before BE execution. As in
-        // scan-reuse memos, the scope loader only creates a map; the statistics loader runs outside it.
-        String memoKey = ZONEMAP_STATISTICS_NAMESPACE + ":" + session.getCatalogId() + ":" + session.getQueryId();
-        Map<String, Optional<ColumnZoneMapStatistics>> statistics = session.getStatementScope()
-                .computeIfAbsentForPlanning(memoKey, ConcurrentHashMap::new);
-        // Raw separators alias database a:b / table t with database a / table b:t.
-        // Length-prefix every coordinate, including the column, so names may contain any separator.
-        String key = Stream.of(handle.getDbName(), handle.getTableName(),
+        String namespace = ZONEMAP_STATISTICS_NAMESPACE + ":" + session.getQueryId();
+        AtomicInteger remaining = session.getStatementScope().computeIfAbsentForPlanning(namespace,
+                () -> new AtomicInteger(limit));
+        // Length-prefix each coordinate to distinguish e.g. database a:b / table t from database a / table b:t.
+        String snapshot = Stream.of(handle.getDbName(), handle.getTableName(),
                         metadata.getBranch().map(branch -> "branch:" + branch).orElse("main"),
-                        String.valueOf(metadata.getVersion()), columnName)
+                        String.valueOf(metadata.getVersion()))
                 .map(component -> component.length() + ":" + component)
                 .collect(Collectors.joining());
-        return statistics.computeIfAbsent(key, ignored -> loader.get());
+        return session.getStatementScope().computeIfAbsentForPlanning(
+                namespace + ":" + session.getCatalogId() + ":" + snapshot, () -> new ZoneMapCache(remaining));
+    }
+
+    /** A snapshot's planning-only cache. A failed or over-budget read stays a miss for subsequent passes. */
+    static final class ZoneMapCache {
+        private final Map<String, Optional<ColumnZoneMapStatistics>> columns = new ConcurrentHashMap<>();
+        private final AtomicInteger remaining;
+
+        ZoneMapCache(AtomicInteger remaining) {
+            this.remaining = remaining;
+        }
+
+        boolean needsRead(String name) {
+            return !columns.containsKey(name) && remaining.get() > 0;
+        }
+
+        Optional<ColumnZoneMapStatistics> getOrLoad(String name, Supplier<Optional<ColumnZoneMapStatistics>> loader) {
+            return columns.computeIfAbsent(name, ignored -> {
+                if (remaining.get() == 0) {
+                    return Optional.empty();
+                }
+                Optional<ColumnZoneMapStatistics> loaded = loader.get();
+                int count = loaded.map(ColumnZoneMapStatistics::zoneCount).orElse(0);
+                int available = remaining.getAndUpdate(left -> left >= count ? left - count : left);
+                return count <= available ? loaded : Optional.empty();
+            });
+        }
     }
 }

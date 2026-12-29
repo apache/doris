@@ -326,6 +326,33 @@ class LanceZoneMapPrunerTest {
     }
 
     @Test
+    void utf8InReadsEachLongBoundOnlyOnceEvenWhenOnlyTheLastOptionMatches() {
+        List<ConnectorExpression> options = new ArrayList<>();
+        for (int i = 0; i < 63; i++) {
+            options.add(ConnectorLiteral.ofString("m" + i));
+        }
+        String low = "a".repeat(16 * 1024);
+        options.add(ConnectorLiteral.ofString(low));
+        int[] reads = new int[2];
+        ZoneStats zone = new ZoneStats(0, 0, 10, low, "b".repeat(16 * 1024), 0) {
+            @Override
+            public Comparable<?> getMin() {
+                reads[0]++;
+                return super.getMin();
+            }
+
+            @Override
+            public Comparable<?> getMax() {
+                reads[1]++;
+                return super.getMax();
+            }
+        };
+        Assertions.assertTrue(evaluator(ArrowType.Utf8.INSTANCE)
+                .zoneMayMatch(new ConnectorIn(COLUMN, options, false), zone));
+        Assertions.assertArrayEquals(new int[] {1, 1}, reads);
+    }
+
+    @Test
     void largeIntegerTextIsNotAStringConstant() {
         ConnectorLiteral integerText = new ConnectorLiteral(ConnectorType.of("LARGEINT"), "1000");
         Assertions.assertTrue(mayMatch(ArrowType.Utf8.INSTANCE, zone("a", "z", 0),
