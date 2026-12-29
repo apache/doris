@@ -23,6 +23,7 @@ import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.GenericArray;
+import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.BufferFileReader;
@@ -108,7 +109,8 @@ public class PaimonJniScannerTest {
                 .column("v", DataTypes.INT()).option("sequence.field", "seq")
                 .option("fields.v.aggregate-function", "last_value");
         assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(2, 1.0), 10),
-                GenericRow.of(1, GenericRow.of(1, 2.0), 20), null, "seq,v", "struct<b:double>#int",
+                GenericRow.of(1, GenericRow.of(1, 2.0), 20), Collections.emptyList(),
+                "seq,v", "struct<b:double>#int",
                 Collections.singletonMap("b", 1.0), 10);
     }
 
@@ -121,7 +123,7 @@ public class PaimonJniScannerTest {
         GenericRow insert = GenericRow.of(1, new GenericArray(new Object[] {
                 GenericRow.of(1, 4), GenericRow.of(2, 5), GenericRow.of(3, 4)}));
         GenericRow delete = GenericRow.ofKind(RowKind.DELETE, 1, new GenericArray(new Object[] {GenericRow.of(3, 4)}));
-        assertProjectedMerge(schema, insert, delete, null, "v", "array<struct<b:int>>",
+        assertProjectedMerge(schema, insert, delete, Collections.emptyList(), "v", "array<struct<b:int>>",
                 Arrays.asList(Collections.singletonMap("b", 4), Collections.singletonMap("b", 5)));
     }
 
@@ -131,23 +133,63 @@ public class PaimonJniScannerTest {
                 .column("v", DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT())))
                 .option("fields.v.aggregate-function", "first_non_null_value");
         assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(7)), GenericRow.of(1, GenericRow.of(8, 99)),
-                SchemaChange.addColumn(new String[] {"v", "b"}, DataTypes.INT(), null, null),
+                Collections.singletonList(
+                        SchemaChange.addColumn(new String[] {"v", "b"}, DataTypes.INT(), null, null)),
                 "v", "struct<b:int>", Collections.singletonMap("b", null));
     }
 
+    @Test
+    public void projectMapValuesAfterMerge() throws Exception {
+        DataType key = DataTypes.ROW(DataTypes.FIELD(2, "x", DataTypes.INT())).notNull();
+        DataType value = DataTypes.ROW(
+                DataTypes.FIELD(3, "a", DataTypes.INT()), DataTypes.FIELD(4, "b", DataTypes.INT()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.MAP(key, value)))
+                .option("fields.v.aggregate-function", "collect");
+        GenericMap first = new GenericMap(Collections.singletonMap(GenericRow.of(1), GenericRow.of(2, 3)));
+        GenericMap second = new GenericMap(Collections.singletonMap(GenericRow.of(1), GenericRow.of(4, 5)));
+        assertProjectedMerge(schema, GenericRow.of(1, new GenericArray(new Object[] {first})),
+                GenericRow.of(1, new GenericArray(new Object[] {second})), Collections.emptyList(),
+                "v", "array<map<struct<x:int>,struct<b:int>>>",
+                Arrays.asList(
+                        Collections.singletonMap(Collections.singletonMap("x", 1), Collections.singletonMap("b", 3)),
+                        Collections.singletonMap(Collections.singletonMap("x", 1), Collections.singletonMap("b", 5))));
+    }
+
+    @Test
+    public void valueReducersSkipUnrelatedHistoricalCasts() throws Exception {
+        checkHistoricalCast("last_value", 8);
+        checkHistoricalCast("first_non_null_value", 7);
+    }
+
+    private void checkHistoricalCast(String function, int expected) throws Exception {
+        DataType value = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.BOOLEAN()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", value).option("fields.v.aggregate-function", function);
+        String[] path = {"v", "b"};
+        assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(7, null)), GenericRow.of(1, GenericRow.of(8, null)),
+                Arrays.asList(SchemaChange.updateColumnType(path, DataTypes.STRING(), true),
+                        SchemaChange.updateColumnType(path, DataTypes.DATE(), true)),
+                "v", "struct<a:int>", Collections.singletonMap("a", expected));
+    }
+
     private void assertProjectedMerge(Schema.Builder schema, GenericRow first, GenericRow second,
-            SchemaChange change, String fields, String types, Object... expected) throws Exception {
+            List<SchemaChange> changes, String fields, String types, Object... expected) throws Exception {
         org.apache.doris.jni.spi.utils.OffHeap.setTesting();
         try (org.apache.paimon.catalog.Catalog catalog = new org.apache.paimon.catalog.FileSystemCatalog(
-                LocalFileIO.create(), new org.apache.paimon.fs.Path(temporaryFolder.toUri()))) {
+                LocalFileIO.create(), new org.apache.paimon.fs.Path(
+                        Files.createTempDirectory(temporaryFolder, "merge").toUri()))) {
             catalog.createDatabase("db", false);
             Identifier id = Identifier.create("db", "merge");
             catalog.createTable(id, schema.primaryKey("id").option("bucket", "1").option("write-only", "true")
                     .option("deletion-vectors.enabled", "false").option("merge-engine", "aggregation").build(), false);
             Table table = catalog.getTable(id);
             for (GenericRow row : Arrays.asList(first, second)) {
-                if (row == second && change != null) {
-                    catalog.alterTable(id, Collections.singletonList(change), false);
+                if (row == second) {
+                    for (SchemaChange change : changes) {
+                        catalog.alterTable(id, Collections.singletonList(change), false);
+                    }
                     table = catalog.getTable(id);
                 }
                 BatchWriteBuilder builder = table.newBatchWriteBuilder();

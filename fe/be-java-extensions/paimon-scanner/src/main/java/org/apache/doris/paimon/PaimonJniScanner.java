@@ -28,6 +28,9 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
+import org.apache.paimon.io.DataFileMeta;
+import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
+import org.apache.paimon.mergetree.compact.aggregate.AggregateMergeFunction;
 import org.apache.paimon.options.MemorySize;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.predicate.Predicate;
@@ -62,6 +65,7 @@ import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.TimestampType;
 import org.apache.paimon.types.VariantType;
 import org.apache.paimon.utils.ChainTableUtils;
+import org.apache.paimon.utils.NestedProjectedRow;
 import org.apache.paimon.utils.StringUtils;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -308,7 +312,7 @@ public class PaimonJniScanner extends JniScanner {
         RowType outputType = new RowType(currentFields);
         boolean projectMerge = hasReadTypeProjection && dataSource instanceof FileStoreTable
                 && restoreMergeInputs((FileStoreTable) dataSource, authSplit == null ? split : authSplit.split(),
-                        policyTableType, currentFields, readFields);
+                        currentFields, readFields);
         if (repairPolicy) {
             PaimonTimestampQueryAuth.addPolicyFields(
                     authSplit.authResult(), policyTableType, readFields, currentFields);
@@ -336,44 +340,85 @@ public class PaimonJniScanner extends JniScanner {
         // non-timestamp predicates remain useful for Paimon file and row pruning.
         readBuilder.withFilter(getPredicates());
         reader = newReadWithOptionalIOManager(readBuilder).executeFilter().createReader(split);
-        if (repairPolicy) {
+        if (projectMerge) {
+            // Project by field ID without rebuilding maps: Parquet ROW keys do not support hashCode().
+            NestedProjectedRow projection = NestedProjectedRow.create(
+                    new RowType(repairPolicy ? currentFields : readFields),
+                    repairPolicy ? outputType : new RowType(outputReadFields));
+            if (projection != null) {
+                reader = reader.transform(projection::replaceRow);
+            }
+        } else if (repairPolicy) {
             reader = PaimonTimestampQueryAuth.projectOutput(reader, new RowType(currentFields), outputType);
-        } else if (projectMerge) {
-            reader = PaimonTimestampQueryAuth.projectOutput(reader, new RowType(readFields),
-                    new RowType(outputReadFields));
         }
         // Decode with the types that were REQUESTED, not the table's: a pruned nested column comes back
         // narrow, and taking table.rowType() here would misalign every one of them.
         paimonDataTypeList = outputReadFields.stream().map(DataField::type).collect(Collectors.toList());
     }
 
-    private boolean restoreMergeInputs(FileStoreTable source, Split split, RowType tableType,
+    private boolean restoreMergeInputs(FileStoreTable source, Split split,
             List<DataField> currentFields, List<DataField> readFields) {
-        if (!(split instanceof DataSplit) || ((DataSplit) split).isStreaming()
+        // Multi-branch tables never use the Rust reader and can have independent merge rules.
+        if (source instanceof FallbackReadFileStoreTable
+                || !(split instanceof DataSplit) || ((DataSplit) split).isStreaming()
                 || ((DataSplit) split).rawConvertible() || source.primaryKeys().isEmpty()) {
             return false;
         }
         // On Rust fallback, Java adds missing sequence columns but keeps partially projected ones.
         // Merge complete values first: pruning can change ordering, equality and even parent nullness.
         CoreOptions options = source.coreOptions();
-        boolean reduce = options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE
-                || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
-        List<String> sequence = options.sequenceField();
+        RowType tableType = source.rowType();
+        List<String> sequence = new ArrayList<>(options.sequenceField());
+        boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
+        if (partial) {
+            source.options().keySet().stream().filter(PartialUpdateMergeFunction::isSequenceGroupOption)
+                    .forEach(key -> sequence.addAll(PartialUpdateMergeFunction.sequenceGroupOrderingFields(key)));
+        }
+        Integer oldestMaxId = null;
         boolean changed = false;
         for (int i = 0; i < currentFields.size(); i++) {
             DataField field = currentFields.get(i);
-            if ((!reduce && !sequence.contains(field.name())) || !tableType.containsField(field.name())) {
+            if (!tableType.containsField(field.name())) {
                 continue;
             }
             DataField full = tableType.getField(field.name());
-            if (!field.type().equals(full.type()) && field.isPrunedFrom(full)) {
-                currentFields.set(i, full);
-                readFields.set(i, requiresDatetimeV2PrecisionRepair
-                        ? full.newType(createSafeTimestampReadType(full.type())) : full);
-                changed = true;
+            if (field.type().equals(full.type()) || !field.isPrunedFrom(full)) {
+                continue;
             }
+            if (!sequence.contains(field.name())) {
+                if (!partial && options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
+                    continue;
+                }
+                String function = AggregateMergeFunction.getAggFuncName(
+                        field.name(), options, source.primaryKeys(), sequence);
+                // A positional reducer needs no siblings. Reading one can force an invalid historical cast.
+                if ("first_value".equals(function) || "last_value".equals(function)) {
+                    continue;
+                }
+                if ("first_non_null_value".equals(function)
+                        || "last_non_null_value".equals(function) || "first_not_null_value".equals(function)) {
+                    // Null-skipping reducers need an older child only if the requested children
+                    // may all be missing. Paimon assigns increasing IDs when adding fields.
+                    if (oldestMaxId == null) {
+                        oldestMaxId = oldestSchemaMaxId(source, (DataSplit) split);
+                    }
+                    if (RowType.currentHighestFieldId(Collections.singletonList(field)) <= oldestMaxId) {
+                        continue;
+                    }
+                }
+            }
+            currentFields.set(i, full);
+            readFields.set(i, requiresDatetimeV2PrecisionRepair
+                    ? full.newType(createSafeTimestampReadType(full.type())) : full);
+            changed = true;
         }
         return changed;
+    }
+
+    private static int oldestSchemaMaxId(FileStoreTable source, DataSplit split) {
+        long current = source.schema().id();
+        long oldest = split.dataFiles().stream().mapToLong(DataFileMeta::schemaId).min().orElse(current);
+        return oldest == current ? Integer.MAX_VALUE : source.schemaManager().schema(oldest).highestFieldId();
     }
 
     private static Table dataSource(Table source) {
