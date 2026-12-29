@@ -64,8 +64,8 @@ coordinates; the AGS1 reader authenticates complete blocks and exposes plaintext
 while the descriptor and disk File Cache retain trusted ciphertext length and bytes.
 Avro does not enable Parquet/ORC physical split refinement. Native
 readers validate both marker and descriptor before I/O or COUNT shortcuts.
-Shared scan parameters retain their first protected marker after publication;
-each range keeps its physical format for mixed Parquet/ORC reader dispatch.
+Shared scan parameters retain the first protected marker.
+Each range still selects its own Parquet, ORC or Avro reader.
 Plaintext wire values and absent descriptors retain their existing behavior.
 
 The pipeline task builder validates assigned file parameters and ranges before
