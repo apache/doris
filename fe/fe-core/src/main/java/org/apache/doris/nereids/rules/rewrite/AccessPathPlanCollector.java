@@ -327,7 +327,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                     && allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
                 // A projection introduced below an aggregate must preserve the consumer's requirements.
                 for (CollectAccessPathResult access : allSlotToAccessPaths.get(output.getExprId().asInt())) {
-                    exprCollector.collectProjected(output.child(0), access);
+                    exprCollector.collectProjected(output.child(0), output.getDataType(), access);
                 }
             } else {
                 exprCollector.collect(output);
@@ -388,13 +388,18 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         // UNION ALL forwards values positionally. DISTINCT consumes entire values for equality.
         // Keep these paths out of physical pruning, which must also handle complex literals.
         if (logicalOnly && union.getQualifier() == Qualifier.ALL) {
+            AccessPathExpressionCollector expressions = new AccessPathExpressionCollector(
+                    context, allSlotToAccessPaths, false, skipMetaPath, true);
             List<Slot> output = union.getOutput();
             for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
                 for (int i = 0; i < inputs.size(); i++) {
                     Slot input = inputs.get(i);
                     if (input.getDataType() instanceof NestedColumnPrunable) {
-                        allSlotToAccessPaths.putAll(input.getExprId().asInt(),
-                                List.copyOf(allSlotToAccessPaths.get(output.get(i).getExprId().asInt())));
+                        Slot result = output.get(i);
+                        for (CollectAccessPathResult access : List.copyOf(
+                                allSlotToAccessPaths.get(result.getExprId().asInt()))) {
+                            expressions.collectProjected(input, result.getDataType(), access);
+                        }
                     }
                 }
             }

@@ -21,7 +21,6 @@ import org.apache.doris.analysis.ColumnAccessPathType;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.rules.rewrite.AccessPathExpressionCollector.CollectorContext;
-import org.apache.doris.nereids.rules.rewrite.NestedColumnPruning.DataTypeAccessTree;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference;
 import org.apache.doris.nereids.trees.expressions.ArrayItemReference.ArrayItemSlot;
@@ -35,6 +34,7 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayCount;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayEnumerate;
@@ -42,6 +42,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayExists;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFirst;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFirstIndex;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFlatten;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayLast;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayLastIndex;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
@@ -49,15 +50,23 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMatchAll
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMatchAny;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopBack;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopFront;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushBack;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushFront;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayRepeat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayShuffle;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySplit;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayWithConstant;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayZip;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DeduplicateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
@@ -66,7 +75,9 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsEn
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsKey;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsValue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromArrays;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromEntries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
@@ -94,7 +105,6 @@ import java.util.LinkedList;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
-import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Set;
 import java.util.Stack;
@@ -130,17 +140,11 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         expression.accept(this, new CollectorContext(statementContext, bottomPredicate));
     }
 
-    void collectProjected(Expression input, CollectAccessPathResult access) {
+    void collectProjected(Expression input, DataType outputType, CollectAccessPathResult access) {
         CollectorContext context = new CollectorContext(statementContext, access.isPredicate());
-        context.setType(access.getType());
-        List<String> path = access.getPath();
-        context.accessPathBuilder.addSuffix(path.subList(1, path.size()));
-        // A projected map array shares its parent's offsets and nullness. Its elements
-        // still need the original expression to translate a key or value access.
-        if (path.size() == 2 && access.getType() == ColumnAccessPathType.META) {
-            input = normalizeMapArrayProducer(input);
-        }
-        input.accept(this, context);
+        context.type = access.getType();
+        context.accessPathBuilder.addSuffix(access.getPath().subList(1, access.getPath().size()));
+        collectAs(input, outputType, context);
     }
 
     void collectGeneratorCardinality(Expression input) {
@@ -163,22 +167,182 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         return expr.accept(this, context);
     }
 
-    @Override
-    public Void visit(Expression expr, CollectorContext context) {
-        // Length and validity consume the shapes of these arrays. Split masks
-        // and map keys still affect the result and must keep their value paths.
-        if (logicalOnly && context.type == ColumnAccessPathType.META
-                && context.accessPathBuilder.getPathList().size() == 1
-                && (expr instanceof ArrayZip || expr instanceof ArraySplit || expr instanceof ArrayReverseSplit
-                        || expr instanceof MapFromArrays)) {
+    // Constructor outputs add or remove nesting levels. Translate only the requested
+    // suffix, but always consume masks, repetition counts and keys used for deduplication.
+    private boolean collectConstructor(Expression expr, CollectorContext context) {
+        List<String> path = context.accessPathBuilder.getPathList();
+        boolean metadata = isRootContainerMetadata(context);
+        if (expr instanceof ArraySplit || expr instanceof ArrayReverseSplit) {
+            collectInput(expr.child(0), metadata ? context : suffix(context, 1));
+            expr.child(1).accept(this, context.fresh());
+        } else if (expr instanceof ArrayZip) {
+            boolean pairValidity = context.type == ColumnAccessPathType.META && path.size() == 2;
             for (int i = 0; i < expr.arity(); i++) {
-                CollectorContext child = new CollectorContext(context.statementContext, context.bottomFilter);
-                if (expr instanceof ArrayZip || i == (expr instanceof MapFromArrays ? 1 : 0)) {
-                    collectOffsets(expr.child(i), child);
+                boolean otherField = path.size() >= 2
+                        && !path.get(1).equals(StructField.DEFAULT_FIELD_NAME + (i + 1));
+                if (metadata || pairValidity || otherField) {
+                    collectOffsets(expr.child(i), context.fresh());
                 } else {
-                    expr.child(i).accept(this, child);
+                    CollectorContext input = suffix(context, 2);
+                    input.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
+                    expr.child(i).accept(this, input);
                 }
             }
+        } else if (expr instanceof ArrayFlatten) {
+            CollectorContext input = copyContext(context);
+            DataType type = expr.child(0).getDataType();
+            while (type instanceof ArrayType array && array.getItemType().isArrayType()) {
+                input.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
+                type = array.getItemType();
+            }
+            collectInput(expr.child(0), input);
+        } else if (expr instanceof Array || expr instanceof ArrayPushBack || expr instanceof ArrayPushFront
+                || expr instanceof ArrayWithConstant || expr instanceof ArrayRepeat) {
+            for (int i = 0; i < expr.arity(); i++) {
+                if (i == 0 && (expr instanceof ArrayPushBack || expr instanceof ArrayPushFront)) {
+                    collectBranch(expr, expr.child(i), context);
+                } else if ((expr instanceof ArrayWithConstant && i == 0) || (expr instanceof ArrayRepeat && i == 1)) {
+                    expr.child(i).accept(this, context.fresh());
+                } else {
+                    CollectorContext item = metadata ? context.validity() : suffix(context, 1);
+                    collectAs(expr.child(i), ((ArrayType) expr.getDataType()).getItemType(), item);
+                }
+            }
+        } else if (expr instanceof CreateStruct || expr instanceof CreateNamedStruct) {
+            int step = expr instanceof CreateNamedStruct ? 2 : 1;
+            List<StructField> fields = ((StructType) expr.getDataType()).getFields();
+            for (int i = 0; i < fields.size(); i++) {
+                boolean selected = !metadata && (path.isEmpty() || fields.get(i).getName().equals(path.get(0)));
+                expr.child(step * (i + 1) - 1).accept(this, selected ? suffix(context, 1) : context.validity());
+            }
+        } else if (expr instanceof MapFromArrays || expr instanceof CreateMap
+                || expr instanceof MapFromEntries || expr instanceof DeduplicateMap) {
+            collectMapConstructor(expr, context);
+        } else {
+            return false;
+        }
+        return true;
+    }
+
+    private void collectMapConstructor(Expression expr, CollectorContext context) {
+        List<String> path = context.accessPathBuilder.getPathList();
+        boolean keysOnly = isRootContainerMetadata(context)
+                || (!path.isEmpty() && AccessPathInfo.ACCESS_MAP_KEYS.equals(path.get(0)));
+        if (expr instanceof DeduplicateMap) {
+            CollectorContext input = keysOnly ? context.fresh() : suffix(context, 1);
+            input.accessPathBuilder.addPrefix(keysOnly ? AccessPathInfo.ACCESS_MAP_KEYS : AccessPathInfo.ACCESS_ALL);
+            expr.child(0).accept(this, input);
+        } else if (expr instanceof MapFromEntries) {
+            Expression entries = expr.child(0);
+            if (entries.getDataType() instanceof ArrayType array && array.getItemType() instanceof StructType pair) {
+                // Every entry's key and parent validity affect which entries survive.
+                for (int i = 0; i < (keysOnly ? 1 : 2); i++) {
+                    CollectorContext input = i == 0 ? context.fresh() : suffix(context, 1);
+                    input.accessPathBuilder.addPrefix(pair.getFields().get(i).getName());
+                    input.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
+                    entries.accept(this, input);
+                }
+            } else {
+                entries.accept(this, context.fresh());
+            }
+        } else {
+            DataType valueType = ((MapType) expr.getDataType()).getValueType();
+            for (int i = 0; i < expr.arity(); i += 2) {
+                expr.child(i).accept(this, context.fresh());
+                Expression values = expr.child(i + 1);
+                if (expr instanceof MapFromArrays) {
+                    if (keysOnly) {
+                        collectOffsets(values, context.fresh());
+                    } else {
+                        CollectorContext input = suffix(context, 1);
+                        input.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
+                        values.accept(this, input);
+                    }
+                } else {
+                    collectAs(values, valueType, keysOnly ? context.validity() : suffix(context, 1));
+                }
+            }
+        }
+    }
+
+    private static CollectorContext suffix(CollectorContext context, int skip) {
+        CollectorContext input = context.fresh();
+        List<String> path = context.accessPathBuilder.getPathList();
+        if (path.size() > skip) {
+            input.accessPathBuilder.addSuffix(path.subList(skip, path.size()));
+            input.type = context.type;
+        }
+        return input;
+    }
+
+    private void collectInput(Expression input, CollectorContext context) {
+        (isRootContainerMetadata(context) ? normalizeMapArrayProducer(input) : input).accept(this, context);
+    }
+
+    private void collectBranch(Expression result, Expression input, CollectorContext context) {
+        if (logicalOnly && !context.accessPathBuilder.isEmpty()
+                && input.getDataType() instanceof NestedColumnPrunable) {
+            collectAs(input, result.getDataType(), copyContext(context));
+        } else {
+            input.accept(this, copyContext(context));
+        }
+    }
+
+    private void collectAs(Expression input, DataType resultType, CollectorContext context) {
+        // Conditional expressions and UNION ALL match struct fields by position. Each
+        // input can keep its own field names even when no explicit CAST remains.
+        if (!context.accessPathBuilder.isEmpty() && input.getDataType() instanceof NestedColumnPrunable
+                && !input.getDataType().equals(resultType)) {
+            context = translatePath(input.getDataType(), resultType, context);
+        }
+        collectInput(input, context);
+    }
+
+    private CollectorContext translatePath(DataType source, DataType result, CollectorContext context) {
+        if (!(result instanceof NestedColumnPrunable) || (!logicalOnly && incompatibleCast(source, result, false))) {
+            return context.fresh();
+        }
+        CollectorContext translated = copyContext(context);
+        List<String> path = translated.accessPathBuilder.accessPath;
+        boolean metadata = context.type == ColumnAccessPathType.META;
+        int end = metadata ? path.size() - 1 : path.size();
+        for (int i = 0; i < end; i++) {
+            if (source instanceof StructType struct && result instanceof StructType target) {
+                StructField selected = target.getField(path.get(i));
+                int ordinal = selected == null ? -1 : target.getFields().indexOf(selected);
+                if (ordinal < 0 || ordinal >= struct.getFields().size()) {
+                    return context.fresh();
+                }
+                StructField field = struct.getFields().get(ordinal);
+                path.set(i, field.getName());
+                source = field.getDataType();
+                result = target.getFields().get(ordinal).getDataType();
+            } else if (source instanceof ArrayType array && result instanceof ArrayType target) {
+                source = array.getItemType();
+                result = target.getItemType();
+            } else if (source instanceof MapType map && result instanceof MapType target) {
+                // A lookup (*) consumes all keys but follows the remaining path on values.
+                // A key conversion can collapse entries even when only values are requested.
+                if (incompatibleCast(map.getKeyType(), target.getKeyType(), true)) {
+                    return context.fresh();
+                }
+                boolean keys = AccessPathInfo.ACCESS_MAP_KEYS.equals(path.get(i));
+                source = keys ? map.getKeyType() : map.getValueType();
+                result = keys ? target.getKeyType() : target.getValueType();
+            } else {
+                return context.fresh();
+            }
+        }
+        // Renames preserve container offsets and validity. A value conversion may change both.
+        if (metadata && !source.equals(result) && (!logicalOnly || incompatibleCast(source, result, true))) {
+            return context.fresh();
+        }
+        return translated;
+    }
+
+    @Override
+    public Void visit(Expression expr, CollectorContext context) {
+        if (logicalOnly && !context.accessPathBuilder.isEmpty() && collectConstructor(expr, context)) {
             return null;
         }
         // Indices depend only on the input offsets, even when their values are projected.
@@ -188,7 +352,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         }
         if (logicalOnly && (expr instanceof Coalesce || expr instanceof Nvl || expr instanceof ArrayConcat)) {
             for (Expression child : expr.children()) {
-                child.accept(this, copyContext(context));
+                collectBranch(expr, child, context);
             }
             return null;
         }
@@ -197,14 +361,15 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                     new CollectorContext(context.statementContext, context.bottomFilter)));
             for (WhenClause clause : branches.getWhenClauses()) {
                 clause.getOperand().accept(this, new CollectorContext(context.statementContext, context.bottomFilter));
-                clause.getResult().accept(this, copyContext(context));
+                collectBranch(expr, clause.getResult(), context);
             }
-            branches.getDefaultValue().ifPresent(value -> value.accept(this, copyContext(context)));
+            branches.getDefaultValue().ifPresent(value -> collectBranch(expr, value, context));
             return null;
         }
         // These operators copy whole elements without inspecting them. Masks, sort keys
         // and bounds still need their own paths, independently of the consumer.
-        if (logicalOnly && (expr instanceof ArrayFilter || expr instanceof ArraySlice || expr instanceof ArraySortBy
+        if (logicalOnly && (expr instanceof ArrayFilter || expr instanceof MapFilter
+                || expr instanceof ArraySlice || expr instanceof ArraySortBy
                 || expr instanceof ArrayPopBack || expr instanceof ArrayPopFront || expr instanceof ArrayShuffle
                 || expr instanceof TrimArray
                 || (expr instanceof Reverse && expr.child(0).getDataType().isArrayType()))) {
@@ -446,27 +611,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visitCast(Cast cast, CollectorContext context) {
-        if (!context.accessPathBuilder.isEmpty()
-                && cast.getDataType() instanceof NestedColumnPrunable
-                && cast.child().getDataType() instanceof NestedColumnPrunable
-                && !mapTypeIsChanged(cast.child().getDataType(), cast.getDataType(), false)) {
-
-            DataTypeAccessTree castTree = DataTypeAccessTree.of(
-                    cast.getDataType(), ColumnAccessPathType.DATA);
-            DataTypeAccessTree originTree = DataTypeAccessTree.of(
-                    cast.child().getDataType(), ColumnAccessPathType.DATA);
-
-            List<String> replacePath = new ArrayList<>(context.accessPathBuilder.getPathList());
-            if (originTree.replacePathByAnotherTree(castTree, replacePath, 0, context.type)) {
-                CollectorContext castContext = new CollectorContext(context.statementContext, context.bottomFilter);
-                castContext.accessPathBuilder.accessPath.addAll(replacePath);
-                castContext.setType(context.type);
-                return continueCollectAccessPath(cast.child(), castContext);
-            }
+        if (!context.accessPathBuilder.isEmpty() && cast.child().getDataType() instanceof NestedColumnPrunable) {
+            return cast.child().accept(this, translatePath(cast.child().getDataType(), cast.getDataType(), context));
         }
-        return cast.child(0).accept(this,
-                new CollectorContext(context.statementContext, context.bottomFilter)
-        );
+        return cast.child().accept(this, context.fresh());
     }
 
     @Override
@@ -943,8 +1091,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     public Void visitIf(If ifExpr, CollectorContext context) {
         if (logicalOnly || isUnderIsNull(context.accessPathBuilder.accessPath)) {
             ifExpr.getCondition().accept(this, new CollectorContext(context.statementContext, context.bottomFilter));
-            ifExpr.getTrueValue().accept(this, copyContext(context));
-            ifExpr.getFalseValue().accept(this, copyContext(context));
+            collectBranch(ifExpr, ifExpr.getTrueValue(), context);
+            collectBranch(ifExpr, ifExpr.getFalseValue(), context);
             return null;
         }
         return visit(ifExpr, context);
@@ -1049,6 +1197,17 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             this.accessPathBuilder = new AccessPathBuilder();
             this.bottomFilter = bottomFilter;
             this.type = ColumnAccessPathType.DATA;
+        }
+
+        private CollectorContext fresh() {
+            return new CollectorContext(statementContext, bottomFilter);
+        }
+
+        private CollectorContext validity() {
+            CollectorContext result = fresh();
+            result.type = ColumnAccessPathType.META;
+            result.accessPathBuilder.addSuffix(AccessPathInfo.ACCESS_NULL);
+            return result;
         }
 
         public ColumnAccessPathType getType() {
@@ -1164,45 +1323,30 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 .orElse(false);
     }
 
-    // if the map type is changed, we can not prune the type, because the map type need distinct the keys,
-    // e.g. select map_values(cast(map(3.0, 1, 3.1, 2) as map<int, int>));
-    // the result is [2] because the keys: 3.0 and 3.1 will cast to 3 and the second entry remained.
-    // backend will throw exception because it can not only access the values without the cast keys,
-    // so we should check whether the map type is changed, if not changed, we can prune the type.
-    private static boolean mapTypeIsChanged(DataType originType, DataType castType, boolean inMap) {
-        if (originType.isMapType()) {
-            MapType originMapType = (MapType) originType;
-            MapType castMapType = (MapType) castType;
-            if (mapTypeIsChanged(originMapType.getKeyType(), castMapType.getKeyType(), true)
-                    || mapTypeIsChanged(originMapType.getValueType(), castMapType.getValueType(), true)) {
+    // Physical pruning must preserve conversions inside maps. For metadata paths
+    // compare every leaf type by position, allowing only field names to change.
+    private static boolean incompatibleCast(DataType origin, DataType target, boolean compareLeaves) {
+        if (origin instanceof MapType map && target instanceof MapType cast) {
+            return incompatibleCast(map.getKeyType(), cast.getKeyType(), true)
+                    || incompatibleCast(map.getValueType(), cast.getValueType(), true);
+        }
+        if (origin instanceof StructType struct && target instanceof StructType cast) {
+            List<StructField> fields = struct.getFields();
+            if (fields.size() != cast.getFields().size()) {
                 return true;
             }
-            return false;
-        } else if (originType.isStructType()) {
-            StructType originStructType = (StructType) originType;
-            StructType castStructType = (StructType) castType;
-            List<Entry<String, StructField>> originFields
-                    = new ArrayList<>(originStructType.getNameToFields().entrySet());
-            List<Entry<String, StructField>> castFields
-                    = new ArrayList<>(castStructType.getNameToFields().entrySet());
-
-            for (int i = 0; i < originFields.size(); i++) {
-                DataType originFieldType = originFields.get(i).getValue().getDataType();
-                DataType castFieldType = castFields.get(i).getValue().getDataType();
-                if (mapTypeIsChanged(originFieldType, castFieldType, inMap)) {
+            for (int i = 0; i < fields.size(); i++) {
+                if (incompatibleCast(fields.get(i).getDataType(), cast.getFields().get(i).getDataType(),
+                        compareLeaves)) {
                     return true;
                 }
             }
             return false;
-        } else if (originType.isArrayType()) {
-            ArrayType originArrayType = (ArrayType) originType;
-            ArrayType castArrayType = (ArrayType) castType;
-            return mapTypeIsChanged(originArrayType.getItemType(), castArrayType.getItemType(), inMap);
-        } else if (inMap) {
-            return !originType.equals(castType);
-        } else {
-            // other type changed which not in map will not affect the map
-            return false;
         }
+        if (origin instanceof ArrayType array && target instanceof ArrayType cast) {
+            return incompatibleCast(array.getItemType(), cast.getItemType(), compareLeaves);
+        }
+        return origin instanceof NestedColumnPrunable || target instanceof NestedColumnPrunable
+                || (compareLeaves && !origin.equals(target));
     }
 }

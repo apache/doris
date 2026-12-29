@@ -4970,6 +4970,54 @@ public class PaimonScanPlanProviderTest {
         return handle;
     }
 
+    @Test
+    public void countUsesPrimaryKeysOfTheSelectedBranch(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            List<FileStoreTable> tables = new ArrayList<>();
+            for (String name : List.of("main", "backup")) {
+                Identifier id = Identifier.create("db", name);
+                Schema.Builder schema = Schema.newBuilder().column("p", DataTypes.INT().notNull())
+                        .column("id", DataTypes.INT().notNull()).partitionKeys("p")
+                        .option("bucket", "1").option("bucket-key", "id").option("write-only", "true");
+                if (name.equals("backup")) {
+                    schema.primaryKey("p", "id").option("deletion-vectors.enabled", "false");
+                }
+                catalog.createTable(id, schema.build(), false);
+                tables.add((FileStoreTable) catalog.getTable(id));
+            }
+            writeLegacyRows(tables.get(0), GenericRow.of(1, 10));
+            writeLegacyRows(tables.get(1), GenericRow.ofKind(RowKind.DELETE, 2, 1), GenericRow.of(2, 2));
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = new FallbackReadFileStoreTable(tables.get(0), tables.get(1), true);
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+            PaimonTableHandle handle = new PaimonTableHandle("db", "main", List.of(), List.of());
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
+                    List.of(new PaimonColumnHandle("id", 1))).countPushdown(true).build();
+            List<ConnectorScanRange> ranges = provider.planScan(sessionWithProps(Map.of()), request);
+            Assertions.assertEquals(2, ranges.size());
+            long count = 0;
+            for (ConnectorScanRange range : ranges) {
+                Map<String, String> properties = range.getProperties();
+                if (properties.containsKey("paimon.row_count")) {
+                    Assertions.assertEquals("1", properties.get("paimon.row_count"));
+                    count++;
+                } else {
+                    Split split = InstantiationUtil.deserializeObject(
+                            Base64.getDecoder().decode(properties.get("paimon.split")), getClass().getClassLoader());
+                    try (RecordReader<InternalRow> reader = ops.table.newReadBuilder().newRead().createReader(split)) {
+                        List<Integer> ids = new ArrayList<>();
+                        reader.forEachRemaining(row -> ids.add(row.getInt(1)));
+                        Assertions.assertEquals(List.of(2), ids);
+                        count += ids.size();
+                    }
+                }
+            }
+            Assertions.assertEquals(2, count);
+        }
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"parquet", "orc", "avro"})
     public void legacyDeleteStatsCannotBypassMerge(String format, @TempDir Path warehouse) throws Exception {

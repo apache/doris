@@ -63,7 +63,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean deletionVectors;
     private final boolean requiresReduction;
     private final boolean incompatibleRetractions;
-    private final boolean snapshotOrdering;
+    private final boolean requiresJavaMerge;
     private final boolean ignorePersistedDeletes;
     private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
@@ -72,18 +72,63 @@ final class PaimonRustReaderCapabilities {
         this.schema = table.schema();
         CoreOptions options = table.coreOptions();
         deletionVectors = options.deletionVectorsEnabled();
-        snapshotOrdering = options.snapshotSequenceOrdering();
         ignorePersistedDeletes = options.ignoreDelete()
                 && (options.mergeEngine() == CoreOptions.MergeEngine.DEDUPLICATE
                         || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE);
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
+        requiresJavaMerge = options.snapshotSequenceOrdering()
+                || (schema != null && !schema.primaryKeys().isEmpty()
+                        && needsJavaMergeTypes(schema, options, requiresReduction));
         // Partial-update sequence groups run the same field reducers as aggregation.
         incompatibleRetractions = schema != null && requiresReduction
                 && schema.fields().stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
                 && hasCompatibleAggregates(schema);
+    }
+
+    private static boolean needsJavaMergeTypes(TableSchema schema, CoreOptions options, boolean reduction) {
+        Set<String> compared = new HashSet<>(schema.trimmedPrimaryKeys());
+        compared.addAll(options.sequenceField());
+        if (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+            for (String key : schema.options().keySet()) {
+                if (key.startsWith("fields.") && key.endsWith(".sequence-group")) {
+                    compared.addAll(List.of(sequenceGroupNames(key).split(",")));
+                }
+            }
+        }
+        for (DataField field : schema.fields()) {
+            if (compared.contains(field.name()) && needsJavaComparison(field.type())) {
+                return true;
+            }
+            // Reducers can concatenate a typed null with a decoded value. Rust widens
+            // nested fields to nullable on read, but builds nulls from the declared type.
+            if (reduction && hasRequiredChild(field.type()) && !schema.primaryKeys().contains(field.name())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static String sequenceGroupNames(String key) {
+        int end = key.length() - ".sequence-group".length();
+        return end > "fields.".length() ? key.substring("fields.".length(), end) : "";
+    }
+
+    private static boolean needsJavaComparison(DataType type) {
+        // Java canonicalizes NaNs and compares map sizes first. Arrow orders by
+        // floating-point bits and compares map entries lexicographically.
+        if (type.is(DataTypeFamily.APPROXIMATE_NUMERIC) || type instanceof MapType || type.is(DataTypeRoot.MULTISET)) {
+            return true;
+        }
+        return type.is(DataTypeFamily.CONSTRUCTED) && DataTypeChecks.getNestedTypes(type).stream()
+                .anyMatch(PaimonRustReaderCapabilities::needsJavaComparison);
+    }
+
+    private static boolean hasRequiredChild(DataType type) {
+        return type.is(DataTypeFamily.CONSTRUCTED) && DataTypeChecks.getNestedTypes(type).stream()
+                .anyMatch(child -> !child.isNullable() || hasRequiredChild(child));
     }
 
     boolean requiresDeleteCounts() {
@@ -101,8 +146,7 @@ final class PaimonRustReaderCapabilities {
                 : requiresReduction || !split.rawConvertible()
                         // Audit reads preserve the raw flag but the SDK still merges unknown deletes.
                         || split.dataFiles().stream().anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L));
-        // Java orders conflicts by commit snapshot here. Rust compares physical writer sequences.
-        if (merge && (snapshotOrdering || split.dataFiles().size() > MAX_MERGE_FILES)) {
+        if (merge && (requiresJavaMerge || split.dataFiles().size() > MAX_MERGE_FILES)) {
             return false;
         }
         long rows = 0;
@@ -332,7 +376,7 @@ final class PaimonRustReaderCapabilities {
                     return false;
                 }
                 if (key.endsWith(".sequence-group")) {
-                    String names = key.substring("fields.".length(), key.length() - ".sequence-group".length());
+                    String names = sequenceGroupNames(key);
                     if (!compatibleNames(names) || !compatibleNames(options.get(key))) {
                         return false;
                     }

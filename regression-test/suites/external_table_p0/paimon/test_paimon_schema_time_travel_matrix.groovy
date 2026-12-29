@@ -652,6 +652,29 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("select array_enumerate(events)[2] from shape_history", [[2]])
                 check("""select size(array_zip(events,events)), size(array_split(events,[false,true])),
                         size(map_from_arrays([10,20],events)) from shape_history""", [[2,2,2]])
+                // Project through constructed containers without requesting the replaced detail field.
+                check("""select size(array_split(events,[false,true])[1]),
+                        map_keys(map_from_arrays([10,20],events))[1],
+                        struct_element(struct_element(array_zip(events,events)[1],'col1'),'keep')
+                        from shape_history""", [[1,10,7]])
+                check("""select size(array_flatten(events)), size(array_pushback(events,events[1])),
+                        size(array_pushfront(events,events[1])), size(array_repeat(events[1],2)),
+                        size(array_with_constant(2,events[1])), map_size(map(10,events[1]))
+                        from shape_history""", [[2,3,3,2,2,1]])
+                check("""select map_size(map_filter(m,[true])), map_size(map_from_entries(map_entries(m))),
+                        map_size(deduplicate_map(m)) from pair_history""", [[1,1,1]])
+                check("""select struct_element(element_at(cast(m as
+                        map<string,struct<renamed:int,detail:struct<b:int>>>),'k'),'renamed')
+                        from pair_history""", [[7]])
+                check("""select size(cast(events as array<struct<renamed:int,detail:struct<b:int>>>))
+                        from shape_history""", [[2]])
+                check("""select if(cast(payload as struct<renamed:int,detail:struct<b:int>>) is null,1,0)
+                        from sibling_history order by id""", [[0],[0]])
+                test {
+                    sql """select struct_element(struct_element(array_zip(events,events)[1],'col1'),'detail')
+                            from shape_history"""
+                    exception "no common child"
+                }
                 check("""select id from stable_events inner join unnest(events) as x(e)
                         on struct_element(e,'detail')=7""", [[1]])
                 check('select size(payload) from cardinality_history$binlog', [[1]])

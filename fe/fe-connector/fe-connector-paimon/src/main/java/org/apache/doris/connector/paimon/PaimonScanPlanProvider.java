@@ -1116,11 +1116,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 CoreOptions.FILE_FORMAT.key(), "parquet");
 
         boolean audit = "audit_log".equals(paimonHandle.getSysTableName());
+        // A fallback pair must agree on column types, but the branches can have different keys.
+        Table keySource = !audit && usesFallbackRead(table, paimonHandle)
+                ? withSchemaHistoryAuthentication(() -> resolveTimestampHistoryTable(table, paimonHandle)) : null;
         boolean primaryKeySnapshot = !audit && !table.primaryKeys().isEmpty();
         List<DataSplit> dataSplits = new ArrayList<>();
         List<Split> nonDataSplits = new ArrayList<>();
         for (Split planned : paimonSplits) {
-            Split split = primaryKeySnapshot ? normalizePrimaryKeySplit(planned) : planned;
+            boolean keyed = keySource instanceof FileStoreTable pair
+                    ? !legacyOrcSplitTable(pair, planned).primaryKeys().isEmpty() : primaryKeySnapshot;
+            Split split = keyed ? normalizePrimaryKeySplit(planned) : planned;
             if (split instanceof DataSplit) {
                 dataSplits.add((DataSplit) split);
             } else {

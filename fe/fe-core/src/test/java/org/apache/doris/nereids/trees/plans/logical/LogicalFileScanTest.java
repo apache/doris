@@ -39,6 +39,8 @@ import org.apache.doris.nereids.trees.copier.LogicalPlanDeepCopier;
 import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.CTEId;
 import org.apache.doris.nereids.trees.expressions.CaseWhen;
+import org.apache.doris.nereids.trees.expressions.Cast;
+import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -46,20 +48,33 @@ import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayEnumerate;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFilter;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayFlatten;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopBack;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopFront;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushBack;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushFront;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayRepeat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySplit;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayWithConstant;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayZip;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Coalesce;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateMap;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateNamedStruct;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.DeduplicateMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromArrays;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromEntries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
@@ -89,6 +104,7 @@ import org.mockito.Mockito;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.stream.Collectors;
 
@@ -204,6 +220,95 @@ public class LogicalFileScanTest {
     }
 
     @Test
+    public void connectorPathsFollowConstructedValuesAndOrdinalRenames() {
+        PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
+        Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
+        StructType type = new StructType(List.of(new StructField("keep", IntegerType.INSTANCE, true, ""),
+                new StructField("detail", IntegerType.INSTANCE, true, "")));
+        StructType renamed = new StructType(List.of(new StructField("detail", IntegerType.INSTANCE, true, ""),
+                new StructField("other", IntegerType.INSTANCE, true, "")));
+        SlotReference events = new SlotReference("events", ArrayType.of(type), true)
+                .withColumn(new Column("events", ArrayType.of(type).toCatalogDataType(), true));
+        ArrayType maskType = ArrayType.of(BooleanType.INSTANCE);
+        SlotReference mask = new SlotReference("mask", maskType, true)
+                .withColumn(new Column("mask", maskType.toCatalogDataType(), true));
+        SlotReference other = new SlotReference("other", renamed, true)
+                .withColumn(new Column("other", renamed.toCatalogDataType(), true));
+        MapType mapType = MapType.of(IntegerType.INSTANCE, type);
+        SlotReference map = new SlotReference("m", mapType, true)
+                .withColumn(new Column("m", mapType.toCatalogDataType(), true));
+        LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, List.of("db"), List.of(),
+                Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty())
+                .withCachedOutput(List.of(events, mask, map, other));
+        ConnectContext context = new ConnectContext();
+        StatementContext statement = new StatementContext(context, null);
+        statement.setHasNestedColumns(true);
+        JobContext job = Mockito.mock(JobContext.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(job.getCascadesContext().getStatementContext()).thenReturn(statement);
+        IntegerLiteral one = new IntegerLiteral(1);
+        ElementAt item = new ElementAt(events, one);
+        StringLiteral keep = new StringLiteral("keep");
+        StringLiteral detail = new StringLiteral("detail");
+        for (boolean prune : List.of(false, true)) {
+            context.getSessionVariable().enablePruneNestedColumns = prune;
+            java.util.function.Consumer<Expression> collect = expression -> {
+                statement.resetConnectorStatementScope();
+                new NestedColumnPruning().rewriteRoot(new LogicalProject<>(List.of(new Alias(expression)), scan), job);
+            };
+            for (Expression expr : List.of(new Cardinality(new ElementAt(new ArraySplit(events, mask), one)),
+                    new Cardinality(new ElementAt(new ArrayReverseSplit(events, mask), one)),
+                    new MapKeys(new MapFromArrays(mask, events)), new Cardinality(new ArrayFlatten(events)))) {
+                collect.accept(expr);
+                Assertions.assertEquals(Map.of(List.of("events"), false),
+                        statement.getConnectorReadPaths(events.getExprId()), expr.toSql());
+            }
+            for (Expression expr : List.of(new ArrayPushBack(events, item), new ArrayPushFront(events, item),
+                    new ArrayRepeat(item, one), new ArrayWithConstant(one, item), new Array(item))) {
+                collect.accept(new Cardinality(expr));
+                Map<List<String>, Boolean> paths = statement.getConnectorReadPaths(events.getExprId());
+                Assertions.assertFalse(paths.isEmpty());
+                Assertions.assertFalse(paths.containsValue(true), expr.toSql());
+            }
+            for (Expression expr : List.of(new MapFilter(map, mask), new DeduplicateMap(map),
+                    new MapFromEntries(new MapEntries(map)))) {
+                collect.accept(new MapSize(expr));
+                Map<List<String>, Boolean> paths = statement.getConnectorReadPaths(map.getExprId());
+                Assertions.assertEquals(expr instanceof MapFilter
+                        ? Map.of(List.of("m"), false) : Map.of(List.of("m", "KEYS"), true), paths);
+            }
+            Expression zipped = new ElementAt(new ElementAt(new ArrayZip(events, mask), one),
+                    new StringLiteral("col1"));
+            Expression named = new ElementAt(new CreateNamedStruct(new StringLiteral("s"), item),
+                    new StringLiteral("s"));
+            for (Expression expr : List.of(zipped, named, new ElementAt(new Array(item), one),
+                    new ElementAt(new CreateMap(one, item), one))) {
+                collect.accept(new ElementAt(expr, keep));
+                Assertions.assertEquals(Map.of(List.of("events", "*", "keep"), true),
+                        statement.getConnectorReadPaths(events.getExprId()), expr.toSql());
+            }
+            for (Expression branch : List.of(new If(new IsNull(mask), other, item), new Coalesce(other, item),
+                    new CaseWhen(List.of(new WhenClause(new IsNull(mask), other)), item))) {
+                collect.accept(new ElementAt(branch, detail));
+                Assertions.assertEquals(Map.of(List.of("events", "*", "keep"), true),
+                        statement.getConnectorReadPaths(events.getExprId()));
+                collect.accept(new ElementAt(branch, new StringLiteral("other")));
+                Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), true),
+                        statement.getConnectorReadPaths(events.getExprId()));
+            }
+            Expression cast = new Cast(map, MapType.of(IntegerType.INSTANCE, renamed));
+            collect.accept(new ElementAt(new ElementAt(cast, one), detail));
+            Assertions.assertEquals(Map.of(List.of("m", "*", "keep"), true),
+                    statement.getConnectorReadPaths(map.getExprId()));
+            collect.accept(new Cardinality(new Cast(events, ArrayType.of(renamed))));
+            Assertions.assertEquals(Map.of(List.of("events"), false),
+                    statement.getConnectorReadPaths(events.getExprId()));
+            collect.accept(new IsNull(new Cast(item, renamed)));
+            Assertions.assertEquals(Map.of(List.of("events", "*"), false),
+                    statement.getConnectorReadPaths(events.getExprId()));
+        }
+    }
+
+    @Test
     public void generatorPredicatesAndUnusedInputsHaveDifferentDependencies() {
         PluginDrivenExternalTable table = Mockito.mock(PluginDrivenExternalTable.class);
         Mockito.when(table.initSelectedPartitions(Mockito.any())).thenReturn(SelectedPartitions.NOT_PRUNED);
@@ -267,7 +372,8 @@ public class LogicalFileScanTest {
         StructType type = new StructType(List.of(new StructField("keep", IntegerType.INSTANCE, true, ""),
                 new StructField("detail", IntegerType.INSTANCE, true, "")));
         SlotReference left = new SlotReference("payload", type);
-        SlotReference right = new SlotReference("other", type);
+        StructType renamed = new StructType(List.of(type.getFields().get(1), type.getFields().get(0)));
+        SlotReference right = new SlotReference("other", renamed);
         SlotReference output = new SlotReference("payload", type, true);
         LogicalFileScan scan = new LogicalFileScan(new RelationId(1), table, List.of("db"), List.of(),
                 Optional.empty(), Optional.empty(), Optional.empty(), Optional.empty());
@@ -285,8 +391,9 @@ public class LogicalFileScanTest {
                     List.of(new Alias(new ElementAt(output, new StringLiteral("keep")))), union);
             Assertions.assertSame(project, new NestedColumnPruning().rewriteRoot(project, job));
             for (SlotReference input : List.of(left, right)) {
+                String firstField = input == left ? "keep" : "detail";
                 Assertions.assertEquals(qualifier == Qualifier.ALL
-                                ? ImmutableMap.of(List.of("payload", "keep"), true) : ImmutableMap.of(),
+                                ? ImmutableMap.of(List.of(input.getName(), firstField), true) : ImmutableMap.of(),
                         statement.getConnectorReadPaths(input.getExprId()));
             }
             statement.resetConnectorStatementScope();
@@ -294,7 +401,7 @@ public class LogicalFileScanTest {
                     new LogicalProject<>(List.of(new Alias(new IsNull(output))), union), job);
             for (SlotReference input : List.of(left, right)) {
                 Assertions.assertEquals(qualifier == Qualifier.ALL
-                                ? ImmutableMap.of(List.of("payload"), false) : ImmutableMap.of(),
+                                ? ImmutableMap.of(List.of(input.getName()), false) : ImmutableMap.of(),
                         statement.getConnectorReadPaths(input.getExprId()));
             }
             statement.resetConnectorStatementScope();

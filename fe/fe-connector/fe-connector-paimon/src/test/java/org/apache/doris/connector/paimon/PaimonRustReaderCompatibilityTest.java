@@ -1303,6 +1303,57 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void floatingKeyUsesJavaEqualityForDifferentNanBits() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.DOUBLE().notNull())
+                .column("v", DataTypes.INT()).primaryKey("id"), Map.of("file.format", "avro"));
+        for (int i = 1; i <= 5; i++) {
+            commit(table, GenericRow.of(i == 5 ? Double.longBitsToDouble(0xfff8000000000000L) : Double.NaN, i));
+        }
+        assertRead(table, false, row -> row.getInt(1), List.of(5));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"double,false", "double,true", "map,false", "map,true", "int,false", "int,true"})
+    public void mergeOrderingMatchesJava(String kind, boolean grouped) throws Exception {
+        DataType type = switch (kind) {
+            case "double" -> DataTypes.DOUBLE();
+            case "map" -> DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+            default -> DataTypes.INT();
+        };
+        Map<String, String> options = new HashMap<>();
+        options.put("file.format", "double".equals(kind) ? "avro" : "parquet");
+        if (grouped) {
+            options.put("merge-engine", "partial-update");
+            options.put("fields.seq.sequence-group", "v");
+        } else {
+            options.put("sequence.field", "seq");
+        }
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.INT()).column("seq", type).primaryKey("id"), options);
+        for (int i = 1; i <= 5; i++) {
+            Object seq = switch (kind) {
+                case "double" -> i == 5 ? Double.longBitsToDouble(0xfff8000000000000L) : (double) i;
+                case "map" -> new GenericMap(i == 5 ? Map.of(1, 2, 2, 3) : Map.of(i == 4 ? 10 : 0, 1));
+                default -> i;
+            };
+            commit(table, GenericRow.of(1, i, seq));
+        }
+        assertRead(table, "int".equals(kind), row -> row.getInt(1), List.of(5));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,aggregation", "false,aggregation", "true,partial-update", "false,partial-update"})
+    public void mixedNullAndNonNullArrayGroups(boolean required, String engine) throws Exception {
+        DataType value = DataTypes.ARRAY(required ? DataTypes.INT().notNull() : DataTypes.INT());
+        FileStoreTable table = table(value, Map.of("merge-engine", engine));
+        for (int i = 0; i < 5; i++) {
+            commit(table, GenericRow.of(1, null), GenericRow.of(2, new GenericArray(new int[] {42})));
+        }
+        assertRead(table, !required, row -> row.isNullAt(1) ? null : row.getArray(1).getInt(0),
+                Arrays.asList(null, 42));
+    }
+
+    @Test
     public void persistedNestedUpdatesRespectKeysAndNullReplacement() throws Exception {
         DataType type = DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()),
                 DataTypes.FIELD(3, "x", DataTypes.INT()), DataTypes.FIELD(4, "y", DataTypes.INT())));

@@ -608,49 +608,6 @@ public class NestedColumnPruning implements CustomRewriter {
             }
         }
 
-        /** replacePathByAnotherTree */
-        public boolean replacePathByAnotherTree(
-                DataTypeAccessTree cast, List<String> path, int index, ColumnAccessPathType pathType) {
-            if (index >= path.size()) {
-                return true;
-            }
-            if (pathType == ColumnAccessPathType.META && index == path.size() - 1) {
-                String metaPath = path.get(index);
-                if (!metaPath.equals(AccessPathInfo.ACCESS_NULL)
-                        && !metaPath.equals(AccessPathInfo.ACCESS_OFFSET)) {
-                    throw new AnalysisException("unsupported metadata access path: " + metaPath);
-                }
-                // A type-changing cast can change both the physical OFFSET representation and
-                // nullness (for example, a failed string-to-number cast). Only translate the
-                // metadata suffix when the source and target node types are identical; otherwise
-                // visitCast falls back to reading the original value data before evaluating cast.
-                return type.equals(cast.type);
-            }
-            if (cast.type instanceof StructType) {
-                List<StructField> fields = ((StructType) cast.type).getFields();
-                for (int i = 0; i < fields.size(); i++) {
-                    String castFieldName = path.get(index);
-                    // Struct runtime keys are ROOT-normalized; broad folding can merge distinct siblings.
-                    if (fields.get(i).getName().equals(castFieldName)) {
-                        String originFieldName = ((StructType) type).getFields().get(i).getName();
-                        path.set(index, originFieldName);
-                        return children.get(originFieldName).replacePathByAnotherTree(
-                                cast.children.get(castFieldName), path, index + 1, pathType
-                        );
-                    }
-                }
-            } else if (cast.type instanceof ArrayType) {
-                return children.values().iterator().next().replacePathByAnotherTree(
-                        cast.children.values().iterator().next(), path, index + 1, pathType);
-            } else if (cast.type instanceof MapType) {
-                String fieldName = path.get(index);
-                return children.get(AccessPathInfo.ACCESS_MAP_VALUES).replacePathByAnotherTree(
-                        cast.children.get(fieldName), path, index + 1, pathType
-                );
-            }
-            return false;
-        }
-
         /** setAccessByPath */
         public void setAccessByPath(List<String> path, int accessIndex, ColumnAccessPathType pathType) {
             if (accessIndex >= path.size()) {
