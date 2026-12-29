@@ -26,7 +26,9 @@ import com.google.common.collect.Lists;
 import org.apache.log4j.Logger;
 
 import java.math.BigDecimal;
+import java.sql.Array;
 import java.sql.Date;
+import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Timestamp;
 import java.sql.Types;
@@ -123,11 +125,37 @@ public class PostgreSQLJdbcExecutor extends BaseJdbcExecutor {
                     return toDorisTimestamp(offsetDateTime.toInstant());
                 }
             case ARRAY:
-                java.sql.Array array = resultSet.getArray(columnIndex + 1);
-                return array == null ? null : convertArrayToList(array.getArray());
+                Array array = resultSet.getArray(columnIndex + 1);
+                if (array == null) {
+                    return null;
+                }
+                try {
+                    if (type.getChildTypes().get(0).getType() == Type.STRING) {
+                        return readStringArray(array);
+                    }
+                    return convertArrayToList(array.getArray());
+                } finally {
+                    array.free();
+                }
             default:
                 throw new IllegalArgumentException("Unsupported column type: " + type.getType());
         }
+    }
+
+    private static List<?> readStringArray(Array array) throws SQLException {
+        String baseType = array.getBaseTypeName();
+        if ("text".equals(baseType) || "varchar".equals(baseType)) {
+            return convertArrayToList(array.getArray());
+        }
+        // For types mapped to STRING, getArray() can return non-String objects or fail
+        // decoding values such as numeric NaN as BigDecimal. Read the driver text directly.
+        List<String> values = new ArrayList<>();
+        try (ResultSet elements = array.getResultSet()) {
+            while (elements.next()) {
+                values.add(elements.getString(2));
+            }
+        }
+        return values;
     }
 
     @Override
@@ -182,7 +210,7 @@ public class PostgreSQLJdbcExecutor extends BaseJdbcExecutor {
         return hexString.toString();
     }
 
-    private List<Object> convertArrayToList(Object array) {
+    private static List<Object> convertArrayToList(Object array) {
         if (array == null) {
             return null;
         }
