@@ -35,6 +35,8 @@ import org.apache.doris.connector.spi.scan.ConnectorScanRange;
 import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.connector.spi.scan.ConnectorVectorSearch;
 import org.apache.doris.connector.spi.scan.ScanNodePropertyKeys;
+import org.apache.doris.connector.spi.search.ConnectorSearchFunction;
+import org.apache.doris.connector.spi.search.ConnectorSearchRequest;
 import org.apache.doris.filesystem.FileSystemType;
 import org.apache.doris.filesystem.properties.BackendStorageKind;
 import org.apache.doris.filesystem.properties.BackendStorageProperties;
@@ -59,7 +61,9 @@ import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.Blob;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
@@ -71,6 +75,9 @@ import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
 import org.apache.paimon.fs.FileStatus;
 import org.apache.paimon.fs.local.LocalFileIO;
+import org.apache.paimon.globalindex.GlobalIndexBuilderUtils;
+import org.apache.paimon.globalindex.IndexedSplit;
+import org.apache.paimon.globalindex.sorted.SortedGlobalIndexWriter;
 import org.apache.paimon.index.IndexFileMeta;
 import org.apache.paimon.io.CompactIncrement;
 import org.apache.paimon.io.DataFileMeta;
@@ -95,6 +102,7 @@ import org.apache.paimon.table.sink.BatchTableWrite;
 import org.apache.paimon.table.sink.BatchWriteBuilder;
 import org.apache.paimon.table.sink.CommitMessage;
 import org.apache.paimon.table.sink.CommitMessageImpl;
+import org.apache.paimon.table.sink.TableCommitImpl;
 import org.apache.paimon.table.source.DataSplit;
 import org.apache.paimon.table.source.DeletionFile;
 import org.apache.paimon.table.source.RawFile;
@@ -107,6 +115,7 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.InstantiationUtil;
 import org.apache.paimon.utils.JsonSerdeUtil;
+import org.apache.paimon.utils.Range;
 import org.apache.thrift.TDeserializer;
 import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
@@ -140,6 +149,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
+import java.util.function.UnaryOperator;
 
 /**
  * Tests for {@link PaimonScanPlanProvider#resolveTable}, pinning the transient-Table reload
@@ -157,6 +167,8 @@ public class PaimonScanPlanProviderTest {
 
     private static final String PAIMON_FILE_PATH_COL = "__paimon_file_path";
     private static final String PAIMON_ROW_POSITION_COL = "__paimon_row_index";
+    /** The files in the bucket other are on another server than the table. */
+    private static final Map<String, String> OTHER_BUCKET = Map.of("fs.s3a.bucket.other.endpoint", "http://other:9000");
 
     @Test
     public void vectorSchemaHistoryIsLoadedOncePerStatement(@TempDir Path directory) throws Exception {
@@ -625,8 +637,7 @@ public class PaimonScanPlanProviderTest {
             String catalog = entry.getKey().toString();
             String reader = entry.getValue() ? "PAIMON_NATIVE" : "PAIMON_JNI";
             Path root = Files.createTempDirectory(directory, "warehouse");
-            Map<String, String> external = Map.of("data-file.external-paths", "s3a://other" + root.resolve("external"),
-                    "data-file.external-paths.strategy", "round-robin");
+            Map<String, String> external = externalPaths(root);
             FileStoreTable table = s3aTable(root.resolve("own"), entry.getKey(), Collections.emptyMap());
             Assertions.assertEquals("PAIMON_NATIVE", readerOf(table, false), catalog);
             Assertions.assertEquals(reader, readerOf(
@@ -635,7 +646,75 @@ public class PaimonScanPlanProviderTest {
             deleteFirstRow(table.copy(external));
             Assertions.assertEquals(reader, readerOf(table, false), catalog);
             Assertions.assertEquals(entry.getValue() ? "PAIMON_RUST" : reader, readerOf(table, true), catalog);
+            // Both readers know where a row comes from.
+            Assertions.assertEquals(reader, readerOf(
+                    table, false, PAIMON_FILE_PATH_COL, PAIMON_ROW_POSITION_COL), catalog);
         }
+    }
+
+    @Test
+    public void indexedRowsWithOtherS3aSettingsUseTheJavaReader(@TempDir Path directory) throws Exception {
+        FileStoreTable table = s3aTable(directory.resolve("own"), OTHER_BUCKET, Map.of("row-tracking.enabled", "true",
+                "data-evolution.enabled", "true", "scalar-index.search-mode", "full"));
+        Range rows = GlobalIndexBuilderUtils.calcRowRange(
+                (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0));
+        List<InternalRow> keys = List.of(GenericRow.of(1, rows.from), GenericRow.of(2, rows.from + 1));
+        try (TableCommitImpl commit = table.newCommit("index")) {
+            commit.commit(new SortedGlobalIndexWriter(table, "btree").withIndexFields(List.of("id"))
+                    .buildForSinglePartition(rows, BinaryRow.EMPTY_ROW, keys.iterator(),
+                            table.latestSnapshot().get().id()));
+        }
+        ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(2));
+        Assertions.assertEquals("PAIMON_RUST", planOneRange(
+                table, true, request -> request.filter(Optional.of(filter))).getProperties().get("paimon.reader_type"));
+        deleteFirstRow(table.copy(externalPaths(directory)));
+        Map<String, String> range = planOneRange(
+                table, true, request -> request.filter(Optional.of(filter))).getProperties();
+        Assertions.assertEquals("PAIMON_JNI", range.get("paimon.reader_type"));
+        IndexedSplit split = InstantiationUtil.deserializeObject(
+                Base64.getDecoder().decode(range.get("paimon.split")), getClass().getClassLoader());
+        Assertions.assertEquals(List.of(new Range(rows.from + 1, rows.from + 1)), split.rowRanges());
+    }
+
+    @Test
+    public void vectorSearchNeedsTheS3aSettingsOfTheTable(@TempDir Path directory) throws Exception {
+        FileStoreTable table = PaimonStorageSettingsTest.createTable(directory.resolve("own"), OTHER_BUCKET,
+                Schema.newBuilder().column("id", DataTypes.BIGINT().notNull())
+                        .column("embedding", DataTypes.VECTOR(2, DataTypes.FLOAT())).primaryKey("id")
+                        .option("bucket", "1").option("file.format", "parquet")
+                        .option("deletion-vectors.enabled", "true").option("index-file-in-data-file-dir", "true")
+                        .option("pk-vector.index.columns", "embedding")
+                        .option("fields.embedding.pk-vector.index.type", "ivf-rq")
+                        .option("fields.embedding.pk-vector.distance.metric", "l2").build());
+        // The index needs a plugin, and the search also works without it.
+        BatchWriteBuilder builder = table.copy(Collections.singletonMap("pk-vector.index.columns", null))
+                .newBatchWriteBuilder();
+        try (IOManager io = IOManager.create(directory.resolve("spill").toString());
+                BatchTableWrite write = builder.newWrite().withIOManager(io);
+                BatchTableCommit commit = builder.newCommit()) {
+            write.write(GenericRow.of(1L, BinaryVector.fromPrimitiveArray(new float[] {0, 0})));
+            commit.commit(write.prepareCommit());
+        }
+        ConnectorVectorSearch search = new ConnectorVectorSearch(new PaimonSearchArguments(new ConnectorSearchRequest(
+                ConnectorSearchFunction.VECTOR_SEARCH, Map.of("column", "embedding", "query_vector", "[0, 0]"),
+                Collections.emptySet())).request, "_distance", true, Optional.empty());
+        planOneRange(table, true, request -> request.vectorSearch(Optional.of(search)));
+
+        // Now the deletion vector of the file is in the other bucket.
+        DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        BitmapDeletionVector deletionVector = new BitmapDeletionVector();
+        deletionVector.delete(0);
+        IndexFileMeta file = table.copy(externalPaths(directory)).store().newIndexFileHandler()
+                .dvIndex(split.partition(), split.bucket())
+                .writeSingleFile(Map.of(split.dataFiles().get(0).fileName(), deletionVector));
+        try (BatchTableCommit commit = table.newBatchWriteBuilder().newCommit()) {
+            commit.commit(List.of(new CommitMessageImpl(split.partition(), split.bucket(), split.totalBuckets(),
+                    DataIncrement.indexIncrement(List.of(file)), CompactIncrement.emptyIncrement())));
+        }
+        IllegalArgumentException error = Assertions.assertThrows(IllegalArgumentException.class,
+                () -> planOneRange(table, true, request -> request.vectorSearch(Optional.of(search))));
+        Assertions.assertEquals("Unsupported storage layout for Paimon vector search", error.getMessage());
     }
 
     @Test
@@ -649,15 +728,29 @@ public class PaimonScanPlanProviderTest {
                 s3aTable(directory.resolve("token"), token, Collections.emptyMap()), true));
     }
 
-    private static String readerOf(FileStoreTable table, boolean rust) {
+    private static Map<String, String> externalPaths(Path directory) {
+        return Map.of("data-file.external-paths", "s3a://other" + directory.resolve("external"),
+                "data-file.external-paths.strategy", "round-robin");
+    }
+
+    private static String readerOf(FileStoreTable table, boolean rust, String... metadataColumns) {
+        return planOneRange(table, rust, request -> request, metadataColumns)
+                .getProperties().getOrDefault("paimon.reader_type", "PAIMON_NATIVE");
+    }
+
+    private static ConnectorScanRange planOneRange(FileStoreTable table, boolean rust,
+            UnaryOperator<ConnectorScanRequest.Builder> request, String... metadataColumns) {
         PaimonTableHandle handle = new PaimonTableHandle("db", "t", Collections.emptyList(), Collections.emptyList());
-        List<ConnectorColumnHandle> columns = Collections.singletonList(new PaimonColumnHandle("id", 0));
+        List<ConnectorColumnHandle> columns = new ArrayList<>(List.of(new PaimonColumnHandle("id", 0)));
+        for (String name : metadataColumns) {
+            columns.add(new PaimonColumnHandle(name, -1));
+        }
         List<ConnectorScanRange> ranges = s3aProvider(table, Collections.emptyMap()).planScan(
                 sessionWithProps(Map.of("enable_paimon_rust_reader", String.valueOf(rust))),
-                ConnectorScanRequest.builder(handle, columns).backendCapabilities(
-                        Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build());
+                request.apply(ConnectorScanRequest.builder(handle, columns).backendCapabilities(
+                        Collections.singleton(PaimonRustReaderSelector.BACKEND_CAPABILITY))).build());
         Assertions.assertEquals(1, ranges.size());
-        return ranges.get(0).getProperties().getOrDefault("paimon.reader_type", "PAIMON_NATIVE");
+        return ranges.get(0);
     }
 
     private static PaimonScanPlanProvider s3aProvider(FileStoreTable table, Map<String, String> vended) {

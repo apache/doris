@@ -28,10 +28,12 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
 
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.Objects;
 import java.util.function.UnaryOperator;
 
 /**
@@ -45,6 +47,8 @@ final class PaimonStorageSettings {
     private static final String S3A_PREFIX = "fs.s3a.";
     private static final String S3A_BUCKET_PREFIX = "fs.s3a.bucket.";
     private static final String S3A_FILE_SYSTEM = "org.apache.hadoop.fs.s3a.S3AFileSystem";
+    private static final String STATIC_KEYS = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider";
+    private static final String TEMPORARY_KEYS = "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
     /** The S3A settings that have another name in BE. */
     private static final Map<String, String> BACKEND_NAMES = Map.of(
             "endpoint", "AWS_ENDPOINT", "endpoint.region", "AWS_REGION", "path.style.access", "use_path_style",
@@ -70,8 +74,7 @@ final class PaimonStorageSettings {
         Configuration conf = hadoopConf(table);
         if (usesS3a(conf, path)) {
             // S3A prefers fs.s3a.bucket.<bucket>.<name> to fs.s3a.<name>.
-            String bucketPrefix = S3A_BUCKET_PREFIX + path.toUri().getAuthority() + ".";
-            translate(name -> conf.get(bucketPrefix + name, conf.get(S3A_PREFIX + name)), properties);
+            translate(conf, List.of(S3A_BUCKET_PREFIX + path.toUri().getAuthority() + ".", S3A_PREFIX), properties);
         }
         return properties;
     }
@@ -81,10 +84,7 @@ final class PaimonStorageSettings {
         Map<String, String> options = new LinkedHashMap<>(catalogOptions);
         Configuration conf = hadoopConf(table);
         if (usesS3a(conf, table.location())) {
-            translate(name -> conf.get(S3A_PREFIX + name), options);
-            // The S3 libraries of the writers accept both names of a setting, so both need the same value.
-            BACKEND_NAMES.forEach((name, backendName) ->
-                    options.computeIfPresent(S3A_PREFIX + name, (key, value) -> options.get(backendName)));
+            translate(conf, List.of(S3A_PREFIX), options);
             // The library of the Java writer applies the settings of each bucket itself.
             conf.getPropsWithPrefix(S3A_BUCKET_PREFIX)
                     .forEach((name, value) -> options.put(S3A_BUCKET_PREFIX + name, value));
@@ -110,15 +110,29 @@ final class PaimonStorageSettings {
                 && S3A_FILE_SYSTEM.equals(conf.get("fs." + path.toUri().getScheme() + ".impl"));
     }
 
-    /** Replaces typed properties with the S3A settings that {@code conf} returns for their names. */
-    private static void translate(UnaryOperator<String> conf, Map<String, String> properties) {
-        UnaryOperator<String> s3a = name -> StringUtils.trim(conf.apply(name));
+    /** Returns whether a setting only has the value that the Hadoop libraries bring along. */
+    static boolean isHadoopDefault(Configuration conf, String name) {
+        String[] sources = conf.getPropertySources(name);
+        return sources != null && sources.length > 0
+                && Arrays.stream(sources).allMatch(source -> source.endsWith("-default.xml"));
+    }
+
+    /** Replaces typed properties with the S3A settings of {@code conf}, where the first prefix wins. */
+    private static void translate(Configuration conf, List<String> prefixes, Map<String, String> properties) {
+        // A default of Hadoop does not replace a typed property.
+        UnaryOperator<String> s3a = name -> prefixes.stream().map(prefix -> prefix + name)
+                .filter(key -> conf.get(key) != null && !isHadoopDefault(conf, key))
+                .findFirst().map(conf::getTrimmed).orElse(null);
         String endpoint = s3a.apply("endpoint");
-        if (endpoint != null) {
+        if ("".equals(endpoint)) {
+            properties.remove("AWS_ENDPOINT");
+        } else if (endpoint != null) {
             // For an endpoint without a protocol, this flag decides in S3A, and a configuration item in BE.
-            boolean http = "false".equalsIgnoreCase(s3a.apply("connection.ssl.enabled"))
-                    && !endpoint.isEmpty() && !endpoint.contains("://");
-            set(properties, "AWS_ENDPOINT", http ? "http://" + endpoint : endpoint);
+            String ssl = s3a.apply("connection.ssl.enabled");
+            if (!endpoint.contains("://") && (ssl != null || !endpoint.equals(properties.get("AWS_ENDPOINT")))) {
+                endpoint = ("false".equalsIgnoreCase(ssl) ? "http://" : "https://") + endpoint;
+            }
+            properties.put("AWS_ENDPOINT", endpoint);
         }
         String region = s3a.apply("endpoint.region");
         if (StringUtils.isNotEmpty(region)) {
@@ -130,31 +144,42 @@ final class PaimonStorageSettings {
             properties.put("use_path_style", String.valueOf(Boolean.parseBoolean(pathStyle)));
         }
 
-        String provider = StringUtils.defaultString(s3a.apply("aws.credentials.provider"));
-        boolean usesToken = provider.isEmpty() || provider.contains("TemporaryAWSCredentialsProvider");
-        String accessKey = s3a.apply("access.key");
-        String secretKey = s3a.apply("secret.key");
-        if (StringUtils.isAnyEmpty(accessKey, secretKey)
-                || !(usesToken || provider.contains("SimpleAWSCredentialsProvider"))) {
-            // S3A does not use these keys, so BE keeps the typed identity.
+        translateKeys(conf, s3a, properties);
+        // The S3 libraries of BE accept both names of a setting, so both need the same value.
+        BACKEND_NAMES.forEach((name, backendName) ->
+                properties.computeIfPresent(S3A_PREFIX + name, (key, value) -> properties.get(backendName)));
+    }
+
+    /** Passes the keys on that S3A finds in its settings. With any other identity, BE keeps the typed one. */
+    private static void translateKeys(Configuration conf, UnaryOperator<String> s3a, Map<String, String> properties) {
+        if (StringUtils.isNotBlank(conf.get("hadoop.security.credential.provider.path"))
+                || StringUtils.isNotBlank(s3a.apply("security.credential.provider.path"))) {
+            // The keys in a credential file win, but it takes too long to read them for every scan.
+            return;
+        }
+        // S3A prefers fs.s3a.bucket.<bucket>.fs.s3a.<name> to the shorter names of a key.
+        UnaryOperator<String> key = name -> StringUtils.defaultIfEmpty(s3a.apply(S3A_PREFIX + name), s3a.apply(name));
+        String accessKey = key.apply("access.key");
+        String secretKey = key.apply("secret.key");
+        String token = key.apply("session.token");
+        // The first provider that finds its keys wins. By default, S3A starts with these two.
+        String providers = Objects.requireNonNullElse(
+                s3a.apply("aws.credentials.provider"), TEMPORARY_KEYS + "," + STATIC_KEYS);
+        String provider = Arrays.stream(StringUtils.split(providers, ", \t\r\n"))
+                .filter(name -> !name.equals(TEMPORARY_KEYS) || StringUtils.isNotEmpty(token)).findFirst().orElse("");
+        boolean usesToken = provider.equals(TEMPORARY_KEYS);
+        if (StringUtils.isAnyEmpty(accessKey, secretKey) || !(usesToken || provider.equals(STATIC_KEYS))) {
             return;
         }
         boolean sameKeys = accessKey.equals(properties.get("AWS_ACCESS_KEY"))
                 && secretKey.equals(properties.get("AWS_SECRET_KEY"));
         properties.put("AWS_ACCESS_KEY", accessKey);
         properties.put("AWS_SECRET_KEY", secretKey);
-        String token = usesToken ? s3a.apply("session.token") : null;
         // A typed token belongs to the typed keys.
-        if (!sameKeys || StringUtils.isNotEmpty(token)) {
-            set(properties, "AWS_TOKEN", token);
-        }
-    }
-
-    private static void set(Map<String, String> properties, String name, String value) {
-        if (StringUtils.isEmpty(value)) {
-            properties.remove(name);
-        } else {
-            properties.put(name, value);
+        if (usesToken) {
+            properties.put("AWS_TOKEN", token);
+        } else if (!sameKeys) {
+            properties.remove("AWS_TOKEN");
         }
     }
 }

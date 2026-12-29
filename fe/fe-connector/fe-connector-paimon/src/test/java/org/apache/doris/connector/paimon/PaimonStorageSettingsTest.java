@@ -25,6 +25,9 @@ import org.apache.doris.filesystem.properties.StorageKind;
 import org.apache.doris.filesystem.properties.StorageProperties;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.s3a.AWSCredentialProviderList;
+import org.apache.hadoop.fs.s3a.S3AUtils;
+import org.apache.hadoop.fs.s3a.auth.CredentialProviderListFactory;
 import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.CatalogContext;
 import org.apache.paimon.catalog.FileSystemCatalog;
@@ -44,8 +47,11 @@ import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import software.amazon.awssdk.auth.credentials.AwsCredentials;
+import software.amazon.awssdk.auth.credentials.AwsSessionCredentials;
 
 import java.io.ByteArrayInputStream;
+import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
@@ -55,6 +61,10 @@ import java.util.Optional;
 
 public class PaimonStorageSettingsTest {
     private static final String LOCATION = "s3a://warehouse/db.db/t";
+    private static final String SIMPLE = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider";
+    private static final String TEMPORARY = "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
+    private static final Map<String, String> HADOOP_KEYS = Map.of("fs.s3a.access.key", "hadoop-ak",
+            "fs.s3a.secret.key", "hadoop-sk", "fs.s3a.session.token", "hadoop-token");
     private static final StorageProperties TYPED = typedS3(Map.of());
     private static final Map<String, String> TYPED_PROPERTIES = TYPED.toBackendProperties().get().toMap();
     private static final Map<String, String> TYPED_HADOOP =
@@ -139,12 +149,46 @@ public class PaimonStorageSettingsTest {
                 backendProperties(Map.of("fs.s3a.endpoint", "hadoop:9000", ssl, " False ")).get("AWS_ENDPOINT"));
         Assertions.assertEquals("https://hadoop:9000", backendProperties(
                 Map.of("fs.s3a.endpoint", "https://hadoop:9000", ssl, "false")).get("AWS_ENDPOINT"));
-        // HTTPS is the default of both.
-        Assertions.assertEquals("hadoop:9000",
-                backendProperties(Map.of("fs.s3a.endpoint", "hadoop:9000", ssl, "true")).get("AWS_ENDPOINT"));
+        // S3A uses HTTPS by default, while a configuration item decides in BE.
+        Assertions.assertEquals("https://hadoop:9000",
+                backendProperties(Map.of("fs.s3a.endpoint", "hadoop:9000")).get("AWS_ENDPOINT"));
         // Without an endpoint, S3A uses the one of AWS.
         Assertions.assertFalse(backendProperties(
                 Map.of("fs.s3a.endpoint", " ", ssl, "false")).containsKey("AWS_ENDPOINT"));
+        // A typed endpoint only changes with a Hadoop key.
+        List<StorageProperties> typed = List.of(typedS3(Map.of("AWS_ENDPOINT", "typed:9000")));
+        Map.of("", "typed:9000", "true", "https://typed:9000").forEach((flag, endpoint) -> {
+            Map<String, String> catalog = new HashMap<>(Map.of("fs.s3a.endpoint", "typed:9000"));
+            if (!flag.isEmpty()) {
+                catalog.put(ssl, flag);
+            }
+            FileStoreTable table = table(LOCATION, hadoopConf(catalog));
+            Assertions.assertEquals(endpoint, PaimonStorageSettings.backendProperties(
+                    typed, table, table.location()).get("AWS_ENDPOINT"));
+        });
+    }
+
+    @Test
+    public void bothNamesOfASettingHaveTheSameValue() {
+        // BE also gets the keys as the catalog spells them. The Rust library accepts them, and S3A ignores this token.
+        Map<String, String> catalog = Map.of("fs.s3a.endpoint", "hadoop:9000", "fs.s3a.session.token", "unused");
+        FileStoreTable table = table(LOCATION, hadoopConf(catalog));
+        Map<String, String> expected = new HashMap<>(TYPED_PROPERTIES);
+        expected.put("AWS_ENDPOINT", "https://hadoop:9000");
+        expected.put("fs.s3a.endpoint", "https://hadoop:9000");
+        Assertions.assertEquals(expected, PaimonStorageSettings.backendProperties(
+                List.of(typedS3(catalog)), table, table.location()));
+    }
+
+    @Test
+    public void defaultsOfHadoopKeepTheTypedProperties() {
+        // A REST catalog passes no storage properties to Hadoop, whose default for the path style is false.
+        StorageProperties typed = typedS3(Map.of("use_path_style", "true"));
+        Map<String, String> properties = typed.toBackendProperties().get().toMap();
+        FileStoreTable table = table(LOCATION, CatalogContext.create(new Options()));
+        Assertions.assertEquals(properties, PaimonStorageSettings.backendProperties(
+                List.of(typed), table, table.location()));
+        Assertions.assertEquals(properties, PaimonStorageSettings.writerOptions(table, properties));
     }
 
     @Test
@@ -182,23 +226,60 @@ public class PaimonStorageSettingsTest {
     }
 
     @Test
-    public void onlyCredentialsThatS3aUsesArePassedOn() {
-        Map<String, String> catalog = new HashMap<>(Map.of("fs.s3a.access.key", "hadoop-ak",
-                "fs.s3a.secret.key", "hadoop-sk", "fs.s3a.session.token", "hadoop-token"));
-        // The typed keys select SimpleAWSCredentialsProvider, which ignores a session token.
-        Map<String, String> properties = backendProperties(catalog);
-        Assertions.assertEquals("hadoop-ak", properties.get("AWS_ACCESS_KEY"));
-        Assertions.assertFalse(properties.containsKey("AWS_TOKEN"));
+    public void staticKeysAreTheOnesThatS3aFinds() throws Exception {
+        String provider = "fs.s3a.aws.credentials.provider";
+        String bucket = "fs.s3a.bucket.warehouse.";
+        for (Map<String, String> settings : List.of(
+                // The typed keys select SimpleAWSCredentialsProvider, which ignores a session token.
+                Map.<String, String>of(),
+                Map.of(provider, TEMPORARY),
+                Map.of(provider, TEMPORARY + " ,\n" + SIMPLE),
+                Map.of(provider, SIMPLE + "," + TEMPORARY),
+                Map.of(provider, TEMPORARY + "," + SIMPLE, "fs.s3a.session.token", ""),
+                Map.of(bucket + "access.key", "bucket-ak", bucket + "secret.key", "bucket-sk"),
+                Map.of(bucket + "access.key", "bucket-ak", bucket + "secret.key", "bucket-sk",
+                        bucket + "fs.s3a.access.key", "long-ak", bucket + "fs.s3a.secret.key", "long-sk"))) {
+            Map<String, String> catalog = new HashMap<>(HADOOP_KEYS);
+            catalog.putAll(settings);
+            assertIdentityOfS3a(hadoopConf(catalog), settings.toString());
+        }
+        // Without typed keys, the providers are the default ones of Hadoop.
+        Configuration conf = new Configuration();
+        HADOOP_KEYS.forEach(conf::set);
+        assertIdentityOfS3a(conf, "default providers");
+    }
 
-        catalog.put("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider");
-        properties = backendProperties(catalog);
-        Assertions.assertEquals("hadoop-ak", properties.get("AWS_ACCESS_KEY"));
-        Assertions.assertEquals("hadoop-sk", properties.get("AWS_SECRET_KEY"));
-        Assertions.assertEquals("hadoop-token", properties.get("AWS_TOKEN"));
+    /** Asks S3A for the keys and the token with which it opens the bucket warehouse. BE has to get the same ones. */
+    private static void assertIdentityOfS3a(Configuration conf, String message) throws Exception {
+        Map<String, String> properties = backendProperties(LOCATION, conf);
+        try (AWSCredentialProviderList providers = CredentialProviderListFactory.createAWSCredentialProviderList(
+                new URI("s3a://warehouse"), S3AUtils.propagateBucketOptions(conf, "warehouse"))) {
+            AwsCredentials identity = providers.resolveCredentials();
+            Assertions.assertEquals(identity.accessKeyId(), properties.get("AWS_ACCESS_KEY"), message);
+            Assertions.assertEquals(identity.secretAccessKey(), properties.get("AWS_SECRET_KEY"), message);
+            Assertions.assertEquals(identity instanceof AwsSessionCredentials
+                    ? ((AwsSessionCredentials) identity).sessionToken() : null, properties.get("AWS_TOKEN"), message);
+        }
+    }
 
-        catalog.put("fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.auth.IAMInstanceCredentialsProvider");
-        Assertions.assertEquals(TYPED_PROPERTIES, backendProperties(catalog));
-
+    @Test
+    public void otherIdentitiesOfS3aKeepTheTypedOne() {
+        String provider = "fs.s3a.aws.credentials.provider";
+        String iam = "org.apache.hadoop.fs.s3a.auth.IAMInstanceCredentialsProvider";
+        String file = "security.credential.provider.path";
+        for (Map<String, String> settings : List.of(
+                Map.of(provider, iam),
+                Map.of(provider, iam + "," + SIMPLE),
+                // An empty list starts with the environment variables of FE.
+                Map.of(provider, ""),
+                // The keys in a credential file win over the ones of the catalog.
+                Map.of("hadoop." + file, "jceks://file/tmp/keys"),
+                Map.of("fs.s3a." + file, "jceks://file/tmp/keys"),
+                Map.of("fs.s3a.bucket.warehouse." + file, "jceks://file/tmp/keys"))) {
+            Map<String, String> catalog = new HashMap<>(HADOOP_KEYS);
+            catalog.putAll(settings);
+            Assertions.assertEquals(TYPED_PROPERTIES, backendProperties(catalog), settings.toString());
+        }
         // One key alone is no identity.
         Configuration conf = hadoopConf(Map.of("fs.s3a.access.key", "hadoop-ak"));
         conf.unset("fs.s3a.secret.key");
@@ -269,7 +350,7 @@ public class PaimonStorageSettingsTest {
         Map<String, String> hadoop = Map.of("fs.s3.impl", s3a, "fs.s3a.impl", s3a,
                 "fs.s3a.endpoint", "http://typed:9000", "fs.s3a.endpoint.region", "us-east-1",
                 "fs.s3a.access.key", "typed-ak", "fs.s3a.secret.key", "typed-sk",
-                "fs.s3a.aws.credentials.provider", "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider",
+                "fs.s3a.aws.credentials.provider", SIMPLE,
                 "fs.s3a.path.style.access", "false", "fs.oss.impl", "com.aliyun.jindodata.oss.JindoOssFileSystem");
         return new StorageProperties() {
             @Override

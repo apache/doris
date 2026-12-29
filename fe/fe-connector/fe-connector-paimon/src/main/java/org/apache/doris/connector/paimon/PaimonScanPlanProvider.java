@@ -763,6 +763,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             FileStoreTable table, ConnectorVectorSearch search) {
         return withSchemaHistoryAuthentication(() -> {
             List<ConnectorScanRange> ranges = new ArrayList<>();
+            Map<URI, Boolean> rootsWithTableStorage = new HashMap<>();
             boolean useIndex = !search.getRequest().isSetVectorSearchOptions()
                     || !search.getRequest().getVectorSearchOptions().isSetUseIndex()
                     || search.getRequest().getVectorSearchOptions().isUseIndex();
@@ -780,6 +781,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 DataSplit data = bucket.dataSplit();
                 if (PaimonRustReaderSelector.splitHasExternalFiles(data)
+                        || !usesTableStorage(data, table, handle, rootsWithTableStorage)
                         || (PaimonRustReaderSelector.splitHasOrcFile(data) && table.schema().fields().stream()
                                 .anyMatch(field -> PaimonRustReaderSelector.containsTimestampLtz(field.type())))) {
                     throw new IllegalArgumentException("Unsupported storage layout for Paimon vector search");
@@ -1151,6 +1153,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // file-splitting targetSplitSize below — named weightDenominator to make a positional swap impossible.
         long weightDenominator = resolveSplitWeightDenominator(session);
 
+        Map<URI, Boolean> rootsWithTableStorage = new HashMap<>();
         // Only a resolved index has concrete row ranges. Deferred index queries still need the Java evaluator.
         for (Split split : nonDataSplits) {
             if (ignoreJni) {
@@ -1163,7 +1166,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             if (!audit && split instanceof IndexedSplit && rustReaderSelector != null) {
                 IndexedSplit indexed = (IndexedSplit) split;
                 DataSplit data = indexed.dataSplit();
-                if (rustReaderSelector.canRead(data)) {
+                if (usesTableStorage(data, table, paimonHandle, rootsWithTableStorage)
+                        && rustReaderSelector.canRead(data)) {
                     // Serializing just the underlying files would discard the index's row selection.
                     ranges.add(buildRustScanRange(data, defaultFileFormat,
                             getPartitionInfoMap(table, data.partition(), session.getTimeZone()),
@@ -1227,7 +1231,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         int[] binaryPartitionFields = binaryPartitionFields(table);
         Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas = new java.util.IdentityHashMap<>();
         Map<String, Boolean> fileExistence = new HashMap<>();
-        Map<URI, Boolean> rootsWithTableStorage = new HashMap<>();
         // Process DataSplits
         for (DataSplit dataSplit : dataSplits) {
             if (isCountPushdownSplit(countPushdown, dataSplit)) {
@@ -1350,7 +1353,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 // Schema evolution fallbacks can expose metadata through the SDK's physical iterator.
                 // Raw convertibility alone does not select the SDK raw reader: historical primary-key
                 // files without delete counts require merging and lose physical file/row positions.
-                if (requiresMetadataColumns && (!(needsSdkCast || needsNanosecondReader)
+                if (requiresMetadataColumns && (!(needsSdkCast || needsNanosecondReader || !usesTableStorage)
                         || !supportsJniPhysicalMetadata(
                         legacyOrcSchemaTable.get(), dataSplit))) {
                     validateMetadataColumnReader(true, false);
