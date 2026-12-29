@@ -216,13 +216,25 @@ public class RefreshManager {
         try {
             db.invalidateTableLookup(log.getTableName());
         } finally {
-            CatalogIf catalog = db.getCatalog();
-            if (catalog.getLowerCaseTableNames() != 0) {
-                db.invalidateTableLookupDependencies();
-            } else {
-                Env.getCurrentEnv().getExtMetaCacheMgr().invalidateTableByNameOrWider(
-                        catalog.getId(), db.getFullName(), log.getTableName());
-            }
+            invalidateLookupDependencies(db, log.getTableName());
+        }
+    }
+
+    private boolean canMatchHiveTable(CatalogIf<?> catalog, String tableName) {
+        // An explicit name mapping can change the local name beyond a case change.
+        return catalog instanceof HMSExternalCatalog && !Strings.isNullOrEmpty(tableName)
+                && Strings.isNullOrEmpty(((HMSExternalCatalog) catalog).getMetaNamesMapping());
+    }
+
+    private void invalidateLookupDependencies(ExternalDatabase<?> db, String tableName) {
+        CatalogIf<?> catalog = db.getCatalog();
+        ExternalMetaCacheMgr caches = Env.getCurrentEnv().getExtMetaCacheMgr();
+        if (canMatchHiveTable(catalog, tableName)) {
+            caches.invalidateHiveTableLookup(db, tableName);
+        } else if (catalog.getLowerCaseTableNames() != 0) {
+            db.invalidateTableLookupDependencies();
+        } else {
+            caches.invalidateTableByNameOrWider(catalog.getId(), db.getFullName(), tableName);
         }
     }
 
@@ -280,6 +292,15 @@ public class RefreshManager {
                     return;
                 }
                 if (!table.isPresent()) {
+                    // Older REFRESH TABLE records have no lookup flag. Keep the conservative
+                    // fallback for renames, ID-only records and missing local name mappings.
+                    if (canMatchHiveTable(catalog, log.getTableName())
+                            && Strings.isNullOrEmpty(log.getNewTableName())
+                            && db.get().hasLocalTableName(log.getTableName())) {
+                        Env.getCurrentEnv().getExtMetaCacheMgr()
+                                .invalidateHiveTableLookup(db.get(), log.getTableName());
+                        return;
+                    }
                     LOG.warn("failed to find table when replaying refresh table: {}", log.debugForRefreshTable());
                     // Only a genuinely unresolved name (for example a lost case-insensitive mapping)
                     // needs the conservative database-wide retirement; an ordinary cold miss for a
@@ -427,7 +448,7 @@ public class RefreshManager {
                         db.invalidateTableLookup(table.getName());
                     } finally {
                         if (table.getCatalog().getLowerCaseTableNames() != 0) {
-                            db.invalidateTableLookupDependencies();
+                            invalidateLookupDependencies(db, table.getName());
                         }
                     }
                 }
