@@ -32,6 +32,7 @@
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_string.h"
 #include "core/data_type_serde/data_type_serde.h"
+#include "core/field.h"
 #include "io/fs/local_file_system.h"
 #include "load/delta_writer/delta_writer_context.h"
 #include "load/memtable/memtable.h"
@@ -41,15 +42,19 @@
 #include "runtime/runtime_profile.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
-#include "storage/index/bloom_filter/bloom_filter.h"
-#include "storage/index/bloom_filter/bloom_filter_index_reader.h"
 #include "storage/iterators.h"
+#include "storage/predicate/block_column_predicate.h"
+#include "storage/predicate/comparison_predicate.h"
+#include "storage/predicate/null_predicate.h"
 #include "storage/rowset/beta_rowset.h"
 #include "storage/rowset/beta_rowset_writer.h"
 #include "storage/rowset/beta_rowset_writer_v2.h"
 #include "storage/rowset/rowset_writer_context.h"
 #include "storage/rowset/unique_rowset_id_generator.h"
 #include "storage/schema.h"
+#include "storage/segment/column_iterator_options.h"
+#include "storage/segment/column_reader.h"
+#include "storage/segment/row_ranges.h"
 #include "storage/segment/segment.h"
 #include "storage/sparse_flush_output.h"
 #include "storage/storage_engine.h"
@@ -572,30 +577,30 @@ protected:
     }
 
     static void check_value_index(const std::shared_ptr<segment_v2::Segment>& segment,
-                                  OlapReaderStatistics* stats) {
-        segment_v2::BloomFilterIndexPB index;
-        auto status = segment->traverse_column_meta_pbs([&](const segment_v2::ColumnMetaPB& col) {
-            if (col.unique_id() == 2) {
-                for (const auto& meta : col.indexes()) {
-                    if (meta.has_bloom_filter_index()) {
-                        index = meta.bloom_filter_index();
-                    }
-                }
-            }
-        });
+                                  const TabletColumn& column,
+                                  const StorageReadOptions& read_options) {
+        std::shared_ptr<segment_v2::ColumnReader> reader;
+        auto status = segment->get_column_reader_for_pruning(column, read_options, &reader);
         ASSERT_TRUE(status.ok()) << status;
-        ASSERT_TRUE(index.has_bloom_filter());
-        segment_v2::BloomFilterIndexReader reader(segment->file_reader(), index);
-        ASSERT_TRUE(reader.load(false, false, stats).ok());
-        std::unique_ptr<segment_v2::BloomFilterIndexIterator> iter;
-        ASSERT_TRUE(reader.new_iterator(&iter, stats).ok());
-        std::unique_ptr<segment_v2::BloomFilter> filter;
-        ASSERT_TRUE(iter->read_bloom_filter(0, &filter).ok());
-        // The first sorted page starts with 15 NULLs before the value at input row 4080.
-        EXPECT_TRUE(filter->has_null());
-        const int64_t first_value = 4080 * 11;
-        EXPECT_TRUE(filter->test_bytes(reinterpret_cast<const char*>(&first_value),
-                                       sizeof(first_value)));
+        ASSERT_TRUE(reader->has_bloom_filter_index(/*ngram=*/false));
+
+        segment_v2::ColumnIteratorOptions opts;
+        opts.file_reader = segment->file_reader().get();
+        opts.stats = read_options.stats;
+        auto expect_kept = [&](int64_t row, const std::shared_ptr<ColumnPredicate>& predicate) {
+            AndBlockColumnPredicate predicates;
+            predicates.add_column_predicate(SingleColumnBlockPredicate::create_unique(predicate));
+            auto rows = segment_v2::RowRanges::create_single(row, row + 1);
+            auto st = reader->get_row_ranges_by_bloom_filter(&predicates, &rows, opts);
+            ASSERT_TRUE(st.ok()) << st;
+            EXPECT_EQ(rows.count(), 1) << "Bloom filter pruned matching row " << row;
+        };
+        // Sorting puts 15 NULLs before the first value, from input row 4080.
+        expect_kept(0, NullPredicate::create_shared(1, column.name(), true, TYPE_BIGINT));
+        using Equals = ComparisonPredicateBase<TYPE_BIGINT, PredicateType::EQ>;
+        expect_kept(15,
+                    Equals::create_shared(1, column.name(),
+                                          Field::create_field<TYPE_BIGINT>(int64_t {4080 * 11})));
     }
 
     static void flush_and_check_rows(RowsetWriter& writer, const MemTableFlushOutput& output) {
@@ -638,8 +643,8 @@ protected:
         std::shared_ptr<segment_v2::Segment> segment;
         auto* beta = static_cast<BetaRowset*>(rowset.get());
         ASSERT_TRUE(beta->load_segment(0, &stats, &segment).ok());
-        ASSERT_NO_FATAL_FAILURE(check_value_index(segment, &stats));
         StorageReadOptions read_options(stats);
+        ASSERT_NO_FATAL_FAILURE(check_value_index(segment, schema->column(1), read_options));
         std::unique_ptr<RowwiseIterator> iterator;
         auto read_schema = std::make_shared<ReadSchema>(schema->columns());
         ASSERT_TRUE(segment->new_iterator(read_schema, read_options, &iterator).ok());
