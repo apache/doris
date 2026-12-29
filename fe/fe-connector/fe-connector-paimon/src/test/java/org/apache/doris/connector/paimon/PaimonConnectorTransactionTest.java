@@ -59,6 +59,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.io.ByteArrayOutputStream;
+import java.io.IOException;
 import java.lang.reflect.Field;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
@@ -68,6 +69,11 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 /**
@@ -101,6 +107,75 @@ public class PaimonConnectorTransactionTest {
                 Collections.singletonList(ID), Collections.emptyList(), Collections.emptyList(),
                 Collections.emptyMap(), ""));
         table = FileStoreTableFactory.create(fileIO, location);
+    }
+
+    @Test
+    public void concurrentObjectStoreAppendsKeepBothSnapshots() throws Exception {
+        NonAtomicFileIO io = new NonAtomicFileIO();
+        PaimonConnectorTransaction first = preparedAppend(io, 1);
+        PaimonConnectorTransaction second = preparedAppend(io, 2);
+        ExecutorService pool = Executors.newFixedThreadPool(2);
+        try {
+            Future<?> a = pool.submit(first::commit);
+            Future<?> b = pool.submit(second::commit);
+            a.get(30, TimeUnit.SECONDS);
+            b.get(30, TimeUnit.SECONDS);
+        } finally {
+            pool.shutdownNow();
+        }
+
+        Snapshot latest = table.latestSnapshot().orElseThrow();
+        Assertions.assertEquals(2, latest.id());
+        Assertions.assertEquals(2, latest.totalRecordCount());
+        ReadBuilder scan = table.newReadBuilder();
+        List<Integer> ids = new ArrayList<>();
+        try (RecordReader<InternalRow> reader = scan.newRead().createReader(scan.newScan().plan())) {
+            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+        }
+        ids.sort(null);
+        Assertions.assertEquals(List.of(1, 2), ids);
+    }
+
+    private PaimonConnectorTransaction preparedAppend(LocalFileIO io, int id) throws Exception {
+        // Each statement resolves its own table instance for the same physical location.
+        FileStoreTable target = FileStoreTableFactory.create(io, table.location());
+        PaimonConnectorTransaction transaction = boundTransaction(target, TRANSACTION_ID + id);
+        try (BatchTableWrite write = target.newBatchWriteBuilder().newWrite()) {
+            write.write(GenericRow.of(id));
+            transaction.addCommitData(commitFragment(commitPayload(write.prepareCommit())));
+        }
+        return transaction;
+    }
+
+    private static final class NonAtomicFileIO extends LocalFileIO {
+        private final transient CountDownLatch publishers = new CountDownLatch(2);
+
+        @Override
+        public boolean isObjectStore() {
+            return true;
+        }
+
+        @Override
+        public boolean tryToWriteAtomic(org.apache.paimon.fs.Path path, String content) throws IOException {
+            if (!"snapshot-1".equals(path.getName())) {
+                return super.tryToWriteAtomic(path, content);
+            }
+            // Model S3A rename: two publishers can both see an absent key before copying over it.
+            if (exists(path)) {
+                return false;
+            }
+            publishers.countDown();
+            try {
+                publishers.await(1, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new IOException(e);
+            }
+            synchronized (this) {
+                writeFile(path, content, true);
+            }
+            return true;
+        }
     }
 
     @Test
@@ -308,8 +383,12 @@ public class PaimonConnectorTransactionTest {
     }
 
     private static PaimonConnectorTransaction boundTransaction(FileStoreTable target) {
+        return boundTransaction(target, TRANSACTION_ID);
+    }
+
+    private static PaimonConnectorTransaction boundTransaction(FileStoreTable target, long transactionId) {
         PaimonConnectorTransaction transaction =
-                new PaimonConnectorTransaction(TRANSACTION_ID, new RecordingConnectorContext());
+                new PaimonConnectorTransaction(transactionId, new RecordingConnectorContext());
         transaction.bind(PaimonWriteBinding.create(
                 new PaimonTableHandle("db", "tbl", Collections.emptyList(), Collections.emptyList()),
                 target, Collections.emptyMap(), plainInsert(), true));

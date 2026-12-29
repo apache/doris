@@ -20,10 +20,12 @@ package org.apache.doris.datasource;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TableIf;
+import org.apache.doris.common.Config;
 import org.apache.doris.common.ThreadPoolManager;
 import org.apache.doris.common.cache.NereidsSortedPartitionsCacheManager;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.common.util.Util;
+import org.apache.doris.connector.cache.MetaCacheGovernance;
 import org.apache.doris.datasource.metacache.ExternalMetaCache;
 import org.apache.doris.datasource.test.TestExternalCatalog;
 import org.apache.doris.datasource.test.TestExternalDatabase;
@@ -254,6 +256,43 @@ public class ExternalRowCountCacheTest {
                 1L, dbId, "db1", Util.genIdByName("catalog1", "db1", "tbl1"), "tbl1");
         Mockito.verify(metaCacheMgr).invalidateDb(
                 1L, Util.genIdByName("catalog1", "db1"), "db1");
+    }
+
+    @Test
+    public void testServingManagerStartsWithAnyRefreshInterval() {
+        // The serving manager also installs the interval for the connector caches, which the checkpoint one does not.
+        // MUTATION: Duration.ofMinutes(minutes) -> "long overflow" for the extreme values, and FE does not start.
+        long originalMinutes = Config.external_cache_refresh_time_minutes;
+        try {
+            for (long minutes : new long[] {-Long.MAX_VALUE, -1L, 0L, Long.MAX_VALUE}) {
+                Config.external_cache_refresh_time_minutes = minutes;
+                Assertions.assertDoesNotThrow(() -> new ExternalMetaCacheMgr(false), "minutes=" + minutes);
+            }
+        } finally {
+            Config.external_cache_refresh_time_minutes = originalMinutes;
+            // The installed interval is process-wide; other test classes run in this JVM.
+            MetaCacheGovernance.configureAutoRefresh(null, null);
+        }
+    }
+
+    @Test
+    public void testNonPositiveRefreshIntervalTurnsTheRowCountRefreshOff() {
+        // external_cache_refresh_time_minutes <= 0 turns every background refresh off. The row-count cache handed
+        // it to Caffeine as a refresh duration, which Caffeine rejects, so the manager (and FE startup) failed.
+        ExternalTable table = Mockito.mock(ExternalTable.class);
+        Mockito.when(table.fetchRowCountWithMetaCache(false)).thenReturn(100L);
+        long originalMinutes = Config.external_cache_refresh_time_minutes;
+        try (MockedStatic<StatisticsUtil> mockedStatisticsUtil = Mockito.mockStatic(StatisticsUtil.class)) {
+            mockedStatisticsUtil.when(() -> StatisticsUtil.findTable(1, 2, 3)).thenReturn(table);
+            for (long minutes : new long[] {0L, -1L}) {
+                Config.external_cache_refresh_time_minutes = minutes;
+                Assertions.assertNotNull(new ExternalMetaCacheMgr(true).getRowCountCache(), "minutes=" + minutes);
+                ExternalRowCountCache cache = new ExternalRowCountCache(MoreExecutors.newDirectExecutorService());
+                Assertions.assertEquals(100L, cache.getCachedRowCount(1, 2, 3, false), "minutes=" + minutes);
+            }
+        } finally {
+            Config.external_cache_refresh_time_minutes = originalMinutes;
+        }
     }
 
     @Test

@@ -33,7 +33,6 @@ suite("paimon_data_system_table", "p0,external") {
 
     try {
         sql """drop catalog if exists ${catalogName}"""
-        // MinIO uses an IP endpoint. The bucket belongs in the path, not in the host.
         sql """CREATE CATALOG ${catalogName} PROPERTIES (
                 'type'='paimon',
                 'warehouse' = 's3://warehouse/wh/',

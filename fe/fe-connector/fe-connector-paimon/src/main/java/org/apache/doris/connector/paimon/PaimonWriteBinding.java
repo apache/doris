@@ -297,12 +297,33 @@ final class PaimonWriteBinding {
             boolean rust) {
         Map<String, String> options = new HashMap<>(backendTable.schema().options());
         if (rust) {
-            options.put("write.parquet-buffer-size", "8 mb");
+            CoreOptions core = CoreOptions.fromMap(options);
+            // BE reserves encoder scratch for these formats, including mixed INPUT
+            // logs. Keep buffers below the reduced SDK limit so a writer can flush.
+            // Only keyed, non-postponed inserts can open an INPUT log. Keep inactive
+            // log options out of the writer descriptor so they cannot shrink its budget.
+            boolean input = !overwrite && !backendTable.primaryKeys().isEmpty()
+                    && core.bucket() != BucketMode.POSTPONE_BUCKET
+                    && core.changelogProducer() == CoreOptions.ChangelogProducer.INPUT;
+            // Java accepts signed and zero-padded bucket counts. Send its numeric
+            // interpretation so the native parser and encoder reserve the same buckets.
+            options.put("bucket", Integer.toString(core.bucket()));
+            options.put("file.format", core.formatType());
+            if (input && core.changelogFileFormat() != null) {
+                options.put("changelog-file.format", core.changelogFileFormat());
+            } else {
+                options.remove("changelog-file.format");
+            }
+            boolean scratch = needsEncoderScratch(core.formatType())
+                    || (input && needsEncoderScratch(core.changelogFileFormat()));
+            int bufferMb = scratch ? 1 : 8;
+            options.put("write.parquet-buffer-size", bufferMb + " mb");
+            applyRustOrcCompression(options, core);
             if (!backendTable.primaryKeys().isEmpty()) {
                 // The SDK's default 256 MiB key-value buffer cannot reach its flush
                 // threshold under the default 64 MiB writer budget. Retain smaller
                 // table settings and flush larger buffers before exhausting that budget.
-                long writeBufferSize = Math.min(CoreOptions.fromMap(options).writeBufferSize(), 8L * 1024 * 1024);
+                long writeBufferSize = Math.min(core.writeBufferSize(), bufferMb * 1024L * 1024);
                 options.put(CoreOptions.WRITE_BUFFER_SIZE.key(), writeBufferSize + " b");
             }
         } else {
@@ -322,6 +343,29 @@ final class PaimonWriteBinding {
                     backendTable.catalogEnvironment().supportsVersionManagement());
         }
         return descriptor;
+    }
+
+    static boolean needsEncoderScratch(String format) {
+        return "avro".equals(format) || "row".equals(format);
+    }
+
+    private static void applyRustOrcCompression(Map<String, String> options, CoreOptions core) {
+        // Rust ignores orc.compress. Set the generic codec only for ORC and preserve
+        // the original default for a changelog written in a different format.
+        if (!"none".equalsIgnoreCase(options.get("orc.compress")) || options.containsKey("file.compression")) {
+            return;
+        }
+        boolean orc = "orc".equals(core.formatType());
+        if (orc) {
+            options.put("file.compression", "none");
+        }
+        if ("input".equals(options.get("changelog-producer")) && core.changelogFileFormat() != null) {
+            if ("orc".equals(core.changelogFileFormat())) {
+                options.putIfAbsent("changelog-file.compression", "none");
+            } else if (orc) {
+                options.putIfAbsent("changelog-file.compression", core.fileCompression());
+            }
+        }
     }
 
     private Map<String, String> javaWriterOptions(Map<String, String> options) {

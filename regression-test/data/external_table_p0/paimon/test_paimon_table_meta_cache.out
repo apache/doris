@@ -13,3 +13,24 @@ paimon-schema-at	false	-1	-1	-1	-1	-1	-1	-1	-1
 paimon-table	false	-1	-1	-1	-1	-1	-1	-1	-1
 paimon.partition-view	false	-1	-1	-1	-1	-1	-1	-1	-1
 
+-- !no_expiry_desc_before_rename --
+id	int	Yes	true	\N	
+name	text	Yes	true	\N	
+
+-- !no_expiry_select_before_rename --
+1	a
+
+-- !no_expiry_desc_after_rename --
+id	int	Yes	true	\N	
+name	text	Yes	true	\N	
+
+-- !no_expiry_select_after_rename --
+1	a
+
+-- !no_expiry_desc_after_refresh --
+id	int	Yes	true	\N	
+new_name	text	Yes	true	\N	
+
+-- !no_expiry_select_after_refresh --
+1	a
+
