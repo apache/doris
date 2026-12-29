@@ -396,6 +396,38 @@ public class PaimonRustReaderSelectorTest {
     }
 
     @Test
+    public void nestedMergeDoesNotRelaxLimitsOrAdmitNewCasts() throws Exception {
+        Path location = new Path(fileLocation("nested-sequence"));
+        LocalFileIO io = LocalFileIO.create();
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.VARCHAR(10))
+                .column("seq", DataTypes.ROW(DataTypes.FIELD(3, "k", DataTypes.DOUBLE())))
+                .primaryKey("id").option("bucket", "1").option("sequence.field", "seq")
+                .option("deletion-vectors.enabled", "false").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataFileMeta[] files = new DataFileMeta[5];
+        Arrays.setAll(files, i -> keyedFile("data-" + i + ".parquet", 0, 0L));
+        DataSplit small = split(false, false, Arrays.copyOf(files, 4));
+        Assertions.assertTrue(reader.canRead(small));
+        Assertions.assertFalse(reader.canRead(split(false, false, files)));
+        Assertions.assertFalse(reader.canRead(split(false, false, files[0],
+                keyedFile("rows.parquet", 0, 0L, 1024, 1))));
+        Assertions.assertFalse(reader.canRead(split(false, false, files[0],
+                keyedFile("bytes.parquet", 0, 0L, 1, 1024 * 1024))));
+        Assertions.assertFalse(selector(session(true, true, true), true, table, Map.of(), false, false, false)
+                .canRead(small));
+
+        // A cast admitted by the expanded path still needs compatible sequence ordering.
+        manager.commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(io, location);
+        reader = selector(enabledSession(), true, evolved, Map.of(), false, false, false);
+        Assertions.assertFalse(reader.canRead(small));
+        Assertions.assertTrue(reader.canRead(split(false, false, keyedFile("current.parquet", 1, 0L))));
+    }
+
+    @Test
     public void mergeFanInAndInputBoundsDoNotApplyToDirectReads() throws Exception {
         Path location = new Path(fileLocation("bounded-merge"));
         LocalFileIO io = LocalFileIO.create();

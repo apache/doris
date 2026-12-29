@@ -46,10 +46,12 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.regex.Pattern;
 import java.util.stream.Collectors;
 
 /** Compatibility checks for the pinned paimon-rust reader, beyond storage capabilities. */
 final class PaimonRustReaderCapabilities {
+    private static final Pattern AVRO_FIELD = Pattern.compile("[A-Za-z_][A-Za-z0-9_]*");
     // Rust primes a decoded batch per run. Use its DV stream ceiling for all merges
     // and retain a backstop for legacy writers that reported zero even for retracts.
     private static final int MAX_MERGE_FILES = 256;
@@ -72,6 +74,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean incompatibleRetractions;
     private final Set<Integer> readInputs;
     private final Set<Integer> requiredInputs;
+    private final boolean nestedMerge;
     private final boolean quadraticMaps;
     private final boolean requiresJavaMerge;
     private final boolean ignorePersistedDeletes;
@@ -81,8 +84,8 @@ final class PaimonRustReaderCapabilities {
     private record SchemaKey(long id, String format) {
     }
 
-    private record FileSupport(boolean compatible, Set<String> requiredNames) {
-        private static final FileSupport INCOMPATIBLE = new FileSupport(false, Set.of());
+    private record FileSupport(boolean compatible, boolean smallMergeTypes, Set<String> requiredNames) {
+        private static final FileSupport INCOMPATIBLE = new FileSupport(false, false, Set.of());
 
         boolean supplies(int count, List<String> writeCols) {
             return requiredNames.size() == count
@@ -113,8 +116,9 @@ final class PaimonRustReaderCapabilities {
         requiredInputs = Set.copyOf(required);
         // Lookup compaction can leave a premerged value alongside its base. Rust only
         // skips that base when the changelog producer explicitly enables lookup.
-        requiresJavaMerge = options.snapshotSequenceOrdering() || support == MergeSupport.JAVA
+        boolean unsupportedOrder = options.snapshotSequenceOrdering()
                 || (options.forceLookup() && options.changelogProducer() != CoreOptions.ChangelogProducer.LOOKUP);
+        requiresJavaMerge = unsupportedOrder || support == MergeSupport.JAVA;
         List<DataField> reducers = requiresReduction && schema != null
                 ? reducerInputs(schema, options, inputs) : List.of();
         incompatibleRetractions = support == MergeSupport.INSERT_ONLY
@@ -122,9 +126,15 @@ final class PaimonRustReaderCapabilities {
         // Both merge_map and distinct ROW equality can scan all keys for each entry.
         // Keep the original small merge limits even for insert-only collections.
         quadraticMaps = reducers.stream().anyMatch(field -> comparesMapEntries(field, schema.options()));
-        this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
-                && hasRustCompatibleTimestamps(schema.fields())
-                && hasCompatibleAggregates(schema, reducers);
+        boolean supported = schema != null && hasCompatibleSchemaVersion(schema)
+                && hasRustCompatibleTimestamps(schema.fields());
+        this.tableCompatible = supported && hasCompatibleAggregates(schema, reducers);
+        nestedMerge = supported && !schema.primaryKeys().isEmpty() && !unsupportedOrder
+                && inputs.stream().anyMatch(field -> needsNestedMerge(field, options))
+                && inputs.stream().noneMatch(field -> hasRequiredChild(field.type()))
+                && reducers.stream().noneMatch(field -> requiresJavaRetraction(field, schema.options())
+                        && !needsNestedMerge(field, options))
+                && hasCompatibleAggregates(schema, reducerInputs(schema, options, schema.fields()), true);
     }
 
     private static List<DataField> mergeInputs(TableSchema schema, CoreOptions options, Set<Integer> readFieldIds) {
@@ -245,7 +255,61 @@ final class PaimonRustReaderCapabilities {
                 .anyMatch(child -> !child.isNullable() || hasRequiredChild(child));
     }
 
+    private static boolean needsNestedMerge(DataField field, CoreOptions options) {
+        if (!field.type().is(DataTypeFamily.CONSTRUCTED)) {
+            return false;
+        }
+        if (options.sequenceField().contains(field.name())) {
+            return true;
+        }
+        if (options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE
+                && options.mergeEngine() != CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+            return false;
+        }
+        Map<String, String> config = options.toMap();
+        String function = config.getOrDefault("fields." + field.name() + ".aggregate-function",
+                config.getOrDefault("fields.default-aggregate-function", "last_non_null_value"));
+        if ("merge_map".equals(function) && field.type() instanceof MapType map) {
+            return map.getKeyType().is(DataTypeFamily.CONSTRUCTED);
+        }
+        return containsRow(field.type());
+    }
+
+    private static boolean containsRow(DataType type) {
+        return type instanceof RowType || (type.is(DataTypeFamily.CONSTRUCTED)
+                && DataTypeChecks.getNestedTypes(type).stream().anyMatch(PaimonRustReaderCapabilities::containsRow));
+    }
+
+    // Keep established small nested merges on Rust. JNI prunes comparison fields before
+    // merging and can change the winner, collapse distinct elements or lose parent nullness.
+    boolean canReadSmallNestedMerge(DataSplit split) {
+        if (!nestedMerge || split.isStreaming() || split.dataFiles().size() > MAX_SMALL_MERGE_FILES
+                || (deletionVectors ? PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+                        : !requiresReduction && split.rawConvertible())) {
+            return false;
+        }
+        long rows = MAX_SMALL_MERGE_ROWS;
+        long bytes = MAX_SMALL_MERGE_BYTES;
+        for (DataFileMeta file : split.dataFiles()) {
+            if (file.rowCount() <= 0 || file.rowCount() > rows || file.fileSize() <= 0 || file.fileSize() > bytes
+                    || (ignorePersistedDeletes && file.deleteRowCount().orElse(-1L) != 0L)) {
+                return false;
+            }
+            String format = DataFilePathFactory.formatIdentifier(file.fileName());
+            if (!fileSupport(file.schemaId(), format).smallMergeTypes()) {
+                return false;
+            }
+            rows -= file.rowCount();
+            bytes -= file.fileSize();
+        }
+        return true;
+    }
+
     boolean canRead(DataSplit split) {
+        return canReadExpanded(split) || canReadSmallNestedMerge(split);
+    }
+
+    private boolean canReadExpanded(DataSplit split) {
         if (!tableCompatible) {
             return false;
         }
@@ -324,6 +388,19 @@ final class PaimonRustReaderCapabilities {
                 .anyMatch(child -> mayDecodeNullKey(child, avro));
     }
 
+    private static boolean invalidAvroField(DataField field) {
+        // Rust parses the entire Avro header, including unprojected historical fields.
+        return !AVRO_FIELD.matcher(field.name()).matches() || invalidAvroType(field.type());
+    }
+
+    private static boolean invalidAvroType(DataType type) {
+        if (type instanceof RowType row) {
+            return row.getFields().stream().anyMatch(PaimonRustReaderCapabilities::invalidAvroField);
+        }
+        return type.is(DataTypeFamily.CONSTRUCTED)
+                && DataTypeChecks.getNestedTypes(type).stream().anyMatch(PaimonRustReaderCapabilities::invalidAvroType);
+    }
+
     private FileSupport fileSupport(long id, String format) {
         return fileSchemas.computeIfAbsent(new SchemaKey(id, format), this::checkFileSchema);
     }
@@ -336,13 +413,15 @@ final class PaimonRustReaderCapabilities {
             TableSchema source = schema;
             if (key.id() != schema.id()) {
                 source = table.schemaManager().schema(key.id());
-                if (source == null || !hasCompatibleSchemaVersion(source)
-                        || hasIncompatibleEvolution(source.fields(), schema.fields(), avro || row)) {
+                if (source == null || !hasCompatibleSchemaVersion(source)) {
                     return FileSupport.INCOMPATIBLE;
                 }
             }
             Set<String> names = new HashSet<>();
             for (DataField field : source.fields()) {
+                if (avro && invalidAvroField(field)) {
+                    return FileSupport.INCOMPATIBLE;
+                }
                 // ROW decodes the entire physical record, including dropped and unprojected fields.
                 if (row && (!hasRustCompatibleTimestamps(field.type()) || mayDecodeNullKey(field.type(), false))) {
                     return FileSupport.INCOMPATIBLE;
@@ -358,7 +437,12 @@ final class PaimonRustReaderCapabilities {
                     names.add(field.name());
                 }
             }
-            return new FileSupport(true, Set.copyOf(names));
+            boolean current = key.id() == schema.id();
+            boolean compatible = current || !hasIncompatibleEvolution(source.fields(), schema.fields(),
+                    avro || row ? Evolution.UNORDERED_MAPS : Evolution.ORDERED_MAPS);
+            boolean smallMergeTypes = nestedMerge && (current || !hasIncompatibleEvolution(
+                    source.fields(), schema.fields(), Evolution.SMALL_MERGE));
+            return new FileSupport(compatible, smallMergeTypes, Set.copyOf(names));
         } catch (RuntimeException e) {
             // Failure to establish compatibility must not opt a historical file into Rust.
             return FileSupport.INCOMPATIBLE;
@@ -397,38 +481,56 @@ final class PaimonRustReaderCapabilities {
                         DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE);
     }
 
+    private enum Evolution {
+        SMALL_MERGE, ORDERED_MAPS, UNORDERED_MAPS
+    }
+
     private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields,
-            boolean unorderedMaps) {
+            Evolution mode) {
         Map<Integer, DataType> oldTypes = new HashMap<>();
         for (DataField field : oldFields) {
             oldTypes.put(field.id(), field.type());
         }
         for (DataField field : newFields) {
             DataType oldType = oldTypes.get(field.id());
-            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), unorderedMaps)) {
+            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), mode)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType, boolean unorderedMaps) {
+    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType, Evolution mode) {
         if (oldType.equalsIgnoreNullable(newType)) {
             return false;
         }
         if (oldType instanceof RowType && newType instanceof RowType) {
             return hasIncompatibleEvolution(((RowType) oldType).getFields(),
-                    ((RowType) newType).getFields(), unorderedMaps);
+                    ((RowType) newType).getFields(), mode);
         }
         if (oldType instanceof ArrayType && newType instanceof ArrayType) {
             return hasIncompatibleEvolution(((ArrayType) oldType).getElementType(),
-                    ((ArrayType) newType).getElementType(), unorderedMaps);
+                    ((ArrayType) newType).getElementType(), mode);
         }
         if (oldType instanceof MapType && newType instanceof MapType) {
             MapType oldMap = (MapType) oldType;
             MapType newMap = (MapType) newType;
-            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), unorderedMaps)
-                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), unorderedMaps);
+            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), mode)
+                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), mode);
+        }
+        // Projecting a nested field must not opt a new conversion into a small merge.
+        if (mode == Evolution.SMALL_MERGE) {
+            if (oldType.is(DataTypeFamily.INTEGER_NUMERIC)) {
+                return !newType.is(DataTypeFamily.NUMERIC);
+            }
+            if (oldType.is(DataTypeFamily.CHARACTER_STRING) && newType.is(DataTypeRoot.VARCHAR)) {
+                return DataTypeChecks.getLength(oldType) > DataTypeChecks.getLength(newType);
+            }
+            if (oldType.is(DataTypeFamily.TIMESTAMP) && newType.is(oldType.getTypeRoot())) {
+                return DataTypeChecks.getPrecision(oldType) > DataTypeChecks.getPrecision(newType);
+            }
+            return !(oldType.is(DataTypeRoot.FLOAT) && newType.is(DataTypeRoot.DOUBLE))
+                    && !(oldType.is(DataTypeRoot.DECIMAL) && newType.is(DataTypeRoot.DECIMAL));
         }
         // Rust casts entire batches before residual filtering or merging. Java can skip
         // malformed text and non-finite decimal inputs in filtered or overwritten rows.
@@ -459,7 +561,8 @@ final class PaimonRustReaderCapabilities {
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> !oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
             // Java Avro and ROW rebuild maps in hash order. Rust keeps serialized order.
             // That difference becomes observable when formatting a map or its parent.
-            case CHAR, VARCHAR -> !canFormatString(oldType) || (unorderedMaps && containsMap(oldType));
+            case CHAR, VARCHAR -> !canFormatString(oldType)
+                    || (mode == Evolution.UNORDERED_MAPS && containsMap(oldType));
             default -> false;
         };
     }
@@ -544,12 +647,16 @@ final class PaimonRustReaderCapabilities {
     }
 
     private static boolean hasCompatibleAggregates(TableSchema schema, List<DataField> inputs) {
+        return hasCompatibleAggregates(schema, inputs, false);
+    }
+
+    private static boolean hasCompatibleAggregates(TableSchema schema, List<DataField> inputs, boolean small) {
         Map<String, String> options = schema.options();
         CoreOptions.MergeEngine engine = new CoreOptions(options).mergeEngine();
         // Java folds Unicode enum spellings such as dotless i. Rust uses ASCII matching.
-        if (!compatibleNames(options.get("sequence.field"))
+        if (!small && (!compatibleNames(options.get("sequence.field"))
                 || options.getOrDefault("sequence.field.sort-order", "").chars().anyMatch(c -> c > 127)
-                || options.getOrDefault("merge-engine", "").chars().anyMatch(c -> c > 127)) {
+                || options.getOrDefault("merge-engine", "").chars().anyMatch(c -> c > 127))) {
             return false;
         }
         if (engine != CoreOptions.MergeEngine.AGGREGATE && engine != CoreOptions.MergeEngine.PARTIAL_UPDATE) {
@@ -567,60 +674,14 @@ final class PaimonRustReaderCapabilities {
         }
         Set<String> sequenceFields = new HashSet<>();
         if (engine == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
-            // Removing records on DELETE also removes UPDATE_BEFORE in Rust, unlike Java.
-            // File delete counts cannot distinguish those two row kinds.
-            // Java folds Unicode booleans, while the Rust validator only accepts ASCII.
-            String remove = options.getOrDefault("partial-update.remove-record-on-delete", "false");
-            if (!"false".equalsIgnoreCase(remove) || remove.chars().anyMatch(c -> c > 127)
-                    || !compatibleNames(options.get("partial-update.remove-record-on-sequence-group"))) {
-                return false;
-            }
-            // Rust revalidates partial updates with partition columns trimmed from the key.
-            // Java always exempts them from both default and per-field aggregates.
-            for (String partition : schema.partitionKeys()) {
-                String function = options.getOrDefault("fields." + partition + ".aggregate-function",
-                        options.get("fields.default-aggregate-function"));
-                if (function != null && !"last_non_null_value".equals(function)) {
-                    return false;
-                }
-            }
-            Set<String> fields = new HashSet<>(schema.fieldNames());
-            Set<String> protectedFields = new HashSet<>();
-            for (String key : options.keySet()) {
-                if (!key.startsWith("fields.")) {
-                    continue;
-                }
-                // Rust resolves each target literally, including a comma-separated name Java ignores.
-                int end = key.lastIndexOf('.');
-                if ((key.endsWith(".aggregate-function") || key.endsWith(".list-agg-delimiter")
-                        || key.endsWith(".distinct")) && (end <= "fields.".length()
-                        || !fields.contains(key.substring("fields.".length(), end)))) {
-                    return false;
-                }
-                // Java ignores group sort order and allows shared ordering columns.
-                // Rust applies the direction and rejects overlapping groups at open.
-                if (key.endsWith(".sequence-group.sort-order")) {
-                    return false;
-                }
-                if (key.endsWith(".sequence-group")) {
-                    String names = sequenceGroupNames(key);
-                    if (!compatibleNames(names) || !compatibleNames(options.get(key))) {
-                        return false;
-                    }
-                    protectedFields.addAll(List.of(options.get(key).split(",")));
-                    for (String name : names.split(",")) {
-                        if (!sequenceFields.add(name)) {
-                            return false;
-                        }
-                    }
-                }
-            }
-            // A retract clears protected values in Rust, including the ordering field
-            // itself if it appears in any group's value list. Java retains its sequence.
-            if (sequenceFields.stream().anyMatch(protectedFields::contains)) {
+            if (small) {
+                options.keySet().stream().filter(k -> k.startsWith("fields.") && k.endsWith(".sequence-group"))
+                        .forEach(k -> sequenceFields.addAll(List.of(sequenceGroupNames(k).split(","))));
+            } else if (!compatibleGroups(schema, sequenceFields)) {
                 return false;
             }
         }
+
         // An accepted function name can still be invalid for the effective field type.
         for (DataField field : inputs) {
             if (sequenceFields.contains(field.name())) {
@@ -633,19 +694,78 @@ final class PaimonRustReaderCapabilities {
                 function = options.get("fields.default-aggregate-function");
             }
             // Grouped partial updates append older values in Java, but Rust prepends them.
-            if ("collect".equals(function) && engine == CoreOptions.MergeEngine.PARTIAL_UPDATE
+            if (!small && "collect".equals(function) && engine == CoreOptions.MergeEngine.PARTIAL_UPDATE
                     && !sequenceFields.isEmpty()) {
                 return false;
             }
-            if (function != null && !supportsAggregate(function, field.type(), options, "fields." + field.name())) {
+            if (function != null
+                    && !supportsAggregate(function, field.type(), options, "fields." + field.name(), small)) {
                 return false;
             }
         }
         return true;
     }
 
+    private static boolean compatibleGroups(TableSchema schema, Set<String> sequenceFields) {
+        Map<String, String> options = schema.options();
+        // Removing records on DELETE also removes UPDATE_BEFORE in Rust, unlike Java.
+        // File delete counts cannot distinguish those two row kinds.
+        // Java folds Unicode booleans, while the Rust validator only accepts ASCII.
+        String remove = options.getOrDefault("partial-update.remove-record-on-delete", "false");
+        if (!"false".equalsIgnoreCase(remove) || remove.chars().anyMatch(c -> c > 127)
+                || !compatibleNames(options.get("partial-update.remove-record-on-sequence-group"))) {
+            return false;
+        }
+        // Rust revalidates partial updates with partition columns trimmed from the key.
+        // Java always exempts them from both default and per-field aggregates.
+        for (String partition : schema.partitionKeys()) {
+            String function = options.getOrDefault("fields." + partition + ".aggregate-function",
+                    options.get("fields.default-aggregate-function"));
+            if (function != null && !"last_non_null_value".equals(function)) {
+                return false;
+            }
+        }
+        Set<String> fields = new HashSet<>(schema.fieldNames());
+        Set<String> protectedFields = new HashSet<>();
+        for (String key : options.keySet()) {
+            if (!key.startsWith("fields.")) {
+                continue;
+            }
+            // Rust resolves each target literally, including a comma-separated name Java ignores.
+            int end = key.lastIndexOf('.');
+            if ((key.endsWith(".aggregate-function") || key.endsWith(".list-agg-delimiter")
+                    || key.endsWith(".distinct")) && (end <= "fields.".length()
+                    || !fields.contains(key.substring("fields.".length(), end)))) {
+                return false;
+            }
+            // Java ignores group sort order and allows shared ordering columns.
+            // Rust applies the direction and rejects overlapping groups at open.
+            if (key.endsWith(".sequence-group.sort-order")) {
+                return false;
+            }
+            if (key.endsWith(".sequence-group")) {
+                String names = sequenceGroupNames(key);
+                if (!compatibleNames(names) || !compatibleNames(options.get(key))) {
+                    return false;
+                }
+                protectedFields.addAll(List.of(options.get(key).split(",")));
+                for (String name : names.split(",")) {
+                    if (!sequenceFields.add(name)) {
+                        return false;
+                    }
+                }
+            }
+        }
+        // A retract clears protected values in Rust, including the ordering field
+        // itself if it appears in any group's value list. Java retains its sequence.
+        if (sequenceFields.stream().anyMatch(protectedFields::contains)) {
+            return false;
+        }
+        return true;
+    }
+
     private static boolean supportsAggregate(String function, DataType type, Map<String, String> options,
-            String prefix) {
+            String prefix, boolean small) {
         DataTypeRoot root = type.getTypeRoot();
         switch (function) {
             case "sum":
@@ -659,11 +779,12 @@ final class PaimonRustReaderCapabilities {
                 // Java's scalar set is unordered and its ROW comparator dereferences
                 // prior nulls. Rust uses null-safe Java equality here, not sort order.
                 // scanSchema strips count-limit for both forms of collect.
-                return isDistinctRow(type, prefix, options) || (type instanceof ArrayType
-                        && !Boolean.parseBoolean(options.get(prefix + ".distinct")));
+                return type instanceof ArrayType && (small || isDistinctRow(type, prefix, options)
+                        || !Boolean.parseBoolean(options.get(prefix + ".distinct")));
             case "merge_map":
                 // Java coalesces NaN keys, while Rust compares the original floating-point bits.
-                return type instanceof MapType map && !map.getKeyType().is(DataTypeFamily.APPROXIMATE_NUMERIC);
+                return type instanceof MapType map
+                        && (small || !map.getKeyType().is(DataTypeFamily.APPROXIMATE_NUMERIC));
             case "merge_map_with_keytime":
                 // Java compares timestamps as UTF-16 strings. Rust compares UTF-8 bytes, which
                 // can reverse the winner for supplementary characters even with a named ts-field.
@@ -673,8 +794,8 @@ final class PaimonRustReaderCapabilities {
                 // is observable through subscripts, including when one nested key is null.
                 // Java drops trailing empty sequence names and accepts Unicode digits.
                 return !options.containsKey(prefix + ".nested-key")
-                        && !options.containsKey(prefix + ".nested-sequence-field")
-                        && options.getOrDefault(prefix + ".count-limit", "").chars().allMatch(c -> c < 128)
+                        && (small || (!options.containsKey(prefix + ".nested-sequence-field")
+                                && options.getOrDefault(prefix + ".count-limit", "").chars().allMatch(c -> c < 128)))
                         && type instanceof ArrayType
                         && ((ArrayType) type).getElementType() instanceof RowType;
             case "nested_partial_update":

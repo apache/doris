@@ -134,7 +134,7 @@ final class PaimonRustReaderSelector {
         // Its reducers also omit lone deletes and can return the previous sequence number.
         if (usesReducer && (table.coreOptions().changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP
                 || split.dataFiles().stream().anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L))) {
-            return false;
+            return canRead(split) && capabilities.canReadSmallNestedMerge(split);
         }
         return canRead(split);
     }

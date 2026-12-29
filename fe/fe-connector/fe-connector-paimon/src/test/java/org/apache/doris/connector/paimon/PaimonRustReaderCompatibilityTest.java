@@ -1749,6 +1749,63 @@ public class PaimonRustReaderCompatibilityTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void avroReadsPhysicalFieldNamesBeforeProjection(boolean nested) throws Exception {
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.INT()).primaryKey("id");
+        if (nested) {
+            schema.column("extra", DataTypes.ROW(DataTypes.FIELD(3, "café", DataTypes.INT())));
+        } else {
+            schema.column("café", DataTypes.INT());
+        }
+        FileStoreTable table = table(schema, Map.of("file.format", "avro", "merge-engine", "aggregation",
+                "fields.v.aggregate-function", "sum"));
+        for (int i = 0; i < 5; i++) {
+            commit(table, GenericRow.of(1, 1, nested ? GenericRow.of(0) : 0));
+        }
+        assertRead(table, false, row -> row.getInt(1), List.of(5));
+        table.schemaManager().commitChanges(List.of(SchemaChange.dropColumn(nested ? "extra" : "café")));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(evolved, false, row -> row.getInt(1), List.of(5));
+    }
+
+    @Test
+    public void nestedSequenceKeepsHiddenOrderingFieldsAcrossWidening() throws Exception {
+        DataType seq = DataTypes.ROW(
+                DataTypes.FIELD(3, "a", DataTypes.INT()), DataTypes.FIELD(4, "b", DataTypes.DOUBLE()));
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.INT()).column("seq", seq).primaryKey("id"),
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "last_value",
+                        "sequence.field", "seq"));
+        commit(table, GenericRow.of(1, 10, GenericRow.of(2, 1.0)));
+        table.schemaManager().commitChanges(List.of(
+                SchemaChange.updateColumnType(new String[] {"seq", "a"}, DataTypes.BIGINT(), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(evolved, GenericRow.of(1, 20, GenericRow.of(1L, 2.0)));
+        assertRead(evolved, true, row -> row.getInt(1), List.of(10));
+        for (int i = 0; i < 3; i++) {
+            commit(evolved, GenericRow.of(1, 30, GenericRow.of(0L, 3.0)));
+        }
+        assertRead(evolved, false, row -> row.getInt(1), List.of(10));
+    }
+
+    @Test
+    public void nestedCollectionKeepsDistinctElementsAcrossWidening() throws Exception {
+        DataType element = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.INT()));
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(element)).column("seq", DataTypes.DOUBLE()).primaryKey("id"),
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                        "fields.v.distinct", "true", "sequence.field", "seq"));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(1, 9)}), 1.0));
+        table.schemaManager().commitChanges(List.of(
+                SchemaChange.updateColumnType(new String[] {"v", "element", "a"}, DataTypes.BIGINT(), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(evolved, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(2L, 9)}), 2.0));
+        assertRead(evolved, true, row -> row.getArray(1).size(), List.of(2));
+    }
+
     @Test
     public void floatingKeyUsesJavaEqualityForDifferentNanBits() throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.DOUBLE().notNull())
