@@ -291,14 +291,26 @@ TEST_F(AggregateStateUnionTest, NativeComplexReadersNeedNoScratch) {
     check_scratch_requirement("bitmap_union", {bitmap_type}, {std::move(bitmaps)}, false);
 }
 
-TEST_F(AggregateStateUnionTest, GenericAndStringMinMaxNeedScratch) {
+TEST_F(AggregateStateUnionTest, StringSingleValueAggregatesSkipScratch) {
     auto type = std::make_shared<DataTypeString>();
     auto input = ColumnHelper::create_column<DataTypeString>(
             {std::string(4096, 'a'), "z", "c", "", std::string(8192, 'b'), "e"});
-    for (const auto* name : {"min", "max"}) {
-        check_scratch_requirement(name, {type}, {input}, true);
+    for (const auto* name : {"min", "max", "any_value"}) {
+        check_scratch_requirement(name, {type}, {input}, false);
     }
     check_scratch_requirement("array_agg", {type}, {input}, true);
+}
+
+TEST_F(AggregateStateUnionTest, NullableStringSingleValueAggregatesSkipNullRowsWithoutScratch) {
+    auto type = make_nullable(std::make_shared<DataTypeString>());
+    // Group 0 receives a NULL immediately before another group's value. Group 1 includes
+    // a real empty string and group 2 is entirely NULL.
+    auto input = ColumnHelper::create_nullable_column<DataTypeString>(
+            {std::string(128, 'm'), "", "ignored", "ignored", std::string(128, 'n'), "z"},
+            {0, 0, 1, 1, 0, 0});
+    for (const auto* name : {"min", "max", "any_value"}) {
+        check_scratch_requirement(name, {type}, {input}, false, true, true);
+    }
 }
 
 TEST_F(AggregateStateUnionTest, NullableReadersPreserveScratchRequirement) {

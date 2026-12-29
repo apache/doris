@@ -346,10 +346,9 @@ TEST(NullableAggregationV2Test, BatchScratchRequirementsPreserveSpecializedReade
               weighted->size_of_data());
     EXPECT_EQ(nullable_weighted->deserialize_and_merge_scratch_size(0), 0);
 
-    for (const auto* name : {"min", "max"}) {
+    for (const auto* name : {"min", "max", "any_value"}) {
         auto function = nullable_function(name, {strings}, false);
-        EXPECT_EQ(function->deserialize_and_merge_scratch_size(rows),
-                  rows * function->size_of_data());
+        EXPECT_EQ(function->deserialize_and_merge_scratch_size(rows), 0);
         check_streaming(function,
                         {ColumnHelper::create_column<DataTypeString>({"c", "a", "b", "d"})});
     }
