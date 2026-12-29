@@ -74,11 +74,14 @@ final class PaimonRustReaderCapabilities {
     private final boolean distinctMaps;
     private final boolean requiresJavaMerge;
     private final boolean ignorePersistedDeletes;
-    private final Map<Long, FileSupport> fileSchemas = new ConcurrentHashMap<>();
-    private final FileSupport currentFile;
+    private final Map<SchemaKey, FileSupport> fileSchemas = new ConcurrentHashMap<>();
 
-    private record FileSupport(boolean compatible, boolean readsTimestamp, Set<String> requiredNames) {
-        private static final FileSupport INCOMPATIBLE = new FileSupport(false, false, Set.of());
+    // A single schema can have files in multiple formats after a file.format change.
+    private record SchemaKey(long id, String format) {
+    }
+
+    private record FileSupport(boolean compatible, Set<String> requiredNames) {
+        private static final FileSupport INCOMPATIBLE = new FileSupport(false, Set.of());
 
         boolean supplies(int count, List<String> writeCols) {
             return requiredNames.size() == count
@@ -113,7 +116,6 @@ final class PaimonRustReaderCapabilities {
                 || (options.forceLookup() && options.changelogProducer() != CoreOptions.ChangelogProducer.LOOKUP);
         List<DataField> reducers = requiresReduction && schema != null
                 ? reducerInputs(schema, options, inputs) : List.of();
-        currentFile = fileSupport(schema);
         incompatibleRetractions = support == MergeSupport.INSERT_ONLY
                 || reducers.stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         // Rust's ROW equaliser repeatedly scans the other map for each key.
@@ -281,11 +283,11 @@ final class PaimonRustReaderCapabilities {
                     return false;
                 }
             }
-            FileSupport source = file.schemaId() == schema.id() ? currentFile
-                    : fileSchemas.computeIfAbsent(file.schemaId(), this::checkFileSchema);
-            // The pinned ORC decoder converts even millisecond timestamps to i64 nanoseconds
-            // before a cast or merge. Values outside 1677-2262 can overflow at that step.
-            if (!source.compatible() || (source.readsTimestamp() && "orc".equalsIgnoreCase(file.fileFormat()))) {
+            FileSupport source = fileSupport(file.schemaId(), file.fileFormat());
+            // Sparse data-evolution reads can switch to a ROW sidecar after split planning.
+            boolean rowSidecar = !file.extraFiles().isEmpty() && table.coreOptions().dataEvolutionEnabled()
+                    && file.extraFiles().stream().anyMatch(name -> name.endsWith(".row"));
+            if (!source.compatible() || (rowSidecar && !fileSupport(file.schemaId(), "row").compatible())) {
                 return false;
             }
             if (merge && ((incompatibleRetractions && file.deleteRowCount().orElse(-1L) != 0L)
@@ -302,32 +304,53 @@ final class PaimonRustReaderCapabilities {
                 .flatMap(List::stream).noneMatch(unsupported::contains);
     }
 
-    private FileSupport fileSupport(TableSchema source) {
-        if (source == null) {
-            return FileSupport.INCOMPATIBLE;
+    private static boolean mayDecodeNullKey(DataType type, boolean avro) {
+        // Arrow rejects NULL map keys. ROW, ORC and Avro entry arrays can store them.
+        // Native Avro maps encode string keys without a null branch.
+        DataType key = type instanceof MapType map ? map.getKeyType()
+                : type instanceof MultisetType multiset ? multiset.getElementType() : null;
+        if (key != null && key.isNullable() && !(avro && key.is(DataTypeFamily.CHARACTER_STRING))) {
+            return true;
         }
-        // File projections use historical names. Match by ID first so unrelated schema changes
-        // and renames preserve eligibility, but a dropped and re-added column cannot supply a value.
-        Set<String> names = new HashSet<>();
-        boolean readsTimestamp = false;
-        for (DataField field : source.fields()) {
-            readsTimestamp |= readInputs.contains(field.id())
-                    && PaimonScanPlanProvider.containsTimestampType(field.type());
-            if (requiredInputs.contains(field.id()) && !field.type().isNullable()) {
-                names.add(field.name());
-            }
-        }
-        return new FileSupport(true, readsTimestamp, Set.copyOf(names));
+        return type.is(DataTypeFamily.CONSTRUCTED) && DataTypeChecks.getNestedTypes(type).stream()
+                .anyMatch(child -> mayDecodeNullKey(child, avro));
     }
 
-    private FileSupport checkFileSchema(long schemaId) {
+    private FileSupport fileSupport(long id, String format) {
+        return fileSchemas.computeIfAbsent(new SchemaKey(id, format), this::checkFileSchema);
+    }
+
+    private FileSupport checkFileSchema(SchemaKey key) {
+        boolean avro = "avro".equalsIgnoreCase(key.format());
+        boolean row = "row".equalsIgnoreCase(key.format());
+        boolean orc = "orc".equalsIgnoreCase(key.format());
         try {
-            TableSchema fileSchema = table.schemaManager().schema(schemaId);
-            if (fileSchema == null || !hasCompatibleSchemaVersion(fileSchema)
-                    || hasIncompatibleEvolution(fileSchema.fields(), schema.fields())) {
-                return FileSupport.INCOMPATIBLE;
+            TableSchema source = schema;
+            if (key.id() != schema.id()) {
+                source = table.schemaManager().schema(key.id());
+                if (source == null || !hasCompatibleSchemaVersion(source)
+                        || hasIncompatibleEvolution(source.fields(), schema.fields(), avro || row)) {
+                    return FileSupport.INCOMPATIBLE;
+                }
             }
-            return fileSupport(fileSchema);
+            Set<String> names = new HashSet<>();
+            for (DataField field : source.fields()) {
+                // ROW decodes the entire physical record, including dropped and unprojected fields.
+                if (row && (!hasRustCompatibleTimestamps(field.type()) || mayDecodeNullKey(field.type(), false))) {
+                    return FileSupport.INCOMPATIBLE;
+                }
+                // ORC decodes even millisecond timestamps into i64 nanoseconds before casting.
+                // Match physical inputs by ID so renames and hidden sequence fields stay covered.
+                if (readInputs.contains(field.id()) && (orc || avro)
+                        && ((orc && PaimonScanPlanProvider.containsTimestampType(field.type()))
+                                || mayDecodeNullKey(field.type(), avro))) {
+                    return FileSupport.INCOMPATIBLE;
+                }
+                if (requiredInputs.contains(field.id()) && !field.type().isNullable()) {
+                    names.add(field.name());
+                }
+            }
+            return new FileSupport(true, Set.copyOf(names));
         } catch (RuntimeException e) {
             // Failure to establish compatibility must not opt a historical file into Rust.
             return FileSupport.INCOMPATIBLE;
@@ -353,45 +376,51 @@ final class PaimonRustReaderCapabilities {
                 .allMatch(PaimonRustReaderCapabilities::hasRustCompatibleTimestamps);
     }
 
-    private static boolean unsafeStringSource(DataType type) {
-        // Formatting containers recursively converts every leaf. Java replaces malformed
-        // UTF-8 and formats local timestamps in the JVM zone, which can differ from the BE.
-        return type.is(DataTypeFamily.BINARY_STRING) || type.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE)
-                || (type.is(DataTypeFamily.CONSTRUCTED) && DataTypeChecks.getNestedTypes(type).stream()
-                        .anyMatch(PaimonRustReaderCapabilities::unsafeStringSource));
+    private static boolean canFormatString(DataType type) {
+        // Rust renders every child before checking nulls. Only ROW, ARRAY and MAP
+        // have recursive formatters. A VECTOR of supported scalars still fails.
+        if (type.isAnyOf(DataTypeRoot.ROW, DataTypeRoot.ARRAY, DataTypeRoot.MAP)) {
+            return DataTypeChecks.getNestedTypes(type).stream()
+                    .allMatch(PaimonRustReaderCapabilities::canFormatString);
+        }
+        // Java replaces malformed UTF-8 and formats local timestamps in the JVM zone.
+        return type.isAnyOf(DataTypeFamily.NUMERIC, DataTypeFamily.CHARACTER_STRING)
+                || type.isAnyOf(DataTypeRoot.BOOLEAN, DataTypeRoot.DATE, DataTypeRoot.TIME_WITHOUT_TIME_ZONE,
+                        DataTypeRoot.TIMESTAMP_WITHOUT_TIME_ZONE);
     }
 
-    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields) {
+    private static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields,
+            boolean unorderedMaps) {
         Map<Integer, DataType> oldTypes = new HashMap<>();
         for (DataField field : oldFields) {
             oldTypes.put(field.id(), field.type());
         }
         for (DataField field : newFields) {
             DataType oldType = oldTypes.get(field.id());
-            if (oldType != null && hasIncompatibleEvolution(oldType, field.type())) {
+            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), unorderedMaps)) {
                 return true;
             }
         }
         return false;
     }
 
-    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType) {
+    private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType, boolean unorderedMaps) {
         if (oldType.equalsIgnoreNullable(newType)) {
             return false;
         }
         if (oldType instanceof RowType && newType instanceof RowType) {
             return hasIncompatibleEvolution(((RowType) oldType).getFields(),
-                    ((RowType) newType).getFields());
+                    ((RowType) newType).getFields(), unorderedMaps);
         }
         if (oldType instanceof ArrayType && newType instanceof ArrayType) {
             return hasIncompatibleEvolution(((ArrayType) oldType).getElementType(),
-                    ((ArrayType) newType).getElementType());
+                    ((ArrayType) newType).getElementType(), unorderedMaps);
         }
         if (oldType instanceof MapType && newType instanceof MapType) {
             MapType oldMap = (MapType) oldType;
             MapType newMap = (MapType) newType;
-            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType())
-                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType());
+            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), unorderedMaps)
+                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), unorderedMaps);
         }
         // Rust casts entire batches before residual filtering or merging. Java can skip
         // malformed text and non-finite decimal inputs in filtered or overwritten rows.
@@ -420,7 +449,9 @@ final class PaimonRustReaderCapabilities {
                     || oldType.is(DataTypeRoot.TIME_WITHOUT_TIME_ZONE)
                     || oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
             case TIMESTAMP_WITH_LOCAL_TIME_ZONE -> !oldType.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE);
-            case CHAR, VARCHAR -> unsafeStringSource(oldType);
+            // Java Avro and ROW rebuild maps in hash order. Rust keeps serialized order.
+            // That difference becomes observable when formatting a map or its parent.
+            case CHAR, VARCHAR -> !canFormatString(oldType) || (unorderedMaps && containsMap(oldType));
             default -> false;
         };
     }

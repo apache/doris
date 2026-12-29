@@ -292,11 +292,61 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void rowDecoderReadsDroppedTimestampBeforeProjection() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())
+                .column("v", DataTypes.INT()).column("ts", DataTypes.TIMESTAMP(9)),
+                Map.of("file.format", "row", "bucket", "-1"));
+        commit(table, GenericRow.of(1, 7, Timestamp.fromLocalDateTime(LocalDateTime.parse("2500-01-01T00:00"))));
+        table.schemaManager().commitChanges(List.of(SchemaChange.dropColumn("ts")));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.STRING(), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(evolved, false, row -> row.getString(1).toString(), List.of("7"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"avro", "row", "orc"})
+    public void nullMapKeySurvivesMergeAndStringCast(String format) throws Exception {
+        FileStoreTable table = table(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()), Map.of("file.format", format));
+        GenericMap map = new GenericMap(Collections.singletonMap(null, 10));
+        for (int i = 0; i < 5; i++) {
+            commit(table, GenericRow.of(1, map));
+        }
+        assertRead(table, false, row -> row.getMap(1).keyArray().isNullAt(0), List.of(true));
+        DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertEquals(!"row".equals(format),
+                new PaimonRustReaderCapabilities(table, Set.of(0)).canRead(split));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.STRING(), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(evolved, false, row -> row.getString(1).toString(), List.of("{null -> 10}"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"avro", "row", "orc", "parquet"})
+    public void mapToStringPreservesJavaFileOrder(String format) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())
+                .column("v", DataTypes.MAP(DataTypes.INT().notNull(), DataTypes.INT())),
+                Map.of("bucket", "-1", "file.format", format));
+        Map<Integer, Integer> entries = new LinkedHashMap<>();
+        entries.put(2, 20);
+        entries.put(1, 10);
+        commit(table, GenericRow.of(1, new GenericMap(entries)));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.STRING(), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        boolean unordered = "avro".equals(format) || "row".equals(format);
+        assertRead(evolved, !unordered, row -> row.getString(1).toString(),
+                List.of(unordered ? "{1 -> 10, 2 -> 20}" : "{2 -> 20, 1 -> 10}"));
+    }
+
+    @Test
     public void testPersistedRowToString() throws Exception {
         DataType rowType = DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()),
                 DataTypes.FIELD(3, "b", DataTypes.STRING()));
         assertPersistedEvolution(rowType, DataTypes.STRING(), GenericRow.of(11, BinaryString.fromString("x")),
                 true, row -> row.getString(1).toString(), "{11, x}");
+        DataType withVector = DataTypes.ROW(DataTypes.FIELD(2, "n", DataTypes.INT()),
+                DataTypes.FIELD(3, "v", DataTypes.VECTOR(2, DataTypes.FLOAT())));
+        assertPersistedEvolution(withVector, DataTypes.STRING(), GenericRow.of(7, null),
+                false, row -> row.getString(1).toString(), "{7, null}");
         // Java replaces invalid UTF-8 while Rust rejects the entire batch.
         assertPersistedEvolution(DataTypes.ROW(DataTypes.FIELD(2, "bytes", DataTypes.BYTES())), DataTypes.STRING(),
                 GenericRow.of(new byte[] {(byte) 0xff}), false, row -> row.getString(1).toString(), "{�}");
@@ -967,7 +1017,7 @@ public class PaimonRustReaderCompatibilityTest {
             "parquet,partial-update", "orc,partial-update", "avro,partial-update"})
     public void testNestedHistoryWithReusedNames(String format, String engine) throws Exception {
         DataType nested = DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()),
-                DataTypes.FIELD(3, "b", DataTypes.ARRAY(DataTypes.MAP(DataTypes.INT(), DataTypes.INT()))));
+                DataTypes.FIELD(3, "b", DataTypes.ARRAY(DataTypes.MAP(DataTypes.INT().notNull(), DataTypes.INT()))));
         FileStoreTable table = table(nested,
                 Map.of("file.format", format, "merge-engine", engine, "read.batch-size", "1"));
         GenericArray array = new GenericArray(new Object[] {new GenericMap(Map.of(1, 7)), null});

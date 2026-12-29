@@ -41,6 +41,7 @@ import java.nio.file.Files;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 
 public class PaimonRustReaderEvolutionTest {
     @TempDir
@@ -96,7 +97,8 @@ public class PaimonRustReaderEvolutionTest {
 
     @Test
     public void testNestedFormattingRequiresCompatibleLeaves() throws Exception {
-        for (DataType leaf : List.of(DataTypes.BYTES(), DataTypes.BINARY(4),
+        for (DataType leaf : List.of(DataTypes.BYTES(), DataTypes.BINARY(4), DataTypes.VECTOR(2, DataTypes.FLOAT()),
+                DataTypes.MULTISET(DataTypes.INT()), DataTypes.VARIANT(),
                 DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
             DataType row = DataTypes.ROW(DataTypes.FIELD(2, "child", leaf));
             for (DataType nested : List.of(row, DataTypes.ARRAY(row), DataTypes.MAP(leaf, DataTypes.INT()),
@@ -238,20 +240,65 @@ public class PaimonRustReaderEvolutionTest {
         }
     }
 
+    @Test
+    public void nullableKeysDependOnThePhysicalMapEncoding() throws Exception {
+        for (DataType key : List.of(DataTypes.INT(), DataTypes.STRING())) {
+            DataType type = DataTypes.ARRAY(DataTypes.MAP(key, DataTypes.INT()));
+            PaimonRustReaderCapabilities reader = history(type, type);
+            Assertions.assertFalse(reader.canRead(historicalSplit("orc")));
+            Assertions.assertEquals(key.equals(DataTypes.STRING()), reader.canRead(historicalSplit("avro")));
+            Assertions.assertFalse(reader.canRead(historicalSplit("row")));
+            Assertions.assertTrue(reader.canRead(historicalSplit("parquet")));
+        }
+    }
+
+    @Test
+    public void sparseReadsMayUseRowSidecar() throws Exception {
+        DataType map = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
+        TableSchema schema = schema(1, map).copy(Map.of(
+                "bucket", "-1", "row-tracking.enabled", "true", "data-evolution.enabled", "true"));
+        FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), new Path(temporaryFolder.toUri()),
+                schema, CatalogEnvironment.empty());
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+        Assertions.assertTrue(reader.canRead(historicalSplit("parquet")));
+        Assertions.assertFalse(reader.canRead(historicalSplit("parquet", "extra.row")));
+    }
+
+    @Test
+    public void mapFormattingDependsOnTheFileEvenWithOneSchemaId() throws Exception {
+        DataType map = DataTypes.MAP(DataTypes.INT().notNull(), DataTypes.INT());
+        DataType row = DataTypes.ROW(DataTypes.FIELD(2, "m", map));
+        DataType formatted = DataTypes.ROW(DataTypes.FIELD(2, "m", DataTypes.STRING()));
+        for (DataType target : List.of(DataTypes.STRING(), formatted)) {
+            PaimonRustReaderCapabilities reader = history(row, target);
+            Assertions.assertFalse(reader.canRead(historicalSplit("row")));
+            Assertions.assertTrue(reader.canRead(historicalSplit("parquet")));
+            Assertions.assertFalse(reader.canRead(historicalSplit("avro")));
+            Assertions.assertTrue(reader.canRead(historicalSplit("orc")));
+        }
+    }
+
     private boolean canRead(DataType source, DataType target) throws Exception {
+        return history(source, target).canRead(historicalSplit("parquet"));
+    }
+
+    private PaimonRustReaderCapabilities history(DataType source, DataType target) throws Exception {
         java.nio.file.Path directory = Files.createTempDirectory(temporaryFolder, "history");
         Files.createDirectories(directory.resolve("schema"));
         Files.write(directory.resolve("schema/schema-1"),
                 org.apache.paimon.utils.JsonSerdeUtil.toJson(schema(1, source)).getBytes(StandardCharsets.UTF_8));
         FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), new Path(directory.toUri()),
                 schema(2, target), CatalogEnvironment.empty());
-        DataFileMeta file = DataFileMeta.forAppend("historical.parquet", 100L, 1L, SimpleStats.EMPTY_STATS,
-                0L, 0L, 1L, Collections.emptyList(), null, FileSource.APPEND,
+        return new PaimonRustReaderCapabilities(table);
+    }
+
+    private DataSplit historicalSplit(String format, String... extraFiles) {
+        DataFileMeta file = DataFileMeta.forAppend("historical." + format, 100L, 1L, SimpleStats.EMPTY_STATS,
+                0L, 0L, 1L, List.of(extraFiles), null, FileSource.APPEND,
                 Collections.emptyList(), null, null, Collections.emptyList());
-        DataSplit split = DataSplit.builder().withPartition(BinaryRow.EMPTY_ROW).withBucket(0)
+        return DataSplit.builder().withPartition(BinaryRow.EMPTY_ROW).withBucket(0)
                 .withBucketPath("file:///warehouse/table/bucket-0")
                 .withDataFiles(Collections.singletonList(file)).build();
-        return new PaimonRustReaderCapabilities(table).canRead(split);
     }
 
     private TableSchema schema(long id, DataType valueType) {
