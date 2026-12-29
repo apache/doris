@@ -20,7 +20,7 @@
 // FileScannerV2::is_supported and the reader was only reachable with v2 disabled).
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_reader_v2", "p0,external") {
+suite("test_paimon_rust_reader_v2", "p0,external,nonConcurrent") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")

@@ -63,6 +63,7 @@ final class PaimonNativeReadChecks {
     private final Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new IdentityHashMap<>();
     private final PaimonScanProjection projection;
     private final boolean requiresPaimonSdkReader;
+    private final Map<FileStoreTable, Boolean> branchTolerance = new IdentityHashMap<>();
     final boolean tolerateFileErrors;
     final boolean nativeBlob;
     final List<Integer> blobDescriptorIds;
@@ -74,15 +75,17 @@ final class PaimonNativeReadChecks {
         requiresPaimonSdkReader = handle.requiresPaimonSdkReader();
         fallback = PaimonScanUtils.usesFallbackRead(table, handle);
         // Only Paimon's Java reader distinguishes explicitly tolerated lost and corrupt files.
-        CoreOptions coreOptions = CoreOptions.fromMap(table.options());
-        tolerateFileErrors = coreOptions.scanIgnoreLostFile() || coreOptions.scanIgnoreCorruptFile();
-        nativeBlob = projection.hasBlob && !requiresPaimonSdkReader && !forceJniScanner
-                && !tolerateFileErrors && !fallback;
-        blobDescriptorIds = nativeBlob ? PaimonBlobScanPlanner.descriptorFieldIds(table, projection.projectedNames)
-                : Collections.emptyList();
+        tolerateFileErrors = toleratesFileErrors(table);
+        // Raw PK descriptor columns also let JNI expose physical positions on tolerant scans.
+        boolean blobCandidate = projection.hasBlob && !requiresPaimonSdkReader && !forceJniScanner && !fallback;
+        blobDescriptorIds = blobCandidate
+                ? PaimonBlobScanPlanner.descriptorFieldIds(table, projection.projectedNames) : Collections.emptyList();
+        nativeBlob = blobCandidate && !tolerateFileErrors;
         this.tables = tables;
         this.table = table;
-        this.schemaTable = com.google.common.base.Suppliers.memoize(() -> tables.resolveSchemaDictTable(table, handle));
+        schemaTable = com.google.common.base.Suppliers.memoize(() -> requiresPaimonSdkReader
+                ? tables.withSchemaHistoryAuthentication(() -> tables.resolveTimestampHistoryTable(table, handle))
+                : tables.resolveSchemaDictTable(table, handle));
         historyHandle = handle.isSystemTable() || fallback ? null : handle;
     }
 
@@ -105,8 +108,17 @@ final class PaimonNativeReadChecks {
                 && files.get().stream().allMatch(file -> file.path().endsWith(".parquet")));
     }
 
-    Table schemaTable() {
-        return schemaTable.get();
+    private static boolean toleratesFileErrors(Table source) {
+        CoreOptions options = CoreOptions.fromMap(source.options());
+        return options.scanIgnoreLostFile() || options.scanIgnoreCorruptFile();
+    }
+
+    boolean toleratesFileErrors(DataSplit split) {
+        if (!fallback || !(schemaTable.get() instanceof FileStoreTable source)) {
+            return tolerateFileErrors;
+        }
+        return branchTolerance.computeIfAbsent(resolveSplitTable(source, split),
+                PaimonNativeReadChecks::toleratesFileErrors);
     }
 
     boolean supportsAvroSplit(DataSplit split, List<RawFile> files) {
@@ -119,7 +131,7 @@ final class PaimonNativeReadChecks {
         if (readFieldIds.isEmpty() || !(schemaTable.get() instanceof FileStoreTable source)) {
             return false;
         }
-        FileStoreTable splitTable = legacyOrcSplitTable(source, split);
+        FileStoreTable splitTable = resolveSplitTable(source, split);
         PaimonScanTableResolver.NativeCastChecks casts = branchChecks.computeIfAbsent(splitTable, branch ->
                 tables.new NativeCastChecks(historyHandle, branch,
                         nativeCastSchemas.computeIfAbsent(branch, ignored -> new HashMap<>()),
@@ -166,7 +178,7 @@ final class PaimonNativeReadChecks {
         return new RowType(fields);
     }
 
-    static FileStoreTable legacyOrcSplitTable(FileStoreTable table, Split split) {
+    static FileStoreTable resolveSplitTable(FileStoreTable table, Split split) {
         FileStoreTable base = PaimonTableDecorators.unwrapToFallbackOrBase(table);
         if (base instanceof FallbackReadFileStoreTable) {
             FallbackReadFileStoreTable pair = (FallbackReadFileStoreTable) base;
@@ -213,7 +225,7 @@ final class PaimonNativeReadChecks {
      * vector, so every deletion vector must exist. Each path is checked once per scan.
      */
     void checkBinaryPartitionFiles(PaimonTableHandle handle, Table table, DataSplit split,
-            int[] binaryPartitionFields, Supplier<Table> schemaTable,
+            int[] binaryPartitionFields,
             Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas, Map<String, Boolean> fileExistence) {
         BinaryRow partition = split.partition();
         OptionalInt nonNullField = Arrays.stream(binaryPartitionFields)
@@ -223,7 +235,7 @@ final class PaimonNativeReadChecks {
         }
         int binaryField = nonNullField.getAsInt();
         FileStoreTable splitTable = schemaTable.get() == null
-                ? null : legacyOrcSplitTable((FileStoreTable) schemaTable.get(), split);
+                ? null : resolveSplitTable((FileStoreTable) schemaTable.get(), split);
         Table optionsTable = splitTable == null ? table : splitTable;
         CoreOptions options = CoreOptions.fromMap(optionsTable.options());
         boolean legacyLookup = options.legacyPartitionName();
@@ -233,7 +245,8 @@ final class PaimonNativeReadChecks {
         List<DataFileMeta> files = split.dataFiles();
         for (int i = 0; i < files.size(); i++) {
             DataFileMeta file = files.get(i);
-            if (!file.externalPath().isPresent()) {
+            // The SDK can skip a missing data file, but a missing delete mask could resurrect rows.
+            if (!options.scanIgnoreLostFile() && !file.externalPath().isPresent()) {
                 if (legacyLookup) {
                     throw binaryPartitionReadError(handle, "the table uses legacy partition names"
                             + " ('partition.legacy-name' = 'true'), under which Paimon names partition "

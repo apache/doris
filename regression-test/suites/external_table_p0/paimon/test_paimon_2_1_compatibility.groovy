@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_2_1_compatibility", "p0,external,paimon") {
+suite("test_paimon_2_1_compatibility", "p0,external,paimon,nonConcurrent") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enablePaimonTest"))) {
         return
     }

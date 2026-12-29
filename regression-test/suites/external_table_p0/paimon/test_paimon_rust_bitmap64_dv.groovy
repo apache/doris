@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_bitmap64_dv", "p0,external") {
+suite("test_paimon_rust_bitmap64_dv", "p0,external,nonConcurrent") {
     if (!context.config.otherConfigs.get("enablePaimonTest")?.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
         return

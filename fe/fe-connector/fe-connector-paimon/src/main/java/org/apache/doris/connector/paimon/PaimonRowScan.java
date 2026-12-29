@@ -62,7 +62,7 @@ final class PaimonRowScan {
     // A fallback split may belong to a primary-key branch even when the main table is append-only.
     Table splitSource(Split split) {
         return fallback && source.get() instanceof FileStoreTable pair
-                ? PaimonNativeReadChecks.legacyOrcSplitTable(pair, split) : table;
+                ? PaimonNativeReadChecks.resolveSplitTable(pair, split) : table;
     }
 
     DataSplit jniSplit(DataSplit split, boolean metadata, PaimonScanProjection projection) {
@@ -73,7 +73,7 @@ final class PaimonRowScan {
         }
         // All-null projections of newly added fields need no physical Row offsets.
         // Keep the raw iterator to provide the file path and row position.
-        FileStoreTable branch = PaimonNativeReadChecks.legacyOrcSplitTable(source, split);
+        FileStoreTable branch = PaimonNativeReadChecks.resolveSplitTable(source, split);
         RowType readType = PaimonNativeReadChecks.branchReadType(table.rowType(), branch, projection.readFieldIds);
         PaimonTableHandle history = handle.isSystemTable() || fallback
                 ? null : handle;
@@ -117,7 +117,7 @@ final class PaimonRowScan {
                 if (!"row".equalsIgnoreCase(file.fileFormat()) || !(source.get() instanceof FileStoreTable base)) {
                     continue;
                 }
-                FileStoreTable branch = PaimonNativeReadChecks.legacyOrcSplitTable(base, split);
+                FileStoreTable branch = PaimonNativeReadChecks.resolveSplitTable(base, split);
                 if (branch.primaryKeys().isEmpty()) {
                     continue;
                 }

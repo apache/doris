@@ -403,10 +403,39 @@ public class PaimonScanPlanProviderTest {
                 Assertions.assertEquals("FILE", PaimonTypeMapping.toConnectorType(
                         table.rowType().getTypeAt(1), PaimonTypeMapping.Options.DEFAULT).getTypeName());
                 if (primaryKey) {
+                    ops.table = table.copy(Collections.singletonMap("scan.ignore-lost-files", "true"));
+                    List<ConnectorColumnHandle> metadata = Arrays.asList(new PaimonColumnHandle("payload", 1),
+                            new PaimonColumnHandle(PAIMON_FILE_PATH_COL, -1),
+                            new PaimonColumnHandle(PAIMON_ROW_POSITION_COL, -1));
+                    Supplier<List<ConnectorScanRange>> plan = () -> provider.planScan(
+                            sessionWithProps(Collections.emptyMap()),
+                            ConnectorScanRequest.builder(handle, metadata).build());
+                    if (requiresMerge) {
+                        Assertions.assertThrows(DorisConnectorException.class, plan::get);
+                    } else {
+                        assertBlobMetadataRead(ops.table, deserializeJniSplits(plan.get()));
+                    }
                     Assertions.assertEquals(Collections.singletonList(1),
                             PaimonBlobScanPlanner.descriptorFieldIds(table, Collections.singleton("payload")));
                     Assertions.assertTrue(PaimonBlobScanPlanner.descriptorFieldIds(table, Collections.singleton("id")).isEmpty());
                 }
+            }
+        }
+    }
+
+    private static void assertBlobMetadataRead(Table table, List<Split> splits) throws Exception {
+        Table descriptors = table.copy(Collections.singletonMap("blob-as-descriptor", "true"));
+        try (RecordReader<InternalRow> reader = descriptors.newReadBuilder().withProjection(new int[] {1})
+                .newRead().createReader(splits)) {
+            RecordReader.RecordIterator<InternalRow> batch = reader.readBatch();
+            try {
+                InternalRow row = batch.next();
+                Assertions.assertEquals(3L, row.getBlob(0).toDescriptor().length());
+                FileRecordIterator<?> file = Assertions.assertInstanceOf(FileRecordIterator.class, batch);
+                Assertions.assertTrue(file.filePath().toString().endsWith(".parquet"));
+                Assertions.assertEquals(0L, file.returnedPosition());
+            } finally {
+                batch.releaseBatch();
             }
         }
     }
@@ -1777,6 +1806,8 @@ public class PaimonScanPlanProviderTest {
                     .dataFiles().get(0);
             Assertions.assertTrue(file.externalPath().isPresent());
             String deletionVector = deleteFirstRow(table);
+            Table tolerant = table.copy(Collections.singletonMap("scan.ignore-lost-files", "true"));
+            Assertions.assertThrows(DorisConnectorException.class, () -> planBinaryPartitionScan(tolerant, false));
             DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
                     () -> planBinaryPartitionScan(table, false));
             Assertions.assertTrue(error.getMessage().startsWith("Cannot read Paimon table db.local_dv: deletion vector"
@@ -1800,6 +1831,51 @@ public class PaimonScanPlanProviderTest {
             Assertions.assertTrue(deletionVector.contains(warehouse.resolve("external").toString()), deletionVector);
             Assertions.assertTrue(LocalFileIO.create().exists(new org.apache.paimon.fs.Path(deletionVector)),
                     deletionVector);
+        }
+    }
+
+    @Test
+    public void fallbackHonorsFileTolerancePerBranch(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Map<String, String> options = Collections.singletonMap("partition.legacy-name", "false");
+            FileStoreTable main = (FileStoreTable) binaryPartitionTable(catalog, "main", options, (byte[]) null);
+            FileStoreTable other = (FileStoreTable) binaryPartitionTable(catalog, "other", options, new byte[] {65});
+            FileStoreTable tolerant = other.copy(Collections.singletonMap("scan.ignore-lost-files", "true"));
+            for (boolean wrappedFirst : new boolean[] {true, false}) {
+                FileStoreTable wrapped = wrappedFirst ? main : main.copy(Collections.singletonMap(
+                        org.apache.paimon.CoreOptions.SCAN_PRIMARY_BRANCH.key(), "primary"));
+                Table pair = new FallbackReadFileStoreTable(wrapped, tolerant, wrappedFirst);
+                List<ConnectorScanRange> ranges = planBinaryPartitionScan(pair, false);
+                Assertions.assertEquals(2, ranges.size());
+                Assertions.assertEquals(1, ranges.stream().filter(ConnectorScanRange::isNativeReadRange).count());
+                Assertions.assertTrue(ranges.stream().anyMatch(range -> range.getPath().orElse("").contains("/main/")));
+                List<ConnectorScanRange> counts = planBinaryPartitionScan(pair, true);
+                Assertions.assertEquals(2, counts.size());
+                Assertions.assertEquals(1, counts.stream()
+                        .filter(range -> ((PaimonScanRange) range).getPushDownRowCount() == 1).count());
+            }
+        }
+    }
+
+    @Test
+    public void legacyBinaryPartitionsOnlyTolerateLostDataFiles(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Table table = binaryPartitionTable(catalog, "legacy", Collections.emptyMap(), null, new byte[] {65});
+            Table corrupt = table.copy(Collections.singletonMap("scan.ignore-corrupt-files", "true"));
+            Assertions.assertThrows(DorisConnectorException.class, () -> planBinaryPartitionScan(corrupt, true));
+            Table lost = table.copy(Collections.singletonMap("scan.ignore-lost-files", "true"));
+            List<ConnectorScanRange> ranges = planBinaryPartitionScan(lost, true);
+            Assertions.assertEquals(2, ranges.size());
+            List<Integer> ids = new ArrayList<>();
+            try (RecordReader<InternalRow> reader = lost.newReadBuilder().newRead()
+                    .createReader(deserializeJniSplits(ranges))) {
+                reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+            }
+            Assertions.assertEquals(Collections.singletonList(0), ids);
         }
     }
 
@@ -1884,14 +1960,14 @@ public class PaimonScanPlanProviderTest {
 
             DataSplit split = (DataSplit) pair.newSnapshotReader().read().splits().get(0);
             Assertions.assertFalse(split instanceof FallbackReadFileStoreTable.FallbackSplit);
-            Assertions.assertSame(main, PaimonNativeReadChecks.legacyOrcSplitTable(pair, split));
+            Assertions.assertSame(main, PaimonNativeReadChecks.resolveSplitTable(pair, split));
             IndexedSplit indexed = new IndexedSplit(split, List.of(new Range(0, 0)), null);
             for (boolean other : List.of(false, true)) {
                 Split wrapped = FallbackReadFileStoreTable.toFallbackSplit(new QueryAuthSplit(indexed, null), other);
                 Assertions.assertSame(other ? fallback : main,
-                        PaimonNativeReadChecks.legacyOrcSplitTable(pair, wrapped));
+                        PaimonNativeReadChecks.resolveSplitTable(pair, wrapped));
                 Assertions.assertSame(other ? fallback : main,
-                        PaimonNativeReadChecks.legacyOrcSplitTable(pair, new QueryAuthSplit(wrapped, null)));
+                        PaimonNativeReadChecks.resolveSplitTable(pair, new QueryAuthSplit(wrapped, null)));
             }
         }
     }
@@ -4820,7 +4896,12 @@ public class PaimonScanPlanProviderTest {
                     ConnectorScanRequest.builder(handle, Collections.emptyList()).limit(1).countPushdown(true).build());
             Assertions.assertEquals(2, tolerantRanges.size());
             ids.clear();
-            try (RecordReader<InternalRow> reader = tolerant.newReadBuilder().newRead()
+            TFileScanRangeParams params = new TFileScanRangeParams();
+            provider.populateScanLevelParams(params, provider.getScanNodeProperties(
+                    sessionWithProps(Collections.emptyMap()), handle, Collections.emptyList(), Optional.empty()));
+            Table backendTable = InstantiationUtil.deserializeObject(
+                    Base64.getDecoder().decode(params.getSerializedTable()), getClass().getClassLoader());
+            try (RecordReader<InternalRow> reader = backendTable.newReadBuilder().newRead()
                     .createReader(deserializeJniSplits(tolerantRanges))) {
                 reader.forEachRemaining(row -> ids.add(row.getInt(0)));
             }

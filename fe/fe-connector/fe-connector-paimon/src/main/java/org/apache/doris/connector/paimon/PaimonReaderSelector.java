@@ -85,7 +85,7 @@ final class PaimonReaderSelector {
 
     private boolean canUseNativeReader(DataSplit split, Optional<List<RawFile>> files) {
         boolean raw = nativeChecks.canReadRawFiles(files) && nativeChecks.supportsAvroSplit(split, files.get());
-        if (raw && !nativeChecks.tolerateFileErrors && !nativeChecks.requiresSdkCast(split, files.get())) {
+        if (raw && !nativeChecks.toleratesFileErrors(split) && !nativeChecks.requiresSdkCast(split, files.get())) {
             return true;
         }
         // SDK fallback must still expose physical positions when metadata is projected.

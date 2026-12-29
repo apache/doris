@@ -15,8 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import com.google.common.io.Closer
 import org.apache.doris.regression.action.ProfileAction
 import org.apache.doris.regression.suite.Suite
+import org.apache.doris.regression.util.NodeType
 import org.junit.jupiter.api.Assertions
 
 // Keep the override local to one catalog and remove it before the suite restores SQL settings.
@@ -26,8 +28,24 @@ Suite.metaClass.paimonRustReaderPoint = { String catalog ->
             "The Paimon Rust reader override requires enable_debug_points=true on the FEs")
     String point = "PaimonScan.testRustReader.${catalog}"
     def debug = suite.GetDebugPoint()
-    debug.enableDebugPointForAllFEs(point, [timeout: 600])
-    return { debug.disableDebugPointForAllFEs(point) } as AutoCloseable
+    def closer = Closer.create()
+    try {
+        debug.operateDebugPointForAllFEs { host, port ->
+            if (port != -1) {
+                // A timed-out request may already have installed the point.
+                closer.register({ debug.disableDebugPoint(host, port, NodeType.FE, point, suite.context.config) }
+                        as Closeable)
+                debug.enableDebugPoint(host, port, NodeType.FE, point, [timeout: 600], suite.context.config)
+            }
+        }
+        return closer
+    } catch (Throwable error) {
+        try {
+            throw closer.rethrow(error)
+        } finally {
+            closer.close()
+        }
+    }
 }
 
 // Each case supplies an independent oracle. The first query for each fixture can also

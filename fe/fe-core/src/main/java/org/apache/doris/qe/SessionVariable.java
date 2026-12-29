@@ -3197,7 +3197,8 @@ public class SessionVariable implements Serializable, Writable {
 
     @VarAttrDef.VarAttr(name = ENABLE_PAIMON_RUST_READER,
             fuzzy = true,
-            description = "Allow paimon-rust for eligible Paimon reads when native reading is unavailable")
+            description = "Allow paimon-rust for eligible vector scans and for ordinary Paimon scans "
+                    + "when native reading is unavailable")
     private boolean enablePaimonRustReader = false;
 
     @VarAttrDef.VarAttr(name = ENABLE_PAIMON_RUST_WRITER, needForward = true,

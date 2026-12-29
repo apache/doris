@@ -32,7 +32,7 @@
 // planned onto the probe scan and arrive before the split opens.
 import org.apache.doris.regression.action.ProfileAction
 
-suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon") {
+suite("test_paimon_rust_reader_eq_for_null", "p0,external,paimon,nonConcurrent") {
     String enabled = context.config.otherConfigs.get("enablePaimonTest")
     if (enabled == null || !enabled.equalsIgnoreCase("true")) {
         logger.info("disabled paimon test")
