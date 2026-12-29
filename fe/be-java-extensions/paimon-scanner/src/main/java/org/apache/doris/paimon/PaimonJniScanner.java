@@ -25,6 +25,7 @@ import org.apache.doris.kerberos.PreExecutionAuthenticatorCache;
 
 import com.google.common.base.Preconditions;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.casting.CastExecutors;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.disk.IOManager;
 import org.apache.paimon.disk.IOManagerImpl;
@@ -317,7 +318,8 @@ public class PaimonJniScanner extends JniScanner {
                 && !(dataSource instanceof FallbackReadFileStoreTable)
                 && !((FileStoreTable) dataSource).primaryKeys().isEmpty();
         boolean projectMerge = merge && hasReadTypeProjection
-                && restoreMergeInputs((FileStoreTable) dataSource, (DataSplit) physical, currentFields, readFields);
+                && restoreMergeInputs((FileStoreTable) dataSource, (DataSplit) physical,
+                        currentFields, readFields, outputReadFields);
         if (repairPolicy) {
             PaimonTimestampQueryAuth.addPolicyFields(
                     authSplit.authResult(), policyTableType, readFields, currentFields);
@@ -371,15 +373,18 @@ public class PaimonJniScanner extends JniScanner {
         FileStoreTable source = table instanceof FileStoreTable ? (FileStoreTable) table
                 : hiddenSystemSource(table).orElseThrow(IllegalStateException::new);
         CoreOptions options = source.coreOptions();
-        if (options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
+        boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
+        if (!partial && options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
             return table;
         }
+        // Partial updates use the same map reducer on grouped values, never on the ordering fields.
+        List<String> sequence = mergeSequenceFields(options);
         Map<String, String> overrides = new HashMap<>();
         for (DataField field : fields) {
             if (field.type() instanceof MapType && ((MapType) field.type()).getKeyType()
                     .is(DataTypeFamily.CONSTRUCTED)
                     && "merge_map".equals(AggregateMergeFunction.getAggFuncName(field.name(), options,
-                            source.primaryKeys(), options.sequenceField()))) {
+                            source.primaryKeys(), sequence))) {
                 overrides.put("fields." + field.name() + ".aggregate-function", PaimonJniMapFactory.IDENTIFIER);
             }
         }
@@ -391,18 +396,23 @@ public class PaimonJniScanner extends JniScanner {
         return table instanceof AuditLogTable ? new AuditLogTable(copy) : copy;
     }
 
-    private boolean restoreMergeInputs(FileStoreTable source, DataSplit data,
-            List<DataField> currentFields, List<DataField> readFields) {
+    private static List<String> mergeSequenceFields(CoreOptions options) {
+        List<String> sequence = new ArrayList<>(options.sequenceField());
+        if (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
+            options.toMap().keySet().stream().filter(PartialUpdateMergeFunction::isSequenceGroupOption)
+                    .forEach(key -> sequence.addAll(PartialUpdateMergeFunction.sequenceGroupOrderingFields(key)));
+        }
+        return sequence;
+    }
+
+    private static boolean restoreMergeInputs(FileStoreTable source, DataSplit data,
+            List<DataField> currentFields, List<DataField> readFields, List<DataField> outputReadFields) {
         // On Rust fallback, Java adds missing sequence columns but keeps partially projected ones.
         // Merge complete values first: pruning can change ordering, equality and even parent nullness.
         CoreOptions options = source.coreOptions();
         RowType tableType = source.rowType();
-        List<String> sequence = new ArrayList<>(options.sequenceField());
+        List<String> sequence = mergeSequenceFields(options);
         boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
-        if (partial) {
-            source.options().keySet().stream().filter(PartialUpdateMergeFunction::isSequenceGroupOption)
-                    .forEach(key -> sequence.addAll(PartialUpdateMergeFunction.sequenceGroupOrderingFields(key)));
-        }
         List<RowType> history = null;
         boolean changed = false;
         for (int i = 0; i < currentFields.size(); i++) {
@@ -411,10 +421,9 @@ public class PaimonJniScanner extends JniScanner {
                 continue;
             }
             DataField full = tableType.getField(field.name());
-            // Keep existing precision repair on requested fields. Widening a hidden timestamp
-            // can introduce a shared mutable cast even when the stored schema is unchanged.
-            if (!field.type().equals(readFields.get(i).type())
-                    || field.type().equals(full.type()) || !field.isPrunedFrom(full)) {
+            boolean widened = !field.type().equals(readFields.get(i).type());
+            if (!field.type().is(DataTypeFamily.CONSTRUCTED) || !field.isPrunedFrom(full)
+                    || (!widened && field.type().equals(full.type()))) {
                 continue;
             }
             boolean preserveParent = false;
@@ -441,13 +450,20 @@ public class PaimonJniScanner extends JniScanner {
             }
             if (history == null) {
                 history = data.dataFiles().stream().map(DataFileMeta::schemaId).distinct()
-                        .filter(id -> id != source.schema().id())
-                        .map(id -> source.schemaManager().schema(id).logicalRowType()).collect(Collectors.toList());
+                        .map(id -> id == source.schema().id() ? tableType
+                                : source.schemaManager().schema(id).logicalRowType()).collect(Collectors.toList());
             }
             DataField input = mergeInput(field, full, history, preserveParent);
             if (input != field) {
+                // Scan-wide precision repair must not cast a stable nested ordering key.
+                // The SDK can reuse one converted ROW across runs, changing the winner.
                 currentFields.set(i, input);
-                readFields.set(i, input);
+                if (preserveParent && widened) {
+                    readFields.set(i, input.newType(createSafeTimestampReadType(input.type())));
+                } else {
+                    readFields.set(i, input);
+                    outputReadFields.set(i, field);
+                }
                 changed = true;
             }
         }
@@ -458,30 +474,56 @@ public class PaimonJniScanner extends JniScanner {
             List<RowType> history, boolean preserveParent) {
         List<DataType> oldTypes = history.stream().filter(row -> row.containsField(field.id()))
                 .map(row -> row.getField(field.id()).type()).collect(Collectors.toList());
-        if (!preserveParent) {
-            // Java reuses mutable converted ROWs across elements and sorted runs. Keep the
-            // requested projection if widening could introduce a historical cast.
-            return oldTypes.stream().allMatch(type -> type.equalsIgnoreNullable(full.type())) ? full : field;
+        if (!preserveParent && oldTypes.stream().allMatch(type -> type.equalsIgnoreNullable(full.type()))) {
+            return full;
         }
         if (!(field.type() instanceof RowType) || oldTypes.stream().anyMatch(type -> !(type instanceof RowType))) {
             return field;
         }
         RowType requested = (RowType) field.type();
         List<RowType> rows = oldTypes.stream().map(RowType.class::cast).collect(Collectors.toList());
-        // A ROW with only newly added children looks null to Java. One unchanged sibling
-        // preserves parent nullness without forcing casts on unrelated historical fields.
-        if (rows.stream().allMatch(row -> requested.getFields().stream().anyMatch(f -> row.containsField(f.id())))) {
-            return field;
+        if (!preserveParent) {
+            List<DataField> inputs = new ArrayList<>();
+            for (DataField child : ((RowType) full.type()).getFields()) {
+                // Keep the projection if adding a sibling would introduce a historical cast.
+                if (rows.stream().anyMatch(row -> row.containsField(child.id())
+                        && !row.getField(child.id()).type().equalsIgnoreNullable(child.type()))) {
+                    return field;
+                }
+                // An absent child cannot break ties. Synthesizing it can make the SDK
+                // compare two runs through the same mutable projected row.
+                if (requested.containsField(child.id())
+                        || rows.stream().anyMatch(row -> row.containsField(child.id()))) {
+                    inputs.add(child);
+                }
+            }
+            return field.newType(new RowType(requested.isNullable(), inputs));
         }
-        for (DataField child : ((RowType) full.type()).getFields()) {
-            if (rows.stream().allMatch(row -> row.containsField(child.id())
-                    && row.getField(child.id()).type().equalsIgnoreNullable(child.type()))) {
-                List<DataField> fields = new ArrayList<>(requested.getFields());
-                fields.add(child);
-                return field.newType(new RowType(requested.isNullable(), fields));
+        // A ROW survives pruning only if at least one physical leaf survives in each file.
+        // Restore nested children first, since a matching ROW id alone is insufficient.
+        RowType current = (RowType) full.type();
+        List<DataField> fields = new ArrayList<>();
+        for (DataField child : requested.getFields()) {
+            fields.add(child.type() instanceof RowType
+                    ? mergeInput(child, current.getField(child.id()), rows, true) : child);
+        }
+        if (rows.stream().anyMatch(row -> fields.stream().noneMatch(f -> row.containsField(f.id())))) {
+            for (DataField child : current.getFields()) {
+                if (rows.stream().allMatch(row -> row.containsField(child.id())
+                        && canReadSibling(row.getField(child.id()).type(), child.type()))) {
+                    fields.add(child);
+                    break;
+                }
             }
         }
-        return field;
+        return fields.equals(requested.getFields()) ? field
+                : field.newType(new RowType(requested.isNullable(), fields));
+    }
+
+    private static boolean canReadSibling(DataType stored, DataType current) {
+        // An unrelated multi-step evolution may have no direct cast from the oldest file.
+        return stored.equalsIgnoreNullable(current) || (!stored.is(DataTypeFamily.CONSTRUCTED)
+                && !current.is(DataTypeFamily.CONSTRUCTED) && CastExecutors.resolve(stored, current) != null);
     }
 
     private static Table dataSource(Table source) {

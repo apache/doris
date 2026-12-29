@@ -24,6 +24,8 @@ import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 
 import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.catalog.TableQueryAuthResult;
+import org.apache.paimon.data.BinaryArray;
+import org.apache.paimon.data.BinaryMap;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.BinaryVector;
@@ -1223,6 +1225,30 @@ public class PaimonRustReaderCompatibilityTest {
             Assertions.assertEquals(i, split.dataFiles().size());
             Assertions.assertEquals(i <= 4, reader.canRead(split));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void mergeMapCoalescesNanKeysAfterEvolution(boolean single) throws Exception {
+        Map<String, String> options = new HashMap<>(aggregate("merge_map"));
+        options.put("file.format", "avro");
+        DataType key = single ? DataTypes.FLOAT() : DataTypes.DOUBLE();
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.MAP(key.notNull(), DataTypes.INT()))
+                .column("w", DataTypes.VARCHAR(10)).primaryKey("id"), options);
+        for (int i = 1; i <= 2; i++) {
+            // Preserve distinct NaN bits in the two Avro files until the reader compares keys.
+            BinaryArray keys = single
+                    ? BinaryArray.fromPrimitiveArray(new float[] {i == 1 ? Float.NaN
+                            : Float.intBitsToFloat(0xffc00000)})
+                    : BinaryArray.fromPrimitiveArray(new double[] {i == 1 ? Double.NaN
+                            : Double.longBitsToDouble(0xfff8000000000000L)});
+            commit(table, GenericRow.of(1, BinaryMap.valueOf(keys, BinaryArray.fromPrimitiveArray(new int[] {i})),
+                    BinaryString.fromString("ab")));
+        }
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("w", DataTypes.VARCHAR(3), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(evolved, false, row -> row.getMap(1).size(), List.of(1));
     }
 
     @Test

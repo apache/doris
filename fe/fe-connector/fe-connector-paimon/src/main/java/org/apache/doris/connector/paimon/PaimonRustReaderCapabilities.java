@@ -662,8 +662,8 @@ final class PaimonRustReaderCapabilities {
                 return isDistinctRow(type, prefix, options) || (type instanceof ArrayType
                         && !Boolean.parseBoolean(options.get(prefix + ".distinct")));
             case "merge_map":
-                // Preserve small merges: Java cannot hash columnar ROW keys from Parquet.
-                return type instanceof MapType;
+                // Java coalesces NaN keys, while Rust compares the original floating-point bits.
+                return type instanceof MapType map && !map.getKeyType().is(DataTypeFamily.APPROXIMATE_NUMERIC);
             case "merge_map_with_keytime":
                 // Java compares timestamps as UTF-16 strings. Rust compares UTF-8 bytes, which
                 // can reverse the winner for supplementary characters even with a named ts-field.

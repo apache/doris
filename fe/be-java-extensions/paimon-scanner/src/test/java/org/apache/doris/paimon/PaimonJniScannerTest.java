@@ -104,15 +104,38 @@ public class PaimonJniScannerTest {
 
     @Test
     public void mergeBeforeProjectingSequence() throws Exception {
+        SchemaChange add = SchemaChange.addColumn(new String[] {"seq", "c"}, DataTypes.INT(), null, null);
+        checkSequenceProjection(Collections.emptyList(), null);
+        checkSequenceProjection(Collections.singletonList(add), null);
+        checkSequenceProjection(Collections.emptyList(), add);
+    }
+
+    private void checkSequenceProjection(List<SchemaChange> changes, SchemaChange afterWrites) throws Exception {
         Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
                 .column("seq", DataTypes.ROW(
                         DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.DOUBLE())))
                 .column("v", DataTypes.INT()).option("sequence.field", "seq")
                 .option("fields.v.aggregate-function", "last_value");
+        GenericRow second = changes.isEmpty() ? GenericRow.of(1, 2.0) : GenericRow.of(1, 2.0, 3);
         assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(2, 1.0), 10),
-                GenericRow.of(1, GenericRow.of(1, 2.0), 20), Collections.emptyList(),
-                "seq,v", "struct<b:double>#int",
-                Collections.singletonMap("b", 1.0), 10);
+                GenericRow.of(1, second, 20), changes, afterWrites,
+                "seq,v", "struct<b:double>#int", Collections.singletonMap("b", 1.0), 10);
+    }
+
+    @Test
+    public void unchangedSequenceTimestampKeepsOrdering() throws Exception {
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("seq", DataTypes.ROW(
+                        DataTypes.FIELD(2, "a", DataTypes.DOUBLE()), DataTypes.FIELD(3, "b", DataTypes.TIMESTAMP(3))))
+                .column("v", DataTypes.INT()).option("sequence.field", "seq")
+                .option("fields.v.aggregate-function", "last_value");
+        java.time.LocalDateTime first = java.time.LocalDateTime.of(2025, 1, 1, 0, 0, 1);
+        assertProjectedMerge(schema,
+                GenericRow.of(1, GenericRow.of(2.0, org.apache.paimon.data.Timestamp.fromLocalDateTime(first)), 10),
+                GenericRow.of(1, GenericRow.of(1.0,
+                        org.apache.paimon.data.Timestamp.fromLocalDateTime(first.plusSeconds(1))), 20),
+                Collections.emptyList(), "seq,v", "struct<b:datetimev2(3)>#int",
+                Collections.singletonMap("b", first), 10);
     }
 
     @Test
@@ -137,6 +160,39 @@ public class PaimonJniScannerTest {
                 Collections.singletonList(
                         SchemaChange.addColumn(new String[] {"v", "b"}, DataTypes.INT(), null, null)),
                 "v", "struct<b:int>", Collections.singletonMap("b", null));
+    }
+
+    @Test
+    public void addedChildAfterWideningKeepsFirstRow() throws Exception {
+        checkWidenedParent(DataTypes.INT(), "int", 99);
+        checkWidenedParent(DataTypes.TIMESTAMP(3), "datetimev2(3)",
+                org.apache.paimon.data.Timestamp.fromEpochMillis(1));
+    }
+
+    private void checkWidenedParent(DataType addedType, String type, Object value) throws Exception {
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT())))
+                .column("seq", DataTypes.DOUBLE()).option("sequence.field", "seq")
+                .option("fields.v.aggregate-function", "first_non_null_value");
+        assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(7), 1.0),
+                GenericRow.of(1, GenericRow.of(8L, value), 2.0),
+                Arrays.asList(SchemaChange.updateColumnType(new String[] {"v", "a"}, DataTypes.BIGINT(), true),
+                        SchemaChange.addColumn(new String[] {"v", "b"}, addedType, null, null)),
+                "v", "struct<b:" + type + ">", Collections.singletonMap("b", null));
+    }
+
+    @Test
+    public void addedGrandchildKeepsFirstRow() throws Exception {
+        DataType nested = DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ROW(DataTypes.FIELD(2, "n", nested), DataTypes.FIELD(4, "x", DataTypes.INT())))
+                .column("seq", DataTypes.DOUBLE()).option("sequence.field", "seq")
+                .option("fields.v.aggregate-function", "first_non_null_value");
+        assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(GenericRow.of(7), 1), 1.0),
+                GenericRow.of(1, GenericRow.of(GenericRow.of(8, 99), 2), 2.0),
+                Collections.singletonList(
+                        SchemaChange.addColumn(new String[] {"v", "n", "b"}, DataTypes.INT(), null, null)),
+                "v", "struct<n:struct<b:int>>", Collections.singletonMap("n", Collections.singletonMap("b", null)));
     }
 
     @Test
@@ -267,16 +323,24 @@ public class PaimonJniScannerTest {
     }
 
     private void checkMap(DataType keyType, Object key, String type, Object outputKey) throws Exception {
+        GenericMap old = new GenericMap(Collections.singletonMap(key, 10));
+        GenericMap recent = new GenericMap(Collections.singletonMap(key, 20));
+        DataType map = DataTypes.MAP(keyType.notNull(), DataTypes.INT());
+        String output = "map<" + type + ",int>";
         for (RowKind kind : Arrays.asList(RowKind.INSERT, RowKind.DELETE)) {
             Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
-                    .column("v", DataTypes.MAP(keyType.notNull(), DataTypes.INT()))
+                    .column("v", map)
                     .option("fields.v.aggregate-function", "merge_map");
-            GenericRow first = GenericRow.of(1, new GenericMap(Collections.singletonMap(key, 10)));
-            GenericRow second = GenericRow.ofKind(kind, 1, new GenericMap(Collections.singletonMap(key, 20)));
             Object expected = kind == RowKind.INSERT ? Collections.singletonMap(outputKey, 20) : Collections.emptyMap();
-            assertProjectedMerge(schema, first, second, Collections.emptyList(),
-                    "v", "map<" + type + ",int>", expected);
+            assertProjectedMerge(schema, GenericRow.of(1, old), GenericRow.ofKind(kind, 1, recent),
+                    Collections.emptyList(), "v", output, expected);
         }
+        Schema.Builder grouped = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", map).column("seq", DataTypes.INT()).option("merge-engine", "partial-update")
+                .option("fields.seq.sequence-group", "v").option("fields.seq.sequence-group.sort-order", "ascending")
+                .option("fields.v.aggregate-function", "merge_map");
+        assertProjectedMerge(grouped, GenericRow.of(1, old, 1), GenericRow.of(1, recent, 2),
+                Collections.emptyList(), "v", output, Collections.singletonMap(outputKey, 20));
     }
 
     @Test
@@ -327,8 +391,9 @@ public class PaimonJniScannerTest {
                         Files.createTempDirectory(temporaryFolder, "merge").toUri()))) {
             catalog.createDatabase("db", false);
             Identifier id = Identifier.create("db", "merge");
+            String engine = schema.build().options().getOrDefault("merge-engine", "aggregation");
             catalog.createTable(id, schema.primaryKey("id").option("bucket", "1").option("write-only", "true")
-                    .option("deletion-vectors.enabled", "false").option("merge-engine", "aggregation").build(), false);
+                    .option("deletion-vectors.enabled", "false").option("merge-engine", engine).build(), false);
             Table table = catalog.getTable(id);
             for (GenericRow row : Arrays.asList(first, second)) {
                 if (row == second) {
