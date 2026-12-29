@@ -213,6 +213,14 @@ public:
             }
         }
 
+        // A later map node never coexisted with a peak that has already passed.
+        // Keep batching while all bytes at the peak are still live.
+        void flush_before_insert() {
+            if (_peak > _delta) {
+                settle();
+            }
+        }
+
     private:
         void settle();
         inline static thread_local Scope* _active = nullptr;
@@ -329,6 +337,7 @@ public:
             auto value_high = highBytes(value);
             auto value_low = lowBytes(value);
             if (last_inner_bitmap == nullptr || value_high != last_value_high) {
+                scope.flush_before_insert();
                 last_inner_bitmap = &lookupOrCreateInner(value_high);
                 last_value_high = value_high;
                 last_bulk_context = roaring::BulkContext {};
@@ -1134,9 +1143,9 @@ public:
             RoaringMemory::Scope scope(result._memory);
             auto* inner_result = roaring::api::roaring_bitmap_or_many(group_bitmaps.size(),
                                                                       group_bitmaps.data());
-            result.roarings.insert(result.roarings.end(),
-                                   std::make_pair(group_key, roaring::Roaring(inner_result)));
+            roaring::Roaring inner(inner_result);
             scope.flush();
+            result.roarings.emplace_hint(result.roarings.end(), group_key, std::move(inner));
         }
 
         return result;
@@ -1207,8 +1216,9 @@ private:
 
     void read_inner(uint32_t key, const char* buf, bool is_v1, size_t* bytes_read) {
         RoaringMemory::Scope scope(_memory);
-        roarings.emplace(key, read_roaring(buf, is_v1, bytes_read));
+        auto inner = read_roaring(buf, is_v1, bytes_read);
         scope.flush();
+        roarings.emplace(key, std::move(inner));
     }
 
     roaring::Roaring& lookupOrCreateInner(uint32_t key) {

@@ -286,6 +286,98 @@ TEST(BitmapMemoryTest, XorReusesPendingReleaseForMapNode) {
     EXPECT_EQ(tracker->consumption(), 0);
 }
 
+template <typename Operation>
+static void check_bitmap_peak_limit(int64_t peak, Operation operation) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-peak");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    tracker->set_enable_check_limit(true);
+    ++enable_thread_catch_bad_alloc;
+    Defer restore([&] { --enable_thread_catch_bad_alloc; });
+
+    tracker->set_limit(peak);
+    EXPECT_NO_THROW(operation());
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+
+    tracker->set_limit(peak - 1);
+    EXPECT_THROW(operation(), Exception);
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(BitmapMemoryTest, BulkPeakBeforeNextMapNode) {
+    std::vector<uint64_t> values(4098);
+    std::iota(values.begin(), values.end(), 0);
+    values.back() = uint64_t {1} << 32;
+
+    // At 4097 the bitset and old array coexist briefly. Measure that peak
+    // separately from inserting the next key, without assuming allocator sizes.
+    MemTracker reference("split-batch");
+    {
+        SCOPED_CONSUME_MEM_TRACKER(&reference);
+        detail::Roaring64Map map;
+        map.addMany(values.size() - 1, values.data());
+        map.add(values.back());
+        EXPECT_GT(reference.peak_consumption(), reference.consumption());
+    }
+    check_bitmap_peak_limit(reference.peak_consumption(), [&] {
+        detail::Roaring64Map map;
+        map.addMany(values.size(), values.data());
+        EXPECT_EQ(map.cardinality(), values.size());
+    });
+}
+
+TEST(BitmapMemoryTest, FastUnionPeakBeforeMapNode) {
+    using Map = detail::Roaring64Map;
+    Map source;
+    source.add(uint32_t {1});
+    const Map* inputs[] = {&source};
+    // The C wrapper is gone before the node is allocated. Only the queue's
+    // iterator pair and one input pointer are still live beside the result.
+    MemTracker reference("union-result");
+    int64_t retained;
+    {
+        SCOPED_CONSUME_MEM_TRACKER(&reference);
+        auto result = Map::fastunion(1, inputs);
+        retained = reference.consumption();
+    }
+    ASSERT_GT(retained, 0);
+    constexpr auto scratch = 2 * sizeof(Map::RoaringMap::const_iterator) + sizeof(void*);
+    check_bitmap_peak_limit(retained + scratch, [&] {
+        auto result = Map::fastunion(1, inputs);
+        EXPECT_EQ(result.cardinality(), 1);
+    });
+}
+
+TEST(BitmapMemoryTest, DecodePeakBeforeMapNode) {
+    detail::Roaring64Map source;
+    source.add(uint32_t {1});
+    for (int version : {1, 2}) {
+        SCOPED_TRACE(version);
+        std::string bytes(source.getSizeInBytes(version), '\0');
+        ASSERT_EQ(source.write(bytes.data(), version), bytes.size());
+        if (version == 2) {
+            ASSERT_EQ(bytes[1], 1); // Native flat array.
+        }
+        // A single value peaks at the retained node plus its container.
+        MemTracker reference("decoded-result");
+        int64_t retained;
+        {
+            SCOPED_CONSUME_MEM_TRACKER(&reference);
+            auto result = detail::Roaring64Map::read(bytes.data());
+            retained = reference.consumption();
+        }
+        ASSERT_GT(retained, 0);
+        check_bitmap_peak_limit(retained, [&] {
+            size_t consumed = 0;
+            auto result = detail::Roaring64Map::read(bytes.data(), &consumed);
+            EXPECT_EQ(consumed, bytes.size());
+            EXPECT_EQ(result.cardinality(), 1);
+        });
+    }
+}
+
 TEST(BitmapMemoryTest, HardLimitWithOutstandingReservation) {
     detail::Roaring64Map source;
     for (uint64_t i = 0; i < 5000; ++i) {
