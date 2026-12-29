@@ -47,6 +47,24 @@ suite("test_pg_jdbc_catalog", "p0,external,pg,external_docker,external_docker_pg
             "driver_url" = "${driver_url}",
             "driver_class" = "org.postgresql.Driver"
         );"""
+        // PostgreSQL records zero declared dimensions for _uuid and one for uuid[].
+        sql """CALL EXECUTE_STMT("${catalog_name}", "DROP TABLE IF EXISTS catalog_pg_test.undeclared_uuid_array")"""
+        sql """CALL EXECUTE_STMT("${catalog_name}",
+            "CREATE TABLE catalog_pg_test.undeclared_uuid_array (id INT, items _uuid)")"""
+        sql """CALL EXECUTE_STMT("${catalog_name}",
+            "INSERT INTO catalog_pg_test.undeclared_uuid_array VALUES
+                (1, ARRAY['00112233-4455-6677-8899-aabbccddeeff'::uuid, NULL]), (2, '{}'::uuid[]), (3, NULL)")"""
+        def schema = sql "DESC ${catalog_name}.catalog_pg_test.undeclared_uuid_array"
+        assertEquals("array<uuid>", schema[1][1])
+        def rows = sql """SELECT array_size(items), CAST(items[1] AS STRING), items[2]
+                          FROM ${catalog_name}.catalog_pg_test.undeclared_uuid_array ORDER BY id"""
+        assertEquals(3, rows.size())
+        assertEquals("2", rows[0][0].toString())
+        assertEquals("00112233-4455-6677-8899-aabbccddeeff", rows[0][1])
+        assertNull(rows[0][2])
+        assertEquals("0", rows[1][0].toString())
+        assertNull(rows[2][0])
+
         sql """use ${internal_db_name}"""
         sql  """ drop table if exists ${internal_db_name}.${inDorisTable} """
         sql  """
