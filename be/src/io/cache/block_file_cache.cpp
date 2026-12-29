@@ -827,6 +827,10 @@ void BlockFileCache::record_query_cache_hit(const FileBlocks& blocks) {
     for (const auto& block : blocks) {
         bytes += block->range().size();
     }
+    record_query_cache_hit(count, bytes);
+}
+
+void BlockFileCache::record_query_cache_hit(size_t count, size_t bytes) {
     *_num_read_blocks << count;
     *_num_hit_blocks << count;
     *_no_warmup_num_read_blocks << count;

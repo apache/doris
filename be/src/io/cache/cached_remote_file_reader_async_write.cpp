@@ -193,6 +193,34 @@ struct CachedRemoteFileReader::AsyncReadPlan {
     size_t remote_block_count {0};
     bool whole_range_fallback {false};
 
+    // Probe hits are tentative. A contiguous remote read overwrites the entire span,
+    // while a sparse peer read keeps the disk blocks between misses.
+    void record_disk_hits(BlockFileCache& cache, bool sparse) const {
+        if (whole_range_fallback || !probe_result) {
+            return;
+        }
+        size_t count = 0;
+        size_t bytes = 0;
+        for (size_t i = 0; i < blocks.size(); ++i) {
+            const auto& block = blocks[i];
+            if (block.source != AsyncReadBlock::Source::CACHE &&
+                block.source != AsyncReadBlock::Source::DOWNLOADING) {
+                continue;
+            }
+            if (block.range.right < user_left || block.range.left > user_right) {
+                continue;
+            }
+            if (!sparse && i >= first_remote_block && i < first_remote_block + remote_block_count) {
+                continue;
+            }
+            ++count;
+            bytes += probe_result->file_blocks[i]->range().size();
+        }
+        if (count > 0) {
+            cache.record_query_cache_hit(count, bytes);
+        }
+    }
+
     // These are construction-time contracts rather than runtime error handling. Keep them as
     // debug checks so validating every logical block does not add work to each production read.
     void check_layout(size_t file_size, size_t cache_block_size) const {
@@ -511,6 +539,7 @@ bool CachedRemoteFileReader::_materialize_async_cached_sides(
 // returns one IOBuf per span block, after fetch_blocks() verified exact coverage. For a sparse peer
 // read, blocks that were not requested from peer keep an empty IOBuf and are never submitted.
 struct CachedRemoteFileReader::AsyncRemoteSpan {
+    bool sparse {false};
     std::unique_ptr<char[]> buffer;
     std::vector<butil::IOBuf> peer_blocks;
 };
@@ -551,6 +580,7 @@ Status CachedRemoteFileReader::_read_async_remote_range(
         _cache->remove_if_cached_async(_cache_hash);
     }
     if (sparse_peer) {
+        span->sparse = true;
         return _read_async_sparse_peer_span(plan, user_offset, result, io_ctx, stats,
                                             sparse_local_bytes, source_read_breakdown,
                                             indirect_read_bytes, span);
@@ -848,8 +878,8 @@ Status CachedRemoteFileReader::_read_async_write_path(size_t offset, Slice resul
         plan.remote_block_count = plan.blocks.size();
         plan.whole_range_fallback = true;
     }
+    AsyncRemoteSpan remote_span;
     if (plan.remote_block_count > 0) {
-        AsyncRemoteSpan remote_span;
         RETURN_IF_ERROR(_read_async_remote_range(plan, offset, result, need_self_heal, io_ctx,
                                                  stats, source_read_breakdown, &indirect_read_bytes,
                                                  &remote_span));
@@ -858,6 +888,7 @@ Status CachedRemoteFileReader::_read_async_write_path(size_t offset, Slice resul
     }
 
     DORIS_CHECK(indirect_read_bytes == bytes_req - already_read);
+    plan.record_disk_hits(*_cache, remote_span.sparse);
     *bytes_read = bytes_req;
     g_read_cache_indirect_bytes << indirect_read_bytes;
     g_read_cache_indirect_total_bytes << bytes_req;

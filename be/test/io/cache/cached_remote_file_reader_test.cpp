@@ -1795,9 +1795,11 @@ TEST_F(BlockFileCacheTest, async_write_reads_only_middle_span_between_cached_sid
     FileCacheStatistics read_stats;
     IOContext context;
     context.file_cache_stats = &read_stats;
+    const auto hits = cache->_num_hit_blocks->get_value();
     size_t bytes_read = 0;
     ASSERT_TRUE(
             reader->read_at(0, Slice(result.data(), result.size()), &bytes_read, &context).ok());
+    EXPECT_EQ(cache->_num_hit_blocks->get_value(), hits + 2);
     EXPECT_EQ(bytes_read, result.size());
     EXPECT_EQ(result.substr(0, 1_mb), std::string(1_mb, '0'));
     EXPECT_EQ(result.substr(1_mb, 1_mb), std::string(1_mb, '1'));
@@ -1868,9 +1870,11 @@ TEST_F(BlockFileCacheTest, async_write_middle_hit_uses_one_remote_span_and_submi
     FileCacheStatistics read_stats;
     IOContext context;
     context.file_cache_stats = &read_stats;
+    const auto hits = cache->_num_hit_blocks->get_value();
     size_t bytes_read = 0;
     ASSERT_TRUE(
             reader->read_at(0, Slice(result.data(), result.size()), &bytes_read, &context).ok());
+    EXPECT_EQ(cache->_num_hit_blocks->get_value(), hits);
     EXPECT_EQ(bytes_read, result.size());
     EXPECT_EQ(result.substr(0, 1_mb), std::string(1_mb, '0'));
     EXPECT_EQ(result.substr(1_mb, 1_mb), std::string(1_mb, '1'));
@@ -2081,6 +2085,18 @@ protected:
         options.cache_base_path = cache()->get_base_path();
         return std::make_shared<CachedRemoteFileReader>(std::move(remote), options);
     }
+    void verify_single_block_hit(CachedRemoteFileReader& reader, const std::string& expected,
+                                 const IOContext& context) {
+        size_t count = 0;
+        const auto reads = cache()->_num_read_blocks->get_value();
+        const auto hits = cache()->_num_hit_blocks->get_value();
+        std::string actual(expected.size(), '\0');
+        ASSERT_TRUE(reader.read_at(0, Slice(actual), &count, &context).ok());
+        EXPECT_EQ(cache()->_num_read_blocks->get_value(), reads + 1);
+        EXPECT_EQ(cache()->_num_hit_blocks->get_value(), hits + 1);
+        EXPECT_EQ(actual, expected);
+        EXPECT_EQ(count, actual.size());
+    }
     void seed_slow_disk() {
         auto& adaptor = cache()->io_adaptor();
         for (size_t bucket = 0; bucket < FileCacheIOAdaptor::BUCKET_COUNT; ++bucket) {
@@ -2290,11 +2306,9 @@ TEST_F(AdaptiveCachedRemoteFileReaderTest, hdfs_full_hits_never_attempt_optional
     seed_slow_disk();
     context.enable_file_cache_io_adaptor = true;
     ASSERT_FALSE(reader->_io_adaptor_eligible(expected.size(), &context));
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        std::string actual(expected.size(), '\0');
-        ASSERT_TRUE(reader->read_at(0, Slice(actual), &count, &context).ok());
-        EXPECT_EQ(actual, expected);
-        EXPECT_EQ(count, actual.size());
+    for (auto mode : {CacheWriteMode::SYNC_WRITE, CacheWriteMode::ASYNC_WRITE}) {
+        context.cache_write_mode_override = mode;
+        ASSERT_NO_FATAL_FAILURE(verify_single_block_hit(*reader, expected, context));
         ASSERT_NE(hdfs->_handle, nullptr);
         EXPECT_EQ(hdfs->size(), source->size());
         EXPECT_EQ(hdfs->_handle->file(), nullptr);
