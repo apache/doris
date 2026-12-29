@@ -63,6 +63,14 @@ class DeltaLakeConnectorTest {
     Path warehouse;
 
     @Test
+    void exposesMaintenanceProcedures() throws Exception {
+        try (Connector delta = connector()) {
+            Assertions.assertEquals(List.of("optimize", "vacuum", "restore"),
+                    delta.getProcedureOps().getSupportedProcedures());
+        }
+    }
+
+    @Test
     void supportsFullColumnAnalysisOnly() throws Exception {
         try (Connector delta = connector()) {
             Assertions.assertTrue(delta.getCapabilities().contains(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE));

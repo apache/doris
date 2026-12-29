@@ -32,6 +32,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.DMLCommandType;
 import org.apache.doris.nereids.trees.plans.commands.insert.AbstractInsertExecutor;
 import org.apache.doris.nereids.trees.plans.commands.insert.ConnectorRewriteExecutor;
 import org.apache.doris.nereids.trees.plans.commands.insert.RewriteTableCommand;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.OriginStatement;
 import org.apache.doris.qe.QueryState.MysqlStateType;
@@ -126,20 +127,24 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
             if (isCanceled.get()) {
                 throw new JobException("Rewrite task has been canceled, task id: " + taskId);
             }
-            // Step 1: Build a fresh ConnectContext for this group and stash the per-group scan scope + the
-            // shared connector transaction (read back during planning by pinRewriteFileScope / finalizeSink).
-            ConnectContext taskConnectContext = buildConnectContext();
-            StatementContext stmtCtx = taskConnectContext.getStatementContext();
-            stmtCtx.setRewriteSourceFilePaths(new ArrayList<>(group.getDataFilePaths()));
-            stmtCtx.setRewriteSharedTransaction(sharedTransaction);
+            // Bind the group to its own context. Restore the worker's context before notifying the driver.
+            try (AutoCloseConnectContext scope = buildConnectContext();
+                    StatementContext stmtCtx = new StatementContext(scope.connectContext, null)) {
+                ConnectContext taskContext = scope.connectContext;
+                taskContext.setStatementContext(stmtCtx);
+                stmtCtx.setRewriteSourceFilePaths(new ArrayList<>(group.getDataFilePaths()));
+                stmtCtx.setRewriteSharedTransaction(sharedTransaction);
+                stmtCtx.setRewriteGroupId(group.getGroupId());
+                if (group.isIncludeSyntheticPassthrough()) {
+                    // Use the row-level DML gate only for the table whose lineage we must preserve.
+                    taskContext.setSyntheticWriteColTargetTableId(dorisTable.getId());
+                }
 
-            // Step 2: Build the INSERT-SELECT plan (rewrite-tagged connector sink) for this group.
-            RewriteTableCommand taskLogicalPlan = buildRewriteLogicalPlan();
-            LogicalPlanAdapter taskParsedStmt = new LogicalPlanAdapter(taskLogicalPlan, stmtCtx);
-            taskParsedStmt.setOrigStmt(new OriginStatement(taskLogicalPlan.toString(), 0));
-
-            // Step 3: Execute the rewrite write for this group.
-            executeGroup(taskConnectContext, taskLogicalPlan, taskParsedStmt);
+                RewriteTableCommand taskLogicalPlan = buildRewriteLogicalPlan();
+                LogicalPlanAdapter taskParsedStmt = new LogicalPlanAdapter(taskLogicalPlan, stmtCtx);
+                taskParsedStmt.setOrigStmt(new OriginStatement(taskLogicalPlan.toString(), 0));
+                executeGroup(taskContext, taskLogicalPlan, taskParsedStmt);
+            }
 
             if (resultCallback != null) {
                 resultCallback.onTaskCompleted(taskId);
@@ -251,7 +256,7 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
         );
     }
 
-    private ConnectContext buildConnectContext() {
+    private AutoCloseConnectContext buildConnectContext() {
         ConnectContext taskContext = new ConnectContext();
         taskContext.setSessionVariable(VariableMgr.cloneSessionVariable(connectContext.getSessionVariable()));
         taskContext.setEnv(Env.getCurrentEnv());
@@ -262,13 +267,8 @@ public class ConnectorRewriteGroupTask implements TransientTaskExecutor {
         UUID uuid = UUID.randomUUID();
         TUniqueId queryId = new TUniqueId(uuid.getMostSignificantBits(), uuid.getLeastSignificantBits());
         taskContext.setQueryId(queryId);
-        taskContext.setThreadLocalInfo();
         taskContext.setStartTime();
-
-        StatementContext statementContext = new StatementContext();
-        statementContext.setConnectContext(taskContext);
-        taskContext.setStatementContext(statementContext);
-        return taskContext;
+        return new AutoCloseConnectContext(taskContext);
     }
 
     /**

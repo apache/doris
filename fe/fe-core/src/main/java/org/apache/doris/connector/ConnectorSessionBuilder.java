@@ -23,6 +23,7 @@ import org.apache.doris.common.util.TimeUtils;
 import org.apache.doris.connector.spi.ConnectorDelegatedCredential;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
+import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.datasource.DelegatedCredential;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.nereids.StatementContext;
@@ -187,9 +188,19 @@ public final class ConnectorSessionBuilder {
                 });
             }
         }
-        return new ConnectorSessionImpl(queryId, user, timeZone, locale,
+        ConnectorSessionImpl session = new ConnectorSessionImpl(queryId, user, timeZone, locale,
                 catalogId, catalogName, catalogProperties, sessionProperties, sid, cred,
                 scope, captureBeExecVersion());
+        ConnectContext ctx = connectContext != null ? connectContext : ConnectContext.get();
+        if (ctx != null && ctx.getStatementContext() != null
+                && ctx.getStatementContext().getRewriteSharedTransaction() != null) {
+            session.setCurrentTransaction(ctx.getStatementContext().getRewriteSharedTransaction());
+            String groupId = ctx.getStatementContext().getRewriteGroupId();
+            if (groupId != null && scope != ConnectorStatementScope.NONE) {
+                scope.computeIfAbsent(ConnectorRewriteGroup.REWRITE_GROUP_ID_SCOPE_KEY, () -> groupId);
+            }
+        }
+        return session;
     }
 
     /**

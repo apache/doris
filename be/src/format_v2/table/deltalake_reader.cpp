@@ -21,6 +21,7 @@
 #include <unicode/unistr.h>
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 
 #include "core/column/column_array.h"
@@ -188,6 +189,10 @@ Status DeltaReader::prepare_split(const SplitReadOptions& options) {
         SCOPED_TIMER(_profile.prepare_split_timer);
         _split_schema_id = -1;
         _is_rewrite = false;
+        _rewrite_row_id_output.reset();
+        _rewrite_row_version_output.reset();
+        _rewrite_version_col_name.clear();
+        _rewrite_default_commit_version = -1;
         _rewrite_tracking.reset();
         _append_rewrite_positions = false;
         const auto& params = options.current_range.table_format_params;
@@ -525,6 +530,97 @@ Status DeltaReader::_check_calendar() const {
     return Status::OK();
 }
 
+Status DeltaReader::_configure_distributed_rewrite_tracking(FileScanRequest* file_request,
+                                                            bool* distributed_rewrite_tracking) {
+    _rewrite_row_id_output.reset();
+    _rewrite_row_version_output.reset();
+    for (size_t i = 0; i < _projected_columns.size(); ++i) {
+        if (!_projected_columns[i].is_synthesized) {
+            continue;
+        }
+        if (_projected_columns[i].name == REWRITE_ROW_ID_COL) {
+            _rewrite_row_id_output = i;
+        } else if (_projected_columns[i].name == REWRITE_ROW_VERSION_COL) {
+            _rewrite_row_version_output = i;
+        }
+    }
+    *distributed_rewrite_tracking =
+            _rewrite_row_id_output.has_value() || _rewrite_row_version_output.has_value();
+    if (!*distributed_rewrite_tracking) {
+        return Status::OK();
+    }
+    const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
+    if (!_rewrite_row_id_output.has_value() || !_rewrite_row_version_output.has_value() ||
+        _scan_params == nullptr || !_scan_params->__isset.properties) {
+        return Status::InvalidArgument("Incomplete Delta OPTIMIZE row tracking projection for {}",
+                                       _current_file_range_desc.path);
+    }
+    const auto version_col_it = _scan_params->properties.find(std::string(REWRITE_VERSION_COL_KEY));
+    if (version_col_it == _scan_params->properties.end() || version_col_it->second.empty() ||
+        !delta.__isset.original_file_path || delta.original_file_path.empty()) {
+        return Status::InvalidArgument("Missing Delta OPTIMIZE row commit version metadata for {}",
+                                       _current_file_range_desc.path);
+    }
+    _rewrite_version_col_name = version_col_it->second;
+    const auto default_ver_key =
+            std::string(REWRITE_DEFAULT_VERSION_PREFIX) + delta.original_file_path;
+    const auto default_ver_it = _scan_params->properties.find(default_ver_key);
+    if (default_ver_it == _scan_params->properties.end()) {
+        return Status::InvalidArgument("Missing Delta OPTIMIZE default row commit version for {}",
+                                       delta.original_file_path);
+    }
+    const auto& ver_text = default_ver_it->second;
+    int64_t parsed_ver = -1;
+    const auto [ptr, ec] =
+            std::from_chars(ver_text.data(), ver_text.data() + ver_text.size(), parsed_ver);
+    if (ec != std::errc() || ptr != ver_text.data() + ver_text.size() || parsed_ver < 0) {
+        return Status::InvalidArgument(
+                "Invalid Delta OPTIMIZE default row commit version '{}' for {}", ver_text,
+                delta.original_file_path);
+    }
+    _rewrite_default_commit_version = parsed_ver;
+    file_request->require_strict_conversion = true;
+    return Status::OK();
+}
+
+Status DeltaReader::_bind_materialized_lineage(FileScanRequest* file_request, bool tracked,
+                                               bool distributed_rewrite_tracking) {
+    if (!_rewrite_tracking && !tracked && !distributed_rewrite_tracking) {
+        return Status::OK();
+    }
+    const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
+    // Materialized lineage has physical names from the log and no mapping IDs, even
+    // on an ID-mapped table. Read the two leaves directly by file-local ordinal.
+    auto bind = [&](const std::string& name, std::optional<size_t>* index) -> Status {
+        index->reset();
+        for (const auto& field : _data_reader.file_schema) {
+            if (field.column_type != ColumnType::DATA_COLUMN || field.name != name) {
+                continue;
+            }
+            if (index->has_value() ||
+                remove_nullable(field.type)->get_primitive_type() != TYPE_BIGINT) {
+                return Status::DataQualityError("Invalid Delta materialized tracking column {}",
+                                                name);
+            }
+            const auto id = LocalColumnId(field.local_id);
+            _append_file_scan_column(file_request, id, &file_request->non_predicate_columns);
+            *index = file_request->local_positions.at(id).value();
+        }
+        return Status::OK();
+    };
+    RETURN_IF_ERROR(bind((tracked || distributed_rewrite_tracking)
+                                 ? delta.materialized_row_id_column_name
+                                 : _rewrite_tracking->id_name,
+                         &_materialized_id));
+    if (_rewrite_tracking) {
+        return bind(_rewrite_tracking->version_name, &_materialized_version);
+    }
+    if (distributed_rewrite_tracking) {
+        return bind(_rewrite_version_col_name, &_materialized_version);
+    }
+    return Status::OK();
+}
+
 Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     RETURN_IF_ERROR(TableReader::customize_file_scan_request(file_request));
     const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
@@ -539,42 +635,20 @@ Status DeltaReader::customize_file_scan_request(FileScanRequest* file_request) {
     }
     file_request->variant_schema_overrides = _variant_schema_overrides;
     _row_id_output.reset();
+    bool distributed_rewrite_tracking = false;
+    RETURN_IF_ERROR(
+            _configure_distributed_rewrite_tracking(file_request, &distributed_rewrite_tracking));
     const bool tracked = delta.__isset.base_row_id || delta.__isset.materialized_row_id_column_name;
-    if (tracked &&
+    if ((tracked || distributed_rewrite_tracking) &&
         (!delta.__isset.base_row_id || delta.base_row_id < 0 ||
          !delta.__isset.materialized_row_id_column_name ||
          delta.materialized_row_id_column_name.empty() || !delta.__isset.original_file_path)) {
         return Status::InvalidArgument("Missing Delta row tracking parameters for {}",
                                        _current_file_range_desc.path);
     }
-    if (_rewrite_tracking || tracked) {
-        // Materialized lineage has physical names from the log and no mapping IDs, even
-        // on an ID-mapped table. Read the two leaves directly by file-local ordinal.
-        auto bind = [&](const std::string& name, std::optional<size_t>* index) -> Status {
-            index->reset();
-            for (const auto& field : _data_reader.file_schema) {
-                if (field.column_type != ColumnType::DATA_COLUMN || field.name != name) {
-                    continue;
-                }
-                if (index->has_value() ||
-                    remove_nullable(field.type)->get_primitive_type() != TYPE_BIGINT) {
-                    return Status::DataQualityError("Invalid Delta materialized tracking column {}",
-                                                    name);
-                }
-                const auto id = LocalColumnId(field.local_id);
-                _append_file_scan_column(file_request, id, &file_request->non_predicate_columns);
-                *index = file_request->local_positions.at(id).value();
-            }
-            return Status::OK();
-        };
-        RETURN_IF_ERROR(
-                bind(tracked ? delta.materialized_row_id_column_name : _rewrite_tracking->id_name,
-                     &_materialized_id));
-        if (_rewrite_tracking) {
-            RETURN_IF_ERROR(bind(_rewrite_tracking->version_name, &_materialized_version));
-        }
-    }
-    if (_rewrite_tracking || _append_rewrite_positions) {
+    RETURN_IF_ERROR(
+            _bind_materialized_lineage(file_request, tracked, distributed_rewrite_tracking));
+    if (_rewrite_tracking || _append_rewrite_positions || distributed_rewrite_tracking) {
         const auto position = LocalColumnId(ROW_POSITION_COLUMN_ID);
         _append_file_scan_column(file_request, position, &file_request->non_predicate_columns);
         _position_in_file_block = file_request->local_positions.at(position).value();
@@ -636,6 +710,31 @@ Status DeltaReader::finalize_chunk(Block* block, size_t rows) {
 }
 
 Status DeltaReader::materialize_virtual_columns(Block* block) {
+    if (_rewrite_row_id_output.has_value()) {
+        const auto& positions = assert_cast<const ColumnInt64&>(
+                *_data_reader.block_template.get_by_position(_position_in_file_block).column);
+        const size_t rows = block->rows();
+        DORIS_CHECK(positions.size() == rows);
+        const auto& delta = _current_file_range_desc.table_format_params.deltalake_params;
+        auto fill_tracking = [&](size_t out_pos, std::optional<size_t> file_idx, int64_t base_val,
+                                 bool is_row_id, const std::string& physical_name) -> Status {
+            auto target_col = block->get_by_position(out_pos).type->create_column();
+            auto* nullable = check_and_get_column<ColumnNullable>(target_col.get());
+            auto& values = assert_cast<ColumnInt64&>(
+                    nullable != nullptr ? nullable->get_nested_column() : *target_col);
+            RETURN_IF_ERROR(read_delta_lineage(_data_reader.block_template, positions, file_idx,
+                                               base_val, is_row_id, physical_name, values));
+            if (nullable != nullptr) {
+                nullable->get_null_map_data().resize_fill(rows, 0);
+            }
+            block->replace_by_position(out_pos, std::move(target_col));
+            return Status::OK();
+        };
+        RETURN_IF_ERROR(fill_tracking(*_rewrite_row_id_output, _materialized_id, delta.base_row_id,
+                                      true, delta.materialized_row_id_column_name));
+        return fill_tracking(*_rewrite_row_version_output, _materialized_version,
+                             _rewrite_default_commit_version, false, _rewrite_version_col_name);
+    }
     if (!_row_id_output) {
         return Status::OK();
     }

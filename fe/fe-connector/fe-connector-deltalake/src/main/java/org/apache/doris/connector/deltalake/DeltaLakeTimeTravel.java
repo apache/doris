@@ -37,6 +37,7 @@ import java.time.format.DateTimeFormatterBuilder;
 import java.time.format.ResolverStyle;
 import java.time.format.SignStyle;
 import java.time.temporal.ChronoField;
+import java.util.Optional;
 
 /** Timestamp parsing and snapshot retention for explicit Delta time travel. */
 final class DeltaLakeTimeTravel {
@@ -64,6 +65,33 @@ final class DeltaLakeTimeTravel {
             .withResolverStyle(ResolverStyle.STRICT);
 
     private DeltaLakeTimeTravel() {
+    }
+
+    static Snapshot restoreSnapshot(Engine engine, DeltaLakeTableResolver resolver, DeltaLakeTableHandle table,
+            Snapshot latest, DeltaLakeProcedureOps.RestoreTarget target) {
+        Snapshot snapshot;
+        long coordinate = target.coordinate();
+        if (target.kind() == ConnectorTimeTravelSpec.Kind.TIMESTAMP) {
+            snapshot = table.reference().loadAtTimestamp(engine, resolver, table.getDatabase(), table.getTable(),
+                    coordinate, latest);
+        } else if (coordinate == latest.getVersion()) {
+            return latest;
+        } else {
+            if (coordinate > latest.getVersion()) {
+                throw new DorisConnectorException("Delta RESTORE version " + coordinate
+                        + " exceeds latest version " + latest.getVersion());
+            }
+            snapshot = table.reference().load(engine, resolver, table.getDatabase(), table.getTable(),
+                    Optional.of(coordinate));
+        }
+        if (snapshot.getVersion() > latest.getVersion()) {
+            throw new DorisConnectorException("Delta RESTORE target changed during planning. Retry the statement");
+        }
+        if (!DeltaKernelCompat.tableId(latest).equals(DeltaKernelCompat.tableId(snapshot))) {
+            throw new DorisConnectorException("Cannot RESTORE across different Delta table identities");
+        }
+        checkRetention(engine, latest, snapshot, System.currentTimeMillis());
+        return snapshot;
     }
 
     static void checkRetention(Engine engine, Snapshot latest, Snapshot target, long nowMillis) {

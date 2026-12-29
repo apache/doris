@@ -57,6 +57,7 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.OptionalLong;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import java.util.function.LongConsumer;
@@ -103,7 +104,14 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
 
     @Override
     public ConnectorTransaction beginTransaction(ConnectorSession session) {
-        return new DeltaLakeConnectorTransaction(session.allocateTransactionId(), runtime, session.getQueryId());
+        DeltaLakeConnectorTransaction txn = new DeltaLakeConnectorTransaction(
+                session.allocateTransactionId(), runtime, session.getQueryId());
+        DeltaOptimizePlanner.consumeStashedPlan(session).ifPresent(plan -> {
+            var storage = runtime.execute(() -> runtime.writeStorage(plan.table().reference()));
+            txn.beginOptimize(plan, storage,
+                    () -> metaCache.invalidateTable(plan.table().getDatabase(), plan.table().getTable()));
+        });
+        return txn;
     }
 
     @Override
@@ -414,8 +422,15 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
         if (delta.kind().systemTable != null) {
             return runtime.execute(() -> delta.kind().systemTable.schema(runtime, delta));
         }
-        return runtime.execute(() -> DeltaLakeSchemaBuilder.build(delta.getTable(),
-                delta.snapshot(runtime), properties));
+        return runtime.execute(() -> {
+            Snapshot snapshot = session != null
+                    && session.getCurrentTransaction().orElse(null) instanceof DeltaLakeConnectorTransaction tx
+                    && tx.isOptimize()
+                    ? tx.pinnedSnapshot()
+                    : delta.snapshot(runtime);
+            return DeltaLakeSchemaBuilder.build(delta.getTable(), snapshot, properties,
+                    DeltaLakeWritePlanProvider.identity(snapshot, delta.reference()));
+        });
     }
 
     @Override
@@ -652,6 +667,22 @@ final class DeltaLakeConnectorMetadata implements ConnectorMetadata {
     private DeltaLakeTableHandle loadVersion(ConnectorSession session, DeltaLakeTableHandle delta, long version) {
         return DeltaLakeStatementScope.atVersion(session, delta, version,
                 () -> runtime.execute(() -> delta.atVersion(runtime, version)));
+    }
+
+    @Override
+    public ConnectorTableHandle applyRewriteFileScope(ConnectorSession session, ConnectorTableHandle handle,
+            Set<String> rawDataFilePaths) {
+        if (rawDataFilePaths == null || rawDataFilePaths.isEmpty()) {
+            return handle;
+        }
+        DeltaLakeTableHandle delta = (DeltaLakeTableHandle) handle;
+        if (session != null
+                && session.getCurrentTransaction().orElse(null) instanceof DeltaLakeConnectorTransaction tx
+                && tx.isOptimize()) {
+            return delta.withRewriteScope(tx.pinnedSnapshot(), rawDataFilePaths, tx.optimizeRowTracking());
+        }
+        Snapshot snapshot = runtime.execute(() -> delta.snapshot(runtime));
+        return delta.withRewriteScope(snapshot, rawDataFilePaths, DeltaKernelCompat.rowTrackingEnabled(snapshot));
     }
 
     @Override

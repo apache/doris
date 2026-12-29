@@ -19,6 +19,7 @@
 
 #include <gen_cpp/DataSinks_types.h>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <set>
@@ -59,6 +60,7 @@ public:
 private:
     struct Partition;
     Status _open(RuntimeProfile* profile) override;
+    Status _init_rewrite_options(size_t field_count, size_t* expected_extra);
     Status _write(Block block) override;
     Status _finish_writes() override;
     void _reset() override;
@@ -72,6 +74,7 @@ private:
     const TDeltaLakeTableSink& _sink;
     const schema::external::TSchema& _input_schema;
     std::optional<ImageOutput> _images;
+    bool _rewrite_row_tracking = false;
     VExprContextSPtrs _file_exprs;
     schema::external::TSchema _file_schema;
     schema::external::TSchema _cdc_schema;

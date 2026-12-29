@@ -250,7 +250,8 @@ class DeltaLakeWritePlanProviderTest {
         Request request = bind(Map.of("p", ""));
         ConnectorWritePlanProvider writes = connector.getWritePlanProvider();
         Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
-                WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE),
+                WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE,
+                WriteOperation.REWRITE),
                 writes.supportedOperations());
         Assertions.assertEquals(ConnectorRowChangeStyle.POSITION_DELETE, writes.getRowChangeStyle());
         Assertions.assertTrue(writes.requiresParallelWrite() && writes.requiresPartitionHashWrite()
@@ -674,7 +675,8 @@ class DeltaLakeWritePlanProviderTest {
                 ConnectorMetadata md = remote.getMetadata(session);
                 ConnectorTransaction tx = md.beginTransaction(session)) {
             Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
-                    WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE),
+                    WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE,
+                    WriteOperation.REWRITE),
                     remote.getWritePlanProvider().supportedOperations());
             Assertions.assertNotNull(tx);
         }

@@ -65,6 +65,11 @@ import java.util.stream.Collectors;
 final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
     private static final String SCHEMA_MAPPING = "deltalake.schema_mapping";
     private static final String DELETE_READ = "deltalake.delete_read";
+    private static final String REWRITE_READ = "deltalake.rewrite_read";
+    private static final String REWRITE_VERSION_COL_KEY = "deltalake.rewrite.row_commit_version_column_name";
+    private static final String REWRITE_DEFAULT_VERSION_PREFIX = "deltalake.rewrite.default_version.";
+    static final String OPTIMIZE_ROW_ID_COL = "__DORIS_DELTA_ROW_ID__";
+    static final String OPTIMIZE_ROW_VERSION_COL = "__DORIS_DELTA_ROW_COMMIT_VERSION__";
     private static final long DEFAULT_SPLIT_SIZE = 128L << 20;
     private final DeltaLakeRuntime runtime;
     private final DeltaLakeStatisticsCache statistics;
@@ -87,6 +92,11 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
 
     @Override
     public ConnectorColumnCategory classifyColumn(String name) {
+        if (table != null && kind == DeltaLakeTableKind.DATA
+                && (OPTIMIZE_ROW_ID_COL.equals(name) || OPTIMIZE_ROW_VERSION_COL.equals(name))) {
+            return runtime.execute(() -> table.snapshot(runtime).getSchema().fieldNames().contains(name))
+                    ? ConnectorColumnCategory.DEFAULT : ConnectorColumnCategory.SYNTHESIZED;
+        }
         if (!DeltaLakeDeleteScan.ROW_ID.equals(name) || table == null || kind != DeltaLakeTableKind.DATA) {
             return ConnectorColumnCategory.DEFAULT;
         }
@@ -151,7 +161,8 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         streamingCount = false;
         // A target needs the complete candidate map. For sources, asynchronous split producers
         // updating contains_native_parquet can clobber the shared Thrift isset bit for strict_mode.
-        if (DeltaLakeStatementScope.isDeleteStatement(session)) {
+        if (DeltaLakeStatementScope.isDeleteStatement(session)
+                || ((DeltaLakeTableHandle) handle).hasRewriteScope()) {
             return -1;
         }
         DeltaLakeSystemTable systemTable = ((DeltaLakeTableHandle) handle).kind().systemTable;
@@ -365,9 +376,9 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
                 return handle.kind().systemTable.planScan(session, runtime, handle, request);
             }
             Snapshot snapshot = handle.snapshot(runtime);
-            // The planning memo deliberately ignores projection. A target needs exact log paths
-            // and statistics, neither of which belongs on a regular read of the same table.
-            if (target != null || session == null || !session.isExternalScanTaskReuseEnabled()) {
+            // The planning memo deliberately ignores projection and rewrite file scopes.
+            if (target != null || handle.hasRewriteScope()
+                    || session == null || !session.isExternalScanTaskReuseEnabled()) {
                 return planScanInternal(session, request, handle, snapshot, target).ranges();
             }
             String namespace = DeltaLakeScanPlanMemo.NAMESPACE + ":" + session.getCatalogId()
@@ -410,7 +421,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
             return Collections.emptyList();
         }
         long targetSize = targetSplitSize(session);
-        if (request.isCountPushdown() && request.getFilter().isEmpty()
+        if (!handle.hasRewriteScope() && request.isCountPushdown() && request.getFilter().isEmpty()
                 && request.getRequiredPartitions().isEmpty()) {
             CountSummary summary = countSummary(session, handle);
             if (summary.count.isPresent()) {
@@ -426,55 +437,135 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         FileSchema fileSchema = fileSchema(snapshot);
         ZoneId zone = DeltaLakePartitionValues.sessionZone(session);
         ScanFilter filter = scanFilter(zone, snapshot, request);
+        Set<String> rewriteScope = handle.hasRewriteScope() ? handle.rewriteFileScope() : null;
+        DeltaKernelCompat.RowTrackingColumns rewriteTracking = handle.rewriteRowTracking()
+                ? DeltaKernelCompat.rowTrackingColumns(snapshot) : null;
+        // The rewrite driver has already selected the files for each group. Avoid a full
+        // snapshot replay per INSERT. Keep Kernel filtering on scans with additional predicates.
+        if (rewriteScope != null && targets == null && filter.kernelPredicate().isEmpty()) {
+            var sources = optimizeSources(session, snapshot);
+            if (!sources.isEmpty()) {
+                for (String rawPath : rewriteScope) {
+                    DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
+                    var source = plannedSource(sources, rawPath);
+                    var partitions = DeltaLakePartitionValues.normalize(
+                            snapshot, source.physicalPartitionValues(), zone);
+                    if (!filter.partitionPredicate().test(partitions)) {
+                        continue;
+                    }
+                    String path = DeltaKernelCompat.dataPath(handle.getPath(), rawPath);
+                    var file = FileStatus.of(path, source.sizeBytes(), source.modificationTime());
+                    var descriptor = fileDescriptor(fileSchema, source.scanVector(handle.getPath()));
+                    if (rewriteTracking != null) {
+                        setTracking(descriptor, rawPath, source.baseRowId().orElseThrow(), rewriteTracking);
+                    }
+                    var range = new DeltaLakeScanRange(normalizedPath(file), 0, file.getSize(), file.getSize(),
+                            file.getModificationTime(), targetSize, partitions, descriptor,
+                            fileSchema.varbinaryPartitions());
+                    addSplits(request, metrics, ranges, partitions, range, targetSize);
+                }
+                return ranges;
+            }
+        }
         Engine engine = metrics.engine(runtime.engine(handle.reference()));
-        DeltaLakeScanFiles.forEach(snapshot, engine, targets != null, filter.kernelPredicate(), row -> {
-            DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
-            Map<String, String> partitions = DeltaLakePartitionValues.normalize(
-                    snapshot, DeltaKernelCompat.partitionValues(row), zone);
-            if (!filter.partitionPredicate().test(partitions)) {
-                return;
-            }
-            DeltaLakeScanRange file = fileRange(row, handle, partitions, targetSize, fileSchema, targets);
-            metrics.file(partitions);
-            for (long offset = 0; offset < file.getFileSize();) {
-                DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
-                long length = Math.min(targetSize, file.getFileSize() - offset);
-                ranges.add(file.withByteRange(offset, length));
-                metrics.split();
-                offset += length;
-            }
-        });
+        DeltaLakeScanFiles.forEach(snapshot, engine, targets != null || rewriteTracking != null,
+                filter.kernelPredicate(), row -> {
+                    DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
+                    if (rewriteScope != null && !rewriteScope.contains(DeltaKernelCompat.originalFilePath(row))) {
+                        return;
+                    }
+                    Map<String, String> partitions = DeltaLakePartitionValues.normalize(
+                            snapshot, DeltaKernelCompat.partitionValues(row), zone);
+                    if (!filter.partitionPredicate().test(partitions)) {
+                        return;
+                    }
+                    DeltaLakeScanRange file = fileRange(row, handle, partitions, targetSize, fileSchema,
+                            targets, rewriteTracking);
+                    addSplits(request, metrics, ranges, partitions, file, targetSize);
+                });
         return ranges;
+    }
+
+    private static Map<String, DeltaKernelCompat.OptimizeSourceFile> optimizeSources(
+            ConnectorSession session, Snapshot snapshot) {
+        if (session != null
+                && session.getCurrentTransaction().orElse(null) instanceof DeltaLakeConnectorTransaction tx) {
+            return tx.optimizeSources(snapshot);
+        }
+        return Map.of();
+    }
+
+    private static DeltaKernelCompat.OptimizeSourceFile plannedSource(
+            Map<String, DeltaKernelCompat.OptimizeSourceFile> sources, String rawPath) {
+        var file = sources.get(rawPath);
+        if (file == null) {
+            throw new DorisConnectorException("File is outside the pinned Delta OPTIMIZE plan: " + rawPath);
+        }
+        return file;
+    }
+
+    private static void addSplits(ConnectorScanRequest request, DeltaLakeScanMetrics metrics,
+            List<ConnectorScanRange> ranges, Map<String, String> partitions, DeltaLakeScanRange file, long targetSize) {
+        metrics.file(partitions);
+        for (long offset = 0; offset < file.getFileSize();) {
+            DeltaLakeScanPlanMemo.checkCancelled(request.getScanContext());
+            long length = Math.min(targetSize, file.getFileSize() - offset);
+            ranges.add(file.withByteRange(offset, length));
+            metrics.split();
+            offset += length;
+        }
     }
 
     private DeltaLakeScanRange fileRange(Row row, DeltaLakeTableHandle handle,
             Map<String, String> partitions, long targetSize, FileSchema fileSchema) {
-        return fileRange(row, handle, partitions, targetSize, fileSchema, null);
+        return fileRange(row, handle, partitions, targetSize, fileSchema, null, null);
     }
 
     private DeltaLakeScanRange fileRange(Row row, DeltaLakeTableHandle handle,
             Map<String, String> partitions, long targetSize, FileSchema fileSchema,
-            DeltaLakeDeleteScan.Files targets) {
+            DeltaLakeDeleteScan.Files targets, DeltaKernelCompat.RowTrackingColumns rewriteTracking) {
         FileStatus file = DeltaKernelCompat.fileStatus(row);
+        String path = normalizedPath(file);
+        var descriptor = fileDescriptor(fileSchema, DeltaKernelCompat.deletionVector(row, handle.getPath()));
+        if (targets != null) {
+            targets.add(row, descriptor, path, file.getSize(), partitions);
+        } else if (rewriteTracking != null) {
+            String rawPath = DeltaKernelCompat.originalFilePath(row);
+            var tracking = DeltaKernelCompat.optimizeFileTracking(row)
+                    .orElseThrow(() -> new DorisConnectorException(
+                            "Missing Delta row tracking metadata for OPTIMIZE source file: " + rawPath));
+            setTracking(descriptor, rawPath, tracking.baseRowId(), rewriteTracking);
+        }
+        return new DeltaLakeScanRange(path, 0, file.getSize(), file.getSize(), file.getModificationTime(),
+                targetSize, partitions, descriptor, fileSchema.varbinaryPartitions());
+    }
+
+    private String normalizedPath(FileStatus file) {
         if (file.getSize() <= 0) {
             throw new DorisConnectorException("Invalid Delta Parquet file size for " + file.getPath());
         }
-        String path = runtime.storageContext.getStorageContext().normalizeStorageUri(file.getPath());
+        return runtime.storageContext.getStorageContext().normalizeStorageUri(file.getPath());
+    }
+
+    private TDeltaLakeFileDesc fileDescriptor(FileSchema fileSchema, Optional<TDeltaLakeDeletionVectorDesc> vector) {
         TDeltaLakeFileDesc descriptor = new TDeltaLakeFileDesc();
         if (fileSchema.mapped()) {
             descriptor.setSchemaId(DeltaLakeSchemaBuilder.FILE_SCHEMA_ID);
         }
-        DeltaKernelCompat.deletionVector(row, handle.getPath()).ifPresent(dv -> {
+        vector.ifPresent(dv -> {
             if (dv.isSetPath()) {
                 dv.setPath(runtime.storageContext.getStorageContext().normalizeStorageUri(dv.getPath()));
             }
             descriptor.setDeletionVector(dv);
         });
-        if (targets != null) {
-            targets.add(row, descriptor, path, file.getSize(), partitions);
-        }
-        return new DeltaLakeScanRange(path, 0, file.getSize(), file.getSize(), file.getModificationTime(),
-                targetSize, partitions, descriptor, fileSchema.varbinaryPartitions());
+        return descriptor;
+    }
+
+    private static void setTracking(TDeltaLakeFileDesc descriptor, String rawPath, long baseRowId,
+            DeltaKernelCompat.RowTrackingColumns tracking) {
+        descriptor.setOriginalFilePath(rawPath);
+        descriptor.setBaseRowId(baseRowId);
+        descriptor.setMaterializedRowIdColumnName(tracking.id());
     }
 
     private ScanFilter scanFilter(ZoneId zone, Snapshot snapshot, ConnectorScanRequest request) {
@@ -500,7 +591,7 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         if (scan != null) {
             scan.recordAdditionalRead();
         }
-        return delta.kind() == DeltaLakeTableKind.DATA && filter.isEmpty()
+        return delta.kind() == DeltaLakeTableKind.DATA && !delta.hasRewriteScope() && filter.isEmpty()
                 && runtime.execute(() -> countSummary(session, delta).count.isPresent());
     }
 
@@ -590,11 +681,29 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
                     // Sources only read projected fields. Keep their full nested schemas and physical names.
                     // The target is checked in full by validateDelete because CoW can rewrite every column.
                     var projected = new HashSet<>(columns);
-                    DeltaKernelCompat.validateDeleteReadSchema(new StructType(snapshot.getSchema().fields().stream()
+                    DeltaKernelCompat.validateGlobalRowIdNames(new StructType(snapshot.getSchema().fields().stream()
                             .filter(field -> projected.contains(new NamedColumnHandle(field.getName())))
                             .toList()));
                 }
                 properties.put(DELETE_READ, "true");
+            }
+            if (delta.hasRewriteScope()) {
+                properties.put(REWRITE_READ, "true");
+                if (delta.rewriteRowTracking()) {
+                    var trackingCols = DeltaKernelCompat.rowTrackingColumns(snapshot);
+                    properties.put(REWRITE_VERSION_COL_KEY, trackingCols.version());
+                    Set<String> scope = delta.rewriteFileScope();
+                    var sources = optimizeSources(session, snapshot);
+                    if (!sources.isEmpty()) {
+                        for (String rawPath : scope) {
+                            var file = plannedSource(sources, rawPath);
+                            properties.put(REWRITE_DEFAULT_VERSION_PREFIX + rawPath,
+                                    Long.toString(file.defaultRowCommitVersion().orElseThrow()));
+                        }
+                    } else {
+                        readTrackingVersions(delta, snapshot, scope, properties);
+                    }
+                }
             }
             properties.put(ScanNodePropertyKeys.FILE_FORMAT_TYPE, "parquet");
             properties.put("deltalake.snapshot_version", String.valueOf(snapshot.getVersion()));
@@ -618,11 +727,41 @@ final class DeltaLakeScanPlanProvider implements ConnectorScanPlanProvider {
         });
     }
 
+    private void readTrackingVersions(DeltaLakeTableHandle delta, Snapshot snapshot, Set<String> scope,
+            Map<String, String> properties) {
+        try {
+            DeltaLakeScanFiles.forEach(snapshot, runtime.engine(delta.reference()), true,
+                    Optional.empty(), row -> {
+                        String rawPath = DeltaKernelCompat.originalFilePath(row);
+                        if (!scope.contains(rawPath)) {
+                            return;
+                        }
+                        var tracking = DeltaKernelCompat.optimizeFileTracking(row)
+                                .orElseThrow(() -> new DorisConnectorException(
+                                        "Missing Delta row tracking metadata for OPTIMIZE source file: "
+                                                + rawPath));
+                        properties.put(REWRITE_DEFAULT_VERSION_PREFIX + rawPath,
+                                Long.toString(tracking.defaultRowCommitVersion()));
+                    });
+        } catch (IOException e) {
+            throw new DorisConnectorException(
+                    "Failed to inspect Delta OPTIMIZE row tracking files for " + delta.getPath(), e);
+        }
+    }
+
     @Override
     public void populateScanLevelParams(TFileScanRangeParams params, Map<String, String> properties) {
         DeltaLakeSchemaBuilder.applyMapping(params, properties.get(SCHEMA_MAPPING));
-        if (properties.containsKey(DELETE_READ)) {
+        if (properties.containsKey(DELETE_READ) || properties.containsKey(REWRITE_READ)) {
             params.setStrictMode(true);
+        }
+        if (properties.containsKey(REWRITE_VERSION_COL_KEY)) {
+            params.putToProperties(REWRITE_VERSION_COL_KEY, properties.get(REWRITE_VERSION_COL_KEY));
+            for (var entry : properties.entrySet()) {
+                if (entry.getKey().startsWith(REWRITE_DEFAULT_VERSION_PREFIX)) {
+                    params.putToProperties(entry.getKey(), entry.getValue());
+                }
+            }
         }
     }
 

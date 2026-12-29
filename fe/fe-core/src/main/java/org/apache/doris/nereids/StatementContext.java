@@ -437,6 +437,7 @@ public class StatementContext implements Closeable {
     // neutral rewrite executor (ConnectorRewriteExecutor) reads it here and binds it onto its sink session so
     // the connector's planWrite resolves the SAME transaction (rather than each group opening its own).
     private ConnectorTransaction rewriteSharedTransaction = null;
+    private String rewriteGroupId = null;
     private boolean hasNestedColumns;
     private boolean queryStatsRecorded = false;
 
@@ -2483,6 +2484,14 @@ public class StatementContext implements Closeable {
      */
     public ConnectorTransaction getRewriteSharedTransaction() {
         return this.rewriteSharedTransaction;
+    }
+
+    public void setRewriteGroupId(String rewriteGroupId) {
+        this.rewriteGroupId = rewriteGroupId;
+    }
+
+    public String getRewriteGroupId() {
+        return this.rewriteGroupId;
     }
 
     public boolean hasNestedColumns() {

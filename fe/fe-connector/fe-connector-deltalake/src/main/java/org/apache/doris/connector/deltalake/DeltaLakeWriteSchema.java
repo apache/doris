@@ -252,6 +252,22 @@ final class DeltaLakeWriteSchema {
         return true;
     }
 
+    void validateOptimizePartition(TDeltaLakeCommitData file, Map<String, String> source) {
+        if (!materialized) {
+            return;
+        }
+        // An older BE normalizes empty text to NULL. Both share the same Hive directory, so
+        // the output path alone cannot prove that the physical values match the inherited log.
+        for (int i = 0; i < partitions.size(); i++) {
+            DataType type = logicalSchema.at(partitionIndices.get(i)).getDataType();
+            if ((type instanceof StringType || type instanceof BinaryType)
+                    && "".equals(source.get(physicalPartitions.get(i))) && file.getPartitionNullMask().get(i)) {
+                throw new DorisConnectorException("Delta OPTIMIZE materialized an empty partition as NULL: "
+                        + partitions.get(i));
+            }
+        }
+    }
+
     Map<String, Literal> partitionValues(TDeltaLakeCommitData file) {
         return partitionValues(file, false);
     }

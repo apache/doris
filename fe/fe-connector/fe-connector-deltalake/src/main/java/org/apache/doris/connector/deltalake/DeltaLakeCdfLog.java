@@ -178,6 +178,22 @@ final class DeltaLakeCdfLog {
         return versions[versions.length - 1];
     }
 
+    int size() {
+        return versions.length;
+    }
+
+    long versionAt(int index) {
+        return versions[index];
+    }
+
+    FileStatus fileAt(int index) {
+        return files.get(index);
+    }
+
+    int firstIndexAtOrAfter(long millis) {
+        return bound(millis, false);
+    }
+
     long startAt(long millis, boolean endsAtLatestVersion) {
         if (endsAtLatestVersion && mtimes.length < versions.length
                 && (mtimes.length == 0 || millis > mtimes[mtimes.length - 1])) {

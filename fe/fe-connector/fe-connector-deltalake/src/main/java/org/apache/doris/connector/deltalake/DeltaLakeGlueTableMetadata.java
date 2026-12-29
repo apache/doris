@@ -75,10 +75,21 @@ final class DeltaLakeGlueTableMetadata {
     }
 
     static TableInput update(Table previous, Snapshot snapshot) {
+        return update(previous, snapshot, Map.of());
+    }
+
+    static TableInput update(Table previous, Snapshot snapshot, Map<String, String> oldDeltaProperties) {
         Map<String, String> parameters = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         parameters.putAll(previous.parameters());
         Map<String, String> reserved = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         reserved.putAll(REGISTRATION);
+        // Only remove parameters that still match the old Delta value. Glue may own other parameters.
+        oldDeltaProperties.forEach((k, v) -> {
+            if (!reserved.containsKey(k) && !k.equalsIgnoreCase("classification") && !k.equalsIgnoreCase("location")
+                    && !snapshot.getTableProperties().containsKey(k)) {
+                parameters.remove(k, v);
+            }
+        });
         snapshot.getTableProperties().forEach((k, v) -> {
             if (!reserved.containsKey(k) && !k.equalsIgnoreCase("classification") && !k.equalsIgnoreCase("location")) {
                 parameters.put(k, v);

@@ -36,9 +36,11 @@ import io.delta.kernel.utils.CloseableIterator;
 import io.delta.kernel.utils.FileStatus;
 
 import java.io.IOException;
+import java.util.HashSet;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.BiFunction;
 import java.util.function.Supplier;
 
 /** Exact-version evidence. A transport conflict alone is never proof that another writer won. */
@@ -56,10 +58,16 @@ final class DeltaLakeCommitReceipt {
     }
 
     record Probe(String addPath, String removePath, long deletionTimestamp, boolean create,
-            Supplier<Set<String>> outputPaths, DeltaKernelCompat.RowChanges rowChanges) {
+            Supplier<Set<String>> outputPaths, DeltaKernelCompat.RowChanges rowChanges,
+            DeltaKernelCompat.OptimizeFiles optimizeFiles) {
+        Probe(String addPath, String removePath, long deletionTimestamp, boolean create,
+                Supplier<Set<String>> outputPaths, DeltaKernelCompat.RowChanges rowChanges) {
+            this(addPath, removePath, deletionTimestamp, create, outputPaths, rowChanges, null);
+        }
+
         Probe(String addPath, String removePath, long deletionTimestamp, boolean create,
                 Supplier<Set<String>> outputPaths) {
-            this(addPath, removePath, deletionTimestamp, create, outputPaths, null);
+            this(addPath, removePath, deletionTimestamp, create, outputPaths, null, null);
         }
 
         Probe(String addPath, String removePath, long deletionTimestamp, boolean create) {
@@ -124,8 +132,15 @@ final class DeltaLakeCommitReceipt {
         try {
             Located located = source.locate(engine, version);
             Set<String> outputPaths = probe.outputPaths().get();
-            Set<LogicalFile> pending = probe.rowChanges() == null ? Set.of() : probe.rowChanges().expectedRemovals();
-            Set<LogicalFile> additions = probe.rowChanges() == null ? Set.of() : probe.rowChanges().expectedAdditions();
+            var optimize = probe.optimizeFiles();
+            boolean exactFiles = probe.rowChanges() != null || optimize != null;
+            boolean expectedDataChange = optimize == null;
+            Set<LogicalFile> pending = probe.rowChanges() != null
+                    ? probe.rowChanges().expectedRemovals()
+                    : optimize != null ? optimize.expectedRemovals() : Set.of();
+            Set<LogicalFile> additions = probe.rowChanges() != null
+                    ? probe.rowChanges().expectedAdditions()
+                    : optimize != null ? optimize.expectedAdditions() : Set.of();
             Set<ChangeFile> changes = probe.rowChanges() == null ? Set.of() : probe.rowChanges().expectedChanges();
             boolean unexpected = false;
             String loggedTxnId = null;
@@ -154,31 +169,40 @@ final class DeltaLakeCommitReceipt {
                             }
                             if (!row.isNullAt(3)) {
                                 metadataRows++;
+                                if (optimize != null) {
+                                    unexpected = true;
+                                }
                                 Row metadata = row.getStruct(3);
                                 if (!metadata.isNullAt(0)) {
                                     metadataId = metadata.getString(0);
                                 }
                             }
-                            if (probe.rowChanges() != null && !row.isNullAt(4)) {
-                                Row cdc = row.getStruct(4);
-                                if (cdc.isNullAt(0)) {
-                                    malformed = true;
+                            if (exactFiles && !row.isNullAt(4)) {
+                                if (optimize != null) {
+                                    unexpected = true;
                                 } else {
-                                    outputMatched |= probe.rowChanges().referencesOutput(cdc);
-                                    unexpected |= cdc.isNullAt(1) || cdc.isNullAt(2) || cdc.isNullAt(3)
-                                            || cdc.getBoolean(3) || !changes.remove(new ChangeFile(
-                                                    cdc.getString(0), cdc.getLong(1),
-                                                    DeltaKernelCompat.stringMap(cdc.getMap(2))));
+                                    Row cdc = row.getStruct(4);
+                                    if (cdc.isNullAt(0)) {
+                                        malformed = true;
+                                    } else {
+                                        outputMatched |= probe.rowChanges().referencesOutput(cdc);
+                                        unexpected |= cdc.isNullAt(1) || cdc.isNullAt(2) || cdc.isNullAt(3)
+                                                || cdc.getBoolean(3) || !changes.remove(new ChangeFile(
+                                                        cdc.getString(0), cdc.getLong(1),
+                                                        DeltaKernelCompat.stringMap(cdc.getMap(2))));
+                                    }
                                 }
                             }
                             if (!row.isNullAt(0)) {
                                 Row add = row.getStruct(0);
                                 if (add.isNullAt(0)) {
                                     malformed = true;
-                                } else if (probe.rowChanges() != null) {
-                                    unexpected |= add.isNullAt(2) || !add.getBoolean(2)
+                                } else if (exactFiles) {
+                                    unexpected |= add.isNullAt(2) || add.getBoolean(2) != expectedDataChange
                                             || !additions.remove(DeltaKernelCompat.logicalFile(add));
-                                    outputMatched |= probe.rowChanges().referencesOutput(add);
+                                    outputMatched |= optimize != null
+                                            ? optimize.referencesOutput(add)
+                                            : probe.rowChanges().referencesOutput(add);
                                 } else {
                                     addMatched |= add.getString(0).equals(probe.addPath());
                                     outputMatched |= outputPaths.contains(add.getString(0));
@@ -191,10 +215,13 @@ final class DeltaLakeCommitReceipt {
                                 } else {
                                     boolean sameTime = !remove.isNullAt(1)
                                             && remove.getLong(1) == probe.deletionTimestamp();
-                                    if (probe.rowChanges() != null) {
-                                        boolean match = sameTime && !remove.isNullAt(3) && remove.getBoolean(3)
+                                    if (exactFiles) {
+                                        boolean match = sameTime && !remove.isNullAt(3)
+                                                && remove.getBoolean(3) == expectedDataChange
                                                 && pending.remove(DeltaKernelCompat.logicalFile(remove));
-                                        outputMatched |= probe.rowChanges().referencesOutput(remove);
+                                        outputMatched |= optimize != null
+                                                ? optimize.referencesOutput(remove)
+                                                : probe.rowChanges().referencesOutput(remove);
                                         removeMatched |= match;
                                         unexpected |= !match;
                                     } else {
@@ -242,9 +269,92 @@ final class DeltaLakeCommitReceipt {
         }
     }
 
-    /** DDL has no data fragments and no internal retry. Preserve receipt state even if reporting masks Stop. */
+    // Built only on acknowledgement loss, after Kernel has calculated ICT and the new row ID watermark.
+    record RestoreProbe(DeltaLakeRestorePlan plan, CommitMetadata commit) {
+        Result verify(Source source, Engine engine) {
+            try {
+                Located located = source.locate(engine, commit.getVersion());
+                String expected = DeltaKernelCompat.transactionId(commit);
+                if (expected == null || expected.isBlank()
+                        || !DeltaKernelCompat.tableId(plan.latest).equals(located.tableId())) {
+                    return Result.unknown("Missing transaction ID or replaced Delta RESTORE table");
+                }
+                Set<LogicalFile> adds = new HashSet<>();
+                Set<LogicalFile> removes = new HashSet<>();
+                plan.additions().forEach(row -> adds.add(DeltaKernelCompat.logicalFile(row)));
+                plan.removals.actions.forEach(row -> removes.add(DeltaKernelCompat.restoreRemoval(row)));
+                Set<String> domains = new HashSet<>();
+                String id = null;
+                boolean metadata = false;
+                boolean protocol = false;
+                boolean mismatch = false;
+                try (var batches = engine.getJsonHandler().readJsonFiles(
+                        DeltaKernelCompat.singleLogFile(located.file()), DeltaKernelCompat.RESTORE_RECEIPT,
+                        Optional.empty())) {
+                    while (batches.hasNext()) {
+                        try (var rows = batches.next().getRows()) {
+                            while (rows.hasNext()) {
+                                Row row = rows.next();
+                                if (!row.isNullAt(0)) {
+                                    Row add = row.getStruct(0);
+                                    mismatch |= add.isNullAt(2) || !add.getBoolean(2)
+                                            || !adds.remove(DeltaKernelCompat.logicalFile(add));
+                                }
+                                if (!row.isNullAt(1)) {
+                                    Row remove = row.getStruct(1);
+                                    mismatch |= remove.isNullAt(1) || remove.getLong(1) != plan.removals.timestamp
+                                            || remove.isNullAt(3) || !remove.getBoolean(3)
+                                            || !removes.remove(DeltaKernelCompat.logicalFile(remove));
+                                }
+                                if (!row.isNullAt(2)) {
+                                    Row info = row.getStruct(2);
+                                    if (id != null || info.isNullAt(0)) {
+                                        return Result.unknown("Ambiguous Delta RESTORE commit identity");
+                                    }
+                                    id = info.getString(0);
+                                    mismatch |= info.isNullAt(1) || !"RESTORE".equals(info.getString(1));
+                                }
+                                if (!row.isNullAt(3)) {
+                                    mismatch |= metadata || !DeltaKernelCompat.matchesRestoreMetadata(
+                                            commit, row.getStruct(3));
+                                    metadata = true;
+                                }
+                                if (!row.isNullAt(4)) {
+                                    mismatch |= protocol || !DeltaKernelCompat.matchesRestoreProtocol(
+                                            commit, row.getStruct(4));
+                                    protocol = true;
+                                }
+                                if (!row.isNullAt(5)) {
+                                    mismatch |= !DeltaKernelCompat.matchesRestoreDomain(
+                                            commit, row.getStruct(5), domains);
+                                }
+                                mismatch |= !row.isNullAt(6);
+                            }
+                        }
+                    }
+                }
+                if (id == null || id.isBlank()) {
+                    return Result.unknown("Missing Delta RESTORE transaction identity");
+                }
+                if (!expected.equals(id)) {
+                    return new Result(Verdict.OTHER, null);
+                }
+                if (mismatch || !adds.isEmpty() || !removes.isEmpty()
+                        || metadata != commit.getNewMetadataOpt().isPresent()
+                        || protocol != commit.getNewProtocolOpt().isPresent()
+                        || domains.size() != commit.getCommitDomainMetadatas().size()) {
+                    return Result.unknown("Delta RESTORE transaction content did not match");
+                }
+                return new Result(Verdict.OWN, null);
+            } catch (IOException | RuntimeException failure) {
+                return new Result(Verdict.UNKNOWN, failure);
+            }
+        }
+    }
+
+    /** Single-attempt commits retain their receipt even if reporting masks Stop. */
     static final class Guard implements Committer {
-        private final DeltaLakeCommitReceipt receipt;
+        private final BiFunction<Engine, CommitMetadata, Result> verify;
         private Committer delegate;
         long confirmedWinner = -1;
         Exception unknown;
@@ -252,7 +362,13 @@ final class DeltaLakeCommitReceipt {
         CommitFailedException otherFailure;
 
         Guard(Source source, boolean create) {
-            receipt = new DeltaLakeCommitReceipt(source, Probe.metadata(create));
+            var receipt = new DeltaLakeCommitReceipt(source, Probe.metadata(create));
+            verify = (engine, metadata) -> receipt.verify(engine, metadata.getVersion(),
+                    DeltaKernelCompat.transactionId(metadata), DeltaKernelCompat.effectiveTableId(metadata));
+        }
+
+        Guard(Source source, DeltaLakeRestorePlan plan) {
+            verify = (engine, metadata) -> new RestoreProbe(plan, metadata).verify(source, engine);
         }
 
         Committer wrap(Committer original) {
@@ -287,8 +403,7 @@ final class DeltaLakeCommitReceipt {
                 confirmedWinner = metadata.getVersion();
                 return response;
             } catch (CommitFailedException failure) {
-                Result result = receipt.verify(engine, metadata.getVersion(), DeltaKernelCompat.transactionId(metadata),
-                        DeltaKernelCompat.effectiveTableId(metadata));
+                Result result = verify.apply(engine, metadata);
                 if (result.verdict() == Verdict.OWN) {
                     confirmedWinner = metadata.getVersion();
                     throw new Stop(failure, result);

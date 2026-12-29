@@ -34,13 +34,15 @@ final class DeltaLakeCatalogProperties {
             description = "Delta catalog backend (defaults to filesystem).")
     private String catalogType = DeltaLakeCatalogType.FILESYSTEM.token();
 
-    @ConnectorProperty(names = {"enable.mapping.timestamp_tz"}, required = false,
-            description = "Map Delta timestamps representing instants to TIMESTAMPTZ.")
-    private boolean mapTimestampTz;
-
     @ConnectorProperty(names = {"enable.mapping.varbinary"}, required = false,
             description = "Map Delta binary columns to VARBINARY instead of STRING.")
     private boolean mapVarbinary;
+
+    static final String MANAGED_MAINTENANCE = "deltalake.enable_catalog_managed_maintenance";
+
+    @ConnectorProperty(names = {MANAGED_MAINTENANCE}, required = false,
+            description = "Allow OPTIMIZE and VACUUM on catalog-managed Unity Catalog tables.")
+    private boolean managedMaintenance;
 
     private final Map<String, String> raw;
     private MetaStoreProperties metastore;
@@ -52,6 +54,10 @@ final class DeltaLakeCatalogProperties {
     static DeltaLakeCatalogProperties of(Map<String, String> properties) {
         DeltaLakeCatalogProperties result = new DeltaLakeCatalogProperties(properties);
         ConnectorPropertiesUtils.bindConnectorProperties(result, properties);
+        String maintenance = properties.get(MANAGED_MAINTENANCE);
+        if (maintenance != null && !"true".equalsIgnoreCase(maintenance) && !"false".equalsIgnoreCase(maintenance)) {
+            throw new IllegalArgumentException(MANAGED_MAINTENANCE + " must be true or false");
+        }
         result.metastore = MetaStoreProviders.bindForType(result.getCatalogType().token(), result.raw,
                 Collections.emptyMap());
         result.metastore.validate();
@@ -67,8 +73,15 @@ final class DeltaLakeCatalogProperties {
         return metastore;
     }
 
+    boolean managedMaintenanceEnabled() {
+        return managedMaintenance;
+    }
+
     boolean isMapTimestampTz() {
-        return mapTimestampTz;
+        // Match the FE's effective policy even for a connector built from missing or legacy
+        // enable.mapping.timestamp_tz markers. OPTIMIZE uses the read schema for its rewrite:
+        // converting an instant to a local DATETIMEV2 would lose the offset during a DST overlap.
+        return true;
     }
 
     boolean isMapVarbinary() {

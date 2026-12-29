@@ -230,6 +230,22 @@ class DeltaLakeGlueWriteTest {
     }
 
     @Test
+    void restoreRemovesOnlyDeletedDeltaParameters() throws Exception {
+        try (var connector = connect(); var metadata = connector.getMetadata(null)) {
+            metadata.createTable(null, DeltaLakeDdlTest.table("t").build());
+            var handle = metadata.getTableHandle(null, "db", "t").orElseThrow();
+            metadata.setTableProperties(null, handle, Map.of("delta.appendOnly", "false"));
+            ((ObjectNode) tables.get("t").get("Parameters")).put("crawler-key", "keep");
+            var updated = metadata.getTableHandle(null, "db", "t").orElseThrow();
+            connector.getProcedureOps().execute(null, updated, "restore", Map.of("version", "0"), null, List.of());
+            var parameters = requests("UpdateTable").get(1).at("/TableInput/Parameters");
+            Assertions.assertFalse(parameters.has("delta.appendOnly"));
+            Assertions.assertEquals("keep", parameters.get("crawler-key").asText());
+            Assertions.assertEquals("DELTA", parameters.get("table_type").asText());
+        }
+    }
+
+    @Test
     void databaseDdlChecksEveryPageIncludingNonDeltaTables() throws Exception {
         Path marker = Files.writeString(Files.createDirectory(warehouse.resolve("db")).resolve("hive.data"), "hive");
         tables.put("hive", JSON.createObjectNode().put("Name", "hive"));

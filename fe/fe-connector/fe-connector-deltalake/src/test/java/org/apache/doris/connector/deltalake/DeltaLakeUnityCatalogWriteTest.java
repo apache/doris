@@ -374,6 +374,29 @@ class DeltaLakeUnityCatalogWriteTest {
     }
 
     @Test
+    void restoreManagedSchemaRecoversRatifiedCommit() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
+                var metadata = connector.getMetadata(null)) {
+            var session = new TestingConnectorSession("alter");
+            var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
+            metadata.addColumn(session, table, new ConnectorColumn("added",
+                    org.apache.doris.connector.spi.ConnectorType.of("INT"), "", true, null), null);
+            var next = new TestingConnectorSession("restore");
+            var current = metadata.getTableHandle(next, "db", "t").orElseThrow();
+            conflictAfterRatify.set(true);
+            connector.getProcedureOps().execute(next, current, "RESTORE", Map.of("version", "0"), null, List.of());
+            Assertions.assertEquals(2, catalogVersion.get());
+            Assertions.assertFalse(Files.exists(logFile(2)));
+            var read = new TestingConnectorSession("after-restore");
+            var restored = metadata.getTableHandle(read, "db", "t").orElseThrow();
+            Assertions.assertFalse(metadata.getColumnHandles(read, restored).containsKey("added"));
+        }
+    }
+
+    @Test
     void creationIdentityRejectsAReplacementRegistrationAtTheSameDeltaLocation() throws Exception {
         try (var connector = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext());
                 var metadata = connector.getMetadata(null)) {
@@ -664,7 +687,8 @@ class DeltaLakeUnityCatalogWriteTest {
                 var planner = connector.getWritePlanProvider();
                 var table = metadata.getTableHandle(session, "db", "t").orElseThrow();
                 Assertions.assertEquals(Set.of(WriteOperation.INSERT, WriteOperation.OVERWRITE,
-                        WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE),
+                        WriteOperation.DELETE, WriteOperation.UPDATE, WriteOperation.MERGE,
+                        WriteOperation.REWRITE),
                         planner.supportedOperations());
                 var handle = new WriteRequest(table, planner.getWriteColumns(session, table, Optional.empty())
                         .orElseThrow(), planner.getWriteMetadataIdentity(session, table));
@@ -1244,6 +1268,128 @@ class DeltaLakeUnityCatalogWriteTest {
         }
     }
 
+    @Test
+    void vacuumOnManagedTableGatesByPropertyAndProtectsUnbackfilledStagedCommits() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        Path orphan = warehouse.resolve("table/expired-orphan.parquet");
+        Files.writeString(orphan, "orphan-bytes");
+        Files.setLastModifiedTime(orphan,
+                java.nio.file.attribute.FileTime.fromMillis(System.currentTimeMillis() - 30L * 24 * 3_600_000L));
+
+        try (var gated = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            appendManaged(gated, 1, false, false);
+            Assertions.assertFalse(Files.exists(logFile(1)));
+            var session = new TestingConnectorSession("v-gated");
+            try (var meta = gated.getMetadata(session)) {
+                var handle = meta.getTableHandle(session, "db", "t").orElseThrow();
+                var err = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> gated.getProcedureOps().execute(session, handle, "vacuum", Map.of(), null, List.of()));
+                Assertions.assertTrue(err.getMessage().contains(DeltaLakeCatalogProperties.MANAGED_MAINTENANCE));
+            }
+            Assertions.assertTrue(Files.exists(orphan));
+        }
+
+        Map<String, String> enabledProps = new HashMap<>(props);
+        enabledProps.put(DeltaLakeCatalogProperties.MANAGED_MAINTENANCE, "true");
+        try (var enabled = new DeltaLakeConnectorProvider().create(enabledProps, new RecordingConnectorContext())) {
+            var session = new TestingConnectorSession("v-enabled");
+            try (var meta = enabled.getMetadata(session)) {
+                var handle = meta.getTableHandle(session, "db", "t").orElseThrow();
+                var dry = enabled.getProcedureOps().execute(
+                        session, handle, "vacuum", Map.of("dry_run", "true"), null, List.of());
+                Assertions.assertEquals(1, dry.getRows().size());
+                Assertions.assertTrue(dry.getRows().get(0).get(0).endsWith("expired-orphan.parquet"));
+
+                var run = enabled.getProcedureOps().execute(
+                        session, handle, "vacuum", Map.of(), null, List.of());
+                Assertions.assertEquals("1", run.getRows().get(0).get(1));
+            }
+            Assertions.assertFalse(Files.exists(orphan));
+            Assertions.assertTrue(Files.exists(
+                    warehouse.resolve("table/part-00000-a-b-c-d-1.c000.snappy.parquet")));
+        }
+    }
+
+    @Test
+    void optimizeOnManagedTableGatesByPropertyAndCommitsThroughUcCommitter() throws Exception {
+        try (var uc = resolver()) {
+            uc.createTable(DefaultEngine.create(new Configuration()), DeltaLakeDdlTest.table("t").build());
+        }
+        try (var gated = new DeltaLakeConnectorProvider().create(props, new RecordingConnectorContext())) {
+            appendManaged(gated, 1, false, false);
+            appendManaged(gated, 2, false, false);
+            var session = new TestingConnectorSession("11-22");
+            try (var meta = gated.getMetadata(session)) {
+                var handle = meta.getTableHandle(session, "db", "t").orElseThrow();
+                var err = Assertions.assertThrows(DorisConnectorException.class,
+                        () -> gated.getProcedureOps().planRewrite(session, handle, "optimize",
+                                Map.of(), null, List.of()));
+                Assertions.assertTrue(err.getMessage().contains(DeltaLakeCatalogProperties.MANAGED_MAINTENANCE));
+            }
+        }
+
+        Map<String, String> enabledProps = new HashMap<>(props);
+        enabledProps.put(DeltaLakeCatalogProperties.MANAGED_MAINTENANCE, "true");
+        try (var enabled = new DeltaLakeConnectorProvider().create(enabledProps, new RecordingConnectorContext())) {
+            var session = new TestingConnectorSession("33-44") {
+                @Override
+                public long allocateTransactionId() {
+                    return 99L;
+                }
+            };
+            try (var meta = enabled.getMetadata(session)) {
+                var handle = meta.getTableHandle(session, "db", "t").orElseThrow();
+                var groups = enabled.getProcedureOps().planRewrite(
+                        session, handle, "optimize", Map.of(), null, List.of());
+                Assertions.assertEquals(1, groups.size());
+                Assertions.assertEquals(2, groups.get(0).getDataFileCount());
+
+                try (var tx = (DeltaLakeConnectorTransaction) meta.beginTransaction(session)) {
+                    var groupSession = new TestingConnectorSession("55-66") {
+                        @Override
+                        public Optional<ConnectorTransaction> getCurrentTransaction() {
+                            return Optional.of(tx);
+                        }
+                    };
+                    groupSession.getStatementScope().computeIfAbsent(
+                            org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup.REWRITE_GROUP_ID_SCOPE_KEY,
+                            () -> groups.get(0).getGroupId());
+                    var planner = enabled.getWritePlanProvider();
+                    var writeCols = planner.getWriteColumns(groupSession, handle, Optional.empty()).orElseThrow();
+                    var boundCols = new java.util.ArrayList<>(writeCols);
+                    boundCols.addAll(planner.getSyntheticWriteColumns(groupSession, handle));
+                    var writeReq = new WriteRequest(handle, writeCols,
+                            planner.getWriteMetadataIdentity(groupSession, handle), false, Map.of(),
+                            org.apache.doris.connector.spi.handle.WriteOperation.REWRITE, boundCols);
+                    var sink = planner.planWrite(groupSession, writeReq).getDataSink().getDeltalakeTableSink();
+
+                    String outName = "part-00000-55-66-c-d-0.c000.snappy.parquet";
+                    Path outDisk = warehouse.resolve("table/" + outName);
+                    Files.write(outDisk, new byte[] {1, 2, 3, 4});
+                    var commitData = new org.apache.doris.thrift.TDeltaLakeCommitData()
+                            .setFilePath(sink.getOriginalOutputPath() + "/" + outName)
+                            .setFileSize(Files.size(outDisk))
+                            .setModificationTime(Files.getLastModifiedTime(outDisk).toMillis())
+                            .setRowCount(2L)
+                            .setPartitionValues(List.of())
+                            .setPartitionNullMask(List.of());
+                    tx.addCommitData(new org.apache.thrift.TSerializer(
+                            new org.apache.thrift.protocol.TBinaryProtocol.Factory()).serialize(commitData));
+                    tx.registerRewriteSourceFiles(groups.get(0).getDataFilePaths());
+                    tx.commit();
+
+                    var result = enabled.getProcedureOps()
+                            .buildSessionRewriteResult(session, handle, "optimize", null, tx).orElseThrow();
+                    Assertions.assertEquals("1", result.getRows().get(0).get(1));
+                    Assertions.assertEquals("2", result.getRows().get(0).get(2));
+                }
+            }
+            Assertions.assertEquals(3, catalogVersion.get());
+        }
+    }
+
     private java.nio.file.Path logFile(int version) {
         return warehouse.resolve("table/_delta_log").resolve(String.format("%020d.json", version));
     }
@@ -1313,11 +1459,18 @@ class DeltaLakeUnityCatalogWriteTest {
     }
 
     private record WriteRequest(ConnectorTableHandle getTableHandle, List<ConnectorColumn> getColumns,
-            String getBoundWriteMetadataIdentity, boolean isOverwrite, Map<String, String> getStaticPartitionSpec)
+            String getBoundWriteMetadataIdentity, boolean isOverwrite, Map<String, String> getStaticPartitionSpec,
+            org.apache.doris.connector.spi.handle.WriteOperation getWriteOperation,
+            List<ConnectorColumn> getBoundTargetColumns)
             implements ConnectorWriteHandle {
+        WriteRequest(ConnectorTableHandle handle, List<ConnectorColumn> columns, String identity,
+                boolean overwrite, Map<String, String> spec) {
+            this(handle, columns, identity, overwrite, spec,
+                    org.apache.doris.connector.spi.handle.WriteOperation.INSERT, columns);
+        }
+
         WriteRequest(ConnectorTableHandle handle, List<ConnectorColumn> columns, String identity) {
             this(handle, columns, identity, false, Map.of());
         }
-
     }
 }

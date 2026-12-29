@@ -318,6 +318,15 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
 
     @Override
     public void afterAlter(Engine engine, DeltaLakeTableHandle handle) {
+        syncRegistration(engine, handle, Map.of());
+    }
+
+    @Override
+    public void afterRestore(Engine engine, DeltaLakeTableHandle handle, Snapshot previous) {
+        syncRegistration(engine, handle, previous.getTableProperties());
+    }
+
+    private void syncRegistration(Engine engine, DeltaLakeTableHandle handle, Map<String, String> previous) {
         try {
             // Capture the Glue version before loading the snapshot, so a concurrent UpdateTable
             // cannot make an older snapshot overwrite a newer registration.
@@ -327,7 +336,7 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
                 throw new DorisConnectorException("Delta Glue table was replaced after ALTER TABLE");
             }
             Table entry = current.table();
-            var input = DeltaLakeGlueTableMetadata.update(entry, snapshot);
+            var input = DeltaLakeGlueTableMetadata.update(entry, snapshot, previous);
             call("UpdateTable", () -> glue.updateTable(request -> request.catalogId(catalogId)
                     .databaseName(handle.getDatabase()).tableInput(input).versionId(entry.versionId())));
         } catch (RuntimeException failure) {

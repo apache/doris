@@ -20,6 +20,7 @@ package org.apache.doris.connector.deltalake;
 
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
+import org.apache.doris.connector.spi.handle.RewriteCapableTransaction;
 import org.apache.doris.connector.spi.handle.WriteOperation;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
 import org.apache.doris.thrift.TDeltaLakeCommitEntryType;
@@ -67,7 +68,7 @@ import java.util.function.Predicate;
 import java.util.regex.Pattern;
 
 /** One Delta write. Once publication is possible only storage evidence can release file ownership. */
-final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
+final class DeltaLakeConnectorTransaction implements ConnectorTransaction, RewriteCapableTransaction {
     enum State {
         OPEN, COMMITTING, COMMITTED, DEFINITELY_ABORTED, STATE_UNKNOWN
     }
@@ -78,6 +79,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private static final int MAX_ROW_CHANGE_RETRIES = 5;
     private static final String HEX_HALF = "(?:0|[1-9a-f][0-9a-f]{0,15})";
     private static final Pattern QUERY_ID = Pattern.compile(HEX_HALF + "-" + HEX_HALF);
+    private static final String FILE_SUFFIX = "-" + HEX_HALF + "-" + HEX_HALF
+            + "-(?:0|[1-9][0-9]{0,19})\\.c000(?:\\.(?:snappy|zstd|gz|lz4))?\\.parquet";
+    private static final Pattern GROUP_FILE = Pattern.compile("part-00000-(" + QUERY_ID + ")" + FILE_SUFFIX);
     private static final Pattern MAPPED_DIRECTORY = Pattern.compile("[0-9a-f]{2}");
 
     private final long transactionId;
@@ -97,6 +101,13 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     private DeltaLakeDeleteScan deleteScan;
     private DeltaLakeDeleteConflictChecker conflictChecker;
     private DeltaLakeRowChangeReports reports;
+    private DeltaOptimizePlanner.OptimizePlan optimizePlan;
+    private final Map<String, String> optimizeQueryToGroupId = new LinkedHashMap<>();
+    private final Map<String, String> relativePathToGroupId = new LinkedHashMap<>();
+    private final Map<String, String> filePathToRelative = new LinkedHashMap<>();
+    private Set<String> registeredRewriteSources;
+    private DeltaOptimizePlanner.OptimizeMetrics committedOptimizeMetrics;
+    private int rewriteAddedDataFilesCount;
     private boolean invalidReport;
     private DeltaLakeStatementScope.ReadFence readFence = DeltaLakeStatementScope.ReadFence.NONE;
     private String probe;
@@ -109,8 +120,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         if (queryId == null || !QUERY_ID.matcher(queryId).matches()) {
             throw new DorisConnectorException("A Delta write requires a valid Doris query ID");
         }
-        String suffix = "-00000-" + Pattern.quote(queryId) + "-" + HEX_HALF + "-" + HEX_HALF
-                + "-(?:0|[1-9][0-9]{0,19})\\.c000(?:\\.(?:snappy|zstd|gz|lz4))?\\.parquet";
+        String suffix = "-00000-" + Pattern.quote(queryId) + FILE_SUFFIX;
         fileName = Pattern.compile("part" + suffix);
         cdcName = Pattern.compile("cdc" + suffix);
     }
@@ -163,6 +173,84 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 invalidateCaches);
         this.reports = reports;
         deleteScan = scan;
+    }
+
+    synchronized void beginOptimize(DeltaOptimizePlanner.OptimizePlan plan,
+            DeltaLakeUnityCatalog.WriteStorage storage, Runnable invalidateCaches) {
+        beginWrite(plan.pinnedSnapshot(), DeltaLakeWriteSchema.from(plan.pinnedSnapshot()),
+                plan.pinnedSnapshot().getPath(), null, plan.table(), storage,
+                DeltaLakeStatementScope.ReadFence.NONE, invalidateCaches);
+        this.optimizePlan = plan;
+    }
+
+    synchronized boolean isOptimize() {
+        return optimizePlan != null;
+    }
+
+    synchronized Snapshot pinnedSnapshot() {
+        if (base == null) {
+            throw new DorisConnectorException("Delta transaction has no pinned snapshot");
+        }
+        return base;
+    }
+
+    synchronized Map<String, DeltaKernelCompat.OptimizeSourceFile> optimizeSources(Snapshot snapshot) {
+        // Only the group handle bound to this exact plan may use the detached AddFiles.
+        return optimizePlan != null && snapshot == optimizePlan.pinnedSnapshot()
+                ? optimizePlan.sourceFilesByRawPath() : Map.of();
+    }
+
+    synchronized boolean optimizeRowTracking() {
+        return optimizePlan != null && optimizePlan.rowTrackingEnabled();
+    }
+
+    synchronized long optimizeTargetFileSizeBytes() {
+        if (optimizePlan == null) {
+            throw new DorisConnectorException("Delta transaction is not an OPTIMIZE transaction");
+        }
+        return optimizePlan.targetFileSizeBytes();
+    }
+
+    synchronized void registerOptimizeGroupExecution(String groupId, String groupQueryId,
+            DeltaLakeWriteSchema binding, DeltaLakeUnityCatalog.WriteStorage groupStorage) {
+        if (state != State.OPEN || optimizePlan == null) {
+            throw new DorisConnectorException("Delta OPTIMIZE transaction is not open for group registration");
+        }
+        if (groupQueryId == null || !QUERY_ID.matcher(groupQueryId).matches()) {
+            throw new DorisConnectorException("Delta OPTIMIZE group requires a valid Doris query ID");
+        }
+        if (groupId != null && !optimizePlan.groupsById().containsKey(groupId)) {
+            throw new DorisConnectorException("Unknown Delta OPTIMIZE group ID: " + groupId);
+        }
+        optimizeQueryToGroupId.put(groupQueryId, groupId);
+        this.schema = binding;
+        this.storage = groupStorage;
+    }
+
+    @Override
+    public synchronized void registerRewriteSourceFiles(Set<String> dataFilePaths) {
+        if (state != State.OPEN || optimizePlan == null) {
+            throw new DorisConnectorException(
+                    "registerRewriteSourceFiles called outside an open Delta OPTIMIZE transaction");
+        }
+        if (dataFilePaths == null || dataFilePaths.isEmpty()) {
+            registeredRewriteSources = Set.of();
+            return;
+        }
+        if (!optimizePlan.sourceFilesByRawPath().keySet().equals(dataFilePaths)) {
+            throw new DorisConnectorException(
+                    "Delta OPTIMIZE registered source files do not match planned source files");
+        }
+        registeredRewriteSources = Set.copyOf(dataFilePaths);
+    }
+
+    @Override
+    public synchronized int getRewriteAddedDataFilesCount() {
+        return rewriteAddedDataFilesCount;
+    }
+
+    synchronized Optional<DeltaOptimizePlanner.OptimizeMetrics> optimizeMetrics() {
+        return Optional.ofNullable(committedOptimizeMetrics);
     }
 
     @Override
@@ -220,6 +308,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             rows = Math.addExact(rows, file.getRowCount());
         }
         outputs.put(relative, file);
+        filePathToRelative.put(file.getFilePath(), relative);
         if (reports == null && probe == null) {
             probe = DeltaKernelCompat.appendPath(relative);
         }
@@ -238,11 +327,31 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         String[] parts = (cdc ? relative.substring("_change_data/".length()) : relative).split("/", -1);
         List<String> partitions = DeltaLakePartitionValues.fields(base).stream()
                 .map(field -> field.getName()).toList();
+        String leafName = parts[parts.length - 1];
+        boolean nameMatches;
+        String matchedOptimizeGroup = null;
+        if (optimizePlan != null) {
+            if (cdc) {
+                throw new DorisConnectorException("Delta OPTIMIZE must not emit CDC files: " + path);
+            }
+            var match = GROUP_FILE.matcher(leafName);
+            if (match.matches() && optimizeQueryToGroupId.containsKey(match.group(1))) {
+                matchedOptimizeGroup = optimizeQueryToGroupId.get(match.group(1));
+                nameMatches = true;
+            } else {
+                nameMatches = fileName.matcher(leafName).matches();
+            }
+        } else {
+            nameMatches = (cdc ? cdcName : fileName).matcher(leafName).matches();
+        }
         if (!file.isSetPartitionValues() || !file.isSetPartitionNullMask()
                 || file.getPartitionValuesSize() != partitions.size()
                 || file.getPartitionNullMaskSize() != partitions.size()
-                || !(cdc ? cdcName : fileName).matcher(parts[parts.length - 1]).matches()) {
+                || !nameMatches) {
             throw new DorisConnectorException("Invalid " + operationName() + " file name or partition arity: " + path);
+        }
+        if (matchedOptimizeGroup != null) {
+            relativePathToGroupId.put(relative, matchedOptimizeGroup);
         }
         if (DeltaKernelCompat.hasColumnMapping(base)) {
             if (parts.length != 2 || !MAPPED_DIRECTORY.matcher(parts[0]).matches()) {
@@ -320,7 +429,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             if (reports != null) {
                 reports.validateComplete();
             }
-            if (!files.isEmpty() || staticOverwrite || rowChanges != null && !rowChanges.isEmpty()
+            if (optimizePlan != null) {
+                validateOptimizeComplete();
+            }
+            if (!files.isEmpty() || staticOverwrite || optimizePlan != null
+                    || rowChanges != null && !rowChanges.isEmpty()
                     || reports != null && !reports.changes().isEmpty()) {
                 runtime.execute(() -> {
                     publish();
@@ -381,7 +494,12 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             checkRegistration();
             engine = storage.engine();
             DeltaKernelCompat.FileRemovals removals = rowChanges;
-            if (overwrite != null) {
+            DeltaKernelCompat.OptimizeFiles optimizeRemovals = null;
+            if (optimizePlan != null) {
+                optimizeRemovals = new DeltaKernelCompat.OptimizeFiles(
+                        engine, attempt, optimizePlan, files, relativePathToGroupId);
+                removals = optimizeRemovals;
+            } else if (overwrite != null) {
                 var replaced = new DeltaKernelCompat.OverwriteFiles(attempt,
                         overwrite.mode() == DeltaLakeOverwrite.Mode.WHOLE_TABLE, target);
                 replaced.collect(engine, attempt, newFiles);
@@ -405,12 +523,12 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 if (removals != null && files.isEmpty() && removals.isEmpty()) {
                     return;
                 }
-                result = write.commit(engine, schema, files.values(), removals,
+                result = write.commit(engine, schema, files.values(), filePathToRelative, removals,
                         readFence.isSelfRead(base.getVersion()));
             } catch (Throwable problem) {
                 // Receipt evidence wins even when a Kernel reporter replaces the stop signal with another failure.
                 if (attempts.confirmedWinner >= 0) {
-                    recoveredCommit(attempts.confirmedWinner);
+                    recoveredCommit(attempts.confirmedWinner, optimizeRemovals);
                     return;
                 }
                 if (attempts.unknown != null) {
@@ -437,14 +555,68 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                         && DeltaKernelCompat.versionConflict(limit) && readFence.isSelfRead(base.getVersion())) {
                     throw selfReadConflict(failure);
                 }
-                resolveFailure(engine, attempts, failure);
+                recoveredCommit(resolveFailure(engine, attempts, failure), optimizeRemovals);
                 return;
             }
-            finish(State.COMMITTED);
+            markCommitted(optimizeRemovals);
+            boolean forceFullCrc = rowChanges != null
+                    || (optimizeRemovals != null && optimizeRemovals.numDeletionVectorsRemoved() > 0L);
             if (publish(result.getVersion())) {
-                DeltaKernelCompat.runCommitHooks(storage.engine(), base.getPath(), result, rowChanges != null);
+                DeltaKernelCompat.runCommitHooks(storage.engine(), base.getPath(), result, forceFullCrc);
             }
             return;
+        }
+    }
+
+    private synchronized void markCommitted(DeltaKernelCompat.OptimizeFiles optimizeRemovals) {
+        if (optimizeRemovals != null) {
+            rewriteAddedDataFilesCount = files.size();
+            committedOptimizeMetrics = optimizeRemovals.toMetrics(files.size());
+        }
+        state = State.COMMITTED;
+    }
+
+    private void validateOptimizeComplete() {
+        if (registeredRewriteSources == null
+                || !optimizePlan.sourceFilesByRawPath().keySet().equals(registeredRewriteSources)) {
+            throw new DorisConnectorException(
+                    "Delta OPTIMIZE did not register all planned source files before commit");
+        }
+        Map<String, Long> writtenRowsByGroup = new LinkedHashMap<>();
+        long totalWrittenRows = 0L;
+        for (var entry : files.entrySet()) {
+            long count = entry.getValue().getRowCount();
+            totalWrittenRows = Math.addExact(totalWrittenRows, count);
+            String groupId = relativePathToGroupId.get(entry.getKey());
+            if (groupId == null && optimizePlan.groups().size() == 1) {
+                groupId = optimizePlan.groups().get(0).groupId();
+            }
+            if (groupId != null) {
+                writtenRowsByGroup.merge(groupId, count, Math::addExact);
+                schema.validateOptimizePartition(entry.getValue(),
+                        optimizePlan.groupsById().get(groupId).physicalPartitionValues());
+            }
+        }
+        boolean allGroupsKnown = true;
+        long totalExpectedSurviving = 0L;
+        for (DeltaOptimizePlanner.PlannedGroup group : optimizePlan.groups()) {
+            if (group.expectedSurvivingRows() < 0L) {
+                allGroupsKnown = false;
+                continue;
+            }
+            totalExpectedSurviving = Math.addExact(totalExpectedSurviving, group.expectedSurvivingRows());
+            if (relativePathToGroupId.size() == files.size()) {
+                long groupWritten = writtenRowsByGroup.getOrDefault(group.groupId(), 0L);
+                if (groupWritten != group.expectedSurvivingRows()) {
+                    throw new DorisConnectorException("Delta OPTIMIZE row count conservation mismatch in "
+                            + group.groupId() + ": expected " + group.expectedSurvivingRows()
+                            + " surviving rows, wrote " + groupWritten);
+                }
+            }
+        }
+        if (allGroupsKnown && totalWrittenRows != totalExpectedSurviving) {
+            throw new DorisConnectorException("Delta OPTIMIZE row count conservation mismatch: expected "
+                    + totalExpectedSurviving + " surviving rows, wrote " + totalWrittenRows);
         }
     }
 
@@ -477,7 +649,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                     commitRange(attempt.getVersion() + 1, latest.getVersion()));
             return latest;
         }
-        int maxRetries = overwrite == null ? MAX_APPEND_RETRIES : MAX_OVERWRITE_RETRIES;
+        int maxRetries = (overwrite == null && optimizePlan == null) ? MAX_APPEND_RETRIES : MAX_OVERWRITE_RETRIES;
         if (retries == maxRetries) {
             throw new DorisConnectorException(operationName() + " exhausted " + retries + " retries");
         }
@@ -491,6 +663,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         if (removals instanceof DeltaKernelCompat.OverwriteFiles replaced) {
             replaced.checkInterveningCommits(storage.engine(),
                     commitRange(attempt.getVersion() + 1, latest.getVersion()));
+        } else if (removals instanceof DeltaKernelCompat.OptimizeFiles optimized) {
+            optimized.checkInterveningCommits(storage.engine(),
+                    commitRange(attempt.getVersion() + 1, latest.getVersion()));
         }
         return latest;
     }
@@ -500,7 +675,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
                 + " self-read conflicts with a concurrent table version; retry the statement", cause);
     }
 
-    private void resolveFailure(Engine engine, Attempts attempts, Exception failure) {
+    private long resolveFailure(Engine engine, Attempts attempts, Exception failure) {
         boolean reportedUnknown = hasCause(failure, CommitStateUnknownException.class);
         if (attempts.uncertainVersions.isEmpty() && !reportedUnknown
                 && (attempts.attemptedVersions.isEmpty() || failure instanceof ConcurrentWriteException
@@ -536,8 +711,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
             }
         }
         if (winner >= 0) {
-            recoveredCommit(winner);
-            return;
+            return winner;
         }
         if (complete) {
             // A positive probe already proves our write. Negative evidence must also belong
@@ -554,8 +728,8 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         throw unknownOutcome(failure);
     }
 
-    private void recoveredCommit(long winner) {
-        finish(State.COMMITTED);
+    private void recoveredCommit(long winner, DeltaKernelCompat.OptimizeFiles optimizeRemovals) {
+        markCommitted(optimizeRemovals);
         try {
             if (publish(winner)) {
                 DeltaKernelCompat.recoveredCommitHooks(storage.engine(), base, winner);
@@ -574,6 +748,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
     }
 
     private String operationName() {
+        if (optimizePlan != null) {
+            return "Delta OPTIMIZE";
+        }
         if (reports != null) {
             return "Delta " + reports.operation();
         }
@@ -851,6 +1028,11 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction {
         deleteScan = null;
         conflictChecker = null;
         reports = null;
+        optimizePlan = null;
+        optimizeQueryToGroupId.clear();
+        relativePathToGroupId.clear();
+        filePathToRelative.clear();
+        registeredRewriteSources = null;
         readFence = DeltaLakeStatementScope.ReadFence.NONE;
         invalidate = null;
     }

@@ -76,6 +76,12 @@ Status static_value(const std::string& text, const DataTypePtr& type, const TFie
     return type->get_serde()->from_string_strict_mode(input, output, options);
 }
 
+// Ordinary INSERT leaves write_mode unset. OPTIMIZE sets APPEND explicitly, even for
+// unclustered tables without row tracking.
+bool is_optimize_sink(const TDeltaLakeTableSink& sink) {
+    return sink.__isset.write_mode && sink.write_mode == TDeltaLakeWriteMode::APPEND;
+}
+
 Status normalize_partition_column(ColumnWithTypeAndName& column, const TField& field,
                                   const std::string* literal, bool static_null,
                                   const cctz::time_zone& zone) {
@@ -302,20 +308,38 @@ void VDeltaLakeTableWriter::append_hidden(schema::external::TSchema& schema,
     schema.root_field.fields.emplace_back().__set_field_ptr(field);
 }
 
-Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
+Status VDeltaLakeTableWriter::_init_rewrite_options(size_t field_count, size_t* expected_extra) {
     // A DELETE also has two output expressions. Matching the arity of a two-column
     // destination does not make the operation and row ID a valid append payload.
     if (!_images && _sink.__isset.write_mode && _sink.write_mode != TDeltaLakeWriteMode::APPEND) {
         return Status::InvalidArgument("Delta Lake append writer cannot handle write mode {}",
                                        static_cast<int>(_sink.write_mode));
     }
-    const auto& fields = _input_schema.root_field.fields;
+    if (!_images && (_sink.__isset.materialized_row_id_column_name !=
+                     _sink.__isset.materialized_row_commit_version_column_name)) {
+        return Status::InvalidArgument(
+                "Delta Lake rewrite row tracking requires both materialized tracking column names");
+    }
+    _rewrite_row_tracking = !_images && _sink.__isset.materialized_row_id_column_name &&
+                            _sink.__isset.materialized_row_commit_version_column_name;
+    if (_rewrite_row_tracking && (_sink.materialized_row_id_column_name.empty() ||
+                                  _sink.materialized_row_commit_version_column_name.empty())) {
+        return Status::InvalidArgument("Empty Delta materialized row tracking column name");
+    }
+    *expected_extra = _images ? 2 : (_rewrite_row_tracking ? 2 : 0);
     if (_sink.output_path.empty() || _sink.original_output_path.empty() ||
-        !_sink.__isset.file_type || fields.empty() ||
-        fields.size() + (_images ? 2 : 0) != _exprs.size()) {
+        !_sink.__isset.file_type || field_count == 0 ||
+        field_count + *expected_extra != _exprs.size()) {
         return Status::InvalidArgument(
                 "Invalid Delta Lake sink output path, file type or write schema");
     }
+    return Status::OK();
+}
+
+Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
+    const auto& fields = _input_schema.root_field.fields;
+    size_t expected_extra = 0;
+    RETURN_IF_ERROR(_init_rewrite_options(fields.size(), &expected_extra));
     const auto& indices = _sink.partition_column_indices;
     if (indices.size() != _sink.partition_column_logical_names.size() ||
         indices.size() != _sink.partition_column_physical_names.size()) {
@@ -369,6 +393,14 @@ Status VDeltaLakeTableWriter::_open(RuntimeProfile* profile) {
             append_hidden(_file_schema, _sink.materialized_row_id_column_name,
                           TPrimitiveType::BIGINT);
         }
+    } else if (_rewrite_row_tracking) {
+        // Distributed OPTIMIZE (dataChange=false) preserves both the stable row ID and
+        // the original row commit version of every surviving row in hidden physical columns.
+        append_hidden(_file_schema, _sink.materialized_row_id_column_name, TPrimitiveType::BIGINT);
+        _file_exprs.push_back(_exprs[fields.size()]);
+        append_hidden(_file_schema, _sink.materialized_row_commit_version_column_name,
+                      TPrimitiveType::BIGINT);
+        _file_exprs.push_back(_exprs[fields.size() + 1]);
     }
     _target_size = _sink.__isset.target_file_size_bytes ? _sink.target_file_size_bytes : 128L << 20;
     if (_target_size <= 0) {
@@ -388,8 +420,9 @@ Status VDeltaLakeTableWriter::_write(Block block) {
     const auto& fields = _input_schema.root_field.fields;
     const auto& indices = _sink.partition_column_indices;
     // A prepared after-image has user columns followed by the optional stable ID and
-    // a one-byte update flag. Both follow the same partition permutation as the data.
-    const size_t extra = _images ? 1 + _sink.__isset.materialized_row_id_column_name : 0;
+    // a one-byte update flag; distributed OPTIMIZE appends both tracking columns.
+    const size_t extra = _images ? 1 + _sink.__isset.materialized_row_id_column_name
+                                 : (_rewrite_row_tracking ? 2 : 0);
     if (block.columns() != fields.size() + extra) {
         return Status::InvalidArgument("Delta input has {} columns, expected {}", block.columns(),
                                        fields.size() + extra);
@@ -400,14 +433,18 @@ Status VDeltaLakeTableWriter::_write(Block block) {
         auto it = _sink.static_partition_values.find(name);
         all_static &= it != _sink.static_partition_values.end() ||
                       _sink.static_partition_null_keys.contains(name);
-        RETURN_IF_ERROR(normalize_partition_column(
-                block.get_by_position(indices[i]), *fields[indices[i]].field_ptr,
-                it == _sink.static_partition_values.end() ? nullptr : &it->second,
-                _sink.static_partition_null_keys.contains(name), _state->timezone_obj()));
+        // OPTIMIZE inherits existing partitions. Turning an explicit empty STRING/BINARY
+        // into NULL would disagree with the log when the column is materialized in Parquet.
+        if (_images || !is_optimize_sink(_sink)) {
+            RETURN_IF_ERROR(normalize_partition_column(
+                    block.get_by_position(indices[i]), *fields[indices[i]].field_ptr,
+                    it == _sink.static_partition_values.end() ? nullptr : &it->second,
+                    _sink.static_partition_null_keys.contains(name), _state->timezone_obj()));
+        }
     }
     {
         SCOPED_TIMER(_validate_time);
-        if (_images) {
+        if (extra > 0) {
             Block values = block;
             values.erase_tail(fields.size());
             RETURN_IF_ERROR(deltalake::validate_write_block(_input_schema, values));
