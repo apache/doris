@@ -112,6 +112,79 @@ private:
     std::string _expr_name = "int_max_at_least_expr";
 };
 
+// Models an OR compound predicate: `<tso_col> > <tso_threshold> OR <key_col> = <key_target>`
+// (e.g. `WHERE __DORIS_STREAM_SEQUENCE_COL__ > 0 OR k = -999`).
+class BigintGtOrIntEqExpr final : public VExpr {
+public:
+    BigintGtOrIntEqExpr(int tso_column_id, int64_t tso_threshold, int key_column_id,
+                        int32_t key_target)
+            : _tso_column_id(tso_column_id),
+              _tso_threshold(tso_threshold),
+              _key_column_id(key_column_id),
+              _key_target(key_target) {
+        _data_type = std::make_shared<DataTypeUInt8>();
+    }
+
+    const std::string& expr_name() const override { return _expr_name; }
+
+    Status execute_column_impl(VExprContext*, const Block* block, const Selector*, size_t,
+                               ColumnPtr& result_column) const override {
+        auto res = ColumnUInt8::create(block->rows(), 1);
+        result_column = std::move(res);
+        return Status::OK();
+    }
+
+    bool can_evaluate_zonemap_filter() const override { return true; }
+
+    bool is_constant() const override { return false; }
+
+    void collect_slot_column_ids(std::set<int>& column_ids) const override {
+        column_ids.insert(_tso_column_id);
+        column_ids.insert(_key_column_id);
+    }
+
+    ZoneMapFilterResult evaluate_zonemap_filter(const ZoneMapEvalContext& ctx) const override {
+        auto eval_tso_gt = [&]() -> ZoneMapFilterResult {
+            auto zm = ctx.zone_map(_tso_column_id);
+            if (zm == nullptr) {
+                return unsupported_zonemap_filter(ctx);
+            }
+            if (!zm->has_not_null) {
+                return ZoneMapFilterResult::kNoMatch;
+            }
+            return zm->max_value.get<TYPE_BIGINT>() > _tso_threshold
+                           ? ZoneMapFilterResult::kMayMatch
+                           : ZoneMapFilterResult::kNoMatch;
+        };
+        auto eval_key_eq = [&]() -> ZoneMapFilterResult {
+            auto zm = ctx.zone_map(_key_column_id);
+            if (zm == nullptr) {
+                return unsupported_zonemap_filter(ctx);
+            }
+            if (!zm->has_not_null) {
+                return ZoneMapFilterResult::kNoMatch;
+            }
+            return (zm->min_value.get<TYPE_INT>() <= _key_target &&
+                    zm->max_value.get<TYPE_INT>() >= _key_target)
+                           ? ZoneMapFilterResult::kMayMatch
+                           : ZoneMapFilterResult::kNoMatch;
+        };
+        const auto lhs = eval_tso_gt();
+        const auto rhs = eval_key_eq();
+        if (lhs == ZoneMapFilterResult::kNoMatch && rhs == ZoneMapFilterResult::kNoMatch) {
+            return ZoneMapFilterResult::kNoMatch;
+        }
+        return ZoneMapFilterResult::kMayMatch;
+    }
+
+private:
+    int _tso_column_id;
+    int64_t _tso_threshold;
+    int _key_column_id;
+    int32_t _key_target;
+    std::string _expr_name = "bigint_gt_or_int_eq_expr";
+};
+
 TabletSchemaSPtr make_tablet_schema() {
     auto tablet_schema = std::make_shared<TabletSchema>();
     tablet_schema->append_column(*create_int_key(0, false));
@@ -993,6 +1066,103 @@ TEST_F(SegmentIteratorExprZonemapTest, NewIteratorPrunesCommitTsoByReadOptionVal
     EXPECT_TRUE(iter->empty());
     EXPECT_EQ(1, _stats.total_segment_number);
     EXPECT_EQ(1, _stats.filtered_segment_number);
+}
+
+TEST_F(SegmentIteratorExprZonemapTest, ExprZonemapOrPredicateOnTsoColumnsUsesReadOptionValue) {
+    // Single-version segments store NULL in CHANGELOG_TSO_COL and 0 in COMMIT_TSO_COL on disk.
+    // Compound OR expr-zonemap filtering (`<tso_col> > 0 OR k = -999`) must evaluate against the
+    // request-scoped commit_tso rather than the on-disk placeholders, both at segment level and
+    // page level.
+    constexpr int64_t kCommitTso = 471447358354489345L;
+    _tablet_schema = make_runtime_column_tablet_schema();
+
+    std::shared_ptr<Segment> segment;
+    ASSERT_NO_FATAL_FAILURE(build_runtime_column_segment(&segment));
+    auto read_schema = make_read_schema(_tablet_schema);
+
+    for (const int tso_cid : {kChangelogTimestampCid, kCommitTsoCid}) {
+        SCOPED_TRACE(tso_cid);
+
+        // Segment-level expr zonemap: `tso_col > 0 OR k = -999` must keep the segment.
+        {
+            OlapReaderStatistics stats;
+            auto expr_ctx = std::make_shared<VExprContext>(
+                    std::make_shared<BigintGtOrIntEqExpr>(tso_cid, 0, /*key_col=*/0, -999));
+            ASSERT_NO_FATAL_FAILURE(prepare_expr_context(expr_ctx));
+
+            StorageReadOptions read_options(stats);
+            read_options.runtime_state = &_runtime_state;
+            read_options.version = Version(2, 2);
+            read_options.commit_tso = TsoRange(kCommitTso, kCommitTso);
+            read_options.read_changelog = true;
+            read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+            read_options.common_expr_ctxs_push_down = {expr_ctx};
+
+            std::unique_ptr<RowwiseIterator> iter;
+            auto st = segment->new_iterator(read_schema, read_options, &iter);
+            ASSERT_TRUE(st.ok()) << st;
+            ASSERT_NE(nullptr, iter);
+            EXPECT_FALSE(iter->empty());
+            EXPECT_EQ(1, stats.total_segment_number);
+            EXPECT_EQ(0, stats.filtered_segment_number);
+            EXPECT_EQ(0, stats.expr_zonemap_filtered_segments);
+
+            Block block = read_schema->create_read_block();
+            st = iter->next_batch(&block);
+            ASSERT_TRUE(st.ok()) << st;
+            ASSERT_EQ(kRuntimeColumnRows, block.rows());
+            auto tso_col = block.get_by_position(tso_cid).column->assert_mutable();
+            ASSERT_NO_FATAL_FAILURE(expect_bigint_values(tso_col, kCommitTso));
+        }
+
+        // Segment-level expr zonemap: `tso_col > kCommitTso OR k = -999` can safely prune.
+        {
+            OlapReaderStatistics stats;
+            auto expr_ctx = std::make_shared<VExprContext>(std::make_shared<BigintGtOrIntEqExpr>(
+                    tso_cid, kCommitTso, /*key_col=*/0, -999));
+            ASSERT_NO_FATAL_FAILURE(prepare_expr_context(expr_ctx));
+
+            StorageReadOptions read_options(stats);
+            read_options.runtime_state = &_runtime_state;
+            read_options.version = Version(2, 2);
+            read_options.commit_tso = TsoRange(kCommitTso, kCommitTso);
+            read_options.read_changelog = true;
+            read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+            read_options.common_expr_ctxs_push_down = {expr_ctx};
+
+            std::unique_ptr<RowwiseIterator> iter;
+            auto st = segment->new_iterator(read_schema, read_options, &iter);
+            ASSERT_TRUE(st.ok()) << st;
+            ASSERT_NE(nullptr, iter);
+            EXPECT_TRUE(iter->empty());
+            EXPECT_EQ(1, stats.filtered_segment_number);
+            EXPECT_EQ(1, stats.expr_zonemap_filtered_segments);
+        }
+
+        // Page-level expr zonemap: `tso_col > 0 OR k = -999` must not prune any page.
+        {
+            OlapReaderStatistics stats;
+            StorageReadOptions read_options(stats);
+            read_options.runtime_state = &_runtime_state;
+            read_options.version = Version(2, 2);
+            read_options.commit_tso = TsoRange(kCommitTso, kCommitTso);
+            read_options.read_changelog = true;
+            read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+
+            SegmentIterator iter(segment, read_schema, read_options);
+            iter._file_reader = segment->_file_reader;
+            auto expr_ctx = std::make_shared<VExprContext>(
+                    std::make_shared<BigintGtOrIntEqExpr>(tso_cid, 0, /*key_col=*/0, -999));
+            ASSERT_NO_FATAL_FAILURE(prepare_expr_context(expr_ctx));
+            VExprContextSPtrs conjuncts {expr_ctx};
+            auto row_ranges = RowRanges::create_single(kRuntimeColumnRows);
+
+            auto st = iter._apply_expr_zonemap_to_row_ranges(conjuncts, tso_cid, &row_ranges);
+            ASSERT_TRUE(st.ok()) << st;
+            EXPECT_EQ(0, stats.expr_zonemap_filtered_pages);
+            EXPECT_EQ(kRuntimeColumnRows, row_ranges.count());
+        }
+    }
 }
 
 TEST_F(SegmentIteratorExprZonemapTest, ConditionCacheOnlyPublishesVersionIndependentResults) {

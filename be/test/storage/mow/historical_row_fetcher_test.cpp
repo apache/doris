@@ -26,6 +26,9 @@
 #include "cpp/sync_point.h"
 #include "storage/mow/mow_transform_test_base.h"
 #include "storage/partial_update_info.h"
+#include "storage/segment/column_reader.h"
+#include "storage/segment/segment.h"
+#include "storage/segment/segment_loader.h"
 
 namespace doris {
 
@@ -141,6 +144,87 @@ TEST_F(HistoricalRowFetcherTest, RowidReadsUseTemporaryTsoUntilPublish) {
     constexpr int64_t commit_tso = 123456;
     rowset->make_visible(Version(6, 6), commit_tso);
     ASSERT_NO_FATAL_FAILURE(check_read(commit_tso));
+}
+
+// Fetching __DORIS_COMMIT_TSO_COL__ by rowid (MoW UPDATE/DELETE/partial update path) must return
+// the rowset's commit_tso and must not poison ColumnReaderCache with the on-disk 0 placeholder for
+// subsequent full-segment reads (e.g. time-travel snapshot or Cloud vertical compaction) or reads
+// with a different request commit_tso.
+TEST_F(HistoricalRowFetcherTest, FetchValueByRowidsDoesNotPoisonCommitTsoCache) {
+    auto schema = create_mow_schema(/*has_seq=*/false);
+    TabletColumn tso_column;
+    tso_column.set_unique_id(3);
+    tso_column.set_name(COMMIT_TSO_COL);
+    tso_column.set_type(FieldType::OLAP_FIELD_TYPE_BIGINT);
+    tso_column.set_is_nullable(false);
+    tso_column.set_length(8);
+    tso_column.set_index_length(8);
+    tso_column.set_default_value("0");
+    schema->append_column(std::move(tso_column));
+
+    TabletSharedPtr tablet;
+    auto rowset = write_rowset(schema, 5006, 2, {{1, 11}, {2, 22}, {3, 33}}, &tablet);
+    ASSERT_NE(rowset, nullptr);
+    constexpr int64_t kCommitTso1 = 471386318432632833L;
+    constexpr int64_t kCommitTso2 = kCommitTso1 + 100;
+    rowset->make_visible(Version(2, 2), kCommitTso1);
+
+    // 1. Single-column rowid fetch via BaseTablet::_get_segment_column_iterator (use_cache=true).
+    MutableColumnPtr single_col = ColumnInt64::create();
+    auto st = BaseTablet::fetch_value_by_rowids(rowset, 0, {0}, schema->column(3), single_col);
+    ASSERT_TRUE(st.ok()) << st;
+    const auto& single_vals = assert_cast<const ColumnInt64&>(*single_col);
+    ASSERT_EQ(single_vals.size(), 1);
+    EXPECT_EQ(single_vals.get_element(0), kCommitTso1);
+
+    // 2. Multi-column rowid fetch via BaseTablet::fetch_values_by_rowids.
+    MutableColumns multi_cols;
+    multi_cols.emplace_back(ColumnNullable::create(ColumnInt32::create(), ColumnUInt8::create()));
+    multi_cols.emplace_back(ColumnInt64::create());
+    st = BaseTablet::fetch_values_by_rowids(rowset, *schema, 0, {0}, {1, 3}, multi_cols);
+    ASSERT_TRUE(st.ok()) << st;
+    const auto& multi_tso_vals = assert_cast<const ColumnInt64&>(*multi_cols[1]);
+    ASSERT_EQ(multi_tso_vals.size(), 1);
+    EXPECT_EQ(multi_tso_vals.get_element(0), kCommitTso1);
+
+    // 3. Reuse the same cached Segment from SegmentCache and scan all 3 rows (including untouched
+    // surviving rows 1 and 2) with kCommitTso1 and then kCommitTso2.
+    SegmentCacheHandle cache_handle;
+    auto beta_rowset = std::static_pointer_cast<BetaRowset>(rowset);
+    st = SegmentLoader::instance()->load_segments(beta_rowset, &cache_handle, /*use_cache=*/true);
+    ASSERT_TRUE(st.ok()) << st;
+    ASSERT_EQ(cache_handle.get_segments().size(), 1);
+    const auto& cached_segment = cache_handle.get_segments()[0];
+
+    auto scan_all_commit_tso = [&](int64_t request_tso) {
+        OlapReaderStatistics stats;
+        StorageReadOptions opts(stats);
+        opts.version = Version(2, 2);
+        opts.commit_tso = TsoRange(request_tso, request_tso);
+        opts.io_ctx.reader_type = ReaderType::READER_QUERY;
+
+        segment_v2::ColumnIteratorUPtr iter;
+        ASSERT_TRUE(cached_segment->new_column_iterator(schema->column(3), &iter, &opts).ok());
+        segment_v2::ColumnIteratorOptions iter_opts;
+        iter_opts.stats = &stats;
+        iter_opts.file_reader = cached_segment->file_reader().get();
+        iter_opts.io_ctx = opts.io_ctx;
+        ASSERT_TRUE(iter->init(iter_opts).ok());
+        ASSERT_TRUE(iter->seek_to_ordinal(0).ok());
+
+        MutableColumnPtr dst = ColumnInt64::create();
+        size_t n = 3;
+        bool has_null = false;
+        ASSERT_TRUE(iter->next_batch(&n, dst, &has_null).ok());
+        ASSERT_EQ(n, 3);
+        const auto& vals = assert_cast<const ColumnInt64&>(*dst);
+        for (size_t i = 0; i < 3; ++i) {
+            EXPECT_EQ(vals.get_element(i), request_tso) << "row " << i;
+        }
+    };
+
+    ASSERT_NO_FATAL_FAILURE(scan_all_commit_tso(kCommitTso1));
+    ASSERT_NO_FATAL_FAILURE(scan_all_commit_tso(kCommitTso2));
 }
 
 // A full row-store schema can still read a narrow projection directly from physical columns.
