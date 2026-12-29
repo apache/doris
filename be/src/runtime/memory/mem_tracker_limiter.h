@@ -26,6 +26,7 @@
 #include <cmath> // IWYU pragma: keep
 #include <list>
 #include <memory>
+#include <mutex>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -128,6 +129,16 @@ public:
         _enable_check_limit = enable_check_limit;
     }
     Status check_limit(int64_t bytes = 0);
+
+    // A scan may keep idle entries charged to the query. Give them a chance
+    // to release memory before rejecting an unrelated allocation or reservation.
+    struct Reclaimable {
+        virtual ~Reclaimable() = default;
+        virtual void release_idle() = 0;
+    };
+    void register_cache(const std::shared_ptr<Reclaimable>& cache);
+    void release_idle_caches() { _try_reclaim(0, ReclaimMode::RELEASE_ALL); }
+
     // Log the memory usage when memory limit is exceeded.
     std::string tracker_limit_exceeded_str();
 
@@ -153,6 +164,11 @@ public:
     void release(int64_t bytes) { _mem_counter.sub(bytes); }
 
     bool try_consume(int64_t bytes) {
+        // Direct sink budgets share the scan limiter but bypass allocator and reservation checks.
+        return try_consume_without_reclaim(bytes) || _try_reclaim(bytes, ReclaimMode::CHARGE);
+    }
+
+    bool try_consume_without_reclaim(int64_t bytes) {
         if (UNLIKELY(bytes == 0)) {
             return true;
         }
@@ -231,6 +247,9 @@ public:
     bool is_group_commit_load {false};
 
 private:
+    enum class ReclaimMode { CHECK, CHARGE, RELEASE_ALL };
+    bool _try_reclaim(int64_t bytes, ReclaimMode mode);
+
     // When the accumulated untracked memory value exceeds the upper limit,
     // the current value is returned and set to 0.
     // Thread safety.
@@ -265,6 +284,10 @@ private:
     bool _enable_print_log_usage = false;
 
     std::shared_ptr<MemTrackerLimiter> _write_tracker;
+
+    std::mutex _caches_mutex;
+    using CacheList = std::vector<std::weak_ptr<Reclaimable>>;
+    std::shared_ptr<const CacheList> _caches;
 
     struct AddressSanitizer {
         size_t size;
@@ -304,7 +327,7 @@ inline Status MemTrackerLimiter::check_limit(int64_t bytes) {
     // and its reserve is set to true. So that it will not reach this logic.
     // Only query and load job has exec_mem_limit and the _limit > 0, other memtracker limiter's _limit is -1 so
     // it will not take effect.
-    if (consumption() + bytes > _limit) {
+    if (consumption() + bytes > _limit && !_try_reclaim(bytes, ReclaimMode::CHECK)) {
         return Status::MemoryLimitExceeded(fmt::format("failed alloc size {}, {}",
                                                        PrettyPrinter::print_bytes(bytes),
                                                        tracker_limit_exceeded_str()));

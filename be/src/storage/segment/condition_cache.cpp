@@ -45,7 +45,8 @@ std::shared_ptr<FineFilter> FineFilter::reserve(int64_t base, size_t count,
     f->rows_per_bit = rows_per_bit;
     f->first_byte = base * static_cast<int64_t>(width);
     f->bytes = count * width;
-    if (!tracker->try_consume(f->bytes)) {
+    // A pruning hint is optional. Do not evict reusable query data to build it.
+    if (!tracker->try_consume_without_reclaim(f->bytes)) {
         return {};
     }
     f->tracker = tracker;
