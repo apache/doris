@@ -205,7 +205,8 @@ class ChangelogMonitorTest {
         Mockito.when(mv.isIvm()).thenReturn(true);
         Mockito.when(mv.getId()).thenReturn(7L);
         Mockito.when(mv.getName()).thenReturn("mv1");
-        Mockito.when(mv.getIvmRefreshMetricValues()).thenReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0));
+        Mockito.when(mv.getIvmRefreshMetricValues())
+                .thenReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0, 0, 0, 0));
         Mockito.when(manager.copyDbStreamMap()).thenReturn(Map.of(1L, Set.of(200L)));
 
         long t0Offset = TSOTimestamp.composePhysicalTimestamp(1_000_000L);
@@ -287,7 +288,7 @@ class ChangelogMonitorTest {
             ChangelogMonitorSnapshot snapIvmFail = monitor.getSnapshot();
             Assertions.assertEquals("mv1_updated", snapIvmFail.ivmRefreshes().get(0).mvName());
             Assertions.assertEquals(0.0, snapIvmFail.findStreamHealth(200L).pendingAgeSeconds(), 1e-6);
-            Mockito.doReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0))
+            Mockito.doReturn(new IvmRefreshSummary.MetricValues(0, 0, 0, false, 0, 0, 0, 0))
                     .when(mv).getIvmRefreshMetricValues();
 
             // Round-level collector exception invalidates prior caught-up observations so recovery reports unknown (-1).
@@ -319,7 +320,7 @@ class ChangelogMonitorTest {
 
             // Recover with stream 200L caught-up, then drop all streams while IVM throws:
             // dropped streams must NOT be resurrected while prior IVM refreshes stay intact.
-            Mockito.doReturn(new IvmRefreshSummary.MetricValues(1, 1, 0, true, 0))
+            Mockito.doReturn(new IvmRefreshSummary.MetricValues(1, 1, 0, true, 0, 0, 0, 0))
                     .when(mv).getIvmRefreshMetricValues();
             Mockito.doReturn(Map.of(1L, Set.of(200L))).when(manager).copyDbStreamMap();
             Mockito.when(stream.getPartitionState(10L))
@@ -369,7 +370,7 @@ class ChangelogMonitorTest {
         Mockito.when(mv.getId()).thenReturn(77L);
         Mockito.when(mv.getName()).thenReturn("mv_live");
         Mockito.when(mv.getIvmRefreshMetricValues())
-                .thenReturn(new IvmRefreshSummary.MetricValues(0, 1, 0, true, 100L));
+                .thenReturn(new IvmRefreshSummary.MetricValues(0, 1, 0, true, 100L, 0, 0, 0));
 
         CountDownLatch streamStarted = new CountDownLatch(1);
         CountDownLatch releaseStream = new CountDownLatch(1);
@@ -403,7 +404,7 @@ class ChangelogMonitorTest {
 
             // Tick 2 while stream collector is STILL blocked: IVM advances to new values on cadence.
             Mockito.when(mv.getIvmRefreshMetricValues())
-                    .thenReturn(new IvmRefreshSummary.MetricValues(0, 2, 0, true, 250L));
+                    .thenReturn(new IvmRefreshSummary.MetricValues(0, 2, 0, true, 250L, 0, 0, 0));
             monitor.sampleAsyncStream(TimeUnit.SECONDS.toNanos(1), () -> 2_000L,
                     () -> TimeUnit.SECONDS.toNanos(1));
             ChangelogMonitorSnapshot snap2 = monitor.getSnapshot();
