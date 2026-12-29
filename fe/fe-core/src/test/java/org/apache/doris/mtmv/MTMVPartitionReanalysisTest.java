@@ -519,11 +519,106 @@ class MTMVPartitionReanalysisTest extends TestWithFeService {
         String expr = unitFirst ? "date_trunc('day', d)" : "date_trunc(d, 'day')";
         createView("CREATE VIEW " + view + " AS SELECT " + expr + " AS q, v FROM " + tbl);
         MTMV mv = createPartitionedMv("datev2_nomerge_mv_" + suffix, "q", "SELECT q, v FROM " + view);
+        Assertions.assertEquals(MTMVPartitionType.EXPR, mv.getMvPartitionInfo().getPartitionType());
+        Assertions.assertTrue(mv.getMvPartitionInfo().getExpr()
+                .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE).contains("'day'"));
         executeNereidsSql("ALTER VIEW " + view + " AS SELECT " + expr + " AS q, v FROM " + tbl);
         MTMVPartitionInfo analyzed = MTMVPlanUtil.ensureMTMVQueryUsable(mv, refreshContext(mv, true))
                 .getMvPartitionInfo();
+        Assertions.assertEquals(MTMVPartitionType.EXPR, analyzed.getPartitionType());
+        Assertions.assertTrue(analyzed.getExpr()
+                .accept(ExprToSqlVisitor.INSTANCE, ToSqlParams.WITH_TABLE).contains("'day'"));
         Assertions.assertEquals("q", analyzed.getPartitionCol());
-        Assertions.assertEquals(1, analyzed.getPctInfos().size());
+        Assertions.assertEquals(mv.getMvPartitionInfo().getPctInfos(), analyzed.getPctInfos());
+    }
+
+    @Test
+    void testRejectNestedFailedUnionThroughSuccessfulArm() throws Exception {
+        createDateSource("nested_fail_t");
+        createDateSource("nested_fail_b");
+        createDateSource("nested_fail_c");
+        createTable("CREATE TABLE nested_fail_x (dt DATETIME NOT NULL, v VARCHAR(10)) "
+                + "DUPLICATE KEY(dt) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        boolean prevDisableJoinReorder = connectContext.getSessionVariable().isDisableJoinReorder();
+        connectContext.getSessionVariable().setDisableJoinReorder(true);
+        try {
+            MTMV mv = createPartitionedMv("nested_fail_mv", "dt",
+                    "SELECT a.dt, u.v FROM nested_fail_t a JOIN ("
+                            + "SELECT b.dt AS k, z.v FROM nested_fail_b b JOIN ("
+                            + "SELECT date_trunc(dt, 'day') AS k, v FROM nested_fail_t "
+                            + "UNION ALL SELECT dt AS k, v FROM nested_fail_x) z ON b.dt = z.k "
+                            + "UNION ALL SELECT dt AS k, v FROM nested_fail_c) u ON a.dt = u.k");
+            // nested_fail_t failed in the inner UNION so it must not remain in pctInfos.
+            Assertions.assertTrue(mv.getMvPartitionInfo().getPctInfos().stream()
+                    .noneMatch(info -> info.getTableInfo().getTableName().equalsIgnoreCase("nested_fail_t")));
+        } finally {
+            connectContext.getSessionVariable().setDisableJoinReorder(prevDisableJoinReorder);
+        }
+    }
+
+    @Test
+    void testRejectFailedUnionWithRetainedCteProducer() throws Exception {
+        createDateSource("cte_fail_t");
+        createTable("CREATE TABLE cte_fail_x (dt DATETIME NOT NULL, v VARCHAR(10)) "
+                + "DUPLICATE KEY(dt) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        boolean prevDisableJoinReorder = connectContext.getSessionVariable().isDisableJoinReorder();
+        connectContext.getSessionVariable().setDisableJoinReorder(true);
+        try {
+            Assertions.assertThrows(Exception.class,
+                    () -> createPartitionedMv("cte_fail_mv", "dt",
+                            "WITH c AS (SELECT dt, v FROM cte_fail_t) "
+                                    + "SELECT a.dt, u.v FROM cte_fail_t a JOIN ("
+                                    + "SELECT date_trunc(dt, 'day') AS k, v FROM c WHERE v = '1' "
+                                    + "UNION ALL SELECT date_trunc(dt, 'day') AS k, v FROM c WHERE v = '2' "
+                                    + "UNION ALL SELECT dt AS k, v FROM cte_fail_x) u ON a.dt = u.k"));
+        } finally {
+            connectContext.getSessionVariable().setDisableJoinReorder(prevDisableJoinReorder);
+        }
+    }
+
+    @Test
+    void testRejectUnionWhenFailedTableDropsArmCoverage() throws Exception {
+        createDateSource("cov_t");
+        createDateSource("cov_u");
+        createTable("CREATE TABLE cov_x (dt DATETIME NOT NULL, v VARCHAR(10)) "
+                + "DUPLICATE KEY(dt) DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        boolean prevDisableJoinReorder = connectContext.getSessionVariable().isDisableJoinReorder();
+        connectContext.getSessionVariable().setDisableJoinReorder(true);
+        try {
+            Assertions.assertThrows(Exception.class,
+                    () -> createPartitionedMv("cov_mv", "q",
+                            "SELECT l.q, r.v FROM ("
+                                    + "SELECT dt AS q FROM cov_t UNION ALL SELECT dt AS q FROM cov_u) l "
+                                    + "JOIN ("
+                                    + "SELECT dt AS k, v FROM cov_t UNION ALL SELECT dt AS k, v FROM cov_x) r "
+                                    + "ON l.q = r.k"));
+        } finally {
+            connectContext.getSessionVariable().setDisableJoinReorder(prevDisableJoinReorder);
+        }
+    }
+
+    @Test
+    void testKeepUnionKeyWhenAuxiliaryEqualityReachesNonPartitionCol() throws Exception {
+        for (String tbl : ImmutableList.of("aux_eq_t", "aux_eq_u")) {
+            createTable("CREATE TABLE " + tbl + " (dt DATETIME NOT NULL, k DATETIME NOT NULL, v VARCHAR(10)) "
+                    + "DUPLICATE KEY(dt, k) PARTITION BY RANGE(dt) "
+                    + "(PARTITION p1 VALUES [('2024-01-01'), ('2024-01-02'))) "
+                    + "DISTRIBUTED BY HASH(dt) BUCKETS 1 PROPERTIES ('replication_num' = '1')");
+        }
+        MTMV mv = createPartitionedMv("aux_eq_mv", "dt",
+                "WITH c AS (SELECT dt, k, v FROM aux_eq_t UNION ALL SELECT dt, k, v FROM aux_eq_u) "
+                        + "SELECT a.dt, b.k, b.v FROM c a JOIN c b ON a.dt = b.dt AND a.dt = b.k");
+        Assertions.assertEquals(2, mv.getMvPartitionInfo().getPctInfos().size());
+    }
+
+    @Test
+    void testRedundantSecondTruncOnDateTimeZeroKeepsFollowBaseTable() throws Exception {
+        createDateSource("sec_id_t");
+        MTMV mv = createPartitionedMv("sec_id_mv", "q",
+                "SELECT a.dt AS q, b.v FROM sec_id_t a "
+                        + "JOIN (SELECT date_trunc(dt, 'second') AS k, v FROM sec_id_t) b ON a.dt = b.k");
+        Assertions.assertEquals(MTMVPartitionType.FOLLOW_BASE_TABLE, mv.getMvPartitionInfo().getPartitionType());
+        Assertions.assertEquals(1, mv.getMvPartitionInfo().getPctInfos().size());
     }
 
     @ParameterizedTest

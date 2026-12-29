@@ -63,6 +63,7 @@ import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanRewriter;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.nereids.trees.plans.visitor.ExpressionLineageReplacer;
 import org.apache.doris.nereids.types.DataType;
+import org.apache.doris.nereids.types.DateTimeV2Type;
 import org.apache.doris.nereids.util.ImmutableEqualSet;
 
 import com.google.common.collect.ImmutableList;
@@ -132,6 +133,7 @@ public class PartitionIncrementMaintainer {
                 return null;
             }
             List<Plan> children = union.children();
+            boolean anyMatchedIndexPassed = false;
             for (int index : matchedIndices) {
                 List<PartitionIncrementCheckContext> childrenContextList = new ArrayList<>();
                 Slot unionSlotToCheck = output.get(index);
@@ -207,8 +209,22 @@ public class PartitionIncrementMaintainer {
                     allIsFromTablePartitionColumn = allIsFromTablePartitionColumn && childAnyIsFromTablePartitionColumn;
                 }
                 if (allReachRelationCheck && allIsFromTablePartitionColumn) {
+                    anyMatchedIndexPassed = true;
                     boolean unionIsOriginal = unionSlotInfo.isOriginalPartition();
                     for (PartitionIncrementCheckContext childContext : childrenContextList) {
+                        context.getShouldFailCatalogRelation().addAll(childContext.getShouldFailCatalogRelation());
+                        if (unionIsOriginal) {
+                            Set<BaseTableInfo> armTables = childContext.getPartitionAndRefExpressionMap().values()
+                                    .stream()
+                                    .filter(RelatedTableColumnInfo::isFromTablePartitionColumn)
+                                    .map(RelatedTableColumnInfo::getTableInfo)
+                                    .filter(Objects::nonNull)
+                                    .collect(Collectors.toSet());
+                            if (!armTables.isEmpty()) {
+                                context.addRequiredUnionArmTables(armTables);
+                            }
+                            context.addAllRequiredUnionArmTables(childContext.getRequiredUnionArmTables());
+                        }
                         Map<NamedExpression, RelatedTableColumnInfo> childEntries
                                 = childContext.getPartitionAndRefExpressionMap();
                         if (!unionIsOriginal) {
@@ -229,10 +245,11 @@ public class PartitionIncrementMaintainer {
                             return null;
                         }
                     }
-                } else {
-                    context.collectFailedTableSet(union);
-                    context.addFailReason("not union all output pass partition increment check");
                 }
+            }
+            if (!anyMatchedIndexPassed) {
+                context.collectFailedTableSet(union);
+                context.addFailReason("not union all output pass partition increment check");
             }
             return null;
         }
@@ -246,7 +263,7 @@ public class PartitionIncrementMaintainer {
                 return null;
             }
             Map<Slot, Slot> consumerToProducerOutputMap = cteConsumer.getConsumerToProducerOutputMap();
-            Map<NamedExpression, RelatedTableColumnInfo> needAddMap = new HashMap<>();
+            List<Pair<NamedExpression, RelatedTableColumnInfo>> needAddList = new ArrayList<>();
             for (Map.Entry<NamedExpression, RelatedTableColumnInfo> entry
                     : context.getPartitionAndRefExpressionMap().entrySet()) {
                 NamedExpression consumerSlot = entry.getKey();
@@ -254,10 +271,10 @@ public class PartitionIncrementMaintainer {
                 if (producerSlot == null) {
                     continue;
                 }
-                needAddMap.put(producerSlot, RelatedTableColumnInfo.of(producerSlot,
+                needAddList.add(Pair.of(producerSlot, RelatedTableColumnInfo.of(producerSlot,
                         replace(producerSlot, consumerSlot, entry.getValue().getPartitionExpression()).orElse(null),
                         entry.getValue().isOriginalPartition(),
-                        entry.getValue().isFromTablePartitionColumn()));
+                        entry.getValue().isFromTablePartitionColumn())));
                 // clac the equal set in context
                 Set<Set<Slot>> shuttledEqualSlotSet = context.getShuttledEqualSlotSet();
                 for (Set<Slot> equalSlotSet : shuttledEqualSlotSet) {
@@ -269,8 +286,8 @@ public class PartitionIncrementMaintainer {
                     }
                 }
             }
-            if (!needAddMap.isEmpty()) {
-                if (!context.putAllPartitionAndRefExpressions(needAddMap)) {
+            for (Pair<NamedExpression, RelatedTableColumnInfo> entry : needAddList) {
+                if (!context.putPartitionAndRefExpression(entry.key(), entry.value())) {
                     return null;
                 }
             }
@@ -793,6 +810,10 @@ public class PartitionIncrementMaintainer {
         if ("day".equals(unit) && (dataType.isDateType() || dataType.isDateV2Type())) {
             return Optional.empty();
         }
+        if ("second".equals(unit) && (dataType.isDateTimeType()
+                || (dataType instanceof DateTimeV2Type && ((DateTimeV2Type) dataType).getScale() == 0))) {
+            return Optional.empty();
+        }
         return extractedUnit;
     }
 
@@ -830,12 +851,18 @@ public class PartitionIncrementMaintainer {
             if (predicate.test(tableColumnInfo)) {
                 Integer existingIndex = checkedTableIndexMap.get(tableInfo);
                 if (existingIndex != null) {
-                    // Prefer an entry carrying an effective date_trunc rollup over a bare entry for the same table.
-                    Optional<String> existingUnit = extractDateTruncUnit(checkedTableColumnInfos.get(existingIndex));
+                    // Prefer an entry carrying an effective date_trunc rollup over a bare entry,
+                    // and prefer a bare entry over a redundant identity date_trunc (e.g. SECOND on DATETIME(0)).
+                    RelatedTableColumnInfo existingInfo = checkedTableColumnInfos.get(existingIndex);
+                    Optional<String> existingUnit = extractDateTruncUnit(existingInfo);
                     Optional<String> candidateUnit = extractDateTruncUnit(tableColumnInfo);
-                    if ((existingUnit == null || !existingUnit.isPresent())
-                            && candidateUnit != null && candidateUnit.isPresent()) {
-                        checkedTableColumnInfos.set(existingIndex, tableColumnInfo);
+                    if (existingUnit == null || !existingUnit.isPresent()) {
+                        if (candidateUnit != null && candidateUnit.isPresent()) {
+                            checkedTableColumnInfos.set(existingIndex, tableColumnInfo);
+                        } else if (existingInfo.getPartitionExpression().isPresent()
+                                && !tableColumnInfo.getPartitionExpression().isPresent()) {
+                            checkedTableColumnInfos.set(existingIndex, tableColumnInfo);
+                        }
                     }
                 } else {
                     checkedTableIndexMap.put(tableInfo, checkedTableColumnInfos.size());
@@ -845,7 +872,17 @@ public class PartitionIncrementMaintainer {
             anyIsFromTablePartitionColumn
                     = anyIsFromTablePartitionColumn || tableColumnInfo.isFromTablePartitionColumn();
         }
-        return anyIsFromTablePartitionColumn ? checkedTableColumnInfos : ImmutableList.of();
+        if (!anyIsFromTablePartitionColumn) {
+            return ImmutableList.of();
+        }
+        // Verify that every original UNION arm still retains at least one surviving partition table
+        // after failed-table reconciliation.
+        for (Set<BaseTableInfo> armTables : checkContext.getRequiredUnionArmTables()) {
+            if (armTables.stream().noneMatch(checkedTableIndexMap::containsKey)) {
+                return ImmutableList.of();
+            }
+        }
+        return checkedTableColumnInfos;
     }
 
     /**
@@ -881,6 +918,8 @@ public class PartitionIncrementMaintainer {
         private final Set<LogicalCatalogRelation> invalidCatalogRelationToCheck = new HashSet<>();
         // This record should fail relation, such as invalid child of checked plan node
         private final Set<LogicalCatalogRelation> shouldFailCatalogRelation = new HashSet<>();
+        // Required table sets per original UNION arm, verified after failed-table exclusion
+        private final List<Set<BaseTableInfo>> requiredUnionArmTables = new ArrayList<>();
         // This is used to record the equal slot set shuttled from children which are equals to partition column
         // to check, this expends the partition slot to check
         private final Set<Set<Slot>> shuttledEqualSlotSet = new HashSet<>();
@@ -935,6 +974,18 @@ public class PartitionIncrementMaintainer {
 
         public Set<LogicalCatalogRelation> getShouldFailCatalogRelation() {
             return shouldFailCatalogRelation;
+        }
+
+        public List<Set<BaseTableInfo>> getRequiredUnionArmTables() {
+            return requiredUnionArmTables;
+        }
+
+        public void addRequiredUnionArmTables(Set<BaseTableInfo> armTables) {
+            this.requiredUnionArmTables.add(armTables);
+        }
+
+        public void addAllRequiredUnionArmTables(List<Set<BaseTableInfo>> armTableList) {
+            this.requiredUnionArmTables.addAll(armTableList);
         }
 
         public CascadesContext getCascadesContext() {
@@ -1076,11 +1127,24 @@ public class PartitionIncrementMaintainer {
          * collect invalid table set to check self join
          */
         public void collectFailedTableSet(Plan plan) {
+            Set<CTEId> visitedCteIds = new HashSet<>();
             plan.accept(new DefaultPlanVisitor<Void, Set<LogicalCatalogRelation>>() {
                 @Override
                 public Void visitLogicalCatalogRelation(LogicalCatalogRelation relation,
                         Set<LogicalCatalogRelation> failedTableSet) {
                     failedTableSet.add(relation);
+                    return null;
+                }
+
+                @Override
+                public Void visitLogicalCTEConsumer(LogicalCTEConsumer cteConsumer,
+                        Set<LogicalCatalogRelation> failedTableSet) {
+                    if (visitedCteIds.add(cteConsumer.getCteId())) {
+                        Plan producerPlan = producerCteIdToPlanMap.get(cteConsumer.getCteId());
+                        if (producerPlan != null) {
+                            producerPlan.accept(this, failedTableSet);
+                        }
+                    }
                     return null;
                 }
             }, this.shouldFailCatalogRelation);

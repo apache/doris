@@ -171,7 +171,7 @@ public class MaterializedViewUtils {
         checkContext.getPartitionAndRefExpressionMap().put(columnExpr,
                 RelatedTableColumnInfo.of(columnExpr, null, true, false));
         materializedViewPlan.accept(PartitionIncrementChecker.INSTANCE, checkContext);
-        if (!checkPartitionRefExpression(checkContext.getPartitionAndRefExpressionMap().values())) {
+        if (!checkPartitionRefExpression(checkContext)) {
             return RelatedTableInfo.failWith(String.format(
                     "partition ref expressions is not consistent, partition ref expressions map is %s",
                     checkContext.getPartitionAndRefExpressionMap()));
@@ -211,7 +211,11 @@ public class MaterializedViewUtils {
      * columns with date_trunc use the same time unit, and multiple references to the same base table
      * agree on the physical partition column as well as whether and how they truncate.
      */
-    private static boolean checkPartitionRefExpression(Collection<RelatedTableColumnInfo> refExpressions) {
+    private static boolean checkPartitionRefExpression(PartitionIncrementCheckContext checkContext) {
+        Collection<RelatedTableColumnInfo> refExpressions = checkContext.getPartitionAndRefExpressionMap().values();
+        Set<BaseTableInfo> failedTableSet = checkContext.getShouldFailCatalogRelation().stream()
+                .map(catalog -> new BaseTableInfo(catalog.getTable()))
+                .collect(Collectors.toSet());
         String expectedDateTruncUnit = null;
         Map<BaseTableInfo, Optional<String>> originalTableUnits = new HashMap<>();
         Map<BaseTableInfo, String> tablePartitionColumns = new HashMap<>();
@@ -223,6 +227,10 @@ public class MaterializedViewUtils {
             if (!tableColumnInfo.isFromTablePartitionColumn()) {
                 continue;
             }
+            BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
+            if (tableInfo != null && failedTableSet.contains(tableInfo)) {
+                continue;
+            }
             if (unit.isPresent()) {
                 if (expectedDateTruncUnit == null) {
                     expectedDateTruncUnit = unit.get();
@@ -230,7 +238,6 @@ public class MaterializedViewUtils {
                     return false;
                 }
             }
-            BaseTableInfo tableInfo = tableColumnInfo.getTableInfo();
             if (tableInfo != null) {
                 String columnStr = tableColumnInfo.getColumnStr();
                 if (columnStr != null) {
