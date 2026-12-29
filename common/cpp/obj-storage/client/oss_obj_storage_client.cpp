@@ -20,7 +20,7 @@
 #include <aws/core/client/ClientConfiguration.h>
 #include <glog/logging.h>
 
-#include "cpp/obj-storage/auth/aws/aws_credential_factory.h"
+#include "cpp/obj-storage/auth/oss/oss_auth.h"
 #include "cpp/obj-storage/client/obj_storage_client_factory.h"
 #include "cpp/obj-storage/client/s3_util.h"
 #include "cpp/obj-storage/parser/obj_storage_config.h"
@@ -34,12 +34,8 @@ OssObjStorageClient::OssObjStorageClient(std::shared_ptr<Aws::S3::S3Client> sdk,
 
 ObjStorageClientBuildResult OssObjStorageClient::create(const OssObjStorageConfig& config) {
     auto options = make_s3_sdk_config(config.connection, config.region, config.retry_slow_down);
-    auto credentials = AwsCredentialFactory::create(config.auth);
-    if (!credentials) {
-        return {.error = std::move(credentials.error)};
-    }
-    auto sdk =
-            create_s3_sdk_client(std::move(credentials.provider), options, config.use_path_style);
+    auto credentials = create_oss_credentials_provider(config.auth);
+    auto sdk = create_s3_sdk_client(std::move(credentials), options, config.use_path_style);
     return {.client = std::make_shared<OssObjStorageClient>(std::move(sdk), config)};
 }
 
