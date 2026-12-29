@@ -80,16 +80,18 @@ public class PluginDrivenScanNodeScanProviderSelectionTest {
 
     @Test
     public void publishedProtectionRemainsStableAcrossMixedNativeFormats() {
-        for (TFileFormatType initial : new TFileFormatType[] {
-                TFileFormatType.FORMAT_PARQUET_PME, TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES}) {
+        TFileFormatType[] protectedFormats = {TFileFormatType.FORMAT_PARQUET_PME,
+                TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES, TFileFormatType.FORMAT_AVRO_ENCRYPTED};
+        for (TFileFormatType initial : protectedFormats) {
             PluginDrivenScanNode node = Mockito.mock(PluginDrivenScanNode.class, Mockito.CALLS_REAL_METHODS);
-            TFileScanRangeParams params = new TFileScanRangeParams().setFormatType(initial);
+            TFileScanRangeParams params = new TFileScanRangeParams().setFormatType(TFileFormatType.FORMAT_JNI);
             Deencapsulation.setField(node, "params", params);
             ConnectorScanRange scanRange = Mockito.mock(ConnectorScanRange.class);
             Mockito.when(scanRange.getSplitIdentity()).thenReturn("");
             PluginDrivenSplit split = new PluginDrivenSplit(scanRange);
-            for (TFileFormatType physical : new TFileFormatType[] {
-                    TFileFormatType.FORMAT_ORC_ENCRYPTED_DELETES, TFileFormatType.FORMAT_PARQUET_PME}) {
+            node.setScanParams(new TFileRangeDesc().setFormatType(initial), split);
+            Assertions.assertEquals(initial, params.getFormatType());
+            for (TFileFormatType physical : protectedFormats) {
                 TFileRangeDesc range = new TFileRangeDesc().setFormatType(physical);
                 node.setScanParams(range, split);
                 Assertions.assertEquals(initial, params.getFormatType(),

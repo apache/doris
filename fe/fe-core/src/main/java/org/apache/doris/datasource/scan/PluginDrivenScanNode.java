@@ -2777,7 +2777,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
         scanRange.populateRangeParams(tableFormatFileDesc, rangeDesc);
         if (FileScanEncryption.isProtectedFormat(rangeDesc.getFormatType())
                 && !FileScanEncryption.isProtectedFormat(params.getFormatType())) {
-            // Lazy producers may encounter both protected formats after initial publication. Keep the
+            // Lazy producers may encounter multiple protected formats after initial publication. Keep the
             // shared marker stable once protected; each range still chooses its own physical reader.
             params.setFormatType(rangeDesc.getFormatType());
         }
