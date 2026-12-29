@@ -39,7 +39,6 @@ import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
-import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
@@ -76,7 +75,7 @@ import java.util.Set;
  *
  * <p>Covers the genuinely new T07c logic: the registry table-type predicate, the frozen per-op label
  * prefixes (profile/txn parity), the O5-2 synthetic-column exclusion supplied to {@link WriteConstraintExtractor
- * via the iceberg-specific predicate}, and the dormant O5-2 {@code applyWriteConstraint} round-trip. The
+ * via the iceberg-specific predicate}, and the {@code applyWriteConstraint} round-trip. The
  * synthesis/executor/sink delegation had native end-to-end coverage in {@code IcebergDDLAndDMLPlanTest},
  * retired with the P6.6 iceberg cutover (the native arm is no longer reachable).</p>
  */
@@ -93,8 +92,7 @@ public class PositionDeleteRowLevelDmlTransformTest {
     private Plan filterOver(TableIf table, String columnName) {
         SlotReference slot = slot(table, columnName);
         Set<Expression> conjuncts = ImmutableSet.of(new EqualTo(slot, new IntegerLiteral(1)));
-        LogicalEmptyRelation child = new LogicalEmptyRelation(new RelationId(0),
-                ImmutableList.of((NamedExpression) slot));
+        TargetScan child = new TargetScan(table, ImmutableList.of(slot));
         return new LogicalFilter<>(conjuncts, child);
     }
 
@@ -448,8 +446,11 @@ public class PositionDeleteRowLevelDmlTransformTest {
         PluginDrivenExternalTable table = pluginTableWithMetadata(metadata, session);
 
         // The leaf is not the target catalog relation, so completeness cannot be proven.
+        SlotReference id = slot(table, "id");
+        Plan plan = new LogicalFilter<>(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(1))),
+                new LogicalEmptyRelation(new RelationId(0), ImmutableList.of(id)));
         OptionalLong deleted = transform.deleteUsingMetadata(
-                Mockito.mock(ConnectContext.class), deleteArgs(table), filterOver(table, "id"), () -> false);
+                Mockito.mock(ConnectContext.class), deleteArgs(table), plan, () -> false);
 
         Assertions.assertEquals(OptionalLong.empty(), deleted);
         Mockito.verify(metadata, Mockito.never())

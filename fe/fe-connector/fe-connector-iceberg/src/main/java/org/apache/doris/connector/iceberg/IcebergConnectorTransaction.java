@@ -32,6 +32,7 @@ import org.apache.doris.thrift.TIcebergCommitData;
 import com.google.common.base.Preconditions;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.BaseTransaction;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -113,13 +114,13 @@ import java.util.Set;
  * (rows + deletes). The {@code IcebergWriterHelper} equivalents (DataFile / DeleteFile / Metrics /
  * PartitionData) live in {@link IcebergWriterHelper}.</p>
  *
- * <p><b>Conflict detection (P6.3-T05).</b> The DELETE/MERGE {@link RowDelta} commit is guarded by the
+ * <p><b>Conflict detection (P6.3-T05).</b> The DELETE, UPDATE and MERGE {@link RowDelta} commit is guarded by the
  * optimistic conflict-detection validation suite (validateFromSnapshot from the begin-time
  * {@link #baseSnapshotId} / conflictDetectionFilter / serializable validateNoConflictingDataFiles /
  * validateDeletedFiles / validateNoConflictingDeleteFiles / validateDataFilesExist) and, on a V3 table, the
  * deletion-vector "rewrite previous delete files" {@code removeDeletes}. The conflict-detection filter is the
  * O5-2 write constraint ({@link #applyWriteConstraint}, a neutral {@link ConnectorPredicate} converted lazily
- * at commit). DELETE and UPDATE additionally use an identity-partition filter derived from commit fragments.</p>
+ * at commit). When no target predicate can be converted, conflict detection uses the full-table scope.</p>
  *
  * <p><b>Live since the iceberg SPI cutover.</b> An {@code iceberg} catalog is served by this connector
  * plugin, so plugin-driven iceberg writes route through this class ({@link #beginWrite} is wired by
@@ -444,6 +445,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         // Non-null for a whole-file metadata delete: requires the commit to apply to the exact snapshot the
         // affected-row preflight inspected, so a concurrent commit aborts instead of changing the removed set.
         private final Long requiredSnapshotId;
+        // Sticky across SDK retries: after forwarding any metadata commit, its publication may be unknown.
+        private boolean commitAttempted;
 
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
@@ -513,6 +516,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 }
                 checkRequiredSnapshot(currentMetadata);
             }
+            commitAttempted = true;
             IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
         }
 
@@ -857,6 +861,15 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 return null;
             });
         } catch (Exception e) {
+            // BE has handed these output files to the transaction. A validation failure before the first
+            // catalog commit cannot have published them; after any attempt (including an SDK retry), keep
+            // them because the catalog may have committed even when its response was lost.
+            if ((writeOperation == WriteOperation.DELETE || writeOperation == WriteOperation.UPDATE
+                    || writeOperation == WriteOperation.MERGE)
+                    && transaction instanceof BaseTransaction txn
+                    && txn.underlyingOps() instanceof ValidatingTableOperations ops && !ops.commitAttempted) {
+                rollback();
+            }
             throw new DorisConnectorException(
                     "Failed to commit iceberg transaction: " + e.getMessage(), e);
         }
@@ -1125,7 +1138,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
      * {@link IcebergPartitionUtils#parsePartitionValueFromString} deliberately parses Doris's {@code nan}
      * spelling into {@link Double#NaN}, so a FLOAT/DOUBLE identity partition holding NaN used to abort the
      * whole commit ("Failed to commit iceberg transaction: Cannot create expression literal from NaN") on
-     * both paths that build this predicate: DELETE/UPDATE/MERGE conflict detection and
      * {@code INSERT OVERWRITE ... PARTITION(d='nan')}.
      */
     private static Expression identityPartitionPredicate(Types.NestedField sourceField, Object value) {

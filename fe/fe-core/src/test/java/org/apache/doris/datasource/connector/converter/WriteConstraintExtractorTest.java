@@ -29,9 +29,11 @@ import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalTable;
 import org.apache.doris.nereids.memo.GroupExpression;
 import org.apache.doris.nereids.properties.LogicalProperties;
+import org.apache.doris.nereids.trees.expressions.Alias;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.GreaterThan;
+import org.apache.doris.nereids.trees.expressions.LessThan;
 import org.apache.doris.nereids.trees.expressions.NamedExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -45,6 +47,7 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalEmptyRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalJoin;
+import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
@@ -53,6 +56,7 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.Mockito;
 
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Optional;
 import java.util.Set;
@@ -87,9 +91,19 @@ public class WriteConstraintExtractorTest {
     }
 
     private Plan filterOver(Set<Expression> conjuncts, SlotReference output) {
-        LogicalEmptyRelation child = new LogicalEmptyRelation(new RelationId(0),
-                ImmutableList.of((NamedExpression) output));
-        return new LogicalFilter<>(conjuncts, child);
+        List<Slot> slots = new ArrayList<>();
+        slots.add(output);
+        for (Expression conjunct : conjuncts) {
+            for (Slot input : conjunct.getInputSlots()) {
+                if (input instanceof SlotReference
+                        && ((SlotReference) input).getOriginalTable().equals(output.getOriginalTable())
+                        && !slots.contains(input)) {
+                    slots.add(input);
+                }
+            }
+        }
+        return new LogicalFilter<>(conjuncts,
+                new TargetScan(output.getOriginalTable().get(), slots));
     }
 
     @Test
@@ -210,8 +224,7 @@ public class WriteConstraintExtractorTest {
     @Test
     public void recursesIntoChildFilters() {
         SlotReference slot = slot(targetTable, "id", ScalarType.INT);
-        LogicalEmptyRelation leaf = new LogicalEmptyRelation(new RelationId(0),
-                ImmutableList.of((NamedExpression) slot));
+        TargetScan leaf = new TargetScan(targetTable, ImmutableList.of(slot));
         LogicalFilter<?> inner = new LogicalFilter<>(
                 ImmutableSet.of(new EqualTo(slot, new IntegerLiteral(1))), leaf);
         LogicalFilter<?> outer = new LogicalFilter<>(
@@ -235,6 +248,66 @@ public class WriteConstraintExtractorTest {
     @Test
     public void nullPlanReturnsEmpty() {
         Assertions.assertFalse(WriteConstraintExtractor.extract(null, TARGET_ID, NO_EXCLUSION).isPresent());
+    }
+
+    @Test
+    public void targetAliasKeepsThePhysicalPredicate() {
+        SlotReference id = slot(targetTable, "id", ScalarType.INT);
+        SlotReference qualified = id.withQualifier(ImmutableList.of("target_alias"));
+        Plan plan = new LogicalFilter<>(ImmutableSet.of(new EqualTo(qualified, new IntegerLiteral(1))),
+                new TargetScan(targetTable, ImmutableList.of(id)));
+        Assertions.assertTrue(WriteConstraintExtractor.extract(plan, TARGET_ID, NO_EXCLUSION).isPresent());
+    }
+
+    @Test
+    public void updateProjectionDoesNotReplaceTheReadPredicate() {
+        SlotReference id = slot(targetTable, "id", ScalarType.INT);
+        Plan plan = new LogicalProject<>(ImmutableList.of(new Alias(new IntegerLiteral(2), "id")),
+                filterOver(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(1))), id));
+        ConnectorPredicate predicate = WriteConstraintExtractor.extract(plan, TARGET_ID, NO_EXCLUSION)
+                .orElseThrow(AssertionError::new);
+        ConnectorComparison comparison = (ConnectorComparison) predicate.getExpression();
+        Assertions.assertEquals(1L, ((ConnectorLiteral) comparison.getRight()).getValue());
+    }
+
+    @Test
+    public void reversedComparisonKeepsItsMeaning() {
+        SlotReference id = slot(targetTable, "id", ScalarType.INT);
+        ConnectorPredicate predicate = WriteConstraintExtractor.extract(
+                filterOver(ImmutableSet.of(new LessThan(new IntegerLiteral(1), id)), id),
+                TARGET_ID, NO_EXCLUSION).orElseThrow(AssertionError::new);
+        ConnectorComparison comparison = (ConnectorComparison) predicate.getExpression();
+        Assertions.assertEquals(ConnectorComparison.Operator.GT, comparison.getOperator());
+        Assertions.assertEquals(1L, ((ConnectorLiteral) comparison.getRight()).getValue());
+    }
+
+    @Test
+    public void selfJoinSourceFilterCannotRestrictTargetConflicts() {
+        SlotReference target = slot(targetTable, "id", ScalarType.INT);
+        SlotReference source = slot(targetTable, "id", ScalarType.INT);
+        Plan sourceFilter = filterOver(ImmutableSet.of(new EqualTo(source, new IntegerLiteral(1))), source);
+        LogicalJoin<?, ?> join = Mockito.mock(LogicalJoin.class);
+        Mockito.when(join.children()).thenReturn(ImmutableList.of(
+                new TargetScan(targetTable, ImmutableList.of(target)), sourceFilter));
+        Assertions.assertFalse(WriteConstraintExtractor.extract(join, TARGET_ID, NO_EXCLUSION).isPresent());
+    }
+
+    @Test
+    public void slotMustBelongToTheScannedOccurrence() {
+        SlotReference scanned = slot(targetTable, "id", ScalarType.INT);
+        SlotReference differentOccurrence = slot(targetTable, "id", ScalarType.INT);
+        Plan plan = new LogicalFilter<>(ImmutableSet.of(new EqualTo(differentOccurrence, new IntegerLiteral(1))),
+                new TargetScan(targetTable, ImmutableList.of(scanned)));
+        Assertions.assertFalse(WriteConstraintExtractor.extract(plan, TARGET_ID, NO_EXCLUSION).isPresent());
+    }
+
+    @Test
+    public void renamedPhysicalColumnCannotBecomeAWritePredicate() {
+        SlotReference id = slot(targetTable, "id", ScalarType.INT);
+        SlotReference renamed = id.withName("other_column");
+        Plan plan = new LogicalFilter<>(ImmutableSet.of(new EqualTo(renamed, new IntegerLiteral(1))),
+                new TargetScan(targetTable, ImmutableList.of(id)));
+        Assertions.assertFalse(WriteConstraintExtractor.extract(plan, TARGET_ID, NO_EXCLUSION).isPresent());
     }
 
     // ───────── complete-predicate extraction (the whole-file "metadata delete" fast path) ─────────
@@ -392,7 +465,8 @@ public class WriteConstraintExtractorTest {
     @Test
     public void completePredicateBailsOutOnEmptyRelationLeaf() {
         SlotReference id = externalSlot(targetTableWithId(), "id");
-        Plan plan = filterOver(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(1))), id);
+        Plan plan = new LogicalFilter<>(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(1))),
+                new LogicalEmptyRelation(new RelationId(0), ImmutableList.of(id)));
 
         Assertions.assertFalse(WriteConstraintExtractor.extractCompletePredicate(plan, TARGET_ID, NO_EXCLUSION)
                 .isPresent(), "a non-table leaf cannot prove the delete touches whole table files");

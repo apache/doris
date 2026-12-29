@@ -23,6 +23,7 @@ import org.apache.doris.connector.spi.pushdown.ConnectorAnd;
 import org.apache.doris.connector.spi.pushdown.ConnectorExpression;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
+import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
@@ -62,7 +63,8 @@ public final class WriteConstraintExtractor {
     }
 
     /**
-     * Extracts the target-only write constraint from an analyzed plan.
+     * Extracts a target-only write constraint from a single-target scan/filter/project plan.
+     * Complex plans retain the full-table conflict scope until target occurrence and join semantics can be proven.
      *
      * @param analyzedPlan the analyzed DELETE/UPDATE/MERGE plan (may be {@code null})
      * @param targetTableId the id of the target table whose own-column conjuncts are kept
@@ -75,14 +77,19 @@ public final class WriteConstraintExtractor {
         if (analyzedPlan == null) {
             return Optional.empty();
         }
+        Optional<LogicalCatalogRelation> scan = findSingleTargetScan(analyzedPlan, targetTableId);
+        if (!scan.isPresent()) {
+            return Optional.empty();
+        }
         List<Expression> targetConjuncts = new ArrayList<>();
-        collectTargetConjuncts(analyzedPlan, targetTableId, exclusion, targetConjuncts);
+        collectTargetConjuncts(analyzedPlan, targetTableId, scan.get().getOutputExprIdSet(),
+                exclusion, targetConjuncts);
         if (targetConjuncts.isEmpty()) {
             return Optional.empty();
         }
         List<ConnectorExpression> converted = new ArrayList<>();
         for (Expression conjunct : targetConjuncts) {
-            ConnectorExpression neutral = NereidsToConnectorExpressionConverter.convert(conjunct);
+            ConnectorExpression neutral = NereidsToConnectorExpressionConverter.convertStrict(conjunct);
             if (neutral != null) {
                 converted.add(neutral);
             }
@@ -94,18 +101,37 @@ public final class WriteConstraintExtractor {
         return Optional.of(new ConnectorPredicate(combined));
     }
 
-    private static void collectTargetConjuncts(Plan plan, long targetTableId,
+    /**
+     * Prove a single target occurrence before using any filters. Joins (including self-joins), CTEs and
+     * other reshaping operators conservatively keep the full-table scope. A physical table id alone cannot
+     * distinguish a source alias from the target, and a MERGE action filter is not its matching predicate.
+     */
+    private static Optional<LogicalCatalogRelation> findSingleTargetScan(Plan plan, long targetTableId) {
+        if (plan instanceof LogicalCatalogRelation) {
+            LogicalCatalogRelation scan = (LogicalCatalogRelation) plan;
+            return scan.getTable().getId() == targetTableId ? Optional.of(scan) : Optional.empty();
+        }
+        if (!(plan instanceof LogicalSink) && !(plan instanceof LogicalProject)
+                && !(plan instanceof LogicalCheckPolicy) && !(plan instanceof LogicalSubQueryAlias)
+                && !(plan instanceof LogicalFilter)) {
+            return Optional.empty();
+        }
+        return findSingleTargetScan(plan.child(0), targetTableId);
+    }
+
+    private static void collectTargetConjuncts(Plan plan, long targetTableId, Set<ExprId> targetSlots,
             Predicate<SlotReference> exclusion, List<Expression> output) {
         if (plan instanceof LogicalFilter) {
             LogicalFilter<?> filter = (LogicalFilter<?>) plan;
             for (Expression conjunct : filter.getConjuncts()) {
-                if (isTargetOnlyPredicate(conjunct, targetTableId, exclusion)) {
+                if (isExactPhysicalTargetPredicate(conjunct, targetTableId, exclusion)
+                        && conjunct.getInputSlots().stream().allMatch(slot -> targetSlots.contains(slot.getExprId()))) {
                     output.add(conjunct);
                 }
             }
         }
         for (Plan child : plan.children()) {
-            collectTargetConjuncts(child, targetTableId, exclusion, output);
+            collectTargetConjuncts(child, targetTableId, targetSlots, exclusion, output);
         }
     }
 

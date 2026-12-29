@@ -17,31 +17,53 @@
 
 package org.apache.doris.nereids.trees.plans.commands;
 
+import org.apache.doris.catalog.Column;
+import org.apache.doris.catalog.ScalarType;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.UserException;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
+import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
+import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.connector.converter.WriteConstraintExtractor;
 import org.apache.doris.nereids.CascadesContext;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.PlannerHook;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.expressions.EqualTo;
+import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.insert.BaseExternalTableInsertExecutor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalCatalogRelation;
+import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
+import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalSink;
 import org.apache.doris.planner.DataSink;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
+import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.thrift.TStatusCode;
+import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InOrder;
+import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
+import java.util.BitSet;
+import java.util.Optional;
+import java.util.OptionalLong;
 import java.util.concurrent.atomic.AtomicReference;
 
 /**
@@ -115,9 +137,9 @@ public class RowLevelDmlCommandTest {
     }
 
     @Test
-    public void deleteCapturesThePreRewriteAnalyzedPlanLocally() {
-        // NereidsPlanner leaves analyzedPlan null for a plain DELETE. Capture the plan for the metadata-delete
-        // attempt only; publishing it through setAnalyzedPlan would also change row-level fallback semantics.
+    public void rowLevelDmlCapturesThePreRewriteAnalyzedPlanLocally() {
+        // Ordinary statements leave NereidsPlanner.analyzedPlan null. Both write constraints and metadata
+        // DELETE consume the local capture without changing EXPLAIN/lineage retention.
         ConnectContext ctx = Mockito.mock(ConnectContext.class);
         StatementContext statementContext = Mockito.mock(StatementContext.class);
         Mockito.when(ctx.getStatementContext()).thenReturn(statementContext);
@@ -137,6 +159,71 @@ public class RowLevelDmlCommandTest {
 
         Assertions.assertSame(analyzed, captured.get());
         Mockito.verify(planner, Mockito.never()).setAnalyzedPlan(Mockito.any());
+    }
+
+    @ParameterizedTest
+    @EnumSource(RowLevelDmlOp.class)
+    public void ordinaryCommandPassesCapturedPredicateToTransaction(RowLevelDmlOp op) throws Exception {
+        ExternalTable target = Mockito.mock(ExternalTable.class);
+        Mockito.when(target.getId()).thenReturn(7L);
+        SlotReference id = SlotReference.fromColumn(StatementScopeIdGenerator.newExprId(), target,
+                new Column("id", ScalarType.INT), ImmutableList.of());
+        LogicalCatalogRelation scan = Mockito.mock(LogicalCatalogRelation.class);
+        Mockito.when(scan.getTable()).thenReturn(target);
+        Mockito.when(scan.getAllChildrenTypes()).thenReturn(new BitSet());
+        Mockito.when(scan.getOutput()).thenReturn(ImmutableList.of(id));
+        Mockito.when(scan.getOutputExprIdSet()).thenReturn(ImmutableSet.of(id.getExprId()));
+        LogicalPlan analyzed = new LogicalFilter<>(ImmutableSet.of(new EqualTo(id, new IntegerLiteral(1))), scan);
+        ConnectContext ctx = Mockito.mock(ConnectContext.class);
+        StatementContext statement = new StatementContext();
+        Mockito.when(ctx.getStatementContext()).thenReturn(statement);
+        Mockito.when(ctx.getSessionVariable()).thenReturn(new SessionVariable());
+        Mockito.when(ctx.queryId()).thenReturn(new TUniqueId(1L, 2L));
+        RowLevelDmlArgs args;
+        if (op == RowLevelDmlOp.DELETE) {
+            args = RowLevelDmlArgs.forDelete(target, ImmutableList.of("t"), null, false,
+                    ImmutableList.of(), analyzed);
+        } else if (op == RowLevelDmlOp.UPDATE) {
+            args = RowLevelDmlArgs.forUpdate(target, ImmutableList.of("t"), null, ImmutableList.of(), analyzed);
+        } else {
+            args = RowLevelDmlArgs.forMerge(target, ImmutableList.of("t"), Optional.empty(), Optional.empty(),
+                    analyzed, null, ImmutableList.of(), ImmutableList.of());
+        }
+        Mockito.when(transform.synthesize(ctx, args, op)).thenReturn(analyzed);
+        Mockito.when(transform.deleteUsingMetadata(Mockito.eq(ctx), Mockito.eq(args), Mockito.any(), Mockito.any()))
+                .thenReturn(OptionalLong.empty());
+        Mockito.doReturn(physicalSink).when(transform).requirePhysicalSink(Mockito.any(), Mockito.eq(op));
+        Mockito.when(transform.newExecutor(Mockito.eq(ctx), Mockito.eq(target), Mockito.anyString(),
+                Mockito.any(), Mockito.eq(false), Mockito.eq(op))).thenReturn(executor);
+        Mockito.when(fragment.getSink()).thenReturn(dataSink);
+        Mockito.when(executor.getCoordinator()).thenReturn(Mockito.mock(Coordinator.class));
+        ConnectorTransaction transaction = Mockito.mock(ConnectorTransaction.class);
+        Mockito.when(executor.getConnectorTransactionOrNull()).thenReturn(transaction);
+        Mockito.when(transform.extractWriteConstraint(Mockito.any(), Mockito.eq(target)))
+                .thenAnswer(invocation -> WriteConstraintExtractor.extract(invocation.getArgument(0), 7L, slot -> false));
+        try (MockedConstruction<NereidsPlanner> planners = Mockito.mockConstruction(NereidsPlanner.class,
+                (planner, mockContext) -> {
+                    CascadesContext cascades = Mockito.mock(CascadesContext.class);
+                    Mockito.when(planner.getCascadesContext()).thenReturn(cascades);
+                    Mockito.when(cascades.getRewritePlan()).thenReturn(analyzed);
+                    Mockito.when(planner.getFragments()).thenReturn(ImmutableList.of(fragment));
+                    Mockito.doAnswer(invocation -> {
+                        statement.getPlannerHooks().forEach(hook -> hook.afterAnalyze(planner));
+                        return null;
+                    }).when(planner).plan(Mockito.any(), Mockito.any());
+                })) {
+            new RowLevelDmlCommand(transform, args, op).run(ctx, stmtExecutor);
+            ArgumentCaptor<ConnectorPredicate> constraint = ArgumentCaptor.forClass(ConnectorPredicate.class);
+            Mockito.verify(transaction).applyWriteConstraint(constraint.capture());
+            Assertions.assertEquals(ConnectorComparison.Operator.EQ,
+                    ((ConnectorComparison) constraint.getValue().getExpression()).getOperator());
+            Mockito.verify(executor).executeSingleInsert(stmtExecutor);
+            Mockito.verify(planners.constructed().get(0), Mockito.never()).setAnalyzedPlan(Mockito.any());
+            if (op == RowLevelDmlOp.DELETE) {
+                Mockito.verify(transform).deleteUsingMetadata(Mockito.eq(ctx), Mockito.eq(args),
+                        Mockito.same(analyzed), Mockito.any());
+            }
+        }
     }
 
     @Test

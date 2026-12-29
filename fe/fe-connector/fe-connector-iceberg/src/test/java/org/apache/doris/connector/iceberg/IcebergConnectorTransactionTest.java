@@ -54,6 +54,8 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitFailedException;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -69,6 +71,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import java.io.IOException;
@@ -2088,6 +2091,10 @@ public class IcebergConnectorTransactionTest {
             "MERGE,serializable,eu,region,true,true,false",
             "MERGE,snapshot,eu,id,true,true,true",
             "MERGE,snapshot,eu,region,true,true,false",
+            "MERGE,snapshot,eu,id,false,true,true",
+            "MERGE,serializable,eu,deleteOnly,true,false,true",
+            "MERGE,snapshot,eu,deleteOnly,true,false,false",
+            "MERGE,snapshot,eu,deleteOnly,true,true,true",
             "UPDATE,serializable,eu,id,true,true,true",
             "UPDATE,serializable,eu,region,true,true,false",
             "UPDATE,snapshot,eu,id,true,true,true",
@@ -2108,10 +2115,14 @@ public class IcebergConnectorTransactionTest {
             properties.put("write." + operation.name().toLowerCase(Locale.ROOT) + ".isolation-level", isolation);
         }
         Table table = catalog.createTable(id, PART_SCHEMA, spec, properties);
-        String seed = "s3://b/db1/t1/region=us/seed.parquet";
-        String replacement = "s3://b/db1/t1/region=us/replacement.parquet";
-        String concurrent = "s3://b/db1/t1/concurrent.parquet";
-        String other = "s3://b/db1/t1/region=eu/other.parquet";
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String seed = location + "region=us/seed.parquet";
+        String replacement = location + "region=us/replacement.parquet";
+        String concurrent = location + "concurrent.parquet";
+        String other = location + "region=eu/other.parquet";
+        String deletePath = location + "region=us/delete.parquet";
+        boolean hasData = operation != WriteOperation.DELETE && !"deleteOnly".equals(predicate);
+        createReportedFile(table, seed);
         table.newAppend().appendFile(partitionedDataFile(spec, seed, 1L, "region=us")).commit();
 
         if (concurrentDelete) {
@@ -2150,16 +2161,18 @@ public class IcebergConnectorTransactionTest {
                 expectedFiles.add(concurrent);
             }
             long beforeCommit = catalog.loadTable(id).currentSnapshot().snapshotId();
-            if (operation != WriteOperation.DELETE) {
+            if (hasData) {
                 TIcebergCommitData data = dataFileItem(replacement, 1L, 1024L);
                 data.setPartitionValues(Collections.singletonList("us"));
-                data.setPartitionSpecId(spec.specId());
+                // BE data fragments omit partition_spec_id; delete fragments carry it.
+                createReportedFile(table, replacement);
                 txn.addCommitData(commitBytes(data));
             }
             if (hasDeletes) {
-                TIcebergCommitData delete = positionDeleteItem("s3://b/db1/t1/region=us/delete.parquet", 1L, seed);
+                TIcebergCommitData delete = positionDeleteItem(deletePath, 1L, seed);
                 delete.setPartitionValues(Collections.singletonList("us"));
                 delete.setPartitionSpecId(spec.specId());
+                createReportedFile(table, deletePath);
                 txn.addCommitData(commitBytes(delete));
             }
 
@@ -2169,16 +2182,24 @@ public class IcebergConnectorTransactionTest {
                         ? "Found new conflicting delete files" : "Found conflicting files"), failure.getMessage());
                 Assertions.assertEquals(beforeCommit, reloadCurrentSnapshot(catalog, id).snapshotId(),
                         "a rejected row-level write must not publish a snapshot");
+                if (hasData) {
+                    assertReportedFileDeleted(table, replacement);
+                }
+                if (hasDeletes) {
+                    assertReportedFileDeleted(table, deletePath);
+                }
             } else {
                 txn.commit();
                 Snapshot snapshot = reloadCurrentSnapshot(catalog, id);
                 Assertions.assertNotEquals(beforeCommit, snapshot.snapshotId());
-                if (operation != WriteOperation.DELETE) {
+                if (hasData) {
                     expectedFiles.add(replacement);
                     Assertions.assertEquals("1", snapshot.summary().get("added-data-files"));
+                    Assertions.assertTrue(table.io().newInputFile(replacement).exists());
                 }
                 if (hasDeletes) {
                     Assertions.assertEquals("1", snapshot.summary().get("added-delete-files"));
+                    Assertions.assertTrue(table.io().newInputFile(deletePath).exists());
                 }
             }
             Set<String> actualFiles = new HashSet<>();
@@ -2186,6 +2207,121 @@ public class IcebergConnectorTransactionTest {
                 actualFiles.add(file.path().toString());
             }
             Assertions.assertEquals(expectedFiles, actualFiles);
+            Assertions.assertTrue(table.io().newInputFile(seed).exists(), "cleanup must preserve existing data");
+        } finally {
+            txn.close();
+        }
+    }
+
+    private static void createReportedFile(Table table, String path) throws IOException {
+        try (PositionOutputStream stream = table.io().newOutputFile(path).create()) {
+            stream.write(1);
+        }
+        Assertions.assertTrue(table.io().newInputFile(path).exists());
+    }
+
+    private static void assertReportedFileDeleted(Table table, String path) {
+        Assertions.assertThrows(NotFoundException.class, () -> table.io().newInputFile(path).exists(),
+                "a definite rejection must clean the reported file: " + path);
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = WriteOperation.class, names = {"DELETE", "UPDATE", "MERGE"})
+    public void rowLevelWritesRejectMissingReferencedFiles(WriteOperation operation) throws Exception {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props("format-version", "2", "write." + operation.name().toLowerCase(Locale.ROOT)
+                        + ".isolation-level", "snapshot"));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String seed = location + "seed.parquet";
+        String delete = location + "delete.parquet";
+        String replacement = location + "replacement.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), seed, 1L)).commit();
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "t1", new IcebergWriteContext(
+                    operation, false, Collections.emptyMap(), Optional.empty(),
+                    table.currentSnapshot().snapshotId()));
+            createReportedFile(table, delete);
+            txn.addCommitData(commitBytes(positionDeleteItem(delete, 1L, seed)));
+            if (operation != WriteOperation.DELETE) {
+                createReportedFile(table, replacement);
+                txn.addCommitData(commitBytes(dataFileItem(replacement, 1L, 1L)));
+            }
+            catalog.loadTable(id).newDelete().deleteFile(seed).commit();
+            long beforeCommit = catalog.loadTable(id).currentSnapshot().snapshotId();
+
+            DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(failure.getMessage().contains("Cannot commit, missing data files:"), failure.getMessage());
+            Assertions.assertEquals(beforeCommit, reloadCurrentSnapshot(catalog, id).snapshotId());
+            Assertions.assertTrue(currentDataFiles(catalog.loadTable(id)).isEmpty());
+            assertReportedFileDeleted(table, delete);
+            if (operation != WriteOperation.DELETE) {
+                assertReportedFileDeleted(table, replacement);
+            }
+        } finally {
+            txn.close();
+        }
+    }
+
+    @ParameterizedTest
+    @CsvSource({"DELETE,true,0", "DELETE,false,0", "DELETE,false,1",
+            "UPDATE,true,0", "UPDATE,false,0", "UPDATE,false,1",
+            "MERGE,true,0", "MERGE,false,0", "MERGE,false,1"})
+    public void rowLevelWritesKeepFilesAfterPublicationAttempt(WriteOperation operation,
+            boolean unknown, int retries) throws Exception {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props("format-version", "2", "commit.retry.num-retries", String.valueOf(retries)));
+        String location = "s3://b/" + UUID.randomUUID() + "/";
+        String seed = location + "seed.parquet";
+        String delete = location + "delete.parquet";
+        String replacement = location + "replacement.parquet";
+        table.newAppend().appendFile(dataFile(table.spec(), seed, 1L)).commit();
+        TableOperations realOps = ((HasTableOperations) table).operations();
+        AtomicInteger attempts = new AtomicInteger();
+        AtomicReference<Snapshot> publishedSnapshot = new AtomicReference<>();
+        AtomicReference<List<DataFile>> publishedDataFiles = new AtomicReference<>();
+        TableOperations lostResponseOps = (TableOperations) Proxy.newProxyInstance(
+                TableOperations.class.getClassLoader(), new Class<?>[] {TableOperations.class},
+                (proxy, method, args) -> {
+                    if ("commit".equals(method.getName())) {
+                        attempts.incrementAndGet();
+                        invokeUnwrapped(realOps, method, args);
+                        // Capture publication before a simulated definite failure lets SDK cleanup run.
+                        Table published = catalog.loadTable(id);
+                        publishedSnapshot.set(published.currentSnapshot());
+                        publishedDataFiles.set(currentDataFiles(published));
+                        if (unknown) {
+                            throw new CommitStateUnknownException(new IOException("lost commit response"));
+                        }
+                        throw new CommitFailedException("lost commit response");
+                    }
+                    return invokeUnwrapped(realOps, method, args);
+                });
+        IcebergConnectorTransaction txn = txnFor(opsReturning(new BaseTable(lostResponseOps, table.name())),
+                new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "t1", new IcebergWriteContext(
+                    operation, false, Collections.emptyMap(), Optional.empty(),
+                    table.currentSnapshot().snapshotId()));
+            createReportedFile(table, delete);
+            txn.addCommitData(commitBytes(positionDeleteItem(delete, 1L, seed)));
+            if (operation != WriteOperation.DELETE) {
+                createReportedFile(table, replacement);
+                txn.addCommitData(commitBytes(dataFileItem(replacement, 1L, 1L)));
+            }
+            Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+            Assertions.assertTrue(attempts.get() > 0, "the metadata publication was actually attempted");
+            Assertions.assertTrue(table.io().newInputFile(delete).exists());
+            if (operation != WriteOperation.DELETE) {
+                Assertions.assertTrue(table.io().newInputFile(replacement).exists());
+                Assertions.assertTrue(publishedDataFiles.get().stream()
+                        .anyMatch(file -> replacement.equals(file.path().toString())));
+            }
+            Assertions.assertEquals("1", publishedSnapshot.get().summary().get("added-delete-files"));
         } finally {
             txn.close();
         }
@@ -2245,7 +2381,7 @@ public class IcebergConnectorTransactionTest {
         }
     }
 
-    private static void runNullStringPartitionDelete(boolean json, String concurrentValue) {
+    private static void runNullStringPartitionDelete(boolean json, String concurrentValue) throws IOException {
         PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -2276,6 +2412,21 @@ public class IcebergConnectorTransactionTest {
         }
         txn.addCommitData(commitBytes(del));
         txn.commit();
+        int matchedDeletes = 0;
+        try (CloseableIterable<FileScanTask> tasks = catalog.loadTable(id).newScan().planFiles()) {
+            for (FileScanTask task : tasks) {
+                if (seedPath.equals(task.file().path().toString())) {
+                    for (DeleteFile delete : task.deletes()) {
+                        if (del.getFilePath().equals(delete.path().toString())) {
+                            Assertions.assertEquals("null", delete.partition().get(0, String.class));
+                            matchedDeletes++;
+                        }
+                    }
+                }
+            }
+        }
+        Assertions.assertEquals(1, matchedDeletes, "the literal-null delete must apply to the seed file");
+        txn.close();
     }
 
     @Test
