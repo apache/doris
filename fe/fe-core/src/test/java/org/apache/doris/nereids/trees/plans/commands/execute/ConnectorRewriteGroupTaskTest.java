@@ -17,19 +17,27 @@
 
 package org.apache.doris.nereids.trees.plans.commands.execute;
 
+import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.nereids.trees.plans.commands.insert.ConnectorRewriteExecutor;
+import org.apache.doris.nereids.trees.plans.commands.insert.RewriteTableCommand;
+import org.apache.doris.qe.AutoCloseConnectContext;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.scheduler.exception.JobException;
 
 import com.google.common.collect.ImmutableSet;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
+import org.mockito.MockedConstruction;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.mockito.stubbing.Answer;
 
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
@@ -65,6 +73,83 @@ public class ConnectorRewriteGroupTaskTest {
                         failure.set(error);
                     }
                 });
+    }
+
+    @Test
+    public void onlyTrackedGroupsExposeLineageForTheTargetTable() throws Exception {
+        var paths = ImmutableSet.of("part.parquet");
+        checkRewriteContext(new ConnectorRewriteGroup(paths, 1, 1024L, 0, "group-1", true), Outcome.SUCCESS);
+        checkRewriteContext(new ConnectorRewriteGroup(paths, 1, 1024L, 0, "group-2", false), Outcome.SUCCESS);
+        checkRewriteContext(new ConnectorRewriteGroup(paths, 1, 1024L, 0), Outcome.SUCCESS);
+    }
+
+    @Test
+    public void failedAndCancelledGroupsRestoreTheWorkerContext() throws Exception {
+        var tracked = new ConnectorRewriteGroup(ImmutableSet.of("part.parquet"), 1, 1024L, 0, "group-1", true);
+        checkRewriteContext(tracked, Outcome.PLAN_FAILURE);
+        checkRewriteContext(tracked, Outcome.CANCEL);
+    }
+
+    private enum Outcome {
+        SUCCESS, PLAN_FAILURE, CANCEL
+    }
+
+    private void checkRewriteContext(ConnectorRewriteGroup group, Outcome outcome) throws Exception {
+        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        ExternalTable table = Mockito.mock(ExternalTable.class, Mockito.RETURNS_DEEP_STUBS);
+        Mockito.when(table.getId()).thenReturn(99L);
+        Mockito.when(table.getCatalog().getName()).thenReturn("catalog");
+        Mockito.when(table.getDbName()).thenReturn("db");
+        Mockito.when(table.getName()).thenReturn("target");
+        ConnectorTransaction tx = Mockito.mock(ConnectorTransaction.class);
+        ConnectorRewriteExecutor writer = Mockito.mock(ConnectorRewriteExecutor.class);
+        Mockito.when(writer.getCoordinator()).thenReturn(Mockito.mock(Coordinator.class));
+
+        try (MockedStatic<Env> current = Mockito.mockStatic(Env.class)) {
+            current.when(Env::getCurrentEnv).thenReturn(env);
+            ConnectContext parent = new ConnectContext();
+            parent.getSessionVariable().setEnableSqlCache(false);
+            parent.setSyntheticWriteColTargetTableId(101L);
+            var task = new ConnectorRewriteGroupTask(group, 7L, tx, table, parent, null);
+
+            // Observe the real group context at the planner boundary without scheduling a BE write.
+            Answer<ConnectorRewriteExecutor> planGroup = invocation -> {
+                ConnectContext ctx = invocation.getArgument(0);
+                Assertions.assertSame(ctx, ConnectContext.get());
+                Assertions.assertNotSame(parent, ctx);
+                Assertions.assertFalse(ctx.needsSyntheticWriteColForTable(101L));
+                Assertions.assertEquals(group.isIncludeSyntheticPassthrough(), ctx.needsSyntheticWriteColForTable(99L));
+                Assertions.assertSame(tx, ctx.getStatementContext().getRewriteSharedTransaction());
+                Assertions.assertEquals(group.getGroupId(), ctx.getStatementContext().getRewriteGroupId());
+                if (outcome == Outcome.PLAN_FAILURE) {
+                    throw new IllegalStateException("injected planning failure");
+                }
+                if (outcome == Outcome.CANCEL) {
+                    task.cancel();
+                    StmtExecutor executor = invocation.getArgument(1);
+                    Assertions.assertNotNull(executor.getPendingCancelReason());
+                    ctx.getState().setError("cancelled during rewrite");
+                }
+                return writer;
+            };
+            try (AutoCloseConnectContext worker = new AutoCloseConnectContext(parent);
+                    MockedConstruction<RewriteTableCommand> plans = Mockito.mockConstruction(
+                            RewriteTableCommand.class, (plan, ignored) ->
+                                    Mockito.when(plan.initPlan(Mockito.any(), Mockito.any())).thenAnswer(planGroup))) {
+                if (outcome == Outcome.SUCCESS) {
+                    task.execute();
+                    Mockito.verify(writer).executeSingleInsert(Mockito.any());
+                } else {
+                    var failure = Assertions.assertThrows(JobException.class, task::execute);
+                    String message = outcome == Outcome.CANCEL
+                            ? "cancelled during rewrite" : "injected planning failure";
+                    Assertions.assertTrue(failure.getMessage().contains(message), failure::getMessage);
+                }
+                Assertions.assertEquals(1, plans.constructed().size());
+                Assertions.assertSame(worker.connectContext, ConnectContext.get());
+                Assertions.assertTrue(parent.needsSyntheticWriteColForTable(101L));
+            }
+        }
     }
 
     @Test

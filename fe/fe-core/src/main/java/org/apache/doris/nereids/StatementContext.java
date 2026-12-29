@@ -438,7 +438,6 @@ public class StatementContext implements Closeable {
     // the connector's planWrite resolves the SAME transaction (rather than each group opening its own).
     private ConnectorTransaction rewriteSharedTransaction = null;
     private String rewriteGroupId = null;
-    private boolean rewriteIncludeSyntheticPassthrough = false;
     private boolean hasNestedColumns;
     private boolean queryStatsRecorded = false;
 
@@ -2493,14 +2492,6 @@ public class StatementContext implements Closeable {
 
     public String getRewriteGroupId() {
         return this.rewriteGroupId;
-    }
-
-    public void setRewriteIncludeSyntheticPassthrough(boolean includeSyntheticPassthrough) {
-        this.rewriteIncludeSyntheticPassthrough = includeSyntheticPassthrough;
-    }
-
-    public boolean isRewriteIncludeSyntheticPassthrough() {
-        return this.rewriteIncludeSyntheticPassthrough;
     }
 
     public boolean hasNestedColumns() {
