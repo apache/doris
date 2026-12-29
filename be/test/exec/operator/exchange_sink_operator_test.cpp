@@ -19,6 +19,7 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <memory>
 #include <thread>
 #include <vector>
@@ -26,7 +27,9 @@
 #include "common/config.h"
 #include "core/block/block.h"
 #include "core/data_type/data_type_number.h"
+#include "exec/exchange/vdata_stream_recvr.h"
 #include "exec/operator/operator_helper.h"
+#include "runtime/memory/mem_tracker.h"
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_data_stream_sender.h"
 #include "testutil/mock/mock_descriptors.h"
@@ -143,6 +146,210 @@ auto test_for_no_partitioned(std::vector<ChannelInfo> channel_info) {
             EXPECT_EQ(channel_info[i].is_local, c->is_local());
         }
     }
+}
+
+// Two queues are necessary. With one queue, the sender has no alternative.
+// Use real channels and receivers. Only the receiver lookup uses a test double.
+struct RandomLocalSink {
+    struct LocalChannel final : Channel {
+        using Channel::Channel;
+        Status _find_local_recvr(RuntimeState*) override { return Status::OK(); }
+    };
+
+    Status init() {
+        RETURN_IF_ERROR(op.prepare(&ctx.state));
+        auto state = std::make_unique<MockExchangeLocalState>(&op, &ctx.state);
+        local = state.get();
+        for (int id : {1, 2}) {
+            const auto instance = create_TUniqueId(1, id);
+            auto channel = std::make_shared<LocalChannel>(local, TNetworkAddress {}, instance, 0);
+            channel->_is_local = true;
+            // The receiver measures bytes. One INT row fills a queue with a one-byte limit.
+            constexpr size_t queue_limit_bytes = 1;
+            channel->_local_recvr = std::make_shared<VDataStreamRecvr>(
+                    nullptr,
+                    ctx.profile.AddHighWaterMarkCounter("ReceiverMemory", TUnit::BYTES, "", 1),
+                    &ctx.state, instance, 0, 1, false, &ctx.profile, queue_limit_bytes);
+            local->channels.push_back(channel);
+        }
+        local->_working_channels_count = 2;
+        LocalSinkStateInfo info {.task_idx = 0,
+                                 .parent_profile = &ctx.profile,
+                                 .sender_id = 0,
+                                 .shared_state = nullptr,
+                                 .shared_state_map = {},
+                                 .tsink = TDataSink {}};
+        RETURN_IF_ERROR(local->init(&ctx.state, info));
+        ctx.state.emplace_sink_local_state(0, std::move(state));
+        RETURN_IF_ERROR(local->open(&ctx.state));
+
+        // init() changes the channel order. Name the first queue A and the second queue B.
+        a = local->channels[0]->_local_recvr;
+        b = local->channels[1]->_local_recvr;
+        return Status::OK();
+    }
+
+    Status send(int value, bool eos = false) {
+        auto block = ColumnHelper::create_block<DataTypeInt32>({value});
+        return op.sink(&ctx.state, &block, eos);
+    }
+
+    // Check the complete block. An extra row or a different value must fail this check.
+    static void read(const std::shared_ptr<VDataStreamRecvr>& receiver, int expected) {
+        Block block;
+        bool eos = false;
+        ASSERT_TRUE(receiver->get_next(&block, &eos).ok());
+        ASSERT_FALSE(eos);
+        EXPECT_TRUE(ColumnHelper::block_equal(ColumnHelper::create_block<DataTypeInt32>({expected}),
+                                              block));
+    }
+
+    static void check_eos(const std::shared_ptr<VDataStreamRecvr>& receiver) {
+        Block block;
+        bool eos = false;
+        ASSERT_TRUE(receiver->get_next(&block, &eos).ok());
+        EXPECT_TRUE(eos);
+        EXPECT_TRUE(block.empty());
+        EXPECT_EQ(0, receiver->_mem_tracker->consumption());
+    }
+
+    OperatorContext ctx;
+    MockExchangeSinkOperatorX op {ctx, TPartitionType::RANDOM};
+    MockExchangeLocalState* local = nullptr;
+    std::shared_ptr<VDataStreamRecvr> a;
+    std::shared_ptr<VDataStreamRecvr> b;
+};
+
+TEST(ExchangeSinkOperatorTest, RandomOneFullLocalQueueDoesNotBlock) {
+    RandomLocalSink sink;
+    ASSERT_TRUE(sink.init().ok());
+
+    // Leave the only row in A. B can still accept the next block.
+    ASSERT_TRUE(sink.send(1).ok());
+    ASSERT_FALSE(sink.a->get_local_channel_dependency(0)->ready());
+    ASSERT_TRUE(sink.b->get_local_channel_dependency(0)->ready());
+
+    // PipelineTask checks each dependency before it reads the next block.
+    // The old code stopped at A. No second row is necessary to detect the stall.
+    const auto dependencies = sink.local->dependencies();
+    ASSERT_FALSE(dependencies.empty());
+    for (auto* dep : dependencies) {
+        ASSERT_FALSE(dep->is_blocked([] {})) << "Queue B is writable";
+    }
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.a, 1));
+    sink.a->close();
+    sink.b->close();
+}
+
+TEST(ExchangeSinkOperatorTest, RandomSkipsFullQueueForFinalBlock) {
+    RandomLocalSink sink;
+    ASSERT_TRUE(sink.init().ok());
+
+    // A is the first choice. Another sender fills A before this sender has its block.
+    auto other = ColumnHelper::create_block<DataTypeInt32>({1});
+    sink.a->add_block(&other, 0, true);
+    ASSERT_FALSE(sink.a->get_local_channel_dependency(0)->ready());
+    ASSERT_FALSE(sink.local->finishdependency()->ready());
+
+    // Send the last row to B. Both queues must receive EOS after their data.
+    ASSERT_TRUE(sink.send(2, true).ok());
+    EXPECT_TRUE(sink.local->finishdependency()->ready());
+    EXPECT_EQ(1, sink.local->local_sent_rows()->value());
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.a, 1));
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.b, 2));
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::check_eos(sink.a));
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::check_eos(sink.b));
+    sink.a->close();
+    sink.b->close();
+}
+
+TEST(ExchangeSinkOperatorTest, RandomReusesSlowQueueCallback) {
+    RandomLocalSink sink;
+    ASSERT_TRUE(sink.init().ok());
+    ASSERT_TRUE(sink.send(1).ok());
+    ASSERT_TRUE(sink.send(2).ok());
+
+    // Both queues are full. Read only B. Its callback must wake the sender.
+    auto slow = sink.a->get_local_channel_dependency(0);
+    auto* write = sink.local->dependencies().front();
+    int wakeups = 0;
+    ASSERT_TRUE(write->is_blocked([&] { ++wakeups; }));
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.b, 2));
+    ASSERT_EQ(1, wakeups);
+    ASSERT_TRUE(write->ready());
+
+    // One more row fills B again. A still has the first callback.
+    // A second wait must not add a second callback to A.
+    ASSERT_TRUE(sink.send(3).ok());
+    ASSERT_TRUE(write->is_blocked([&] { ++wakeups; }));
+    EXPECT_EQ(1, slow->_callbacks.size());
+
+    // Cancellation wakes the sender. Later notifications must not wake it again.
+    write->set_always_ready();
+    EXPECT_EQ(2, wakeups);
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.a, 1));
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.b, 3));
+    EXPECT_EQ(2, wakeups);
+    sink.a->close();
+    sink.b->close();
+}
+
+TEST(ExchangeSinkOperatorTest, RandomInFlightBlockUsesLastWritableQueue) {
+    RandomLocalSink sink;
+    ASSERT_TRUE(sink.init().ok());
+    ASSERT_TRUE(sink.send(1).ok());
+    auto* write = sink.local->dependencies().front();
+    ASSERT_TRUE(write->ready());
+
+    // A is full. B permits this sender to read row 3.
+    // Another sender puts row 2 in B before this sender can send row 3.
+    auto other = ColumnHelper::create_block<DataTypeInt32>({2});
+    sink.b->add_block(&other, 0, true);
+    ASSERT_TRUE(sink.send(3).ok());
+
+    // B must contain both rows. The sender must wait until B releases both blocks.
+    ASSERT_FALSE(write->ready());
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.b, 2));
+    EXPECT_FALSE(write->ready());
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.b, 3));
+    EXPECT_TRUE(write->ready());
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.a, 1));
+    sink.a->close();
+    sink.b->close();
+}
+
+TEST(ExchangeSinkOperatorTest, RandomReceiverClosesBeforeLastBlock) {
+    RandomLocalSink sink;
+    ASSERT_TRUE(sink.init().ok());
+
+    // A closes before it accepts the only row. B must receive that row once and then EOS.
+    sink.a->close();
+    ASSERT_TRUE(sink.send(1, true).ok());
+    EXPECT_TRUE(sink.local->finishdependency()->ready());
+    EXPECT_EQ(1, sink.local->local_sent_rows()->value());
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::read(sink.b, 1));
+    ASSERT_NO_FATAL_FAILURE(RandomLocalSink::check_eos(sink.b));
+    sink.b->close();
+}
+
+TEST(ExchangeSinkOperatorTest, RandomConcurrentDrainWakesOnce) {
+    RandomLocalSink sink;
+    ASSERT_TRUE(sink.init().ok());
+    ASSERT_TRUE(sink.send(1).ok());
+    ASSERT_TRUE(sink.send(2).ok());
+
+    // One row in each queue blocks the sender. Either queue can become writable first.
+    // The two callbacks must produce only one wakeup for this wait.
+    auto* write = sink.local->dependencies().front();
+    std::atomic<int> wakeups = 0;
+    ASSERT_TRUE(write->is_blocked([&] { ++wakeups; }));
+    std::thread drain([&] { RandomLocalSink::read(sink.a, 1); });
+    RandomLocalSink::read(sink.b, 2);
+    drain.join();
+    EXPECT_EQ(1, wakeups.load());
+    EXPECT_TRUE(write->ready());
+    sink.a->close();
+    sink.b->close();
 }
 
 TEST(ExchangeSinkOperatorTest, test_remote_and_local) {

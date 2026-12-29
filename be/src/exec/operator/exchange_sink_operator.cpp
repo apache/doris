@@ -25,6 +25,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <string>
 
@@ -52,6 +53,125 @@ bool ExchangeSinkLocalState::transfer_large_data_by_brpc() const {
 }
 
 static const std::string wait_for_dependency_timer_name = "WaitForDependencyTime";
+
+// A RANDOM sender can send one block to any one of its local queues.
+// For example, if A is full and B is writable, send the block to B.
+// If both queues are full, wait until either queue signals that it is writable.
+// Give the scheduler one dependency for this decision. Separate dependencies
+// would make the sender wait for A even when B can accept the block.
+class ExchangeSinkLocalState::RandomLocalDependency final : public Dependency {
+public:
+    RandomLocalDependency(int operator_id, int node_id, const std::vector<int>& ids,
+                          const std::vector<std::shared_ptr<Channel>>& channels)
+            : Dependency(operator_id, node_id, "RandomLocalDependency", true) {
+        for (int id : ids) {
+            _targets.push_back({id, channels[id]->get_local_channel_dependency()});
+        }
+    }
+
+    int select_channel() {
+        // Another sender can fill a queue while this task reads the input block.
+        // Check the queues again. If all are full, keep the previous choice.
+        // For example, if B was the only writable queue, send this block to B.
+        // The queue limit is soft. Check it again before reading the next block.
+        _find_writable();
+        return _targets[_next].id;
+    }
+
+    bool retire_channel() {
+        // A closed receiver cannot accept another block. Keep its slot because
+        // a pending callback uses the original index to identify its queue.
+        _targets[_next].dep.reset();
+        for (size_t i = 0; i < _targets.size(); ++i) {
+            _next = (_next + 1) % _targets.size();
+            if (_targets[_next].dep) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void advance() {
+        // Start at the next queue so that writable queues take turns.
+        _next = (_next + 1) % _targets.size();
+        prepare();
+    }
+
+    // Call this before the first input block and after each non-final block.
+    void prepare() {
+        if (_find_writable()) {
+            return;
+        }
+        // A receiver can free space between the first check and registration.
+        // Hold the sender lock until we select a queue or block the sender.
+        // The queue releases its dependency lock before it calls _wake_up().
+        std::lock_guard lock(_lock);
+        bool active = false;
+        for (size_t i = 0; i < _targets.size(); ++i) {
+            auto& target = _targets[i];
+            if (!target.dep) {
+                continue;
+            }
+            active = true;
+            if (!target.has_pending_wake_up_callback) {
+                // The queue can outlive the sender. Keep only a weak reference.
+                target.has_pending_wake_up_callback =
+                        target.dep->is_blocked([weak = weak_from_this(), i] {
+                            if (auto self = weak.lock()) {
+                                static_cast<RandomLocalDependency&>(*self)._wake_up(i);
+                            }
+                        });
+            }
+            // is_blocked() returns false if the queue is already writable.
+            // A queue with a pending callback can also be writable now.
+            if (!target.has_pending_wake_up_callback || target.dep->ready()) {
+                _next = i;
+                return;
+            }
+        }
+        // If all receivers have closed, no queue can wake the sender.
+        if (active) {
+            _block_locked(lock);
+        }
+    }
+
+private:
+    bool _find_writable() {
+        for (size_t offset = 0; offset < _targets.size(); ++offset) {
+            size_t i = (_next + offset) % _targets.size();
+            if (const auto& dep = _targets[i].dep; dep && dep->ready()) {
+                _next = i;
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void _wake_up(size_t i) {
+        std::unique_lock lock(_lock);
+        _targets[i].has_pending_wake_up_callback = false;
+        // Only the first callback for this wait can select a queue.
+        // Store the index before waking the sender. While the sender is ready,
+        // only the sender can change _next.
+        if (!_ready && _targets[i].dep) {
+            _next = i;
+            _set_ready(std::move(lock));
+        }
+    }
+
+    struct Target {
+        int id;
+        DependencySPtr dep;
+        // True if this sender already has a wake-up callback for this queue.
+        // If B wakes the sender while A stays full, A's flag stays true.
+        // On the next wait, the sender reuses A's callback.
+        // Only the callback for this queue clears the flag in _wake_up().
+        // The sender lock protects this flag.
+        bool has_pending_wake_up_callback = false;
+    };
+    std::vector<Target> _targets;
+    size_t _next = 0; // Index in _targets. Target::id is the index in channels.
+};
 
 Status ExchangeSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& info) {
     RETURN_IF_ERROR(Base::init(state, info));
@@ -125,9 +245,17 @@ Status ExchangeSinkLocalState::init(RuntimeState* state, LocalSinkStateInfo& inf
         _sink_buffer->set_dependency(state->fragment_instance_id().lo, _queue_dependency, this);
     }
 
-    // Broadcast with remote destinations uses the RPC queue dependency for all
-    // destinations, including local ones. Other local channels use receiver backpressure.
-    if (!_uses_broadcast_buffer()) {
+    // Combine local dependencies only when a RANDOM sender can choose a queue.
+    // Keep the RPC dependency separate. A broadcast with remote destinations
+    // uses the RPC dependency for all destinations, including the local ones.
+    if (_part_type == TPartitionType::RANDOM && !p._dest_is_merge && local_size > 1) {
+        _random_local = std::make_shared<RandomLocalDependency>(
+                _parent->operator_id(), _parent->node_id(), local_channel_ids, channels);
+        _random_local->prepare();
+        _local_channels_dependency.push_back(_random_local);
+        _wait_channel_timer.push_back(common_profile()->add_nonzero_counter(
+                "WaitForAnyLocalChannel", TUnit::TIME_NS, wait_for_dependency_timer_name, 1));
+    } else if (!_uses_broadcast_buffer()) {
         for (int idx : local_channel_ids) {
             if (auto dep = channels[idx]->get_local_channel_dependency()) {
                 _local_channels_dependency.push_back(std::move(dep));
@@ -545,6 +673,21 @@ Status ExchangeSinkOperatorX::sink_impl(RuntimeState* state, Block* block, bool 
                 }
             }
         }
+    } else if (auto& random = local_state._random_local) {
+        do {
+            local_state.current_channel_idx = random->select_channel();
+            RETURN_IF_ERROR(send_to_current_channel());
+            if (!local_state.channels[local_state.current_channel_idx]->is_receiver_eof()) {
+                // The common close loop sends EOS to all remaining channels.
+                // The final block needs no queue for a subsequent write.
+                if (!eos) {
+                    random->advance();
+                }
+                break;
+            }
+            // A local receiver that returns EOF did not accept the block.
+            // Try the same block, including its EOS flag, on another live channel.
+        } while (random->retire_channel());
     } else if (_part_type == TPartitionType::RANDOM) {
         if (!local_state.local_channel_ids.empty()) {
             const auto& ids = local_state.local_channel_ids;
