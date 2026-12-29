@@ -269,14 +269,17 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
 
             def pk = "t_pk_${fmt}"
             def checkValues = { expected ->
-                [true, false].each { force ->
-                    def hint = """/*+ SET_VAR(force_jni_scanner=${force}, enable_file_scanner_v2=true,
-                            enable_paimon_rust_reader=true) */"""
-                    assertEquals(expected, sql("SELECT ${hint} id,v FROM ${pk} ORDER BY id"))
-                    def queryId = sql("SELECT last_query_id()")[0][0].toString()
-                    profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
-                            force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
-                    assertEquals([[null]], sql("SELECT ${hint} v FROM ${pk} WHERE id=2"))
+                // Compaction can make a primary-key split eligible for native reads.
+                try (def point = paimonRustReaderPoint("test_paimon_rust_tables_catalog")) {
+                    [true, false].each { force ->
+                        def hint = """/*+ SET_VAR(force_jni_scanner=${force}, enable_file_scanner_v2=true,
+                                enable_paimon_rust_reader=true) */"""
+                        assertEquals(expected, sql("SELECT ${hint} id,v FROM ${pk} ORDER BY id"))
+                        def queryId = sql("SELECT last_query_id()")[0][0].toString()
+                        profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
+                                force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
+                        assertEquals([[null]], sql("SELECT ${hint} v FROM ${pk} WHERE id=2"))
+                    }
                 }
             }
             sql "INSERT INTO ${pk} SELECT 1,101 UNION ALL SELECT 2,NULL"
@@ -578,11 +581,13 @@ suite("test_paimon_rust_write_tables", "p0,external,paimon,nonConcurrent") {
         checkWriter()
         qt_fixed_summary "SELECT COUNT(*), MIN(id), MAX(id) FROM t_fixed"
         compareWithSpark("t_fixed")
-        order_qt_fixed_rust_reader """SELECT /*+ SET_VAR(enable_file_scanner_v2=true,
-            enable_paimon_rust_reader=true, force_jni_scanner=false) */ *
-            FROM t_fixed WHERE id < 100 ORDER BY id"""
-        String readQueryId = sql("SELECT last_query_id()")[0][0].toString()
-        profiles.getProfile(readQueryId, ["PaimonRustReader", "Profile Completion State: COMPLETE"])
+        try (def point = paimonRustReaderPoint("test_paimon_rust_tables_catalog")) {
+            order_qt_fixed_rust_reader """SELECT /*+ SET_VAR(enable_file_scanner_v2=true,
+                enable_paimon_rust_reader=true, force_jni_scanner=false) */ *
+                FROM t_fixed WHERE id < 100 ORDER BY id"""
+            String readQueryId = sql("SELECT last_query_id()")[0][0].toString()
+            profiles.getProfile(readQueryId, ["PaimonRustReader", "Profile Completion State: COMPLETE"])
+        }
 
         // These keys require the SDK's bucket hash rather than Doris native routing.
         // Updating the Java key must stay in the same bucket and leave exactly one row.

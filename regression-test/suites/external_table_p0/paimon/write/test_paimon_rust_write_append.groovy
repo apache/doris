@@ -266,13 +266,16 @@ suite("test_paimon_rust_write_append", "p0,external,paimon,nonConcurrent") {
             def expected = [[1,-7L,-123.45,"1969-12-31","1969-12-31 23:59:59.123456",2,1,null,2,7,null,null],
                             [2,null,null,null,null,null,null,null,null,null,null,null],
                             [3,4294967297L,null,null,null,1,3,null,1,9,null,"new"]]
-            [true, false].each { force ->
-                assertEquals(expected, sql("""SELECT /*+ SET_VAR(force_jni_scanner=${force},
-                        enable_file_scanner_v2=true, enable_paimon_rust_reader=true) */
-                        ${evolvedProjection} FROM ${name} ORDER BY id"""))
-                def queryId = sql("SELECT last_query_id()")[0][0].toString()
-                profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
-                        force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
+            // Raw Avro files prefer native reads even when Rust is enabled.
+            try (def point = paimonRustReaderPoint("test_paimon_rust_write_catalog")) {
+                [true, false].each { force ->
+                    assertEquals(expected, sql("""SELECT /*+ SET_VAR(force_jni_scanner=${force},
+                            enable_file_scanner_v2=true, enable_paimon_rust_reader=true) */
+                            ${evolvedProjection} FROM ${name} ORDER BY id"""))
+                    def queryId = sql("SELECT last_query_id()")[0][0].toString()
+                    profiles.getProfile(queryId, ["FileScannerV2", "Profile Completion State: COMPLETE",
+                            force ? "PaimonJniReadBatchCalls" : "PaimonRustReader"])
+                }
             }
         }
 
