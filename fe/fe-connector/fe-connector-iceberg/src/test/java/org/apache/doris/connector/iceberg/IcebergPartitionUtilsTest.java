@@ -23,14 +23,17 @@ import org.apache.doris.connector.spi.ConnectorPartitionInfo;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartition;
 import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
@@ -40,6 +43,7 @@ import org.apache.iceberg.types.Types;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.lang.reflect.Proxy;
 import java.math.BigDecimal;
 import java.nio.ByteBuffer;
 import java.time.LocalDateTime;
@@ -163,10 +167,75 @@ public class IcebergPartitionUtilsTest {
         table.updateSpec().removeField("ts_day").addField(Expressions.month("ts")).commit();
         Assertions.assertEquals(1, table.spec().specId());
         appendRangeFile(table, table.spec(), "ts_month=649", 5000);
+        appendRangeFile(table, table.spec(), "ts_month=649", 1);
+        table.rewriteManifests().clusterBy(file -> 0).commit();
+        Assertions.assertEquals(5001L, table.currentSnapshot().dataManifests(table.io()).stream()
+                .mapToLong(manifest -> manifest.existingRowsCount()).sum());
 
         List<ConnectorMvccPartition> parts = IcebergPartitionUtils
                 .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
-        Assertions.assertEquals(List.of(5000L), parts.stream().map(ConnectorMvccPartition::getRowCount).toList());
+        Assertions.assertEquals(List.of(5001L), parts.stream().map(ConnectorMvccPartition::getRowCount).toList());
+    }
+
+    @Test
+    public void overflowingPartitionCountDoesNotPublishZero() {
+        PartitionSpec day = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, day);
+        for (long rows : List.of(Long.MAX_VALUE, Long.MAX_VALUE - 1, 3L)) {
+            table.newFastAppend().appendFile(DataFiles.builder(day).withPath("s3://b/" + rows + ".parquet")
+                    .withFileSizeInBytes(100).withRecordCount(rows).withPartitionPath("ts_day=2024-01-02")
+                    .withFormat(FileFormat.PARQUET).build()).commit();
+        }
+        Assertions.assertEquals(3, table.currentSnapshot().dataManifests(table.io()).size());
+        List<ConnectorMvccPartition> parts = IcebergPartitionUtils
+                .buildMvccPartitionView(table, table.currentSnapshot().snapshotId()).getPartitions();
+        Assertions.assertEquals(1, parts.size());
+        Assertions.assertEquals(ConnectorPartitionInfo.UNKNOWN, parts.get(0).getRowCount());
+    }
+
+    @Test
+    public void retainedAliasesSuppressBoundsForEitherSdkAlias() {
+        PartitionSpec month = PartitionSpec.builderFor(RELATED_SCHEMA).month("ts", "p").build();
+        Table table = tableWith(RELATED_SCHEMA, month);
+        appendRangeFile(table, month, "p=648", 10);
+        long oldMonth = table.currentSnapshot().snapshotId();
+        table.updateSpec().renameField("p", "retired_month").commit();
+        appendRangeFile(table, table.spec(), "retired_month=648", 20);
+        long renamedMonth = table.currentSnapshot().snapshotId();
+        table.updateSpec().removeField("retired_month").addField("p", Expressions.day("ts")).commit();
+        appendRangeFile(table, table.spec(), "p=1971-10-11", 100);
+        appendRangeFile(table, table.spec(), "p=2025-03-01", 1);
+        table.updateSpec().removeField("p").addField(Expressions.year("ts")).commit();
+        appendRangeFile(table, table.spec(), "ts_year=1", 1);
+        appendRangeFile(table, table.spec(), "ts_year=54", 1);
+        long pinned = table.currentSnapshot().snapshotId();
+
+        for (boolean chooseRenamed : List.of(false, true)) {
+            // Force both aliases the SDK can keep on a tie by making a different origin strictly newer.
+            Table chosen = new BaseTable(((HasTableOperations) table).operations(), table.name()) {
+                @Override
+                public Snapshot snapshot(long id) {
+                    Snapshot snapshot = super.snapshot(id);
+                    if (id == oldMonth || id == renamedMonth) {
+                        return withTimestamp(snapshot, (id == renamedMonth) == chooseRenamed ? 2L : 1L);
+                    }
+                    return snapshot;
+                }
+            };
+            Assertions.assertEquals(chooseRenamed,
+                    IcebergPartitionUtils.listPartitionNames(chosen).contains("retired_month=648"));
+            List<ConnectorMvccPartition> parts = IcebergPartitionUtils
+                    .buildMvccPartitionView(chosen, pinned).getPartitions();
+            Assertions.assertEquals(List.of("p=20148", "ts_year=1", "ts_year=54"),
+                    parts.stream().map(ConnectorMvccPartition::getName).toList());
+            Assertions.assertTrue(parts.stream().allMatch(part -> part.getRowCount() == ConnectorPartitionInfo.UNKNOWN));
+        }
+    }
+
+    private static Snapshot withTimestamp(Snapshot snapshot, long timestamp) {
+        return Snapshot.class.cast(Proxy.newProxyInstance(Snapshot.class.getClassLoader(),
+                new Class<?>[] {Snapshot.class}, (proxy, method, args) ->
+                        method.getName().equals("timestampMillis") ? timestamp : method.invoke(snapshot, args)));
     }
 
     @Test

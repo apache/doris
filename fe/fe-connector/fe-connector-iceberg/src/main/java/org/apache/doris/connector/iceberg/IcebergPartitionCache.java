@@ -25,12 +25,17 @@ import org.apache.doris.connector.cache.MetaCacheSizeEstimate;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimator;
 import org.apache.doris.connector.cache.ScopePath;
 import org.apache.doris.connector.iceberg.IcebergPartitionUtils.IcebergRawPartition;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccPartitionView;
 
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.catalog.TableIdentifier;
 
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 import java.util.function.Supplier;
 
@@ -43,7 +48,8 @@ import java.util.function.Supplier;
  * data+delete manifest of the snapshot) was re-run per query and re-run 4~6 times per MTMV refresh, with no
  * cross-query reuse. The three consumers ({@code buildMvccPartitionView} for the MVCC/MTMV partition view,
  * {@code listPartitions} for {@code selectedPartitionNum}, {@code listPartitionNames} for SHOW PARTITIONS) all
- * funnel through it, so they share a single scan per metadata generation.
+ * funnel through it. Statistics-bearing RANGE reads use the full metadata identity, separate from
+ * plain partition listing, so listing cannot populate a value that skips bounds.
  *
  * <p><b>Metadata-generation-keyed.</b> A data commit yields a new snapshot id, while schema/spec IDs fence
  * metadata-only evolution that changes Iceberg's unified partition struct without changing the snapshot.
@@ -65,14 +71,35 @@ final class IcebergPartitionCache {
     static final class Key {
         final TableIdentifier id;
         final long snapshotId;
-        final int schemaId;
+        final long schemaId;
         final int specId;
+        final String tableUuid;
+        final String metadataLocation;
 
-        Key(TableIdentifier id, long snapshotId, int schemaId, int specId) {
+        Key(TableIdentifier id, long snapshotId, long schemaId, int specId) {
+            this(id, snapshotId, schemaId, specId, null, null);
+        }
+
+        private Key(TableIdentifier id, long snapshotId, long schemaId, int specId,
+                String tableUuid, String metadataLocation) {
             this.id = id;
             this.snapshotId = snapshotId;
             this.schemaId = schemaId;
             this.specId = specId;
+            this.tableUuid = tableUuid;
+            this.metadataLocation = metadataLocation;
+        }
+
+        static Key forRange(Table table, TableIdentifier id, long snapshotId, long schemaId) {
+            if (!(table instanceof HasTableOperations)) {
+                return null;
+            }
+            TableMetadata metadata = ((HasTableOperations) table).operations().current();
+            if (metadata.uuid() == null || metadata.metadataFileLocation() == null) {
+                return null;
+            }
+            return new Key(id, snapshotId, schemaId, metadata.defaultSpecId(),
+                    metadata.uuid(), metadata.metadataFileLocation());
         }
 
         @Override
@@ -87,12 +114,40 @@ final class IcebergPartitionCache {
             return snapshotId == that.snapshotId
                     && schemaId == that.schemaId
                     && specId == that.specId
-                    && Objects.equals(id, that.id);
+                    && Objects.equals(id, that.id)
+                    && Objects.equals(tableUuid, that.tableUuid)
+                    && Objects.equals(metadataLocation, that.metadataLocation);
         }
 
         @Override
         public int hashCode() {
-            return Objects.hash(id, snapshotId, schemaId, specId);
+            return Objects.hash(id, snapshotId, schemaId, specId, tableUuid, metadataLocation);
+        }
+    }
+
+    /** Derived RANGE views share the same exact metadata identity as their raw statistics. */
+    static final class RangeViews {
+        private final CatalogMetaCache owner;
+        private final MetaCache<Key, ConnectorMvccPartitionView> entry;
+
+        RangeViews(CatalogMetaCache owner, Map<String, String> properties) {
+            this.owner = owner;
+            CacheSpec spec = CacheSpec.fromProperties(properties, "iceberg", "partition_view",
+                    CacheSpec.of(true, 86400L, 1000L));
+            this.entry = owner.create(MetaCacheDefinition
+                    .<Key, ConnectorMvccPartitionView>builder("iceberg.mvcc-partition-view", spec,
+                            IcebergPartitionCache::scope)
+                    .budgetGroup("partition_view")
+                    .sizeEstimator(IcebergCacheSizeEstimator::estimateMvccPartitionViewEntry)
+                    .build());
+        }
+
+        ConnectorMvccPartitionView get(Key key, Supplier<ConnectorMvccPartitionView> loader) {
+            return entry.get(key, ignored -> loader.get());
+        }
+
+        void invalidateTable(String db, String table) {
+            owner.invalidateTable(db, table);
         }
     }
 

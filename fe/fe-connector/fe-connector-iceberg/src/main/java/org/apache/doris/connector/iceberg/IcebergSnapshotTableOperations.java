@@ -29,6 +29,7 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.encryption.EncryptionManager;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.LocationProvider;
+import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.util.ByteBuffers;
 
 import java.nio.ByteBuffer;
@@ -41,6 +42,7 @@ final class IcebergSnapshotTableOperations implements TableOperations {
     private final TableOperations delegate;
     private final TableMetadata metadata;
     private final FileIO readIO;
+    private final boolean deferredSnapshotHistory;
     private Cache<FileKeyIdentity, IcebergFileEncryption> fileKeys;
 
     IcebergSnapshotTableOperations(TableOperations delegate, TableMetadata metadata) {
@@ -51,6 +53,26 @@ final class IcebergSnapshotTableOperations implements TableOperations {
         this.readIO = readIO;
         this.delegate = Objects.requireNonNull(delegate, "delegate");
         this.metadata = Objects.requireNonNull(metadata, "metadata");
+        this.deferredSnapshotHistory = !IcebergCacheSizeEstimator.areSnapshotsLoaded(metadata)
+                || hasDeferredSnapshotHistory(delegate);
+    }
+
+    static boolean hasDeferredSnapshotHistory(Table table) {
+        if (table instanceof HasTableOperations) {
+            TableOperations operations = ((HasTableOperations) table).operations();
+            return hasDeferredSnapshotHistory(operations)
+                    || !IcebergCacheSizeEstimator.areSnapshotsLoaded(table);
+        }
+        return false;
+    }
+
+    private static boolean hasDeferredSnapshotHistory(TableOperations operations) {
+        while (operations instanceof IcebergAuthenticatedTableOperations) {
+            operations = ((IcebergAuthenticatedTableOperations) operations).delegate();
+        }
+        return operations instanceof IcebergSnapshotTableOperations
+                ? ((IcebergSnapshotTableOperations) operations).deferredSnapshotHistory
+                : DorisRESTSessionCatalog.hasDeferredSnapshotHistory(operations);
     }
 
     static Table v4ReadTable(Table table) {

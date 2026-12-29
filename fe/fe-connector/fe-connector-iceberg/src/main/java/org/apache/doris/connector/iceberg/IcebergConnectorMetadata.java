@@ -226,7 +226,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
     // (raw rows): a hit skips the derived-view BUILD, keyed by (db, table, snapshotId, schemaId). Two typed fields
     // because getMvccPartitionView and listPartitions return different derived types. Consumed by
     // getMvccPartitionView / listPartitions respectively.
-    private final ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache;
+    private final IcebergPartitionCache.RangeViews mvccPartitionViewCache;
     private final ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache;
     private final IcebergCatalogResourceTracker resourceTracker;
 
@@ -274,7 +274,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             ConnectorContext context, IcebergLatestSnapshotCache latestSnapshotCache,
             IcebergTableCache tableCache, IcebergPartitionCache partitionCache,
             IcebergCommentCache commentCache,
-            ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache,
+            IcebergPartitionCache.RangeViews mvccPartitionViewCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache) {
         this(catalogOps, catalogProps, context, latestSnapshotCache, tableCache, partitionCache, commentCache,
                 mvccPartitionViewCache, listPartitionsViewCache, null);
@@ -284,7 +284,7 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
             ConnectorContext context, IcebergLatestSnapshotCache latestSnapshotCache,
             IcebergTableCache tableCache, IcebergPartitionCache partitionCache,
             IcebergCommentCache commentCache,
-            ConnectorMetadataCache<ConnectorMvccPartitionView> mvccPartitionViewCache,
+            IcebergPartitionCache.RangeViews mvccPartitionViewCache,
             ConnectorMetadataCache<List<ConnectorPartitionInfo>> listPartitionsViewCache,
             IcebergCatalogResourceTracker resourceTracker) {
         this.catalogOps = catalogOps;
@@ -2901,11 +2901,12 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
                     return Optional.of(buildMvccPartitionViewUncached(session, iceHandle));
                 }
                 Table table = resolveTableForRead(session, iceHandle);
-                // A partition-spec commit does not create a snapshot or schema, so the spec id is a separate
-                // cache generation; omitting it can retain a stale derived view for the full cache TTL.
-                ConnectorTableKey key = new ConnectorTableKey(iceHandle.getDbName(),
-                        iceHandle.getTableName(), iceHandle.getSnapshotId(), iceHandle.getSchemaId(),
-                        table.spec().specId());
+                IcebergPartitionCache.Key key = IcebergPartitionCache.Key.forRange(table,
+                        TableIdentifier.of(iceHandle.getDbName(), iceHandle.getTableName()),
+                        iceHandle.getSnapshotId(), iceHandle.getSchemaId());
+                if (key == null || !IcebergPartitionUtils.canReusePartitionView(table)) {
+                    return Optional.of(buildMvccPartitionView(table, iceHandle));
+                }
                 return Optional.of(mvccPartitionViewCache.get(key,
                         () -> buildMvccPartitionView(table, iceHandle)));
             });
@@ -2985,7 +2986,8 @@ public class IcebergConnectorMetadata implements ConnectorMetadata {
         try {
             return executeAuthenticated(() -> {
                 Table table = resolveTableForRead(session, iceHandle);
-                return metadataVersion(table, iceHandle);
+                return IcebergPartitionUtils.canReusePartitionView(table)
+                        ? metadataVersion(table, iceHandle) : Optional.empty();
             });
         } catch (Exception e) {
             throw IcebergExceptionUtils.wrapTableLoadFailure(iceHandle, e,

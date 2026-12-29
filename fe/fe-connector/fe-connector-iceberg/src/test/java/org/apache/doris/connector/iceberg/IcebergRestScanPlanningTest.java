@@ -29,18 +29,22 @@ import org.apache.doris.kerberos.HadoopAuthenticator;
 import com.sun.net.httpserver.HttpServer;
 import org.apache.hadoop.security.UserGroupInformation;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.SupportsDistributedScanPlanning;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Namespace;
+import org.apache.iceberg.catalog.SessionCatalog.SessionContext;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
 import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.rest.DorisRESTSessionCatalog;
 import org.apache.iceberg.rest.Endpoint;
+import org.apache.iceberg.rest.HTTPClient;
 import org.apache.iceberg.rest.RESTCatalog;
 import org.apache.iceberg.rest.responses.ConfigResponse;
 import org.apache.iceberg.rest.responses.ConfigResponseParser;
@@ -225,6 +229,21 @@ public class IcebergRestScanPlanningTest {
         }
     }
 
+    @Test
+    public void effectiveRefsModeSurvivesHistoryHydration() throws Exception {
+        for (boolean serverRefs : List.of(false, true)) {
+            try (RestFixture fixture = new RestFixture(false, true, false, serverRefs);
+                    DorisRESTSessionCatalog catalog = new DorisRESTSessionCatalog(config -> HTTPClient.builder(config)
+                            .uri(config.get(CatalogProperties.URI)).build(), unused -> null, null)) {
+                catalog.initialize("rest", Map.of("uri", fixture.uri(), "snapshot-loading-mode", "all",
+                        "rest.auth.type", "none", "io-impl", RecordingFileIO.class.getName()));
+                BaseTable table = (BaseTable) catalog.loadTable(SessionContext.createEmpty(), ID);
+                Assertions.assertEquals(1, table.operations().current().snapshots().size());
+                Assertions.assertEquals(serverRefs, IcebergSnapshotTableOperations.hasDeferredSnapshotHistory(table));
+            }
+        }
+    }
+
     private static void reject(Executable action) {
         DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, action);
         Assertions.assertEquals("Iceberg server-side scan planning is not supported for table db.t; "
@@ -238,6 +257,11 @@ public class IcebergRestScanPlanningTest {
         private final AtomicInteger planRequests = new AtomicInteger();
 
         private RestFixture(boolean serverOverride, boolean populated, boolean serverPlanning) throws IOException {
+            this(serverOverride, populated, serverPlanning, false);
+        }
+
+        private RestFixture(boolean serverOverride, boolean populated, boolean serverPlanning, boolean serverRefs)
+                throws IOException {
             byte[] loadResponse;
             try (InMemoryCatalog storage = new InMemoryCatalog()) {
                 storage.initialize("storage", Map.of());
@@ -256,9 +280,12 @@ public class IcebergRestScanPlanningTest {
                 }
                 loadResponse = LoadTableResponseParser.toJson(response.build()).getBytes(StandardCharsets.UTF_8);
             }
-            byte[] config = ConfigResponseParser.toJson(ConfigResponse.builder()
-                    .withEndpoints(List.of(Endpoint.V1_LOAD_TABLE, Endpoint.V1_SUBMIT_TABLE_SCAN_PLAN)).build())
-                    .getBytes(StandardCharsets.UTF_8);
+            ConfigResponse.Builder configBuilder = ConfigResponse.builder()
+                    .withEndpoints(List.of(Endpoint.V1_LOAD_TABLE, Endpoint.V1_SUBMIT_TABLE_SCAN_PLAN));
+            if (serverRefs) {
+                configBuilder.withOverride("snapshot-loading-mode", "refs");
+            }
+            byte[] config = ConfigResponseParser.toJson(configBuilder.build()).getBytes(StandardCharsets.UTF_8);
             server = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
             server.createContext("/v1/", exchange -> {
                 String path = exchange.getRequestURI().getPath();
@@ -280,9 +307,13 @@ public class IcebergRestScanPlanningTest {
                 }
             });
             server.start();
-            catalog.initialize("rest", Map.of("uri", "http://127.0.0.1:" + server.getAddress().getPort(),
+            catalog.initialize("rest", Map.of("uri", uri(),
                     "scan-planning-mode", serverPlanning && !serverOverride ? "server" : "client",
                     "rest.auth.type", "none", "io-impl", RecordingFileIO.class.getName()));
+        }
+
+        private String uri() {
+            return "http://127.0.0.1:" + server.getAddress().getPort();
         }
 
         private Table load() {

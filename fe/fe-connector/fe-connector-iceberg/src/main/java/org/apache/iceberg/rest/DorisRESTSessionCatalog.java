@@ -133,27 +133,50 @@ public final class DorisRESTSessionCatalog extends RESTSessionCatalog {
                         }
                     });
         }
+        // Use the SDK's effective configuration, including server overrides. Keep the provenance
+        // after lazy history has loaded and the SDK has cleared its snapshot supplier.
+        boolean deferredHistory = RESTCatalogProperties.SnapshotMode.REFS.name().equalsIgnoreCase(
+                properties().getOrDefault(RESTCatalogProperties.SNAPSHOT_LOADING_MODE,
+                        RESTCatalogProperties.SNAPSHOT_LOADING_MODE_DEFAULT.name()));
         if (!encrypted) {
-            return super.newTableOps(client, path, readHeaders, mutationHeaders, io, metadata,
-                    endpoints, readQueryParams);
+            return new SnapshotHistoryTableOperations(client, path, readHeaders, mutationHeaders, io,
+                    metadata, endpoints, readQueryParams, deferredHistory);
         }
         Objects.requireNonNull(shared, "REST catalog FileIO ownership");
         // SDK 304 suppliers share snapshots whose manifest descriptors retain decrypted keys across statements.
         TableMetadata privateMetadata = metadata.formatVersion() == 3
                 ? DorisReadTableMetadata.copy(metadata) : metadata;
         return new EncryptedTableOperations(client, path, readHeaders, mutationHeaders, io,
-                privateMetadata, endpoints, readQueryParams, io != shared);
+                privateMetadata, endpoints, readQueryParams, deferredHistory, io != shared);
     }
 
-    private static final class EncryptedTableOperations extends RESTTableOperations {
+    public static boolean hasDeferredSnapshotHistory(TableOperations operations) {
+        return operations instanceof SnapshotHistoryTableOperations
+                && ((SnapshotHistoryTableOperations) operations).deferredHistory;
+    }
+
+    private static class SnapshotHistoryTableOperations extends RESTTableOperations {
+        private final boolean deferredHistory;
+
+        private SnapshotHistoryTableOperations(RESTClient client, String path,
+                Supplier<Map<String, String>> readHeaders, Supplier<Map<String, String>> mutationHeaders,
+                FileIO io, TableMetadata metadata, Set<Endpoint> endpoints, Map<String, String> readQueryParams,
+                boolean deferredHistory) {
+            super(client, path, readHeaders, mutationHeaders, io, metadata, endpoints, readQueryParams);
+            this.deferredHistory = deferredHistory;
+        }
+    }
+
+    private static final class EncryptedTableOperations extends SnapshotHistoryTableOperations {
         private final AtomicReference<TableMetadata> readMetadata;
         private final IcebergRestEncryptionFileIO encryptedIO;
 
         private EncryptedTableOperations(RESTClient client, String path,
                 Supplier<Map<String, String>> readHeaders, Supplier<Map<String, String>> mutationHeaders,
                 FileIO io, TableMetadata metadata, Set<Endpoint> endpoints, Map<String, String> readQueryParams,
-                boolean ownsIO) {
-            super(client, path, readHeaders, mutationHeaders, io, metadata, endpoints, readQueryParams);
+                boolean deferredHistory, boolean ownsIO) {
+            super(client, path, readHeaders, mutationHeaders, io, metadata,
+                    endpoints, readQueryParams, deferredHistory);
             // The SDK's FileIOTracker has weak operation keys and strong FileIO values. Sharing only a metadata
             // holder, rather than passing this::current into the FileIO, keeps that tracker from retaining the key.
             readMetadata = new AtomicReference<>(metadata);

@@ -795,7 +795,7 @@ final class IcebergPartitionUtils {
         // Keep the legacy last-wins geometry. NULL bounds and duplicate names can hide a physical range.
         Map<String, RangeBuild> allByName = new LinkedHashMap<>();
         boolean rowCountsHaveKnownRanges = pinnedSnapshotId >= 0;
-        for (IcebergRawPartition raw : loadRawPartitions(id, table, snapshotId, cache)) {
+        for (IcebergRawPartition raw : loadRawPartitions(id, table, snapshotId, cache, pinnedSnapshotId >= 0)) {
             String value = raw.values.get(0);
             RangeBuild rb = buildRange(raw.name, value, raw.transforms.get(0), sourceType,
                     raw.lastUpdateTime, raw.lastSnapshotId, raw.rowCount, raw.manifestRowCount);
@@ -822,7 +822,12 @@ final class IcebergPartitionUtils {
             long rowCount = ConnectorPartitionInfo.UNKNOWN;
             if (rowCountsHaveKnownRanges) {
                 // Enclosed partitions leave the outer range unchanged. Its manifest bound already covers them.
-                rowCount = rb.rowCount >= 0 && !mergeMap.containsKey(rb.name) ? rb.rowCount : rb.manifestRowCount;
+                rowCount = rb.manifestRowCount;
+                // The checked bound proves the inputs to the tighter, spec-0 sum fit in a long.
+                // Do not publish the SDK's unchecked aggregate when that proof is unavailable.
+                if (rowCount >= 0 && rb.rowCount >= 0 && rb.rowCount <= rowCount && !mergeMap.containsKey(rb.name)) {
+                    rowCount = rb.rowCount;
+                }
             }
             partitions.add(new ConnectorMvccPartition(rb.name, rb.lowerBound, rb.upperBound, freshness, rowCount));
         }
@@ -1002,17 +1007,50 @@ final class IcebergPartitionUtils {
      * unmodifiable so a shared entry cannot be mutated by a concurrent reader; loader exceptions propagate
      * verbatim so callers keep their own degradation, and a failed scan is not cached.
      */
-    private static List<IcebergRawPartition> loadRawPartitions(TableIdentifier id, Table table, long snapshotId,
-            IcebergPartitionCache cache) {
-        if (cache == null) {
-            return loadRawPartitionsUncached(table, snapshotId);
-        }
-        return cache.getOrLoad(new IcebergPartitionCache.Key(
-                        id, snapshotId, table.schema().schemaId(), table.spec().specId()),
-                () -> Collections.unmodifiableList(loadRawPartitionsUncached(table, snapshotId)));
+    static boolean canReusePartitionView(Table table) {
+        return !IcebergSnapshotTableOperations.hasDeferredSnapshotHistory(table)
+                && (!isValidRelatedTable(table) || rangeNamesAreUnambiguous(table));
     }
 
-    private static List<IcebergRawPartition> loadRawPartitionsUncached(Table table, long snapshotId) {
+    private static boolean rangeNamesAreUnambiguous(Table table) {
+        Map<Integer, String> namesByField = new HashMap<>();
+        Map<String, Integer> fieldsByName = new HashMap<>();
+        for (PartitionSpec spec : table.specs().values()) {
+            PartitionField field = spec.fields().get(0);
+            String previousName = namesByField.putIfAbsent(field.fieldId(), field.name());
+            Integer previousField = fieldsByName.putIfAbsent(field.name(), field.fieldId());
+            // An SDK group can choose any retained alias on equal timestamps. A reused name can
+            // also collide between transformations with equal partition ordinals.
+            if ((previousName != null && !previousName.equals(field.name()))
+                    || (previousField != null && previousField != field.fieldId())) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static List<IcebergRawPartition> loadRawPartitions(TableIdentifier id, Table table, long snapshotId,
+            IcebergPartitionCache cache) {
+        return loadRawPartitions(id, table, snapshotId, cache, false);
+    }
+
+    private static List<IcebergRawPartition> loadRawPartitions(TableIdentifier id, Table table, long snapshotId,
+            IcebergPartitionCache cache, boolean withRangeBounds) {
+        if (cache == null) {
+            return loadRawPartitionsUncached(table, snapshotId, withRangeBounds);
+        }
+        IcebergPartitionCache.Key key = withRangeBounds
+                ? IcebergPartitionCache.Key.forRange(table, id, snapshotId, table.schema().schemaId())
+                : new IcebergPartitionCache.Key(id, snapshotId, table.schema().schemaId(), table.spec().specId());
+        if (key == null || (withRangeBounds && !canReusePartitionView(table))) {
+            return loadRawPartitionsUncached(table, snapshotId, withRangeBounds);
+        }
+        return cache.getOrLoad(key, () -> Collections.unmodifiableList(
+                loadRawPartitionsUncached(table, snapshotId, withRangeBounds)));
+    }
+
+    private static List<IcebergRawPartition> loadRawPartitionsUncached(Table table, long snapshotId,
+            boolean withRangeBounds) {
         StructType unifiedPartitionType = Partitioning.partitionType(table);
         Map<Integer, Integer> partitionFieldOrdinals = new HashMap<>();
         for (int i = 0; i < unifiedPartitionType.fields().size(); i++) {
@@ -1021,22 +1059,26 @@ final class IcebergPartitionUtils {
         Table partitionsTable = partitionsTableWithPinnedSnapshot(table, snapshotId);
         TableScan scan = partitionsTable.newScan().useSnapshot(snapshotId);
         Snapshot scanSnapshot = scan.snapshot();
+        boolean frozenHistory = withRangeBounds && !IcebergSnapshotTableOperations.hasDeferredSnapshotHistory(table);
         List<IcebergRawPartition> partitions = new ArrayList<>();
         try (CloseableIterable<FileScanTask> scanTasks = scan.planFiles()) {
             // Reuse the list that PARTITIONS already read. With an expired origin snapshot, PARTITIONS
             // falls back to spec 0. Legacy v1 paths can synthesize spec 0 even if later writers fill in
             // the file counts. Their manifests have sequence 0, which is retained by newer manifest lists.
-            boolean hasManifestList = scanSnapshot.manifestListLocation() != null;
-            List<ManifestFile> manifests = hasManifestList
-                    ? scanSnapshot.allManifests(partitionsTable.io()) : Collections.emptyList();
-            boolean stableAttribution = hasManifestList && manifests.stream().allMatch(
-                    manifest -> manifest.partitionSpecId() == 0 && manifest.sequenceNumber() > 0);
-            int formatVersion = IcebergWriterHelper.getFormatVersion(table);
-            // V4 root manifests use additional entry statuses and different accounting.
-            IcebergManifestRangeBounds manifestBounds = hasManifestList && formatVersion >= 2 && formatVersion <= 3
-                    && isValidRelatedTable(table)
-                    ? IcebergManifestRangeBounds.fromManifests(manifests, table.specs())
-                    : IcebergManifestRangeBounds.UNAVAILABLE;
+            boolean stableAttribution = false;
+            IcebergManifestRangeBounds manifestBounds = IcebergManifestRangeBounds.UNAVAILABLE;
+            if (withRangeBounds && scanSnapshot.manifestListLocation() != null && rangeNamesAreUnambiguous(table)) {
+                int formatVersion = IcebergWriterHelper.getFormatVersion(table);
+                // V4 root manifests use additional entry statuses and different accounting.
+                if (formatVersion >= 2 && formatVersion <= 3) {
+                    List<ManifestFile> manifests = scanSnapshot.allManifests(partitionsTable.io());
+                    stableAttribution = manifests.stream().allMatch(
+                            manifest -> manifest.partitionSpecId() == 0 && manifest.sequenceNumber() > 0);
+                    if (stableAttribution || frozenHistory) {
+                        manifestBounds = IcebergManifestRangeBounds.fromManifests(manifests, table.specs());
+                    }
+                }
+            }
             for (FileScanTask task : scanTasks) {
                 CloseableIterable<StructLike> rows = task.asDataTask().rows();
                 for (StructLike row : rows) {
@@ -1051,7 +1093,7 @@ final class IcebergPartitionUtils {
                         return Collections.emptyList();
                     }
                     partitions.add(generateRawPartition(table, row, partitionFieldOrdinals, stableAttribution,
-                            manifestBounds));
+                            frozenHistory, manifestBounds));
                 }
             }
         } catch (IOException e) {
@@ -1084,7 +1126,7 @@ final class IcebergPartitionUtils {
 
     private static IcebergRawPartition generateRawPartition(
             Table table, StructLike row, Map<Integer, Integer> partitionFieldOrdinals, boolean stableAttribution,
-            IcebergManifestRangeBounds manifestBounds) {
+            boolean frozenHistory, IcebergManifestRangeBounds manifestBounds) {
         // PARTITIONS row layout: 0 partitionData, 1 spec_id, 2 record_count, 3 file_count,
         // 4 total_data_file_size_in_bytes, 5..8 position/equality delete stats, 9 last_updated_at,
         // 10 last_updated_snapshot_id. Counts are retained for snapshot-consistent scan estimates.
@@ -1142,15 +1184,17 @@ final class IcebergPartitionUtils {
         } catch (NullPointerException e) {
             lastSnapshotId = UNKNOWN_SNAPSHOT_ID;
         }
-        long rowCount = stableAttribution && row.get(6, Integer.class) == 0 && row.get(8, Integer.class) == 0
-                ? Math.max(ConnectorPartitionInfo.UNKNOWN, row.get(2, Long.class)) : ConnectorPartitionInfo.UNKNOWN;
+        long rowCount = ConnectorPartitionInfo.UNKNOWN;
         long manifestRowCount = ConnectorPartitionInfo.UNKNOWN;
-        // With no source snapshot PARTITIONS can report default spec 0. Only use that range if the
-        // manifest list independently establishes spec 0, even though the manifest counts are valid.
+        // With no source snapshot PARTITIONS can report default spec 0. A live REFS history
+        // lookup cannot prove which spec this row represents at the published metadata version.
         if (manifestBounds != IcebergManifestRangeBounds.UNAVAILABLE && partitionValues.get(0) != null
-                && (stableAttribution || lastSnapshotId >= 0)) {
+                && (stableAttribution || (frozenHistory && lastSnapshotId >= 0))) {
             manifestRowCount = manifestBounds.rowCount(
                     timePartitionRange(Long.parseLong(partitionValues.get(0)), transforms.get(0)));
+            if (manifestRowCount >= 0 && stableAttribution) {
+                rowCount = row.get(2, Long.class);
+            }
         }
         return new IcebergRawPartition(sb.toString(), partitionColumnNames, partitionValues, transforms,
                 valueTypes, lastUpdateTime, lastSnapshotId, rowCount, manifestRowCount);
