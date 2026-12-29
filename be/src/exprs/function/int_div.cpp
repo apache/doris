@@ -23,215 +23,161 @@
 #include <limits>
 #include <utility>
 
+#include "core/block/column_with_type_and_name.h"
+#include "core/column/column_const.h"
+#include "core/column/column_execute_util.h"
+#include "core/column/column_nullable.h"
+#include "core/column/column_vector.h"
 #include "core/data_type/data_type_number.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
 
-template <typename Impl>
+template <PrimitiveType Type>
 class FunctionIntDiv : public IFunction {
+    using Arg = typename PrimitiveTypeTraits<Type>::CppType;
+    using ColumnType = typename PrimitiveTypeTraits<Type>::ColumnType;
+    using DataType = typename PrimitiveTypeTraits<Type>::DataType;
+    using View = ColumnView<Type>;
+
 public:
     static constexpr auto name = "int_divide";
 
     static FunctionPtr create() { return std::make_shared<FunctionIntDiv>(); }
-
-    FunctionIntDiv() = default;
 
     String get_name() const override { return name; }
 
     size_t get_number_of_arguments() const override { return 2; }
 
     DataTypes get_variadic_argument_types_impl() const override {
-        return Impl::get_variadic_argument_types();
+        return {std::make_shared<DataType>(), std::make_shared<DataType>()};
     }
 
     DataTypePtr get_return_type_impl(const DataTypes& arguments) const override {
-        DataTypePtr type_res =
-                std::make_shared<typename PrimitiveTypeTraits<Impl::ResultType>::DataType>();
-        return make_nullable(type_res);
+        return make_nullable(std::make_shared<DataType>());
     }
+
+    bool use_default_implementation_for_nulls() const override { return false; }
+
+    // Keep DIV and its parents out of fragment-open evaluation in unused IF branches.
+    // Handle two constants below without building a temporary block for every batch.
+    bool use_default_implementation_for_constants() const override { return false; }
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        auto& column_left = block.get_by_position(arguments[0]).column;
-        auto& column_right = block.get_by_position(arguments[1]).column;
-        bool is_const_left = is_column_const(*column_left);
-        bool is_const_right = is_column_const(*column_right);
-
-        ColumnPtr column_result = nullptr;
-        if (is_const_left && is_const_right) {
-            column_result = constant_constant(column_left, column_right);
-        } else if (is_const_left) {
-            column_result = constant_vector(column_left, column_right);
-        } else if (is_const_right) {
-            column_result = vector_constant(column_left, column_right);
-        } else {
-            column_result = vector_vector(column_left, column_right);
+        const auto& left = block.get_by_position(arguments[0]);
+        const auto& right = block.get_by_position(arguments[1]);
+        const auto lhs =
+                left.type->is_nullable() ? left.get_nullable_column_info() : NullableColumnInfo {};
+        const auto rhs = !lhs.only_null && right.type->is_nullable()
+                                 ? right.get_nullable_column_info()
+                                 : NullableColumnInfo {};
+        if (lhs.only_null || rhs.only_null) {
+            block.replace_by_position(result,
+                                      block.get_by_position(result).type->create_column_const(
+                                              input_rows_count, Field()));
+            return Status::OK();
         }
-        block.replace_by_position(result, std::move(column_result));
+
+        const auto a = View::create(left.column);
+        const auto b = View::create(right.column);
+        if (a.is_const && b.is_const) {
+            // A constant is stored in one row. Guard both invalid divisions before evaluating it.
+            const Arg x = a.value_at(0);
+            const Arg y = b.value_at(0);
+            const bool is_null = y == 0 || (y == -1 && x == std::numeric_limits<Arg>::min());
+            const Arg quotient = is_null ? Arg {} : x / y;
+            auto value = ColumnNullable::create(ColumnType::create(1, quotient),
+                                                ColumnUInt8::create(1, is_null));
+            block.replace_by_position(result,
+                                      ColumnConst::create(std::move(value), input_rows_count));
+        } else if (b.is_const) {
+            block.replace_by_position(result,
+                                      vector_constant(left, a, b.value_at(0), lhs.has_null));
+        } else {
+            block.replace_by_position(result, divide_by_vector(a, b, lhs.has_null || rhs.has_null));
+        }
         return Status::OK();
     }
 
 private:
-    ColumnPtr constant_constant(ColumnPtr column_left, ColumnPtr column_right) const {
-        const auto* column_left_ptr = assert_cast<const ColumnConst*>(column_left.get());
-        const auto* column_right_ptr = assert_cast<const ColumnConst*>(column_right.get());
-        DCHECK(column_left_ptr != nullptr && column_right_ptr != nullptr);
-
-        ColumnPtr column_result = nullptr;
-
-        column_result =
-                Impl::constant_constant(column_left_ptr->template get_value<Impl::ResultType>(),
-                                        column_right_ptr->template get_value<Impl::ResultType>());
-
-        return ColumnConst::create(std::move(column_result), column_left->size());
-    }
-
-    ColumnPtr vector_constant(ColumnPtr column_left, ColumnPtr column_right) const {
-        const auto* column_right_ptr = assert_cast<const ColumnConst*>(column_right.get());
-        DCHECK(column_right_ptr != nullptr);
-
-        return Impl::vector_constant(column_left->get_ptr(),
-                                     column_right_ptr->template get_value<Impl::ResultType>());
-    }
-
-    ColumnPtr constant_vector(ColumnPtr column_left, ColumnPtr column_right) const {
-        const auto* column_left_ptr = assert_cast<const ColumnConst*>(column_left.get());
-        DCHECK(column_left_ptr != nullptr);
-
-        return Impl::constant_vector(column_left_ptr->template get_value<Impl::ResultType>(),
-                                     column_right->get_ptr());
-    }
-
-    ColumnPtr vector_vector(ColumnPtr column_left, ColumnPtr column_right) const {
-        return Impl::vector_vector(column_left->get_ptr(), column_right->get_ptr());
-    }
-};
-
-template <PrimitiveType Type>
-struct DivideIntegralImpl {
-    using Arg = typename PrimitiveTypeTraits<Type>::CppType;
-    using ColumnType = typename PrimitiveTypeTraits<Type>::ColumnType;
-    static constexpr PrimitiveType ResultType = Type;
-    static constexpr bool is_signed_integer = std::is_signed_v<Arg> || std::is_same_v<Arg, Int128>;
-
-    static DataTypes get_variadic_argument_types() {
-        return {std::make_shared<typename PrimitiveTypeTraits<Type>::DataType>(),
-                std::make_shared<typename PrimitiveTypeTraits<Type>::DataType>()};
-    }
-
-    static bool division_leads_to_fpe(Arg a, Arg b) {
-        if constexpr (is_signed_integer) {
-            return b == -1 && a == std::numeric_limits<Arg>::min();
-        } else {
-            return false;
+    static ColumnPtr vector_constant(const ColumnWithTypeAndName& left, const View& a, Arg b,
+                                     bool has_null) {
+        const size_t size = a.size();
+        if (b == 0) {
+            return ColumnNullable::create(ColumnType::create(size, Arg {}),
+                                          ColumnUInt8::create(size, 1));
         }
-    }
+        if (b == 1 && !has_null) {
+            return a.null_map ? left.column
+                              : ColumnNullable::create(left.column, ColumnUInt8::create(size, 0));
+        }
 
-    static void apply(const typename ColumnType::Container& a, Arg b,
-                      typename PrimitiveTypeTraits<ResultType>::ColumnType::Container& c,
-                      PaddedPODArray<UInt8>& null_map) {
-        size_t size = c.size();
-        UInt8 is_null = b == 0;
-        memset(null_map.data(), is_null, size);
-
-        if (!is_null) {
-            if constexpr (is_signed_integer) {
-                if (b == -1) {
-                    for (size_t i = 0; i < size; i++) {
-                        null_map[i] = division_leads_to_fpe(a[i], b);
-                        if (!null_map[i]) {
-                            c[i] = typename PrimitiveTypeTraits<ResultType>::CppType(a[i] / b);
-                        } else {
-                            c[i] = {};
-                        }
-                    }
-                    return;
-                }
+        auto result = ColumnType::create(size);
+        auto& out = result->get_data();
+        if (b == -1) {
+            // MIN / -1 adds a NULL even for a non-NULL dividend.
+            auto null_map = ColumnUInt8::create(size);
+            auto& nulls = null_map->get_data();
+            for (size_t i = 0; i < size; ++i) {
+                nulls[i] = (has_null && a.is_null_at(i)) ||
+                           a.data[i] == std::numeric_limits<Arg>::min();
+                out[i] = nulls[i] ? Arg {} : -a.data[i];
             }
-            if constexpr (!std::is_floating_point_v<Arg> && !std::is_same_v<Arg, Int128> &&
-                          !std::is_same_v<Arg, Int8> && !std::is_same_v<Arg, UInt8>) {
-                const auto divider = libdivide::divider<Arg>(Arg(b));
-                for (size_t i = 0; i < size; i++) {
-                    c[i] = a[i] / divider;
+            return ColumnNullable::create(std::move(result), std::move(null_map));
+        }
+
+        // Other constant divisors preserve the dividend's NULL map. Substitute
+        // zero in the loop so the division stays vectorizable even with NULLs.
+        auto divide = [&](auto divisor) {
+            if (has_null) {
+                const auto& mask = *a.null_map;
+                for (size_t i = 0; i < size; ++i) {
+                    out[i] = (mask[i] ? Arg {} : a.data[i]) / divisor;
                 }
             } else {
-                for (size_t i = 0; i < size; i++) {
-                    c[i] = typename PrimitiveTypeTraits<ResultType>::CppType(a[i] / b);
+                for (size_t i = 0; i < size; ++i) {
+                    out[i] = a.data[i] / divisor;
                 }
             }
+        };
+        if constexpr (Type == TYPE_TINYINT || Type == TYPE_LARGEINT) {
+            divide(b);
+        } else {
+            divide(libdivide::divider<Arg>(b));
         }
-    }
-
-    static inline typename PrimitiveTypeTraits<ResultType>::CppType apply(Arg a, Arg b,
-                                                                          UInt8& is_null) {
-        is_null = b == 0 || division_leads_to_fpe(a, b);
-        if (is_null) {
-            return {};
+        if (a.null_map) {
+            return ColumnNullable::create(std::move(result), left.get_nullable_null_map_column());
         }
-        return typename PrimitiveTypeTraits<ResultType>::CppType(a / b);
+        return ColumnNullable::create(std::move(result), ColumnUInt8::create(size, 0));
     }
 
-    static ColumnPtr constant_constant(Arg a, Arg b) {
-        auto column_result = ColumnType ::create(1);
-
-        auto null_map = ColumnUInt8::create(1, 0);
-        column_result->get_element(0) = apply(a, b, null_map->get_element(0));
-        return ColumnNullable::create(std::move(column_result), std::move(null_map));
-    }
-
-    static ColumnPtr vector_constant(ColumnPtr column_left, Arg b) {
-        const auto* column_left_ptr = assert_cast<const ColumnType*>(column_left.get());
-        auto column_result = ColumnType::create(column_left->size());
-        DCHECK(column_left_ptr != nullptr);
-
-        auto null_map = ColumnUInt8::create(column_left->size(), 0);
-        apply(column_left_ptr->get_data(), b, column_result->get_data(), null_map->get_data());
-        return ColumnNullable::create(std::move(column_result), std::move(null_map));
-    }
-
-    static ColumnPtr constant_vector(Arg a, ColumnPtr column_right) {
-        const auto* column_right_ptr = assert_cast<const ColumnType*>(column_right.get());
-        auto column_result = ColumnType::create(column_right->size());
-        DCHECK(column_right_ptr != nullptr);
-
-        auto null_map = ColumnUInt8::create(column_right->size(), 0);
-        auto& b = column_right_ptr->get_data();
-        auto& c = column_result->get_data();
-        auto& n = null_map->get_data();
-        size_t size = b.size();
+    static ColumnPtr divide_by_vector(const View& a, const View& b, bool has_null) {
+        const size_t size = b.size();
+        auto result = ColumnType::create(size);
+        auto& out = result->get_data();
+        auto null_map = ColumnUInt8::create(size);
+        auto& nulls = null_map->get_data();
         for (size_t i = 0; i < size; ++i) {
-            c[i] = apply(a, b[i], n[i]);
+            if ((has_null && (a.is_null_at(i) || b.is_null_at(i))) || b.data[i] == 0 ||
+                (b.data[i] == -1 && a.value_at(i) == std::numeric_limits<Arg>::min())) {
+                nulls[i] = 1;
+                out[i] = 0;
+            } else {
+                nulls[i] = 0;
+                out[i] = a.value_at(i) / b.data[i];
+            }
         }
-        return ColumnNullable::create(std::move(column_result), std::move(null_map));
-    }
-
-    static ColumnPtr vector_vector(ColumnPtr column_left, ColumnPtr column_right) {
-        const auto* column_left_ptr = assert_cast<const ColumnType*>(column_left.get());
-        const auto* column_right_ptr = assert_cast<const ColumnType*>(column_right.get());
-
-        auto column_result = ColumnType::create(column_left->size());
-        DCHECK(column_left_ptr != nullptr && column_right_ptr != nullptr);
-
-        auto null_map = ColumnUInt8::create(column_result->size(), 0);
-        auto& a = column_left_ptr->get_data();
-        auto& b = column_right_ptr->get_data();
-        auto& c = column_result->get_data();
-        auto& n = null_map->get_data();
-        size_t size = a.size();
-        for (size_t i = 0; i < size; ++i) {
-            c[i] = apply(a[i], b[i], n[i]);
-        }
-        return ColumnNullable::create(std::move(column_result), std::move(null_map));
+        return ColumnNullable::create(std::move(result), std::move(null_map));
     }
 };
 
 void register_function_int_div(SimpleFunctionFactory& factory) {
-    factory.register_function<FunctionIntDiv<DivideIntegralImpl<TYPE_TINYINT>>>();
-    factory.register_function<FunctionIntDiv<DivideIntegralImpl<TYPE_SMALLINT>>>();
-    factory.register_function<FunctionIntDiv<DivideIntegralImpl<TYPE_INT>>>();
-    factory.register_function<FunctionIntDiv<DivideIntegralImpl<TYPE_BIGINT>>>();
-    factory.register_function<FunctionIntDiv<DivideIntegralImpl<TYPE_LARGEINT>>>();
+    factory.register_function<FunctionIntDiv<TYPE_TINYINT>>();
+    factory.register_function<FunctionIntDiv<TYPE_SMALLINT>>();
+    factory.register_function<FunctionIntDiv<TYPE_INT>>();
+    factory.register_function<FunctionIntDiv<TYPE_BIGINT>>();
+    factory.register_function<FunctionIntDiv<TYPE_LARGEINT>>();
 }
 
 } // namespace doris
