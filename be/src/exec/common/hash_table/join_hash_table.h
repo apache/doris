@@ -19,6 +19,7 @@
 
 #include <gen_cpp/PlanNodes_types.h>
 
+#include <algorithm>
 #include <limits>
 #include <span>
 #include <vector>
@@ -201,7 +202,8 @@ public:
             }
         }
         if (JoinOpType == TJoinOp::RIGHT_ANTI_JOIN || JoinOpType == TJoinOp::RIGHT_SEMI_JOIN) {
-            return _find_batch_right_semi_anti(keys, build_idx_map, probe_idx, probe_rows);
+            return _find_batch_right_semi_anti(keys, build_idx_map, probe_idx, build_idx,
+                                               probe_rows);
         }
         throw Exception(ErrorCode::INTERNAL_ERROR, "meet invalid hash join input");
     }
@@ -306,28 +308,54 @@ private:
 
     auto _find_batch_right_semi_anti(const Key* __restrict keys,
                                      const uint32_t* __restrict build_idx_map, int probe_idx,
-                                     int probe_rows) {
-        while (probe_idx < probe_rows) {
-            auto build_idx = build_idx_map[probe_idx];
-
-            if constexpr (DirectMapping) {
-                if (!visited[build_idx]) {
-                    while (build_idx) {
-                        visited[build_idx] = 1;
-                        build_idx = next[build_idx];
+                                     uint32_t build_idx, int probe_rows) {
+        // Direct buckets contain just one key, so even a hot key walks its chain only once.
+        if constexpr (DirectMapping) {
+            while (probe_idx < probe_rows) {
+                auto head = build_idx_map[probe_idx];
+                if (!visited[head]) {
+                    while (head) {
+                        visited[head] = 1;
+                        head = next[head];
                     }
                 }
-            } else {
-                while (build_idx) {
-                    if (!visited[build_idx] && _eq(keys[probe_idx], build_keys[build_idx])) {
-                        visited[build_idx] = 1;
-                    }
-                    build_idx = next[build_idx];
+                probe_idx++;
+            }
+            return std::tuple {probe_idx, 0U, 0U};
+        }
+
+        // Marking emits no rows, so the output batch size never yields to the pipeline
+        // to check cancellation. Allow many normal batches (32 x 8192 rows) per pull,
+        // but bound both large spill blocks and repeated walks of a skewed bucket.
+        // Count heads separately so singleton buckets need no per-node countdown.
+        constexpr int WORK_LIMIT = 1 << 18;
+        const int end = probe_idx + std::min(probe_rows - probe_idx, WORK_LIMIT);
+        int links_left = WORK_LIMIT;
+        auto* flags = visited.data();
+        const auto* links = next.data();
+        auto mark_matches = [&] {
+            while (build_idx) {
+                if (!flags[build_idx] && _eq(keys[probe_idx], build_keys[build_idx])) {
+                    flags[build_idx] = 1;
+                }
+                build_idx = links[build_idx];
+                // A chain of 3 -> 2 -> 1 paused after 2 must resume at 1 on this
+                // same probe row, even if every node was already visited.
+                if (build_idx && --links_left == 0) {
+                    return;
                 }
             }
-            probe_idx++;
+            ++probe_idx;
+        };
+        // Finish a partial chain before reading the next bucket head.
+        if (build_idx) {
+            mark_matches();
         }
-        return std::tuple {probe_idx, 0U, 0U};
+        while (!build_idx && probe_idx < end) {
+            build_idx = build_idx_map[probe_idx];
+            mark_matches();
+        }
+        return std::tuple {probe_idx, build_idx, 0U};
     }
 
     template <TJoinOp::type JoinOpType, bool has_null_map>

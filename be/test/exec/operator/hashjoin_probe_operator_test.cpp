@@ -139,6 +139,7 @@ public:
         bool expect_packed_string32 {false};
         bool expect_short_circuit {false};
         int64_t limit {-1};
+        int expected_probe_yields {0};
     };
 
     // NOLINTNEXTLINE(readability-function-*)
@@ -345,6 +346,17 @@ public:
             st = probe_operator->get_block_after_projects(_helper.runtime_state.get(),
                                                           &tmp_output_block, &eos);
             ASSERT_TRUE(st.ok()) << "get_block failed: " << st.to_string();
+
+            // A partial marking pass returns neither rows nor EOS. Pull again
+            // without pushing a new block, as the pipeline does after a yield.
+            for (int i = 0; i < join_params.expected_probe_yields; ++i) {
+                ASSERT_FALSE(eos);
+                ASSERT_TRUE(tmp_output_block.empty());
+                ASSERT_FALSE(probe_operator->need_more_input_data(_helper.runtime_state.get()));
+                st = probe_operator->get_block_after_projects(_helper.runtime_state.get(),
+                                                              &tmp_output_block, &eos);
+                ASSERT_TRUE(st.ok()) << st.to_string();
+            }
 
             // A LIMIT can return rows together with EOS. Merge that final block below.
             if (eos) {
@@ -1075,6 +1087,26 @@ TEST_F(HashJoinProbeOperatorTest, RightAntiJoin) {
                          Field::create_field<TYPE_INT>(5)});
     check_column_values(*sorted_block.get_by_position(1).column,
                         {Field(), Field::create_field<TYPE_STRING>("b"), Field()});
+}
+
+TEST_F(HashJoinProbeOperatorTest, RightAntiJoinContinuesAfterSkewedProbe) {
+    // A sparse range forces hashed buckets. Repeated probes of 1 exhaust the
+    // link budget before the final key 7, which must not appear in the result.
+    std::vector<Int32> build_keys(1025, 1);
+    build_keys.push_back(7);
+    build_keys.push_back(108000000);
+    std::vector<Int32> probe_keys(257, 1);
+    probe_keys.push_back(7);
+    std::vector<Block> build = {ColumnHelper::create_block<DataTypeInt32>(build_keys)};
+    std::vector<Block> probe = {ColumnHelper::create_block<DataTypeInt32>(probe_keys)};
+    Block output;
+    ASSERT_NO_FATAL_FAILURE(run_test({.join_op_type = TJoinOp::RIGHT_ANTI_JOIN,
+                                      .expected_direct_mapping_range = 0,
+                                      .expected_probe_yields = 1},
+                                     {TPrimitiveType::INT}, {false}, {false}, build, probe,
+                                     output));
+    ASSERT_EQ(1, output.rows());
+    check_column_value<Int32>(*output.get_by_position(0).column, 0, 108000000);
 }
 
 TEST_F(HashJoinProbeOperatorTest, RightSemiJoin) {
