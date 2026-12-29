@@ -49,6 +49,7 @@ import org.apache.doris.nereids.trees.plans.commands.AlterTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.task.AlterInvertedIndexTask;
 import org.apache.doris.task.UpdateTabletMetaInfoTask;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -1577,17 +1578,79 @@ public class SchemaChangeHandlerTest extends TestWithFeService {
             drop.setJobState(IndexChangeJob.JobState.RUNNING);
             Index other = new Index(11, "other", List.of("other_vec"), IndexType.ANN, Map.of(), "");
             Index inverted = new Index(12, "text", List.of("embedding"), IndexType.INVERTED, Map.of(), "");
-            Assertions.assertFalse(drop.hasAlterInvertedIndex(List.of(other, inverted)));
-            Assertions.assertTrue(drop.hasAlterInvertedIndex(table.getIndexes()));
+            Assertions.assertFalse(drop.hasAlterInvertedIndex(List.of(other, inverted), table.getBaseSchema(true)));
+            Assertions.assertTrue(drop.hasAlterInvertedIndex(table.getIndexes(), table.getBaseSchema(true)));
             executeNereidsSql(build + " PARTITION (" + partitions.get(0).getName() + ")");
             Assertions.assertTrue(handler.getIndexChangeJobs().values().stream()
                     .anyMatch(job -> job.getPartitionId() == partitions.get(0).getId()));
             drop.setJobState(IndexChangeJob.JobState.FINISHED);
             Assertions.assertFalse(handler.hasIndexChangeJobOnPartition(table.getBaseIndexId(), db.getId(),
-                    table.getId(), pending.getId(), table.getIndexes()));
+                    table, pending.getId(), table.getIndexes()));
+            executeNereidsSql(build + " PARTITION (" + pending.getName() + ")");
+            Assertions.assertTrue(handler.getIndexChangeJobs().values().stream()
+                    .anyMatch(job -> job != drop && job.getPartitionId() == pending.getId()));
         } finally {
             handler.getIndexChangeJobs().remove(drop.getJobId());
         }
+    }
+
+    @Test
+    public void testPendingAnnDropFollowsColumnRename() throws Exception {
+        createTable("CREATE TABLE test.sc_ann_rename (id INT, v ARRAY<FLOAT> NOT NULL, "
+                + "w ARRAY<FLOAT> NOT NULL) DUPLICATE KEY(id) DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES('replication_num'='1', 'light_schema_change'='true')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        OlapTable table = (OlapTable) db.getTableOrMetaException("sc_ann_rename", Table.TableType.OLAP);
+        int uid = table.getColumn("v").getUniqueId();
+        // The old definition is gone from the catalog. Queue its cleanup without a scheduler.
+        SchemaChangeHandler handler = new SchemaChangeHandler();
+        Index old = new Index(10, "old_idx", List.of("v"), IndexType.ANN, Map.of(), "");
+        Map<Long, LinkedList<Column>> schemas = Maps.newHashMap();
+        table.writeLock();
+        try {
+            schemas.put(table.getBaseIndexId(), new LinkedList<>(table.getBaseSchema(true)));
+            handler.buildOrDeleteTableInvertedIndices(db, table, schemas, List.of(old),
+                    Map.of(old.getIndexId(), table.getPartitionNames()), true);
+        } finally {
+            table.writeUnlock();
+        }
+        IndexChangeJob drop = handler.getIndexChangeJobs().values().iterator().next();
+        executeNereidsSql("ALTER TABLE test.sc_ann_rename RENAME COLUMN v renamed");
+        executeNereidsSql("ALTER TABLE test.sc_ann_rename RENAME COLUMN w v");
+        Index renamed = new Index(11, "idx_new", List.of("renamed"), IndexType.ANN, Map.of(), "");
+        Index reused = new Index(12, "idx_other", List.of("v"), IndexType.ANN, Map.of(), "");
+        Assertions.assertTrue(drop.hasAlterInvertedIndex(List.of(renamed), table.getBaseSchema(true)));
+        Assertions.assertFalse(drop.hasAlterInvertedIndex(List.of(reused), table.getBaseSchema(true)));
+
+        try {
+            drop.runWaitingTxnJob();
+            AlterInvertedIndexTask task = (AlterInvertedIndexTask) drop.invertedIndexBatchTask.getAllTasks().get(0);
+            Assertions.assertEquals(List.of(uid),
+                    task.toThrift().getAlterInvertedIndexes().get(0).getColumnUniqueIds());
+        } finally {
+            drop.cancel("test complete");
+        }
+    }
+
+    @Test
+    public void testAnnBuildRejectsInvalidPartitionsBeforeSubmission() throws Exception {
+        createTable("CREATE TABLE test.sc_ann_parts (id INT, v ARRAY<FLOAT> NOT NULL, INDEX idx(v) USING ANN "
+                + "PROPERTIES('dim'='3','index_type'='hnsw','metric_type'='l2_distance')) DUPLICATE KEY(id) "
+                + "PARTITION BY RANGE(id) (PARTITION p1 VALUES LESS THAN (10), PARTITION p2 VALUES LESS THAN (20)) "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 PROPERTIES('replication_num'='1')");
+        Database db = Env.getCurrentInternalCatalog().getDbOrMetaException("test");
+        long tableId = db.getTableOrMetaException("sc_ann_parts", Table.TableType.OLAP).getId();
+        String build = "BUILD INDEX idx ON test.sc_ann_parts ";
+        for (String target : List.of("PARTITION (missing)", "PARTITION (p1, missing)")) {
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(build + target));
+            Assertions.assertTrue(error.getMessage().contains("partition missing does not exist"), error.getMessage());
+        }
+        for (String target : List.of("PARTITION (*)", "TEMPORARY PARTITION (p1)")) {
+            Exception error = Assertions.assertThrows(Exception.class, () -> executeNereidsSql(build + target));
+            Assertions.assertTrue(error.getMessage().contains("BUILD INDEX does not support"), error.getMessage());
+        }
+        Assertions.assertTrue(Env.getCurrentEnv().getSchemaChangeHandler().getIndexChangeJobs().values().stream()
+                .noneMatch(job -> job.getTableId() == tableId));
     }
 
     @Test

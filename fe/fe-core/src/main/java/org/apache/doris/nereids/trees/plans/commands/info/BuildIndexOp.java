@@ -134,6 +134,15 @@ public class BuildIndexOp extends AlterTableOp {
             throw new AnalysisException("Index[" + indexName + "] is not exist in table[" + tableName.getTbl() + "]");
         }
 
+        if (partitionNamesInfo != null) {
+            if (partitionNamesInfo.isTemp()) {
+                throw new AnalysisException("BUILD INDEX does not support temporary partitions");
+            }
+            if (partitionNamesInfo.getPartitionNames() == null) {
+                throw new AnalysisException("BUILD INDEX does not support PARTITION (*)");
+            }
+        }
+
         IndexType indexType = existedIdx.getIndexType();
         OlapTable olapTable = (OlapTable) table;
         // A parsed inverted index normally needs no explicit build in cloud mode, because adding it

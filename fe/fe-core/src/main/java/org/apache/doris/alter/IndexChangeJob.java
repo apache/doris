@@ -176,7 +176,7 @@ public class IndexChangeJob implements Writable {
 
     // Whether this job builds or drops any of the given indexes, in either direction: jobs of one index are
     // not ordered, so a build running after a drop would add the dropped index back, and the other way round.
-    public boolean hasAlterInvertedIndex(List<Index> inputAlterInvertedIndexes) {
+    public boolean hasAlterInvertedIndex(List<Index> inputAlterInvertedIndexes, List<Column> currentSchema) {
         for (Index inputIndex : inputAlterInvertedIndexes) {
             for (Index existIndex : this.alterInvertedIndexes) {
                 if (inputIndex.getIndexId() == existIndex.getIndexId()) {
@@ -185,13 +185,23 @@ public class IndexChangeJob implements Writable {
                 // DROP removes the old definition from the catalog before it removes it from rowsets.
                 // A replacement ANN index has a new ID but needs the same single slot on the column.
                 if (inputIndex.getIndexType() == IndexType.ANN && existIndex.getIndexType() == IndexType.ANN
-                        && inputIndex.getColumns().stream().anyMatch(column ->
-                                existIndex.getColumns().stream().anyMatch(column::equalsIgnoreCase))) {
+                        && overlapsAnnColumn(existIndex, inputIndex, currentSchema)) {
                     return true;
                 }
             }
         }
         return false;
+    }
+
+    private boolean overlapsAnnColumn(Index existing, Index requested, List<Column> currentSchema) {
+        // Each index must resolve its names against the schema at its own submission time.
+        List<Integer> ids = existing.getColumnUniqueIds(colList);
+        if (ids.isEmpty() || ids.contains(Column.COLUMN_UNIQUE_ID_INIT_VALUE)) {
+            // Legacy jobs without a schema and tables without column unique IDs only have names.
+            return requested.getColumns().stream().anyMatch(column ->
+                    existing.getColumns().stream().anyMatch(column::equalsIgnoreCase));
+        }
+        return requested.getColumnUniqueIds(currentSchema).stream().anyMatch(ids::contains);
     }
 
     public void setCloudClusterName(String cloudClusterName) {

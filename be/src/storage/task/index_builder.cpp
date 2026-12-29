@@ -61,6 +61,17 @@ int32_t index_column_ordinal(const TabletSchema& schema, const TOlapTableIndex& 
     return schema.field_index(index.columns[0]);
 }
 
+// The rowset schema was copied through protobuf, which fills in defaults (e.g. lower_case).
+// Compare the request in the same representation so recreating an index after a cancelled
+// DROP can replace its old ID without accepting a different name or ANN configuration.
+bool same_ann_definition(const TabletIndex& existing, const TabletIndex& requested) {
+    TabletIndexPB pb;
+    requested.to_schema_pb(&pb);
+    TabletIndex stored;
+    stored.init_from_pb(pb);
+    return existing.is_same_except_id(&stored);
+}
+
 } // namespace
 
 IndexBuilder::IndexBuilder(StorageEngine& engine, TabletSharedPtr tablet,
@@ -314,11 +325,11 @@ Status IndexBuilder::update_inverted_index_info() {
                 // definition. Never publish two ANN indexes for the same column.
                 if (index.is_ann_index()) {
                     const auto* existing = output_rs_tablet_schema->ann_index(col);
-                    // Keep the existing same-definition ID replacement. A different
-                    // definition must wait for DROP, even if its name has changed.
                     if (existing && existing->index_id() != index.index_id() &&
-                        existing->is_same_except_id(&index)) {
+                        same_ann_definition(*existing, index)) {
                         without_index_uids.insert(existing->index_id());
+                        _replaced_ann_indexes.emplace(existing->index_id(),
+                                                      existing->get_index_suffix());
                         output_rs_tablet_schema->remove_index(existing->index_id());
                         existing = output_rs_tablet_schema->ann_index(col);
                     }
@@ -624,6 +635,10 @@ Status IndexBuilder::handle_single_rowset(RowsetMetaSharedPtr output_rowset_meta
                     return st;
                 }
                 auto dirs = DORIS_TRY(idx_file_reader_iter->second->get_all_directories());
+                // V2/V3 inherit the old directories independently of the new rowset schema.
+                for (const auto& key : _replaced_ann_indexes) {
+                    dirs.erase(key);
+                }
                 index_file_writer = std::make_unique<IndexFileWriter>(
                         fs, index_path_prefix, output_rowset_meta->rowset_id().to_string(),
                         seg_ptr->id(), output_rowset_schema->get_inverted_index_storage_format(),
