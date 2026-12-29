@@ -213,6 +213,10 @@ public class JdbcPostgreSQLConnectorClient extends JdbcConnectorClient {
     private ConnectorType mapArrayType(String pgType, JdbcFieldInfo fieldInfo) {
         String innerTypeName = pgType.substring(1);
         ConnectorType innerType = mapPgInnerType(innerTypeName, fieldInfo);
+        // A scalar enum can also start with an underscore. Only JDBC arrays have a declared rank.
+        if (fieldInfo.getDataType() != Types.ARRAY) {
+            return innerType;
+        }
         // PostgreSQL reports attndims = 0 for array type names such as _uuid, even for nonempty arrays.
         int dims = Math.max(1, fieldInfo.getArrayDimensions().orElse(1));
         ConnectorType result = innerType;

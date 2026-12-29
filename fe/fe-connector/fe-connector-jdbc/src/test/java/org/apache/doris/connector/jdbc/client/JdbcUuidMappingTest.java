@@ -58,6 +58,15 @@ class JdbcUuidMappingTest {
     }
 
     @Test
+    void postgresEnumWithLeadingUnderscoreStaysScalar() {
+        JdbcConnectorClient postgres = new JdbcPostgreSQLConnectorClient("test", JdbcDbType.POSTGRESQL,
+                "jdbc:postgresql://localhost/test", false, Collections.emptyMap(), Collections.emptyMap(), false, false);
+        JdbcFieldInfo field = new JdbcFieldInfo("status", Optional.of("_state"), Types.VARCHAR,
+                Optional.of(0), Optional.of(0), Optional.of(0));
+        Assertions.assertEquals(ConnectorType.of("STRING"), postgres.jdbcTypeToConnectorType(field));
+    }
+
+    @Test
     void nativeUuidNamesRetainTheirLogicalType() {
         JdbcConnectorClient[] clients = {
                 new JdbcPostgreSQLConnectorClient("test", JdbcDbType.POSTGRESQL, "jdbc:postgresql://localhost/test",
