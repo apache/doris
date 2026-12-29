@@ -1096,13 +1096,27 @@ final class DeltaKernelCompat {
             long sizeBytes,
             Map<String, String> physicalPartitionValues,
             OptionalLong numRecords,
-            long dvCardinality,
-            String dvUniqueId,
-            boolean hasDv,
+            long modificationTime,
+            DeletionVectorDescriptor deletionVector,
             OptionalLong baseRowId,
             OptionalLong defaultRowCommitVersion,
             String clusteringProvider,
             Map<String, String> tags) {
+        boolean hasDv() {
+            return deletionVector != null;
+        }
+
+        long dvCardinality() {
+            return hasDv() ? deletionVector.getCardinality() : 0L;
+        }
+
+        String dvUniqueId() {
+            return hasDv() ? deletionVector.getUniqueId() : null;
+        }
+
+        Optional<TDeltaLakeDeletionVectorDesc> scanVector(String tablePath) {
+            return encodeDeletionVector(deletionVector, tablePath);
+        }
     }
 
     record OptimizeFileTracking(long baseRowId, long defaultRowCommitVersion) {
@@ -1138,8 +1152,6 @@ final class DeltaKernelCompat {
         for (AddFile add : rawAdds) {
             Optional<DeletionVectorDescriptor> dvOpt = add.getDeletionVector();
             boolean hasDv = dvOpt.isPresent() && dvOpt.get().getCardinality() > 0L;
-            long dvCard = hasDv ? dvOpt.get().getCardinality() : 0L;
-            String dvId = hasDv ? dvOpt.get().getUniqueId() : null;
             Optional<Long> statsRecords = add.getNumRecords();
             OptionalLong numRecords;
             if (statsRecords.isPresent()) {
@@ -1158,9 +1170,8 @@ final class DeltaKernelCompat {
                     add.getSize(),
                     Collections.unmodifiableMap(new LinkedHashMap<>(stringMap(add.getPartitionValues()))),
                     numRecords,
-                    dvCard,
-                    dvId,
-                    hasDv,
+                    add.getModificationTime(),
+                    hasDv ? dvOpt.get() : null,
                     baseRowId,
                     defaultVer,
                     providers.get(add.getPath()),

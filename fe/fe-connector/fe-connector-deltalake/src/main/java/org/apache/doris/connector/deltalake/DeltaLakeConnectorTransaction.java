@@ -79,6 +79,9 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
     private static final int MAX_ROW_CHANGE_RETRIES = 5;
     private static final String HEX_HALF = "(?:0|[1-9a-f][0-9a-f]{0,15})";
     private static final Pattern QUERY_ID = Pattern.compile(HEX_HALF + "-" + HEX_HALF);
+    private static final String FILE_SUFFIX = "-" + HEX_HALF + "-" + HEX_HALF
+            + "-(?:0|[1-9][0-9]{0,19})\\.c000(?:\\.(?:snappy|zstd|gz|lz4))?\\.parquet";
+    private static final Pattern GROUP_FILE = Pattern.compile("part-00000-(" + QUERY_ID + ")" + FILE_SUFFIX);
     private static final Pattern MAPPED_DIRECTORY = Pattern.compile("[0-9a-f]{2}");
 
     private final long transactionId;
@@ -99,7 +102,6 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
     private DeltaLakeDeleteConflictChecker conflictChecker;
     private DeltaLakeRowChangeReports reports;
     private DeltaOptimizePlanner.OptimizePlan optimizePlan;
-    private final Map<String, Pattern> optimizeGroupPatterns = new LinkedHashMap<>();
     private final Map<String, String> optimizeQueryToGroupId = new LinkedHashMap<>();
     private final Map<String, String> relativePathToGroupId = new LinkedHashMap<>();
     private final Map<String, String> filePathToRelative = new LinkedHashMap<>();
@@ -118,8 +120,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         if (queryId == null || !QUERY_ID.matcher(queryId).matches()) {
             throw new DorisConnectorException("A Delta write requires a valid Doris query ID");
         }
-        String suffix = "-00000-" + Pattern.quote(queryId) + "-" + HEX_HALF + "-" + HEX_HALF
-                + "-(?:0|[1-9][0-9]{0,19})\\.c000(?:\\.(?:snappy|zstd|gz|lz4))?\\.parquet";
+        String suffix = "-00000-" + Pattern.quote(queryId) + FILE_SUFFIX;
         fileName = Pattern.compile("part" + suffix);
         cdcName = Pattern.compile("cdc" + suffix);
     }
@@ -193,6 +194,12 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         return base;
     }
 
+    synchronized Map<String, DeltaKernelCompat.OptimizeSourceFile> optimizeSources(Snapshot snapshot) {
+        // Only the group handle bound to this exact plan may use the detached AddFiles.
+        return optimizePlan != null && snapshot == optimizePlan.pinnedSnapshot()
+                ? optimizePlan.sourceFilesByRawPath() : Map.of();
+    }
+
     synchronized boolean optimizeRowTracking() {
         return optimizePlan != null && optimizePlan.rowTrackingEnabled();
     }
@@ -215,12 +222,7 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         if (groupId != null && !optimizePlan.groupsById().containsKey(groupId)) {
             throw new DorisConnectorException("Unknown Delta OPTIMIZE group ID: " + groupId);
         }
-        String suffix = "-00000-" + Pattern.quote(groupQueryId) + "-" + HEX_HALF + "-" + HEX_HALF
-                + "-(?:0|[1-9][0-9]{0,19})\\.c000(?:\\.(?:snappy|zstd|gz|lz4))?\\.parquet";
-        optimizeGroupPatterns.put(groupQueryId, Pattern.compile("part" + suffix));
-        if (groupId != null) {
-            optimizeQueryToGroupId.put(groupQueryId, groupId);
-        }
+        optimizeQueryToGroupId.put(groupQueryId, groupId);
         this.schema = binding;
         this.storage = groupStorage;
     }
@@ -332,16 +334,12 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
             if (cdc) {
                 throw new DorisConnectorException("Delta OPTIMIZE must not emit CDC files: " + path);
             }
-            nameMatches = false;
-            for (var entry : optimizeGroupPatterns.entrySet()) {
-                if (entry.getValue().matcher(leafName).matches()) {
-                    nameMatches = true;
-                    matchedOptimizeGroup = optimizeQueryToGroupId.get(entry.getKey());
-                    break;
-                }
-            }
-            if (!nameMatches && fileName.matcher(leafName).matches()) {
+            var match = GROUP_FILE.matcher(leafName);
+            if (match.matches() && optimizeQueryToGroupId.containsKey(match.group(1))) {
+                matchedOptimizeGroup = optimizeQueryToGroupId.get(match.group(1));
                 nameMatches = true;
+            } else {
+                nameMatches = fileName.matcher(leafName).matches();
             }
         } else {
             nameMatches = (cdc ? cdcName : fileName).matcher(leafName).matches();
@@ -1031,7 +1029,6 @@ final class DeltaLakeConnectorTransaction implements ConnectorTransaction, Rewri
         conflictChecker = null;
         reports = null;
         optimizePlan = null;
-        optimizeGroupPatterns.clear();
         optimizeQueryToGroupId.clear();
         relativePathToGroupId.clear();
         filePathToRelative.clear();

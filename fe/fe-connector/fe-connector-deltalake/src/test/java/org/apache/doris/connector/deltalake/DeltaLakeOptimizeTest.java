@@ -20,6 +20,7 @@ package org.apache.doris.connector.deltalake;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.procedure.ConnectorProcedureResult;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
@@ -27,7 +28,10 @@ import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison.Operator;
 import org.apache.doris.connector.spi.pushdown.ConnectorLiteral;
 import org.apache.doris.connector.spi.pushdown.ConnectorPredicate;
+import org.apache.doris.connector.spi.scan.ConnectorScanRequest;
 import org.apache.doris.thrift.TDeltaLakeCommitData;
+import org.apache.doris.thrift.TFileRangeDesc;
+import org.apache.doris.thrift.TTableFormatFileDesc;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import io.delta.kernel.Snapshot;
@@ -52,6 +56,7 @@ import java.util.HashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.Set;
 import java.util.UUID;
 
@@ -354,6 +359,63 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         Assertions.assertTrue(failure.getMessage().contains("renamed"), failure::getMessage);
         Assertions.assertTrue(failure.getMessage().contains("Doris global row ID"), failure::getMessage);
         Assertions.assertTrue(DeltaOptimizePlanner.consumeStashedPlan(session).isEmpty());
+    }
+
+    @Test
+    void plansOnlyPinnedGroupFilesWithoutReplayingTheLogForRangesOrTracking() throws Exception {
+        setupOptimizeTable(PART_SCHEMA, DataLayoutSpec.partitioned(List.of(new Column("pt"))),
+                Map.of("delta.enableRowTracking", "true", "delta.enableDeletionVectors", "true"));
+        var first = addFileEntry("pt=a/one.parquet", 100, Map.of("pt", "a"), 3, 0L, 1L);
+        first.put("deletionVector", Map.of("storageType", "u", "pathOrInlineDv",
+                Base85Codec.encodeUUID(UUID.randomUUID()), "offset", 1, "sizeInBytes", 8, "cardinality", 1L));
+        log(1, Map.of("add", first),
+                Map.of("add", addFileEntry("pt=a/two.parquet", 100, Map.of("pt", "a"), 1, 3L, 1L)),
+                Map.of("add", addFileEntry("pt=b/three.parquet", 100, Map.of("pt", "b"), 1, 4L, 1L)),
+                Map.of("add", addFileEntry("pt=b/four.parquet", 100, Map.of("pt", "b"), 1, 5L, 1L)),
+                Map.of("domainMetadata", Map.of("domain", "delta.rowTracking",
+                        "configuration", "{\"rowIdHighWaterMark\":5}", "removed", false)));
+        var props = DeltaLakeCatalogProperties.of(Map.of("warehouse", warehouse.toString()));
+        var cache = CatalogMetaCache.managed(0L, "deltalake", Map.of());
+        var meta = new DeltaLakeConnectorMetadata(runtime, props, null, null, null, cache);
+        var session = newSession(QUERY);
+        var handle = new DeltaLakeTableHandle("db", "t", latest());
+        var groups = newOps().planRewrite(session, handle, "optimize", Map.of(), null, List.of());
+        Assertions.assertEquals(2, groups.size());
+        try (var tx = meta.beginTransaction(session)) {
+            var scanSession = new TestingConnectorSession("ab-cd") {
+                @Override
+                public Optional<ConnectorTransaction> getCurrentTransaction() {
+                    return Optional.of(tx);
+                }
+            };
+            // Any scan of the pinned log now fails, even a pass that discards all out-of-group rows.
+            var statistics = new DeltaLakeStatisticsCache(cache, props.getRaw());
+            Files.move(version(1), table.resolve("saved.json"));
+            for (var group : groups) {
+                var paths = group.getDataFilePaths();
+                var scoped = (DeltaLakeTableHandle) meta.applyRewriteFileScope(scanSession, handle, paths);
+                var provider = new DeltaLakeScanPlanProvider(runtime, statistics, false, scoped);
+                var ranges = provider.planScan(scanSession, ConnectorScanRequest.builder(scoped, List.of()).build());
+                var properties = provider.getScanNodeProperties(scanSession, scoped, List.of(), Optional.empty());
+                Assertions.assertEquals(2, ranges.size());
+                Set<String> seen = new LinkedHashSet<>();
+                for (var range : ranges) {
+                    var format = new TTableFormatFileDesc();
+                    range.populateRangeParams(format, new TFileRangeDesc());
+                    var desc = format.getDeltalakeParams();
+                    String path = desc.getOriginalFilePath();
+                    seen.add(path);
+                    Assertions.assertEquals(1_700_000_000_000L, range.getModificationTime());
+                    Assertions.assertEquals("1", properties.get("deltalake.rewrite.default_version." + path));
+                    Assertions.assertEquals("pt=a/one.parquet".equals(path), desc.isSetDeletionVector());
+                    if (desc.isSetDeletionVector()) {
+                        Assertions.assertEquals(1L, desc.getDeletionVector().getCardinality());
+                        Assertions.assertEquals(0L, desc.getBaseRowId());
+                    }
+                }
+                Assertions.assertEquals(paths, seen);
+            }
+        }
     }
 
     @Test
