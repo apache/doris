@@ -105,7 +105,7 @@ final class PaimonSchemaEvolution {
         // stay paimon-cased (legacy PaimonUtil.getSchemaInfo). NOT memoized: it reads the LIVE
         // table.schema()/latest() and is keyed off the requested columns, not a committed schema id.
         history.add(buildSchemaInfo(CURRENT_SCHEMA_ID,
-                resolveCurrentSchemaFields(fileStoreTable, schemaManager, columns, handle.getTopnLazyColumns()),
+                resolveCurrentSchemaFields(fileStoreTable, schemaManager, columns),
                 false));
         // One entry per committed schema id so every native file's schema_id resolves. The EMISSION is
         // unchanged (still every listAllIds() id -> the dict always covers any file's schema_id -> no
@@ -139,7 +139,7 @@ final class PaimonSchemaEvolution {
      * inconsistency) rather than silently dropping it.
      */
     private static List<DataField> resolveCurrentSchemaFields(FileStoreTable table,
-            SchemaManager schemaManager, List<ConnectorColumnHandle> columns, List<String> lazyColumns) {
+            SchemaManager schemaManager, List<ConnectorColumnHandle> columns) {
         List<String> columnNames = new ArrayList<>(columns == null ? 0 : columns.size());
         if (columns != null) {
             for (ConnectorColumnHandle handle : columns) {
@@ -149,8 +149,6 @@ final class PaimonSchemaEvolution {
                 }
             }
         }
-        // RowIdFetcher reuses the scan schema dictionary for columns absent from the first read.
-        columnNames.addAll(lazyColumns);
         List<DataField> latestFields = schemaManager.latest()
                 .map(TableSchema::fields).orElse(Collections.emptyList());
         return selectCurrentSchemaFields(table.schema().fields(), latestFields, columnNames);

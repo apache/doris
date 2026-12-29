@@ -138,8 +138,10 @@ final class PaimonScanProperties {
 
         Map<String, String> props = new LinkedHashMap<>();
 
+        List<ConnectorColumnHandle> planningColumns =
+                PaimonScanProjection.planningColumns(table.rowType(), columns, paimonHandle);
         boolean hasBlobProjection = table.rowType().getFields().stream().anyMatch(field ->
-                PaimonBlobScanPlanner.containsBlob(field.type()) && columns.stream().anyMatch(column ->
+                PaimonBlobScanPlanner.containsBlob(field.type()) && planningColumns.stream().anyMatch(column ->
                         ((PaimonColumnHandle) column).getName().equalsIgnoreCase(field.name())));
         boolean blobDescriptorReading = hasBlobProjection
                 && new Options(table.options()).get(CoreOptions.BLOB_AS_DESCRIPTOR);
@@ -173,10 +175,10 @@ final class PaimonScanProperties {
         List<Predicate> predicates = tables.predicates(session, table, paimonHandle, filter);
         props.put("paimon.predicate", PaimonScanUtils.encodeObjectToString(predicates));
 
-        Map<String, String> backendOptions = buildReaderOptions(session, paimonHandle, table, columns, filter);
+        Map<String, String> backendOptions = buildReaderOptions(session, paimonHandle, table, planningColumns, filter);
         putBackendOptions(props, backendOptions);
         putStorageProperties(props, table, paimonHandle, hasBlobProjection, blobDescriptorReading);
-        putNativeSchema(props, session, paimonHandle, table, columns);
+        putNativeSchema(props, session, paimonHandle, table, planningColumns);
         putRustDescriptor(props, session, paimonHandle, table, backendOptions);
         return props;
     }

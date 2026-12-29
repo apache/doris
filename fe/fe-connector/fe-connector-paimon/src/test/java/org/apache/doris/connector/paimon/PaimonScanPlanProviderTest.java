@@ -373,6 +373,7 @@ public class PaimonScanPlanProviderTest {
                         }
                     }
                 }
+                checkBlobTopN(ops, handle, primaryKey, requiresMerge);
                 ops.table = ops.table.copy(Collections.singletonMap("blob-as-descriptor", "true"));
                 Map<String, String> descriptorProps = provider.getScanNodeProperties(
                         sessionWithProps(Collections.singletonMap("force_jni_scanner", "true")),
@@ -439,6 +440,44 @@ public class PaimonScanPlanProviderTest {
                 Assertions.assertEquals(0L, file.returnedPosition());
             } finally {
                 batch.releaseBatch();
+            }
+        }
+    }
+
+    private static void checkBlobTopN(RecordingPaimonCatalogOps ops, PaimonTableHandle handle,
+            boolean primaryKey, boolean requiresMerge) throws Exception {
+        PaimonCatalogProperties properties = PaimonCatalogProperties.of(Collections.emptyMap());
+        RecordingConnectorContext context = new RecordingConnectorContext();
+        PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(ops, properties, context);
+        PaimonTableHandle pinned = pinnedTo(handle, ops.table.latestSnapshot().orElseThrow().id());
+        ConnectorSession session = reuseSession(new TestStatementScope(), 12);
+        ConnectorTopNScan scan = new ConnectorTopNScan(pinned, List.of("id", "payload"));
+        Assertions.assertFalse(metadata.canFetchTopNColumnsByRowId(
+                sessionWithProps(Map.of("force_jni_scanner", "true")), scan));
+        Assertions.assertEquals(!requiresMerge, metadata.canFetchTopNColumnsByRowId(session, scan));
+        if (requiresMerge) {
+            return;
+        }
+        PaimonTableHandle lazy = pinned.withTopnLazyColumns(List.of("payload"));
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(properties, ops, context);
+        List<ConnectorColumnHandle> firstRead = List.of(new PaimonColumnHandle("id", 0));
+        Map<String, String> props = provider.getScanNodeProperties(session, lazy, firstRead, Optional.empty());
+        Assertions.assertEquals("true", props.get("paimon.blob.reading"));
+        // An ID-only scan in the same statement has no BLOB mapping to reuse for the lazy scan.
+        provider.planScan(session, ConnectorScanRequest.builder(pinned, firstRead).build());
+        List<ConnectorScanRange> ranges = provider.planScan(session,
+                ConnectorScanRequest.builder(lazy, firstRead).build());
+        Assertions.assertFalse(ranges.isEmpty());
+        for (ConnectorScanRange range : ranges) {
+            Assertions.assertTrue(range.isNativeReadRange());
+            TTableFormatFileDesc format = new TTableFormatFileDesc();
+            range.populateRangeParams(format, new TFileRangeDesc());
+            TPaimonFileDesc params = format.getPaimonParams();
+            if (primaryKey) {
+                Assertions.assertEquals(List.of(1), params.getBlobDescriptorFieldIds());
+            } else {
+                Assertions.assertEquals(2, params.getAnchorRowCount());
+                Assertions.assertEquals(1, params.getBlobFiles().get(0).getFieldId());
             }
         }
     }

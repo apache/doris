@@ -49,9 +49,7 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.HashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -96,7 +94,9 @@ final class PaimonNormalScanPlanner {
         this.metadata = metadata;
         rowScan = new PaimonRowScan(tables, table, paimonHandle);
         Map<String, String> options = paimonHandle.getScanOptions();
-        projection = new PaimonScanProjection(table.rowType(), request.getColumns(), request.getFilter(),
+        projection = new PaimonScanProjection(table.rowType(),
+                PaimonScanProjection.planningColumns(table.rowType(), request.getColumns(), paimonHandle),
+                request.getFilter(),
                 PaimonScanParams.isOptionsPin(options));
         audit = "audit_log".equals(paimonHandle.getSysTableName());
         forceJniScanner = PaimonScanUtils.isForceJniScannerEnabled(session);
@@ -136,15 +136,16 @@ final class PaimonNormalScanPlanner {
 
     /** Every possible split must support lookup before the optimizer removes columns. */
     boolean canFetchTopNColumnsByRowId() {
-        if (ignoreNative || ignoreJni || projection.hasBlob || projection.needsNanosecondReader
+        if (ignoreNative || ignoreJni || projection.needsNanosecondReader
                 || (context != null && context.isDebugPointEnabled("PaimonScan.testRustReader."
                         + context.getCatalogName()))) {
             return false;
         }
         FileStoreTable source = (FileStoreTable) table;
-        // Data evolution can store columns for the same rows in different files. Pruning the payload
-        // may change the physical file even with global indexes disabled. A file position cannot follow it.
-        if (source.coreOptions().dataEvolutionEnabled()) {
+        // A position in one file cannot locate arbitrary data-evolution columns. The native BLOB
+        // planner proves that a single Parquet anchor and its companion packs cover the same rows.
+        boolean evolution = source.coreOptions().dataEvolutionEnabled();
+        if (evolution && !nativeChecks.nativeBlob) {
             return false;
         }
         // A pushed predicate can introduce IndexedSplits even if an unfiltered PK scan is entirely raw.
@@ -162,11 +163,20 @@ final class PaimonNormalScanPlanner {
         // projection, predicates and limit/aggregate semantics. A rejected scan keeps all its columns.
         List<PaimonMetricRegistry> metrics = new ArrayList<>();
         List<Split> splits = previous == null ? planTableSplits(predicates, metrics::add) : previous.splits();
+        PaimonBlobScanPlanner blobPlanner = evolution ? createBlobPlanner(source, storageToken()) : null;
         for (Split split : splits) {
             if (!(split instanceof DataSplit planned)) {
                 return false;
             }
             DataSplit data = normalizeDataSplit(planned);
+            if (blobPlanner != null) {
+                // Probe one range per anchor. Final scan sizing can subdivide the same anchor.
+                if (planBlobRanges(blobPlanner, data, Collections.emptyMap(), -1)
+                        .filter(ranges -> !ranges.isEmpty()).isEmpty()) {
+                    return false;
+                }
+                continue;
+            }
             Optional<List<RawFile>> files = data.convertToRawFiles();
             if (PaimonRowLookup.forSplit(readers.select(planned, data, files), files) == PaimonRowLookup.NONE) {
                 return false;
@@ -231,12 +241,9 @@ final class PaimonNormalScanPlanner {
     }
 
     private TopNKey topNKey(List<Predicate> predicates) {
-        Set<String> columns = new HashSet<>(projection.projectedNames);
-        for (String column : paimonHandle.getTopnLazyColumns()) {
-            columns.add(column.toLowerCase(Locale.ROOT));
-        }
         return new TopNKey(new PaimonScanTableResolver.PaimonTableResolutionKey(
-                paimonHandle, tables.effectiveScanOptions(paimonHandle)), List.copyOf(predicates), Set.copyOf(columns));
+                paimonHandle, tables.effectiveScanOptions(paimonHandle)), List.copyOf(predicates),
+                Set.copyOf(projection.projectedNames));
     }
 
     List<Split> planTableSplits(Consumer<PaimonMetricRegistry> collectMetrics) {
@@ -428,6 +435,23 @@ final class PaimonNormalScanPlanner {
         }
     }
 
+    private Map<String, String> storageToken() {
+        return context == null ? Collections.emptyMap() : PaimonScanUtils.extractVendedToken(table);
+    }
+
+    private PaimonBlobScanPlanner createBlobPlanner(FileStoreTable source, Map<String, String> token) {
+        RowType readType = new RowType(table.rowType().getFields().stream()
+                .filter(field -> projection.readFieldIds.contains(field.id())).collect(Collectors.toList()));
+        return new PaimonBlobScanPlanner(source, path -> PaimonScanUtils.normalizeUri(context, path, token),
+                anchor -> nativeChecks.supportsBlobAnchor(source, readType, anchor));
+    }
+
+    private Optional<List<PaimonScanRange>> planBlobRanges(PaimonBlobScanPlanner planner, DataSplit split,
+            Map<String, String> partition, long targetSize) {
+        return tables.withSchemaHistoryAuthentication(() ->
+                planner.planAppend(split, projection.projectedNames, partition, targetSize, weightDenominator));
+    }
+
     /** Cache schema checks by branch and file lookups across the data splits of this scan. */
     private final class DataRangePlanner {
         private final PaimonReaderSelector readers;
@@ -441,8 +465,7 @@ final class PaimonNormalScanPlanner {
         DataRangePlanner(List<DataSplit> splits, PaimonReaderSelector readers) {
             this.readers = readers;
             long coarse = request.getCoarseSplitSize();
-            Map<String, String> token = context == null
-                    ? Collections.emptyMap() : PaimonScanUtils.extractVendedToken(table);
+            Map<String, String> token = storageToken();
             blobPlanner = nativeChecks.nativeBlob && !projection.needsNanosecondReader
                     && table instanceof FileStoreTable
                     ? createBlobPlanner((FileStoreTable) table, token) : null;
@@ -455,13 +478,6 @@ final class PaimonNormalScanPlanner {
                     size -> countPushdown ? 0 : PaimonNativeRangePlanner.resolveTargetSplitSize(session, splits, size));
         }
 
-        private PaimonBlobScanPlanner createBlobPlanner(FileStoreTable source, Map<String, String> token) {
-            RowType readType = new RowType(table.rowType().getFields().stream()
-                    .filter(field -> projection.readFieldIds.contains(field.id())).collect(Collectors.toList()));
-            return new PaimonBlobScanPlanner(source, path -> PaimonScanUtils.normalizeUri(context, path, token),
-                    anchor -> nativeChecks.supportsBlobAnchor(source, readType, anchor));
-        }
-
         void addRanges(DataSplit planned, DataSplit split, List<ConnectorScanRange> ranges) {
             if (binaryFields.length > 0) {
                 nativeChecks.checkBinaryPartitionFiles(paimonHandle, table, split, binaryFields,
@@ -469,9 +485,8 @@ final class PaimonNormalScanPlanner {
             }
             Map<String, String> partition = partitionValues(split);
             if (blobPlanner != null) {
-                Optional<List<PaimonScanRange>> blob = tables.withSchemaHistoryAuthentication(() ->
-                        blobPlanner.planAppend(split, projection.projectedNames, partition,
-                                blobTargetSize, weightDenominator));
+                Optional<List<PaimonScanRange>> blob = planBlobRanges(
+                        blobPlanner, split, partition, blobTargetSize);
                 if (blob.isPresent()) {
                     if (!ignoreNative) {
                         ranges.addAll(blob.get());
