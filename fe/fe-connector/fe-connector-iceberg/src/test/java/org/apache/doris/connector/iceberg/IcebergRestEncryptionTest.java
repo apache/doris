@@ -272,6 +272,42 @@ class IcebergRestEncryptionTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void encryptedRewriteInheritsOnlyAlreadyLoadedStatistics(boolean refsOnly) throws Exception {
+        try (MemoryEncryptedTable writer = new MemoryEncryptedTable(4)) {
+            writer.append();
+            writer.append();
+            BaseTable table = new BaseTable(writer, "fixture");
+            long parent = table.currentSnapshot().snapshotId();
+            long measured = table.currentSnapshot().timestampMillis();
+            GenericBlobMetadata blob = new GenericBlobMetadata(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1,
+                    parent, table.currentSnapshot().sequenceNumber(), List.of(1), Map.of("ndv", "2"));
+            table.updateStatistics().setStatistics(new GenericStatisticsFile(parent,
+                    "memory://statistics.puffin", 100, 20, List.of(blob))).commit();
+            table.rewriteManifests().rewriteIf(manifest -> true).commit();
+            Assertions.assertEquals("replace", table.currentSnapshot().operation());
+            try (Fixture fixture = new Fixture(true, writer.current(), true,
+                    new RecordingConnectorContext(), true, refsOnly)) {
+                for (int attempt = 0; attempt < 2; attempt++) {
+                    Table loaded = fixture.load();
+                    int requests = fixture.allSnapshotRequests.get();
+                    var ndvs = IcebergPuffinStatistics.read(loaded, loaded.currentSnapshot()).columnNdvs();
+                    if (refsOnly) {
+                        Assertions.assertTrue(ndvs.isEmpty());
+                    } else {
+                        Assertions.assertTrue(ndvs.containsKey(1));
+                        Assertions.assertEquals(2, ndvs.get(1).ndv());
+                        Assertions.assertEquals(measured, ndvs.get(1).sourceTimestampMillis());
+                    }
+                    Assertions.assertEquals(requests, fixture.allSnapshotRequests.get());
+                    Assertions.assertFalse(IcebergCacheSizeEstimator.areSnapshotsLoaded(loaded));
+                }
+                Assertions.assertEquals(1, fixture.notModifiedResponses.get());
+            }
+        }
+    }
+
     @Test
     void privateMetadataPreservesCurrentSnapshotWithoutMainRef() throws Exception {
         try (MemoryEncryptedTable writer = new MemoryEncryptedTable(4)) {

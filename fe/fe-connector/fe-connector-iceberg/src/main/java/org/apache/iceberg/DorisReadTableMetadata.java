@@ -21,6 +21,7 @@ import org.apache.doris.connector.iceberg.IcebergV4FileIO;
 
 import java.util.List;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Predicate;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
@@ -74,6 +75,20 @@ public final class DorisReadTableMetadata extends TableMetadata implements Icebe
         Snapshot producer = (source == null ? this : source).snapshot(snapshotId);
         return producer == null || producer.manifestListLocation() == null
                 ? null : DorisRelocatedFiles.manifestList(producer);
+    }
+
+    /** Snapshot fields needed to trace statistics through data-preserving rewrites. */
+    public record SnapshotLineage(long snapshotId, long timestampMillis, String operation, Long parentId) {
+        public static SnapshotLineage from(Snapshot snapshot) {
+            return snapshot == null ? null : new SnapshotLineage(snapshot.snapshotId(), snapshot.timestampMillis(),
+                    snapshot.operation(), snapshot.parentId());
+        }
+    }
+
+    public SnapshotLineage lineageForStatistics(long id, Predicate<TableMetadata> loaded) {
+        // A lazy private copy can wrap a fully loaded REST response. Keep only the lineage fields:
+        // serializing each ancestor also visits summaries and can materialize inline manifests.
+        return source != null && loaded.test(source) ? SnapshotLineage.from(source.snapshot(id)) : null;
     }
 
     private static Snapshot copySnapshot(Snapshot snapshot) {
