@@ -152,10 +152,11 @@ public class LoadAction extends RestBaseController {
     @RequestMapping(path = "/api/_http_stream", method = RequestMethod.PUT)
     public Object streamLoadWithSql(HttpServletRequest request, HttpServletResponse response) {
         String sql = request.getHeader("sql");
-        LOG.info("streaming load sql={}", sql);
+        String groupCommitStr = request.getHeader("group_commit");
+        // Log only routing metadata: masking the SQL would add a parse to every load.
+        LOG.info("streaming load by sql, label: {}, group_commit: {}", request.getHeader(LABEL_KEY), groupCommitStr);
         boolean groupCommit = false;
         long tableId = -1;
-        String groupCommitStr = request.getHeader("group_commit");
         if (groupCommitStr != null) {
             if (!groupCommitStr.equalsIgnoreCase("async_mode") && !groupCommitStr.equalsIgnoreCase("sync_mode")
                     && !groupCommitStr.equalsIgnoreCase("off_mode")) {
@@ -179,7 +180,8 @@ public class LoadAction extends RestBaseController {
 
                     }
                 } catch (Exception e) {
-                    LOG.info("exception:" + e);
+                    // The message can repeat the SQL, including credentials. The client still gets it.
+                    LOG.info("failed to check group commit ({})", e.getClass().getSimpleName());
                     return new RestBaseResult(e.getMessage());
                 }
             }

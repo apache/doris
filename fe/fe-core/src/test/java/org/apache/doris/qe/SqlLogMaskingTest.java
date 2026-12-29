@@ -20,8 +20,16 @@ package org.apache.doris.qe;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.jmockit.Deencapsulation;
+import org.apache.doris.http.HttpServerCompatibilityTest;
+import org.apache.doris.httpv2.entity.ResponseBody;
+import org.apache.doris.httpv2.entity.RestBaseResult;
+import org.apache.doris.httpv2.rest.LoadAction;
+import org.apache.doris.httpv2.rest.StmtExecutionAction;
+import org.apache.doris.httpv2.util.ExecutionResultSet;
+import org.apache.doris.httpv2.util.StatementSubmitter;
 import org.apache.doris.load.StreamLoadHandler;
 import org.apache.doris.mysql.authenticate.TestLogAppender;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.service.ExecuteEnv;
 import org.apache.doris.service.FrontendServiceImpl;
 import org.apache.doris.thrift.TStatusCode;
@@ -30,15 +38,35 @@ import org.apache.doris.thrift.TStreamLoadPutResult;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
+import com.google.gson.Gson;
+import jakarta.servlet.http.HttpServletRequest;
+import jakarta.servlet.http.HttpServletResponse;
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.LogEvent;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.ArgumentCaptor;
+import org.mockito.MockedStatic;
 import org.mockito.Mockito;
+import org.springframework.boot.WebApplicationType;
+import org.springframework.boot.builder.SpringApplicationBuilder;
+import org.springframework.context.ConfigurableApplicationContext;
+import org.springframework.http.ResponseEntity;
 
+import java.net.URI;
+import java.net.http.HttpClient;
+import java.net.http.HttpRequest;
+import java.net.http.HttpResponse;
+import java.nio.charset.StandardCharsets;
+import java.sql.SQLException;
+import java.sql.SQLSyntaxErrorException;
+import java.util.Base64;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicReference;
 
 public class SqlLogMaskingTest extends TestWithFeService {
     private static final String SECRET = "fixture-sql-log-secret-😀";
@@ -52,6 +80,7 @@ public class SqlLogMaskingTest extends TestWithFeService {
         useDatabase("sql_log_masking");
         createTable("CREATE TABLE items (id INT) DISTRIBUTED BY HASH(id) BUCKETS 1 "
                 + "PROPERTIES('replication_num'='1')");
+        executeNereidsSql("CREATE USER http_user IDENTIFIED BY 'Http_password1'");
     }
 
     @Test
@@ -189,6 +218,170 @@ public class SqlLogMaskingTest extends TestWithFeService {
         } finally {
             Config.enable_print_request_before_execution = printRequest;
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testHttpQueryLogsMaskedSql(boolean parseable) {
+        String sql = (parseable ? "SELECT * FROM " : "SELEC * FROM ") + TVF;
+        StatementSubmitter submitter = Mockito.mock(StatementSubmitter.class);
+        Mockito.when(submitter.submit(Mockito.any())).thenReturn(
+                CompletableFuture.completedFuture(new ExecutionResultSet(Map.of())));
+        try (TestLogAppender logs = TestLogAppender.attach(StmtExecutionAction.class)) {
+            Assertions.assertEquals(0, httpQuery(submitter, sql).getCode());
+            assertLoggedMasked(logs, "stmt: ", sql, parseable);
+            ArgumentCaptor<StatementSubmitter.StmtContext> submitted =
+                    ArgumentCaptor.forClass(StatementSubmitter.StmtContext.class);
+            Mockito.verify(submitter).submit(submitted.capture());
+            Assertions.assertEquals(sql, submitted.getValue().stmt);
+        }
+    }
+
+    @Test
+    public void testHttpQueryFailureDoesNotLogSql() {
+        for (SQLException failure : List.of(new SQLSyntaxErrorException(SECRET), new SQLException(SECRET))) {
+            StatementSubmitter submitter = Mockito.mock(StatementSubmitter.class);
+            Mockito.when(submitter.submit(Mockito.any())).thenReturn(CompletableFuture.failedFuture(failure));
+            try (TestLogAppender logs = TestLogAppender.attach(StmtExecutionAction.class)) {
+                Assertions.assertTrue(httpQuery(submitter, "SELECT 1").getData().toString().contains(SECRET));
+                Assertions.assertTrue(logs.contains(Level.WARN,
+                        "failed to execute stmt (" + failure.getClass().getSimpleName() + ")"));
+                assertNoSecret(logs);
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void testHttpQuerySchemaLogsMaskedSql(boolean parseable) {
+        // The first statement only lacks an alias, so it can still be masked.
+        String sql = parseable ? MISSING_ALIAS : "SELEC * FROM " + TVF;
+        try (TestLogAppender logs = TestLogAppender.attach(StmtExecutionAction.class)) {
+            ResponseEntity<?> response = (ResponseEntity<?>) new StmtExecutionAction().querySchema("internal",
+                    "sql_log_masking", httpServletRequest(), Mockito.mock(HttpServletResponse.class), sql);
+            ResponseBody<?> body = (ResponseBody<?>) response.getBody();
+            Assertions.assertEquals(500, body.getCode());
+            // The client still gets the message, which repeats the SQL when a later check rejects it.
+            Assertions.assertTrue(body.getData().toString().contains(parseable ? SECRET : "mismatched input"),
+                    body.getData().toString());
+            assertLoggedMasked(logs, "sql: ", sql, parseable);
+            Assertions.assertTrue(logs.contains(Level.WARN, "failed to parse sql ("));
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
+    public void testHttpQuerySchemaMasksSqlAfterLineComment() {
+        // On a single line, the comment would hide the credentials from the masking.
+        String sql = "SELECT * -- note\r\nFROM " + TVF;
+        try (TestLogAppender logs = TestLogAppender.attach(StmtExecutionAction.class)) {
+            // The endpoint parses the single line, where nothing is left after the comment.
+            new StmtExecutionAction().querySchema("internal", "sql_log_masking", httpServletRequest(),
+                    Mockito.mock(HttpServletResponse.class), sql);
+            assertLoggedMasked(logs, "sql: ", sql.replace("\r\n", "  "), true);
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
+    public void testHttpEndpointsDoNotParseForDisabledLog() {
+        StatementSubmitter submitter = Mockito.mock(StatementSubmitter.class);
+        Mockito.when(submitter.submit(Mockito.any())).thenReturn(
+                CompletableFuture.completedFuture(new ExecutionResultSet(Map.of())));
+        try (TestLogAppender logs = TestLogAppender.attach(StmtExecutionAction.class, Level.WARN);
+                MockedStatic<NeedAuditEncryption> masking = Mockito.mockStatic(NeedAuditEncryption.class)) {
+            httpQuery(submitter, "SELECT 1");
+            new StmtExecutionAction().querySchema("internal", "sql_log_masking", httpServletRequest(),
+                    Mockito.mock(HttpServletResponse.class), "SELEC 1");
+            masking.verify(() -> NeedAuditEncryption.maskSqlForLog(Mockito.any()), Mockito.never());
+        } finally {
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    @Test
+    public void testHttpQuerySchemaParseFailureOverHttp() throws Exception {
+        try (ConfigurableApplicationContext server = new SpringApplicationBuilder(
+                HttpServerCompatibilityTest.TestApplication.class, StmtExecutionAction.class)
+                .web(WebApplicationType.SERVLET)
+                .properties("server.address=127.0.0.1", "server.port=0", "spring.main.banner-mode=off").run();
+                TestLogAppender logs = TestLogAppender.attach(StmtExecutionAction.class)) {
+            String uri = "http://127.0.0.1:" + server.getEnvironment().getProperty("local.server.port")
+                    + "/api/query_schema/internal/sql_log_masking";
+            for (String accept : List.of("application/json", "text/plain")) {
+                HttpResponse<String> response = HttpClient.newHttpClient().send(HttpRequest.newBuilder(URI.create(uri))
+                        .header("Authorization", httpServletRequest().getHeader("Authorization"))
+                        .header("Accept", accept)
+                        .POST(HttpRequest.BodyPublishers.ofString(MISSING_ALIAS)).build(),
+                        HttpResponse.BodyHandlers.ofString());
+                boolean json = accept.equals("application/json");
+                Assertions.assertEquals(json ? 200 : 406, response.statusCode(), response.body());
+                Assertions.assertEquals(json, response.body().contains("must have its own alias"), response.body());
+            }
+            assertLoggedMasked(logs, "sql: ", MISSING_ALIAS, true);
+        }
+    }
+
+    @Test
+    public void testHttpStreamDoesNotLogSql() {
+        // The table has no database, so the group commit check fails with the SQL in its message.
+        String sql = "INSERT INTO items SELECT * FROM " + TVF;
+        HttpServletRequest request = httpServletRequest();
+        Mockito.when(request.getHeader("sql")).thenReturn(sql);
+        Mockito.when(request.getHeader("label")).thenReturn("fixture-label");
+        Mockito.when(request.getHeader("group_commit")).thenReturn("sync_mode");
+        try (TestLogAppender logs = TestLogAppender.attach(LoadAction.class)) {
+            RestBaseResult result = (RestBaseResult) new LoadAction().streamLoadWithSql(request,
+                    Mockito.mock(HttpServletResponse.class));
+            Assertions.assertTrue(result.msg.contains(sql), result.msg);
+            Assertions.assertTrue(logs.contains(Level.INFO, "label: fixture-label, group_commit: sync_mode"));
+            Assertions.assertTrue(logs.contains(Level.INFO, "failed to check group commit (Exception)"));
+            Assertions.assertFalse(logs.contains(Level.INFO, "INSERT INTO items"));
+            assertNoSecret(logs);
+        }
+    }
+
+    @Test
+    public void testMaskingForLogSurvivesDeeplyNestedSql() throws Exception {
+        String sql = "SELECT " + "(".repeat(20000) + "'" + SECRET + "'" + ")".repeat(20000);
+        AtomicReference<String> masked = new AtomicReference<>();
+        Thread thread = new Thread(null, () -> masked.set(NeedAuditEncryption.maskSqlForLog(sql)),
+                "small-stack", 256 * 1024);
+        thread.start();
+        thread.join();
+        Assertions.assertEquals(NeedAuditEncryption.LOG_SQL_UNAVAILABLE, masked.get());
+    }
+
+    private ResponseBody<?> httpQuery(StatementSubmitter submitter, String sql) {
+        StatementSubmitter original = Deencapsulation.getField(StmtExecutionAction.class, StatementSubmitter.class);
+        Deencapsulation.setField(StmtExecutionAction.class, "stmtSubmitter", submitter);
+        try {
+            ResponseEntity<?> response = (ResponseEntity<?>) new StmtExecutionAction().executeSQL("internal",
+                    "sql_log_masking", httpServletRequest(), Mockito.mock(HttpServletResponse.class),
+                    new Gson().toJson(Map.of("stmt", sql)));
+            return (ResponseBody<?>) response.getBody();
+        } finally {
+            Deencapsulation.setField(StmtExecutionAction.class, "stmtSubmitter", original);
+            connectContext.setThreadLocalInfo();
+        }
+    }
+
+    private HttpServletRequest httpServletRequest() {
+        HttpServletRequest request = Mockito.mock(HttpServletRequest.class);
+        Mockito.when(request.getScheme()).thenReturn("https");
+        Mockito.when(request.getRemoteAddr()).thenReturn("127.0.0.1");
+        Mockito.when(request.getHeader("Authorization")).thenReturn("Basic "
+                + Base64.getEncoder().encodeToString("http_user:Http_password1".getBytes(StandardCharsets.UTF_8)));
+        Mockito.when(request.getHeader("X-Doris-Stream")).thenReturn("false");
+        return request;
+    }
+
+    private void assertLoggedMasked(TestLogAppender logs, String prefix, String sql, boolean parseable) {
+        Assertions.assertTrue(logs.contains(Level.INFO, prefix
+                + (parseable ? sql.replace(SECRET, "*XXX") : NeedAuditEncryption.LOG_SQL_UNAVAILABLE)));
+        assertNoSecret(logs);
     }
 
     private TStreamLoadPutRequest httpRequest(String sql) throws Exception {

@@ -26,9 +26,11 @@ import org.apache.doris.httpv2.util.ExecutionResultSet;
 import org.apache.doris.httpv2.util.StatementSubmitter;
 import org.apache.doris.nereids.NereidsPlanner;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.exceptions.ParseException;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand;
+import org.apache.doris.nereids.trees.plans.commands.NeedAuditEncryption;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.nereids.util.PlanUtils;
 import org.apache.doris.qe.ConnectContext;
@@ -108,8 +110,10 @@ public class StmtExecutionAction extends RestBaseController {
         if (Strings.isNullOrEmpty(stmtRequestBody.stmt)) {
             return ResponseEntityBuilder.badRequest("Missing statement request body");
         }
-        LOG.info("stmt: {}, isSync:{}, limit: {}", stmtRequestBody.stmt, stmtRequestBody.is_sync,
-                stmtRequestBody.limit);
+        if (LOG.isInfoEnabled()) {
+            LOG.info("stmt: {}, isSync:{}, limit: {}", NeedAuditEncryption.maskSqlForLog(stmtRequestBody.stmt),
+                    stmtRequestBody.is_sync, stmtRequestBody.limit);
+        }
 
         setDefaultNamespace(ns, dbName);
 
@@ -141,12 +145,22 @@ public class StmtExecutionAction extends RestBaseController {
         if (ns.equalsIgnoreCase(SystemInfoService.DEFAULT_CLUSTER)) {
             ns = InternalCatalog.INTERNAL_CATALOG_NAME;
         }
+        if (LOG.isInfoEnabled()) {
+            // Mask first: on a single line, a "--" comment would hide the credentials after it from the masking.
+            LOG.info("sql: {}", NeedAuditEncryption.maskSqlForLog(sql)
+                    .replaceAll(NEW_LINE_PATTERN, NEW_LINE_REPLACEMENT));
+        }
         if (StringUtils.isNotBlank(sql)) {
             sql = sql.replaceAll(NEW_LINE_PATTERN, NEW_LINE_REPLACEMENT);
         }
-        LOG.info("sql: {}", sql);
         setDefaultNamespace(ns, dbName);
-        return getSchema(sql);
+        try {
+            return getSchema(sql);
+        } catch (ParseException e) {
+            // The message can hold the whole SQL, including credentials. RestApiExceptionHandler would log it.
+            LOG.warn("failed to parse sql ({})", e.getClass().getSimpleName());
+            return ResponseEntityBuilder.internalError(e.getMessage());
+        }
     }
 
     /**
@@ -174,11 +188,8 @@ public class StmtExecutionAction extends RestBaseController {
                 return ResponseEntityBuilder.ok(resultSet.getResult());
             } catch (InterruptedException | ExecutionException e) {
                 Throwable cause = e.getCause() != null ? e.getCause() : e;
-                if (cause instanceof java.sql.SQLSyntaxErrorException) {
-                    LOG.warn("failed to execute stmt: {}", cause.getMessage());
-                } else {
-                    LOG.warn("failed to execute stmt", e);
-                }
+                // The message can repeat the SQL, including credentials. The client still gets it.
+                LOG.warn("failed to execute stmt ({})", cause.getClass().getSimpleName());
                 return ResponseEntityBuilder.okWithCommonError("Failed to execute sql: " + e.getMessage());
             }
         } else {

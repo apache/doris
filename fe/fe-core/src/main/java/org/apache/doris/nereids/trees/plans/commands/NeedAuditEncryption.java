@@ -29,6 +29,7 @@ import java.util.TreeMap;
  */
 public interface NeedAuditEncryption {
     String AUDIT_SQL_UNAVAILABLE = "/* audit SQL unavailable */";
+    String LOG_SQL_UNAVAILABLE = "/* masked statement unavailable */";
 
     boolean needAuditEncryption();
 
@@ -50,6 +51,16 @@ public interface NeedAuditEncryption {
             return BaseViewInfo.rewriteSql(ranges, sql);
         } catch (RuntimeException e) {
             return AUDIT_SQL_UNAVAILABLE;
+        }
+    }
+
+    /** SQL for the FE log. A log line must neither show the SQL nor fail the request when masking fails. */
+    static String maskSqlForLog(String sql) {
+        try {
+            return maskSql(sql, true);
+        } catch (Exception | StackOverflowError e) {
+            // The parser is recursive, so deeply nested SQL can exhaust the stack.
+            return LOG_SQL_UNAVAILABLE;
         }
     }
 
