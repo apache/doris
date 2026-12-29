@@ -142,6 +142,14 @@ public class ExportCommandTest extends TestWithFeService {
     }
 
     @Test
+    public void testTrimExportDestinationBeforeBinding() throws Exception {
+        String sql = "export table T1 to '  webhdfs://127.0.0.1:9870/data/out_  ' with hdfs"
+                + " ('fs.defaultFS'='webhdfs://127.0.0.1:9870', 'hadoop.username'='doris')";
+        ExportCommand command = (ExportCommand) new NereidsParser().parseSingle(sql);
+        Assertions.assertEquals("webhdfs://127.0.0.1:9870/data/out_", generateExportJob(command).getExportPath());
+    }
+
+    @Test
     public void rejectsLocalExportWithLegacyOptionEnabled() {
         boolean previous = Config.enable_outfile_to_local;
         try {

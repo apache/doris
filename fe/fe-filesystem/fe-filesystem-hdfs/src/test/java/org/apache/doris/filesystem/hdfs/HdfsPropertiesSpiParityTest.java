@@ -86,8 +86,7 @@ class HdfsPropertiesSpiParityTest {
         Assertions.assertEquals(p.fsCacheFingerprint(), goldenWithCacheKey.get("doris.fs.cache.key.viewfs"));
         Assertions.assertNull(goldenWithCacheKey.get("doris.fs.cache.key"));
         assertExactMap(goldenWithCacheKey, p.toBackendProperties().orElseThrow().toMap());
-        // HDFS family: hadoop configuration map == backend map (generic fs.* passthrough
-        // and disable-cache orchestration are the facade's job).
+        // The HDFS family uses the same validated properties in both projections.
         assertExactMap(goldenWithCacheKey, p.toHadoopProperties().orElseThrow().toHadoopConfigurationMap());
         Assertions.assertFalse(p.isKerberos());
         Assertions.assertTrue(p.getExecutionAuthenticator() instanceof SimpleHadoopAuthenticator);
@@ -143,6 +142,20 @@ class HdfsPropertiesSpiParityTest {
         Assertions.assertEquals("ns1", backend.get("dfs.nameservices"));
         Assertions.assertEquals("nn1,nn2", backend.get("dfs.ha.namenodes.ns1"));
         Assertions.assertEquals("hdfs://ns1", backend.get("fs.defaultFS"));
+    }
+
+    @Test
+    void testCoBoundProviderFlagsStayOutOfHadoop() {
+        HdfsProperties props = PROVIDER.bind(Map.of("fs.hdfs.support", "true", "fs.s3.support", "true",
+                "fs.defaultFS", "hdfs://ns"));
+        Assertions.assertFalse(props.matchedProperties().containsKey("fs.s3.support"));
+        Assertions.assertFalse(props.toHadoopConfigurationMap().containsKey("fs.s3.support"));
+        Assertions.assertFalse(props.toMap().containsKey("fs.s3.support"));
+    }
+
+    @Test
+    void testXmlReferenceIsAHdfsRoutingHint() {
+        Assertions.assertTrue(PROVIDER.supportsGuess(Map.of("hadoop.config.resources", "site.xml")));
     }
 
     @Test

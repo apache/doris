@@ -274,12 +274,11 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     }
 
     /**
-     * Bind Hive catalog storage properties during DDL validation so HDFS configuration errors are
-     * reported by CREATE/ALTER instead of being deferred until the first table access.
+     * Validate Hive storage and explicit Iceberg or Paimon HA overrides before table access.
      */
     private void validateStorageProperties(CatalogProperty property, Map<String, String> submittedProperties)
             throws DdlException {
-        if (!"hms".equalsIgnoreCase(getType())) {
+        if (!"hms".equalsIgnoreCase(getType()) && !CatalogProperty.hasHaOverrides(getType(), submittedProperties)) {
             return;
         }
         // Reject newly submitted empty values without blocking unrelated ALTERs of legacy catalogs.
@@ -290,7 +289,7 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
             throw new DdlException("Property dfs.nameservices must contain a nameservice");
         }
         try {
-            FileSystemFactory.bindAllStorageProperties(property.getProperties());
+            FileSystemFactory.bindAllStorageProperties(property.getStoragePropertiesForBinding(submittedProperties));
         } catch (IllegalArgumentException | StoragePropertiesException e) {
             throw new DdlException(e.getMessage(), e);
         }

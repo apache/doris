@@ -58,12 +58,21 @@ public class TVFTableSink extends DataSink {
     private final Map<String, String> properties;
     private final List<Column> cols;
     private TDataSink tDataSink;
+    private StorageAdapter storageAdapter;
 
     public TVFTableSink(PlanNodeId exchNodeId, String tvfName, Map<String, String> properties, List<Column> cols) {
         this.exchNodeId = exchNodeId;
         this.tvfName = tvfName;
         this.properties = properties;
         this.cols = cols;
+    }
+
+    public StorageAdapter getStorageAdapter() {
+        return storageAdapter;
+    }
+
+    public String getFilePath() {
+        return tDataSink.getTvfTableSink().getFilePath();
     }
 
     public String getTvfName() {
@@ -114,6 +123,7 @@ public class TVFTableSink extends DataSink {
         tSink.setFileType(fileType);
 
         // --- 2. Parse storage/connection properties (reuse read-side storage adapter) ---
+        String filePath = properties.get("file_path");
         Map<String, String> backendConnectProps;
         if (tvfName.equals("local")) {
             // Local TVF: pass properties as-is (same as the local backend config map)
@@ -122,14 +132,17 @@ public class TVFTableSink extends DataSink {
             // S3/HDFS: use the storage adapter to normalize connection property keys
             // (e.g. "s3.endpoint" -> "AWS_ENDPOINT", "hadoop.username" -> hadoop config)
             try {
-                StorageAdapter storageAdapter = StorageAdapter.of(propsCopy);
+                if (fileType == TFileType.FILE_HDFS) {
+                    StorageAdapter.checkHdfsTvfProperties(properties, propsCopy);
+                }
+                storageAdapter = StorageAdapter.ofTvfSink(tvfName, propsCopy, filePath);
                 backendConnectProps = storageAdapter.getBackendConfigProperties();
+                filePath = storageAdapter.prepareTvfSinkPath(filePath, backendConnectProps);
             } catch (Exception e) {
                 throw new AnalysisException("Failed to parse storage properties: " + e.getMessage(), e);
             }
         }
 
-        String filePath = properties.get("file_path");
         tSink.setFilePath(filePath);
 
         // Set normalized properties for BE

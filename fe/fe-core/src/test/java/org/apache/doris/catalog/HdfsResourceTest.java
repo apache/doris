@@ -1,0 +1,170 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package org.apache.doris.catalog;
+
+import org.apache.doris.datasource.storage.StorageAdapter;
+import org.apache.doris.policy.StoragePolicy;
+import org.apache.doris.task.PushStoragePolicyTask;
+import org.apache.doris.thrift.THdfsConf;
+import org.apache.doris.thrift.THdfsParams;
+import org.apache.doris.thrift.TPushStoragePolicyReq;
+
+import com.google.common.collect.ImmutableMap;
+import org.junit.jupiter.api.Assertions;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
+import org.mockito.MockedStatic;
+import org.mockito.Mockito;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.List;
+import java.util.Map;
+import java.util.stream.Collectors;
+
+public class HdfsResourceTest {
+    @Test
+    public void testShortCircuitDefaultWithoutXml() throws Exception {
+        HdfsResource resource = new HdfsResource("hdfs");
+        resource.setProperties(ImmutableMap.of(HdfsResource.HADOOP_SHORT_CIRCUIT, "true"));
+        Assertions.assertEquals("false", resource.getCopiedProperties().get(HdfsResource.HADOOP_SHORT_CIRCUIT));
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    public void testShortCircuitWithXml(@TempDir Path dir) throws Exception {
+        String flag = HdfsResource.HADOOP_SHORT_CIRCUIT;
+        String xml = "hadoop.config.resources";
+        String enabled = "<property><name>dfs.client.read.shortcircuit</name><value>true</value></property>";
+        String socket = "<property><name>dfs.domain.socket.path</name><value>/test/socket</value></property>";
+        String legacy = "<property><name>dfs.client.use.legacy.blockreader.local</name>"
+                + "<value> true </value></property>";
+        String variable = "<property><name>test.local.read</name><value>true</value></property>"
+                + "<property><name>dfs.client.use.legacy.blockreader.local</name>"
+                + "<value>${test.local.read}</value></property>";
+        Files.writeString(dir.resolve("variable.xml"), "<configuration>" + enabled + variable + "</configuration>");
+        Files.writeString(dir.resolve("legacy.xml"), "<configuration>" + enabled + legacy + "</configuration>");
+        Files.writeString(dir.resolve("site.xml"), "<configuration>" + enabled + socket + "</configuration>");
+        Files.writeString(dir.resolve("socket.xml"), "<configuration>" + socket + "</configuration>");
+        Files.writeString(dir.resolve("flag.xml"), "<configuration>" + enabled + "</configuration>");
+        String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
+        try {
+            checkShortCircuit(ImmutableMap.of(xml, "site.xml"), "true");
+            checkShortCircuit(ImmutableMap.of(xml, "site.xml", flag, "false"), "false");
+            checkShortCircuit(ImmutableMap.of(xml, "socket.xml", flag, "true"), "true");
+            checkShortCircuit(ImmutableMap.of(xml, "flag.xml"), "true");
+            checkShortCircuit(ImmutableMap.of(xml, "legacy.xml"), "true");
+            checkShortCircuit(ImmutableMap.of(xml, "legacy.xml", flag, "false"), "false");
+            Map<String, String> policy = storagePolicyConf("socket.xml", "true");
+            Assertions.assertEquals("/test/socket", policy.get(HdfsResource.HADOOP_SOCKET_PATH));
+            Assertions.assertEquals("true", policy.get(flag));
+            Assertions.assertEquals("false", storagePolicyConf("site.xml", "false").get(flag));
+            // No FE socket in this XML: let BE use its own site configuration.
+            Map<String, String> local = storagePolicyConf("flag.xml", "true");
+            Assertions.assertFalse(local.containsKey(HdfsResource.HADOOP_SOCKET_PATH));
+            Assertions.assertEquals("true", local.get(flag));
+            Assertions.assertEquals("true", storagePolicyConf("variable.xml", "true")
+                    .get("dfs.client.use.legacy.blockreader.local"));
+            Assertions.assertEquals("true", storagePolicyConf("legacy.xml", "true")
+                    .get("dfs.client.use.legacy.blockreader.local"));
+        } finally {
+            if (previous == null) {
+                System.clearProperty("doris.hadoop.config.dir");
+            } else {
+                System.setProperty("doris.hadoop.config.dir", previous);
+            }
+        }
+    }
+
+    @Test
+    @ResourceLock(Resources.SYSTEM_PROPERTIES)
+    public void testInvalidLegacyResourceDoesNotBlockPolicyBatch(@TempDir Path dir) throws Exception {
+        Files.writeString(dir.resolve("site.xml"), "<configuration/>");
+        String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
+        try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
+            Env env = Mockito.mock(Env.class);
+            mockedEnv.when(Env::getCurrentEnv).thenReturn(env);
+            ResourceMgr manager = new ResourceMgr();
+            Mockito.when(env.getResourceMgr()).thenReturn(manager);
+            HdfsResource legacy = new HdfsResource("legacy");
+            legacy.id = 1L;
+            legacy.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/old",
+                    "hadoop.config.resources", "site.xml", HdfsResource.HADOOP_SHORT_CIRCUIT, "true",
+                    HdfsResource.HADOOP_SOCKET_PATH, "/old/socket"));
+            manager.replayCreateResource(legacy);
+            HdfsResource current = new HdfsResource("current");
+            current.id = 2L;
+            current.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/current"));
+            manager.replayCreateResource(current);
+            StoragePolicy oldPolicy = Mockito.mock(StoragePolicy.class);
+            Mockito.when(oldPolicy.getStorageResource()).thenReturn(legacy.getName());
+            StoragePolicy currentPolicy = Mockito.mock(StoragePolicy.class);
+            Mockito.when(currentPolicy.getStorageResource()).thenReturn(current.getName());
+            PushStoragePolicyTask task = new PushStoragePolicyTask(1L, List.of(oldPolicy, currentPolicy),
+                    List.of(legacy, current), List.of(9L));
+            TPushStoragePolicyReq fallback = task.toThrift();
+            Assertions.assertEquals(2, fallback.getResourceSize());
+            Assertions.assertEquals(2, fallback.getStoragePolicySize());
+            Map<String, String> params = fallback.getResource().get(0).getHdfsStorageParam().getHdfsConf().stream()
+                    .collect(Collectors.toMap(THdfsConf::getKey, THdfsConf::getValue));
+            Assertions.assertFalse(params.containsKey(HdfsResource.HADOOP_SOCKET_PATH));
+            Assertions.assertEquals("false", params.get(HdfsResource.HADOOP_SHORT_CIRCUIT));
+            Assertions.assertEquals("/old/socket", legacy.getCopiedProperties().get(HdfsResource.HADOOP_SOCKET_PATH));
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> StorageAdapter.ofHdfs(legacy.getCopiedProperties()));
+
+            Files.delete(dir.resolve("site.xml"));
+            TPushStoragePolicyReq request = task.toThrift();
+            Assertions.assertEquals(1, request.getResourceSize());
+            Assertions.assertEquals(2L, request.getResource().get(0).getId());
+            Assertions.assertEquals(1, request.getStoragePolicySize());
+            Assertions.assertEquals(2L, request.getStoragePolicy().get(0).getResourceId());
+            Assertions.assertEquals(List.of(9L), request.getDroppedStoragePolicy());
+        } finally {
+            if (previous == null) {
+                System.clearProperty("doris.hadoop.config.dir");
+            } else {
+                System.setProperty("doris.hadoop.config.dir", previous);
+            }
+        }
+    }
+
+    private static Map<String, String> storagePolicyConf(String xml, String flag) throws Exception {
+        HdfsResource resource = new HdfsResource("hdfs");
+        resource.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/cold",
+                "hadoop.config.resources", xml, HdfsResource.HADOOP_SHORT_CIRCUIT, flag));
+        PushStoragePolicyTask task = new PushStoragePolicyTask(1L, List.of(), List.of(resource), List.of());
+        THdfsParams params = task.toThrift().getResource().get(0).getHdfsStorageParam();
+        Assertions.assertEquals("hdfs://ns", params.getFsName());
+        Assertions.assertEquals("/cold", params.getRootPath());
+        Assertions.assertFalse(resource.getCopiedProperties().containsKey(HdfsResource.HADOOP_SOCKET_PATH));
+        return params.getHdfsConf().stream().collect(Collectors.toMap(THdfsConf::getKey, THdfsConf::getValue));
+    }
+
+    private static void checkShortCircuit(ImmutableMap<String, String> props, String expected) throws Exception {
+        HdfsResource resource = new HdfsResource("hdfs");
+        resource.setProperties(props);
+        StorageAdapter adapter = StorageAdapter.ofHdfs(resource.getCopiedProperties());
+        String flag = HdfsResource.HADOOP_SHORT_CIRCUIT;
+        Assertions.assertEquals(expected, adapter.getBackendConfigProperties().get(flag));
+        Assertions.assertEquals(expected, adapter.getSpiProperties().toHadoopProperties().orElseThrow()
+                .toHadoopConfigurationMap().get(flag));
+    }
+}

@@ -18,7 +18,6 @@
 package org.apache.doris.tablefunction;
 
 import org.apache.doris.analysis.BrokerDesc;
-import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.datasource.storage.StorageAdapter;
@@ -46,7 +45,7 @@ public class HdfsTableValuedFunction extends ExternalFileTableValuedFunction {
         Map<String, String> props = super.parseCommonProperties(properties);
         // 2. analyze uri
         try {
-            this.storageAdapter = StorageAdapter.of(props);
+            this.storageAdapter = StorageAdapter.ofHdfs(props);
             backendConnectProperties.putAll(storageAdapter.getBackendConfigProperties());
             String uri = storageAdapter.validateAndGetUri(props);
             filePath = storageAdapter.validateAndNormalizeUri(uri);
@@ -76,7 +75,7 @@ public class HdfsTableValuedFunction extends ExternalFileTableValuedFunction {
 
     @Override
     public BrokerDesc getBrokerDesc() {
-        return new BrokerDesc("HdfsTvfBroker", StorageType.HDFS, processedParams);
+        return BrokerDesc.forHdfsTvf(storageAdapter);
     }
 
     // =========== implement abstract methods of TableValuedFunctionIf =================

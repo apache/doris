@@ -19,10 +19,14 @@ package org.apache.doris.filesystem.hdfs;
 
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.hdfs.properties.HdfsProperties;
+import org.apache.doris.filesystem.hdfs.properties.HdfsPropertiesUtils;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
+
+import org.apache.hadoop.conf.Configuration;
 
 import java.io.IOException;
 import java.net.URI;
+import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -72,11 +76,40 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
     }
 
     @Override
+    public Map<String, String> storagePolicyOverrides(Map<String, String> clientProperties) {
+        // The task does not send the XML variables referenced by these flags. Resolve booleans
+        // with Hadoop, but leave socket path variables for the process that opens the socket.
+        Configuration config = HdfsConfigBuilder.build(clientProperties);
+        String enabled = "dfs.client.read.shortcircuit";
+        if (!config.getBoolean(enabled, false)) {
+            return Map.of();
+        }
+        Map<String, String> overrides = new HashMap<>();
+        overrides.put(enabled, "true");
+        String socket = clientProperties.get("dfs.domain.socket.path");
+        if (socket != null && !socket.isBlank()) {
+            overrides.put("dfs.domain.socket.path", socket);
+        }
+        String legacy = "dfs.client.use.legacy.blockreader.local";
+        if (config.getBoolean(legacy, false)) {
+            overrides.put(legacy, "true");
+        }
+        return overrides;
+    }
+
+    @Override
+    public Set<String> inactiveCatalogKeys(Map<String, String> properties) {
+        return HdfsPropertiesUtils.inactiveHaKeys(properties);
+    }
+
+    @Override
     public HdfsProperties bind(Map<String, String> properties) {
-        // Resolve raw user properties through the migrated HdfsProperties so that typed auth
-        // params (hdfs.authentication.*) are translated to Hadoop keys, xml resources are
-        // loaded, and defaults are injected — instead of passing raw keys straight through.
-        HdfsProperties hdfsProperties = new HdfsProperties(properties);
+        return bindForExport(properties, null);
+    }
+
+    @Override
+    public HdfsProperties bindForExport(Map<String, String> properties, String destination) {
+        HdfsProperties hdfsProperties = new HdfsProperties(properties, destination);
         hdfsProperties.initNormalizeAndCheckProps();
         return hdfsProperties;
     }
@@ -123,7 +156,9 @@ public class HdfsFileSystemProvider implements FileSystemProvider<HdfsProperties
                 }
             }
         }
-        return GUESS_HINT_KEYS.stream().anyMatch(properties::containsKey);
+        String resources = properties.get("hadoop.config.resources");
+        return (resources != null && !resources.isBlank())
+                || GUESS_HINT_KEYS.stream().anyMatch(properties::containsKey);
     }
 
     private static String rawUserUri(Map<String, String> properties) {

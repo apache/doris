@@ -32,6 +32,7 @@ import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 
+import com.google.common.collect.Maps;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
@@ -40,8 +41,10 @@ import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumMap;
 import java.util.HashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.ServiceLoader;
 import java.util.Set;
@@ -236,15 +239,30 @@ public class FileSystemPluginManager {
      * and no default fallback — throws when nothing matches.
      */
     public FileSystemProperties bindPrimary(Map<String, String> properties) {
+        return bindPrimary(properties, null);
+    }
+
+    public FileSystemProperties bindPrimary(Map<String, String> properties, String exportPath) {
         boolean useGuess = !hasAnyExplicitFsSupport(properties);
         Map<String, String> probeView = withProbeContext(properties);
+        // A site file alone must not make native S3 output select the HDFS writer.
+        if (exportPath != null && (exportPath.regionMatches(true, 0, "s3://", 0, 5)
+                || exportPath.regionMatches(true, 0, "http://", 0, 7)
+                || exportPath.regionMatches(true, 0, "https://", 0, 8))) {
+            probeView = Maps.filterKeys(probeView, key -> !"hadoop.config.resources".equals(key));
+        }
         for (StorageRegistry.Provider meta : StorageRegistry.Provider.values()) {
             FileSystemProvider provider = providerByName(meta.name());
             if (provider == null) {
                 continue;
             }
             if (provider.supportsExplicit(properties) || (useGuess && provider.supportsGuess(probeView))) {
-                return provider.bind(properties);
+                Map<String, String> inputs = properties;
+                if (isHadoopProvider(meta)) {
+                    // Keep the input map's lookup semantics (notably case-insensitive TVF fields).
+                    inputs = Maps.filterEntries(properties, e -> !isExternalRoutingFlag(e.getKey(), e.getValue()));
+                }
+                return exportPath == null ? provider.bind(inputs) : provider.bindForExport(inputs, exportPath);
             }
         }
         // Providers not in the StorageRegistry.Provider table (out-of-tree plugins) are consulted
@@ -254,7 +272,7 @@ public class FileSystemPluginManager {
             if (StorageRegistry.Provider.byName(provider.name()).isPresent()) {
                 continue;
             }
-            FileSystemProperties bound = tryBindUnlisted(provider, properties, useGuess, probeView);
+            FileSystemProperties bound = tryBindUnlisted(provider, properties, useGuess, probeView, exportPath);
             if (bound != null) {
                 return bound;
             }
@@ -273,56 +291,120 @@ public class FileSystemPluginManager {
     public List<FileSystemProperties> bindAll(Map<String, String> properties) {
         boolean useGuess = !hasAnyExplicitFsSupport(properties);
         Map<String, String> probeView = withProbeContext(properties);
-        List<FileSystemProperties> result = new ArrayList<>();
-        boolean ossHdfsMatched = false;
-        boolean hdfsFamilyMatched = false;
+        // Resolve ownership before binding. EnumMap preserves the registry's priority, including
+        // the HDFS fallback at index zero when no JFS or HDFS provider matched.
+        Map<StorageRegistry.Provider, FileSystemProvider<?>> matches = new EnumMap<>(StorageRegistry.Provider.class);
         for (StorageRegistry.Provider meta : StorageRegistry.Provider.values()) {
-            FileSystemProvider provider = providerByName(meta.name());
+            FileSystemProvider<?> provider = providerByName(meta.name());
             if (provider == null) {
                 continue;
             }
-            if (meta == StorageRegistry.Provider.OSS && ossHdfsMatched) {
+            if (meta == StorageRegistry.Provider.OSS && matches.containsKey(StorageRegistry.Provider.OSS_HDFS)) {
                 continue;
             }
-            // JFS and HDFS were ONE typed class in fe-core (jfs rode HdfsProperties), so a map
-            // matching both (jfs fs.defaultFS also trips HDFS's key-hint guess) produced a
-            // single instance there. The plugin split makes them two providers sharing
-            // StorageTypeId.HDFS — bind at most one or the type-keyed catalog map collides
-            // ("Duplicate storage type: HDFS", caught by external_table_p0 jfs catalog tests).
-            if (meta == StorageRegistry.Provider.HDFS && hdfsFamilyMatched) {
+            // JFS and HDFS share StorageTypeId.HDFS. A jfs:// default also matches HDFS's
+            // key-hint guess, but binding both would duplicate the type in the catalog map.
+            if (meta == StorageRegistry.Provider.HDFS && matches.containsKey(StorageRegistry.Provider.JFS)) {
                 continue;
             }
             if (provider.supportsExplicit(properties) || (useGuess && provider.supportsGuess(probeView))) {
-                result.add(provider.bind(properties));
-                if (meta == StorageRegistry.Provider.OSS_HDFS) {
-                    ossHdfsMatched = true;
-                }
-                // fe-core adds its default-HDFS fallback only when no HdfsProperties instance is
-                // in the result; jfs rode HdfsProperties there, so JFS counts as HDFS here.
-                // OSS_HDFS does NOT: fe-core's OSSHdfsProperties is not an HdfsProperties, and
-                // createAll happily prepends the HDFS fallback next to it.
-                if (meta == StorageRegistry.Provider.HDFS || meta == StorageRegistry.Provider.JFS) {
-                    hdfsFamilyMatched = true;
-                }
+                matches.put(meta, provider);
             }
         }
+        if (useGuess && !hasHdfsFamily(matches.keySet())) {
+            FileSystemProvider<?> hdfs = providerByName("HDFS");
+            if (hdfs != null) {
+                matches.put(StorageRegistry.Provider.HDFS, hdfs);
+            }
+        }
+        List<FileSystemProperties> result = new ArrayList<>();
+        matches.forEach((meta, provider) -> {
+            Map<String, String> inputs = catalogInputs(meta, properties, matches.keySet());
+            result.add(provider.bind(inputs));
+        });
         // Unlisted (out-of-tree) providers append after the known set, registration order.
         for (FileSystemProvider provider : providers) {
             if (StorageRegistry.Provider.byName(provider.name()).isPresent()) {
                 continue;
             }
-            FileSystemProperties bound = tryBindUnlisted(provider, properties, useGuess, probeView);
+            FileSystemProperties bound = tryBindUnlisted(provider, properties, useGuess, probeView, null);
             if (bound != null) {
                 result.add(bound);
             }
         }
-        if (useGuess && !hdfsFamilyMatched) {
-            FileSystemProvider hdfs = providerByName("HDFS");
-            if (hdfs != null) {
-                result.add(0, hdfs.bind(properties));
-            }
-        }
         return result;
+    }
+
+    private static boolean hasHdfsFamily(Set<StorageRegistry.Provider> matches) {
+        // OSS-HDFS has its own storage type and can coexist with either of these providers.
+        return matches.contains(StorageRegistry.Provider.HDFS) || matches.contains(StorageRegistry.Provider.JFS);
+    }
+
+    private static boolean isHadoopProvider(StorageRegistry.Provider provider) {
+        return provider == StorageRegistry.Provider.HDFS || provider == StorageRegistry.Provider.JFS
+                || provider == StorageRegistry.Provider.OSS_HDFS;
+    }
+
+    // These S3A client options belong to the selected object storage provider, not the HDFS fallback.
+    private static final Set<String> S3A_OPTIONS = Set.of(
+            "fs.s3a.endpoint.region", "fs.s3a.connection.ssl.enabled", "fs.s3a.retry.limit",
+            "fs.s3a.attempts.maximum", "fs.s3a.bucket.probe");
+
+    private static final Set<String> S3_CLIENT_OPTIONS = Set.of(
+            "fs.s3a.path.style.access", "fs.s3a.connection.maximum", "fs.s3a.connection.timeout");
+
+    private Map<String, String> catalogInputs(StorageRegistry.Provider target, Map<String, String> properties,
+            Set<StorageRegistry.Provider> matches) {
+        if (!isHadoopProvider(target)) {
+            return properties;
+        }
+        Map<String, String> inputs = new HashMap<>(properties);
+        inputs.entrySet().removeIf(e -> isExternalRoutingFlag(e.getKey(), e.getValue()));
+        boolean s3 = matches.contains(StorageRegistry.Provider.S3) || matches.contains(StorageRegistry.Provider.MINIO);
+        if (s3 || matches.contains(StorageRegistry.Provider.GCS)) {
+            // Keep substitutions visible to the Hadoop policy so it rejects them as usual.
+            inputs.entrySet().removeIf(e -> (S3A_OPTIONS.contains(e.getKey())
+                    || (s3 && S3_CLIENT_OPTIONS.contains(e.getKey()))) && !e.getValue().contains("${"));
+        }
+        if (matches.contains(StorageRegistry.Provider.OSS_HDFS) && hasHdfsFamily(matches)) {
+            // Keep the generic default visible to its owner even when both aliases are present.
+            boolean dedicated = properties.entrySet().stream().anyMatch(entry ->
+                    "oss.hdfs.fs.defaultFS".equalsIgnoreCase(entry.getKey()) && !entry.getValue().isBlank());
+            inputs.entrySet().removeIf(entry -> {
+                // OSS-HDFS validates its own native aliases, including their declared case variants.
+                if (target != StorageRegistry.Provider.OSS_HDFS
+                        && entry.getKey().regionMatches(true, 0, "fs.oss.", 0, "fs.oss.".length())) {
+                    return true;
+                }
+                // The JFS binding still validates every JuiceFS option, including unknown ones.
+                String key = entry.getKey();
+                if (target == StorageRegistry.Provider.OSS_HDFS && matches.contains(StorageRegistry.Provider.JFS)
+                        && (key.startsWith("juicefs.") || "fs.jfs.impl".equals(key)
+                                || "fs.AbstractFileSystem.jfs.impl".equals(key))) {
+                    return true;
+                }
+                if (!"fs.defaultFS".equalsIgnoreCase(key)) {
+                    return false;
+                }
+                String root = entry.getValue().trim().toLowerCase(Locale.ROOT);
+                boolean ossDefault = root.startsWith("oss://");
+                if (target != StorageRegistry.Provider.OSS_HDFS) {
+                    return ossDefault;
+                }
+                return !ossDefault && (dedicated || root.startsWith("viewfs:") || root.startsWith("jfs:"));
+            });
+        }
+        return inputs;
+    }
+
+    private boolean isExternalRoutingFlag(String key, String value) {
+        if (!isFsSupportKey(key) || !("true".equalsIgnoreCase(value) || "false".equalsIgnoreCase(value))) {
+            return false;
+        }
+        // Ask who owns the flag without enabling a disabled provider in the actual routing map.
+        Map<String, String> flag = Map.of(key, "true");
+        return providers.stream().anyMatch(provider -> StorageRegistry.Provider.byName(provider.name()).isEmpty()
+                && provider.supportsExplicit(flag));
     }
 
     /**
@@ -344,7 +426,7 @@ public class FileSystemPluginManager {
      * {@code createFileSystem(Map)} entry point.
      */
     private FileSystemProperties tryBindUnlisted(FileSystemProvider provider,
-            Map<String, String> properties, boolean useGuess, Map<String, String> probeView) {
+            Map<String, String> properties, boolean useGuess, Map<String, String> probeView, String exportPath) {
         boolean typedMatch = provider.supportsExplicit(properties)
                 || (useGuess && provider.supportsGuess(probeView));
         if (!typedMatch) {
@@ -358,7 +440,7 @@ public class FileSystemPluginManager {
             return null;
         }
         try {
-            return provider.bind(properties);
+            return exportPath == null ? provider.bind(properties) : provider.bindForExport(properties, exportPath);
         } catch (UnsupportedOperationException e) {
             LOG.warn("Filesystem provider '{}' matched but does not implement typed bind();"
                     + " skipping it for typed binding. Implement bind() to integrate with the"
@@ -398,13 +480,19 @@ public class FileSystemPluginManager {
             return true;
         }
         for (Map.Entry<String, String> entry : properties.entrySet()) {
-            String key = entry.getKey();
-            if (key != null && key.startsWith("fs.") && key.endsWith(".support")
-                    && "true".equalsIgnoreCase(entry.getValue())) {
+            if (isExplicitFsSupport(entry.getKey(), entry.getValue())) {
                 return true;
             }
         }
         return false;
+    }
+
+    private static boolean isExplicitFsSupport(String key, String value) {
+        return isFsSupportKey(key) && "true".equalsIgnoreCase(value);
+    }
+
+    private static boolean isFsSupportKey(String key) {
+        return key != null && key.startsWith("fs.") && key.endsWith(".support");
     }
 
     private String providerNames() {

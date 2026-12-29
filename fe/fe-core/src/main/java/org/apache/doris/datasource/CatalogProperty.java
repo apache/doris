@@ -108,6 +108,22 @@ public class CatalogProperty {
         return Maps.newHashMap(properties);
     }
 
+    public static boolean hasHaOverrides(String type, Map<String, String> inputs) {
+        return ("hms".equalsIgnoreCase(type) || "iceberg".equalsIgnoreCase(type) || "paimon".equalsIgnoreCase(type))
+                && inputs.keySet().stream().anyMatch(k -> k.startsWith("dfs.ha.namenodes.")
+                        || k.startsWith("dfs.namenode.rpc-address.")
+                        || k.startsWith("dfs.client.failover.proxy.provider."));
+    }
+
+    /** Validate every newly submitted key, retaining inactive entries only in persisted metadata. */
+    public Map<String, String> getStoragePropertiesForBinding(Map<String, String> submitted) {
+        Map<String, String> inputs = getProperties();
+        if (hasHaOverrides(inputs.get("type"), inputs)) {
+            StorageAdapter.filterInheritedCatalogKeys(inputs, submitted);
+        }
+        return inputs;
+    }
+
     /**
      * @return true because external binary types always retain their binary semantics
      */
@@ -230,7 +246,7 @@ public class CatalogProperty {
      * {@link #getEffectiveRawStorageProperties} hands the connector for fe-filesystem binding.
      */
     private Map<String, String> mergeDerivedStorageDefaults() {
-        Map<String, String> storageProps = getProperties();
+        Map<String, String> storageProps = getStoragePropertiesForBinding(Collections.emptyMap());
         Map<String, String> derived = resolveDerivedStorageDefaults();
         if (MapUtils.isNotEmpty(derived)) {
             storageProps = new HashMap<>(storageProps);

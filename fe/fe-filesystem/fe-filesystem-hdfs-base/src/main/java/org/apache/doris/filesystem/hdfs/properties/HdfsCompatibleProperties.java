@@ -57,8 +57,8 @@ import java.util.TreeMap;
  * providers can be bound via {@code FileSystemProvider.bind(Map)} like every other provider.
  * For this family the backend map and the Hadoop configuration map are the same thing —
  * fe-core's parity oracle (HdfsPropertiesParityTest) shows its Hadoop config is built directly
- * from the backend map; the generic user-fs.* passthrough and disable-cache orchestration are
- * the facade's job, not this layer's.</p>
+ * from the backend map; the provider checks SQL overrides before merging them with
+ * operator-provisioned XML.</p>
  *
  * <p>Zero fe-core / fe-common dependency — only fe-foundation.</p>
  */
@@ -73,7 +73,7 @@ public abstract class HdfsCompatibleProperties
     // Lifted verbatim from the legacy fe-core HdfsProperties, which served hdfs://, viewfs://
     // AND jfs:// with ONE class: both supported alias families are declared here
     // (hdfs.authentication.* and the hadoop.* Hadoop-native names), alias precedence is the
-    // annotation name order (first present in the raw map wins), and the derived backend map
+    // annotation name order (first nonblank value wins), and the derived backend map
     // carries the translated Hadoop keys. Subclasses opt in to the backend-map translation by
     // calling {@link #applyAuthBackendConfig(Map)} while deriving their backend map; the
     // authenticator selection and kerberos credential validation apply uniformly.
@@ -330,14 +330,40 @@ public abstract class HdfsCompatibleProperties
      */
     protected abstract void doInitNormalizeAndCheckProps();
 
-    // The config directory prefix is taken from the injected `_HADOOP_CONFIG_DIR_` property
-    // instead of fe-core's Config.hadoop_config_dir, keeping this module fe-core independent.
-    protected Map<String, String> loadConfigFromFile(String resourceConfig) {
-        if (Strings.isNullOrEmpty(resourceConfig)) {
-            return new HashMap<>();
+    // Match only names that the original binding can look up. TVFs accept mixed-case
+    // declared fields, but ordinary maps and Hadoop's dynamic identifiers keep their spelling.
+    private Map<String, String> policyInputs() {
+        Map<String, String> inputs = new HashMap<>(origProps);
+        for (Field field : ConnectorPropertiesUtils.getConnectorProperties(getClass())) {
+            for (String name : field.getAnnotation(ConnectorProperty.class).names()) {
+                if (origProps.containsKey(name) && !inputs.containsKey(name)) {
+                    inputs.keySet().removeIf(name::equalsIgnoreCase);
+                    inputs.put(name, origProps.get(name));
+                }
+            }
         }
-        String configDir = origProps == null ? null : origProps.get("_HADOOP_CONFIG_DIR_");
-        return HdfsConfigFileLoader.load(resourceConfig, configDir);
+        return inputs;
+    }
+
+    /** Keep only SQL inputs in matchedProperties. EXPORT rebinds them when planning OUTFILE. */
+    protected Map<String, String> loadHadoopConfig(String resourceConfig) {
+        return loadHadoopConfig(resourceConfig, null);
+    }
+
+    protected Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath) {
+        Map<String, String> config = HdfsConfigFileLoader.load(resourceConfig);
+        Map<String, String> overrides = HadoopUserConfigPolicy.select(
+                policyInputs(), matchedProperties, config, getSupportedSchemes(), exportPath);
+        // The policy has checked both aliases. Keep Hadoop's native key consistent with the
+        // authentication method selected by the binder when both spellings were supplied.
+        if (matchedProperties.containsKey("hdfs.authentication.type")) {
+            overrides.replace("hadoop.security.authentication", hdfsAuthenticationType);
+        }
+        Map<String, String> inputs = new HashMap<>(matchedProperties);
+        inputs.putAll(overrides);
+        matchedProperties = Collections.unmodifiableMap(inputs);
+        config.putAll(overrides);
+        return config;
     }
 
     public Map<String, String> getBackendConfigProperties() {

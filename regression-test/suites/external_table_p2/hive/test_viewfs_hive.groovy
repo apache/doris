@@ -26,8 +26,11 @@ suite("test_viewfs_hive", "p2,external") {
     if (enabled != null && enabled.equalsIgnoreCase("true")) {
         String extHiveHmsHost = context.config.otherConfigs.get("extHiveHmsHost")
         String extHiveHmsPort = context.config.otherConfigs.get("extHiveHmsPort")
-        String nameNodeHost = context.config.otherConfigs.get("extHiveHmsHost")
-        String hdfsPort = context.config.otherConfigs.get("extHdfsPort")
+        String viewfsConfig = context.config.otherConfigs.get("viewfsHadoopConfigResources")
+        if (!viewfsConfig) {
+            logger.info("Set viewfsHadoopConfigResources to the FE's ViewFS XML resource to run this suite")
+            return
+        }
         String catalog_name = "test_viewfs_hive"
 
         sql """drop catalog if exists ${catalog_name};"""
@@ -37,8 +40,7 @@ suite("test_viewfs_hive", "p2,external") {
                 'type'='hms',
                 'hadoop.username' = 'hadoop',
                 'hive.metastore.uris' = 'thrift://${extHiveHmsHost}:${extHiveHmsPort}',
-                'fs.viewfs.mounttable.my-cluster.link./ns1' = 'hdfs://${nameNodeHost}:${hdfsPort}/',
-                'fs.viewfs.mounttable.my-cluster.homedir' = '/ns1',
+                'hadoop.config.resources' = '${viewfsConfig}',
                 'fs.defaultFS' = 'viewfs://my-cluster'
             );
         """

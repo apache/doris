@@ -57,15 +57,16 @@ public class StorageAdapterFsCacheFingerprintTest {
 
     @Test
     public void testRawHadoopOverrideChangesTheHdfsFingerprint() {
-        // Every consumer finishes its Configuration by overlaying the catalog's raw fs./dfs./hadoop.
-        // keys on top of the storage's derived map (IcebergCatalogFactory.buildHadoopConfiguration,
-        // HudiScanPlanProvider.buildHadoopConf, HdfsProperties.extractUserOverriddenHdfsConfig), and
-        // none of them is a bound alias. Two definitions pointing the same nameservice at different
-        // namenodes must therefore not share a cached FileSystem.
+        // Changing one of the declared NameNode addresses must change the cache identity.
         Map<String, String> nn1 = new HashMap<>();
         nn1.put("uri", "hdfs://ns/1.orc");
         nn1.put("hadoop.username", "userA");
+        nn1.put("dfs.nameservices", "ns");
+        nn1.put("dfs.ha.namenodes.ns", "nn1,nn2");
         nn1.put("dfs.namenode.rpc-address.ns.nn1", "hostA:8020");
+        nn1.put("dfs.namenode.rpc-address.ns.nn2", "hostC:8020");
+        nn1.put("dfs.client.failover.proxy.provider.ns",
+                "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider");
 
         Map<String, String> nn2 = new HashMap<>(nn1);
         nn2.put("dfs.namenode.rpc-address.ns.nn1", "hostB:8020");

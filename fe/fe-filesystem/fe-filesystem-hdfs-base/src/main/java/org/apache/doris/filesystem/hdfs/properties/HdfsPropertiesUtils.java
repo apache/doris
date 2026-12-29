@@ -17,6 +17,8 @@
 
 package org.apache.doris.filesystem.hdfs.properties;
 
+import org.apache.doris.filesystem.Location;
+import org.apache.doris.filesystem.spi.HadoopUri;
 import org.apache.doris.foundation.property.StoragePropertiesException;
 
 import com.google.common.base.Strings;
@@ -80,24 +82,16 @@ public class HdfsPropertiesUtils {
         return isSupportedSchema(schema, supportSchemas);
     }
 
-    public static String extractDefaultFsFromPath(String filePath) {
-        if (StringUtils.isBlank(filePath)) {
-            return null;
-        }
-        URI uri = URI.create(filePath);
-        return uri.getScheme() + "://" + uri.getAuthority();
-    }
-
     public static String extractDefaultFsFromUri(Map<String, String> props, Set<String> supportSchemas) {
-        String uriStr = getUri(props);
-        if (StringUtils.isBlank(uriStr)) {
+        String path = getUri(props);
+        if (StringUtils.isBlank(path)) {
             return null;
         }
-        URI uri = URI.create(uriStr);
-        if (!isSupportedSchema(uri.getScheme(), supportSchemas)) {
+        String root = HadoopUri.fileSystemRoot(path);
+        if (root == null || !isSupportedSchema(Location.of(root).scheme(), supportSchemas)) {
             return null;
         }
-        return uri.getScheme() + "://" + uri.getAuthority();
+        return root.endsWith(":///") && !"viewfs:///".equalsIgnoreCase(root) ? null : root;
     }
 
     public static String convertUrlToFilePath(String uriStr, String host,
@@ -195,6 +189,20 @@ public class HdfsPropertiesUtils {
         }
     }
 
+    /** ALTER overlays the saved map. Compare complete keys, since nameservice IDs may contain dots. */
+    public static Set<String> inactiveHaKeys(Map<String, String> properties) {
+        Set<String> inherited = properties.keySet().stream()
+                .filter(HadoopUserConfigPolicy::isHaKey).collect(Collectors.toSet());
+        if (inherited.isEmpty()) {
+            return Set.of();
+        }
+        Map<String, String> site = HdfsConfigFileLoader.load(properties.get("hadoop.config.resources"));
+        // Moving to a standalone NameNode retires the entire previous topology. The caller
+        // always keeps newly submitted keys for normal validation.
+        inherited.removeAll(HadoopUserConfigPolicy.activeHaKeys(properties, site));
+        return inherited;
+    }
+
     /**
      * Validate the required HDFS HA configuration properties.
      *
@@ -260,7 +268,7 @@ public class HdfsPropertiesUtils {
      * @param s the input string
      * @return list of trimmed non-empty values
      */
-    private static List<String> splitAndTrim(String s) {
+    static List<String> splitAndTrim(String s) {
         if (Strings.isNullOrEmpty(s)) {
             return Collections.emptyList();
         }

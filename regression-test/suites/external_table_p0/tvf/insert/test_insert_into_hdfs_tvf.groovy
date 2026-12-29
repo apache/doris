@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import java.nio.file.Files
+
 suite("test_insert_into_hdfs_tvf", "p0,external") {
 
     String hdfs_port = context.config.otherConfigs.get("hive2HdfsPort")
@@ -490,6 +492,37 @@ suite("test_insert_into_hdfs_tvf", "p0,external") {
             ${hdfsReadProps("union_query/*", "csv")}
         ) ORDER BY c1;
     """
+
+    // An unnamed ViewFS path must use the same site mount for cleanup and writing.
+    if (context.config.otherConfigs.get("provisionViewfsFixture")?.toBoolean()) {
+        def frontends = sql_return_maparray("SHOW FRONTENDS")
+        if (frontends.size() != 1
+                || !NetworkInterface.getByInetAddress(InetAddress.getByName(frontends[0].Host))) {
+            throw new IllegalStateException("The ViewFS write fixture requires a single local FE")
+        }
+        def configDir = new File(getFeConfig("hadoop_config_dir")).toPath()
+        Files.createDirectories(configDir)
+        def resource = Files.createTempFile(configDir, "test_viewfs_overwrite_", ".xml")
+        try {
+            Files.writeString(resource, """<configuration>
+                <property><name>fs.defaultFS</name><value>viewfs://test-writes/prefix</value></property>
+                <property><name>fs.viewfs.mounttable.test-writes.link./warehouse</name>
+                    <value>${defaultFS}${hdfsBasePath}</value></property>
+            </configuration>""")
+            for (int row : [1, 2]) {
+                def root = row == 1 ? "viewfs:///" : "viewfs:/"
+                sql """INSERT INTO hdfs(
+                    "file_path" = "${root}warehouse/viewfs_overwrite/data_",
+                    "format" = "csv", "hadoop.username" = "${hdfsUserName}",
+                    "hadoop.config.resources" = "${resource.fileName}",
+                    "delete_existing_files" = "true") SELECT ${row}"""
+            }
+            order_qt_viewfs_overwrite """SELECT * FROM hdfs(
+                ${hdfsReadProps("viewfs_overwrite/*", "csv")})"""
+        } finally {
+            Files.delete(resource)
+        }
+    }
 
     // ============ 23. Error: missing file_path ============
 

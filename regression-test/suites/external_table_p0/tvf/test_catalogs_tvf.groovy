@@ -48,8 +48,8 @@ suite("test_catalogs_tvf", "p0,external") {
     'hive.metastore.uris' = 'thrift://127.0.0.1:7004',
     'dfs.nameservices'='HANN',
     'dfs.ha.namenodes.HANN'='nn1,nn2',
-    'dfs.namenode.rpc-address.HANN.nn1'='nn1_host:rpc_port',
-    'dfs.namenode.rpc-address.HANN.nn2'='nn2_host:rpc_port',
+    'dfs.namenode.rpc-address.HANN.nn1'='nn1-host:8020',
+    'dfs.namenode.rpc-address.HANN.nn2'='nn2-host:8020',
     'dfs.client.failover.proxy.provider.HANN'='org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider'
     ) """
 
