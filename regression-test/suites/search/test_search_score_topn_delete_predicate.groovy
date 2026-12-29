@@ -61,6 +61,23 @@ suite("test_search_score_topn_delete_predicate", "p0") {
 
     assertScoreTopN("test_search_score_topn_delete_predicate", "title MATCH_ANY 'beta'", 1)
 
+    // The hidden delete-sign predicate prevents SEARCH TopN pushdown. Skip only that
+    // predicate for these queries so storage still applies light deletes and delete bitmaps.
+    def explainMowTopN = { tableName ->
+        def query = """
+            SELECT /*+ SET_VAR(skip_delete_sign=true) */ id
+            FROM ${tableName}
+            WHERE SEARCH('title:alpha')
+            ORDER BY score() DESC
+            LIMIT 1
+        """
+        explain {
+            sql query
+            contains "SCORE SORT LIMIT: 1"
+        }
+        return query
+    }
+
     sql "DROP TABLE IF EXISTS test_search_score_topn_delete_mow_light"
     sql """
         CREATE TABLE test_search_score_topn_delete_mow_light (
@@ -84,6 +101,7 @@ suite("test_search_score_topn_delete_predicate", "p0") {
     sql "DELETE FROM test_search_score_topn_delete_mow_light WHERE id = 1"
 
     assertScoreTopN("test_search_score_topn_delete_mow_light", "SEARCH('title:alpha')", 2)
+    qt_mow_light_topn explainMowTopN("test_search_score_topn_delete_mow_light")
 
     sql "DROP TABLE IF EXISTS test_search_score_topn_delete_bitmap"
     sql """
@@ -108,4 +126,5 @@ suite("test_search_score_topn_delete_predicate", "p0") {
     sql "DELETE FROM test_search_score_topn_delete_bitmap WHERE id = 1"
 
     assertScoreTopN("test_search_score_topn_delete_bitmap", "SEARCH('title:alpha')", 2)
+    qt_bitmap_topn explainMowTopN("test_search_score_topn_delete_bitmap")
 }
