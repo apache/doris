@@ -26,6 +26,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <shared_mutex>
 #include <string>
@@ -42,6 +43,8 @@
 #include "storage/tablet/tablet_meta.h"
 
 namespace doris {
+
+class SplitPayloadCharge;
 
 enum class FileMappingType {
     INTERNAL, // for doris format file {tablet_id}{rowset_id}{segment_id}
@@ -82,6 +85,8 @@ struct ExternalFileMappingInfo {
      * 2. path, file_type, modification_time,compress_type .... used to read the file
      * 3. TFileFormatType can distinguish whether it is iceberg/hive/hudi/paimon
      */
+    // TopN keeps the mapping beyond scanner close, until the last phase-two fetch releases it.
+    std::shared_ptr<SplitPayloadCharge> payload_charge;
     TFileRangeDesc scan_range_desc;
     bool enable_file_meta_cache;
 
@@ -91,7 +96,9 @@ struct ExternalFileMappingInfo {
               scan_range_desc(scan_range),
               enable_file_meta_cache(file_meta_cache) {}
 
-    std::string to_string() const {
+    std::string to_string() const { return key(plan_node_id, scan_range_desc); }
+
+    static std::string key(int plan_node_id, const TFileRangeDesc& scan_range_desc) {
         std::string value;
         value.resize(scan_range_desc.path.size() + sizeof(plan_node_id) +
                      sizeof(scan_range_desc.start_offset));
@@ -161,6 +168,17 @@ public:
         auto it = _id_map.find(id);
         if (it == _id_map.end()) {
             return nullptr;
+        }
+        return it->second;
+    }
+
+    std::optional<uint32_t> find_external_file_mapping_id(int plan_node_id,
+                                                          const TFileRangeDesc& range) {
+        const auto key = ExternalFileMappingInfo::key(plan_node_id, range);
+        std::shared_lock lock(_mtx);
+        auto it = _mapping_to_id.find(key);
+        if (it == _mapping_to_id.end()) {
+            return std::nullopt;
         }
         return it->second;
     }

@@ -88,6 +88,7 @@
 #include "format_v2/table/load_reader.h"
 #include "io/fs/file_reader.h"
 #include "io/fs/local_file_system.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "storage/id_manager.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
@@ -2332,7 +2333,7 @@ protected:
         Block block;
         int64_t init_ms = 0;
         int64_t read_ms = 0;
-        const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms);
+        const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms, nullptr);
         EXPECT_EQ(status.code(), expected_status.code()) << status;
         if (!expected_status.ok()) {
             EXPECT_EQ(status.msg(),
@@ -2620,7 +2621,7 @@ TEST(FileScannerV2Test, RowIdErrorsRetainCurrentPath) {
     Block block;
     int64_t init_ms = 0;
     int64_t read_ms = 0;
-    const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms);
+    const auto status = scanner.read_by_rows(range, {0}, &block, &init_ms, &read_ms, nullptr);
     EXPECT_EQ(status.code(), ErrorCode::NOT_IMPLEMENTED_ERROR);
     EXPECT_NE(status.to_string().find("row-id fetch supports only"), std::string::npos) << status;
     EXPECT_NE(status.to_string().find(". cur path: s3://test-bucket/row-id.csv"), std::string::npos)
@@ -2811,12 +2812,88 @@ TEST(FileScannerV2Test, PredicateSnapshotSurvivesSplitsAndChangesOnLateRuntimeFi
     EXPECT_EQ(first->digest(), digest);
 }
 
+TEST(FileScannerV2Test, ShortDeletePathsStillChargeNativeDescriptorStorage) {
+    constexpr size_t count = 1024;
+    TIcebergDeleteFileDesc file;
+    file.__set_path("d");
+    file.__set_content(1);
+    TIcebergFileDesc iceberg;
+    iceberg.__set_delete_files(std::vector<TIcebergDeleteFileDesc>(count, file));
+    TTableFormatFileDesc table;
+    table.__set_iceberg_params(iceberg);
+    FileScanSplit split;
+    split.range.__set_table_format_params(table);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "short-paths",
+                                                    count * sizeof(TIcebergDeleteFileDesc) - 1);
+    EXPECT_TRUE(SplitPayloadCharge::acquire(split.range, tracker, &split.payload_charge)
+                        .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(FileScannerV2Test, RemotePayloadChargeIncludesNestedStringsAndSurvivesRefinement) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "split-payload",
+                                                    128 * 1024);
+    FileScanSplit source;
+    TIcebergFileDesc iceberg;
+    iceberg.__set_partition_data_json(std::string(96 * 1024, 'a'));
+    TTableFormatFileDesc table;
+    table.__set_iceberg_params(iceberg);
+    source.range.__set_table_format_params(table);
+    ASSERT_TRUE(SplitPayloadCharge::acquire(source.range, tracker, &source.payload_charge).ok());
+    EXPECT_GE(tracker->consumption(), 96 * 1024);
+    {
+        FileScanSplit child;
+        child.payload_charge = std::move(source.payload_charge);
+        child.source_range = std::shared_ptr<const TFileRangeDesc>(
+                new TFileRangeDesc(std::move(source.range)), [&](const TFileRangeDesc* range) {
+                    // A second scanner cannot spend these bytes while the child is unwinding.
+                    EXPECT_GE(tracker->consumption(), 96 * 1024);
+                    delete range;
+                });
+        std::shared_ptr<SplitPayloadCharge> copy;
+        EXPECT_FALSE(SplitPayloadCharge::duplicate(child.payload_charge, &copy).ok());
+    }
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(FileScannerV2Test, RemoteSourceStopAndEndOfScanReleasePayloads) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "remote-ranges",
+                                                    256 * 1024);
+    MockRuntimeState state;
+    RuntimeProfile profile("remote_payload");
+    auto source = std::make_shared<RemoteSplitSourceConnector>(&state, nullptr, 1, 2, 1, nullptr);
+    for (int i = 0; i < 2; ++i) {
+        auto& split = source->_pending.emplace_back();
+        split.range.__set_file_type(TFileType::FILE_S3);
+        split.range.__set_path(std::string(96 * 1024, 'p'));
+        ASSERT_TRUE(SplitPayloadCharge::acquire(split.range, tracker, &split.payload_charge).ok());
+    }
+    const auto bytes = tracker->consumption();
+    ASSERT_GE(bytes, 192 * 1024);
+    TFileScanRangeParams params;
+    params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    FileScannerV2 scanner(&state, &profile, nullptr);
+    scanner._params = &params;
+    scanner._split_source = source;
+    bool has_next = false;
+    ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
+    ASSERT_TRUE(has_next);
+    ASSERT_TRUE(source->finish_source_split(scanner._current_split, {}).ok());
+    source->stop();
+    EXPECT_EQ(tracker->consumption(), bytes / 2);
+    ASSERT_TRUE(scanner._get_next_scan_range(&has_next).ok());
+    EXPECT_FALSE(has_next);
+    EXPECT_EQ(tracker->consumption(), 0);
+    EXPECT_LT(scanner._current_range.path.capacity(), 96 * 1024);
+    EXPECT_EQ(scanner._current_range.file_type, TFileType::FILE_S3);
+}
+
 TEST(FileScannerV2Test, RemoteSplitSourceStopsLocallyWithoutQueryCancellation) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
-    RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1);
+    RemoteSplitSourceConnector source(&state, nullptr, 1, 1, 1, nullptr);
     std::atomic_bool scanner_stop {true};
     bool has_next = true;
-    TFileRangeDesc range;
+    FileScanSplit range;
 
     ASSERT_FALSE(state.is_cancelled());
     ASSERT_TRUE(source.get_next(&has_next, &range, &scanner_stop).ok());
@@ -3237,6 +3314,49 @@ TEST(FileScannerV2Test, OrcScannerResidualFilterRetainsNextBatchContext) {
     EXPECT_EQ(status.to_string().find("nextBatch failed"), std::string::npos) << status;
 }
 
+TEST(FileScannerV2Test, RemotePartitionAdmissionPrecedesDecoding) {
+    TFileRangeDesc range;
+    range.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+    range.__set_path("partition-input");
+    range.__set_columns_from_path_keys({"part"});
+    range.__set_columns_from_path({std::string(64 * 1024, 'x')});
+    SlotDescriptor slot;
+    slot._type = std::make_shared<DataTypeString>();
+    auto reader = std::make_unique<format::NativeTableReader>();
+    auto* native = reader.get();
+    with_test_scanner(
+            std::move(reader), range, "partition-input", 1, false,
+            [&](FileScannerV2& scanner, RuntimeState&) {
+                scanner._partition_slot_descs["part"] = {&slot, "part"};
+                scanner._current_range = range;
+                scanner._current_split.is_source_split = false;
+                auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
+                                                                "partition-values");
+                ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker,
+                                                        &scanner._current_split.payload_charge)
+                                    .ok());
+                const auto baseline = tracker->consumption();
+                tracker->set_limit(baseline + 1024);
+                EXPECT_TRUE(scanner._prepare_current_split().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+                EXPECT_EQ(tracker->consumption(), baseline);
+                // Allow all three descriptors and just one decoded copy. The native reader must
+                // also reserve its own Field while the scanner still holds the first copy.
+                tracker->set_limit(3 * baseline + 96 * 1024);
+                EXPECT_TRUE(scanner._prepare_current_split().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+                EXPECT_GE(tracker->consumption(), baseline + 64 * 1024);
+                ASSERT_TRUE(native->abort_split().ok());
+                EXPECT_EQ(tracker->consumption(), baseline);
+                tracker->set_limit(3 * baseline + 192 * 1024);
+                const auto status = scanner._prepare_current_split();
+                ASSERT_TRUE(status.ok()) << status;
+                EXPECT_GE(tracker->consumption(), 2 * baseline + 64 * 1024);
+                EXPECT_EQ(native->_partition_values.at("part").get<TYPE_STRING>(),
+                          range.columns_from_path[0]);
+                ASSERT_TRUE(native->abort_split().ok());
+                EXPECT_EQ(tracker->consumption(), baseline);
+            });
+}
+
 TEST(FileScannerV2Test, RejectMismatchedPartitionValues) {
     RuntimeState state {TQueryOptions(), TQueryGlobals()};
     RuntimeProfile profile("partition_metadata");
@@ -3425,12 +3545,12 @@ public:
     explicit RemoteStyleSplitSourceConnector(std::vector<TFileRangeDesc> ranges)
             : _ranges(std::move(ranges)) {}
 
-    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+    Status get_next(bool* has_next, FileScanSplit* split, const std::atomic_bool*) override {
         std::scoped_lock lock(_lock);
         ++_get_next_calls;
         *has_next = _next < _ranges.size();
         if (*has_next) {
-            *range = _ranges[_next++];
+            split->range = _ranges[_next++];
         }
         return Status::OK();
     }
@@ -3454,12 +3574,12 @@ public:
     explicit BlockingRemoteStyleSplitSourceConnector(TFileRangeDesc range)
             : _range(std::move(range)) {}
 
-    Status get_next(bool* has_next, TFileRangeDesc* range, const std::atomic_bool*) override {
+    Status get_next(bool* has_next, FileScanSplit* split, const std::atomic_bool*) override {
         std::unique_lock lock(_lock);
         if (!_source_returned) {
             _source_returned = true;
             *has_next = true;
-            *range = _range;
+            split->range = _range;
             return Status::OK();
         }
         _fetch_started = true;
@@ -3759,6 +3879,92 @@ TEST(FileScannerV2Test, PhysicalChildrenDoNotChangeFileNumber) {
     FileScannerV2::TEST_update_file_counter(file_counter, child);
 
     EXPECT_EQ(file_counter->value(), 1);
+}
+
+TEST(FileScannerV2Test, EagerEncryptedMappingCarriesQueryBudgetToFetch) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "eager-topn");
+    FileScanSplit source;
+    source.range.__set_path("encrypted.parquet");
+    TIcebergFileDesc iceberg;
+    iceberg.__set_encryption_info(TFileEncryptionInfo {});
+    TTableFormatFileDesc table;
+    table.__set_iceberg_params(iceberg);
+    source.range.__set_table_format_params(table);
+    {
+        IdFileMap mappings(0);
+        uint32_t id = 0;
+        ASSERT_TRUE(
+                FileScannerV2::_register_external_range(mappings, 7, source, false, &id, tracker)
+                        .ok());
+        auto mapping = mappings.get_file_mapping(id);
+        ASSERT_NE(mapping, nullptr);
+        const auto& charge = mapping->get_external_file_info().payload_charge;
+        ASSERT_NE(charge, nullptr);
+        EXPECT_EQ(charge->tracker(), tracker);
+        EXPECT_GT(tracker->consumption(), 0);
+    }
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+TEST(FileScannerV2Test, TopNMappingOwnsRemotePayloadUntilLastFetch) {
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "remote-topn",
+                                                    128 * 1024);
+    std::shared_ptr<FileMapping> fetch;
+    {
+        IdFileMap mappings(0);
+        FileScanSplit source;
+        source.range.__set_path("data.parquet");
+        TIcebergFileDesc iceberg;
+        iceberg.__set_partition_data_json(std::string(96 * 1024, 'a'));
+        TTableFormatFileDesc table;
+        table.__set_iceberg_params(iceberg);
+        source.range.__set_table_format_params(table);
+        ASSERT_TRUE(
+                SplitPayloadCharge::acquire(source.range, tracker, &source.payload_charge).ok());
+        const auto bytes = tracker->consumption();
+        uint32_t id = 0;
+        EXPECT_TRUE(
+                FileScannerV2::_register_external_range(mappings, 7, source, false, &id, tracker)
+                        .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        EXPECT_EQ(mappings.get_file_mapping(id), nullptr);
+        tracker->set_limit(2 * bytes);
+        ASSERT_TRUE(
+                FileScannerV2::_register_external_range(mappings, 7, source, false, &id, tracker)
+                        .ok());
+        FileScanSplit child;
+        child.source_range = std::make_shared<TFileRangeDesc>(std::move(source.range));
+        child.payload_charge = std::move(source.payload_charge);
+        child.start_offset = 1024;
+        uint32_t child_id = 0;
+        ASSERT_TRUE(FileScannerV2::_register_external_range(mappings, 7, child, false, &child_id,
+                                                            tracker)
+                            .ok());
+        EXPECT_EQ(child_id, id);
+        EXPECT_EQ(tracker->consumption(), 2 * bytes);
+        fetch = mappings.get_file_mapping(id);
+        ASSERT_NE(fetch, nullptr);
+    }
+    EXPECT_GE(tracker->consumption(), 96 * 1024);
+    tracker->set_limit(tracker->consumption());
+    {
+        RuntimeState state {TQueryOptions(), TQueryGlobals()};
+        RuntimeProfile profile("remote_topn_fetch");
+        TFileScanRangeParams params;
+        params.__set_format_type(TFileFormatType::FORMAT_PARQUET);
+        FileScannerV2 scanner(&state, &profile, nullptr);
+        scanner._params = &params;
+        Block block;
+        int64_t init_ms = 0;
+        int64_t read_ms = 0;
+        const auto& info = fetch->get_external_file_info();
+        ASSERT_NE(info.payload_charge, nullptr);
+        EXPECT_TRUE(scanner.read_by_rows(info.scan_range_desc, {0}, &block, &init_ms, &read_ms,
+                                         info.payload_charge)
+                            .is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+        EXPECT_TRUE(scanner._current_range.path.empty());
+    }
+    fetch.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
 }
 
 TEST(FileScannerV2Test, GeneratedChildrenKeepOneGlobalRowIdSourceMapping) {

@@ -44,10 +44,10 @@ public:
     /**
      * Get the next scan range. has_next should be to true to fetch the next scan range.
      * @param has_next whether exists the next scan range
-     * @param range the obtained next scan range
+     * @param split the next range and its memory owner
      * @param scanner_stop the caller's local stop signal, which can be set without query cancellation
      */
-    virtual Status get_next(bool* has_next, TFileRangeDesc* range,
+    virtual Status get_next(bool* has_next, FileScanSplit* split,
                             const std::atomic_bool* scanner_stop) = 0;
 
     // FileScannerV2 may replace one FE split with several physical children after inspecting file
@@ -65,6 +65,8 @@ public:
     virtual TFileScanRangeParams* get_params() = 0;
 
 protected:
+    virtual void discard_pending() {}
+
     template <typename T, typename V1 = std::vector<T>, typename V2 = std::vector<T>>
         requires(std::is_same_v<std::remove_cvref_t<V1>,
                                 std::vector<T, typename V1::allocator_type>> &&
@@ -141,7 +143,7 @@ public:
         _merge_ranges<TScanRangeParams>(_scan_ranges, scan_ranges);
     }
 
-    Status get_next(bool* has_next, TFileRangeDesc* range,
+    Status get_next(bool* has_next, FileScanSplit* split,
                     const std::atomic_bool* scanner_stop) override;
 
     int num_scan_ranges() override { return static_cast<int>(_scan_ranges.size()); }
@@ -171,23 +173,32 @@ private:
     RuntimeProfile::Counter* _get_split_timer;
     int64_t _split_source_id;
     int _num_splits;
+    SplitPayloadCharge::FooterCache _footer_cache;
 
-    DorisVector<TScanRangeLocations> _scan_ranges;
+    Status _fetch_batch(const std::atomic_bool* scanner_stop, std::deque<FileScanSplit>* pending);
+
+    void discard_pending() override {
+        std::scoped_lock lock(_pending_lock);
+        _pending.clear();
+    }
+
+    std::mutex _pending_lock;
+    std::deque<FileScanSplit> _pending;
     bool _last_batch = false;
-    int _scan_index = 0;
-    int _range_index = 0;
 
 public:
     RemoteSplitSourceConnector(RuntimeState* state, RuntimeProfile::Counter* get_split_timer,
-                               int64_t split_source_id, int num_splits, int max_scanners)
+                               int64_t split_source_id, int num_splits, int max_scanners,
+                               ShardedKVCache* cache)
             : _state(state),
               _get_split_timer(get_split_timer),
               _split_source_id(split_source_id),
-              _num_splits(num_splits) {
+              _num_splits(num_splits),
+              _footer_cache(scan_footer_cache(cache)) {
         _max_scanners = max_scanners;
     }
 
-    Status get_next(bool* has_next, TFileRangeDesc* range,
+    Status get_next(bool* has_next, FileScanSplit* split,
                     const std::atomic_bool* scanner_stop) override;
 
     /*

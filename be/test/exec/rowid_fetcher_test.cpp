@@ -23,6 +23,7 @@
 #include <chrono>
 #include <limits>
 #include <memory>
+#include <semaphore>
 #include <string>
 #include <utility>
 #include <vector>
@@ -34,12 +35,14 @@
 #include "exec/scan/file_scanner_v2.h"
 #include "exec/scan/scanner_scheduler.h"
 #include "format_v2/column_mapper.h"
+#include "format_v2/file_scan_context.h"
 #include "format_v2/table/hive_reader.h"
 #include "gen_cpp/internal_service.pb.h"
 #include "load/channel/load_stream_mgr.h"
 #include "runtime/descriptor_helper.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/runtime_profile.h"
 #include "runtime/runtime_state.h"
 #include "runtime/workload_group/workload_group.h"
@@ -107,6 +110,43 @@ protected:
     }
 };
 
+TEST_F(RowIdStorageReaderTest, ExternalWorkerForwardsMappingBudgetToScanner) {
+    TFileRangeDesc range;
+    range.__set_path("fetch-input.csv");
+    range.__set_format_type(TFileFormatType::FORMAT_CSV_PLAIN);
+    auto mapping = std::make_shared<FileMapping>(1, range, false);
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "worker-fetch");
+    ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker,
+                                            &mapping->get_external_file_info().payload_charge)
+                        .ok());
+    const auto bytes = tracker->consumption();
+    TFileScanRangeParams params;
+    params.__set_format_type(range.format_type);
+    auto state = std::make_shared<RuntimeState>(TQueryOptions(), TQueryGlobals());
+    TupleDescriptor tuple(TTupleDescriptor {});
+    auto fetch = [&] {
+        std::counting_semaphore<> semaphore(0);
+        std::vector<Block> blocks(1);
+        std::vector<std::pair<size_t, size_t>> offsets(1);
+        std::vector<RowIdStorageReader::ExternalFetchStatistics> statistics(1);
+        return RowIdStorageReader::read_external_row_from_file_mapping(
+                0, {{0, 0}}, mapping, {}, TUniqueId {}, state, blocks, offsets, statistics, params,
+                {}, semaphore, tuple);
+    };
+    // Two copies cover the mapping and worker. The scanner needs a third before
+    // validation, where an unsupported CSV fetch stops without touching storage.
+    tracker->set_limit(2 * bytes);
+    EXPECT_TRUE(fetch().is<ErrorCode::MEM_LIMIT_EXCEEDED>());
+    EXPECT_EQ(tracker->peak_consumption(), 2 * bytes);
+    EXPECT_EQ(tracker->consumption(), bytes);
+    tracker->set_limit(3 * bytes);
+    EXPECT_NE(fetch().to_string().find("row-id fetch supports only"), std::string::npos);
+    EXPECT_EQ(tracker->peak_consumption(), 3 * bytes);
+    EXPECT_EQ(tracker->consumption(), bytes);
+    mapping.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
 TEST_F(RowIdStorageReaderTest, ExternalFetchPreservesIcebergFileMetadata) {
     TFileRangeDesc range;
     range.__set_path("normalized/data.parquet");
@@ -116,18 +156,34 @@ TEST_F(RowIdStorageReaderTest, ExternalFetchPreservesIcebergFileMetadata) {
     iceberg.__set_first_row_id(128);
     iceberg.__set_last_updated_sequence_number(7);
     TIcebergDeleteFileDesc deletes;
-    deletes.__set_path("s3://bucket/deletes.parquet");
+    deletes.__set_path(std::string(64 * 1024, 'd'));
     iceberg.__set_delete_files({deletes});
     range.table_format_params.__set_iceberg_params(iceberg);
 
-    const auto fetch_range = RowIdStorageReader::build_external_fetch_range(range);
+    range.__isset.table_format_params = true;
+    auto tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "trim-fetch");
+    std::shared_ptr<SplitPayloadCharge> charge;
+    ASSERT_TRUE(SplitPayloadCharge::acquire(range, tracker, &charge).ok());
+    auto before = tracker->consumption();
+    tracker->set_limit(before);
+    const auto fetch_range = RowIdStorageReader::build_external_fetch_range(range, charge.get());
+    EXPECT_LE(tracker->consumption(), before - 64 * 1024);
+    const auto trimmed = tracker->consumption();
+    std::shared_ptr<SplitPayloadCharge> scanner;
+    ASSERT_TRUE(SplitPayloadCharge::acquire(fetch_range, tracker, &scanner).ok());
+    EXPECT_EQ(tracker->consumption(), 2 * trimmed);
+    scanner.reset();
+    charge.reset();
+    EXPECT_EQ(tracker->consumption(), 0);
     const auto& fetch_iceberg = fetch_range.table_format_params.iceberg_params;
     EXPECT_TRUE(fetch_iceberg.__isset.original_file_path);
     EXPECT_EQ(fetch_iceberg.original_file_path, iceberg.original_file_path);
     EXPECT_EQ(fetch_iceberg.format_version, 3);
     EXPECT_EQ(fetch_iceberg.first_row_id, 128);
     EXPECT_EQ(fetch_iceberg.last_updated_sequence_number, 7);
+    EXPECT_TRUE(fetch_iceberg.__isset.delete_files);
     EXPECT_TRUE(fetch_iceberg.delete_files.empty());
+    EXPECT_EQ(fetch_iceberg.delete_files.capacity(), 0);
     EXPECT_EQ(range.table_format_params.iceberg_params, iceberg);
 }
 
