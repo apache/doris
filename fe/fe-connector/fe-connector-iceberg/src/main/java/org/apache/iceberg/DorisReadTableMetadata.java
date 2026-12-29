@@ -20,14 +20,17 @@ package org.apache.iceberg;
 import org.apache.doris.connector.iceberg.IcebergV4FileIO;
 
 import java.util.List;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 /** Uses the pinned SDK's package-private constructor to isolate mutable snapshot caches for read-only operations. */
 public final class DorisReadTableMetadata extends TableMetadata implements IcebergV4FileIO.ManifestListLookup {
     private final transient TableMetadata source;
+    private final transient AtomicReference<List<Snapshot>> available;
 
-    private DorisReadTableMetadata(TableMetadata metadata, List<Snapshot> references, Snapshot current) {
+    private DorisReadTableMetadata(TableMetadata metadata, AtomicReference<List<Snapshot>> available,
+            Snapshot current) {
         // buildFrom/toJson eagerly fetch all snapshots; suppressHistoricalSnapshots also drops their statistics.
         // Copy only referenced snapshot records now and preserve the catalog's lazy history supplier and metadata.
         super(metadata.metadataFileLocation(), metadata.formatVersion(), metadata.uuid(),
@@ -35,12 +38,17 @@ public final class DorisReadTableMetadata extends TableMetadata implements Icebe
                 metadata.lastColumnId(),
                 metadata.currentSchemaId(), metadata.schemas(), metadata.defaultSpecId(), metadata.specs(),
                 metadata.lastAssignedPartitionId(), metadata.defaultSortOrderId(), metadata.sortOrders(),
-                metadata.properties(), current == null ? -1 : current.snapshotId(), references,
-                () -> metadata.snapshots().stream().map(DorisReadTableMetadata::copySnapshot)
-                        .collect(Collectors.toUnmodifiableList()),
+                metadata.properties(), current == null ? -1 : current.snapshotId(), available.get(),
+                () -> {
+                    List<Snapshot> history = metadata.snapshots().stream().map(DorisReadTableMetadata::copySnapshot)
+                            .collect(Collectors.toUnmodifiableList());
+                    available.set(history);
+                    return history;
+                },
                 metadata.snapshotLog(), metadata.previousFiles(), metadata.refs(), metadata.statisticsFiles(),
                 metadata.partitionStatisticsFiles(), metadata.nextRowId(), metadata.encryptionKeys(), List.of());
         this.source = metadata;
+        this.available = available;
     }
 
     /** Copies trusted catalog metadata without sharing decrypted snapshot state or eagerly fetching history. */
@@ -51,7 +59,12 @@ public final class DorisReadTableMetadata extends TableMetadata implements Icebe
         List<Snapshot> references = Stream.concat(Stream.ofNullable(current).map(Snapshot::snapshotId), named)
                 .distinct().map(metadata::snapshot).map(DorisReadTableMetadata::copySnapshot)
                 .collect(Collectors.toUnmodifiableList());
-        return new DorisReadTableMetadata(metadata, references, current);
+        return new DorisReadTableMetadata(metadata, new AtomicReference<>(references), current);
+    }
+
+    @Override
+    public Iterable<Snapshot> availableSnapshots() {
+        return available == null ? snapshots() : available.get();
     }
 
     @Override

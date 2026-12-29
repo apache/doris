@@ -1643,13 +1643,26 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         return scan;
     }
 
+    private static Table selectManifestList(Table table, IcebergTableHandle handle) {
+        if (!isSnapshotScoped(handle) || !IcebergSnapshotTableOperations.hasV4Resolver(table)) {
+            return table;
+        }
+        Snapshot snapshot = handle.getRef() != null ? table.snapshot(handle.getRef())
+                : handle.hasSnapshotSelection() ? table.snapshot(handle.getSnapshotId()) : table.currentSnapshot();
+        return IcebergSnapshotTableOperations.forSnapshot(table, snapshot);
+    }
+
     /** Whether this table type's scan can actually honor Iceberg's snapshot/ref selection APIs. */
     private static boolean supportsSnapshotSelection(IcebergTableHandle handle) {
-        if (!handle.hasSnapshotSelection()) {
-            return false;
-        }
+        return handle.hasSnapshotSelection() && isSnapshotScoped(handle);
+    }
+
+    private static boolean isSnapshotScoped(IcebergTableHandle handle) {
         if (!handle.isSystemTable()) {
             return true;
+        }
+        if (IcebergLabelsSysTable.isLabels(handle)) {
+            return false;
         }
         MetadataTableType type = MetadataTableType.from(handle.getSysTableName());
         // Static and ALL_* metadata tables enumerate metadata history independently of a selected snapshot;
@@ -4252,7 +4265,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                         directLoader);
         rejectServerSideScanPlanning(raw, handle);
         IcebergEncryptionRead.check(raw, catalogProps, context);
-        return wrapTableForScan(raw);
+        return selectManifestList(wrapTableForScan(raw), handle);
     }
 
     private static void rejectServerSideScanPlanning(Table table, IcebergTableHandle handle) {
@@ -4374,8 +4387,9 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         IcebergEncryptionRead.check(base, catalogProps, context);
         // Encrypted metadata is materialized into keyless rows on this FE, so authenticated decorators
         // stay local. Plain metadata still serializes the SDK's original IO-bearing task to JNI.
-        return IcebergEncryptionRead.isEncrypted(base)
+        Table view = IcebergEncryptionRead.isEncrypted(base)
                 ? wrapTableForScan(base) : IcebergSnapshotTableOperations.v4ReadTable(base);
+        return selectManifestList(view, handle);
     }
 
     /** This catalog's engine-owned storage services (see {@link ConnectorContext#getStorageContext()}). */

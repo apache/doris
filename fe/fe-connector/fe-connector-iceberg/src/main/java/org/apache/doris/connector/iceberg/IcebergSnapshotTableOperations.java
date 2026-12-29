@@ -23,6 +23,7 @@ import org.apache.iceberg.BaseMetadataTable;
 import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.ContentFile;
 import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableOperations;
@@ -67,6 +68,23 @@ final class IcebergSnapshotTableOperations implements TableOperations {
         // Freeze the location with its metadata generation, including credential-dependent uncached tables.
         return new BaseTable(new IcebergSnapshotTableOperations(operations, metadata,
                 new IcebergV4FileIO(table.io(), metadata.location(), metadata)),
+                table.name(), base.reporter(), base.labels());
+    }
+
+    static boolean hasV4Resolver(Table table) {
+        // Only v4ReadTable installs this resolver. Other Table implementations can defer or reject io().
+        return table instanceof BaseTable && table.io() instanceof IcebergV4FileIO;
+    }
+
+    static Table forSnapshot(Table table, Snapshot snapshot) {
+        if (snapshot == null || snapshot.manifestListLocation() == null
+                || !snapshot.manifestListLocation().startsWith("/")) {
+            return table;
+        }
+        // Two sides of a self-join can share the frozen table but select different producers for the same path.
+        BaseTable base = (BaseTable) table;
+        IcebergV4FileIO view = ((IcebergV4FileIO) table.io()).forSnapshot(snapshot);
+        return new BaseTable(new IcebergAuthenticatedTableOperations(base.operations(), view),
                 table.name(), base.reporter(), base.labels());
     }
 

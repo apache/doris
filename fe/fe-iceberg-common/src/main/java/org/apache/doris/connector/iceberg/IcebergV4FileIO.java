@@ -31,7 +31,6 @@ import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.ManifestListFile;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Snapshot;
-import org.apache.iceberg.SnapshotRef;
 import org.apache.iceberg.TableMetadata;
 import org.apache.iceberg.TableMetadataParser;
 import org.apache.iceberg.avro.AvroIterable;
@@ -72,6 +71,7 @@ public final class IcebergV4FileIO implements FileIO {
     private final String tableLocation;
     private final Map<String, MetadataLocation> taskLocations;
     private final transient TableMetadata metadata;
+    private transient Snapshot selectedSnapshot;
     private transient LoadingCache<String, Integer> manifestVersions;
     private transient LoadingCache<Long, MetadataHeader> snapshotHeaders;
     private transient ConcurrentMap<String, MetadataLocation> metadataLocations;
@@ -112,6 +112,7 @@ public final class IcebergV4FileIO implements FileIO {
     public IcebergV4FileIO withDelegate(FileIO replacement) {
         IcebergV4FileIO view = new IcebergV4FileIO(replacement, tableLocation, metadata, taskLocations);
         // Per-consumer authentication changes the IO delegate, not this statement's frozen path provenance.
+        view.selectedSnapshot = selectedSnapshot;
         view.metadataLocations = locations();
         view.manifestReads = manifestReads();
         return view;
@@ -129,9 +130,9 @@ public final class IcebergV4FileIO implements FileIO {
         if (!file.location().startsWith("/")) {
             return new IcebergV4FileIO(delegate, tableLocation);
         }
-        snapshotHeader(file, snapshotId);
+        MetadataHeader header = snapshotHeader(file, snapshotId);
         return new IcebergV4FileIO(delegate, tableLocation, null,
-                Map.of(file.location(), locations().get(file.location())));
+                Map.of(file.location(), new MetadataLocation(header.location, snapshotId)));
     }
 
     public static String resolve(String tableLocation, String path) {
@@ -295,6 +296,8 @@ public final class IcebergV4FileIO implements FileIO {
     /** Resolve producer provenance without exposing a catalog snapshot's cached manifest descriptors. */
     public interface ManifestListLookup {
         ManifestListFile manifestList(long snapshotId);
+
+        Iterable<Snapshot> availableSnapshots();
     }
 
     private synchronized LoadingCache<Long, MetadataHeader> snapshots() {
@@ -331,9 +334,7 @@ public final class IcebergV4FileIO implements FileIO {
             nonAvroCandidate = failure;
         }
         if (header != null && Objects.equals(header.snapshotId, snapshotId)) {
-            if (path.startsWith("/")) {
-                remember(path, relative, snapshotId);
-            }
+            // Producer probes for inherited manifests must not rebind the selected scan's list.
             return header;
         }
         if (path.startsWith("/")) {
@@ -341,7 +342,6 @@ public final class IcebergV4FileIO implements FileIO {
             // Only a matching legacy producer proves that non-Avro bytes belong to an unrelated candidate.
             if (header != null && Objects.equals(header.snapshotId, snapshotId)
                     && (nonAvroCandidate == null || (header.version >= 1 && header.version < 4))) {
-                remember(path, path, snapshotId);
                 return header;
             }
         }
@@ -535,6 +535,9 @@ public final class IcebergV4FileIO implements FileIO {
     }
 
     private String inputLocation(String path) {
+        if (isSelectedList(path)) {
+            return selectedListLocation();
+        }
         if (path.startsWith("/")) {
             MetadataLocation bound = locations().get(path);
             if (bound != null) {
@@ -559,30 +562,60 @@ public final class IcebergV4FileIO implements FileIO {
         if (path.startsWith("/") && metadata != null) {
             Snapshot snapshot = manifestListSnapshot(path);
             if (snapshot != null) {
-                return snapshotHeader(DorisRelocatedFiles.manifestList(snapshot), snapshot.snapshotId()).location;
+                MetadataHeader header = snapshotHeader(
+                        DorisRelocatedFiles.manifestList(snapshot), snapshot.snapshotId());
+                return remember(path, header.location, snapshot.snapshotId());
             }
         }
         return resolve(tableLocation, path);
+    }
+
+    /** Keep the selected producer on a scan-local view. Header IO stays lazy until the SDK opens the list. */
+    public IcebergV4FileIO forSnapshot(Snapshot snapshot) {
+        // Manifest provenance is shared by statement readers, while list selection belongs to this scan.
+        IcebergV4FileIO view = withDelegate(delegate);
+        view.selectedSnapshot = snapshot;
+        return view;
+    }
+
+    private boolean isSelectedList(String path) {
+        return selectedSnapshot != null && path.equals(selectedSnapshot.manifestListLocation());
+    }
+
+    private String selectedListLocation() {
+        // The statement-wide path map cannot distinguish the legacy and relative spellings.
+        long id = selectedSnapshot.snapshotId();
+        MetadataHeader header = metadata == null ? null : snapshots().get(id);
+        return header != null ? header.location
+                : snapshotHeader(DorisRelocatedFiles.manifestList(selectedSnapshot), id).location;
     }
 
     private Snapshot manifestListSnapshot(String path) {
         if (metadata == null) {
             return null;
         }
-        // REST refreshes isolate decrypted snapshots. Asking for the full history would copy
-        // every retained snapshot even when the current or referenced record is already private.
-        Snapshot current = metadata.currentSnapshot();
-        if (current != null && path.equals(current.manifestListLocation())) {
-            return current;
-        }
-        for (SnapshotRef ref : metadata.refs().values()) {
-            Snapshot snapshot = metadata.snapshot(ref.snapshotId());
-            if (snapshot != null && path.equals(snapshot.manifestListLocation())) {
-                return snapshot;
+        if (metadata instanceof ManifestListLookup) {
+            // The private REST view already contains every ref and any history requested by this read.
+            Snapshot known = uniqueManifestList(path, ((ManifestListLookup) metadata).availableSnapshots());
+            if (known != null) {
+                return known;
             }
         }
-        return metadata.snapshots().stream().filter(snapshot -> path.equals(snapshot.manifestListLocation()))
-                .findFirst().orElse(null);
+        return uniqueManifestList(path, metadata.snapshots());
+    }
+
+    private static Snapshot uniqueManifestList(String path, Iterable<Snapshot> snapshots) {
+        Snapshot found = null;
+        for (Snapshot snapshot : snapshots) {
+            if (path.equals(snapshot.manifestListLocation())) {
+                // A rooted legacy list and a table-relative v4 list can have identical spellings.
+                if (found != null && found.snapshotId() != snapshot.snapshotId()) {
+                    throw new IllegalArgumentException("Ambiguous legacy and V4 metadata reference: " + path);
+                }
+                found = snapshot;
+            }
+        }
+        return found;
     }
 
     private boolean matchesFrozenMetadata(InputFile candidate) {
@@ -641,6 +674,9 @@ public final class IcebergV4FileIO implements FileIO {
     @Override
     public InputFile newInputFile(ManifestListFile file) {
         String path = file.location();
+        if (isSelectedList(path)) {
+            return delegate.newInputFile(DorisRelocatedFiles.at(file, selectedListLocation()));
+        }
         if (!path.startsWith("/")) {
             return delegate.newInputFile(DorisRelocatedFiles.at(file, resolve(tableLocation, path)));
         }
@@ -648,7 +684,8 @@ public final class IcebergV4FileIO implements FileIO {
         if (bound == null) {
             Snapshot snapshot = manifestListSnapshot(path);
             if (snapshot != null) {
-                snapshotHeader(file, snapshot.snapshotId());
+                MetadataHeader header = snapshotHeader(file, snapshot.snapshotId());
+                remember(path, header.location, snapshot.snapshotId());
             } else {
                 // Directly serialized IO has no table history. Production metadata tasks bind the expected
                 // list identity on the FE; standalone readers still validate the candidate's list header.

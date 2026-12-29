@@ -41,6 +41,7 @@ import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.CatalogProperties;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.DorisReadTableMetadata;
 import org.apache.iceberg.FileFormat;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
@@ -394,6 +395,55 @@ class IcebergFormatV4ReadTest {
     private static ConnectorSession listReadSession() {
         return new IcebergStatementScopeTest.ScopeSession(1, "list-provenance",
                 org.apache.doris.connector.spi.ConnectorStatementScope.NONE);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"true,false", "false,false", "true,true", "false,true"})
+    void selectedSnapshotDisambiguatesSameSpellingAcrossUpgrade(boolean historical, boolean inherit)
+            throws Exception {
+        Table table = rootedListTable(3);
+        long legacyId = table.currentSnapshot().snapshotId();
+        String shared = table.currentSnapshot().manifestListLocation();
+        table.updateProperties().remove(TableProperties.WRITE_METADATA_LOCATION)
+                .set(TableProperties.FORMAT_VERSION, "4").commit();
+        DataFile current = data(table, "data/current.parquet");
+        if (inherit) {
+            table.newFastAppend().appendFile(current).commit();
+        } else {
+            table.newOverwrite().overwriteByRowFilter(org.apache.iceberg.expressions.Expressions.alwaysTrue())
+                    .addFile(current).commit();
+        }
+        String original = table.currentSnapshot().manifestListLocation();
+        try (org.apache.iceberg.io.SeekableInputStream in = table.io().newInputFile(original).newStream();
+                OutputStream out = table.io().newOutputFile(table.location() + "/" + shared).create()) {
+            in.transferTo(out);
+        }
+        TableMetadata metadata = ((BaseTable) table).operations().current();
+        String json = TableMetadataParser.toJson(metadata).replace(original, shared);
+        TableMetadata cold = TableMetadataParser.fromJson(metadata.metadataFileLocation(), json);
+        IcebergTableHandle latest = new IcebergTableHandle("db", "table");
+        IcebergTableHandle earlier = latest.withSnapshot(legacyId, null, table.schema().schemaId());
+        String legacyFile = "/data/correct.parquet";
+        String currentFile = table.location() + "/data/current.parquet";
+        for (TableMetadata read : List.of(cold, DorisReadTableMetadata.copy(cold))) {
+            Table view = IcebergSnapshotTableOperations.v4ReadTable(
+                    new BaseTable(new StaticTableOperations(read, table.io()), table.name()));
+            IcebergScanPlanProvider planner = provider(view, false);
+            // Both sides share the frozen table. The second scan must not inherit the first list binding.
+            for (boolean past : new boolean[] {historical, !historical}) {
+                List<ConnectorScanRange> ranges = planner.planScan(listReadSession(), ConnectorScanRequest.builder(
+                        past ? earlier : latest, Collections.emptyList()).build());
+                Set<String> expected = past ? Set.of(legacyFile)
+                        : inherit ? Set.of(legacyFile, currentFile) : Set.of(currentFile);
+                Assertions.assertEquals(expected.size(), ranges.size());
+                Assertions.assertEquals(expected,
+                        ranges.stream().map(range -> range.getPath().orElseThrow()).collect(Collectors.toSet()));
+            }
+            // With both snapshots loaded, a path alone cannot select the correct list.
+            read.snapshots();
+            IcebergV4FileIO unbound = new IcebergV4FileIO(table.io(), table.location(), read);
+            Assertions.assertThrows(IllegalArgumentException.class, () -> unbound.newInputFile(shared));
+        }
     }
 
     private Table rootedListTable(int version) {
