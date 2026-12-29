@@ -82,6 +82,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -2055,52 +2056,106 @@ public class IcebergConnectorTransactionTest {
 
     @ParameterizedTest
     @CsvSource({
-            "default,eu,false,true,true",
-            "serializable,eu,false,true,true",
-            "serializable,eu,false,false,true",
-            "serializable,us,false,true,true",
-            "snapshot,eu,false,true,false",
-            "snapshot,us,false,true,false",
-            "serializable,eu,true,true,false",
-            "serializable,us,true,true,true",
-            "serializable,none,false,true,false"
+            "MERGE,default,eu,id,true,false,true",
+            "MERGE,serializable,eu,id,true,false,true",
+            "MERGE,serializable,eu,all,true,false,true",
+            "MERGE,serializable,us,id,true,false,true",
+            "MERGE,snapshot,eu,id,true,false,false",
+            "MERGE,snapshot,us,id,true,false,false",
+            "MERGE,serializable,eu,region,true,false,false",
+            "MERGE,serializable,us,region,true,false,true",
+            "MERGE,serializable,none,id,true,false,false",
+            "MERGE,serializable,eu,id,false,false,true",
+            "UPDATE,default,eu,id,true,false,true",
+            "UPDATE,serializable,eu,id,true,false,true",
+            "UPDATE,serializable,eu,all,true,false,true",
+            "UPDATE,serializable,us,id,true,false,true",
+            "UPDATE,snapshot,eu,id,true,false,false",
+            "UPDATE,snapshot,us,id,true,false,false",
+            "UPDATE,serializable,eu,region,true,false,false",
+            "UPDATE,serializable,us,region,true,false,true",
+            "UPDATE,serializable,none,id,true,false,false",
+            "DELETE,default,eu,id,true,false,true",
+            "DELETE,serializable,eu,id,true,false,true",
+            "DELETE,serializable,eu,all,true,false,true",
+            "DELETE,serializable,us,id,true,false,true",
+            "DELETE,snapshot,eu,id,true,false,false",
+            "DELETE,snapshot,us,id,true,false,false",
+            "DELETE,serializable,eu,region,true,false,false",
+            "DELETE,serializable,us,region,true,false,true",
+            "DELETE,serializable,none,id,true,false,false",
+            "MERGE,serializable,eu,id,true,true,true",
+            "MERGE,serializable,eu,region,true,true,false",
+            "MERGE,snapshot,eu,id,true,true,true",
+            "MERGE,snapshot,eu,region,true,true,false",
+            "UPDATE,serializable,eu,id,true,true,true",
+            "UPDATE,serializable,eu,region,true,true,false",
+            "UPDATE,snapshot,eu,id,true,true,true",
+            "UPDATE,snapshot,eu,region,true,true,false",
+            "DELETE,serializable,eu,id,true,true,true",
+            "DELETE,serializable,eu,region,true,true,false",
+            "DELETE,snapshot,eu,id,true,true,true",
+            "DELETE,snapshot,eu,region,true,true,false"
     })
-    public void mergeValidatesTargetScope(String isolation, String concurrentPartition,
-            boolean constrainPartition, boolean hasDeletes, boolean expectConflict) throws Exception {
+    public void rowLevelWritesValidateTargetScope(WriteOperation operation, String isolation,
+            String concurrentPartition, String predicate, boolean hasDeletes, boolean concurrentDelete,
+            boolean expectConflict) throws Exception {
         PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
         Map<String, String> properties = props("format-version", "2", "write.format.default", "parquet");
         if (!"default".equals(isolation)) {
-            properties.put(TableProperties.MERGE_ISOLATION_LEVEL, isolation);
+            properties.put("write." + operation.name().toLowerCase(Locale.ROOT) + ".isolation-level", isolation);
         }
         Table table = catalog.createTable(id, PART_SCHEMA, spec, properties);
         String seed = "s3://b/db1/t1/region=us/seed.parquet";
-        String replacement = "s3://b/db1/t1/region=us/merge.parquet";
+        String replacement = "s3://b/db1/t1/region=us/replacement.parquet";
         String concurrent = "s3://b/db1/t1/concurrent.parquet";
+        String other = "s3://b/db1/t1/region=eu/other.parquet";
         table.newAppend().appendFile(partitionedDataFile(spec, seed, 1L, "region=us")).commit();
 
+        if (concurrentDelete) {
+            table.newAppend().appendFile(partitionedDataFile(spec, other, 1L, "region=eu")).commit();
+        }
         IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
         try {
-            txn.beginWrite(SESSION, "db1", "t1", mergeCtxPinned(table.currentSnapshot().snapshotId()));
-            if (constrainPartition) {
+            txn.beginWrite(SESSION, "db1", "t1", new IcebergWriteContext(
+                    operation, false, Collections.emptyMap(), Optional.empty(),
+                    table.currentSnapshot().snapshotId()));
+            if ("region".equals(predicate)) {
                 txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
                         ConnectorComparison.Operator.EQ,
                         new ConnectorColumnRef("region", ConnectorType.of("STRING")),
                         new ConnectorLiteral(ConnectorType.of("STRING"), "us"))));
+            } else if ("id".equals(predicate)) {
+                txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
+                        ConnectorComparison.Operator.GT,
+                        new ConnectorColumnRef("id", ConnectorType.of("INT")),
+                        new ConnectorLiteral(ConnectorType.of("INT"), 0))));
             }
-            // Interleave two independent transactions deterministically: read, concurrent append, commit.
+            // Interleave independent transactions deterministically: read, concurrent write, commit.
             Set<String> expectedFiles = new HashSet<>(Collections.singleton(seed));
-            if (!"none".equals(concurrentPartition)) {
+            if (concurrentDelete) {
+                expectedFiles.add(other);
+                PartitionData partition = new PartitionData(spec.partitionType());
+                partition.set(0, "eu");
+                DeleteFile concurrentDeletes = FileMetadata.deleteFileBuilder(spec).ofPositionDeletes()
+                        .withPath(concurrent).withFormat(FileFormat.PARQUET)
+                        .withFileSizeInBytes(128L).withRecordCount(1L).withPartition(partition)
+                        .withReferencedDataFile(other).build();
+                catalog.loadTable(id).newRowDelta().addDeletes(concurrentDeletes).commit();
+            } else if (!"none".equals(concurrentPartition)) {
                 catalog.loadTable(id).newAppend().appendFile(partitionedDataFile(
                         spec, concurrent, 1L, "region=" + concurrentPartition)).commit();
                 expectedFiles.add(concurrent);
             }
             long beforeCommit = catalog.loadTable(id).currentSnapshot().snapshotId();
-            TIcebergCommitData data = dataFileItem(replacement, 1L, 1024L);
-            data.setPartitionValues(Collections.singletonList("us"));
-            data.setPartitionSpecId(spec.specId());
-            txn.addCommitData(commitBytes(data));
+            if (operation != WriteOperation.DELETE) {
+                TIcebergCommitData data = dataFileItem(replacement, 1L, 1024L);
+                data.setPartitionValues(Collections.singletonList("us"));
+                data.setPartitionSpecId(spec.specId());
+                txn.addCommitData(commitBytes(data));
+            }
             if (hasDeletes) {
                 TIcebergCommitData delete = positionDeleteItem("s3://b/db1/t1/region=us/delete.parquet", 1L, seed);
                 delete.setPartitionValues(Collections.singletonList("us"));
@@ -2110,15 +2165,18 @@ public class IcebergConnectorTransactionTest {
 
             if (expectConflict) {
                 DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
-                Assertions.assertTrue(failure.getMessage().contains("Found conflicting files"), failure.getMessage());
+                Assertions.assertTrue(failure.getMessage().contains(concurrentDelete
+                        ? "Found new conflicting delete files" : "Found conflicting files"), failure.getMessage());
                 Assertions.assertEquals(beforeCommit, reloadCurrentSnapshot(catalog, id).snapshotId(),
-                        "a rejected MERGE must not publish a snapshot");
+                        "a rejected row-level write must not publish a snapshot");
             } else {
                 txn.commit();
-                expectedFiles.add(replacement);
                 Snapshot snapshot = reloadCurrentSnapshot(catalog, id);
                 Assertions.assertNotEquals(beforeCommit, snapshot.snapshotId());
-                Assertions.assertEquals("1", snapshot.summary().get("added-data-files"));
+                if (operation != WriteOperation.DELETE) {
+                    expectedFiles.add(replacement);
+                    Assertions.assertEquals("1", snapshot.summary().get("added-data-files"));
+                }
                 if (hasDeletes) {
                     Assertions.assertEquals("1", snapshot.summary().get("added-delete-files"));
                 }
@@ -2169,22 +2227,12 @@ public class IcebergConnectorTransactionTest {
     }
 
     @Test
-    public void deletePartitionedIdentityNarrowsConflictDetectionToTouchedPartition() {
-        // T05/parity: for an identity-partitioned DELETE the commit-time conflict-detection filter is narrowed to
-        // the touched partition (buildConflictDetectionFilter -> buildIdentityPartitionExpression -> col = value),
-        // so a concurrent data-file append to a DIFFERENT partition is NOT a conflict, while one in the SAME
-        // partition is. Every existing DELETE/MERGE conflict test is UNPARTITIONED, so this whole partition-filter
-        // path (areAllIdentityPartitions / extractPartitionValues / spec-id match / combine) was never exercised.
+    public void deletePartitionPredicateExcludesOnlyNonMatchingConcurrentFiles() {
         PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
-
-        // (a) concurrent append in a DIFFERENT partition (eu) -> narrowed out -> the delete still commits.
         Assertions.assertDoesNotThrow(() -> runPartitionedDelete(spec, "us", "eu"),
-                "an identity-partition filter (region='us') must exclude a concurrent append to region='eu'");
-
-        // (b) concurrent append in the SAME partition (us) -> within the filter -> conflict detected. This also
-        // proves the validation actually runs, so (a) passing is narrowing — not validation being skipped.
+                "the query predicate region='us' excludes an append to region='eu'");
         Assertions.assertThrows(DorisConnectorException.class, () -> runPartitionedDelete(spec, "us", "us"),
-                "a concurrent append to the SAME partition the delete touches must be detected as a conflict");
+                "a concurrent append matching region='us' must conflict");
     }
 
     @Test
@@ -2209,6 +2257,10 @@ public class IcebergConnectorTransactionTest {
                 .withRecordCount(5L).withFormat(FileFormat.PARQUET).withPartition(partition).build()).commit();
         IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), new RecordingConnectorContext());
         txn.beginWrite(SESSION, "db1", "t1", deleteCtx());
+        txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
+                ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("region", ConnectorType.of("STRING")),
+                new ConnectorLiteral(ConnectorType.of("STRING"), "null"))));
 
         partition.set(0, concurrentValue);
         catalog.loadTable(id).newAppend().appendFile(DataFiles.builder(spec)
@@ -2227,10 +2279,8 @@ public class IcebergConnectorTransactionTest {
     }
 
     @Test
-    public void deleteNonIdentityPartitionSpecDisablesConflictNarrowing() {
-        // parity: when not every partition transform is identity (areAllIdentityPartitions == false), no partition
-        // narrowing is applied, so conflict detection falls back to the whole table — a concurrent append in ANY
-        // bucket is a conflict (contrast the identity case above, where a different partition is excluded).
+    public void deleteWithoutPredicateDetectsConcurrentAppendAcrossBuckets() {
+        // With no target predicate, every partition remains in the validation scope.
         PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).bucket("region", 4).build();
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -2249,7 +2299,7 @@ public class IcebergConnectorTransactionTest {
         txn.addCommitData(commitBytes(del));
 
         Assertions.assertThrows(DorisConnectorException.class, txn::commit,
-                "a non-identity (bucket) partition spec disables narrowing -> the concurrent append still conflicts");
+                "an unconstrained DELETE must detect the concurrent append in another bucket");
     }
 
     @Test
@@ -2280,10 +2330,7 @@ public class IcebergConnectorTransactionTest {
 
     @Test
     public void deleteOnNaNIdentityPartitionStillDetectsConcurrentConflict() {
-        // Not throwing is only half of it: isNaN has to work as a FILTER, so that narrowing to the NaN
-        // partition still catches a real conflict there. This also pins that the row-level write constraint
-        // survives the NaN partition predicate -- the whole filter is ANDed in applyConflictDetectionFilter,
-        // and a dropped NaN arm would silently stop guarding the NaN partition.
+        // The target predicate must include NaN according to Doris comparison semantics.
         PartitionSpec spec = PartitionSpec.builderFor(FLOAT_PART_SCHEMA).identity("d").build();
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -2311,7 +2358,7 @@ public class IcebergConnectorTransactionTest {
         DorisConnectorException ex = Assertions.assertThrows(DorisConnectorException.class, txn::commit,
                 "a concurrent append into the deleted NaN partition must be detected as a conflict");
         Assertions.assertTrue(ex.getMessage().contains("is_nan"),
-                "the NaN partition predicate must reach conflict validation, not be dropped: "
+                "the target predicate must retain its NaN arm in conflict validation: "
                         + ex.getMessage());
     }
 
@@ -3304,11 +3351,7 @@ public class IcebergConnectorTransactionTest {
                 "the neutral SPI reports the post-commit added-data-files count for the driver's result row");
     }
 
-    /**
-     * Seeds an identity-partitioned table, opens a DELETE that touches partition {@code deleteRegion}, races a
-     * concurrent data-file append into {@code concurrentRegion}, then commits — exercising the identity-partition
-     * conflict-detection narrowing end-to-end through {@code commit()}.
-     */
+    /** Commits DELETE WHERE region = deleteRegion after an independent append. */
     private static void runPartitionedDelete(PartitionSpec spec, String deleteRegion, String concurrentRegion) {
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
@@ -3318,6 +3361,11 @@ public class IcebergConnectorTransactionTest {
 
         IcebergConnectorTransaction txn = txnFor(opsReturning(catalog.loadTable(id)), new RecordingConnectorContext());
         txn.beginWrite(SESSION, "db1", "t1", deleteCtx());
+
+        txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
+                ConnectorComparison.Operator.EQ,
+                new ConnectorColumnRef("region", ConnectorType.of("STRING")),
+                new ConnectorLiteral(ConnectorType.of("STRING"), deleteRegion))));
 
         catalog.loadTable(id).newAppend().appendFile(partitionedDataFile(spec,
                 "s3://b/db1/t1/region=" + concurrentRegion + "/concurrent.parquet", 7L,

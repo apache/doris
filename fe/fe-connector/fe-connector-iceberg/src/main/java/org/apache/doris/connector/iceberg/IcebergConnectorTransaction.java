@@ -1165,7 +1165,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             return;
         }
         RowDelta rowDelta = transaction.newRowDelta();
-        applyRowDeltaValidations(rowDelta, transaction.table(), commitDataList,
+        applyRowDeltaValidations(rowDelta, transaction.table(),
                 collectReferencedDataFiles(commitDataList));
         for (DeleteFile deleteFile : deleteFiles) {
             rowDelta.addDeletes(deleteFile);
@@ -1220,9 +1220,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         }
 
         RowDelta rowDelta = transaction.newRowDelta();
-        // Conflict filter spans the whole statement (commitDataList); referenced data files come from the
-        // delete fragments only (legacy IcebergTransaction.updateManifestAfterMerge:490-491).
-        applyRowDeltaValidations(rowDelta, transaction.table(), commitDataList,
+        // Only delete fragments reference existing data files.
+        applyRowDeltaValidations(rowDelta, transaction.table(),
                 collectReferencedDataFiles(deleteCommitData));
         for (DataFile dataFile : dataFiles) {
             rowDelta.addRows(dataFile);
@@ -1290,14 +1289,15 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
 
     /**
      * Applies the optimistic conflict-detection validation suite onto the {@link RowDelta} before it commits,
-     * ported verbatim from legacy {@code IcebergTransaction.applyRowDeltaValidations}: pin the base snapshot,
-     * set the conflict-detection filter (the write constraint, plus touched partitions for DELETE/UPDATE), and — at the
-     * serializable isolation level — validate against conflicting data/delete files and referenced data files.
+     * using the base snapshot and target write constraint. Serializable isolation additionally validates
+     * newly added data files; both isolation levels validate delete files and referenced data files.
      */
     private void applyRowDeltaValidations(RowDelta rowDelta, Table icebergTable,
-            List<TIcebergCommitData> commitData, List<String> referencedDataFiles) {
+            List<String> referencedDataFiles) {
         applyBaseSnapshotValidation(rowDelta);
-        applyConflictDetectionFilter(rowDelta, icebergTable, commitData);
+        // The target predicate bounds the read scope; output partitions do not. Without a convertible
+        // predicate, keep RowDelta's full-table default so validation remains conservative.
+        buildWriteConstraintExpression(icebergTable).ifPresent(rowDelta::conflictDetectionFilter);
         if (rowLevelIsolationLevel == IsolationLevel.SERIALIZABLE) {
             rowDelta.validateNoConflictingDataFiles();
         }
@@ -1312,17 +1312,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         if (baseSnapshotId != null) {
             rowDelta.validateFromSnapshot(baseSnapshotId);
         }
-    }
-
-    private void applyConflictDetectionFilter(RowDelta rowDelta, Table icebergTable,
-            List<TIcebergCommitData> commitData) {
-        Optional<Expression> queryFilter = buildWriteConstraintExpression(icebergTable);
-        // MERGE must validate its target read scope, including rows that were absent from the read.
-        // Output partitions do not bound that scope, especially for WHEN NOT MATCHED inserts.
-        Optional<Expression> partitionFilter = writeOperation == WriteOperation.MERGE
-                ? Optional.empty() : buildConflictDetectionFilter(icebergTable, commitData);
-        Optional<Expression> combined = combineConflictDetectionFilters(queryFilter, partitionFilter);
-        combined.ifPresent(rowDelta::conflictDetectionFilter);
     }
 
     /**
@@ -1351,93 +1340,6 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             combined = Expressions.and(combined, converted.get(i));
         }
         return Optional.of(combined);
-    }
-
-    private Optional<Expression> combineConflictDetectionFilters(Optional<Expression> queryFilter,
-            Optional<Expression> partitionFilter) {
-        if (queryFilter.isPresent() && partitionFilter.isPresent()) {
-            return Optional.of(Expressions.and(queryFilter.get(), partitionFilter.get()));
-        }
-        return queryFilter.isPresent() ? queryFilter : partitionFilter;
-    }
-
-    /**
-     * Builds the commit-time identity-partition filter from the partition values carried by the commit
-     * fragments: an OR over each fragment's per-partition AND of {@code col = value} (or {@code isNull}).
-     * Only when every partition transform is identity and every fragment matches the current spec; otherwise
-     * empty (no narrowing). Ported from legacy {@code IcebergTransaction.buildConflictDetectionFilter}.
-     */
-    private Optional<Expression> buildConflictDetectionFilter(Table icebergTable,
-            List<TIcebergCommitData> commitData) {
-        if (icebergTable == null || commitData == null || commitData.isEmpty()) {
-            return Optional.empty();
-        }
-
-        PartitionSpec spec = icebergTable.spec();
-        if (!spec.isPartitioned()) {
-            return Optional.empty();
-        }
-        if (!areAllIdentityPartitions(spec)) {
-            return Optional.empty();
-        }
-
-        Schema schema = icebergTable.schema();
-        Set<Integer> unsafeNanosFields = IcebergPredicateConverter.unsafeNanosFields(icebergTable, schema);
-        int currentSpecId = spec.specId();
-
-        Expression combined = null;
-        for (TIcebergCommitData data : commitData) {
-            if (data.isSetPartitionSpecId() && data.getPartitionSpecId() != currentSpecId) {
-                return Optional.empty();
-            }
-            if (!data.isSetPartitionSpecId() && spec.isPartitioned()) {
-                return Optional.empty();
-            }
-
-            List<String> partitionValues = IcebergWriterHelper.extractPartitionValues(data);
-            if (partitionValues.isEmpty() || partitionValues.size() != spec.fields().size()) {
-                return Optional.empty();
-            }
-
-            Expression partitionExpr = buildIdentityPartitionExpression(
-                    spec, schema, partitionValues, unsafeNanosFields);
-            if (partitionExpr == null) {
-                return Optional.empty();
-            }
-            combined = combined == null ? partitionExpr : Expressions.or(combined, partitionExpr);
-        }
-        return combined == null ? Optional.empty() : Optional.of(combined);
-    }
-
-    private boolean areAllIdentityPartitions(PartitionSpec spec) {
-        for (PartitionField field : spec.fields()) {
-            if (!field.transform().isIdentity()) {
-                return false;
-            }
-        }
-        return true;
-    }
-
-    private Expression buildIdentityPartitionExpression(PartitionSpec spec, Schema schema,
-            List<String> partitionValues, Set<Integer> unsafeNanosFields) {
-        Expression expression = null;
-        List<PartitionField> fields = spec.fields();
-        for (int i = 0; i < fields.size(); i++) {
-            PartitionField field = fields.get(i);
-            Types.NestedField sourceField = schema.findField(field.sourceId());
-            if (sourceField == null) {
-                return null;
-            }
-            String valueStr = partitionValues.get(i);
-            Object value = IcebergPartitionUtils.parsePartitionValueFromString(valueStr, sourceField.type(), zone);
-            // Conflict detection may widen, but must never miss files with retained DATE metrics.
-            if (value != null && unsafeNanosFields.contains(sourceField.fieldId())) {
-                continue;
-            }
-            Expression predicate = identityPartitionPredicate(sourceField, value);
-            expression = expression == null ? predicate : Expressions.and(expression, predicate);
-        }
-        return expression;
     }
 
     IsolationLevel resolveIsolationLevel(Table icebergTable, WriteOperation operation) {
