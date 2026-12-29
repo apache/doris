@@ -54,6 +54,7 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitFailedException;
 import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
 import org.apache.iceberg.exceptions.ValidationException;
@@ -3024,17 +3025,26 @@ public class IcebergConnectorTransactionTest {
                 "the rejected rewrite must remove its replacement file");
     }
 
-    @Test
-    public void rewriteKeepsPublishedFileWhenCommitOutcomeIsUnknown() throws IOException {
+    @ParameterizedTest
+    @CsvSource({"false,0", "true,0", "true,1"})
+    void rewriteKeepsPublishedFileAfterLostResponse(boolean conflictOnRetry, int retries) throws IOException {
         InMemoryCatalog catalog = freshCatalog();
         TableIdentifier id = TableIdentifier.of("db1", "t1");
-        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned());
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned(),
+                props(TableProperties.COMMIT_NUM_RETRIES, Integer.toString(retries)));
         table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/old.parquet", 5L)).commit();
         TableOperations ops = ((HasTableOperations) table).operations();
+        AtomicReference<String> publishedFile = new AtomicReference<>();
         Table uncertain = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
                 new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
                     Object result = invokeUnwrapped(ops, method, args);
                     if ("commit".equals(method.getName())) {
+                        // Capture the published path before Iceberg can clean its own staged manifests.
+                        publishedFile.set(onlyAddedDataFile(catalog.loadTable(id)).location());
+                        // A catalog can retry a successful pointer update after losing its response.
+                        if (conflictOnRetry) {
+                            throw new CommitFailedException("metadata pointer already changed");
+                        }
                         throw new CommitStateUnknownException(new IOException("lost commit response"));
                     }
                     return result;
@@ -3045,9 +3055,11 @@ public class IcebergConnectorTransactionTest {
         String output = reportRewriteOutput(txn, table);
 
         DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
-        Assertions.assertInstanceOf(CommitStateUnknownException.class, error.getCause());
-        Assertions.assertEquals(output, onlyAddedDataFile(catalog.loadTable(id)).location());
+        Assertions.assertEquals(output, publishedFile.get());
         Assertions.assertTrue(table.io().newInputFile(output).exists());
+        Class<? extends RuntimeException> expected = conflictOnRetry
+                ? CommitFailedException.class : CommitStateUnknownException.class;
+        Assertions.assertInstanceOf(expected, error.getCause());
     }
 
     private static String reportRewriteOutput(IcebergConnectorTransaction txn, Table table) throws IOException {

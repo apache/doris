@@ -32,6 +32,7 @@ import org.apache.doris.thrift.TIcebergCommitData;
 import com.google.common.base.Preconditions;
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.BaseTransaction;
 import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DeleteFile;
 import org.apache.iceberg.FileContent;
@@ -62,7 +63,6 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
-import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -445,6 +445,8 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         // Non-null for a whole-file metadata delete: requires the commit to apply to the exact snapshot the
         // affected-row preflight inspected, so a concurrent commit aborts instead of changing the removed set.
         private final Long requiredSnapshotId;
+        // Once the catalog has seen the update, even a later retry failure cannot rule out publication.
+        private boolean commitAttempted;
 
         private ValidatingTableOperations(TableOperations delegate,
                 IcebergWriteSchemaContext writeSchemaContext,
@@ -514,6 +516,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
                 }
                 checkRequiredSnapshot(currentMetadata);
             }
+            commitAttempted = true;
             IcebergRestSchemaCompatibility.commitWithFormatFence(delegate, base, metadata, admittedFormat);
         }
 
@@ -853,20 +856,17 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             // Build the SDK operation (manifest scan hits the remote metastore) and flush it, both under the
             // FE-injected auth context (Kerberos UGI), mirroring legacy finish*/commitTransaction.
             context.executeAuthenticated(() -> {
-                try {
-                    buildPendingOperation();
-                    transaction.commitTransaction();
-                } catch (RuntimeException e) {
-                    // A rewrite can conflict during staging or SDK replay. Only a definite rejection
-                    // permits deleting the worker files. An unknown outcome may already reference them.
-                    if (writeOperation == WriteOperation.REWRITE && e instanceof CleanableFailure) {
-                        rollback();
-                    }
-                    throw e;
-                }
+                buildPendingOperation();
+                transaction.commitTransaction();
                 return null;
             });
         } catch (Exception e) {
+            // Iceberg can reject a rewrite while replaying updates before its first catalog commit.
+            // After an attempt, a lost response can look like a conflict. Keep those files.
+            if (writeOperation == WriteOperation.REWRITE && transaction instanceof BaseTransaction txn
+                    && txn.underlyingOps() instanceof ValidatingTableOperations ops && !ops.commitAttempted) {
+                rollback();
+            }
             throw new DorisConnectorException(
                     "Failed to commit iceberg transaction: " + e.getMessage(), e);
         }
