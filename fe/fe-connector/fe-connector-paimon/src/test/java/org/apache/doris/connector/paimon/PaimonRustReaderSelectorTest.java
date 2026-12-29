@@ -262,9 +262,9 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertEquals("partial-update".equals(engine), reader.canPlanVectorSearch());
         Assertions.assertTrue(reader.canRead(split(clean)));
         // A raw snapshot rejects retracts independently. Use a merge to isolate the ignore-delete check.
-        Assertions.assertTrue(reader.canRead(split(false, false, clean, keyedFile("next.parquet", id, 0L))));
-        Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("deleted.parquet", id, 1L))));
-        Assertions.assertFalse(reader.canRead(split(false, false, clean, keyedFile("unknown.parquet", id, null))));
+        Assertions.assertTrue(reader.canRead(expandedSplit(keyedFile("next.parquet", id, 0L))));
+        Assertions.assertFalse(reader.canRead(expandedSplit(keyedFile("deleted.parquet", id, 1L))));
+        Assertions.assertFalse(reader.canRead(expandedSplit(keyedFile("unknown.parquet", id, null))));
     }
 
     @ParameterizedTest
@@ -279,7 +279,7 @@ public class PaimonRustReaderSelectorTest {
                 .option("changelog-producer", "lookup").build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
         PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
-        DataSplit split = split(false, false, keyedFile("a.parquet", 0, 0L), keyedFile("b.parquet", 0, 0L));
+        DataSplit split = expandedSplit(keyedFile("b.parquet", 0, 0L));
         Assertions.assertTrue(reader.canRead(split));
         // Even level-zero inputs can turn a singleton UPDATE_AFTER into INSERT in Rust audit.
         Assertions.assertFalse(reader.canReadAudit(split));
@@ -300,7 +300,7 @@ public class PaimonRustReaderSelectorTest {
         Assertions.assertTrue(reader.canReadAudit(split(false, false, clean)));
         Assertions.assertFalse(reader.canReadAudit(split(true, clean)));
         for (Long deletes : Arrays.asList(1L, null)) {
-            DataSplit change = split(false, false, clean, keyedFile("change.parquet", 0, deletes));
+            DataSplit change = expandedSplit(keyedFile("change.parquet", 0, deletes));
             Assertions.assertTrue(reader.canRead(change));
             Assertions.assertFalse(reader.canReadAudit(change));
         }
@@ -336,26 +336,34 @@ public class PaimonRustReaderSelectorTest {
         // The later first_value cannot relax the source requirement for v.
         for (DataFileMeta other : List.of(aggregateInput("part.parquet", 0L, List.of("id", "w")),
                 aggregateInput("delete.parquet", 1L, null), aggregateInput("unknown.parquet", null, null))) {
-            Assertions.assertFalse(reader.canRead(split(false, false, full, other)));
+            Assertions.assertFalse(reader.canRead(expandedSplit(other)));
         }
-        Assertions.assertTrue(reader.canRead(split(false, false, full)));
+        Assertions.assertTrue(reader.canRead(expandedSplit(full)));
         DataFileMeta projected = aggregateInput("projected.parquet", 0L, List.of("id", "v", "w"));
-        Assertions.assertTrue(reader.canRead(split(false, false, projected)));
+        Assertions.assertTrue(reader.canRead(expandedSplit(projected)));
 
         // Explicit write columns use the name at write time, even after a rename.
         FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
         manager.commitChanges(List.of(SchemaChange.renameColumn("v", "renamed")));
         reader = new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
-        Assertions.assertTrue(reader.canRead(split(false, false, projected)));
+        Assertions.assertTrue(reader.canRead(expandedSplit(projected)));
         DataFileMeta wrongName = aggregateInput("other.parquet", 0L, List.of("id", "renamed", "w"));
-        Assertions.assertFalse(reader.canRead(split(false, false, wrongName)));
+        Assertions.assertFalse(reader.canRead(expandedSplit(wrongName)));
         // Reusing the old name cannot supply a missing field ID or make a nullable source required.
         manager.commitChanges(List.of(SchemaChange.addColumn("v", array),
                 SchemaChange.setOption("alter-column-null-to-not-null.disabled", "false")));
         manager.commitChanges(List.of(SchemaChange.updateColumnNullability("v", false)));
         reader = new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
-        Assertions.assertFalse(reader.canRead(split(false, false, full)));
-        Assertions.assertFalse(reader.canRead(split(false, false, keyedFile("nullable.parquet", 2, 0L))));
+        Assertions.assertFalse(reader.canRead(expandedSplit(full)));
+        Assertions.assertFalse(reader.canRead(expandedSplit(keyedFile("nullable.parquet", 2, 0L))));
+    }
+
+    private static DataSplit expandedSplit(DataFileMeta file) {
+        // Cross the file limit without changing delete statistics or the historical schema.
+        DataFileMeta[] files = new DataFileMeta[5];
+        Arrays.setAll(files, i -> aggregateInput("base-" + i + ".parquet", 0L, null));
+        files[4] = file;
+        return split(false, false, files);
     }
 
     private static DataFileMeta aggregateInput(String name, Long deletes, List<String> writeCols) {

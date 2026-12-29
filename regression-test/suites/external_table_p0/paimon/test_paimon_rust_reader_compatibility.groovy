@@ -395,7 +395,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             sql "INSERT INTO limited_collect VALUES (1,[${n}])"
             sql "INSERT INTO grouped_collect VALUES (1,[${n}],${6-n})"
         }
-        check("select size(v), v[1], v[5] from limited_collect", [[5,1,5]], true)
+        check("select size(v), v[1], v[5] from limited_collect", [[5,1,5]], false)
         check("select v[1] from grouped_collect", [[1]], false)
 
         ["'fields.sb,sa.sequence-group'='b'",
@@ -520,6 +520,9 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
                 + "'fields.v.aggregate-function'='sum', 'rowkind.field'='kind'")
         sql "INSERT INTO retract_sum VALUES (1,10.0,'+I')"
         sql "INSERT INTO retract_sum VALUES (1,3.0,'-D')"
+        check("select id,v from retract_sum", [[1,7.0]], true)
+        // The same sum must survive the transition to JNI beyond the original four files.
+        3.times { sql "INSERT INTO retract_sum VALUES (1,0.0,'+I')" }
         check("select id,v from retract_sum", [[1,7.0]], false)
 
         // A live key before a long run of deletes can pin decoded batches in the current Rust SDK.

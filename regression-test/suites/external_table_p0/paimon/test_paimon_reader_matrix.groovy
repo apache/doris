@@ -198,9 +198,9 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 id INT, v ARRAY<STRUCT<k:INT,b:DOUBLE>>, w ARRAY<INT>, items ARRAY<INT>)
                 USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
                     'deletion-vectors.enabled'='false', 'merge-engine'='aggregation',
-                    'fields.v.aggregate-function'='collect', 'fields.v.distinct'='true', 'fields.v.count-limit'='1',
+                    'fields.v.aggregate-function'='collect', 'fields.v.distinct'='true',
                     'fields.w.aggregate-function'='collect', 'fields.w.distinct'='true',
-                    'fields.items.aggregate-function'='collect', 'fields.items.count-limit'='1');
+                    'fields.items.aggregate-function'='collect', 'fields.items.count-limit'='2');
             INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(1,5.0D)), array(1), array(1);
             INSERT INTO paimon.${database}.distinct_rows
                     SELECT 1, array(struct(2,5.0D),struct(1,5.0D)), array(1), array(2);
@@ -294,13 +294,12 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             // Compare both readers with the complete sequence. JNI prunes before merging.
             check("select struct_element(seq,'a'),struct_element(seq,'b'),v from ordered_rows",
                     [[2,1.0,10]], ["jni"], ["rust"])
-            // Scalar distinct uses Java. A sibling ROW projection must still be eligible for Rust.
-            check("select size(w) from distinct_rows", [[1]], ["jni"], ["jni"])
-            // The repeated first row must be removed even though count-limit is ignored.
+            // A small merge keeps its reader regardless of the selected sibling.
+            check("select size(w) from distinct_rows", [[1]], ["jni"], ["rust"])
             check("select size(v),struct_element(v[2],'k'),struct_element(v[2],'b') from distinct_rows",
                     [[2,2,5.0]], ["jni"], ["rust"])
             check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
-            check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["jni"])
+            check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["rust"])
             check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["rust"])
             // Key 2 distinguishes Java's UTF-16 timestamp ordering from Rust's UTF-8 ordering.
             check("""select struct_element(v[1],'ts'),struct_element(v[1],'x'),struct_element(v[2],'x')
@@ -310,7 +309,7 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                         struct_element(v[1],'y') from agg_${fn}""",
                         [[1,1,fn == "nested_update" ? null : 10,30]], ["jni"], ["jni"])
             }
-            check("select id,a,b from reinsert order by id", [[1,11,13],[2,21,23]], ["jni"], ["jni"])
+            check("select id,a,b from reinsert order by id", [[1,11,13],[2,21,23]], ["jni"], ["rust"])
             check("select id from reinsert for version as of 2", [[2]])
             check("select id from reinsert where a=11 and b=13", [[1]])
             check("select id from reinsert where b in (12,22)", [])

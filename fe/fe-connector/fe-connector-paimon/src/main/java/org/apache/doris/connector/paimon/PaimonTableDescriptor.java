@@ -50,8 +50,7 @@ public final class PaimonTableDescriptor {
 
     public static TPaimonTableDesc describeForScan(FileStoreTable table, String database, String name,
             Map<String, String> storageOptions) {
-        TableSchema schema = PaimonScanParams.withoutTimeTravelSelectors(table.schema());
-        return describe(table.location().toString(), PaimonRustReaderCapabilities.scanSchema(schema),
+        return describe(table.location().toString(), PaimonScanParams.withoutTimeTravelSelectors(table.schema()),
                 database, name, storageOptions);
     }
 

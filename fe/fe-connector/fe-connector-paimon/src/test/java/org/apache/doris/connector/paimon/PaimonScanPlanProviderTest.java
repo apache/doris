@@ -2499,7 +2499,7 @@ public class PaimonScanPlanProviderTest {
                 .option("fields.required_items.aggregate-function", "last_non_null_value")
                 .build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
-        for (int i = 0; i < 2; i++) {
+        for (int i = 0; i < 5; i++) {
             BatchWriteBuilder builder = table.newBatchWriteBuilder();
             try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
                 write.write(GenericRow.of(1, new org.apache.paimon.data.GenericArray(

@@ -243,8 +243,9 @@ public class PaimonRustReaderEvolutionTest {
     @Test
     public void nullableKeysDependOnThePhysicalMapEncoding() throws Exception {
         for (DataType key : List.of(DataTypes.INT(), DataTypes.STRING())) {
-            DataType type = DataTypes.ARRAY(DataTypes.MAP(key, DataTypes.INT()));
-            PaimonRustReaderCapabilities reader = history(type, type);
+            // Narrowing the value is a newly supported cast. The physical key still needs validation.
+            PaimonRustReaderCapabilities reader = history(DataTypes.ARRAY(DataTypes.MAP(key, DataTypes.VARCHAR(10))),
+                    DataTypes.ARRAY(DataTypes.MAP(key, DataTypes.VARCHAR(3))));
             Assertions.assertFalse(reader.canRead(historicalSplit("orc")));
             Assertions.assertEquals(key.equals(DataTypes.STRING()), reader.canRead(historicalSplit("avro")));
             Assertions.assertFalse(reader.canRead(historicalSplit("row")));
@@ -254,8 +255,11 @@ public class PaimonRustReaderEvolutionTest {
 
     @Test
     public void sparseReadsMayUseRowSidecar() throws Exception {
-        DataType map = DataTypes.MAP(DataTypes.INT(), DataTypes.INT());
-        TableSchema schema = schema(1, map).copy(Map.of(
+        Files.createDirectories(temporaryFolder.resolve("schema"));
+        Files.writeString(temporaryFolder.resolve("schema/schema-1"), org.apache.paimon.utils.JsonSerdeUtil.toJson(
+                schema(1, DataTypes.MAP(DataTypes.INT(), DataTypes.VARCHAR(10)))));
+        DataType map = DataTypes.MAP(DataTypes.INT(), DataTypes.VARCHAR(3));
+        TableSchema schema = schema(2, map).copy(Map.of(
                 "bucket", "-1", "row-tracking.enabled", "true", "data-evolution.enabled", "true"));
         FileStoreTable table = FileStoreTableFactory.create(LocalFileIO.create(), new Path(temporaryFolder.toUri()),
                 schema, CatalogEnvironment.empty());

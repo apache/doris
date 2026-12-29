@@ -65,9 +65,8 @@ final class PaimonRustReaderSelector {
     private final boolean scanCompatible;
     private final boolean incrementalRead;
     private final boolean projectedVariant;
-    private final boolean partialUpdateOrAggregateWithDeletionVectors;
     private final boolean deduplicateIgnoreDelete;
-    private final boolean usesReducer;
+    private final boolean partialUpdateOrAggregateWithDeletionVectors;
     private final boolean deletionVectorsMergeOnRead;
 
     PaimonRustReaderSelector(ConnectorSession session, boolean backendsSupportRust,
@@ -87,12 +86,12 @@ final class PaimonRustReaderSelector {
         this.backendStorageProperties = backendStorageProperties;
         CoreOptions options = table.coreOptions();
         CoreOptions.MergeEngine mergeEngine = options.mergeEngine();
-        usesReducer = mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
-                || mergeEngine == CoreOptions.MergeEngine.AGGREGATE;
-        partialUpdateOrAggregateWithDeletionVectors = options.deletionVectorsEnabled() && usesReducer;
+        partialUpdateOrAggregateWithDeletionVectors = options.deletionVectorsEnabled()
+                && (mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
+                        || mergeEngine == CoreOptions.MergeEngine.AGGREGATE);
         TableSchema schema = table.schema();
         String mergeOnRead = schema.options().get(DELETION_VECTORS_MERGE_ON_READ);
-        deletionVectorsMergeOnRead = options.deletionVectorsEnabled() && "true".equalsIgnoreCase(mergeOnRead);
+        deletionVectorsMergeOnRead = "true".equalsIgnoreCase(mergeOnRead);
 
         String location = table.location().toString();
         boolean enabled = session != null && "true".equalsIgnoreCase(
@@ -100,7 +99,9 @@ final class PaimonRustReaderSelector {
         boolean forceJniScanner = session != null && "true".equalsIgnoreCase(
                 session.getSessionProperties().get(FORCE_JNI_SCANNER));
         boolean restTokenTable = PaimonTableDescriptor.usesRestDataToken(table);
-        boolean unsupportedMergeOption = usesReducer && hasRustUnsupportedMergeOption(schema.options(), mergeEngine);
+        boolean unsupportedMergeOption = (mergeEngine == CoreOptions.MergeEngine.PARTIAL_UPDATE
+                || mergeEngine == CoreOptions.MergeEngine.AGGREGATE)
+                && hasRustUnsupportedMergeOption(schema.options(), mergeEngine);
         deduplicateIgnoreDelete = mergeEngine == CoreOptions.MergeEngine.DEDUPLICATE
                 && options.ignoreDelete();
         String scanMode = PaimonScanParams.withoutTimeTravelSelectors(schema)
@@ -122,37 +123,37 @@ final class PaimonRustReaderSelector {
     }
 
     boolean canPlanVectorSearch() {
-        // Vector search plans its own files. A split-level delete check cannot reject the entire table.
         return scanCompatible && !incrementalRead && !projectedVariant && !deduplicateIgnoreDelete;
     }
 
     boolean canReadAudit(DataSplit split) {
-        if (split.isStreaming()) {
-            return false;
-        }
-        // Rust audit skips the lookup wrapper and can reduce a premerged value twice.
-        // Its reducers also omit lone deletes and can return the previous sequence number.
-        if (usesReducer && (table.coreOptions().changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP
-                || split.dataFiles().stream().anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L))) {
-            return canRead(split) && capabilities.canReadSmallNestedMerge(split);
-        }
-        return canRead(split);
+        return !split.isStreaming() && canRead(split, true);
     }
 
     boolean canRead(DataSplit split) {
+        return canRead(split, false);
+    }
+
+    private boolean canRead(DataSplit split, boolean audit) {
         // Delta and changelog scans pin streaming files. Diff scans need both snapshots.
         if (!scanCompatible || (incrementalRead && !split.isStreaming()) || !canOpenFiles(split)) {
+            return false;
+        }
+        // With no persisted retracts the write-time ignore-delete filter cannot
+        // change the result. Historical files may predate that table option.
+        if (deduplicateIgnoreDelete && split.dataFiles().stream()
+                .anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L)) {
             return false;
         }
         if (splitHasOrcFile(split) && (projectedVariant || table.schema().fields().stream()
                 .anyMatch(field -> containsTimestampLtz(field.type())))) {
             return false;
         }
-        if (!split.isStreaming() && !deletionVectorsMergeOnRead && partialUpdateOrAggregateWithDeletionVectors
+        if (!split.isStreaming() && partialUpdateOrAggregateWithDeletionVectors && !deletionVectorsMergeOnRead
                 && !isFullyMaterializedPkDvSplit(split)) {
             return false;
         }
-        return capabilities.canRead(split);
+        return capabilities.canRead(split, audit);
     }
 
     static boolean isRustVerifiedLocationScheme(String location) {

@@ -567,8 +567,8 @@ public class PaimonRustReaderCompatibilityTest {
         Map<String, String> options = new HashMap<>(aggregate("sum"));
         options.put(key, columnIndex);
         FileStoreTable table = table(DataTypes.INT(), options);
-        TableSchema scan = PaimonRustReaderCapabilities.scanSchema(table.schema());
-        Assertions.assertEquals(Boolean.toString(Boolean.parseBoolean(columnIndex)), scan.options().get(key));
+        TableSchema scan = scanSchema(table);
+        Assertions.assertEquals(columnIndex, scan.options().get(key));
         Assertions.assertEquals(columnIndex, table.schema().options().get(key));
         for (int version = 1; version <= 5; ++version) {
             commit(table, GenericRow.of(1, 1));
@@ -576,7 +576,8 @@ public class PaimonRustReaderCompatibilityTest {
             Assertions.assertEquals(1, splits.size());
             DataSplit split = (DataSplit) splits.get(0);
             Assertions.assertEquals(version, split.dataFiles().size());
-            assertRead(table, true, row -> row.getInt(1), Collections.singletonList(version));
+            // The existing four-file path is unchanged. New merges require a Rust boolean literal.
+            assertRead(table, version <= 4 || !"0".equals(columnIndex), row -> row.getInt(1), List.of(version));
         }
     }
 
@@ -772,7 +773,7 @@ public class PaimonRustReaderCompatibilityTest {
             commit(table, GenericRow.of(1, 3.0));
             assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(13.0));
             commit(table, GenericRow.ofKind(kind, 1, 3.0));
-            assertRead(table, false, row -> row.getDouble(1), Collections.singletonList(10.0));
+            assertRead(table, true, row -> row.getDouble(1), Collections.singletonList(10.0));
 
             FileStoreTable empty = table(DataTypes.DOUBLE(), Map.of("merge-engine", "aggregation",
                     "fields.default-aggregate-function", "sum"));
@@ -812,8 +813,7 @@ public class PaimonRustReaderCompatibilityTest {
             Map<String, String> options = new HashMap<>(aggregate("nested_update"));
             options.put("fields.v." + key, key.equals("count-limit") ? "２" : ",");
             FileStoreTable table = table(nested, options);
-            Assertions.assertEquals(table.schema().options(), PaimonRustReaderCapabilities.scanSchema(
-                    table.schema()).options());
+            Assertions.assertEquals(table.schema().options(), scanSchema(table).options());
             for (int i = 1; i <= 5; i++) {
                 commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(i)})));
             }
@@ -1199,8 +1199,8 @@ public class PaimonRustReaderCompatibilityTest {
             for (int value : List.of(5, 1, 4, 3, 2)) {
                 commit(collect, GenericRow.of(1, new GenericArray(new Integer[] {value})));
             }
-            // The scan descriptor removes count-limit to match Java. Scalar distinct remains unordered.
-            assertRead(collect, option.equals("count-limit"),
+            // Java ignores count-limit on collect and does not promise scalar distinct order.
+            assertRead(collect, false,
                     row -> List.of(row.getArray(1).size(), row.getArray(1).getInt(0)),
                     List.of(List.of(5, option.equals("distinct") ? 1 : 5)));
         }
@@ -1212,6 +1212,46 @@ public class PaimonRustReaderCompatibilityTest {
             commit(grouped, GenericRow.of(1, new GenericArray(new Integer[] {value}), 6 - value));
         }
         assertRead(grouped, false, row -> row.getArray(1).getInt(0), List.of(1));
+    }
+
+    @Test
+    public void groupedCollectPreservesLimitOnSmallNestedMerges() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("seq", DataTypes.INT()).primaryKey("id"),
+                Map.of("merge-engine", "partial-update", "fields.v.aggregate-function", "collect",
+                        "fields.seq.sequence-group", "v", "fields.v.distinct", "true", "fields.v.count-limit", "-2"));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(10), GenericRow.of(20)}), 2));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(20)}), 1));
+        // Dropping the negative limit lets Rust move the older duplicate to the front.
+        assertRead(table, true, row -> {
+            Assertions.assertEquals(2, row.getArray(1).size());
+            return List.of(row.getArray(1).getRow(0, 1).getInt(0), row.getArray(1).getRow(1, 1).getInt(0));
+        }, List.of(List.of(10, 20)));
+        Assertions.assertEquals(table.schema().options(), scanSchema(table).options());
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"-2", "2"})
+    public void collectLimitsRemainIndependentOfProjection(String limit) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("w", DataTypes.ARRAY(DataTypes.INT())).primaryKey("id"),
+                Map.of("merge-engine", "aggregation", "fields.default-aggregate-function", "collect",
+                        "fields.w.distinct", "true", "fields.w.count-limit", limit));
+        for (int i = 0; i < 5; i++) {
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
+                    new GenericArray(new int[] {i % 2 == 0 ? 2 : 1})));
+            DataSplit split = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            Assertions.assertEquals(i + 1, split.dataFiles().size());
+            int v = table.schema().fields().get(1).id();
+            int w = table.schema().fields().get(2).id();
+            // Adding a sibling must never change the order of a previously readable collection.
+            for (Set<Integer> projected : List.of(Set.of(w), Set.of(v, w))) {
+                Assertions.assertEquals(i < 4, new PaimonRustReaderCapabilities(table, projected).canRead(split));
+            }
+        }
+        Assertions.assertEquals(table.schema().options(), scanSchema(table).options());
     }
 
     @Test
@@ -1506,11 +1546,11 @@ public class PaimonRustReaderCompatibilityTest {
                 Map.of("merge-engine", "partial-update", "partial-update.remove-record-on-delete", "true"));
         commit(table, GenericRow.of(1, 11, 12), GenericRow.of(2, 21, 22));
         commit(table, GenericRow.ofKind(RowKind.DELETE, 1, 11, 12), GenericRow.of(2, null, 23));
-        assertRead(table, false, row -> row.getInt(0), Collections.singletonList(2));
+        assertRead(table, true, row -> row.getInt(0), Collections.singletonList(2));
         // In an uncompacted partial-update merge, the delete hides the row but the next
         // non-null update to b still inherits a from the earlier value in the same merge.
         commit(table, GenericRow.of(1, null, 13));
-        assertRead(table, false, row -> Arrays.asList(row.getInt(0), row.getInt(1),
+        assertRead(table, true, row -> Arrays.asList(row.getInt(0), row.getInt(1),
                 row.getInt(2)), Arrays.asList(Arrays.asList(1, 11, 13), Arrays.asList(2, 21, 23)));
     }
 
@@ -1597,10 +1637,7 @@ public class PaimonRustReaderCompatibilityTest {
                 Assertions.assertEquals(1, splits.size());
                 Assertions.assertTrue(capabilities.canRead((DataSplit) splits.get(0)));
             }
-            TableSchema scan = JsonSerdeUtil.fromJson(PaimonTableDescriptor.describeForScan(
-                    table, "db", "events", Map.of()).getSchemaJson(), TableSchema.class);
-            Assertions.assertFalse(scan.options().containsKey("fields.v.count-limit"));
-            Assertions.assertEquals(limited, table.schema().options().containsKey("fields.v.count-limit"));
+            Assertions.assertEquals(table.schema().options(), scanSchema(table).options());
         }
     }
 
@@ -1634,8 +1671,8 @@ public class PaimonRustReaderCompatibilityTest {
         List<Split> splits = table.newReadBuilder().newScan().plan().splits();
         Assertions.assertEquals(1, splits.size());
         Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead((DataSplit) splits.get(0)));
-        TableSchema scan = PaimonRustReaderCapabilities.scanSchema(table.schema());
-        Assertions.assertFalse(scan.options().containsKey("fields.w.count-limit"));
+        TableSchema scan = scanSchema(table);
+        Assertions.assertEquals(table.schema().options(), scan.options());
         Assertions.assertEquals("1", table.schema().options().get("fields.w.count-limit"));
     }
 
@@ -2007,6 +2044,11 @@ public class PaimonRustReaderCompatibilityTest {
             assertRead(table, false, row -> row.getInt(1), survivor
                     ? Arrays.asList(-1, 2048) : Collections.emptyList());
         }
+    }
+
+    private static TableSchema scanSchema(FileStoreTable table) {
+        return JsonSerdeUtil.fromJson(PaimonTableDescriptor.describeForScan(
+                table, "db", "events", Map.of()).getSchemaJson(), TableSchema.class);
     }
 
     private static Map<String, String> aggregate(String function) {
