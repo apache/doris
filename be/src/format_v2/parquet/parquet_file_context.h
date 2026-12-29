@@ -39,7 +39,9 @@ struct IOContext;
 } // namespace doris::io
 
 namespace doris {
+class MemTrackerLimiter;
 class RuntimeProfile;
+class ShardedKVCache;
 class TFileEncryptionInfo;
 } // namespace doris
 
@@ -54,6 +56,8 @@ struct ParquetLocalReadAhead {
     size_t max_per_column;
 };
 
+class AuthenticatedFooterCache;
+
 // V2-owned footer/schema tree. Production planning and decoding consume this object directly;
 // Arrow metadata is intentionally not materialized from the serialized footer.
 class NativeParquetMetadata {
@@ -61,6 +65,13 @@ public:
     NativeParquetMetadata(tparquet::FileMetaData metadata, size_t parsed_size,
                           std::shared_ptr<const ParquetFileCrypto> crypto = nullptr);
     ~NativeParquetMetadata();
+    NativeParquetMetadata(const NativeParquetMetadata&) = delete;
+    NativeParquetMetadata& operator=(const NativeParquetMetadata&) = delete;
+
+    Status charge_encrypted_footer(const TFileEncryptionInfo& info,
+                                   AuthenticatedFooterCache* cache = nullptr,
+                                   std::shared_ptr<MemTrackerLimiter> tracker = nullptr,
+                                   const SplitPayloadCharge::FooterCache& reclaim = {});
 
     Status init_schema(bool enable_mapping_timestamp_tz, bool preserve_binary_uuid = false,
                        bool spatial_annotations_as_bytes = false);
@@ -68,11 +79,19 @@ public:
     const NativeFieldDescriptor& schema() const { return _schema; }
     const std::shared_ptr<const ParquetFileCrypto>& encryption() const { return _crypto; }
     const std::vector<int64_t>& row_group_first_rows() const { return _row_group_first_rows; }
+    size_t estimated_cache_bytes() const;
     size_t get_mem_size() const {
         return _parsed_size + _row_group_first_rows.capacity() * sizeof(int64_t);
     }
 
 private:
+    // Admission can run concurrently with eviction. Return the reservation only after
+    // the metadata, schema and key owners that it covers have been destroyed.
+    struct QueryCharge {
+        std::shared_ptr<MemTrackerLimiter> tracker;
+        int64_t bytes = 0;
+        ~QueryCharge();
+    } _query_charge;
     tparquet::FileMetaData _metadata;
     NativeFieldDescriptor _schema;
     std::vector<int64_t> _row_group_first_rows;
@@ -86,7 +105,7 @@ struct ParquetSharedFileContext final : public FileContext {
     std::string file_identity;
     bool has_stable_identity = false;
     const NativeParquetMetadata* metadata = nullptr;
-    std::unique_ptr<NativeParquetMetadata> metadata_owner;
+    std::shared_ptr<const NativeParquetMetadata> metadata_owner;
     ObjLRUCache::CacheHandle metadata_cache_handle;
     // Predicate-keyed adaptive state is shared only by children of one parent split.
     std::shared_ptr<ParquetAdaptiveContext> adaptive_scan_context;
@@ -176,7 +195,8 @@ struct ParquetFileContext {
                 bool enable_mapping_timestamp_tz = false, bool preserve_binary_uuid = false,
                 const TFileEncryptionInfo* encryption_info = nullptr,
                 std::shared_ptr<const FileContext> file_context = nullptr,
-                bool spatial_annotations_as_bytes = false);
+                bool spatial_annotations_as_bytes = false, ShardedKVCache* scan_cache = nullptr,
+                std::shared_ptr<SplitPayloadCharge> footer_charge = nullptr);
     bool can_refine_physical_splits() const;
     Status load_native_offset_indexes(
             int row_group_id, const std::unordered_set<int>& leaf_column_ids,

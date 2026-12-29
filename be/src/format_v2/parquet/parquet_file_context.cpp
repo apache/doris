@@ -16,21 +16,28 @@
 #include "format_v2/parquet/parquet_file_context.h"
 
 #include <fmt/format.h>
+#include <openssl/evp.h>
 
 #include <algorithm>
 #include <cstring>
 #include <exception>
+#include <iterator>
 #include <limits>
+#include <list>
+#include <mutex>
 #include <string_view>
 #include <utility>
 
 #include "common/cast_set.h"
 #include "common/check.h"
 #include "common/config.h"
+#include "format/format_common.h"
+#include "format_v2/parquet/authenticated_footer_cache.h"
 #include "format_v2/parquet/parquet_crypto.h"
 #include "format_v2/parquet/parquet_scan.h"
 #include "format_v2/parquet/parquet_statistics.h"
 #include "format_v2/parquet/reader/native/column_chunk_reader.h"
+#include "gen_cpp/PlanNodes_types.h"
 #include "io/cache/cached_remote_file_reader.h"
 #include "io/file_factory.h"
 #include "io/fs/buffered_reader.h"
@@ -40,6 +47,9 @@
 #include "io/fs/tracing_file_reader.h"
 #include "io/io_common.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/memory/thread_mem_tracker_mgr.h"
+#include "runtime/thread_context.h"
 #include "util/coding.h"
 #include "util/slice.h"
 #include "util/thrift_util.h"
@@ -59,7 +69,102 @@ NativeParquetMetadata::NativeParquetMetadata(tparquet::FileMetaData metadata, si
 }
 
 NativeParquetMetadata::~NativeParquetMetadata() {
+    if (!_query_charge.tracker) {
+        ExecEnv::GetInstance()->parquet_meta_tracker()->release(get_mem_size());
+    } else if (_crypto) {
+        // An evicting scanner may hold a reservation for its next batch. Do not
+        // fold another reader's map-node refunds into that private reservation.
+        SCOPED_INIT_THREAD_CONTEXT();
+        auto* manager = thread_context()->thread_mem_tracker_mgr.get();
+        auto reserved = manager->take_reserved_memory();
+        _crypto.reset();
+        manager->flush_untracked_mem();
+        manager->adopt_reserved_memory(std::move(reserved));
+    }
+}
+
+NativeParquetMetadata::QueryCharge::~QueryCharge() {
+    if (tracker) {
+        tracker->release(bytes);
+    }
+}
+
+// Estimate the shared key object and its control block separately from the
+// ordered-map node. Only the latter is accounted by the active DorisAllocator.
+static size_t retained_key_bytes(const TFileEncryptionInfo& info, bool include_nodes) {
+    constexpr size_t KEY_OWNER_BYTES = 64;
+    constexpr size_t MAP_NODE_BYTES = 64;
+    size_t bytes = KEY_OWNER_BYTES + info.key.size() + info.aad_prefix.size();
+    for (const auto& entry : info.column_keys) {
+        bytes += KEY_OWNER_BYTES + entry.second.size() + (include_nodes ? MAP_NODE_BYTES : 0);
+    }
+    return bytes;
+}
+
+Status NativeParquetMetadata::charge_encrypted_footer(
+        const TFileEncryptionInfo& info, AuthenticatedFooterCache* cache,
+        std::shared_ptr<MemTrackerLimiter> tracker,
+        const SplitPayloadCharge::FooterCache& reclaim) {
+    // TopN reopens the file on an RPC worker whose own tracker outlives the query.
+    SCOPED_INIT_THREAD_CONTEXT();
+    const auto& allocator_tracker =
+            thread_context()->thread_mem_tracker_mgr->limiter_mem_tracker_sptr();
+    if (!tracker) {
+        tracker = allocator_tracker;
+    }
+    // INSERT SELECT scans use the load limiter even when reading the same encrypted source.
+    if (!tracker || (tracker->type() != MemTrackerLimiter::Type::QUERY &&
+                     tracker->type() != MemTrackerLimiter::Type::LOAD)) {
+        return Status::OK();
+    }
+    // Publish the previous split's buffered frees even for a footer without column keys.
+    if (tracker == allocator_tracker) {
+        thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
+    }
+    // A phase-two worker allocates the map on its own limiter. Include those nodes
+    // in the query reservation only when its allocator has not already counted them.
+    _query_charge.bytes =
+            estimated_cache_bytes() + retained_key_bytes(info, tracker != allocator_tracker);
+    // Waiting until insertion to reclaim the previous file can reject a serial scan.
+    if (cache) {
+        cache->register_tracker(tracker);
+    }
+    if (!SplitPayloadCharge::try_consume(tracker, _query_charge.bytes, reclaim, cache)) {
+        return Status::MemoryLimitExceeded("Cannot retain {} bytes of encrypted Parquet metadata",
+                                           _query_charge.bytes);
+    }
+    _query_charge.tracker = std::move(tracker);
     ExecEnv::GetInstance()->parquet_meta_tracker()->release(get_mem_size());
+    return Status::OK();
+}
+
+size_t NativeParquetMetadata::estimated_cache_bytes() const {
+    // Compact Thrift can encode a large vector of native objects in very few bytes. Charge
+    // backing capacities separately, reserving the wire bytes twice for variable-length
+    // payloads (encrypted chunks can retain both ciphertext and decoded strings).
+    size_t bytes = sizeof(*this) + get_mem_size() + _parsed_size;
+    auto capacity_bytes = [](const auto& values) { return values.capacity() * sizeof(values[0]); };
+    bytes += capacity_bytes(_metadata.schema) + capacity_bytes(_metadata.row_groups) +
+             capacity_bytes(_metadata.column_orders) + capacity_bytes(_metadata.key_value_metadata);
+    // The native tree also copies names and owns field lookup, type and child nodes.
+    for (const auto& field : _metadata.schema) {
+        bytes += 2 * sizeof(NativeFieldSchema) + 256 + 6 * field.name.capacity();
+    }
+    for (const auto& group : _metadata.row_groups) {
+        bytes += capacity_bytes(group.columns) + capacity_bytes(group.sorting_columns);
+        for (const auto& chunk : group.columns) {
+            const auto& column = chunk.meta_data;
+            bytes +=
+                    capacity_bytes(column.path_in_schema) + capacity_bytes(column.encodings) +
+                    capacity_bytes(column.key_value_metadata) +
+                    capacity_bytes(column.encoding_stats) +
+                    capacity_bytes(column.size_statistics.repetition_level_histogram) +
+                    capacity_bytes(column.size_statistics.definition_level_histogram) +
+                    capacity_bytes(column.geospatial_statistics.geospatial_types) +
+                    capacity_bytes(chunk.crypto_metadata.ENCRYPTION_WITH_COLUMN_KEY.path_in_schema);
+        }
+    }
+    return bytes;
 }
 
 Status NativeParquetMetadata::init_schema(bool enable_mapping_timestamp_tz,
@@ -346,12 +451,57 @@ bool ParquetFileContext::can_refine_physical_splits() const {
            typeid_cast<io::InMemoryFileReader*>(native_file.get()) == nullptr;
 }
 
+namespace {
+
+Status encryption_cache_fingerprint(const TFileEncryptionInfo& info, std::string* fingerprint) {
+    std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(),
+                                                                   EVP_MD_CTX_free);
+    auto number = [&](uint64_t value) {
+        return EVP_DigestUpdate(digest.get(), &value, sizeof(value)) == 1;
+    };
+    auto bytes = [&](std::string_view value) {
+        return number(value.size()) &&
+               EVP_DigestUpdate(digest.get(), value.data(), value.size()) == 1;
+    };
+    // Stream the descriptor in place: concatenating a wide column-key map would create another
+    // unwiped copy of all DEKs. Presence and length framing distinguish absent/empty fields.
+    if (digest == nullptr || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1 ||
+        !number(info.__isset.version) || !number(info.__isset.key) ||
+        !number(info.__isset.aad_prefix) || !number(info.__isset.column_keys) ||
+        !number(info.version) || !bytes(info.key) || !bytes(info.aad_prefix) ||
+        !number(info.column_keys.size())) {
+        return Status::InternalError("File encryption [CACHE_IDENTITY_FAILED]");
+    }
+    for (const auto& [ordinal, key] : info.column_keys) {
+        if (!number(ordinal) || !bytes(key)) {
+            return Status::InternalError("File encryption [CACHE_IDENTITY_FAILED]");
+        }
+    }
+    unsigned char result[EVP_MAX_MD_SIZE];
+    unsigned int length = 0;
+    if (EVP_DigestFinal_ex(digest.get(), result, &length) != 1) {
+        return Status::InternalError("File encryption [CACHE_IDENTITY_FAILED]");
+    }
+    fingerprint->assign(reinterpret_cast<const char*>(result), length);
+    return Status::OK();
+}
+
+size_t authenticated_footer_charge(const NativeParquetMetadata& metadata,
+                                   const std::string& identity, const TFileEncryptionInfo& info) {
+    // The LRU and its index each retain the identity. Adaptive state belongs to the parent split.
+    return metadata.estimated_cache_bytes() + 1024 + identity.size() * 2 +
+           retained_key_bytes(info, true);
+}
+
+} // namespace
+
 Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOContext* io_ctx,
                                 bool enable_page_cache, const io::FileDescription& file_description,
                                 bool enable_mapping_timestamp_tz, bool preserve_binary_uuid,
                                 const TFileEncryptionInfo* encryption_info,
                                 std::shared_ptr<const FileContext> file_context,
-                                bool spatial_annotations_as_bytes) {
+                                bool spatial_annotations_as_bytes, ShardedKVCache* scan_cache,
+                                std::shared_ptr<SplitPayloadCharge> footer_charge) {
     DORIS_CHECK(input_file_reader != nullptr);
     contains_variant = false;
     if (detail::should_stage_small_http_file(input_file_reader->path().native(),
@@ -370,11 +520,10 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
     // identical HDFS paths from different nameservices, while an unknown mutable version bypasses
     // both caches rather than reusing an overwritten file of the same size.
     auto* meta_cache = ExecEnv::GetInstance()->file_meta_cache();
-    // A key from another scan must never authorize a decrypted footer-cache hit. Bypass both
-    // plaintext metadata/page caches until encrypted cache identities have their own contract.
-    auto meta_cache_key = encryption_info == nullptr
-                                  ? build_page_cache_file_key(*native_file, file_description)
-                                  : std::string();
+    const auto physical_cache_key = build_page_cache_file_key(*native_file, file_description);
+    // Process caches remain plaintext-only. Authenticated reuse belongs to the scan and also
+    // identifies its resolved DEKs, so one query's key can never authorize another query.
+    auto meta_cache_key = encryption_info == nullptr ? physical_cache_key : std::string();
     const bool has_stable_meta_cache_identity = !meta_cache_key.empty();
     if (has_stable_meta_cache_identity) {
         // The discriminator prevents a v1 metadata value from being cast as the v2-owned type;
@@ -392,48 +541,86 @@ Status ParquetFileContext::open(io::FileReaderSPtr input_file_reader, io::IOCont
                                                ? file_description.file_size
                                                : cast_set<int64_t>(native_file->size());
     const auto identity_path = native_file->path().native();
-    const std::string file_identity = fmt::format(
+    std::string file_identity = fmt::format(
             "fs[{}]={}::path[{}]={}::mtime={}::size={}::immutable={}::timestamp_tz={"
             "}::preserve_uuid={}::spatial_as_bytes={}",
             file_description.fs_name.size(), file_description.fs_name, identity_path.size(),
             identity_path, identity_mtime, identity_file_size, file_description.is_immutable,
             enable_mapping_timestamp_tz, preserve_binary_uuid, spatial_annotations_as_bytes);
-    auto load_context = [&](std::shared_ptr<const FileContext>* result) -> Status {
+    file_identity.append("::physical=").append(physical_cache_key);
+    if (encryption_info != nullptr) {
+        std::string fingerprint;
+        RETURN_IF_ERROR(encryption_cache_fingerprint(*encryption_info, &fingerprint));
+        file_identity.append("::encrypted=").append(fingerprint);
+    } else {
+        file_identity.append("::plaintext");
+    }
+    std::shared_ptr<const FileContext> resolved_context = std::move(file_context);
+    if (resolved_context == nullptr) {
         auto loaded = std::make_shared<ParquetSharedFileContext>();
+        // Only children of this parent share mutable predicate history. The scan LRU owns
+        // immutable metadata alone, so adaptive snapshots cannot grow its retained weight.
         loaded->adaptive_scan_context = std::make_shared<ParquetAdaptiveContext>();
         loaded->file_identity = file_identity;
+        // Keep encrypted parents out of row-group refinement: each child would otherwise
+        // copy and hash the full per-file column-key map. Scan-local reuse is independent.
         loaded->has_stable_identity = has_stable_meta_cache_identity;
-        if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled() &&
-            meta_cache->lookup(meta_cache_key, &loaded->metadata_cache_handle)) {
-            loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
-            ++native_footer_cache_hits;
-        } else {
+        auto parse = [&](std::unique_ptr<NativeParquetMetadata>* parsed,
+                         AuthenticatedFooterCache* cache) -> Status {
             size_t native_footer_size = 0;
             auto footer_status = parse_native_parquet_footer(
-                    native_file, &loaded->metadata_owner, &native_footer_size, io_ctx,
-                    enable_mapping_timestamp_tz, preserve_binary_uuid, encryption_info,
-                    spatial_annotations_as_bytes);
+                    native_file, parsed, &native_footer_size, io_ctx, enable_mapping_timestamp_tz,
+                    preserve_binary_uuid, encryption_info, spatial_annotations_as_bytes);
             if (!footer_status.ok()) {
                 return footer_status.prepend(fmt::format("Failed to read Parquet footer for '{}': ",
                                                          native_file->path().native()));
             }
             ++native_footer_read_calls;
+            if (encryption_info) {
+                RETURN_IF_ERROR((*parsed)->charge_encrypted_footer(
+                        *encryption_info, cache, footer_charge ? footer_charge->tracker() : nullptr,
+                        footer_charge ? footer_charge->footer_cache()
+                                      : SplitPayloadCharge::FooterCache {}));
+            }
+            return Status::OK();
+        };
+        if (encryption_info != nullptr && scan_cache != nullptr && !physical_cache_key.empty()) {
+            auto cache = scan_footer_cache(scan_cache);
+            bool cold = false;
+            RETURN_IF_ERROR(cache->get_or_load(
+                    file_identity, &loaded->metadata_owner,
+                    [&](AuthenticatedFooterCache::Metadata* owner) -> Status {
+                        cold = true;
+                        std::unique_ptr<NativeParquetMetadata> parsed;
+                        RETURN_IF_ERROR(parse(&parsed, cache.get()));
+                        auto charge = authenticated_footer_charge(*parsed, file_identity,
+                                                                  *encryption_info);
+                        *owner = cache->put(file_identity, std::move(parsed), charge);
+                        return Status::OK();
+                    }));
+            loaded->metadata = loaded->metadata_owner.get();
+            native_footer_cache_hits += !cold;
+        } else if (has_stable_meta_cache_identity && meta_cache != nullptr &&
+                   meta_cache->enabled() &&
+                   meta_cache->lookup(meta_cache_key, &loaded->metadata_cache_handle)) {
+            loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
+            ++native_footer_cache_hits;
+        } else {
+            std::unique_ptr<NativeParquetMetadata> parsed;
+            // A phase-two fetch has no reuse cache. Its mapping may still refer weakly
+            // to idle scan metadata that can be reclaimed before refusing admission.
+            auto reclaim = encryption_info ? scan_footer_cache(scan_cache) : nullptr;
+            RETURN_IF_ERROR(parse(&parsed, reclaim.get()));
             if (has_stable_meta_cache_identity && meta_cache != nullptr && meta_cache->enabled()) {
-                meta_cache->insert(meta_cache_key, loaded->metadata_owner.release(),
+                meta_cache->insert(meta_cache_key, parsed.release(),
                                    &loaded->metadata_cache_handle);
                 loaded->metadata = loaded->metadata_cache_handle.data<NativeParquetMetadata>();
             } else {
+                loaded->metadata_owner = std::move(parsed);
                 loaded->metadata = loaded->metadata_owner.get();
             }
         }
-        DORIS_CHECK(loaded->metadata != nullptr);
-        *result = std::move(loaded);
-        return Status::OK();
-    };
-
-    std::shared_ptr<const FileContext> resolved_context = std::move(file_context);
-    if (resolved_context == nullptr) {
-        RETURN_IF_ERROR(load_context(&resolved_context));
+        resolved_context = std::move(loaded);
     }
     shared_file_context =
             std::dynamic_pointer_cast<const ParquetSharedFileContext>(resolved_context);
