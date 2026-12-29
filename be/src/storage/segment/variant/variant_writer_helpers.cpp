@@ -43,11 +43,6 @@
 
 namespace doris::segment_v2::variant_writer_helpers {
 
-bool can_defer_subcolumn(const RowsetWriterContext* ctx, const TabletColumn& column) {
-    return (is_scalar_type(column.type()) || column.type() == FieldType::OLAP_FIELD_TYPE_ARRAY) &&
-           can_prune_empty_subcolumn(ctx, column);
-}
-
 bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColumn& column) {
     if (!column.is_extracted_column() || !column.is_nullable() || column.is_nested_subcolumn() ||
         ctx == nullptr || !ctx->variant_compaction_paths) {
@@ -65,20 +60,6 @@ bool can_prune_empty_subcolumn(const RowsetWriterContext* ctx, const TabletColum
            ctx->tablet_schema->inverted_indexs(parent.unique_id()).empty();
 }
 
-Status append_missing_rows(ColumnWriter* writer, size_t rows) {
-    if (writer->get_column()->type() != FieldType::OLAP_FIELD_TYPE_ARRAY) {
-        return writer->append_nulls(rows);
-    }
-    // Only unindexed arrays are deferred. Bound the offsets and NULL map allocated
-    // by append_nulls when the first value appears late in a large segment.
-    while (rows != 0) {
-        const size_t count = std::min(rows, size_t {4096});
-        RETURN_IF_ERROR(writer->append_nulls(count));
-        rows -= count;
-    }
-    return Status::OK();
-}
-
 void prune_empty_subcolumns(SegmentFooterPB* footer,
                             std::vector<std::unique_ptr<ColumnWriter>>& writers) {
     // At the end of append each group has one meta per slot. Compact this slice before
@@ -88,11 +69,8 @@ void prune_empty_subcolumns(SegmentFooterPB* footer,
     int kept = next;
     for (auto& writer : writers) {
         const int index = next++;
-        if (!writer) {
-            continue;
-        }
-        if (auto* variant = dynamic_cast<VariantSubcolumnWriter*>(writer.get());
-            variant != nullptr && variant->can_prune_empty_path()) {
+        auto* variant = dynamic_cast<VariantSubcolumnWriter*>(writer.get());
+        if (!writer || (variant && variant->can_prune_empty_path())) {
             writer.reset();
             continue;
         }

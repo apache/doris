@@ -149,17 +149,6 @@ void VerticalSegmentWriter::_init_column_meta(ColumnMetaPB* meta, uint32_t colum
     }
 }
 
-static std::vector<const TabletIndex*> column_inverted_indexes(const TabletSchema& schema,
-                                                               const TabletColumn& column,
-                                                               const RowsetWriterContext* ctx) {
-    auto indexes = schema.inverted_indexs(column);
-    if (indexes.empty() && column.is_extracted_column() && ctx != nullptr) {
-        // Compaction can attach a path's indexes only to the layout, outside the output schema.
-        return variant_subcolumn_indexes(ctx->variant_compaction_paths.get(), column);
-    }
-    return indexes;
-}
-
 Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
                                                     const TabletSchemaSPtr& tablet_schema,
                                                     ColumnMetaPB* existing_meta) {
@@ -219,7 +208,14 @@ Status VerticalSegmentWriter::_create_column_writer(size_t pos, uint32_t cid,
     // Let SNII select the direct-load PRX zstd level.
     opts.is_direct_load = _opts.write_type == DataWriteType::TYPE_DIRECT;
     if (!skip_inverted_index) {
-        auto inverted_indexs = column_inverted_indexes(*tablet_schema, column, _opts.rowset_ctx);
+        auto inverted_indexs = tablet_schema->inverted_indexs(column);
+        if (inverted_indexs.empty() && column.is_extracted_column() &&
+            _opts.rowset_ctx != nullptr) {
+            // A variant subcolumn that compaction materialized carries its indexes only in the
+            // compaction path layout, never on the output schema.
+            inverted_indexs = variant_subcolumn_indexes(
+                    _opts.rowset_ctx->variant_compaction_paths.get(), column);
+        }
         // SNII splits index compaction per (column, index): indexes in the set
         // are produced by the postings merge, every sibling on the column still
         // raw-builds here. V2/V3 skip whole columns above instead.
@@ -379,8 +375,11 @@ Status VerticalSegmentWriter::_create_writers(const TabletSchemaSPtr& tablet_sch
         // SEARCH needs the empty leaf when sparse statistics cannot prove absence.
         // BM25 also counts its NULL documents, even when no term matches.
         if (_opts.write_type == DataWriteType::TYPE_COMPACTION &&
-            variant_writer_helpers::can_defer_subcolumn(_opts.rowset_ctx, column) &&
-            column_inverted_indexes(*tablet_schema, column, _opts.rowset_ctx).empty()) {
+            (is_scalar_type(column.type()) || column.type() == FieldType::OLAP_FIELD_TYPE_ARRAY) &&
+            variant_writer_helpers::can_prune_empty_subcolumn(_opts.rowset_ctx, column) &&
+            tablet_schema->inverted_indexs(column).empty() &&
+            variant_subcolumn_indexes(_opts.rowset_ctx->variant_compaction_paths.get(), column)
+                    .empty()) {
             // Reserve the statistics slot now. The first non-NULL batch opens the writer.
             ColumnWriterOptions opts;
             opts.storage_format = tablet_schema->storage_format();
@@ -476,9 +475,13 @@ Status VerticalSegmentWriter::append_block(const Block* block, size_t row_pos, s
             const int index = _footer.columns_size() - cast_set<int>(_column_writers.size() - id);
             RETURN_IF_ERROR(
                     _create_column_writer(id, cid, _tablet_schema, _footer.mutable_columns(index)));
-            if (_num_rows_written > 0) {
-                RETURN_IF_ERROR(variant_writer_helpers::append_missing_rows(
-                        _column_writers[id].get(), _num_rows_written));
+            // Bound the temporary offsets and NULL map for late ARRAY values.
+            const bool array =
+                    _tablet_schema->column(cid).type() == FieldType::OLAP_FIELD_TYPE_ARRAY;
+            for (size_t remaining = _num_rows_written; remaining > 0;) {
+                const size_t batch = array ? std::min<size_t>(remaining, 4096) : remaining;
+                RETURN_IF_ERROR(_column_writers[id]->append_nulls(batch));
+                remaining -= batch;
             }
         }
         RETURN_IF_ERROR(_column_writers[id]->append(*column, row_pos, num_rows));
