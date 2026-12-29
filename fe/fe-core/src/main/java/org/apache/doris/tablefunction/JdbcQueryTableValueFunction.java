@@ -57,7 +57,15 @@ public class JdbcQueryTableValueFunction extends QueryTableValueFunction {
         JdbcExternalCatalog catalog = (JdbcExternalCatalog) catalogIf;
         JdbcTable jdbcTable = new JdbcTable(desc.getId().asInt(), desc.getTable().getName(),
                 desc.getTable().getFullSchema(), TableType.JDBC);
-        catalog.configureJdbcTable(jdbcTable, desc.getTable().getName());
+        ConnectContext context = ConnectContext.get();
+        StatementContext statement = context == null ? null : context.getStatementContext();
+        // An ALTER after binding must not point a scan using the preloaded columns at another source.
+        synchronized (catalog) {
+            if (statement != null) {
+                statement.validateQueryBinding(catalog, query);
+            }
+            catalog.configureJdbcTable(jdbcTable, desc.getTable().getName());
+        }
         desc.setTable(jdbcTable);
         return new JdbcScanNode(id, desc, true, query,
                 ScanContext.builder().clusterName(sv.resolveCloudClusterName()).build());

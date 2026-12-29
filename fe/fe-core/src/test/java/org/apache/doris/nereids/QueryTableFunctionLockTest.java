@@ -17,6 +17,7 @@
 
 package org.apache.doris.nereids;
 
+import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.MaterializedIndexMeta;
@@ -25,9 +26,11 @@ import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Type;
 import org.apache.doris.datasource.jdbc.JdbcExternalCatalog;
 import org.apache.doris.datasource.jdbc.client.JdbcClient;
+import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.trees.expressions.Properties;
 import org.apache.doris.nereids.trees.plans.commands.ExplainCommand.ExplainLevel;
 import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.qe.StmtExecutor;
@@ -37,6 +40,7 @@ import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
 import com.google.common.collect.ImmutableList;
+import com.google.common.collect.ImmutableMap;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
@@ -113,6 +117,35 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
                     () -> new NereidsPlanner(statement).planWithLock(insert.getLogicalQuery(),
                             PhysicalProperties.ANY, ExplainLevel.ANALYZED_PLAN));
             Assertions.assertTrue(failure.getMessage().contains("changed during planning"), failure::toString);
+        }
+    }
+
+    @Test
+    public void rejectClientChangeBetweenBindingAndScan() throws Exception {
+        Table sink = Env.getCurrentInternalCatalog().getDbOrMetaException("query_planning")
+                .getTableOrMetaException("sink");
+        JdbcExternalCatalog catalog = Mockito.mock(JdbcExternalCatalog.class);
+        JdbcClient original = Mockito.mock(JdbcClient.class);
+        JdbcClient replacement = Mockito.mock(JdbcClient.class);
+        Mockito.when(catalog.getJdbcClient()).thenReturn(original);
+        Mockito.when(catalog.getColumnsFromQuery(Mockito.anyString()))
+                .thenReturn(ImmutableList.of(new Column("k", Type.INT)));
+        Map<String, String> params = ImmutableMap.of("catalog", "remote", "query", "SELECT 1 AS k");
+        try (MockedStatic<QueryTableValueFunction> ignored = useCatalog(catalog);
+                StatementContext statement = createStatementCtx(INSERT)) {
+            statement.getInsertTargetTables().put(ImmutableList.of("sink"), sink);
+            statement.registerQueryTableFunction(new Properties(params));
+            statement.preloadQueryTableFunctionsBeforeLock();
+            TestQuery bound = new TestQuery(params, catalog);
+            Assertions.assertEquals(1, bound.getTableColumns().size());
+            Mockito.when(catalog.getJdbcClient()).thenReturn(replacement);
+            TupleDescriptor desc = Mockito.mock(TupleDescriptor.class, Mockito.RETURNS_DEEP_STUBS);
+            Mockito.when(desc.getTable()).thenReturn(sink);
+            Mockito.doThrow(new IllegalStateException("configured replacement client")).when(catalog)
+                    .configureJdbcTable(Mockito.any(), Mockito.any());
+            Assertions.assertThrows(AnalysisException.class,
+                    () -> bound.getScanNode(null, desc, connectContext.getSessionVariable()));
+            Mockito.verify(catalog, Mockito.never()).configureJdbcTable(Mockito.any(), Mockito.any());
         }
     }
 
