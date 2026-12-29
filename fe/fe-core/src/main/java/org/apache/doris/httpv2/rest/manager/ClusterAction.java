@@ -106,14 +106,12 @@ public class ClusterAction extends RestBaseController {
     @RequestMapping(path = {"/cluster_info/cloud_cluster_status", "/compute_group_info/compute_group_status"},
             method = RequestMethod.GET)
     public Object cloudClusterInfo(HttpServletRequest request, HttpServletResponse response) {
+        checkOpsAdmin(request, response);
         ResponseEntity ret = null;
         try {
             if (!Env.getCurrentEnv().isMaster()) {
                 ret = ResponseEntityBuilder.badRequest("this api just use in cloud master fe");
             } else {
-                ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-                checkAdminAuth(authInfo.userIdentity);
-
                 // Key: cluster_name Value: be status
                 Map<String, List<BeClusterInfo>> result = Maps.newHashMap();
 

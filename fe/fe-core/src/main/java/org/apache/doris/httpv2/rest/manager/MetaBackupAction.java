@@ -27,7 +27,6 @@ import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 import org.apache.doris.httpv2.rest.RestBaseController;
 import org.apache.doris.journal.Journal;
 import org.apache.doris.journal.bdbje.BDBJEJournal;
-import org.apache.doris.mysql.privilege.PrivPredicate;
 import org.apache.doris.persist.Storage;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.service.FrontendOptions;
@@ -59,6 +58,7 @@ public class MetaBackupAction extends RestBaseController {
 
     @PostMapping("/sync_cloud_meta")
     public Object syncCloudMeta(HttpServletRequest request, HttpServletResponse response) {
+        checkOpsAdmin(request, response);
         if (!Config.isCloudMode()) {
             return ResponseEntityBuilder.okWithCommonError("/sync_cloud_meta only works on the cloud mode");
         }
@@ -66,8 +66,6 @@ public class MetaBackupAction extends RestBaseController {
             if (needRedirect(request.getScheme())) {
                 return redirectToHttps(request);
             }
-            executeCheckPassword(request, response);
-            checkGlobalAuth(org.apache.doris.qe.ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.ADMIN);
             Object redirectOrError = checkMasterAndRedirectIfNeeded(request, response);
             if (redirectOrError != null) {
                 return redirectOrError;
@@ -94,6 +92,7 @@ public class MetaBackupAction extends RestBaseController {
     @PostMapping("/export_meta")
     public Object exportMeta(@RequestBody ExportMetaRequest req,
             HttpServletRequest request, HttpServletResponse response) {
+        checkOpsAdmin(request, response);
         if (!Config.isCloudMode()) {
             return ResponseEntityBuilder.okWithCommonError("/export_meta only works on the cloud mode");
         }
@@ -101,8 +100,6 @@ public class MetaBackupAction extends RestBaseController {
             if (needRedirect(request.getScheme())) {
                 return redirectToHttps(request);
             }
-            executeCheckPassword(request, response);
-            checkGlobalAuth(org.apache.doris.qe.ConnectContext.get().getCurrentUserIdentity(), PrivPredicate.ADMIN);
             Object redirectOrError = checkMasterAndRedirectIfNeeded(request, response);
             if (redirectOrError != null) {
                 return redirectOrError;

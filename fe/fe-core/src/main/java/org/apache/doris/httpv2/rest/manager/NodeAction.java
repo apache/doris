@@ -778,7 +778,11 @@ public class NodeAction extends RestBaseController {
         }).collect(Collectors.toList());
         checkNodeIsAlive(nodeConfigList, aliveBe, failedTotal);
 
-        handleBeSetConfig(nodeConfigList, request.getHeader(AUTHORIZATION), failedTotal);
+        try {
+            handleBeSetConfig(nodeConfigList, backendAuthToken(), failedTotal);
+        } catch (UserException exception) {
+            return ResponseEntityBuilder.serviceUnavailable("Cannot acquire backend authentication token");
+        }
         failedTotal = failedTotal.stream().filter(e -> !e.isEmpty()).collect(Collectors.toList());
 
         Map<String, List<Map<String, String>>> data = Maps.newHashMap();
@@ -789,8 +793,7 @@ public class NodeAction extends RestBaseController {
     @PostMapping("/{action}/be")
     public Object operateBackend(HttpServletRequest request, HttpServletResponse response,
             @PathVariable("action") String action, @RequestBody BackendReqInfo reqInfo) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
         try {
             if (needRedirect(request.getScheme())) {
                 return redirectToHttps(request);
@@ -838,8 +841,7 @@ public class NodeAction extends RestBaseController {
     @PostMapping("/{action}/fe")
     public Object operateFrontends(HttpServletRequest request, HttpServletResponse response,
             @PathVariable("action") String action, @RequestBody FrontendReqInfo reqInfo) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
         try {
             if (needRedirect(request.getScheme())) {
                 return redirectToHttps(request);
@@ -872,8 +874,7 @@ public class NodeAction extends RestBaseController {
     @PostMapping("/{action}/broker")
     public Object operateBroker(HttpServletRequest request, HttpServletResponse response,
                                 @PathVariable("action") String action, @RequestBody BrokerReqInfo reqInfo) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
         try {
             if (!Env.getCurrentEnv().isMaster()) {
                 return redirectToMasterOrException(request, response);
@@ -993,7 +994,7 @@ public class NodeAction extends RestBaseController {
         }
     }
 
-    private List<Map<String, String>> handleBeSetConfig(List<NodeConfigs> nodeConfigList, String authorization,
+    private List<Map<String, String>> handleBeSetConfig(List<NodeConfigs> nodeConfigList, String clusterToken,
             List<Map<String, String>> failedTotal) {
         initHttpExecutor();
 
@@ -1001,8 +1002,8 @@ public class NodeAction extends RestBaseController {
                 .sum();
         MarkedCountDownLatch<String, Integer> beSetConfigCountDownSignal = new MarkedCountDownLatch<>(configNum);
         for (NodeConfigs nodeConfigs : nodeConfigList) {
-            submitBeSetConfigTask(nodeConfigs, true, authorization, beSetConfigCountDownSignal, failedTotal);
-            submitBeSetConfigTask(nodeConfigs, false, authorization, beSetConfigCountDownSignal, failedTotal);
+            submitBeSetConfigTask(nodeConfigs, true, clusterToken, beSetConfigCountDownSignal, failedTotal);
+            submitBeSetConfigTask(nodeConfigs, false, clusterToken, beSetConfigCountDownSignal, failedTotal);
         }
         try {
             beSetConfigCountDownSignal.await(HTTP_WAIT_TIME_SECONDS, TimeUnit.SECONDS);
@@ -1021,7 +1022,7 @@ public class NodeAction extends RestBaseController {
         return failedTotal;
     }
 
-    private void submitBeSetConfigTask(NodeConfigs nodeConfigs, boolean isPersist, String authorization,
+    private void submitBeSetConfigTask(NodeConfigs nodeConfigs, boolean isPersist, String clusterToken,
             MarkedCountDownLatch<String, Integer> beSetConfigCountDownSignal, List<Map<String, String>> failedTotal) {
         if (!nodeConfigs.getConfigs(isPersist).isEmpty()) {
             for (Map.Entry<String, String> entry : nodeConfigs.getConfigs(isPersist).entrySet()) {
@@ -1033,7 +1034,7 @@ public class NodeAction extends RestBaseController {
                 String url = concatBeSetConfigUrl(hostPort.first, hostPort.second, entry.getKey(), entry.getValue(),
                         isPersist);
                 httpExecutor.submit(
-                        new HttpSetConfigTask(url, hostPort, authorization, entry.getKey(), entry.getValue(),
+                        new HttpSetConfigTask(url, hostPort, clusterToken, entry.getKey(), entry.getValue(),
                                 beSetConfigCountDownSignal, failedTotal.get(failedTotal.size() - 1)));
             }
         }
@@ -1068,18 +1069,18 @@ public class NodeAction extends RestBaseController {
     private class HttpSetConfigTask implements Runnable {
         private String url;
         private Pair<String, Integer> hostPort;
-        private String authorization;
+        private String clusterToken;
         private String configName;
         private String configValue;
         private MarkedCountDownLatch<String, Integer> beSetConfigDoneSignal;
         private Map<String, String> failed;
 
-        public HttpSetConfigTask(String url, Pair<String, Integer> hostPort, String authorization, String configName,
+        public HttpSetConfigTask(String url, Pair<String, Integer> hostPort, String clusterToken, String configName,
                 String configValue, MarkedCountDownLatch<String, Integer> beSetConfigDoneSignal,
                 Map<String, String> failed) {
             this.url = url;
             this.hostPort = hostPort;
-            this.authorization = authorization;
+            this.clusterToken = clusterToken;
             this.configName = configName;
             this.configValue = configValue;
             this.beSetConfigDoneSignal = beSetConfigDoneSignal;
@@ -1090,7 +1091,7 @@ public class NodeAction extends RestBaseController {
         public void run() {
             try {
                 String response = HttpUtils.doInternalPost(url,
-                        ImmutableMap.<String, String>builder().put(AUTHORIZATION, authorization).build(), null,
+                        ImmutableMap.of(AUTH_TOKEN_HEADER, clusterToken), null,
                         InternalHttpClientProvider.Target.BE);
                 JsonObject jsonObject = JsonParser.parseString(response).getAsJsonObject();
                 String status = jsonObject.get("status").getAsString();

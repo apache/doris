@@ -27,7 +27,6 @@ import org.apache.doris.catalog.Replica;
 import org.apache.doris.catalog.Table;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 
 import com.google.common.base.Strings;
@@ -49,8 +48,7 @@ public class RowCountAction extends RestBaseController {
 
     @RequestMapping(path = "/api/rowcount", method = RequestMethod.GET)
     protected Object rowcount(HttpServletRequest request, HttpServletResponse response) {
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
+        checkOpsAdmin(request, response);
 
         String dbName = request.getParameter(DB_KEY);
         if (Strings.isNullOrEmpty(dbName)) {

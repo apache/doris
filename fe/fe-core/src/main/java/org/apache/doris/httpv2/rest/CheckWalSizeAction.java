@@ -57,8 +57,10 @@ public class CheckWalSizeAction extends RestBaseController {
     @RequestMapping(path = "/api/get_wal_size", method = RequestMethod.GET)
     public Object execute(HttpServletRequest request, HttpServletResponse response) {
         // check user auth
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkGlobalAuth(authInfo.userIdentity, PrivPredicate.OPERATOR);
+        if (!checkOpsToken(request)) {
+            ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
+            checkGlobalAuth(authInfo.userIdentity, PrivPredicate.OPERATOR);
+        }
 
         String hostPorts = request.getParameter(HOST_PORTS);
         List<Backend> backends = new ArrayList<>();

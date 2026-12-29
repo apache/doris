@@ -18,7 +18,6 @@
 package org.apache.doris.httpv2.rest;
 
 import org.apache.doris.common.Config;
-import org.apache.doris.httpv2.controller.BaseController.ActionAuthorizationInfo;
 import org.apache.doris.httpv2.entity.ResponseEntityBuilder;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -73,11 +72,10 @@ public class GetLogFileAction extends RestBaseController {
 
     @RequestMapping(path = "/api/get_log_file", method = {RequestMethod.GET, RequestMethod.HEAD})
     public Object execute(HttpServletRequest request, HttpServletResponse response) {
+        checkOpsAdmin(request, response);
         if (!Config.enable_get_log_file_api) {
             return ResponseEntityBuilder.badRequest("feature disabled");
         }
-        ActionAuthorizationInfo authInfo = executeCheckPassword(request, response);
-        checkAdminAuth(authInfo.userIdentity);
 
         String logType = request.getParameter("type");
         String logFile = request.getParameter("file");

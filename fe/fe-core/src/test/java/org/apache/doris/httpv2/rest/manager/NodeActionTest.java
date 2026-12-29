@@ -55,12 +55,8 @@ class NodeActionTest {
         Assertions.assertTrue(NodeAction.retainClusterMembers(requested, members).isEmpty());
     }
 
-    /**
-     * The configuration write surface stays password-authenticated. A caller with no Authorization
-     * header must be rejected before any node is contacted, whatever cookie or token they present.
-     */
     @Test
-    void setConfigRejectsCallersWithoutBasicCredentials() {
+    void setConfigRejectsCookieOnlyRequests() {
         NodeAction action = actionWithAuthorizedSession(adminSession());
         HttpServletRequest request = Mockito.mock(HttpServletRequest.class);
         HttpServletResponse response = Mockito.mock(HttpServletResponse.class);
