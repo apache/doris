@@ -668,6 +668,15 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("""select size(cast(events as array<struct<keep:bigint,detail:struct<b:int>>>)),
                         size(array_map(x -> x,events)), size(array_map(x -> 1,array_map(y -> 1,events)))
                         from shape_history""", [[2,2,2]])
+                check("""select size(array_repeat(array_repeat(struct_element(payload,'detail'),1),2))
+                        from sibling_history order by id""", [[2],[2]])
+                test {
+                    sql """select count(map_contains_key(indexed,
+                            if(assert_true(indexed[7].detail is null,'unexpected detail'),7,8))) from pair_history"""
+                    exception "no common child"
+                }
+                check("""select size(array_sort((x,y) -> 0, array_split(events,[false,true])))
+                        from shape_history""", [[2]])
                 check("select array_map(x -> size(array_repeat(x,2)),events)[1] from shape_history", [[2]])
                 check("select size(array_map(x -> named_struct('item',x),events)) from shape_history", [[2]])
                 test {

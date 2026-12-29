@@ -101,6 +101,7 @@ import com.google.common.collect.Maps;
 import com.google.common.collect.Multimap;
 
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashSet;
 import java.util.LinkedList;
 import java.util.List;
@@ -120,6 +121,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     private final boolean logicalOnly;
     private Multimap<Integer, CollectAccessPathResult> slotToAccessPaths;
     private final Stack<Map<ExprId, Set<CollectAccessPathResult>>> lambdaPaths = new Stack<>();
+    private Map<Expression, Set<CollectAccessPathResult>> visitedLambdaInputs = new IdentityHashMap<>(2);
 
     public AccessPathExpressionCollector(
             StatementContext statementContext, Multimap<Integer, CollectAccessPathResult> slotToAccessPaths,
@@ -178,11 +180,18 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             // without a suffix distinguishes this from an unknown (full) projection.
             input.getInputSlots().forEach(slot -> slotToAccessPaths.put(slot.getExprId().asInt(),
                     new CollectAccessPathResult(List.of(slot.getName()), bottomPredicate, ColumnAccessPathType.META)));
+        } else if (input instanceof Alias) {
+            // Dotted access can retain a synthetic alias around the copied field.
+            collectUnused(input.child(0));
         } else if (input instanceof ElementAt) {
             collectUnused(input.child(0));
             collect(input.child(1));
         } else if (input instanceof CreateNamedStruct || input instanceof CreateStruct || input instanceof Array) {
             input.children().forEach(this::collectUnused);
+        } else if (input.getDataType().isArrayType() || input.getDataType().isMapType()) {
+            // Reuse shape collection for nested constructors. Repetition counts,
+            // map keys and masks are evaluated even when the payload is discarded.
+            collectOffsets(input, new CollectorContext(statementContext, bottomPredicate));
         } else {
             // Constructors still evaluate computations such as ASSERT_TRUE even
             // when nobody observes the resulting element.
@@ -626,8 +635,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         for (int i = lambdaPaths.size() - 1; i >= 0; i--) {
             Set<CollectAccessPathResult> paths = lambdaPaths.get(i).get(arrayItemSlot.getExprId());
             if (paths != null) {
-                paths.add(new CollectAccessPathResult(List.copyOf(context.accessPathBuilder.getPathList()),
-                        context.bottomFilter, context.type));
+                paths.add(context.snapshot());
                 break;
             }
         }
@@ -800,6 +808,17 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         return suffixPath.size() == 1 && AccessPathInfo.ACCESS_NULL.equals(suffixPath.get(0));
     }
 
+    private Void collectMapValidity(Expression predicate, CollectorContext context) {
+        if (logicalOnly) {
+            // A map membership result inherits map validity, but evaluating the
+            // search arguments can still raise an error before the null check.
+            for (int i = 1; i < predicate.arity(); i++) {
+                collectUnused(predicate.child(i));
+            }
+        }
+        return predicate.child(0).accept(this, context);
+    }
+
     @Override
     public Void visitMapContainsKey(MapContainsKey mapContainsKey, CollectorContext context) {
         // MAP_CONTAINS_KEY(<map>, <key>)
@@ -823,7 +842,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         //   NestedColumnPruning sees [s, city] and strips [s, city, NULL] in prune phase.
         if (isUnderIsNull(context.accessPathBuilder.accessPath)) {
             // Shape A: skip KEYS prefix, route NULL directly to the map column.
-            return continueCollectAccessPath(mapContainsKey.getArgument(0), context);
+            return collectMapValidity(mapContainsKey, context);
         }
         // Shape B: map argument — only the key sub-column is needed.
         context.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_KEYS);
@@ -843,7 +862,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         // Shape A (parent is IS NULL): skip VALUES prefix, route NULL to m → m.NULL.
         // Shape B (regular predicate): add VALUES prefix for m, visit value arg with fresh context.
         if (isUnderIsNull(context.accessPathBuilder.accessPath)) {
-            return continueCollectAccessPath(mapContainsValue.getArgument(0), context);
+            return collectMapValidity(mapContainsValue, context);
         }
         context.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_MAP_VALUES);
         continueCollectAccessPath(mapContainsValue.getArgument(0), context);
@@ -862,7 +881,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         // Shape B (regular predicate): add ACCESS_ALL for m (needs both keys and values),
         //     visit key/value args with fresh context.
         if (isUnderIsNull(context.accessPathBuilder.accessPath)) {
-            return continueCollectAccessPath(mapContainsEntry.getArgument(0), context);
+            return collectMapValidity(mapContainsEntry, context);
         }
         context.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
         continueCollectAccessPath(mapContainsEntry.getArgument(0), context);
@@ -901,8 +920,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             // container is the map itself, so the metadata must not be attached to the KEYS /
             // VALUES sub-column (which has no offsets of its own, e.g. for a struct value).
             for (ArrayItemReference lambdaArgument : lambda.getLambdaArguments()) {
-                continueCollectAccessPath(
-                        normalizeMapArrayProducer(lambdaArgument.getArrayExpression()),
+                collectLambdaInput(normalizeMapArrayProducer(lambdaArgument.getArrayExpression()),
                         copyContext(context));
             }
             return collectArrayPathInLambda(lambda, context.fresh(),
@@ -939,9 +957,14 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             // A comparator may inspect only array lengths, while array_sort still returns every element.
             // Propagate the result access path through the source expression to preserve its payload.
             CollectorContext resultContext = copyContext(context);
-            collectArrayPathInLambda(lambda, context);
-            return continueCollectAccessPath(
-                    lambda.getLambdaArgument(0).getArrayExpression(), resultContext);
+            // The comparator consumes its own inputs independently of the result.
+            // Unused comparator arguments contribute no additional element data.
+            if (logicalOnly) {
+                collectArrayPathInLambda(lambda, context.fresh(), UnusedArray.OFFSETS);
+            } else {
+                collectArrayPathInLambda(lambda, context);
+            }
+            return collectLambdaInput(lambda.getLambdaArgument(0).getArrayExpression(), resultContext);
         }
         return visit(arraySort, context);
     }
@@ -1150,6 +1173,15 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         return visit(not, context);
     }
 
+    private Void collectLambdaInput(Expression input, CollectorContext context) {
+        // Distinct result paths can both request the same input paths (e.g. validity
+        // and data in IF). Re-expanding them on every visit is exponential in depth.
+        if (visitedLambdaInputs.computeIfAbsent(input, ignored -> new LinkedHashSet<>()).add(context.snapshot())) {
+            input.accept(this, context);
+        }
+        return null;
+    }
+
     private Void collectArrayPathInLambda(Lambda lambda, CollectorContext context) {
         return collectArrayPathInLambda(lambda, context, UnusedArray.DATA);
     }
@@ -1169,8 +1201,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             context.accessPathBuilder.removePrefix();
         }
 
-        // Resolve each distinct demand once after visiting the body. Expanding the
-        // bound expression at every use of x in x + x doubles work per nested lambda.
+        // The body may capture an outer slot. Share visited inputs only within
+        // one binding scope, then expand all bound arguments in the caller's scope.
+        Map<Expression, Set<CollectAccessPathResult>> outer = visitedLambdaInputs;
+        visitedLambdaInputs = new IdentityHashMap<>(2);
         lambdaPaths.push(requests);
         try {
             if (unused == UnusedArray.SKIP) {
@@ -1180,6 +1214,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             }
         } finally {
             lambdaPaths.pop();
+            visitedLambdaInputs = outer;
         }
         for (ArrayItemReference argument : arguments) {
             Set<CollectAccessPathResult> paths = requests.get(argument.getExprId());
@@ -1188,16 +1223,19 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 CollectorContext element = new CollectorContext(context.statementContext, request.isPredicate());
                 element.type = request.getType();
                 element.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL).addSuffix(request.getPath());
-                input.accept(this, element);
+                collectLambdaInput(input, element);
             }
             // An occurrence inside an unused constructor argument creates no demand.
             // ARRAY_MAP still consumes the input shape unless already collected above.
             if (paths.isEmpty() && unused == UnusedArray.OFFSETS) {
-                collectOffsets(input, context.fresh());
+                CollectorContext offsets = context.fresh();
+                offsets.accessPathBuilder.addSuffix(AccessPathInfo.ACCESS_OFFSET);
+                offsets.setType(ColumnAccessPathType.META);
+                collectLambdaInput(normalizeMapArrayProducer(input), offsets);
             } else if (paths.isEmpty() && unused == UnusedArray.DATA) {
                 CollectorContext full = context.fresh();
                 full.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
-                input.accept(this, full);
+                collectLambdaInput(input, full);
             }
         }
         return null;
@@ -1215,6 +1253,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             this.accessPathBuilder = new AccessPathBuilder();
             this.bottomFilter = bottomFilter;
             this.type = ColumnAccessPathType.DATA;
+        }
+
+        private CollectAccessPathResult snapshot() {
+            return new CollectAccessPathResult(List.copyOf(accessPathBuilder.getPathList()), bottomFilter, type);
         }
 
         private CollectorContext fresh() {

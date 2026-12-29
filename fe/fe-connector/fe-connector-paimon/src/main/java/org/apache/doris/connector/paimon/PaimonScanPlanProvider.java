@@ -1119,10 +1119,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         boolean audit = "audit_log".equals(paimonHandle.getSysTableName());
         FileStoreTable source = backendsSupportRust && !requiresMetadataColumns && !hasBlobProjection
                 ? rustSource(session, table, paimonHandle) : null;
+        Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
         PaimonRustReaderSelector rustReaderSelector = source != null
                 ? new PaimonRustReaderSelector(session, backendsSupportRust,
                         source, rustStorageProperties(),
-                        usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection)
+                        usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection,
+                        source == table && projected.length > 0 ? readFieldIds : Set.of())
                 : null;
 
         // An append-only main branch can fall back to a primary-key branch. Use the
@@ -1219,7 +1221,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 ? null : paimonHandle;
         Map<FileStoreTable, NativeCastChecks> branchChecks = new java.util.IdentityHashMap<>();
         Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new java.util.IdentityHashMap<>();
-        Set<Integer> readFieldIds = scanReadFieldIds(rowType, columns, filter);
         RowType scanReadType = new RowType(rowType.getFields().stream()
                 .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
         Map<String, Map<List<String>, Boolean>> logicalPaths = logicalReadPaths(columns);
@@ -3272,16 +3273,19 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     branch.options().getOrDefault("fields.default-aggregate-function", ""));
             // Keyless retractions compare entire elements. Keyed reducers inspect only
             // keys and ordering fields, so an unrelated payload may still be unreadable.
-            retracts = retracts && !options.fieldAggIgnoreRetract(name);
+            // Partial updates can skip a persisted DELETE before invoking the
+            // sequence-group reducer, even if the original files predate ignore-delete.
+            boolean compareRetract = retracts && !options.fieldAggIgnoreRetract(name)
+                    && !(options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE && options.ignoreDelete());
             Map<List<String>, Boolean> whole = Map.of(List.of(), true);
             switch (function) {
                 case "collect":
-                    return options.fieldCollectAggDistinct(name) || retracts ? whole : Map.of();
+                    return options.fieldCollectAggDistinct(name) || compareRetract ? whole : Map.of();
                 case "nested_update":
                 case "nested_partial_update":
                     List<String> keys = options.fieldNestedUpdateAggNestedKey(name);
                     if (keys.isEmpty()) {
-                        return retracts ? whole : Map.of();
+                        return compareRetract ? whole : Map.of();
                     }
                     Map<List<String>, Boolean> paths = new HashMap<>();
                     for (String key : keys) {

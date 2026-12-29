@@ -63,6 +63,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushFron
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayRepeat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySortBy;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayWithConstant;
@@ -76,6 +77,9 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.DeduplicateMa
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.If;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsEntry;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsKey;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.MapContainsValue;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapEntries;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFilter;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromArrays;
@@ -311,6 +315,10 @@ public class LogicalFileScanTest {
             }
             Expression unused = new ElementAt(item, detail);
             for (Expression expression : List.of(new Cardinality(new ArrayRepeat(unused, one)),
+                    new Cardinality(new ArrayRepeat(new Alias(unused), one)),
+                    new Cardinality(new ArrayRepeat(new ArrayRepeat(unused, one), one)),
+                    new Cardinality(new ArrayWithConstant(one, new ArrayWithConstant(one, unused))),
+                    new Cardinality(new ArrayRepeat(new CreateMap(one, unused), one)),
                     new MapSize(new CreateMap(one, unused)),
                     new ElementAt(new CreateNamedStruct(keep, one, detail, unused), keep))) {
                 collect.accept(expression);
@@ -320,12 +328,32 @@ public class LogicalFileScanTest {
             collect.accept(new Cardinality(new ArrayRepeat(assertion, one)));
             Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), false),
                     statement.getConnectorReadPaths(events.getExprId()));
+            Expression key = new If(assertion, one, new IntegerLiteral(2));
+            Expression value = new If(assertion, item, item);
+            for (Expression predicate : List.of(new MapContainsKey(map, key), new MapContainsValue(map, value),
+                    new MapContainsEntry(map, key, item))) {
+                collect.accept(new IsNull(predicate));
+                Assertions.assertEquals(Boolean.FALSE, statement.getConnectorReadPaths(events.getExprId())
+                        .get(List.of("events", "*", "detail")));
+            }
             StructType wider = new StructType(List.of(new StructField("keep", BigIntType.INSTANCE, true, ""),
                     new StructField("detail", IntegerType.INSTANCE, true, "")));
             collect.accept(new Cardinality(new Cast(events, ArrayType.of(wider))));
             Assertions.assertEquals(Map.of(List.of("events"), false),
                     statement.getConnectorReadPaths(events.getExprId()));
             if (!prune) {
+                Expression split = new ArraySplit(events, mask);
+                ArrayItemReference left = new ArrayItemReference("x", split);
+                ArrayItemReference right = new ArrayItemReference("y", split);
+                List<String> names = List.of("x", "y");
+                collect.accept(new Cardinality(new ArraySort(new Lambda(names, new IntegerLiteral(0),
+                        List.of(left, right)))));
+                Assertions.assertEquals(Map.of(List.of("events"), false),
+                        statement.getConnectorReadPaths(events.getExprId()));
+                Expression comparison = new ElementAt(new ElementAt(left.toSlot(), one), keep);
+                collect.accept(new Cardinality(new ArraySort(new Lambda(names, comparison, List.of(left, right)))));
+                Assertions.assertEquals(Boolean.TRUE,
+                        statement.getConnectorReadPaths(events.getExprId()).get(List.of("events", "*", "keep")));
                 ArrayItemReference ref = new ArrayItemReference("x", events);
                 collect.accept(new Cardinality(new ArrayMap(new Lambda(List.of("x"), ref.toSlot(), List.of(ref)))));
                 Assertions.assertEquals(Map.of(List.of("events"), false),
@@ -338,17 +366,23 @@ public class LogicalFileScanTest {
                 collect.accept(new Cardinality(new ArrayMap(new Lambda(List.of("x"), wrapped, List.of(ref)))));
                 Assertions.assertEquals(Map.of(List.of("events"), false),
                         statement.getConnectorReadPaths(events.getExprId()));
-                ArrayEnumerate indices = Mockito.spy(new ArrayEnumerate(events));
-                Expression input = indices;
-                for (int i = 0; i < 8; i++) {
-                    ArrayItemReference arg = new ArrayItemReference("x", input);
-                    input = new ArrayMap(new Lambda(List.of("x"), new Add(arg.toSlot(), arg.toSlot()), List.of(arg)));
+                for (boolean checkNull : List.of(false, true)) {
+                    ArrayEnumerate indices = Mockito.spy(new ArrayEnumerate(events));
+                    Expression input = indices;
+                    for (int i = 0; i < 8; i++) {
+                        ArrayItemReference arg = new ArrayItemReference("x", input);
+                        Expression sum = new Add(arg.toSlot(), arg.toSlot());
+                        Expression body = checkNull ? new If(new IsNull(arg.toSlot()), one, sum) : sum;
+                        input = new ArrayMap(new Lambda(List.of("x"), body, List.of(arg)));
+                    }
+                    Mockito.clearInvocations(indices);
+                    collect.accept(input);
+                    // Each level can request both validity and data. The same pair
+                    // must reach the innermost input only once, regardless of depth.
+                    Mockito.verify(indices, Mockito.atMost(2)).accept(Mockito.any(), Mockito.any());
+                    Assertions.assertEquals(Map.of(List.of("events"), false),
+                            statement.getConnectorReadPaths(events.getExprId()));
                 }
-                Mockito.clearInvocations(indices);
-                collect.accept(input);
-                Mockito.verify(indices, Mockito.atMost(2)).accept(Mockito.any(), Mockito.any());
-                Assertions.assertEquals(Map.of(List.of("events"), false),
-                        statement.getConnectorReadPaths(events.getExprId()));
                 ArrayItemReference inner = Mockito.spy(new ArrayItemReference("x", events));
                 Expression nested = new ArrayMap(new Lambda(List.of("x"), one, List.of(inner)));
                 for (int i = 0; i < 8; i++) {

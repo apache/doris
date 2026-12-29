@@ -72,6 +72,13 @@ final class PaimonRustReaderSelector {
             FileStoreTable table,
             Map<String, String> backendStorageProperties, boolean usesFallbackRead,
             boolean incrementalRead, boolean projectedVariant) {
+        this(session, backendsSupportRust, table, backendStorageProperties, usesFallbackRead,
+                incrementalRead, projectedVariant, Set.of());
+    }
+
+    PaimonRustReaderSelector(ConnectorSession session, boolean backendsSupportRust,
+            FileStoreTable table, Map<String, String> backendStorageProperties, boolean usesFallbackRead,
+            boolean incrementalRead, boolean projectedVariant, Set<Integer> readFieldIds) {
         this.table = table;
         this.incrementalRead = incrementalRead;
         this.projectedVariant = projectedVariant;
@@ -109,7 +116,7 @@ final class PaimonRustReaderSelector {
                 && (!isHdfsLocationScheme(location)
                         || isRustVerifiedHdfsBackend(backendStorageProperties))
                 && isCredentialProviderTranslatable(location, backendStorageProperties);
-        capabilities = new PaimonRustReaderCapabilities(table);
+        capabilities = new PaimonRustReaderCapabilities(table, readFieldIds);
     }
 
     boolean canPlanVectorSearch() {

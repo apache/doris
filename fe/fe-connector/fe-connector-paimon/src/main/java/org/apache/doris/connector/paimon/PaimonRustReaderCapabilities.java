@@ -50,8 +50,9 @@ final class PaimonRustReaderCapabilities {
     private static final int MAX_MERGE_FILES = 256;
     private static final int MAX_MERGE_ROWS = 64 * 1024;
     private static final int MAX_MERGE_BYTES = 64 * 1024 * 1024;
-    private static final int MAX_RETRACT_MERGE_ROWS = 1024;
-    private static final int MAX_RETRACT_MERGE_BYTES = 1024 * 1024;
+    private static final int MAX_DISTINCT_MAP_FILES = 4;
+    private static final int MAX_SMALL_MERGE_ROWS = 1024;
+    private static final int MAX_SMALL_MERGE_BYTES = 1024 * 1024;
     private static final Set<String> SUPPORTED_AGGREGATE_NAMES = ImmutableSet.of(
             "sum", "product", "min", "max", "last_value", "first_value", "last_non_null_value",
             "first_non_null_value", "first_not_null_value", "bool_and", "bool_or", "listagg", "collect",
@@ -63,11 +64,16 @@ final class PaimonRustReaderCapabilities {
     private final boolean deletionVectors;
     private final boolean requiresReduction;
     private final boolean incompatibleRetractions;
+    private final boolean distinctMaps;
     private final boolean requiresJavaMerge;
     private final boolean ignorePersistedDeletes;
     private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
+        this(table, Set.of());
+    }
+
+    PaimonRustReaderCapabilities(FileStoreTable table, Set<Integer> readFieldIds) {
         this.table = table;
         this.schema = table.schema();
         CoreOptions options = table.coreOptions();
@@ -77,19 +83,40 @@ final class PaimonRustReaderCapabilities {
                         || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE);
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
+        List<DataField> inputs = mergeInputs(schema, options, readFieldIds);
         requiresJavaMerge = options.snapshotSequenceOrdering()
                 || (schema != null && !schema.primaryKeys().isEmpty()
-                        && needsJavaMergeTypes(schema, options, requiresReduction));
+                        && needsJavaMergeTypes(schema, options, requiresReduction, inputs));
         // Partial-update sequence groups run the same field reducers as aggregation.
         incompatibleRetractions = schema != null && requiresReduction
-                && schema.fields().stream().filter(field -> !schema.primaryKeys().contains(field.name()))
+                && inputs.stream().filter(field -> !schema.primaryKeys().contains(field.name()))
                         .anyMatch(field -> requiresJavaRetraction(field, schema.options()));
+        // Rust's ROW equaliser repeatedly scans the other map for each key.
+        // Keep the original small merge limits even for insert-only collections.
+        distinctMaps = schema != null && requiresReduction
+                && inputs.stream().anyMatch(field -> collectsDistinctMaps(field, schema.options()));
         this.tableCompatible = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields())
-                && hasCompatibleAggregates(schema);
+                && hasCompatibleAggregates(schema, inputs);
     }
 
-    private static boolean needsJavaMergeTypes(TableSchema schema, CoreOptions options, boolean reduction) {
+    private static List<DataField> mergeInputs(TableSchema schema, CoreOptions options, Set<Integer> readFieldIds) {
+        // Aggregation instantiates reducers only for projected and filter columns
+        // plus hidden ordering and key fields. Partial updates validate all groups.
+        if (schema == null) {
+            return List.of();
+        }
+        if (readFieldIds.isEmpty() || options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
+            return schema.fields();
+        }
+        Set<String> hidden = new HashSet<>(schema.primaryKeys());
+        hidden.addAll(options.sequenceField());
+        return schema.fields().stream()
+                .filter(field -> readFieldIds.contains(field.id()) || hidden.contains(field.name())).toList();
+    }
+
+    private static boolean needsJavaMergeTypes(TableSchema schema, CoreOptions options, boolean reduction,
+            List<DataField> inputs) {
         Set<String> compared = new HashSet<>(schema.trimmedPrimaryKeys());
         Set<String> sequence = new HashSet<>(options.sequenceField());
         compared.addAll(sequence);
@@ -100,7 +127,7 @@ final class PaimonRustReaderCapabilities {
                 }
             }
         }
-        for (DataField field : schema.fields()) {
+        for (DataField field : inputs) {
             // Java reverses the entire nested comparison. Arrow keeps child nulls
             // first in both directions, which can select a different winning row.
             if (sequence.contains(field.name()) && !options.sequenceFieldSortOrderIsAscending()
@@ -154,7 +181,8 @@ final class PaimonRustReaderCapabilities {
                 : requiresReduction || !split.rawConvertible()
                         // Audit reads preserve the raw flag but the SDK still merges unknown deletes.
                         || split.dataFiles().stream().anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L));
-        if (merge && (requiresJavaMerge || split.dataFiles().size() > MAX_MERGE_FILES)) {
+        if (merge && (requiresJavaMerge
+                || split.dataFiles().size() > (distinctMaps ? MAX_DISTINCT_MAP_FILES : MAX_MERGE_FILES))) {
             return false;
         }
         long rows = 0;
@@ -176,8 +204,10 @@ final class PaimonRustReaderCapabilities {
                 retracts |= file.deleteRowCount().orElse(-1L) != 0L;
                 // Until paimon-rust #1882 reaches our SDK, a pending output row can
                 // retain decoded batches from every file across a run of deleted keys.
-                if (retracts && (incompatibleRetractions || rows > MAX_RETRACT_MERGE_ROWS
-                        || bytes > MAX_RETRACT_MERGE_BYTES)) {
+                if (retracts && incompatibleRetractions) {
+                    return false;
+                }
+                if ((retracts || distinctMaps) && (rows > MAX_SMALL_MERGE_ROWS || bytes > MAX_SMALL_MERGE_BYTES)) {
                     return false;
                 }
             }
@@ -326,6 +356,19 @@ final class PaimonRustReaderCapabilities {
                 && Boolean.parseBoolean(options.get(prefix + ".distinct"));
     }
 
+    private static boolean collectsDistinctMaps(DataField field, Map<String, String> options) {
+        String prefix = "fields." + field.name();
+        return "collect".equals(options.getOrDefault(prefix + ".aggregate-function",
+                options.get("fields.default-aggregate-function")))
+                && isDistinctRow(field.type(), prefix, options) && containsMap(field.type());
+    }
+
+    private static boolean containsMap(DataType type) {
+        return type instanceof MapType || type.is(DataTypeRoot.MULTISET)
+                || (type.is(DataTypeFamily.CONSTRUCTED) && DataTypeChecks.getNestedTypes(type).stream()
+                        .anyMatch(PaimonRustReaderCapabilities::containsMap));
+    }
+
     static TableSchema scanSchema(TableSchema schema) {
         Map<String, String> options = schema.options();
         if (options.keySet().stream().noneMatch(key -> key.endsWith(".count-limit"))) {
@@ -345,6 +388,10 @@ final class PaimonRustReaderCapabilities {
     }
 
     static boolean hasCompatibleAggregates(TableSchema schema) {
+        return hasCompatibleAggregates(schema, schema.fields());
+    }
+
+    private static boolean hasCompatibleAggregates(TableSchema schema, List<DataField> inputs) {
         Map<String, String> options = schema.options();
         CoreOptions.MergeEngine engine = new CoreOptions(options).mergeEngine();
         // Java folds Unicode enum spellings such as dotless i. Rust uses ASCII matching.
@@ -427,7 +474,7 @@ final class PaimonRustReaderCapabilities {
             }
         }
         // An accepted function name can still be invalid for the effective field type.
-        for (DataField field : schema.fields()) {
+        for (DataField field : inputs) {
             if (schema.primaryKeys().contains(field.name()) || sequenceFields.contains(field.name())) {
                 continue;
             }

@@ -2561,6 +2561,87 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void distinctRowsIgnoreUnprojectedReducers(@TempDir Path warehouse) throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).primaryKey("id")
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("w", DataTypes.ARRAY(DataTypes.INT()))
+                .column("required_items", DataTypes.ARRAY(DataTypes.INT().notNull()))
+                .option("bucket", "1").option("write-only", "true").option("deletion-vectors.enabled", "false")
+                .option("merge-engine", "aggregation").option("fields.v.aggregate-function", "collect")
+                .option("fields.v.distinct", "true").option("fields.w.aggregate-function", "collect")
+                .option("fields.w.distinct", "true").option("fields.required_items.aggregate-function", "last_value")
+                .build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        for (int i = 0; i < 2; i++) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(1, new org.apache.paimon.data.GenericArray(
+                        new Object[] {i == 0 ? null : GenericRow.of(7)}),
+                        new org.apache.paimon.data.GenericArray(new int[] {1}),
+                        new org.apache.paimon.data.GenericArray(new int[] {1})));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = table;
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of("id"));
+        ConnectorSession session = sessionWithProps(Map.of(
+                "enable_paimon_rust_reader", "true", "enable_file_scanner_v2", "true"));
+        for (String column : List.of("v", "w", "required_items")) {
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(
+                    new PaimonColumnHandle(column, table.rowType().getFieldIndex(column))))
+                    .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
+            List<ConnectorScanRange> ranges = provider.planScan(session, request);
+            Assertions.assertEquals(1, ranges.size());
+            Assertions.assertEquals("v".equals(column) ? "PAIMON_RUST" : "PAIMON_JNI",
+                    ranges.get(0).getProperties().get("paimon.reader_type"), column);
+        }
+    }
+
+    @Test
+    public void ignoredHistoricalDeletesDoNotComparePartialUpdatePayload(@TempDir Path warehouse) throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull()).primaryKey("id")
+                .column("events", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()),
+                        DataTypes.FIELD(3, "detail", DataTypes.ROW(DataTypes.FIELD(4, "a", DataTypes.INT()))))))
+                .column("seq", DataTypes.INT()).option("write-only", "true").option("bucket", "1")
+                .option("merge-engine", "partial-update").option("fields.seq.sequence-group", "events")
+                .option("fields.events.aggregate-function", "collect").build());
+        for (int i = 1; i <= 3; i++) {
+            if (i == 3) {
+                manager.commitChanges(List.of(SchemaChange.addColumn(
+                        new String[] {"events", "element", "detail", "b"}, DataTypes.INT(), null, null)));
+                manager.commitChanges(List.of(SchemaChange.dropColumn(
+                        new String[] {"events", "element", "detail", "a"}),
+                        SchemaChange.setOption("ignore-delete", "true")));
+            }
+            BatchWriteBuilder builder = FileStoreTableFactory.create(io, location).newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                Object[] events = i == 3 ? new Object[0]
+                        : new Object[] {GenericRow.of(7, i == 1 ? GenericRow.of(11) : null)};
+                write.write(GenericRow.ofKind(i == 2 ? RowKind.DELETE : RowKind.INSERT, 1,
+                        new org.apache.paimon.data.GenericArray(events), i));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = FileStoreTableFactory.create(io, location);
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        ConnectorColumnHandle size = new PaimonColumnHandle("events", 1)
+                .withLogicalReadPaths(Map.of(List.of("events"), false));
+        PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of("id"));
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(size)).build();
+        Assertions.assertFalse(provider.planScan(sessionWithProps(Map.of("force_jni_scanner", "true")), request)
+                .isEmpty());
+    }
+
+    @Test
     public void pinnedSequenceUsesItsHistoricalName(@TempDir Path warehouse) throws Exception {
         LocalFileIO io = LocalFileIO.create();
         org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());

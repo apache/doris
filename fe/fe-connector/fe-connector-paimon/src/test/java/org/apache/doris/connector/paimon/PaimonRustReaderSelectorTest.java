@@ -279,6 +279,37 @@ public class PaimonRustReaderSelectorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"fields.v.aggregate-function", "fields.default-aggregate-function"})
+    public void distinctMapEqualityKeepsSmallMergeBounds(String option) throws Exception {
+        for (boolean map : List.of(false, true)) {
+            Path location = new Path(fileLocation("distinct-" + map));
+            LocalFileIO io = LocalFileIO.create();
+            DataType child = map ? DataTypes.MAP(DataTypes.INT(), DataTypes.INT()) : DataTypes.DOUBLE();
+            DataType row = DataTypes.ROW(DataTypes.FIELD(2, "k", child));
+            new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                    .column("id", DataTypes.INT().notNull()).column("v", DataTypes.ARRAY(row)).primaryKey("id")
+                    .option("bucket", "1").option("merge-engine", "aggregation")
+                    .option(option, "collect").option("fields.v.distinct", "true")
+                    .option("deletion-vectors.enabled", "false").build());
+            PaimonRustReaderCapabilities reader =
+                    new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+            DataFileMeta[] files = new DataFileMeta[5];
+            Arrays.setAll(files, i -> keyedFile("part-" + i + ".parquet", 0, 0L, 256, 256 * 1024));
+            // Four files exactly fill both limits. A fifth may be tiny, so
+            // check file count independently from each cumulative budget.
+            Assertions.assertTrue(reader.canRead(split(false, false, Arrays.copyOf(files, 4))));
+            files[0] = keyedFile("a.parquet", 0, 0L);
+            files[4] = keyedFile("b.parquet", 0, 0L);
+            Assertions.assertEquals(!map, reader.canRead(split(false, false, files)));
+            Assertions.assertTrue(reader.canRead(split(true, files)));
+            for (DataFileMeta large : List.of(keyedFile("rows.parquet", 0, 0L, 1024, 1),
+                    keyedFile("wide.parquet", 0, 0L, 1, 1023 * 1024 + 1))) {
+                Assertions.assertEquals(!map, reader.canRead(split(false, false, files[0], large)));
+            }
+        }
+    }
+
     @Test
     public void mergeFanInAndInputBoundsDoNotApplyToDirectReads() throws Exception {
         Path location = new Path(fileLocation("bounded-merge"));
