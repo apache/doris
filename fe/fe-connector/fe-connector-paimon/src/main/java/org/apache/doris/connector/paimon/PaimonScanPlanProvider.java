@@ -1135,7 +1135,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         if (paimonSplits.stream().anyMatch(split -> indexedRowSplit(split)
                 && !splitSource.apply(split).primaryKeys().isEmpty()
                 && (audit || !(split instanceof IndexedSplit indexed) || rustReaderSelector == null
-                        || !rustReaderSelector.canRead(normalizePrimaryKeySplit(indexed.dataSplit()))))) {
+                        || !rustReaderSelector.canRead(indexed.dataSplit(),
+                                normalizePrimaryKeySplit(indexed.dataSplit()))))) {
             // Rust can consume exact positions. Java needs a KV scan instead. Preserve the
             // statement schema even when an ALTER is newer than the pinned data snapshot.
             stashScanProfile(session, table, paimonHandle, metricRegistry);
@@ -1163,9 +1164,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // Separate DataSplit vs non-DataSplit
         List<DataSplit> dataSplits = new ArrayList<>();
         List<Split> nonDataSplits = new ArrayList<>();
-        for (Split planned : paimonSplits) {
-            boolean keyed = !audit && !splitSource.apply(planned).primaryKeys().isEmpty();
-            Split split = keyed ? normalizePrimaryKeySplit(planned) : planned;
+        for (Split split : paimonSplits) {
             if (split instanceof DataSplit) {
                 dataSplits.add((DataSplit) split);
             } else {
@@ -1191,7 +1190,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         long weightDenominator = resolveSplitWeightDenominator(session);
 
         // Only a resolved index has concrete row ranges. Deferred index queries still need the Java evaluator.
-        for (Split split : nonDataSplits) {
+        for (Split planned : nonDataSplits) {
             if (ignoreJni) {
                 // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:401).
                 continue;
@@ -1199,10 +1198,12 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             if (requiresMetadataColumns) {
                 validateMetadataColumnReader(true, false);
             }
-            if (!audit && split instanceof IndexedSplit && rustReaderSelector != null) {
+            Table sourceTable = splitSource.apply(planned);
+            Split split = !audit && !sourceTable.primaryKeys().isEmpty() ? normalizePrimaryKeySplit(planned) : planned;
+            if (!audit && planned instanceof IndexedSplit original && rustReaderSelector != null) {
                 IndexedSplit indexed = (IndexedSplit) split;
                 DataSplit data = indexed.dataSplit();
-                if (rustReaderSelector.canRead(data)) {
+                if (rustReaderSelector.canRead(original.dataSplit(), data)) {
                     // Serializing just the underlying files would discard the index's row selection.
                     ranges.add(buildRustScanRange(data, defaultFileFormat,
                             getPartitionInfoMap(table, data.partition(), session.getTimeZone()),
@@ -1210,7 +1211,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     continue;
                 }
             }
-            ranges.add(buildJniScanRange(jniWrappedSplit(splitSource.apply(split), split), defaultFileFormat,
+            ranges.add(buildJniScanRange(jniWrappedSplit(sourceTable, split), defaultFileFormat,
                     Collections.emptyMap(), false, weightDenominator));
         }
 
@@ -1266,7 +1267,10 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas = new java.util.IdentityHashMap<>();
         Map<String, Boolean> fileExistence = new HashMap<>();
         // Process DataSplits
-        for (DataSplit dataSplit : dataSplits) {
+        for (DataSplit planned : dataSplits) {
+            // Count and dispatch use the corrected split. Keep the plan for the Rust eligibility check.
+            DataSplit dataSplit = !audit && !splitSource.apply(planned).primaryKeys().isEmpty()
+                    ? normalizePrimaryKeySplit(planned) : planned;
             if (isCountPushdownSplit(countPushdown, dataSplit)) {
                 countSum += dataSplit.mergedRowCount().getAsLong();
                 if (countRepresentative == null) {
@@ -1315,7 +1319,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 nativeEligible = optRawFiles.get().stream().allMatch(file -> file.path().endsWith(".parquet"));
             }
             boolean rustEligible = rustReaderSelector != null
-                    && (audit ? rustReaderSelector.canReadAudit(dataSplit) : rustReaderSelector.canRead(dataSplit));
+                    && (audit ? rustReaderSelector.canReadAudit(dataSplit)
+                            : rustReaderSelector.canRead(planned, dataSplit));
             boolean needsSdkCast = false;
             if (nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown)
                     && legacyOrcSchemaTable.get() instanceof FileStoreTable schemaSource) {

@@ -86,27 +86,30 @@ final class PaimonRustReaderCapabilities {
     }
 
     boolean canRead(DataSplit split) {
-        return canRead(split, false);
+        return canRead(split, split, false);
     }
 
-    boolean canRead(DataSplit split, boolean audit) {
+    boolean canRead(DataSplit planned, DataSplit split, boolean audit) {
         if (!tableCompatible) {
             return false;
         }
-        boolean primaryKey = !schema.primaryKeys().isEmpty();
-        // Mirror TableRead::read_pk. Streaming files and materialized DV splits bypass
-        // sort-merge entirely. Even a single non-raw file can retain batches during reduction.
-        boolean merge = primaryKey && !split.isStreaming() && (deletionVectors
-                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
-                : requiresReduction || !split.rawConvertible());
+        boolean merge = requiresMerge(split);
         // Neither direct reads nor physical row counts can discard tombstones.
-        if (primaryKey && !merge && !split.isStreaming() && split.dataFiles().stream()
+        if (!schema.primaryKeys().isEmpty() && !merge && !split.isStreaming() && split.dataFiles().stream()
                 .anyMatch(file -> file.deleteRowCount().orElse(-1L) != 0L)) {
             return false;
         }
-        // A new conversion or larger merge must pass the additional checks for the whole split.
-        // Existing reads never consult projection-dependent rules or change their scan options.
-        return withinOriginalLimits(split, merge) || expansion.get().canRead(split, merge, audit);
+        // Normalization can turn a previously ineligible raw snapshot into a small merge.
+        // Only a split that already required merging may reuse the original merge limits.
+        boolean newMerge = merge && planned != split && !requiresMerge(planned);
+        return (!newMerge && withinOriginalLimits(split, merge)) || expansion.get().canRead(split, merge, audit);
+    }
+
+    private boolean requiresMerge(DataSplit split) {
+        // Mirror TableRead::read_pk. Streaming and materialized DV splits bypass sort-merge.
+        return !schema.primaryKeys().isEmpty() && !split.isStreaming() && (deletionVectors
+                ? !PaimonRustReaderSelector.isFullyMaterializedPkDvSplit(split)
+                : requiresReduction || !split.rawConvertible());
     }
 
     private boolean withinOriginalLimits(DataSplit split, boolean merge) {

@@ -517,6 +517,28 @@ public class PaimonRustReaderSelectorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"deduplicate", "first-row", "aggregation", "partial-update"})
+    public void normalizedSplitsRetainOriginalMergeDecision(String engine) throws Exception {
+        Path location = new Path(fileLocation("normalize-" + engine));
+        LocalFileIO io = LocalFileIO.create();
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("ts", DataTypes.TIMESTAMP(3))
+                .primaryKey("id").option("bucket", "1").option("merge-engine", engine)
+                .option("deletion-vectors.enabled", "false").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        // Only reducers already merged these raw splits. A new ORC merge must check timestamp range.
+        boolean reducer = "aggregation".equals(engine) || "partial-update".equals(engine);
+        for (Long deletes : Arrays.asList(null, 1L)) {
+            DataSplit original = split(keyedFile("data.orc", 0, deletes));
+            IndexedSplit indexed = new IndexedSplit(original, List.of(new Range(0, 0)), new float[] {0.5f});
+            IndexedSplit normalized = (IndexedSplit) PaimonScanPlanProvider.normalizePrimaryKeySplit(indexed);
+            Assertions.assertEquals(reducer, reader.canRead(original, normalized.dataSplit()));
+            Assertions.assertTrue(reader.canRead(normalized.dataSplit()));
+        }
+    }
+
     @Test
     public void indexedMergePreservesRangesScoresAndDeletionFiles() {
         DataSplit raw = DataSplit.builder().withSnapshot(42).withPartition(BinaryRow.EMPTY_ROW)

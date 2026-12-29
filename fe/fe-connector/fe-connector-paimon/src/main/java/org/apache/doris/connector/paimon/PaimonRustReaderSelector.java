@@ -127,14 +127,18 @@ final class PaimonRustReaderSelector {
     }
 
     boolean canReadAudit(DataSplit split) {
-        return !split.isStreaming() && canRead(split, true);
+        return !split.isStreaming() && canRead(split, split, true);
     }
 
     boolean canRead(DataSplit split) {
-        return canRead(split, false);
+        return canRead(split, split);
     }
 
-    private boolean canRead(DataSplit split, boolean audit) {
+    boolean canRead(DataSplit planned, DataSplit split) {
+        return canRead(planned, split, false);
+    }
+
+    private boolean canRead(DataSplit planned, DataSplit split, boolean audit) {
         // Delta and changelog scans pin streaming files. Diff scans need both snapshots.
         if (!scanCompatible || (incrementalRead && !split.isStreaming()) || !canOpenFiles(split)) {
             return false;
@@ -153,7 +157,7 @@ final class PaimonRustReaderSelector {
                 && !isFullyMaterializedPkDvSplit(split)) {
             return false;
         }
-        return capabilities.canRead(split, audit);
+        return capabilities.canRead(planned, split, audit);
     }
 
     static boolean isRustVerifiedLocationScheme(String location) {

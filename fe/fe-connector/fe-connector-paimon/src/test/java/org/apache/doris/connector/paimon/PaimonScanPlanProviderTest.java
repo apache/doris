@@ -5236,17 +5236,23 @@ public class PaimonScanPlanProviderTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"parquet", "orc", "avro"})
-    public void legacyDeleteStatsCannotBypassMerge(String format, @TempDir Path warehouse) throws Exception {
+    @CsvSource({"parquet,v,true", "orc,v,true", "avro,v,true", "avro,café,false", "orc,ts,false"})
+    public void legacyDeleteStatsCannotBypassMerge(String format, String field, boolean compatible,
+            @TempDir Path warehouse) throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
                 new org.apache.paimon.fs.Path(warehouse.toUri()))) {
             catalog.createDatabase("db", false);
             Identifier id = Identifier.create("db", "events");
+            boolean timestamp = "ts".equals(field);
+            DataType type = timestamp ? DataTypes.TIMESTAMP(3) : DataTypes.INT();
             catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT().notNull())
-                    .primaryKey("id").option("bucket", "1").option("file.format", format)
+                    .column(field, type).primaryKey("id").option("bucket", "1").option("file.format", format)
                     .option("write-only", "true").option("deletion-vectors.enabled", "false").build(), false);
             Table table = catalog.getTable(id);
-            writeLegacyRows(table, GenericRow.ofKind(RowKind.DELETE, 1), GenericRow.of(2));
+            // ORC timestamps outside the Rust decoder's nanosecond range require Java.
+            Object value = timestamp ? org.apache.paimon.data.Timestamp.fromLocalDateTime(
+                    java.time.LocalDateTime.of(2500, 1, 1, 0, 0)) : 20;
+            writeLegacyRows(table, GenericRow.ofKind(RowKind.DELETE, 1, value), GenericRow.of(2, value));
             DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
             Assertions.assertTrue(original.rawConvertible());
             Assertions.assertEquals(2, original.rowCount());
@@ -5271,18 +5277,23 @@ public class PaimonScanPlanProviderTest {
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
                     PaimonCatalogProperties.of(Collections.emptyMap()), ops);
             PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of());
+            List<ConnectorColumnHandle> projection = timestamp
+                    ? List.of(new PaimonColumnHandle("id", 0), new PaimonColumnHandle(field, 1))
+                    : List.of(new PaimonColumnHandle("id", 0));
             for (boolean enabled : new boolean[] {false, true}) {
                 for (boolean forceJni : new boolean[] {false, true}) {
                     ConnectorSession session = sessionWithProps(Map.of("enable_paimon_rust_reader",
                             Boolean.toString(enabled), "force_jni_scanner", Boolean.toString(forceJni)));
                     for (boolean count : new boolean[] {false, true}) {
-                        ConnectorScanRequest request = ConnectorScanRequest.builder(handle,
-                                List.of(new PaimonColumnHandle("id", 0))).countPushdown(count)
+                        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, projection)
+                                .countPushdown(count)
                                 .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
                         List<ConnectorScanRange> ranges = provider.planScan(session, request);
                         Assertions.assertEquals(1, ranges.size());
                         Map<String, String> props = ranges.get(0).getProperties();
-                        boolean rust = enabled && !forceJni;
+                        // A raw split with unknown deletes was never eligible for direct Rust reads.
+                        // Even a hidden Avro field must pass header parsing before admitting its merge.
+                        boolean rust = compatible && enabled && !forceJni;
                         Assertions.assertEquals(rust ? "PAIMON_RUST" : "PAIMON_JNI", props.get("paimon.reader_type"));
                         byte[] bytes = Base64.getDecoder().decode(props.get("paimon.split"));
                         DataSplit planned = rust
@@ -5292,7 +5303,12 @@ public class PaimonScanPlanProviderTest {
                         Assertions.assertFalse(planned.mergedRowCount().isPresent());
                         List<Integer> ids = new ArrayList<>();
                         try (RecordReader<InternalRow> reader = table.newReadBuilder().newRead().createReader(planned)) {
-                            reader.forEachRemaining(row -> ids.add(row.getInt(0)));
+                            reader.forEachRemaining(row -> {
+                                ids.add(row.getInt(0));
+                                if (timestamp) {
+                                    Assertions.assertEquals(value, row.getTimestamp(1, 3));
+                                }
+                            });
                         }
                         Assertions.assertEquals(List.of(2), ids);
                     }
