@@ -4108,14 +4108,15 @@ TEST(LanceTableReaderTypeTest, IgnoresDecimal256UnderNullFixedSizeListFromLance)
     const auto list_type = arrow::fixed_size_list(arrow::field("item", decimal_type, false), 1);
     auto values = std::make_shared<arrow::Decimal256Builder>(decimal_type);
     arrow::FixedSizeListBuilder builder(arrow::default_memory_pool(), values, list_type);
-    const uint8_t valid[] = {1, 0};
-    ASSERT_TRUE(builder.AppendValues(2, valid).ok());
+    const uint8_t valid[] = {1, 0, 1};
+    ASSERT_TRUE(builder.AppendValues(3, valid).ok());
     ASSERT_TRUE(values->Append(arrow::Decimal256(12345)).ok());
     ASSERT_TRUE(values->Append(arrow::Decimal256(10'000'000)).ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(-67890)).ok());
     auto array = builder.Finish();
     ASSERT_TRUE(array.ok()) << array.status().ToString();
     const auto batch = arrow::RecordBatch::Make(arrow::schema({arrow::field("values", list_type)}),
-                                                2, {*array});
+                                                3, {*array});
     ::lance::WriteParams write_params;
     write_params.data_storage_version = "2.0";
     const auto write_status = write_lance_record_batch(dataset_uri, batch, write_params);
@@ -4138,13 +4139,16 @@ TEST(LanceTableReaderTypeTest, IgnoresDecimal256UnderNullFixedSizeListFromLance)
     const auto read_status = reader.get_block(&block, &eos);
     ASSERT_TRUE(read_status.ok()) << read_status.to_string();
     ASSERT_FALSE(eos);
-    ASSERT_EQ(2, block.rows());
+    ASSERT_EQ(3, block.rows());
     const auto& nullable = assert_cast<const ColumnNullable&>(*block.get_by_position(0).column);
     EXPECT_FALSE(nullable.is_null_at(0));
     EXPECT_TRUE(nullable.is_null_at(1));
+    EXPECT_FALSE(nullable.is_null_at(2));
     const auto& list = assert_cast<const ColumnArray&>(nullable.get_nested_column());
     ASSERT_EQ(1, list.get_offsets()[0]);
     EXPECT_EQ("12.345", decimal->to_string(list.get_data(), 0));
+    ASSERT_EQ(1, list.get_offsets()[2] - list.get_offsets()[1]);
+    EXPECT_EQ("-67.890", decimal->to_string(list.get_data(), list.get_offsets()[1]));
     EXPECT_TRUE(reader.close().ok());
 }
 
@@ -4157,25 +4161,30 @@ TEST(LanceTableReaderTypeTest, IgnoresDecimal256UnderNullStructContainingList) {
     ASSERT_TRUE(values->Append(arrow::Decimal256(12345)).ok());
     ASSERT_TRUE(builder.Append().ok());
     ASSERT_TRUE(values->Append(arrow::Decimal256::GetMinSentinel()).ok());
+    ASSERT_TRUE(builder.Append().ok());
+    ASSERT_TRUE(values->Append(arrow::Decimal256(-67890)).ok());
     auto list = builder.Finish();
     ASSERT_TRUE(list.ok()) << list.status().ToString();
     const auto list_field = arrow::field("list", list_type, false);
     const auto struct_type = arrow::struct_({list_field});
-    const auto validity = arrow::Buffer::FromString(std::string(1, '\x01'));
+    const auto validity = arrow::Buffer::FromString(std::string(1, '\x05'));
     const auto array = std::make_shared<arrow::StructArray>(
-            struct_type, 2, arrow::ArrayVector {*list}, validity, 1);
+            struct_type, 3, arrow::ArrayVector {*list}, validity, 1);
     std::shared_ptr<arrow::Array> normalized;
     const auto status = normalize_lance_arrow_array_for_test(arrow::field("value", struct_type),
                                                              array, &normalized);
     ASSERT_TRUE(status.ok()) << status.to_string();
     ASSERT_TRUE(normalized->ValidateFull().ok());
     const auto& strct = static_cast<const arrow::StructArray&>(*normalized);
+    EXPECT_FALSE(strct.IsNull(0));
     EXPECT_TRUE(strct.IsNull(1));
+    EXPECT_FALSE(strct.IsNull(2));
     const auto& normalized_list = static_cast<const arrow::FixedSizeListArray&>(*strct.field(0));
     EXPECT_FALSE(normalized_list.list_type()->value_field()->nullable());
     const auto& decimals = static_cast<const arrow::Decimal128Array&>(*normalized_list.values());
     EXPECT_EQ("12.345", decimals.FormatValue(0));
     EXPECT_FALSE(decimals.IsNull(1));
+    EXPECT_EQ("-67.890", decimals.FormatValue(2));
 }
 
 TEST(LanceTableReaderTypeTest, NormalizesOnlyVisibleDecimal256MapKeys) {
