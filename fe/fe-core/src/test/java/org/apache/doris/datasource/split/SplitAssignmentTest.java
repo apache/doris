@@ -25,6 +25,7 @@ import org.apache.doris.thrift.TScanRangeLocations;
 
 import com.google.common.collect.ArrayListMultimap;
 import com.google.common.collect.Multimap;
+import org.apache.thrift.TException;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
@@ -86,13 +87,13 @@ public class SplitAssignmentTest {
 
     @Test
     void wireValidationFailureIsCheckedAndDoesNotPublishReadiness() throws Exception {
-        Mockito.doThrow(new IllegalArgumentException("File scan [SCAN_RANGE_TOO_LARGE]"))
+        Mockito.doThrow(new TException("invalid range"))
                 .when(mockScanRangeLocations).write(Mockito.any());
         Mockito.when(mockSplitToScanRange.getScanRange(Mockito.any(), Mockito.any(), Mockito.any(), Mockito.any(),
                 Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
         UserException failure = Assertions.assertThrows(UserException.class, () -> splitAssignment.createScanRanges(
                 mockBackend, List.of(mockSplit)));
-        Assertions.assertTrue(failure.getMessage().contains("SCAN_RANGE_TOO_LARGE"));
+        Assertions.assertTrue(failure.getMessage().contains("File scan [INVALID_RANGE]"));
         Assertions.assertNull(splitAssignment.getSampleSplit(),
                 "An invalid range must not make initialization look successful");
         Assertions.assertTrue(splitAssignment.getAssignedSplits(mockBackend).isEmpty());
@@ -198,6 +199,19 @@ public class SplitAssignmentTest {
             workers.shutdownNow();
             Assertions.assertTrue(workers.awaitTermination(5, TimeUnit.SECONDS));
         }
+    }
+
+    @Test
+    void finishReleasesDemandCallbackBeforeQueueDrain() throws Exception {
+        Runnable demand = () -> Assertions.fail("Finished assignments cannot request more splits");
+        java.lang.reflect.Field field = SplitAssignment.class.getDeclaredField("moreSplitsRequestedCallback");
+        field.setAccessible(true);
+        splitAssignment.setMoreSplitsRequestedCallback(demand);
+        Assertions.assertSame(demand, field.get(splitAssignment));
+        splitAssignment.finishSchedule();
+        Assertions.assertNotSame(demand, field.get(splitAssignment));
+        splitAssignment.setMoreSplitsRequestedCallback(demand);
+        Assertions.assertNotSame(demand, field.get(splitAssignment));
     }
 
     @Test
@@ -499,8 +513,9 @@ public class SplitAssignmentTest {
                 Mockito.anyBoolean())).thenReturn(mockScanRangeLocations);
 
         splitAssignment.addToQueue(Collections.singletonList(mockSplit));
+        Assertions.assertSame(mockSplit, splitAssignment.takeSampleSplit());
         splitAssignment.addToQueue(Collections.singletonList(secondSplit));
-        Assertions.assertSame(mockSplit, splitAssignment.getSampleSplit());
+        Assertions.assertNull(splitAssignment.takeSampleSplit());
     }
 
     @Test

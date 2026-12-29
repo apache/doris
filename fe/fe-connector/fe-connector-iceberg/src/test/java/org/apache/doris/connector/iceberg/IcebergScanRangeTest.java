@@ -41,6 +41,17 @@ import java.util.Optional;
  * produces today so a later task that breaks the FILE_SCAN contract fails loudly.
  */
 public class IcebergScanRangeTest {
+    @Test
+    public void partitionStringsIndependentlyCrossTheProducerStagingLimit() {
+        String large = "a".repeat(4 << 20);
+        IcebergScanRange json = new IcebergScanRange.Builder().path("data.parquet")
+                .partitionDataJson(large).build();
+        IcebergScanRange identity = new IcebergScanRange.Builder().path("data.parquet")
+                .partitionValues(Map.of("p", large)).build();
+        Assertions.assertTrue(json.estimatedRetainedSizeInBytes() > (8L << 20));
+        Assertions.assertTrue(identity.estimatedRetainedSizeInBytes() > (8L << 20));
+    }
+
 
     @Test
     public void onlyOrdinaryDeleteFreeRangesSupportBeRefinement() {
