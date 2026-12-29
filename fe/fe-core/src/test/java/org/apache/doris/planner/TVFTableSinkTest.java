@@ -123,6 +123,22 @@ class TVFTableSinkTest {
     }
 
     @Test
+    void nativeS3WithSharedHadoopConfigUsesSameStoreForCleanup() throws Exception {
+        String path = "s3://bucket/data/out_";
+        TVFTableSink plan = new TVFTableSink(new PlanNodeId(1), "s3", Map.of(
+                "file_path", path, "delete_existing_files", "true", "hadoop.config.resources", "site.xml",
+                "s3.endpoint", "s3.us-west-2.amazonaws.com", "s3.region", "us-west-2",
+                "s3.access_key", "ak", "s3.secret_key", "sk"), List.of());
+        plan.bindDataSink();
+        TTVFTableSink writer = plan.toThrift().getTvfTableSink();
+        Assertions.assertEquals(path, writer.getFilePath());
+        Assertions.assertEquals("us-west-2", writer.getProperties().get("AWS_REGION"));
+        StorageAdapter cleanup = plan.getStorageAdapter();
+        Assertions.assertEquals("S3", cleanup.getSpiProperties().providerName());
+        Assertions.assertEquals(path, cleanup.validateAndNormalizeUri(plan.getFilePath()));
+    }
+
+    @Test
     void rejectsConflictingTvfInputs() {
         Assertions.assertThrows(AnalysisException.class, () -> bind("hdfs://ns/data/out_",
                 Map.of("fs.defaultFS", "hdfs://ns", "FS.DEFAULTFS", "hdfs://other")));

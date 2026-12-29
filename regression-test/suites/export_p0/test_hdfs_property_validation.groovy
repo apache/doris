@@ -108,6 +108,24 @@ suite("test_hdfs_property_validation", "p0") {
         exception "Unsupported Hadoop property: fs.defaultFS"
     }
 
+    // A native S3 sink must not need the shared Hadoop site file on the FE.
+    sql """
+        EXPLAIN INSERT INTO s3(
+            "file_path" = "s3://writer-bucket/test/output_", "format" = "csv",
+            "s3.endpoint" = "s3.us-east-1.amazonaws.com", "s3.region" = "us-east-1",
+            "s3.access_key" = "test-ak", "s3.secret_key" = "test-sk",
+            "hadoop.config.resources" = "shared-site.xml", "delete_existing_files" = "true") SELECT 1
+    """
+    // Ordinary HDFS writers still need the NameNode list when overriding a node address.
+    test {
+        sql """
+            EXPLAIN INSERT INTO hdfs(
+                "file_path" = "hdfs://cold/test/output_", "format" = "csv",
+                "dfs.nameservices" = "cold", "dfs.namenode.rpc-address.cold.nn2" = "nn2:8020") SELECT 1
+        """
+        exception "Missing property: dfs.ha.namenodes.cold"
+    }
+
     // The file prefix is not a URI to parse. Only its filesystem root is a routing hint.
     sql """
         EXPLAIN INSERT INTO hdfs(

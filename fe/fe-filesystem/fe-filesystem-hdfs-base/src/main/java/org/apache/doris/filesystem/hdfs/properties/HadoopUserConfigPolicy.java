@@ -45,6 +45,7 @@ final class HadoopUserConfigPolicy {
     private static final String FAILOVER = Failover.PROXY_PROVIDER_KEY_PREFIX + ".";
     private static final String NODES = HdfsClientConfigKeys.DFS_HA_NAMENODES_KEY_PREFIX + ".";
     private static final String ADDRESS = HdfsClientConfigKeys.DFS_NAMENODE_RPC_ADDRESS_KEY + ".";
+    private static final Pattern NODE_ID = Pattern.compile("[A-Za-z0-9_-]+");
     private static final Set<String> FAILOVER_PROVIDERS = Set.of(
             "org.apache.hadoop.hdfs.server.namenode.ha.ConfiguredFailoverProxyProvider",
             "org.apache.hadoop.hdfs.server.namenode.ha.RequestHedgingProxyProvider");
@@ -272,7 +273,7 @@ final class HadoopUserConfigPolicy {
 
     // The client also loads hdfs-site.xml from HADOOP_CONF_DIR. Use its declarations for
     // key ownership, but never expose the rest of the client defaults as statement properties.
-    static Set<String> activeHaKeys(Map<String, String> raw, Map<String, String> xml) {
+    static Set<String> activeHaKeys(Map<String, String> raw, Map<String, String> xml, boolean forStoragePolicy) {
         if (raw.keySet().stream().noneMatch(HadoopUserConfigPolicy::isHaKey)) {
             return Set.of();
         }
@@ -294,8 +295,15 @@ final class HadoopUserConfigPolicy {
                 }
                 nodes = site.get(nodesKey);
             }
+            String prefix = ADDRESS + service + ".";
+            if (nodes == null && forStoragePolicy) {
+                // Only the receiving BE may know the nodes. Admit a single ID under this
+                // nameservice and let select() validate the RPC address as usual.
+                raw.keySet().stream().filter(key -> key.startsWith(prefix)
+                        && NODE_ID.matcher(key.substring(prefix.length())).matches()).forEach(keys::add);
+            }
             for (String node : HdfsPropertiesUtils.splitAndTrim(nodes)) {
-                keys.add(ADDRESS + service + "." + node);
+                keys.add(prefix + node);
             }
         }
         return keys;

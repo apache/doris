@@ -245,10 +245,12 @@ public class FileSystemPluginManager {
     public FileSystemProperties bindPrimary(Map<String, String> properties, String exportPath) {
         boolean useGuess = !hasAnyExplicitFsSupport(properties);
         Map<String, String> probeView = withProbeContext(properties);
-        // A site file alone must not make native S3 output select the HDFS writer.
-        if (exportPath != null && (exportPath.regionMatches(true, 0, "s3://", 0, 5)
-                || exportPath.regionMatches(true, 0, "http://", 0, 7)
-                || exportPath.regionMatches(true, 0, "https://", 0, 8))) {
+        // S3 TVFs carry their path in the properties, including when BrokerDesc rebinds a read.
+        // Ignore a shared site file only for guessing. Bind the selected provider with the full input.
+        String path = exportPath != null ? exportPath : properties.getOrDefault("uri", properties.get("file_path"));
+        if (path != null && (path.regionMatches(true, 0, "s3://", 0, 5)
+                || path.regionMatches(true, 0, "http://", 0, 7)
+                || path.regionMatches(true, 0, "https://", 0, 8))) {
             probeView = Maps.filterKeys(probeView, key -> !"hadoop.config.resources".equals(key));
         }
         for (StorageRegistry.Provider meta : StorageRegistry.Provider.values()) {

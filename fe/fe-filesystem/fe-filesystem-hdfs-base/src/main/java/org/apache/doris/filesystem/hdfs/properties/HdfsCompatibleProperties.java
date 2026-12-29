@@ -368,11 +368,15 @@ public abstract class HdfsCompatibleProperties
     }
 
     protected Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath) {
+        return loadHadoopConfig(resourceConfig, exportPath, false);
+    }
+
+    protected Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath, boolean forStoragePolicy) {
         if (siteConfig == null) {
             siteConfig = Collections.unmodifiableMap(HdfsConfigFileLoader.load(resourceConfig));
         }
         // Project and validate against the same topology, even if the administrator replaces the XML.
-        Set<String> active = HadoopUserConfigPolicy.activeHaKeys(origProps, siteConfig);
+        Set<String> active = HadoopUserConfigPolicy.activeHaKeys(origProps, siteConfig, forStoragePolicy);
         if (!inheritedKeys.isEmpty()) {
             origProps.keySet().removeIf(key -> inheritedKeys.contains(key)
                     && HadoopUserConfigPolicy.isHaKey(key) && !active.contains(key));

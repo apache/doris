@@ -76,12 +76,13 @@ public class HdfsResourceTest {
             // The receiving BE has the HA topology in its own hdfs-site.xml.
             Map<String, String> resource = new HashMap<>(Map.of("fs.defaultFS", "hdfs://cold",
                     "dfs.nameservices", "cold", "root_path", "/cold", xml, "site.xml"));
-            THdfsParams params = HdfsResource.storagePolicyParams(resource);
+            THdfsParams params = HdfsResource.storagePolicyParams(new HashMap<>(resource));
             Assertions.assertEquals("hdfs://cold", params.getFsName());
             Map<String, String> sent = params.getHdfsConf().stream()
                     .collect(Collectors.toMap(THdfsConf::getKey, THdfsConf::getValue));
             Assertions.assertEquals("cold", sent.get("dfs.nameservices"));
             Assertions.assertEquals("/test/socket", sent.get(HdfsResource.HADOOP_SOCKET_PATH));
+            checkStoragePolicyAddresses(resource);
             resource.put("fs.unlisted", "unsupported");
             Assertions.assertThrows(IllegalArgumentException.class, () -> HdfsResource.storagePolicyParams(resource));
 
@@ -106,6 +107,26 @@ public class HdfsResourceTest {
         }
     }
 
+    private static void checkStoragePolicyAddresses(Map<String, String> resource) {
+        String rpc = "dfs.namenode.rpc-address.cold.nn2";
+        Map<String, String> partial = new HashMap<>(resource);
+        partial.put(rpc, "nn2:8020");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofHdfs(partial));
+        for (Map<String, String> invalid : List.of(
+                Map.of(rpc, "nn2:8020", "dfs.ha.namenodes.cold", "nn1,nn3"),
+                Map.of(rpc, "nn2:8020", "dfs.ha.namenodes.cold", ""),
+                Map.of(rpc, "nn2:70000"),
+                Map.of(rpc, "${host}:8020"),
+                Map.of("dfs.namenode.rpc-address.other.nn2", "nn2:8020"),
+                Map.of("dfs.namenode.rpc-address.cold.archive.nn2", "nn2:8020"),
+                Map.of("dfs.namenode.rpc-address.cold.", "nn2:8020"))) {
+            Map<String, String> snapshot = new HashMap<>(resource);
+            snapshot.putAll(invalid);
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> HdfsResource.storagePolicyParams(snapshot), invalid::toString);
+        }
+    }
+
     @Test
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
     public void testInvalidLegacyResourceDoesNotBlockPolicyBatch(@TempDir Path dir) throws Exception {
@@ -120,7 +141,8 @@ public class HdfsResourceTest {
             legacy.id = 1L;
             legacy.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/old",
                     "hadoop.config.resources", "site.xml", HdfsResource.HADOOP_SHORT_CIRCUIT, "true",
-                    HdfsResource.HADOOP_SOCKET_PATH, "/old/socket"));
+                    HdfsResource.HADOOP_SOCKET_PATH, "/old/socket", "dfs.nameservices", "ns",
+                    "dfs.namenode.rpc-address.ns.nn2", "nn2:8020"));
             manager.replayCreateResource(legacy);
             HdfsResource current = new HdfsResource("current");
             current.id = 2L;
@@ -137,6 +159,8 @@ public class HdfsResourceTest {
             Assertions.assertEquals(2, fallback.getStoragePolicySize());
             Map<String, String> params = fallback.getResource().get(0).getHdfsStorageParam().getHdfsConf().stream()
                     .collect(Collectors.toMap(THdfsConf::getKey, THdfsConf::getValue));
+            // Only the BE's hdfs-site.xml lists the nodes for this resource.
+            Assertions.assertEquals("nn2:8020", params.get("dfs.namenode.rpc-address.ns.nn2"));
             Assertions.assertFalse(params.containsKey(HdfsResource.HADOOP_SOCKET_PATH));
             Assertions.assertEquals("false", params.get(HdfsResource.HADOOP_SHORT_CIRCUIT));
             Assertions.assertEquals("/old/socket", legacy.getCopiedProperties().get(HdfsResource.HADOOP_SOCKET_PATH));

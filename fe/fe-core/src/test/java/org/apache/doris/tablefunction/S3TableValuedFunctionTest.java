@@ -53,6 +53,7 @@ import org.mockito.Mockito;
 
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -82,6 +83,16 @@ public class S3TableValuedFunctionTest {
         if (previousContext != null) {
             previousContext.setThreadLocalInfo();
         }
+    }
+
+    @Test
+    public void testNativeS3WithSharedHadoopConfig() throws Exception {
+        Map<String, String> props = new HashMap<>(PROPERTIES);
+        props.put("hadoop.config.resources", "site.xml");
+        S3TableValuedFunction tvf = new S3TableValuedFunction(props);
+        Assertions.assertEquals(PROPERTIES.get("uri"), tvf.getFilePath());
+        Assertions.assertEquals("S3", tvf.getBrokerDesc().getStorageAdapter().getSpiProperties().providerName());
+        Assertions.assertEquals("us-west-2", tvf.getBackendConnectProperties().get("AWS_REGION"));
     }
 
     @Test
