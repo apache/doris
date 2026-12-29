@@ -29,18 +29,17 @@ import java.util.Map;
  * <p>Records caught-up observations (with TSO-domain time and monotonic freshness timestamp) and single
  * pending anchors per lagging partition so continuous base-table writes do not mask backlog. On a fresh
  * caught-up-to-lagging transition, pending age anchors at {@code min(caughtUpTimeMs, endTsoTimeMs)} so
- * multiple writes landing between two sampling ticks never understate the oldest pending write, while
- * {@code provenOldestWriteTimeMs} tracks an actual observed write timestamp separately for sound TTL
- * expiration proof without false positives. Cold-start lag, partial offset advances, or lag after a
- * monitoring outage/stale caught-up observation report unknown ({@code -1.0}).
+ * multiple writes landing between two sampling ticks never understate the oldest pending write. Cold-start
+ * lag, partial offset advances, or lag after a monitoring outage/stale caught-up observation report unknown
+ * ({@code -1.0}).
  */
 public final class StreamPendingAgeTracker {
     public record PendingAnchor(long baselineOffset, boolean caughtUp, long caughtUpTimeMs,
-            long caughtUpObservedNanos, long oldestPendingTimeMs, long provenOldestWriteTimeMs) {
+            long caughtUpObservedNanos, long oldestPendingTimeMs) {
     }
 
     public record AgeMeasurement(double pendingAgeSeconds, long oldestPendingTimeMs,
-            long provenOldestWriteTimeMs, boolean caughtUp, long caughtUpTimeMs) {
+            boolean caughtUp, long caughtUpTimeMs) {
     }
 
     // Outer key: streamId, inner key: partitionId.
@@ -86,8 +85,7 @@ public final class StreamPendingAgeTracker {
         Map<Long, PendingAnchor> retained = new HashMap<>();
         for (Map.Entry<Long, PendingAnchor> entry : streamAnchors.entrySet()) {
             PendingAnchor anchor = entry.getValue();
-            if (!anchor.caughtUp()
-                    && (anchor.oldestPendingTimeMs() > 0 || anchor.provenOldestWriteTimeMs() > 0)) {
+            if (!anchor.caughtUp() && anchor.oldestPendingTimeMs() > 0) {
                 retained.put(entry.getKey(), anchor);
             }
         }
@@ -125,8 +123,8 @@ public final class StreamPendingAgeTracker {
                 if (caughtUpTsoTimeMs > 0) {
                     nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
                             .put(partitionId, new PendingAnchor(
-                                    baseline, true, caughtUpTsoTimeMs, sampleTimeNanos, 0L, 0L));
-                    return new AgeMeasurement(0.0, 0L, 0L, true, caughtUpTsoTimeMs);
+                                    baseline, true, caughtUpTsoTimeMs, sampleTimeNanos, 0L));
+                    return new AgeMeasurement(0.0, 0L, true, caughtUpTsoTimeMs);
                 }
                 Map<Long, PendingAnchor> prevStream = previousAnchorsByStream.get(streamId);
                 PendingAnchor prev = prevStream == null ? null : prevStream.get(partitionId);
@@ -139,24 +137,16 @@ public final class StreamPendingAgeTracker {
                 }
                 // TSO uninitialized or unpublished committed txns exist: report 0.0 while caught up,
                 // without recording or refreshing a caught-up observation that could latch unpublished writes.
-                return new AgeMeasurement(0.0, 0L, 0L, false, 0L);
+                return new AgeMeasurement(0.0, 0L, false, 0L);
             }
             Map<Long, PendingAnchor> prevStreamAnchors = previousAnchorsByStream.get(streamId);
             PendingAnchor previous = prevStreamAnchors == null ? null : prevStreamAnchors.get(partitionId);
             long observedWriteTimeMs = tsoTimeMs(endTso, fallbackVisibleTimeMs);
             long oldestPendingTimeMs = 0L;
-            long provenOldestWriteTimeMs = observedWriteTimeMs;
             if (historicalTso != null && historicalTso > 0) {
                 // Initial snapshot reads the base table at historicalTso, which is exact even on cold start.
-                long histTimeMs = tsoTimeMs(historicalTso, 0L);
-                oldestPendingTimeMs = histTimeMs;
-                provenOldestWriteTimeMs = histTimeMs;
+                oldestPendingTimeMs = tsoTimeMs(historicalTso, 0L);
             } else if (previous != null && previous.baselineOffset() == baseline) {
-                if (!previous.caughtUp() && previous.provenOldestWriteTimeMs() > 0) {
-                    provenOldestWriteTimeMs = observedWriteTimeMs > 0
-                            ? Math.min(previous.provenOldestWriteTimeMs(), observedWriteTimeMs)
-                            : previous.provenOldestWriteTimeMs();
-                }
                 if (!previous.caughtUp() && previous.oldestPendingTimeMs() > 0) {
                     oldestPendingTimeMs = previous.oldestPendingTimeMs();
                 } else if (previous.caughtUp() && previous.caughtUpTimeMs() > 0
@@ -170,13 +160,12 @@ public final class StreamPendingAgeTracker {
                 }
             }
             nextAnchorsByStream.computeIfAbsent(streamId, k -> new HashMap<>())
-                    .put(partitionId, new PendingAnchor(
-                            baseline, false, 0L, 0L, oldestPendingTimeMs, provenOldestWriteTimeMs));
+                    .put(partitionId, new PendingAnchor(baseline, false, 0L, 0L, oldestPendingTimeMs));
             if (oldestPendingTimeMs <= 0) {
-                return new AgeMeasurement(-1.0, 0L, provenOldestWriteTimeMs, false, 0L);
+                return new AgeMeasurement(-1.0, 0L, false, 0L);
             }
             double ageSeconds = Math.max(0.0, (referenceTimeMs - oldestPendingTimeMs) / 1000.0);
-            return new AgeMeasurement(ageSeconds, oldestPendingTimeMs, provenOldestWriteTimeMs, false, 0L);
+            return new AgeMeasurement(ageSeconds, oldestPendingTimeMs, false, 0L);
         }
 
         /**

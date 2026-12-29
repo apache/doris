@@ -17,7 +17,6 @@
 
 package org.apache.doris.changelog;
 
-import org.apache.doris.catalog.stream.StreamResumabilityChecker;
 import org.apache.doris.mtmv.ivm.IvmRefreshSummary;
 
 import java.util.Collections;
@@ -95,13 +94,12 @@ public final class ChangelogMonitorSnapshot {
     }
 
     public record PartitionHealth(long partitionId, String partitionName, long baselineOffset,
-            boolean caughtUp, long caughtUpTimeMs, double pendingAgeSeconds, long oldestPendingTimeMs,
-            long provenOldestWriteTimeMs, StreamResumabilityChecker.Result resumeResult) {
+            boolean caughtUp, long caughtUpTimeMs, double pendingAgeSeconds, long oldestPendingTimeMs) {
     }
 
     public record StreamHealth(String dbName, String streamName, long streamId, boolean sampledSuccessfully,
             long sampleTimeMs, long sampleTimeNanos, double pendingAgeSeconds,
-            StreamResumabilityChecker.Result resumeResult, Map<Long, PartitionHealth> partitions) {
+            Map<Long, PartitionHealth> partitions) {
         public StreamHealth {
             partitions = Map.copyOf(partitions);
         }

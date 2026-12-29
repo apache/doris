@@ -2367,9 +2367,7 @@ public class MetadataGenerator {
             return false;
         }
         for (String col : columnsName) {
-            if ("pending_age_seconds".equalsIgnoreCase(col)
-                    || "can_resume".equalsIgnoreCase(col)
-                    || "unresumable_reason".equalsIgnoreCase(col)) {
+            if ("pending_age_seconds".equalsIgnoreCase(col)) {
                 return true;
             }
         }

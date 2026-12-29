@@ -47,8 +47,6 @@ std::vector<SchemaScanner::ColumnDesc>
                 {"LAG", TYPE_VARCHAR, sizeof(StringRef), true},
                 {"LAST_CONSUMPTION_TIME", TYPE_BIGINT, sizeof(int64_t), true},
                 {"PENDING_AGE_SECONDS", TYPE_DOUBLE, sizeof(double), true},
-                {"CAN_RESUME", TYPE_BIGINT, sizeof(int64_t), true},
-                {"UNRESUMABLE_REASON", TYPE_VARCHAR, sizeof(StringRef), true},
 };
 
 SchemaTableStreamConsumptionScanner::SchemaTableStreamConsumptionScanner()
@@ -79,7 +77,7 @@ bool SchemaTableStreamConsumptionScanner::_needs_monitoring_columns() const {
 
 TFetchSchemaTableDataRequest SchemaTableStreamConsumptionScanner::_build_fetch_request() const {
     TSchemaTableRequestParams schema_table_request_params;
-    // Request the 10-column schema only when the query actually projects a monitoring column.
+    // Request the 8-column schema only when the query actually projects PENDING_AGE_SECONDS.
     // Leaving columns_name unset for legacy-only queries keeps BE-before-FE rolling upgrades
     // compatible with older Master FEs in a single RPC and lets new Master FEs skip monitoring work.
     if (_needs_monitoring_columns()) {

@@ -23,9 +23,6 @@ import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream.PartitionStreamState;
-import org.apache.doris.catalog.stream.StreamResumabilityChecker.Reason;
-import org.apache.doris.catalog.stream.StreamResumabilityChecker.Result;
-import org.apache.doris.catalog.stream.StreamResumabilityChecker.Status;
 import org.apache.doris.changelog.ChangelogMonitorSnapshot;
 import org.apache.doris.changelog.ChangelogMonitorSnapshot.PartitionHealth;
 import org.apache.doris.changelog.ChangelogMonitorSnapshot.StreamHealth;
@@ -153,13 +150,12 @@ class OlapStreamMonitorCollectorTest {
             order.verify(stream).readUnlock();
             order.verify(baseTable).readUnlock();
 
-            // Local disabled stream matches Cloud short-circuit parity (pendingAge=-1.0, STREAM_DISABLED).
+            // Local disabled stream matches Cloud short-circuit parity (pendingAge=-1.0).
             StreamHealth disabledHealth = round1.get(2);
             Assertions.assertTrue(disabledHealth.sampledSuccessfully());
             Assertions.assertEquals(-1.0, disabledHealth.pendingAgeSeconds(), 1e-6);
-            Assertions.assertEquals(Reason.STREAM_DISABLED, disabledHealth.resumeResult().reason());
 
-            // Round 2: writes arrive on p2 (expired offset) and p3 (no baseline); p1 remains caught-up old partition.
+            // Round 2: writes arrive on p2 and p3; p1 remains caught-up old partition.
             // Caught-up at t1=285_000ms -> sampled at nowMs=300_000ms -> anchored at 285_000ms (age=15s).
             Mockito.when(tsoService.getStatusSnapshot())
                     .thenReturn(new TSOService.TSOStatusSnapshot(true, refTso, nowMs, refTso));
@@ -171,16 +167,14 @@ class OlapStreamMonitorCollectorTest {
             StreamHealth health = round2.get(0);
             Assertions.assertTrue(health.sampledSuccessfully());
             Assertions.assertEquals(15.0, health.pendingAgeSeconds(), 1e-6);
-            Assertions.assertEquals(Status.CANNOT_RESUME, health.resumeResult().status());
-            Assertions.assertEquals(Reason.TTL_EXPIRED, health.resumeResult().reason());
-            Assertions.assertEquals(Status.RESUMABLE, health.partitions().get(10L).resumeResult().status());
-            Assertions.assertEquals(Reason.TTL_EXPIRED, health.partitions().get(20L).resumeResult().reason());
-            // p3 was observed empty with zero unpublished txns at t1=285s > cutoff=240s -> proven RESUMABLE.
-            Assertions.assertEquals(Status.RESUMABLE, health.partitions().get(30L).resumeResult().status());
+            Assertions.assertEquals(0.0, health.partitions().get(10L).pendingAgeSeconds(), 1e-6);
+            Assertions.assertEquals(15.0, health.partitions().get(20L).pendingAgeSeconds(), 1e-6);
+            Assertions.assertEquals(15.0, health.partitions().get(30L).pendingAgeSeconds(), 1e-6);
 
-            // Missing base table reports BASE_TABLE_MISSING without calling WARN-logging getBaseTableNullable().
+            // Missing base table reports unknown pendingAge (-1.0) without calling WARN-logging getBaseTableNullable().
             StreamHealth orphan = round2.get(1);
-            Assertions.assertEquals(Reason.BASE_TABLE_MISSING, orphan.resumeResult().reason());
+            Assertions.assertTrue(orphan.sampledSuccessfully());
+            Assertions.assertEquals(-1.0, orphan.pendingAgeSeconds(), 1e-6);
             Mockito.verify(missingBaseStream, Mockito.never()).getBaseTableNullable();
 
             // Lock contention timeout preserves previous successful sample & timestamps, while clearing caughtUp.
@@ -202,15 +196,13 @@ class OlapStreamMonitorCollectorTest {
             Assertions.assertEquals(-1.0, mixedUnknown.get(0).partitions().get(10L).pendingAgeSeconds(), 1e-6);
             Assertions.assertEquals(15.0, mixedUnknown.get(0).partitions().get(20L).pendingAgeSeconds(), 1e-6);
 
-            // Uninitialized TSO reports TSO_UNINITIALIZED on lagging partitions and does NOT latch wall-clock
-            // caughtUpTimeMs for caught-up partitions.
+            // Uninitialized TSO does NOT latch wall-clock caughtUpTimeMs for caught-up partitions.
             Mockito.when(p1.getTso()).thenReturn(oldOffset);
             Mockito.when(tsoService.getStatusSnapshot())
                     .thenReturn(new TSOService.TSOStatusSnapshot(false, 0L, 0L, 0L));
             StreamPendingAgeTracker uninitTracker = new StreamPendingAgeTracker();
             List<StreamHealth> noTso = OlapStreamMonitorCollector.collect(env, nowMs,
                     uninitTracker, Map.of(), req -> Map.of());
-            Assertions.assertEquals(Reason.TSO_UNINITIALIZED, noTso.get(0).resumeResult().reason());
             Assertions.assertFalse(noTso.get(0).partitions().get(10L).caughtUp());
             Assertions.assertEquals(0L, noTso.get(0).partitions().get(10L).caughtUpTimeMs());
 
@@ -348,15 +340,14 @@ class OlapStreamMonitorCollectorTest {
                     () -> TimeUnit.MILLISECONDS.toNanos(curMs.get()),
                     new StreamPendingAgeTracker(), Map.of(), req -> Map.of());
             Assertions.assertEquals(2, res.size());
-            // s_early was evaluated at 100s (resumable), stamped 100s -> already expired at 160s under 45s window.
-            Assertions.assertEquals(Status.RESUMABLE, res.get(0).resumeResult().status());
+            // s_early was evaluated at 100s -> already expired at 160s under 45s window.
             Assertions.assertEquals(tStart, res.get(0).sampleTimeMs());
             Assertions.assertFalse(res.get(0).isFreshAt(
                     TimeUnit.MILLISECONDS.toNanos(tDelayed), TimeUnit.SECONDS.toNanos(45)));
-            // s_delayed was evaluated at 160s with refreshed TSO (cutoff=100s > offset=50s) -> TTL_EXPIRED.
-            Assertions.assertEquals(Status.CANNOT_RESUME, res.get(1).resumeResult().status());
-            Assertions.assertEquals(Reason.TTL_EXPIRED, res.get(1).resumeResult().reason());
+            // s_delayed was evaluated at 160s with refreshed post-lock timestamp.
             Assertions.assertEquals(tDelayed, res.get(1).sampleTimeMs());
+            Assertions.assertTrue(res.get(1).isFreshAt(
+                    TimeUnit.MILLISECONDS.toNanos(tDelayed), TimeUnit.SECONDS.toNanos(45)));
         } finally {
             Config.cloud_unique_id = previousCloudId;
         }
@@ -481,7 +472,7 @@ class OlapStreamMonitorCollectorTest {
             Assertions.assertEquals(1, rpcCount.get());
             Map<Long, StreamHealth> prevMap = new HashMap<>();
             round1.forEach(h -> prevMap.put(h.streamId(), h));
-            Assertions.assertEquals(Reason.STREAM_DISABLED, prevMap.get(103L).resumeResult().reason());
+            Assertions.assertEquals(-1.0, prevMap.get(103L).pendingAgeSeconds(), 1e-6);
             // Pre-RPC timestamp/TSO (t1=100s) bounds freshness & caughtUpTimeMs while post-RPC TSO (102s) evaluates lag.
             Assertions.assertEquals(t1, prevMap.get(101L).sampleTimeMs());
             Assertions.assertEquals(7.0, prevMap.get(101L).pendingAgeSeconds(), 1e-6);
@@ -615,13 +606,8 @@ class OlapStreamMonitorCollectorTest {
                         }
                         return resp;
                     });
-            // Chunk 1 has pre-RPC freshness cloudT1 (expired by cloudT2) while post-RPC cutoff at cloudT2 (100s > 50s)
-            // already detects TTL_EXPIRED; chunk 2 runs at cloudT2 and gets sampleTimeMs=cloudT2 + TTL_EXPIRED.
+            // Chunk 1 has pre-RPC freshness cloudT1; chunk 2 runs at cloudT2 and gets sampleTimeMs=cloudT2.
             Assertions.assertEquals(cloudT1, delayedCloud.get(0).sampleTimeMs());
-            Assertions.assertEquals(Status.CANNOT_RESUME, delayedCloud.get(0).resumeResult().status());
-            Assertions.assertEquals(Reason.TTL_EXPIRED, delayedCloud.get(0).resumeResult().reason());
-            Assertions.assertEquals(Status.CANNOT_RESUME, delayedCloud.get(1).resumeResult().status());
-            Assertions.assertEquals(Reason.TTL_EXPIRED, delayedCloud.get(1).resumeResult().reason());
             Assertions.assertEquals(cloudT2, delayedCloud.get(1).sampleTimeMs());
 
             // Round 4: Wide single stream exceeding batch size (2 partitions, batch size=1) preserves per-slice
@@ -683,10 +669,9 @@ class OlapStreamMonitorCollectorTest {
             Assertions.assertEquals(1, wideRes.size());
             Assertions.assertTrue(wideRes.get(0).sampledSuccessfully());
             Assertions.assertEquals(2, wideRes.get(0).partitions().size());
-            // Stream freshness picks earliest slice (100s, not Slice 2's 110s); Slice 1 p1 stays RESUMABLE
-            // (cutoff 50s < offset 55s); Slice 2 p2 caughtUpTimeMs uses its own pre-RPC TSO (110s, not 100s or 120s).
+            // Stream freshness picks earliest slice (100s, not Slice 2's 110s); Slice 2 p2 caughtUpTimeMs
+            // uses its own pre-RPC TSO (110s, not 100s or 120s).
             Assertions.assertEquals(slice1Ms, wideRes.get(0).sampleTimeMs());
-            Assertions.assertEquals(Status.RESUMABLE, wideRes.get(0).partitions().get(10L).resumeResult().status());
             Assertions.assertEquals(sliceMidMs, wideRes.get(0).partitions().get(20L).caughtUpTimeMs());
 
             // Round 5: In-flight Cloud commit registered in TSOTransactionTracker at t=100s bounds preRefTso
@@ -732,7 +717,6 @@ class OlapStreamMonitorCollectorTest {
                     });
             PartitionHealth cloudP1 = cloudAfterInFlightCommit.get(0).partitions().get(10L);
             Assertions.assertEquals(62.001, cloudP1.pendingAgeSeconds(), 1e-6);
-            Assertions.assertEquals(Result.unknown(Reason.NO_BASELINE_OFFSET), cloudP1.resumeResult());
 
             // Failing on slice 1 skips slice 2 (only 1 RPC).
             Mockito.when(baseTable.getPartitions()).thenReturn(List.of(p1, p2));
@@ -788,56 +772,46 @@ class OlapStreamMonitorCollectorTest {
         long endTso = TSOTimestamp.composePhysicalTimestamp(299_000L);
 
         // Matching lagging anchor reuses older tracked anchor (260_000ms -> 40s age).
-        PartitionHealth cachedLag = new PartitionHealth(10L, "p1", offset, false, 0L, 30.0,
-                260_000L, 265_000L, Result.resumable());
+        PartitionHealth cachedLag = new PartitionHealth(10L, "p1", offset, false, 0L, 30.0, 260_000L);
         // Matching fresh caught-up snapshot at 285_000ms -> writes at 286s & 299s report 15s (not 1s from endTso).
-        PartitionHealth cachedCaughtUp = new PartitionHealth(11L, "p2", offset, true, 285_000L, 0.0,
-                0L, 0L, Result.resumable());
+        PartitionHealth cachedCaughtUp = new PartitionHealth(11L, "p2", offset, true, 285_000L, 0.0, 0L);
         StreamHealth freshStream = new StreamHealth("db", "s", 100L, true, 285_000L,
-                TimeUnit.MILLISECONDS.toNanos(285_000L), 30.0, Result.resumable(),
+                TimeUnit.MILLISECONDS.toNanos(285_000L), 30.0,
                 Map.of(10L, cachedLag, 11L, cachedCaughtUp));
         ChangelogMonitorSnapshot freshSnapshot = new ChangelogMonitorSnapshot(285_000L, List.of(),
                 List.of(freshStream));
 
-        OlapStreamMonitorCollector.LivePartitionDiagnostics matched = OlapStreamMonitorCollector.evaluateLivePartition(
-                100L, 10L, Result.resumable(), true, cutoffTso, true, offset, null, endTso, 0L,
-                nowMs, nowNanos, expireNanos, freshSnapshot);
-        Assertions.assertEquals(40.0, matched.pendingAgeSeconds(), 1e-6);
-        Assertions.assertEquals(Status.RESUMABLE, matched.resumeResult().status());
+        double matched = OlapStreamMonitorCollector.evaluateLivePartitionPendingAge(
+                100L, 10L, true, offset, null, endTso, 0L, nowMs, nowNanos, expireNanos, freshSnapshot);
+        Assertions.assertEquals(40.0, matched, 1e-6);
 
-        OlapStreamMonitorCollector.LivePartitionDiagnostics fromCaughtUp =
-                OlapStreamMonitorCollector.evaluateLivePartition(100L, 11L, Result.resumable(), true,
-                        cutoffTso, true, offset, null, endTso, 0L, nowMs, nowNanos, expireNanos, freshSnapshot);
-        Assertions.assertEquals(15.0, fromCaughtUp.pendingAgeSeconds(), 1e-6);
+        double fromCaughtUp = OlapStreamMonitorCollector.evaluateLivePartitionPendingAge(
+                100L, 11L, true, offset, null, endTso, 0L, nowMs, nowNanos, expireNanos, freshSnapshot);
+        Assertions.assertEquals(15.0, fromCaughtUp, 1e-6);
 
         // Expired snapshot: caught-up observation must NOT be used (reports -1.0), whereas an already-anchored
         // lagging partition with unchanged baseline still retains its valid oldestPendingTimeMs (40.0s).
         StreamHealth staleStream = new StreamHealth("db", "s", 100L, true, 200_000L,
-                TimeUnit.MILLISECONDS.toNanos(200_000L), 30.0, Result.resumable(),
+                TimeUnit.MILLISECONDS.toNanos(200_000L), 30.0,
                 Map.of(10L, cachedLag, 11L, cachedCaughtUp));
         ChangelogMonitorSnapshot staleSnapshot = new ChangelogMonitorSnapshot(200_000L, List.of(),
                 List.of(staleStream));
-        OlapStreamMonitorCollector.LivePartitionDiagnostics staleCaughtUp =
-                OlapStreamMonitorCollector.evaluateLivePartition(100L, 11L, Result.resumable(), true,
-                        cutoffTso, true, offset, null, endTso, 0L, nowMs, nowNanos, expireNanos, staleSnapshot);
-        Assertions.assertEquals(-1.0, staleCaughtUp.pendingAgeSeconds(), 1e-6);
-        OlapStreamMonitorCollector.LivePartitionDiagnostics staleLagStillValid =
-                OlapStreamMonitorCollector.evaluateLivePartition(100L, 10L, Result.resumable(), true,
-                        cutoffTso, true, offset, null, endTso, 0L, nowMs, nowNanos, expireNanos, staleSnapshot);
-        Assertions.assertEquals(40.0, staleLagStillValid.pendingAgeSeconds(), 1e-6);
+        double staleCaughtUp = OlapStreamMonitorCollector.evaluateLivePartitionPendingAge(
+                100L, 11L, true, offset, null, endTso, 0L, nowMs, nowNanos, expireNanos, staleSnapshot);
+        Assertions.assertEquals(-1.0, staleCaughtUp, 1e-6);
+        double staleLagStillValid = OlapStreamMonitorCollector.evaluateLivePartitionPendingAge(
+                100L, 10L, true, offset, null, endTso, 0L, nowMs, nowNanos, expireNanos, staleSnapshot);
+        Assertions.assertEquals(40.0, staleLagStillValid, 1e-6);
 
         // Mismatched baseline (partial offset advance) or null snapshot on cold lag reports unknown (-1.0).
         long newerOffset = TSOTimestamp.composePhysicalTimestamp(270_000L);
-        OlapStreamMonitorCollector.LivePartitionDiagnostics mismatched =
-                OlapStreamMonitorCollector.evaluateLivePartition(100L, 10L, Result.resumable(), true,
-                        cutoffTso, true, newerOffset, null, endTso, 0L, nowMs, nowNanos, expireNanos, freshSnapshot);
-        Assertions.assertEquals(-1.0, mismatched.pendingAgeSeconds(), 1e-6);
+        double mismatched = OlapStreamMonitorCollector.evaluateLivePartitionPendingAge(
+                100L, 10L, true, newerOffset, null, endTso, 0L, nowMs, nowNanos, expireNanos, freshSnapshot);
+        Assertions.assertEquals(-1.0, mismatched, 1e-6);
 
-        OlapStreamMonitorCollector.LivePartitionDiagnostics noSnapshot =
-                OlapStreamMonitorCollector.evaluateLivePartition(100L, 10L, Result.resumable(), true,
-                        cutoffTso, true, null, null, endTso, 0L, nowMs, nowNanos, expireNanos, null);
-        Assertions.assertEquals(-1.0, noSnapshot.pendingAgeSeconds(), 1e-6);
-        Assertions.assertEquals(Reason.NO_BASELINE_OFFSET, noSnapshot.resumeResult().reason());
+        double noSnapshot = OlapStreamMonitorCollector.evaluateLivePartitionPendingAge(
+                100L, 10L, true, null, null, endTso, 0L, nowMs, nowNanos, expireNanos, null);
+        Assertions.assertEquals(-1.0, noSnapshot, 1e-6);
     }
 
     @Test

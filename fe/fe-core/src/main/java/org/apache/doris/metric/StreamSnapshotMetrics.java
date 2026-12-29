@@ -26,8 +26,6 @@ import java.util.List;
 final class StreamSnapshotMetrics {
     private static final String PENDING_AGE_DESC =
             "Age in seconds of the oldest unconsumed change of this OLAP table stream, or -1 if unknown";
-    private static final String CAN_RESUME_DESC =
-            "Whether this OLAP table stream checkpoint can resume completely (1=yes, 0=no, -1=unknown)";
 
     private StreamSnapshotMetrics() {
     }
@@ -43,12 +41,6 @@ final class StreamSnapshotMetrics {
             double pendingAge = fresh ? health.pendingAgeSeconds() : -1.0;
             visit(visitor, labels(health), "stream_pending_age_seconds", MetricType.GAUGE, MetricUnit.SECONDS,
                     PENDING_AGE_DESC, pendingAge);
-        }
-        for (ChangelogMonitorSnapshot.StreamHealth health : healths) {
-            boolean fresh = health.isFreshAt(nowNanos, expireNanos);
-            int canResume = fresh ? health.resumeResult().status().code() : -1;
-            visit(visitor, labels(health), "stream_can_resume", MetricType.GAUGE, MetricUnit.NOUNIT,
-                    CAN_RESUME_DESC, canResume);
         }
     }
 

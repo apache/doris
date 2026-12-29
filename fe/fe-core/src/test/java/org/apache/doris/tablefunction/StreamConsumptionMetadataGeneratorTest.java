@@ -57,16 +57,12 @@ public class StreamConsumptionMetadataGeneratorTest {
         Assertions.assertNotNull(table);
         Column streamIdCol = table.getColumn("STREAM_ID");
         Column pendingAgeCol = table.getColumn("PENDING_AGE_SECONDS");
-        Column canResumeCol = table.getColumn("CAN_RESUME");
-        Column reasonCol = table.getColumn("UNRESUMABLE_REASON");
         Assertions.assertEquals(PrimitiveType.BIGINT, streamIdCol.getDataType());
         Assertions.assertEquals(PrimitiveType.DOUBLE, pendingAgeCol.getDataType());
-        Assertions.assertEquals(PrimitiveType.BIGINT, canResumeCol.getDataType());
-        Assertions.assertEquals(PrimitiveType.VARCHAR, reasonCol.getDataType());
+        Assertions.assertNull(table.getColumn("CAN_RESUME"));
+        Assertions.assertNull(table.getColumn("UNRESUMABLE_REASON"));
         int legacyMinSlotSize = streamIdCol.getType().getSlotSize();
         Assertions.assertTrue(pendingAgeCol.getType().getSlotSize() >= legacyMinSlotSize);
-        Assertions.assertTrue(canResumeCol.getType().getSlotSize() >= legacyMinSlotSize);
-        Assertions.assertTrue(reasonCol.getType().getSlotSize() >= legacyMinSlotSize);
 
         // Verify Nereids zero-column minimum-slot selection picks legacy STREAM_ID (never a monitoring column).
         List<Column> schema = table.getBaseSchema();
@@ -117,8 +113,6 @@ public class StreamConsumptionMetadataGeneratorTest {
             row.addToColumnValue(new TCell().setLongVal(999L));
             if (Boolean.TRUE.equals(inv.getArgument(2))) {
                 row.addToColumnValue(new TCell().setDoubleVal(12.5));
-                row.addToColumnValue(new TCell().setLongVal(0L));
-                row.addToColumnValue(new TCell().setStringVal("TTL_EXPIRED"));
             }
             batch.add(row);
             return null;
@@ -154,12 +148,12 @@ public class StreamConsumptionMetadataGeneratorTest {
             Assertions.assertEquals("s1", legacyRes.getDataBatch().get(0).getColumnValue().get(0).getStringVal());
             Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(Mockito.anyList());
 
-            // Requesting monitoring column subset enables monitoring computation and projects requested columns.
+            // Requesting PENDING_AGE_SECONDS enables monitoring computation and projects requested columns.
             TSchemaTableRequestParams monParams = new TSchemaTableRequestParams();
-            monParams.setColumnsName(List.of("STREAM_NAME", "CAN_RESUME", "UNRESUMABLE_REASON"));
+            monParams.setColumnsName(List.of("STREAM_NAME", "PENDING_AGE_SECONDS"));
             monParams.setFrontendConjuncts(GsonUtils.GSON.toJson(List.of(
-                    new BinaryPredicate(BinaryPredicate.Operator.EQ,
-                            new SlotRef(null, "CAN_RESUME"), new IntLiteral(0)))));
+                    new BinaryPredicate(BinaryPredicate.Operator.GT,
+                            new SlotRef(null, "PENDING_AGE_SECONDS"), new IntLiteral(0)))));
             TFetchSchemaTableDataResult monRes = MetadataGenerator.getSchemaTableData(
                     new TFetchSchemaTableDataRequest()
                             .setSchemaTableName(TSchemaTableName.TABLE_STREAM_CONSUMPTION)
@@ -167,10 +161,9 @@ public class StreamConsumptionMetadataGeneratorTest {
             Assertions.assertEquals(TStatusCode.OK, monRes.getStatus().getStatusCode());
             Assertions.assertEquals(1, monRes.getDataBatchSize());
             TRow projected = monRes.getDataBatch().get(0);
-            Assertions.assertEquals(3, projected.getColumnValue().size());
+            Assertions.assertEquals(2, projected.getColumnValue().size());
             Assertions.assertEquals("s1", projected.getColumnValue().get(0).getStringVal());
-            Assertions.assertEquals(0L, projected.getColumnValue().get(1).getLongVal());
-            Assertions.assertEquals("TTL_EXPIRED", projected.getColumnValue().get(2).getStringVal());
+            Assertions.assertEquals(12.5, projected.getColumnValue().get(1).getDoubleVal(), 1e-6);
             Mockito.verify(manager).fillStreamConsumptionValuesMetadataResult(
                     Mockito.anyList(), Mockito.any(), Mockito.eq(true));
         }

@@ -50,18 +50,11 @@ TRow make_legacy_row(const std::string& db, const std::string& stream, int64_t s
 
 TRow make_full_row(const std::string& db, const std::string& stream, int64_t stream_id,
                    const std::string& unit, const std::string& status, const std::string& lag,
-                   int64_t last_time, double pending_age, int64_t can_resume,
-                   const std::string& reason) {
+                   int64_t last_time, double pending_age) {
     TRow row = make_legacy_row(db, stream, stream_id, unit, status, lag, last_time);
     TCell c7;
     c7.__set_doubleVal(pending_age);
-    TCell c8;
-    c8.__set_longVal(can_resume);
-    TCell c9;
-    c9.__set_stringVal(reason);
     row.column_value.push_back(c7);
-    row.column_value.push_back(c8);
-    row.column_value.push_back(c9);
     return row;
 }
 
@@ -76,7 +69,7 @@ std::unique_ptr<Block> create_output_block(SchemaTableStreamConsumptionScanner* 
 TEST(SchemaTableStreamConsumptionScannerTest, column_descriptors_match_schema) {
     SchemaTableStreamConsumptionScanner scanner;
     const auto& cols = scanner.get_column_desc();
-    ASSERT_EQ(10, cols.size());
+    ASSERT_EQ(8, cols.size());
     EXPECT_STREQ("DB_NAME", cols[0].name);
     EXPECT_EQ(TYPE_VARCHAR, cols[0].type);
     EXPECT_STREQ("STREAM_NAME", cols[1].name);
@@ -94,12 +87,6 @@ TEST(SchemaTableStreamConsumptionScannerTest, column_descriptors_match_schema) {
     EXPECT_STREQ("PENDING_AGE_SECONDS", cols[7].name);
     EXPECT_EQ(TYPE_DOUBLE, cols[7].type);
     EXPECT_TRUE(cols[7].is_null);
-    EXPECT_STREQ("CAN_RESUME", cols[8].name);
-    EXPECT_EQ(TYPE_BIGINT, cols[8].type);
-    EXPECT_TRUE(cols[8].is_null);
-    EXPECT_STREQ("UNRESUMABLE_REASON", cols[9].name);
-    EXPECT_EQ(TYPE_VARCHAR, cols[9].type);
-    EXPECT_TRUE(cols[9].is_null);
 }
 
 TEST(SchemaTableStreamConsumptionScannerTest,
@@ -125,30 +112,28 @@ TEST(SchemaTableStreamConsumptionScannerTest,
     TFetchSchemaTableDataRequest legacy_req = scanner._build_fetch_request();
     EXPECT_FALSE(legacy_req.schema_table_params.__isset.columns_name);
 
-    // 3. Requesting any monitoring column sets all 10 column names.
-    param.common_param->required_columns = {"STREAM_NAME", "CAN_RESUME"};
+    // 3. Requesting PENDING_AGE_SECONDS sets all 8 column names.
+    param.common_param->required_columns = {"STREAM_NAME", "PENDING_AGE_SECONDS"};
     TFetchSchemaTableDataRequest mon_req = scanner._build_fetch_request();
     ASSERT_TRUE(mon_req.schema_table_params.__isset.columns_name);
-    EXPECT_EQ(10, mon_req.schema_table_params.columns_name.size());
+    EXPECT_EQ(8, mon_req.schema_table_params.columns_name.size());
     EXPECT_EQ("PENDING_AGE_SECONDS", mon_req.schema_table_params.columns_name[7]);
-    EXPECT_EQ("CAN_RESUME", mon_req.schema_table_params.columns_name[8]);
-    EXPECT_EQ("UNRESUMABLE_REASON", mon_req.schema_table_params.columns_name[9]);
 }
 
-TEST(SchemaTableStreamConsumptionScannerTest, decodes_full_10_column_and_legacy_7_column_rows) {
+TEST(SchemaTableStreamConsumptionScannerTest, decodes_full_8_column_and_legacy_7_column_rows) {
     MockRuntimeState state;
     SchemaScannerParam param;
-    param.common_param->required_columns = {"DB_NAME", "STREAM_NAME", "CAN_RESUME"};
+    param.common_param->required_columns = {"DB_NAME", "STREAM_NAME", "PENDING_AGE_SECONDS"};
     ObjectPool pool;
     SchemaTableStreamConsumptionScanner scanner;
     ASSERT_TRUE(scanner.init(&state, &param, &pool).ok());
 
-    // 10-column response including columns 0..9, unknown (-1.0 / -1), and empty reason.
+    // 8-column response including columns 0..7 and unknown (-1.0) pending age.
     TFetchSchemaTableDataResult full_result;
     full_result.status.__set_status_code(TStatusCode::OK);
     full_result.__set_data_batch({
-            make_full_row("db1", "s1", 101, "p1", "100", "30", 999, 12.5, 0, "TTL_EXPIRED"),
-            make_full_row("db1", "s2", 102, "p2", "N/A", "0", -1, -1.0, -1, ""),
+            make_full_row("db1", "s1", 101, "p1", "100", "30", 999, 12.5),
+            make_full_row("db1", "s2", 102, "p2", "N/A", "0", -1, -1.0),
     });
     ASSERT_TRUE(scanner._process_table_stream_consumption_result(full_result).ok());
     ASSERT_NE(nullptr, scanner._table_stream_consumption_block);
@@ -169,17 +154,8 @@ TEST(SchemaTableStreamConsumptionScannerTest, decodes_full_10_column_and_legacy_
                            .get<TYPE_BIGINT>());
     EXPECT_DOUBLE_EQ(12.5, (*scanner._table_stream_consumption_block->get_by_position(7).column)[0]
                                    .get<TYPE_DOUBLE>());
-    EXPECT_EQ(0, (*scanner._table_stream_consumption_block->get_by_position(8).column)[0]
-                         .get<TYPE_BIGINT>());
-    EXPECT_EQ("TTL_EXPIRED",
-              (*scanner._table_stream_consumption_block->get_by_position(9).column)[0]
-                      .get<TYPE_VARCHAR>());
     EXPECT_DOUBLE_EQ(-1.0, (*scanner._table_stream_consumption_block->get_by_position(7).column)[1]
                                    .get<TYPE_DOUBLE>());
-    EXPECT_EQ(-1, (*scanner._table_stream_consumption_block->get_by_position(8).column)[1]
-                          .get<TYPE_BIGINT>());
-    EXPECT_EQ("", (*scanner._table_stream_consumption_block->get_by_position(9).column)[1]
-                          .get<TYPE_VARCHAR>());
 
     // When monitoring columns ARE required, a 7-column FE response must be rejected (no silent NULL padding).
     TFetchSchemaTableDataResult legacy_result;
@@ -188,7 +164,7 @@ TEST(SchemaTableStreamConsumptionScannerTest, decodes_full_10_column_and_legacy_
     EXPECT_TRUE(scanner._process_table_stream_consumption_result(legacy_result)
                         .is<ErrorCode::INTERNAL_ERROR>());
 
-    // When only legacy columns are required, a 7-column FE response succeeds, NULL-pads columns 7..9,
+    // When only legacy columns are required, a 7-column FE response succeeds, NULL-pads column 7,
     // and transfers cleanly through get_next_block_internal() into an initialized output block.
     param.common_param->required_columns = {"DB_NAME", "STREAM_NAME"};
     ASSERT_TRUE(scanner.start(&state).ok());
@@ -203,8 +179,6 @@ TEST(SchemaTableStreamConsumptionScannerTest, decodes_full_10_column_and_legacy_
     EXPECT_EQ("s1", (*legacy_out->get_by_position(1).column)[0].get<TYPE_VARCHAR>());
     EXPECT_EQ(101, (*legacy_out->get_by_position(2).column)[0].get<TYPE_BIGINT>());
     EXPECT_TRUE(legacy_out->get_by_position(7).column->is_null_at(0));
-    EXPECT_TRUE(legacy_out->get_by_position(8).column->is_null_at(0));
-    EXPECT_TRUE(legacy_out->get_by_position(9).column->is_null_at(0));
 
     // Empty data_batch resets block rows to 0 and sets eos=true cleanly on get_next_block_internal().
     TFetchSchemaTableDataResult empty_result;
@@ -218,21 +192,21 @@ TEST(SchemaTableStreamConsumptionScannerTest, decodes_full_10_column_and_legacy_
     EXPECT_TRUE(eos);
     EXPECT_EQ(0, out_block->rows());
 
-    // Unexpected column count (e.g. 8) or inconsistent row lengths are rejected.
+    // Unexpected column count (e.g. 9) or inconsistent row lengths are rejected.
     TFetchSchemaTableDataResult bad_size_result;
     bad_size_result.status.__set_status_code(TStatusCode::OK);
-    TRow eight_col_row = make_legacy_row("db1", "s1", 101, "p1", "100", "0", 999);
+    TRow nine_col_row = make_full_row("db1", "s1", 101, "p1", "100", "0", 999, 1.0);
     TCell extra;
-    extra.__set_doubleVal(1.0);
-    eight_col_row.column_value.push_back(extra);
-    bad_size_result.__set_data_batch({eight_col_row});
+    extra.__set_longVal(1);
+    nine_col_row.column_value.push_back(extra);
+    bad_size_result.__set_data_batch({nine_col_row});
     EXPECT_TRUE(scanner._process_table_stream_consumption_result(bad_size_result)
                         .is<ErrorCode::INTERNAL_ERROR>());
 
     TFetchSchemaTableDataResult inconsistent_rows;
     inconsistent_rows.status.__set_status_code(TStatusCode::OK);
     inconsistent_rows.__set_data_batch({
-            make_full_row("db1", "s1", 101, "p1", "100", "0", 999, 0.0, 1, ""),
+            make_full_row("db1", "s1", 101, "p1", "100", "0", 999, 0.0),
             make_legacy_row("db1", "s2", 102, "p2", "100", "0", 999),
     });
     EXPECT_TRUE(scanner._process_table_stream_consumption_result(inconsistent_rows)

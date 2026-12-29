@@ -17,8 +17,6 @@
 
 package org.apache.doris.metric;
 
-import org.apache.doris.catalog.stream.StreamResumabilityChecker.Reason;
-import org.apache.doris.catalog.stream.StreamResumabilityChecker.Result;
 import org.apache.doris.changelog.ChangelogMonitorSnapshot;
 import org.apache.doris.changelog.ChangelogMonitorSnapshot.StreamHealth;
 
@@ -40,62 +38,38 @@ class StreamSnapshotMetricsTest {
         long expireNanos = TimeUnit.MILLISECONDS.toNanos(45_000L);
         ChangelogMonitorSnapshot snapshot = new ChangelogMonitorSnapshot(nowMs, List.of(), List.of(
                 new StreamHealth("sales", "s\"fresh", 10L, true, 90_000L,
-                        TimeUnit.MILLISECONDS.toNanos(90_000L), 12.5, Result.resumable(), Map.of()),
-                new StreamHealth("sales", "s_expired_ttl", 11L, true, 95_000L,
-                        TimeUnit.MILLISECONDS.toNanos(95_000L), 30.0,
-                        Result.cannotResume(Reason.TTL_EXPIRED), Map.of()),
+                        TimeUnit.MILLISECONDS.toNanos(90_000L), 12.5, Map.of()),
                 new StreamHealth("sales", "s_exact_boundary", 14L, true, 55_000L,
-                        nowNanos - expireNanos, 3.0,
-                        Result.cannotResume(Reason.BASE_TABLE_MISSING), Map.of()),
+                        nowNanos - expireNanos, 3.0, Map.of()),
                 new StreamHealth("sales", "s_unknown_fresh", 15L, true, 95_000L,
-                        TimeUnit.MILLISECONDS.toNanos(95_000L), 2.0,
-                        Result.unknown(Reason.TSO_UNINITIALIZED), Map.of()),
+                        TimeUnit.MILLISECONDS.toNanos(95_000L), -1.0, Map.of()),
                 new StreamHealth("sales", "s_stale_sample", 12L, true, 40_000L,
-                        nowNanos - expireNanos - 1L, 5.0, Result.resumable(), Map.of()),
-                new StreamHealth("sales", "s_failed", 13L, false, 0L, 0L, -1.0,
-                        Result.unknown(Reason.STATE_UNAVAILABLE), Map.of())));
+                        nowNanos - expireNanos - 1L, 5.0, Map.of()),
+                new StreamHealth("sales", "s_failed", 13L, false, 0L, 0L, -1.0, Map.of())));
 
         MetricVisitor prometheus = new PrometheusMetricVisitor();
         StreamSnapshotMetrics.visit(prometheus, snapshot, nowNanos, expireNanos);
         String out = prometheus.finish();
         Assertions.assertTrue(out.contains("# TYPE doris_fe_stream_pending_age_seconds gauge"));
-        Assertions.assertTrue(out.contains("# TYPE doris_fe_stream_can_resume gauge"));
-        // Verify Prometheus family grouping: all pending_age samples appear before the can_resume family header.
-        int lastPendingIdx = out.lastIndexOf("doris_fe_stream_pending_age_seconds{");
-        int canResumeHeaderIdx = out.indexOf("# TYPE doris_fe_stream_can_resume gauge");
-        Assertions.assertTrue(lastPendingIdx > 0 && lastPendingIdx < canResumeHeaderIdx,
-                "Expected all pending_age samples before can_resume family header:\n" + out);
+        Assertions.assertFalse(out.contains("doris_fe_stream_can_resume"));
 
         Assertions.assertTrue(out.contains("doris_fe_stream_pending_age_seconds"
                 + "{db_name=\"sales\", stream_name=\"s\\\"fresh\", stream_id=\"10\"} 12.5"));
-        Assertions.assertTrue(out.contains("doris_fe_stream_can_resume"
-                + "{db_name=\"sales\", stream_name=\"s\\\"fresh\", stream_id=\"10\"} 1"));
-        Assertions.assertTrue(out.contains("doris_fe_stream_can_resume"
-                + "{db_name=\"sales\", stream_name=\"s_expired_ttl\", stream_id=\"11\"} 0"));
         // Exact boundary (age == expireNanos) is still fresh.
         Assertions.assertTrue(out.contains("doris_fe_stream_pending_age_seconds"
                 + "{db_name=\"sales\", stream_name=\"s_exact_boundary\", stream_id=\"14\"} 3.0"));
-        Assertions.assertTrue(out.contains("doris_fe_stream_can_resume"
-                + "{db_name=\"sales\", stream_name=\"s_exact_boundary\", stream_id=\"14\"} 0"));
-        // Fresh UNKNOWN reports pending age and -1 for can_resume.
         Assertions.assertTrue(out.contains("doris_fe_stream_pending_age_seconds"
-                + "{db_name=\"sales\", stream_name=\"s_unknown_fresh\", stream_id=\"15\"} 2.0"));
-        Assertions.assertTrue(out.contains("doris_fe_stream_can_resume"
-                + "{db_name=\"sales\", stream_name=\"s_unknown_fresh\", stream_id=\"15\"} -1"));
-        // Stale sample (expireNanos + 1) reports -1 for both metrics.
+                + "{db_name=\"sales\", stream_name=\"s_unknown_fresh\", stream_id=\"15\"} -1.0"));
+        // Stale sample (expireNanos + 1) and failed sample report -1.0.
         Assertions.assertTrue(out.contains("doris_fe_stream_pending_age_seconds"
                 + "{db_name=\"sales\", stream_name=\"s_stale_sample\", stream_id=\"12\"} -1.0"));
-        Assertions.assertTrue(out.contains("doris_fe_stream_can_resume"
-                + "{db_name=\"sales\", stream_name=\"s_stale_sample\", stream_id=\"12\"} -1"));
         Assertions.assertTrue(out.contains("doris_fe_stream_pending_age_seconds"
                 + "{db_name=\"sales\", stream_name=\"s_failed\", stream_id=\"13\"} -1.0"));
-        Assertions.assertTrue(out.contains("doris_fe_stream_can_resume"
-                + "{db_name=\"sales\", stream_name=\"s_failed\", stream_id=\"13\"} -1"));
 
         MetricVisitor json = new JsonMetricVisitor();
         StreamSnapshotMetrics.visit(json, snapshot, nowNanos, expireNanos);
         var samples = JsonParser.parseString(json.finish()).getAsJsonArray();
-        Assertions.assertEquals(12, samples.size());
+        Assertions.assertEquals(5, samples.size());
         boolean foundFreshAge = false;
         for (JsonElement elem : samples) {
             JsonObject obj = elem.getAsJsonObject();

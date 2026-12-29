@@ -124,7 +124,7 @@ public class OlapTableStreamConsumptionTest {
                 .when(stream).getPartitionState(2L);
 
         OlapTableStream.LocalStreamConsumptionSnapshot snapshot =
-                stream.snapshotLocalStreamConsumption(true);
+                stream.snapshotLocalStreamConsumption();
         Assertions.assertNotNull(snapshot);
         Assertions.assertFalse(tableLocked.get());
         InOrder order = Mockito.inOrder(table, stream);
@@ -146,27 +146,20 @@ public class OlapTableStreamConsumptionTest {
                 return true;
             }
         };
-        // Passing post-lock refTso at appendRows() computes TTL cutoff after lock release (not pre-lock).
-        snapshot.appendRows(rows, "db1", "s1", unitSelector, true, refTso, nowMs, 0L, 45_000_000_000L, null);
+        snapshot.appendRows(rows, "db1", "s1", unitSelector, true, nowMs, 0L, 45_000_000_000L, null);
         Assertions.assertEquals(1, rows.size());
         TRow row = rows.get(0);
-        Assertions.assertEquals(10, row.getColumnValue().size());
+        Assertions.assertEquals(8, row.getColumnValue().size());
         Assertions.assertEquals("p1", row.getColumnValue().get(3).getStringVal());
-        // Cold lag without prior monitor snapshot reports unknown pending age (-1.0) and TTL_EXPIRED.
+        // Cold lag without prior monitor snapshot reports unknown pending age (-1.0).
         Assertions.assertEquals(-1.0, row.getColumnValue().get(7).getDoubleVal(), 1e-6);
-        Assertions.assertTrue(row.getColumnValue().get(8).isSetLongVal());
-        Assertions.assertEquals(0L, row.getColumnValue().get(8).getLongVal());
-        Assertions.assertEquals("TTL_EXPIRED", row.getColumnValue().get(9).getStringVal());
 
-        // Evaluating the same unlocked snapshot against an earlier refTso (120s, cutoff=60s < oldOffset=100s)
-        // proves cutoffTso is derived dynamically from the post-lock referenceTso passed to appendRows().
-        List<TRow> earlyRows = new ArrayList<>();
-        long earlyRefTso = TSOTimestamp.composePhysicalTimestamp(120_000L);
-        snapshot.appendRows(earlyRows, "db1", "s1", unitSelector, true, earlyRefTso, 120_000L,
-                0L, 45_000_000_000L, null);
-        Assertions.assertEquals(1, earlyRows.size());
-        Assertions.assertEquals(1L, earlyRows.get(0).getColumnValue().get(8).getLongVal());
-        Assertions.assertEquals("", earlyRows.get(0).getColumnValue().get(9).getStringVal());
+        // Caught-up partition p2 reports 0.0 pending age.
+        List<TRow> allRows = new ArrayList<>();
+        snapshot.appendRows(allRows, "db1", "s1", null, true, nowMs, 0L, 45_000_000_000L, null);
+        Assertions.assertEquals(2, allRows.size());
+        Assertions.assertEquals("p2", allRows.get(1).getColumnValue().get(3).getStringVal());
+        Assertions.assertEquals(0.0, allRows.get(1).getColumnValue().get(7).getDoubleVal(), 1e-6);
     }
 
     @Test
@@ -221,11 +214,10 @@ public class OlapTableStreamConsumptionTest {
         AtomicLong curTso = new AtomicLong(tso1);
         AtomicReference<ChangelogMonitorSnapshot> curMonitorSnap = new AtomicReference<>(null);
         // Updated monitor snapshot installed while waiting on stream 2's readLock anchors p2 at 75_000ms (85s age).
-        PartitionHealth p2Cached = new PartitionHealth(20L, "p2", offset50s, false, 0L, 15.0,
-                75_000L, 80_000L, StreamResumabilityChecker.Result.resumable());
+        PartitionHealth p2Cached = new PartitionHealth(20L, "p2", offset50s, false, 0L, 15.0, 75_000L);
         ChangelogMonitorSnapshot refreshedSnap = new ChangelogMonitorSnapshot(t2, List.of(),
                 List.of(new StreamHealth("db1", "s_delayed", 102L, true, t2, System.nanoTime(),
-                        15.0, StreamResumabilityChecker.Result.resumable(), Map.of(20L, p2Cached))));
+                        15.0, Map.of(20L, p2Cached))));
 
         OlapTableStream s2 = Mockito.spy(new OlapTableStream(102L, "s_delayed", base2));
         Mockito.doReturn(base2).when(s2).getBaseTableNullable();
@@ -262,20 +254,18 @@ public class OlapTableStreamConsumptionTest {
             manager.fillStreamConsumptionValuesMetadataResult(rows, null, true);
             Assertions.assertEquals(2, rows.size());
 
-            // Stream 1 evaluated at t1 (cutoff=40s < offset=50s) with null monitor snapshot -> RESUMABLE, age=-1.0.
+            // Stream 1 evaluated at t1 with null monitor snapshot -> unknown pending age (-1.0).
             TRow row1 = rows.get(0);
             Assertions.assertEquals("s_early", row1.getColumnValue().get(1).getStringVal());
+            Assertions.assertEquals(8, row1.getColumnValue().size());
             Assertions.assertEquals(-1.0, row1.getColumnValue().get(7).getDoubleVal(), 1e-6);
-            Assertions.assertEquals(1L, row1.getColumnValue().get(8).getLongVal());
-            Assertions.assertEquals("", row1.getColumnValue().get(9).getStringVal());
 
-            // Stream 2 evaluated after acquiring its readLock: post-lock TSO=160s detects TTL_EXPIRED and
-            // refreshed monitor snapshot supplies the 75_000ms anchor -> pendingAge = (160s - 75s) = 85.0s.
+            // Stream 2 evaluated after acquiring its readLock: post-lock TSO=160s and refreshed monitor snapshot
+            // supplying the 75_000ms anchor -> pendingAge = (160s - 75s) = 85.0s.
             TRow row2 = rows.get(1);
             Assertions.assertEquals("s_delayed", row2.getColumnValue().get(1).getStringVal());
+            Assertions.assertEquals(8, row2.getColumnValue().size());
             Assertions.assertEquals(85.0, row2.getColumnValue().get(7).getDoubleVal(), 1e-6);
-            Assertions.assertEquals(0L, row2.getColumnValue().get(8).getLongVal());
-            Assertions.assertEquals("TTL_EXPIRED", row2.getColumnValue().get(9).getStringVal());
         } finally {
             Config.cloud_unique_id = previousCloudId;
         }

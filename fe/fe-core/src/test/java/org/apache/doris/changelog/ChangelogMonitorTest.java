@@ -24,7 +24,6 @@ import org.apache.doris.catalog.MTMV;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
 import org.apache.doris.catalog.stream.OlapTableStream;
-import org.apache.doris.catalog.stream.StreamResumabilityChecker;
 import org.apache.doris.catalog.stream.TableStreamManager;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ConfigBase;
@@ -382,8 +381,7 @@ class ChangelogMonitorTest {
         ChangelogMonitor monitor = new ChangelogMonitor(env, (e, wall, nano, tracker, prior, onSampled, cancelled) -> {
             streamStarted.countDown();
             ChangelogMonitorSnapshot.StreamHealth earlyHealth = new ChangelogMonitorSnapshot.StreamHealth(
-                    "sales", "s_early", 299L, true, 1_000L, 1_000_000_000L, 0.0,
-                    org.apache.doris.catalog.stream.StreamResumabilityChecker.Result.resumable(), Map.of());
+                    "sales", "s_early", 299L, true, 1_000L, 1_000_000_000L, 0.0, Map.of());
             clockNanos.addAndGet(TimeUnit.SECONDS.toNanos(1));
             if (onSampled != null) {
                 onSampled.accept(earlyHealth);
@@ -394,8 +392,7 @@ class ChangelogMonitorTest {
                 Thread.currentThread().interrupt();
             }
             ChangelogMonitorSnapshot.StreamHealth health = new ChangelogMonitorSnapshot.StreamHealth(
-                    "sales", "s1", 300L, true, 5_000L, 5_000_000_000L, 0.0,
-                    org.apache.doris.catalog.stream.StreamResumabilityChecker.Result.resumable(), Map.of());
+                    "sales", "s1", 300L, true, 5_000L, 5_000_000_000L, 0.0, Map.of());
             streamFinished.countDown();
             return List.of(earlyHealth, health);
         });
@@ -478,8 +475,7 @@ class ChangelogMonitorTest {
                 }
             }
             ChangelogMonitorSnapshot.StreamHealth health = new ChangelogMonitorSnapshot.StreamHealth(
-                    "db", "s_fresh", 401L, true, wall.getAsLong(), nano.getAsLong(), 0.0,
-                    StreamResumabilityChecker.Result.resumable(), Map.of());
+                    "db", "s_fresh", 401L, true, wall.getAsLong(), nano.getAsLong(), 0.0, Map.of());
             round2Finished.countDown();
             return List.of(health);
         });

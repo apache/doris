@@ -42,7 +42,6 @@ class StreamPendingAgeTrackerTest {
         r0.commit();
         Assertions.assertEquals(-1.0, coldLag.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(0L, coldLag.oldestPendingTimeMs());
-        Assertions.assertEquals(4_990_000L, coldLag.provenOldestWriteTimeMs());
         Assertions.assertFalse(coldLag.caughtUp());
 
         // Round 1: consumer catches up at 5_000_000ms.
@@ -55,8 +54,7 @@ class StreamPendingAgeTrackerTest {
         Assertions.assertEquals(5_000_000L, caughtUp.caughtUpTimeMs());
 
         // Round 2: writes land at 5_001_000ms and 5_014_000ms (endTso=5_014_000ms); sampled at 5_015_000ms.
-        // Anchoring to caughtUpTimeMs (5_000_000ms) reports 15.0s instead of understating to 1.0s, while
-        // provenOldestWriteTimeMs stays at the real observed write 5_014_000ms (preventing false TTL expiry).
+        // Anchoring to caughtUpTimeMs (5_000_000ms) reports 15.0s instead of understating to 1.0s.
         long latestBurstWriteTso = TSOTimestamp.composePhysicalTimestamp(5_014_000L);
         StreamPendingAgeTracker.Round r2 = tracker.beginRound(EXPIRE_NANOS);
         AgeMeasurement firstWrite = r2.recordPartition(1L, 10L, true, preRestartWrite, null, latestBurstWriteTso, 0L,
@@ -64,10 +62,8 @@ class StreamPendingAgeTrackerTest {
         r2.commit();
         Assertions.assertEquals(15.0, firstWrite.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(5_000_000L, firstWrite.oldestPendingTimeMs());
-        Assertions.assertEquals(5_014_000L, firstWrite.provenOldestWriteTimeMs());
 
-        // Round 3: continuous writes advance endTso to 5_029_000ms while offset stays unchanged -> age = 30s,
-        // and provenOldestWriteTimeMs remains pinned to 5_014_000ms.
+        // Round 3: continuous writes advance endTso to 5_029_000ms while offset stays unchanged -> age = 30s.
         long secondWriteTso = TSOTimestamp.composePhysicalTimestamp(5_029_000L);
         StreamPendingAgeTracker.Round r3 = tracker.beginRound(EXPIRE_NANOS);
         AgeMeasurement continuous = r3.recordPartition(1L, 10L, true, preRestartWrite, null, secondWriteTso, 0L,
@@ -75,7 +71,6 @@ class StreamPendingAgeTrackerTest {
         r3.commit();
         Assertions.assertEquals(30.0, continuous.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(5_000_000L, continuous.oldestPendingTimeMs());
-        Assertions.assertEquals(5_014_000L, continuous.provenOldestWriteTimeMs());
 
         // Round 3b: partial offset advance (offset moves to latestBurstWriteTso while still lagging behind endTso)
         // cannot establish the earliest remaining unconsumed write -> reports unknown (-1.0).
@@ -86,7 +81,6 @@ class StreamPendingAgeTrackerTest {
         r3b.commit();
         Assertions.assertEquals(-1.0, partial.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(0L, partial.oldestPendingTimeMs());
-        Assertions.assertEquals(5_034_000L, partial.provenOldestWriteTimeMs());
 
         // Round 4: consumer catches up to partialEndTso at 5_045_000ms -> age resets to 0.
         StreamPendingAgeTracker.Round r4 = tracker.beginRound(EXPIRE_NANOS);
@@ -103,7 +97,6 @@ class StreamPendingAgeTrackerTest {
         r5.commit();
         Assertions.assertEquals(15.0, nextWrite.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(5_045_000L, nextWrite.oldestPendingTimeMs());
-        Assertions.assertEquals(5_050_000L, nextWrite.provenOldestWriteTimeMs());
     }
 
     @Test
@@ -134,7 +127,6 @@ class StreamPendingAgeTrackerTest {
         r1.commit();
         Assertions.assertEquals(15.0, p10Lag.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(100_000L, p10Lag.oldestPendingTimeMs());
-        Assertions.assertEquals(114_000L, p10Lag.provenOldestWriteTimeMs());
 
         // Round 2 fails to sample stream 1 -> retainPreviousForStream keeps p10's lagging anchor (100_000ms)
         // AND drops p11's caughtUp=true observation so writes during an outage cannot pin a stale anchor.
@@ -153,7 +145,6 @@ class StreamPendingAgeTrackerTest {
         r3.commit();
         Assertions.assertEquals(40.0, p10Recovered.pendingAgeSeconds(), 1e-6);
         Assertions.assertEquals(100_000L, p10Recovered.oldestPendingTimeMs());
-        Assertions.assertEquals(114_000L, p10Recovered.provenOldestWriteTimeMs());
         Assertions.assertEquals(-1.0, p11Recovered.pendingAgeSeconds(), 1e-6);
 
         // invalidateCaughtUpObservations() drops caught-up observations while keeping lagging anchors.
