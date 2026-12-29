@@ -27,9 +27,9 @@ namespace doris {
 class HttpRequest;
 class ExecEnv;
 
-class AdjustLogLevelAction : public HttpHandlerWithAuth {
+class AdjustLogLevelAction : public OpsHttpHandler {
 public:
-    AdjustLogLevelAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    AdjustLogLevelAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~AdjustLogLevelAction() override = default;
 

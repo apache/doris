@@ -29,7 +29,7 @@ class ExecEnv;
 class StorageEngine;
 
 // Get BE tablets info from http API.
-class TabletsInfoAction final : public HttpHandlerWithAuth {
+class TabletsInfoAction final : public OpsHttpHandler {
 public:
     TabletsInfoAction(ExecEnv* exec_env, TPrivilegeHier::type hier, TPrivilegeType::type type);
 

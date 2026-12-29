@@ -56,7 +56,7 @@ std::string format_timestamp_ms(int64_t timestamp_ms) {
 
 CompactionProfileAction::CompactionProfileAction(ExecEnv* exec_env, TPrivilegeHier::type hier,
                                                  TPrivilegeType::type ptype)
-        : HttpHandlerWithAuth(exec_env, hier, ptype) {}
+        : OpsHttpHandler(exec_env, hier, ptype) {}
 
 void CompactionProfileAction::handle(HttpRequest* req) {
     req->add_output_header(HttpHeaders::CONTENT_TYPE, HttpHeaders::JSON_TYPE.data());

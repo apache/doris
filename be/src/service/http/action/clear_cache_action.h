@@ -24,9 +24,9 @@ namespace doris {
 class HttpRequest;
 class ExecEnv;
 
-class ClearCacheAction : public HttpHandlerWithAuth {
+class ClearCacheAction : public OpsHttpHandler {
 public:
-    ClearCacheAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    ClearCacheAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~ClearCacheAction() override = default;
 

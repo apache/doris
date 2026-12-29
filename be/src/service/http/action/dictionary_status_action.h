@@ -24,9 +24,9 @@ namespace doris {
 class ExecEnv;
 class HttpRequest;
 
-class DictionaryStatusAction : public HttpHandlerWithAuth {
+class DictionaryStatusAction : public OpsHttpHandler {
 public:
-    DictionaryStatusAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    DictionaryStatusAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
 
     ~DictionaryStatusAction() override = default;
 

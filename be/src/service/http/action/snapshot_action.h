@@ -29,7 +29,7 @@ class StorageEngine;
 
 // make snapshot
 // be_host:be_http_port/api/snapshot?tablet_id=123&schema_hash=456
-class SnapshotAction final : public HttpHandlerWithAuth {
+class SnapshotAction final : public OpsHttpHandler {
 public:
     explicit SnapshotAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                             TPrivilegeType::type type);

@@ -24,9 +24,9 @@ namespace doris {
 class HttpRequest;
 class ExecEnv;
 
-class BeProcThreadAction : public HttpHandlerWithAuth {
+class BeProcThreadAction : public OpsHttpHandler {
 public:
-    BeProcThreadAction(ExecEnv* exec_env) : HttpHandlerWithAuth(exec_env) {}
+    BeProcThreadAction(ExecEnv* exec_env) : OpsHttpHandler(exec_env) {}
     ~BeProcThreadAction() override = default;
     void handle(HttpRequest* req) override;
 };

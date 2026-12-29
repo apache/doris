@@ -38,11 +38,11 @@ class ExecEnv;
 class StorageEngine;
 
 // Migrate a tablet from a disk to another.
-class TabletMigrationAction : public HttpHandlerWithAuth {
+class TabletMigrationAction : public OpsHttpHandler {
 public:
     TabletMigrationAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                           TPrivilegeType::type type)
-            : HttpHandlerWithAuth(exec_env, hier, type), _engine(engine) {
+            : OpsHttpHandler(exec_env, hier, type), _engine(engine) {
         _init_migration_action();
     }
 

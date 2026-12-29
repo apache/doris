@@ -31,6 +31,7 @@
 
 #include "common/config.h"
 #include "cpp/sync_point.h"
+#include "service/http/action/compaction_profile_action.h"
 #include "service/http/ev_http_server.h"
 #include "service/http/http_client.h"
 #include "service/http/http_headers.h"
@@ -132,7 +133,9 @@ TEST(RotateHttpTokenActionTest, RotateHttpTokenLifecycleAuthAndFailures) {
     Defer disable_sp {[&]() { sp->disable_processing(); }};
 
     RotateHttpTokenAction rotate_token_action;
+    CompactionProfileAction profile(nullptr, TPrivilegeHier::GLOBAL, TPrivilegeType::ADMIN);
     EvHttpServer server {0};
+    ASSERT_TRUE(server.register_handler(HttpMethod::GET, "/api/compaction/profile", &profile));
     ASSERT_TRUE(server.register_handler(HttpMethod::POST, "/api/rotate_http_token",
                                         &rotate_token_action));
     server.start();
@@ -211,7 +214,15 @@ TEST(RotateHttpTokenActionTest, RotateHttpTokenLifecycleAuthAndFailures) {
 
     fake_now_ms.store(expected_deadline - 1);
     EXPECT_TRUE(HttpTokenManager::instance().verify("token-A"));
+    auto get_profile = [&](const std::string& token) {
+        return send_http_request(port, HttpMethod::GET,
+                                 "/api/compaction/profile?top_n=1&token=" + token);
+    };
+    EXPECT_EQ(get_profile("token-A").status_code, 200);
+    EXPECT_EQ(get_profile("token-B").status_code, 200);
     fake_now_ms.store(expected_deadline);
+    EXPECT_EQ(get_profile("token-A").status_code, 403);
+    EXPECT_EQ(get_profile("token-B").status_code, 200);
     EXPECT_FALSE(HttpTokenManager::instance().verify("token-A"));
 
     // Rotate B -> C (60s), slide C -> D (30s) during active grace (evicts B), then D -> E (0s).

@@ -26,7 +26,7 @@ namespace doris {
 
 ReportAction::ReportAction(ExecEnv* exec_env, TPrivilegeHier::type hier, TPrivilegeType::type type,
                            const std::string& report_name)
-        : HttpHandlerWithAuth(exec_env, hier, type), _report_name(report_name) {}
+        : OpsHttpHandler(exec_env, hier, type), _report_name(report_name) {}
 
 void ReportAction::handle(HttpRequest* req) {
     if (ExecEnv::GetInstance()->storage_engine().notify_listener(_report_name)) {

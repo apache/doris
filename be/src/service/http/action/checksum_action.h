@@ -26,7 +26,7 @@ namespace doris {
 class HttpRequest;
 class StorageEngine;
 
-class ChecksumAction final : public HttpHandlerWithAuth {
+class ChecksumAction final : public OpsHttpHandler {
 public:
     explicit ChecksumAction(ExecEnv* exec_env, StorageEngine& engine, TPrivilegeHier::type hier,
                             TPrivilegeType::type type);

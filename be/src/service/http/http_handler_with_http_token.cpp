@@ -28,7 +28,7 @@
 
 namespace doris {
 
-int HttpHandlerWithHttpToken::on_header(HttpRequest* req) {
+int HttpHandlerWithHttpToken::check_http_token(HttpRequest* req) {
     if (!HttpTokenManager::instance().verify(req->param("token"))) {
         LOG(WARNING) << "rejected http request: invalid http_token, path=" << req->raw_path();
         req->add_output_header(HttpHeaders::CONTENT_TYPE, HEADER_JSON.c_str());

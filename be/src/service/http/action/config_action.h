@@ -30,14 +30,21 @@ enum ConfigActionType {
 };
 
 // Update BE config.
-class ConfigAction : public HttpHandlerWithAuth {
+class ConfigAction : public OpsHttpHandler {
 public:
     ConfigAction(ConfigActionType config_type, ExecEnv* exec_env)
-            : HttpHandlerWithAuth(exec_env), _config_type(config_type) {}
+            : OpsHttpHandler(exec_env), _config_type(config_type) {}
 
     virtual ~ConfigAction() {}
 
+    int on_header(HttpRequest* req) override {
+        // External callers such as CCR read BE config without a node-local token.
+        return _config_type == ConfigActionType::SHOW_CONFIG ? HttpHandlerWithAuth::on_header(req)
+                                                             : OpsHttpHandler::on_header(req);
+    }
+
     void handle(HttpRequest* req) override;
+    bool accepts_fe_token() const override { return true; }
 
 private:
     ConfigActionType _config_type;

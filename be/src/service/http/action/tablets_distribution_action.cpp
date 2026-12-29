@@ -44,7 +44,7 @@ namespace doris {
 TabletsDistributionAction::TabletsDistributionAction(ExecEnv* exec_env, StorageEngine& engine,
                                                      TPrivilegeHier::type hier,
                                                      TPrivilegeType::type type)
-        : HttpHandlerWithAuth(exec_env, hier, type), _engine(engine) {
+        : OpsHttpHandler(exec_env, hier, type), _engine(engine) {
     _host = BackendOptions::get_localhost();
 }
 
