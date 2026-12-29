@@ -855,6 +855,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
 
         Set<Slot> nonNullInputs = agg.child().getOutput().stream()
                 .filter(Slot::notNullable).collect(Collectors.toSet());
+        Set<Integer> groupCountDeltaOrdinals = new HashSet<>();
         MTMV mtmv = ivmRewriteContext.getMtmv();
         Map<IvmAggColumnKey, Slot> aggColumnPool = new LinkedHashMap<>();
         List<Alias> aggAliases = new ArrayList<>();
@@ -868,11 +869,15 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 Expression arg = func instanceof Count && ((Count) func).isCountStar() ? null : func.child(0);
                 IvmAggFunctionKind kind = aggFunctionRegistry.kindOf(func);
                 aggColumnPool.putIfAbsent(IvmAggColumnKey.of(kind, arg), alias.toSlot());
-                if (func instanceof Count && arg instanceof Slot && nonNullInputs.contains(arg)
-                        && (mtmv == null || mtmv.getColumn(IvmUtil.ivmAggHiddenColumnName(
-                                aggAliases.size(), kind.name())) == null)) {
-                    alias = alias.withChildren(ImmutableList.of(new Count()));
-                    origOutputs.set(index, alias);
+                if (arg instanceof Slot && nonNullInputs.contains(arg)) {
+                    if (func instanceof Count && (mtmv == null || mtmv.getColumn(IvmUtil.ivmAggHiddenColumnName(
+                            aggAliases.size(), kind.name())) == null)) {
+                        alias = alias.withChildren(ImmutableList.of(new Count()));
+                        origOutputs.set(index, alias);
+                    } else if ((kind == IvmAggFunctionKind.SUM || kind == IvmAggFunctionKind.AVG)
+                            && !agg.getSourceRepeat().isPresent()) {
+                        groupCountDeltaOrdinals.add(aggAliases.size());
+                    }
                 }
                 aggAliases.add(alias);
             } else {
@@ -972,7 +977,7 @@ public class IvmNormalizeUniqKeysMTMV extends DefaultPlanRewriter<IvmNormalizeUn
                 .collect(ImmutableList.toImmutableList());
 
         IvmAggMeta aggMeta = new IvmAggMeta(scalarAgg, resolvedGroupKeys,
-                groupCountSlot, resolvedTargets, internalAggOutputNames);
+                groupCountSlot, resolvedTargets, internalAggOutputNames, groupCountDeltaOrdinals);
         rewriteResult.setAggMeta(aggMeta);
 
         LogicalProject<?> result = new LogicalProject<>(projectOutputs.build(), newAgg);

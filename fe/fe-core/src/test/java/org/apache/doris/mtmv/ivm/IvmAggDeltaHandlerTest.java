@@ -400,9 +400,47 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         AggRewriteResult result = rewriteAgg(buildGroupedAgg(buildScan()));
 
         LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
-        // GROUP BY COUNT(*), SUM(id), AVG(id): visible SUM(id) is reused as AVG's hidden SUM and
-        // AVG's hidden COUNT reuses SUM's hidden COUNT, so shared state produces a single delta output.
-        Assertions.assertEquals(5, deltaAgg.getOutputExpressions().size());
+        Assertions.assertEquals(4, deltaAgg.getOutputExpressions().size());
+        Assertions.assertFalse(deltaAgg.getOutput().stream().anyMatch(slot ->
+                slot.getName().equals(IvmUtil.ivmAggHiddenColumnName(1, "COUNT"))));
+    }
+
+    @Test
+    void testScalarSumReusesCoalescedGroupCountDelta() {
+        AggRewriteResult result = rewriteAgg(buildScalarAgg(buildScan()));
+        LogicalProject<?> delta = getDeltaTopProject(result);
+        LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) delta.child();
+        Assertions.assertEquals(2, deltaAgg.getOutputExpressions().size());
+        assertDeltaTopProjectCoalesce(delta, Column.IVM_DELTA_GROUP_COUNT_COL, true);
+        Slot groupDelta = findProjectExpression(delta, Column.IVM_DELTA_GROUP_COUNT_COL).toSlot();
+        String countName = IvmUtil.ivmAggHiddenColumnName(1, "COUNT");
+        Assertions.assertTrue(result.mtmv.getInsertedColumnNames().contains(countName));
+        Expression count = findProjectExpression(getApplyProject(result), countName);
+        Assertions.assertTrue(count.getInputSlots().contains(groupDelta));
+        Assertions.assertTrue(containsAssertTrue(count));
+    }
+
+    @Test
+    void testStandaloneAvgReusesGroupCountDelta() {
+        LogicalOlapScan scan = buildScan();
+        Alias avg = new Alias(new Avg(scan.getOutput().get(0)), "avg_id");
+        AggRewriteResult result = rewriteAgg(new LogicalAggregate<>(ImmutableList.of(),
+                ImmutableList.of(avg), true, java.util.Optional.empty(), scan));
+        LogicalProject<?> delta = getDeltaTopProject(result);
+        Assertions.assertEquals(2, delta.child().getOutput().size());
+        Slot groupDelta = findProjectExpression(delta, Column.IVM_DELTA_GROUP_COUNT_COL).toSlot();
+        Expression count = findProjectExpression(getApplyProject(result), IvmUtil.ivmAggHiddenColumnName(0, "COUNT"));
+        Assertions.assertTrue(count.getInputSlots().contains(groupDelta));
+    }
+
+    @Test
+    void testNullableSumKeepsSeparateCountDelta() {
+        LogicalOlapScan scan = buildScan();
+        scan.getTable().getColumn("id").setIsAllowNull(true);
+        AggRewriteResult result = rewriteAgg(buildScalarAgg(scan));
+        LogicalProject<?> delta = getDeltaTopProject(result);
+        Assertions.assertEquals(3, delta.child().getOutput().size());
+        assertDeltaTopProjectCoalesce(delta, IvmUtil.ivmAggHiddenColumnName(1, "COUNT"), true);
     }
 
     @Test
@@ -487,19 +525,13 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         AggRewriteResult result = rewriteAgg(buildScalarMixedAgg(buildScan()));
         LogicalAggregate<?> deltaAgg = (LogicalAggregate<?>) getDeltaTopProject(result).child();
 
-        // COUNT(name), SUM(id), AVG(id), MIN(name), MAX(name): AVG reuses visible sum_id as its hidden
-        // SUM, AVG's hidden COUNT dedups with SUM's hidden COUNT, and MIN/MAX reuse visible cnt_name as
-        // their hidden COUNT, so shared state removes two duplicate COUNT delta outputs.
-        // MIN/MAX run with a capacity of at most one here, so each contributes four aggregates
-        // (value and count per side) instead of two top-K arrays: 10 + 2 * 2.
         List<String> outputNames = deltaAgg.getOutput().stream().map(Slot::getName).collect(Collectors.toList());
-        Assertions.assertEquals(14, outputNames.size());
+        Assertions.assertEquals(13, outputNames.size());
         Assertions.assertTrue(outputNames.contains(Column.IVM_DELTA_GROUP_COUNT_COL));
         // ordinal 0: COUNT(name) -> hidden COUNT (kept)
         Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(0, "COUNT")));
-        // ordinal 1: SUM(id) -> hidden SUM + COUNT (kept)
         Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(1, "SUM")));
-        Assertions.assertTrue(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(1, "COUNT")));
+        Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(1, "COUNT")));
         // ordinal 2: AVG(id) -> hidden SUM/COUNT absorbed by visible sum_id and SUM's hidden COUNT
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(2, "SUM")));
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(2, "COUNT")));
@@ -535,9 +567,8 @@ class IvmAggDeltaHandlerTest extends IvmDeltaTestBase {
         assertDeltaTopProjectCoalesce(deltaTopProject, Column.IVM_DELTA_GROUP_COUNT_COL, true);
         // ordinal 0: COUNT(name) -> hidden COUNT (kept)
         assertDeltaTopProjectCoalesce(deltaTopProject, IvmUtil.ivmAggHiddenColumnName(0, "COUNT"), true);
-        // ordinal 1: SUM(id) -> hidden SUM + COUNT (kept)
         assertDeltaTopProjectCoalesce(deltaTopProject, IvmUtil.ivmAggHiddenColumnName(1, "SUM"), true);
-        assertDeltaTopProjectCoalesce(deltaTopProject, IvmUtil.ivmAggHiddenColumnName(1, "COUNT"), true);
+        Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(1, "COUNT")));
         // ordinal 2: AVG(id) -> hidden SUM/COUNT absorbed by visible sum_id and SUM's hidden COUNT
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(2, "SUM")));
         Assertions.assertFalse(outputNames.contains(IvmUtil.ivmAggHiddenColumnName(2, "COUNT")));
