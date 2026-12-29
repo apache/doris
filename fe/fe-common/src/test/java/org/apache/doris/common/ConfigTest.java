@@ -40,6 +40,24 @@ public class ConfigTest {
         config.init(tempFile.toAbsolutePath().toString());
     }
 
+    @Test
+    public void testProxyProtocolFirstByteTimeoutBounds() throws ConfigException {
+        String name = "proxy_protocol_first_byte_timeout_ms";
+        int old = Config.proxy_protocol_first_byte_timeout_ms;
+        try {
+            for (String value : new String[] {"1", "10000"}) {
+                ConfigBase.setMutableConfig(name, value);
+                Assertions.assertEquals(Integer.parseInt(value), Config.proxy_protocol_first_byte_timeout_ms);
+            }
+            for (String value : new String[] {"-1", "0", "10001"}) {
+                Assertions.assertThrows(ConfigException.class, () -> ConfigBase.setMutableConfig(name, value));
+                Assertions.assertEquals(10000, Config.proxy_protocol_first_byte_timeout_ms);
+            }
+        } finally {
+            Config.proxy_protocol_first_byte_timeout_ms = old;
+        }
+    }
+
     // A sensitive config (fe_meta_auth_token) must never be dumped in plaintext by any config
     // API: both Config.dump() and ConfigBase.getConfigInfo() return the mask instead of the value.
     @Test
