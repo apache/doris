@@ -29,23 +29,63 @@ final class IvmRefreshSnapshotMetrics {
     }
 
     static void visit(MetricVisitor visitor, ChangelogMonitorSnapshot snapshot) {
-        for (ChangelogMonitorSnapshot.IvmRefresh refresh : snapshot.ivmRefreshes()) {
+        List<ChangelogMonitorSnapshot.IvmRefresh> refreshes = snapshot.ivmRefreshes();
+        for (ChangelogMonitorSnapshot.IvmRefresh refresh : refreshes) {
+            visit(visitor, baseLabels(refresh), "ivm_consecutive_failures", MetricType.GAUGE, MetricUnit.NOUNIT,
+                    "Consecutive failed refresh tasks of this IVM materialized view",
+                    refresh.values().consecutiveFailures());
+        }
+        for (ChangelogMonitorSnapshot.IvmRefresh refresh : refreshes) {
+            visit(visitor, baseLabels(refresh), "ivm_refresh_failed_tasks_total", MetricType.COUNTER, MetricUnit.NOUNIT,
+                    "Total failed refresh tasks of this IVM materialized view",
+                    refresh.values().failedTaskCount());
+        }
+        for (ChangelogMonitorSnapshot.IvmRefresh refresh : refreshes) {
+            visit(visitor, baseLabels(refresh), "ivm_refresh_fallbacks_total", MetricType.COUNTER, MetricUnit.NOUNIT,
+                    "Total automatic refresh fallbacks of this IVM materialized view",
+                    refresh.values().fallbackCount());
+        }
+        for (ChangelogMonitorSnapshot.IvmRefresh refresh : refreshes) {
             IvmRefreshSummary.MetricValues values = refresh.values();
-            List<MetricLabel> labels = List.of(new MetricLabel("db_name", refresh.dbName()),
-                    new MetricLabel("mv_name", refresh.mvName()),
-                    new MetricLabel("mv_id", Long.toString(refresh.mvId())));
-            visit(visitor, labels, "ivm_consecutive_failures", MetricType.GAUGE, MetricUnit.NOUNIT,
-                    "Consecutive failed refresh tasks of this IVM materialized view", values.consecutiveFailures());
-            visit(visitor, labels, "ivm_refresh_failed_tasks_total", MetricType.COUNTER, MetricUnit.NOUNIT,
-                    "Total failed refresh tasks of this IVM materialized view", values.failedTaskCount());
-            visit(visitor, labels, "ivm_refresh_fallbacks_total", MetricType.COUNTER, MetricUnit.NOUNIT,
-                    "Total automatic refresh fallbacks of this IVM materialized view", values.fallbackCount());
             if (values.hasCompletedRefresh()) {
-                visit(visitor, labels, "ivm_refresh_duration_seconds", MetricType.GAUGE, MetricUnit.SECONDS,
+                visit(visitor, baseLabels(refresh), "ivm_refresh_duration_seconds", MetricType.GAUGE,
+                        MetricUnit.SECONDS,
                         "Duration of the last successful or failed refresh of this IVM materialized view",
                         values.lastRefreshDurationMs() / 1000.0);
             }
         }
+        for (ChangelogMonitorSnapshot.IvmRefresh refresh : refreshes) {
+            IvmRefreshSummary.MetricValues values = refresh.values();
+            visit(visitor, modeLabels(refresh, "incremental"), "ivm_refresh_execution_seconds_total",
+                    MetricType.COUNTER, MetricUnit.SECONDS,
+                    "Total execution time of refresh phases across accepted refresh results of this IVM "
+                            + "materialized view, by mode",
+                    values.incrementalDurationMs() / 1000.0);
+            visit(visitor, modeLabels(refresh, "rebuild"), "ivm_refresh_execution_seconds_total",
+                    MetricType.COUNTER, MetricUnit.SECONDS,
+                    "Total execution time of refresh phases across accepted refresh results of this IVM "
+                            + "materialized view, by mode",
+                    values.rebuildDurationMs() / 1000.0);
+        }
+        for (ChangelogMonitorSnapshot.IvmRefresh refresh : refreshes) {
+            visit(visitor, baseLabels(refresh), "ivm_refresh_rows_total", MetricType.COUNTER, MetricUnit.ROWS,
+                    "Total committed loaded rows written across accepted refresh results of this IVM "
+                            + "materialized view",
+                    refresh.values().refreshRows());
+        }
+    }
+
+    private static List<MetricLabel> baseLabels(ChangelogMonitorSnapshot.IvmRefresh refresh) {
+        return List.of(new MetricLabel("db_name", refresh.dbName()),
+                new MetricLabel("mv_name", refresh.mvName()),
+                new MetricLabel("mv_id", Long.toString(refresh.mvId())));
+    }
+
+    private static List<MetricLabel> modeLabels(ChangelogMonitorSnapshot.IvmRefresh refresh, String mode) {
+        return List.of(new MetricLabel("db_name", refresh.dbName()),
+                new MetricLabel("mv_name", refresh.mvName()),
+                new MetricLabel("mv_id", Long.toString(refresh.mvId())),
+                new MetricLabel("mode", mode));
     }
 
     private static void visit(MetricVisitor visitor, List<MetricLabel> labels, String name, MetricType type,
