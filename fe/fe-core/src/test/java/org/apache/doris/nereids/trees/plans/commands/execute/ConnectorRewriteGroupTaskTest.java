@@ -22,7 +22,9 @@ import org.apache.doris.common.Status;
 import org.apache.doris.common.jmockit.Deencapsulation;
 import org.apache.doris.connector.spi.handle.ConnectorTransaction;
 import org.apache.doris.connector.spi.procedure.ConnectorRewriteGroup;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalTable;
+import org.apache.doris.datasource.InternalCatalog;
 import org.apache.doris.nereids.trees.plans.commands.insert.ConnectorRewriteExecutor;
 import org.apache.doris.nereids.trees.plans.commands.insert.RewriteTableCommand;
 import org.apache.doris.qe.AutoCloseConnectContext;
@@ -39,6 +41,7 @@ import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 import org.mockito.stubbing.Answer;
 
+import java.util.Optional;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
@@ -95,7 +98,15 @@ public class ConnectorRewriteGroupTaskTest {
     }
 
     private void checkRewriteContext(ConnectorRewriteGroup group, Outcome outcome) throws Exception {
-        Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
+        Env env = Mockito.mock(Env.class);
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        InternalCatalog internal = Mockito.mock(InternalCatalog.class);
+        Mockito.when(env.getInternalCatalog()).thenReturn(internal);
+        Mockito.when(internal.getName()).thenReturn(InternalCatalog.INTERNAL_CATALOG_NAME);
+        Mockito.when(env.getCatalogMgr()).thenReturn(catalogs);
+        Mockito.when(catalogs.getCatalog(InternalCatalog.INTERNAL_CATALOG_NAME)).thenReturn(internal);
+        // ConnectContext.setDatabase maps the optional database to its numeric ID.
+        Mockito.when(internal.getDb(Mockito.anyString())).thenReturn(Optional.empty());
         ExternalTable table = Mockito.mock(ExternalTable.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(table.getId()).thenReturn(99L);
         Mockito.when(table.getCatalog().getName()).thenReturn("catalog");
