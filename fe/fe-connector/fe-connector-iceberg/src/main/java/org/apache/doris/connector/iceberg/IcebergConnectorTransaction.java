@@ -119,7 +119,7 @@ import java.util.Set;
  * validateDeletedFiles / validateNoConflictingDeleteFiles / validateDataFilesExist) and, on a V3 table, the
  * deletion-vector "rewrite previous delete files" {@code removeDeletes}. The conflict-detection filter is the
  * O5-2 write constraint ({@link #applyWriteConstraint}, a neutral {@link ConnectorPredicate} converted lazily
- * at commit) ANDed with a commit-time identity-partition filter derived from the commit fragments.</p>
+ * at commit). DELETE and UPDATE additionally use an identity-partition filter derived from commit fragments.</p>
  *
  * <p><b>Live since the iceberg SPI cutover.</b> An {@code iceberg} catalog is served by this connector
  * plugin, so plugin-driven iceberg writes route through this class ({@link #beginWrite} is wired by
@@ -1291,7 +1291,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     /**
      * Applies the optimistic conflict-detection validation suite onto the {@link RowDelta} before it commits,
      * ported verbatim from legacy {@code IcebergTransaction.applyRowDeltaValidations}: pin the base snapshot,
-     * set the conflict-detection filter (O5-2 write constraint AND identity-partition filter), and — at the
+     * set the conflict-detection filter (the write constraint, plus touched partitions for DELETE/UPDATE), and — at the
      * serializable isolation level — validate against conflicting data/delete files and referenced data files.
      */
     private void applyRowDeltaValidations(RowDelta rowDelta, Table icebergTable,
@@ -1317,7 +1317,10 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
     private void applyConflictDetectionFilter(RowDelta rowDelta, Table icebergTable,
             List<TIcebergCommitData> commitData) {
         Optional<Expression> queryFilter = buildWriteConstraintExpression(icebergTable);
-        Optional<Expression> partitionFilter = buildConflictDetectionFilter(icebergTable, commitData);
+        // MERGE must validate its target read scope, including rows that were absent from the read.
+        // Output partitions do not bound that scope, especially for WHEN NOT MATCHED inserts.
+        Optional<Expression> partitionFilter = writeOperation == WriteOperation.MERGE
+                ? Optional.empty() : buildConflictDetectionFilter(icebergTable, commitData);
         Optional<Expression> combined = combineConflictDetectionFilters(queryFilter, partitionFilter);
         combined.ifPresent(rowDelta::conflictDetectionFilter);
     }

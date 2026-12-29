@@ -2053,6 +2053,86 @@ public class IcebergConnectorTransactionTest {
                 committedFiles.get(0).path().toString());
     }
 
+    @ParameterizedTest
+    @CsvSource({
+            "default,eu,false,true,true",
+            "serializable,eu,false,true,true",
+            "serializable,eu,false,false,true",
+            "serializable,us,false,true,true",
+            "snapshot,eu,false,true,false",
+            "snapshot,us,false,true,false",
+            "serializable,eu,true,true,false",
+            "serializable,us,true,true,true",
+            "serializable,none,false,true,false"
+    })
+    public void mergeValidatesTargetScope(String isolation, String concurrentPartition,
+            boolean constrainPartition, boolean hasDeletes, boolean expectConflict) throws Exception {
+        PartitionSpec spec = PartitionSpec.builderFor(PART_SCHEMA).identity("region").build();
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Map<String, String> properties = props("format-version", "2", "write.format.default", "parquet");
+        if (!"default".equals(isolation)) {
+            properties.put(TableProperties.MERGE_ISOLATION_LEVEL, isolation);
+        }
+        Table table = catalog.createTable(id, PART_SCHEMA, spec, properties);
+        String seed = "s3://b/db1/t1/region=us/seed.parquet";
+        String replacement = "s3://b/db1/t1/region=us/merge.parquet";
+        String concurrent = "s3://b/db1/t1/concurrent.parquet";
+        table.newAppend().appendFile(partitionedDataFile(spec, seed, 1L, "region=us")).commit();
+
+        IcebergConnectorTransaction txn = txnFor(opsReturning(table), new RecordingConnectorContext());
+        try {
+            txn.beginWrite(SESSION, "db1", "t1", mergeCtxPinned(table.currentSnapshot().snapshotId()));
+            if (constrainPartition) {
+                txn.applyWriteConstraint(new ConnectorPredicate(new ConnectorComparison(
+                        ConnectorComparison.Operator.EQ,
+                        new ConnectorColumnRef("region", ConnectorType.of("STRING")),
+                        new ConnectorLiteral(ConnectorType.of("STRING"), "us"))));
+            }
+            // Interleave two independent transactions deterministically: read, concurrent append, commit.
+            Set<String> expectedFiles = new HashSet<>(Collections.singleton(seed));
+            if (!"none".equals(concurrentPartition)) {
+                catalog.loadTable(id).newAppend().appendFile(partitionedDataFile(
+                        spec, concurrent, 1L, "region=" + concurrentPartition)).commit();
+                expectedFiles.add(concurrent);
+            }
+            long beforeCommit = catalog.loadTable(id).currentSnapshot().snapshotId();
+            TIcebergCommitData data = dataFileItem(replacement, 1L, 1024L);
+            data.setPartitionValues(Collections.singletonList("us"));
+            data.setPartitionSpecId(spec.specId());
+            txn.addCommitData(commitBytes(data));
+            if (hasDeletes) {
+                TIcebergCommitData delete = positionDeleteItem("s3://b/db1/t1/region=us/delete.parquet", 1L, seed);
+                delete.setPartitionValues(Collections.singletonList("us"));
+                delete.setPartitionSpecId(spec.specId());
+                txn.addCommitData(commitBytes(delete));
+            }
+
+            if (expectConflict) {
+                DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+                Assertions.assertTrue(failure.getMessage().contains("Found conflicting files"), failure.getMessage());
+                Assertions.assertEquals(beforeCommit, reloadCurrentSnapshot(catalog, id).snapshotId(),
+                        "a rejected MERGE must not publish a snapshot");
+            } else {
+                txn.commit();
+                expectedFiles.add(replacement);
+                Snapshot snapshot = reloadCurrentSnapshot(catalog, id);
+                Assertions.assertNotEquals(beforeCommit, snapshot.snapshotId());
+                Assertions.assertEquals("1", snapshot.summary().get("added-data-files"));
+                if (hasDeletes) {
+                    Assertions.assertEquals("1", snapshot.summary().get("added-delete-files"));
+                }
+            }
+            Set<String> actualFiles = new HashSet<>();
+            for (DataFile file : currentDataFiles(catalog.loadTable(id))) {
+                actualFiles.add(file.path().toString());
+            }
+            Assertions.assertEquals(expectedFiles, actualFiles);
+        } finally {
+            txn.close();
+        }
+    }
+
     @Test
     public void deleteFromExplicitEmptySnapshotDetectsFirstConcurrentCommit() {
         InMemoryCatalog catalog = freshCatalog();
