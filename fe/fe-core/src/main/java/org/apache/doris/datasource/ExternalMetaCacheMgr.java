@@ -911,8 +911,8 @@ public class ExternalMetaCacheMgr {
                     cache, catalogId, "invalidateTable", () -> cache.invalidateTable(dorisTable)));
         } finally {
             try {
-                Env.getCurrentEnv().onTableChanged(dorisTable.getCatalog().getName(),
-                        dorisTable.getDb().getFullName(), dorisTable.getName());
+                Env.getCurrentEnv().onResolvedExternalTableChanged(dorisTable.getCatalog().getName(),
+                        dorisTable.getDb().getFullName(), dorisTable.getName(), dorisTable.getId());
             } finally {
                 invalidateRowCountCache(dorisTable);
             }

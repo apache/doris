@@ -49,7 +49,6 @@ import org.apache.doris.cloud.snapshot.SnapshotState;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.common.MetaNotFoundException;
-import org.apache.doris.common.Pair;
 import org.apache.doris.common.io.Text;
 import org.apache.doris.common.io.Writable;
 import org.apache.doris.common.util.DebugPointUtil;
@@ -438,7 +437,10 @@ public class EditLog {
                                     + " partitionName = " + info.getPartition().getName());
                     AddPartitionRecord addPartitionRecord = new AddPartitionRecord(logId, info);
                     env.replayAddPartition(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
+                    if (!info.isTempPartition()) {
+                        env.onTableChanged(info.getDbId(), info.getTableId(),
+                                Config.isCloudMode() ? Env.ALL_DERIVED_CACHES : Env.PARTITION_TOPOLOGY_CACHES);
+                    }
                     env.getBinlogManager().addAddPartitionRecord(addPartitionRecord);
                     break;
                 }
@@ -456,7 +458,6 @@ public class EditLog {
                             + info.getTableId() + " partitionId = " + info.getPartitionId());
                     BatchModifyPartitionsInfo infos = new BatchModifyPartitionsInfo(info);
                     env.getAlterInstance().replayModifyPartition(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
                     env.getBinlogManager().addModifyPartitions(infos, logId);
                     break;
                 }
@@ -465,9 +466,6 @@ public class EditLog {
                     for (ModifyPartitionInfo modifyPartitionInfo : info.getModifyPartitionInfos()) {
                         env.getAlterInstance().replayModifyPartition(modifyPartitionInfo);
                     }
-                    info.getModifyPartitionInfos().stream()
-                            .map(partition -> Pair.of(partition.getDbId(), partition.getTableId()))
-                            .distinct().forEach(table -> env.onTableChanged(table.first, table.second));
                     env.getBinlogManager().addModifyPartitions(info, logId);
                     break;
                 }
@@ -491,7 +489,6 @@ public class EditLog {
                 case OperationType.OP_RECOVER_PARTITION: {
                     RecoverInfo info = (RecoverInfo) journal.getData();
                     env.replayRecoverPartition(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
                     env.getBinlogManager().addRecoverTableRecord(info, logId);
                     break;
                 }
@@ -504,21 +501,23 @@ public class EditLog {
                 case OperationType.OP_MODIFY_VIEW_DEF: {
                     AlterViewInfo info = (AlterViewInfo) journal.getData();
                     env.getAlterInstance().replayModifyViewDef(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
+                    if (!Strings.isNullOrEmpty(info.getInlineViewDef())) {
+                        env.onTableChanged(info.getDbId(), info.getTableId(), Env.QUERY_AND_MTMV_CACHES);
+                    }
                     env.getBinlogManager().addModifyViewDef(info, logId);
                     break;
                 }
                 case OperationType.OP_RENAME_PARTITION: {
                     TableInfo info = (TableInfo) journal.getData();
                     env.replayRenamePartition(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
+                    env.onTableChanged(info.getDbId(), info.getTableId(), Env.QUERY_AND_MTMV_CACHES);
                     env.getBinlogManager().addPartitionRename(info, logId);
                     break;
                 }
                 case OperationType.OP_RENAME_COLUMN: {
                     TableRenameColumnInfo info = (TableRenameColumnInfo) journal.getData();
                     env.replayRenameColumn(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
+                    env.onTableChanged(info.getDbId(), info.getTableId(), Env.SCHEMA_AND_AGG_CACHES);
                     env.getBinlogManager().addColumnRename(info, logId);
                     break;
                 }
@@ -536,7 +535,7 @@ public class EditLog {
                 case OperationType.OP_DROP_ROLLUP: {
                     DropInfo info = (DropInfo) journal.getData();
                     env.getMaterializedViewHandler().replayDropRollup(info, env);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
+                    env.onTableChanged(info.getDbId(), info.getTableId(), Env.QUERY_AND_MTMV_CACHES);
                     env.getBinlogManager().addDropRollup(info, logId);
                     break;
                 }
@@ -558,7 +557,7 @@ public class EditLog {
                             env.getMaterializedViewHandler().replayDropRollup(info, env);
                         }
                     }
-                    env.onTableChanged(batchDropInfo.getDbId(), batchDropInfo.getTableId());
+                    env.onTableChanged(batchDropInfo.getDbId(), batchDropInfo.getTableId(), Env.QUERY_AND_MTMV_CACHES);
                     break;
                 }
                 case OperationType.OP_FINISH_CONSISTENCY_CHECK: {
@@ -569,7 +568,7 @@ public class EditLog {
                 case OperationType.OP_RENAME_ROLLUP: {
                     TableInfo info = (TableInfo) journal.getData();
                     env.replayRenameRollup(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
+                    env.onTableChanged(info.getDbId(), info.getTableId(), Env.QUERY_AND_MTMV_CACHES);
                     env.getBinlogManager().addRollupRename(info, logId);
                     break;
                 }
@@ -845,7 +844,6 @@ public class EditLog {
                 case OperationType.OP_MODIFY_TABLE_COLOCATE: {
                     final TablePropertyInfo info = (TablePropertyInfo) journal.getData();
                     env.replayModifyTableColocate(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
                     break;
                 }
                 case OperationType.OP_HEARTBEAT: {
@@ -1021,7 +1019,6 @@ public class EditLog {
                 case OperationType.OP_MODIFY_DISTRIBUTION_TYPE: {
                     TableInfo tableInfo = (TableInfo) journal.getData();
                     env.replayConvertDistributionType(tableInfo);
-                    env.onTableChanged(tableInfo.getDbId(), tableInfo.getTableId());
                     env.getBinlogManager().addModifyDistributionType(tableInfo, logId);
                     break;
                 }
@@ -1038,7 +1035,6 @@ public class EditLog {
                     ModifyTableDefaultDistributionBucketNumOperationLog log =
                             (ModifyTableDefaultDistributionBucketNumOperationLog) journal.getData();
                     env.replayModifyTableDefaultDistributionBucketNum(log);
-                    env.onTableChanged(log.getDbId(), log.getTableId());
                     env.getBinlogManager().addModifyDistributionNum(log, logId);
                     break;
                 }
@@ -1087,7 +1083,6 @@ public class EditLog {
                 case OperationType.OP_MODIFY_COMMENT: {
                     ModifyCommentOperationLog operation = (ModifyCommentOperationLog) journal.getData();
                     env.getAlterInstance().replayModifyComment(operation);
-                    env.onTableChanged(operation.getDbId(), operation.getTblId());
                     env.getBinlogManager().addModifyComment(operation, logId);
                     break;
                 }
@@ -1156,7 +1151,6 @@ public class EditLog {
                 case OperationType.OP_MODIFY_TABLE_ENGINE: {
                     ModifyTableEngineOperationLog log = (ModifyTableEngineOperationLog) journal.getData();
                     env.getAlterInstance().replayProcessModifyEngine(log);
-                    env.onTableChanged(log.getDbId(), log.getTableId());
                     break;
                 }
                 case OperationType.OP_CREATE_POLICY: {
@@ -1207,14 +1201,13 @@ public class EditLog {
                 case OperationType.OP_MODIFY_TABLE_LIGHT_SCHEMA_CHANGE: {
                     final TableAddOrDropColumnsInfo info = (TableAddOrDropColumnsInfo) journal.getData();
                     env.getSchemaChangeHandler().replayModifyTableLightSchemaChange(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
+                    env.onTableChanged(info.getDbId(), info.getTableId(), Env.SCHEMA_AND_AGG_CACHES);
                     env.getBinlogManager().addModifyTableAddOrDropColumns(info, logId);
                     break;
                 }
                 case OperationType.OP_ALTER_LIGHT_SCHEMA_CHANGE: {
                     final AlterLightSchemaChangeInfo info = (AlterLightSchemaChangeInfo) journal.getData();
                     env.getSchemaChangeHandler().replayAlterLightSchChange(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
                     break;
                 }
                 case OperationType.OP_CLEAN_QUERY_STATS: {
@@ -1226,7 +1219,6 @@ public class EditLog {
                     final TableAddOrDropInvertedIndicesInfo info =
                             (TableAddOrDropInvertedIndicesInfo) journal.getData();
                     env.getSchemaChangeHandler().replayModifyTableAddOrDropInvertedIndices(info);
-                    env.onTableChanged(info.getDbId(), info.getTableId());
                     env.getBinlogManager().addModifyTableAddOrDropInvertedIndices(info, logId);
                     break;
                 }
@@ -1234,7 +1226,8 @@ public class EditLog {
                     IndexChangeJob indexChangeJob = (IndexChangeJob) journal.getData();
                     env.getSchemaChangeHandler().replayIndexChangeJob(indexChangeJob);
                     if (indexChangeJob.getJobState() == IndexChangeJob.JobState.FINISHED) {
-                        env.onTableChanged(indexChangeJob.getDbId(), indexChangeJob.getTableId());
+                        env.onTableChanged(indexChangeJob.getDbId(), indexChangeJob.getTableId(),
+                                Env.SQL_ONLY_CACHES);
                     }
                     env.getBinlogManager().addIndexChangeJob(indexChangeJob, logId);
                     break;
@@ -1248,6 +1241,7 @@ public class EditLog {
                     final AlterConstraintLog log = (AlterConstraintLog) journal.getData();
                     try {
                         log.getTableIf().replayAddConstraint(log.getConstraint());
+                        env.onTableChanged(log.getTableIf(), Env.QUERY_AND_MTMV_CACHES);
                     } catch (Exception e) {
                         LOG.error("Failed to replay add constraint", e);
                     }
@@ -1257,6 +1251,7 @@ public class EditLog {
                     final AlterConstraintLog log = (AlterConstraintLog) journal.getData();
                     try {
                         log.getTableIf().replayDropConstraint(log.getConstraint().getName());
+                        env.onTableChanged(log.getTableIf(), Env.QUERY_AND_MTMV_CACHES);
                     } catch (Exception e) {
                         LOG.error("Failed to replay drop constraint", e);
                     }
@@ -1425,8 +1420,6 @@ public class EditLog {
                 case OperationType.OP_ALTER_MTMV: {
                     final AlterMTMV alterMtmv = (AlterMTMV) journal.getData();
                     env.getAlterInstance().processAlterMTMV(alterMtmv, true);
-                    env.onTableChanged(alterMtmv.getMvName().getCtl(),
-                            alterMtmv.getMvName().getDb(), alterMtmv.getMvName().getTbl());
                     break;
                 }
                 case OperationType.OP_INSERT_OVERWRITE: {

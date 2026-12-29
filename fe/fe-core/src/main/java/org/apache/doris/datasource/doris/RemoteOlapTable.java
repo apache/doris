@@ -20,8 +20,11 @@ package org.apache.doris.datasource.doris;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.OlapTable;
 import org.apache.doris.catalog.Partition;
+import org.apache.doris.catalog.PartitionItem;
 import org.apache.doris.catalog.Tablet;
 import org.apache.doris.common.AnalysisException;
+import org.apache.doris.common.Pair;
+import org.apache.doris.nereids.trees.plans.algebra.CatalogRelation;
 import org.apache.doris.system.Backend;
 
 import com.google.common.collect.ImmutableMap;
@@ -31,15 +34,33 @@ import org.apache.logging.log4j.Logger;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Modifier;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class RemoteOlapTable extends OlapTable {
     private static final Logger LOG = LogManager.getLogger(RemoteOlapTable.class);
 
+    private static final AtomicLong PARTITION_TOPOLOGY_VERSION_GENERATOR = new AtomicLong(0L);
     private RemoteDorisExternalCatalog catalog;
     private RemoteDorisExternalDatabase database;
+    // Preserve the remote cluster's table ID before RemoteDorisExternalTable overwrites `id`
+    // with the local external table ID, so remote table recreations invalidate cached partition ranges.
+    private long remoteTableId = -1L;
+    // Monotonic O(1) topology generation stamped by RemoteDorisExternalTable when refreshing metadata.
+    private long remoteTopologyVersion = -1L;
+
+    /** Allocate a globally unique formal-partition topology generation for remote snapshots. */
+    public static long nextPartitionTopologyVersion() {
+        return PARTITION_TOPOLOGY_VERSION_GENERATOR.incrementAndGet();
+    }
+
+    public void setRemoteTopologyVersion(long remoteTopologyVersion) {
+        this.remoteTopologyVersion = remoteTopologyVersion;
+    }
 
     public RemoteDorisExternalCatalog getCatalog() {
         return catalog;
@@ -72,6 +93,7 @@ public class RemoteOlapTable extends OlapTable {
                 }
                 currentClass = currentClass.getSuperclass();
             }
+            externalOlapTable.remoteTableId = olapTable.getId();
             return externalOlapTable;
         } catch (Exception e) {
             throw new RuntimeException("failed to initial external olap table", e);
@@ -125,6 +147,34 @@ public class RemoteOlapTable extends OlapTable {
     @Override
     public long getCatalogId() {
         return catalog.getId();
+    }
+
+    private long effectiveRemoteTableId() {
+        return remoteTableId != -1L ? remoteTableId : getId();
+    }
+
+    @Override
+    public Object getPartitionMetaVersion(CatalogRelation scan) {
+        if (remoteTopologyVersion >= 0L) {
+            return remoteTopologyVersion;
+        }
+        return Pair.of(effectiveRemoteTableId(), new HashSet<>(getOriginPartitions(scan).keySet()));
+    }
+
+    @Override
+    public long getPartitionMetaLoadTimeMillis(CatalogRelation scan) {
+        // RemoteOlapTable is reconstructed per metadata refresh without a local partition-topology timestamp;
+        // returning 0 aligns with external tables so remote DML writes do not starve local cache warming.
+        return 0L;
+    }
+
+    @Override
+    public Pair<Object, Map<Long, PartitionItem>> getOriginPartitionsWithVersion(CatalogRelation scan) {
+        Map<Long, PartitionItem> partitions = new HashMap<>(getOriginPartitions(scan));
+        Object version = remoteTopologyVersion >= 0L
+                ? remoteTopologyVersion
+                : Pair.of(effectiveRemoteTableId(), new HashSet<>(partitions.keySet()));
+        return Pair.of(version, partitions);
     }
 
     public ImmutableMap<Long, Backend> getAllBackendsByAllCluster() {

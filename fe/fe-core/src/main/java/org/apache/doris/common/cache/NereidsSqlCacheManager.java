@@ -76,6 +76,9 @@ import org.apache.doris.rpc.RpcException;
 
 import com.github.benmanes.caffeine.cache.Cache;
 import com.github.benmanes.caffeine.cache.Caffeine;
+import com.github.benmanes.caffeine.cache.Policy;
+import com.github.benmanes.caffeine.cache.RemovalCause;
+import com.github.benmanes.caffeine.cache.stats.CacheStats;
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.Lists;
@@ -86,6 +89,7 @@ import org.apache.logging.log4j.Logger;
 
 import java.lang.reflect.Field;
 import java.time.Duration;
+import java.util.ArrayList;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -93,7 +97,10 @@ import java.util.Map.Entry;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.stream.Stream;
 
@@ -102,10 +109,20 @@ import java.util.stream.Stream;
  */
 public class NereidsSqlCacheManager {
     private static final Logger LOG = LogManager.getLogger(NereidsSqlCacheManager.class);
+    private static final int KEY_LOCK_STRIPES = 64;
     // key: <ctl.db>:<user>:<sql>
     // value: SqlCacheContext
     private volatile Cache<String, SqlCacheContext> sqlCaches;
+    private final Cache<String, SqlCacheContext> indexedSqlCachesView = new IndexedSqlCacheView();
     private final SqlCacheMetadataVersions metadataVersions = new SqlCacheMetadataVersions();
+    // Inverted indexes from tableId / table-or-view name -> cached SQL keys so invalidateAboutTable()
+    // touches only queries referencing the changed table rather than scanning all cached queries.
+    private final ConcurrentHashMap<Long, Set<String>> tableIdToSqlKeys = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<FullTableName, Set<String>> nameToSqlKeys = new ConcurrentHashMap<>();
+    private final ConcurrentHashMap<String, EntryDependencies> keyDependencies = new ConcurrentHashMap<>();
+    // Striped reentrant locks serialize each key's primary put with its removal cleanup
+    // (lock order: keyLock -> tableIdToSqlKeys / nameToSqlKeys).
+    private final Object[] keyLocks = createKeyLocks();
 
     public NereidsSqlCacheManager() {
         sqlCaches = buildSqlCaches(
@@ -114,13 +131,31 @@ public class NereidsSqlCacheManager {
         );
     }
 
+    private static Object[] createKeyLocks() {
+        Object[] locks = new Object[KEY_LOCK_STRIPES];
+        for (int i = 0; i < locks.length; i++) {
+            locks[i] = new Object();
+        }
+        return locks;
+    }
+
+    private Object lockFor(String key) {
+        return keyLocks[key.hashCode() & (KEY_LOCK_STRIPES - 1)];
+    }
+
     public SqlCacheMetadataVersions.Snapshot newMetadataSnapshot() {
         return metadataVersions.snapshot();
     }
 
     @VisibleForTesting
     public Cache<String, SqlCacheContext> getSqlCaches() {
-        return sqlCaches;
+        return indexedSqlCachesView;
+    }
+
+    /** Return how many SQL cache keys are currently tracked in the reverse index for unit tests. */
+    @VisibleForTesting
+    public int trackedKeyCountForTest() {
+        return keyDependencies.size();
     }
 
     public void invalidateAboutTable(TableIf tableIf) {
@@ -141,15 +176,90 @@ public class NereidsSqlCacheManager {
     /** Also accepts the identity of a table that has already been dropped or renamed. */
     public void invalidateAboutTable(long tableId, FullTableName invalidateTableName) {
         metadataVersions.invalidateTable(tableId, invalidateTableName);
-        invalidateEntries(context -> context.getUsedTables().entrySet().stream()
-                .anyMatch(entry -> entry.getValue().id == tableId
-                        || entry.getKey().tableName.equals(invalidateTableName))
-                || context.getUsedViews().containsKey(invalidateTableName));
+        invalidateIndexedTableKeys(tableId, invalidateTableName);
+    }
+
+    /**
+     * Invalidate warmed entries and existing revision cells for a table without bumping any
+     * FE-wide counter.
+     */
+    public void invalidateAboutTableWithoutGlobalFence(long tableId, FullTableName invalidateTableName) {
+        metadataVersions.invalidateExistingTable(tableId, invalidateTableName);
+        invalidateIndexedTableKeys(tableId, invalidateTableName);
+    }
+
+    private void invalidateIndexedTableKeys(long tableId, FullTableName invalidateTableName) {
+        Set<String> invalidateKeys = new LinkedHashSet<>();
+        if (tableId != -1L) {
+            Set<String> keys = tableIdToSqlKeys.remove(tableId);
+            if (keys != null) {
+                invalidateKeys.addAll(keys);
+            }
+        }
+        if (invalidateTableName != null) {
+            Set<String> keys = nameToSqlKeys.remove(invalidateTableName);
+            if (keys != null) {
+                invalidateKeys.addAll(keys);
+            }
+        }
+        if (!invalidateKeys.isEmpty()) {
+            sqlCaches.invalidateAll(invalidateKeys);
+        }
+    }
+
+    /** Advance only the O(1) metadata revision cells without sweeping cached entries. */
+    public void invalidateMetadataVersionsAboutTable(long tableId, FullTableName invalidateTableName) {
+        metadataVersions.invalidateTable(tableId, invalidateTableName);
+    }
+
+    /** Advance only the O(1) database metadata revision cell without sweeping cached entries. */
+    public void invalidateMetadataVersionsAboutDatabase(String catalog, String db) {
+        metadataVersions.invalidateNamespace(catalog, db);
+    }
+
+    /** Evict obsolete cached entries referencing {@code tableId} or {@code oldName} without advancing revisions. */
+    public void sweepEntriesAboutTable(long tableId, FullTableName oldName) {
+        invalidateEntries(context -> matchesTable(context, tableId, oldName) && !context.metadataVersionsMatch());
+    }
+
+    /** Single-pass eviction of obsolete cached entries for a batch of tables/views whose revisions were advanced. */
+    public void sweepEntriesAboutTables(Set<Long> tableIds, Set<FullTableName> tableNames) {
+        evictEntriesAboutTables(tableIds, tableNames);
+    }
+
+    /** Evict obsolete cached entries referencing {@code (catalog, db)} without advancing metadata revisions again. */
+    public void sweepEntriesAboutDatabase(String catalog, String db) {
+        invalidateEntries(context -> matchesNamespace(context, catalog, db) && !context.metadataVersionsMatch());
+    }
+
+    /** Single-pass eviction of obsolete cached entries for multiple databases in one catalog. */
+    public void sweepEntriesAboutDatabases(String catalog, Set<String> dbs) {
+        if (dbs == null || dbs.isEmpty()) {
+            return;
+        }
+        invalidateEntries(context -> Stream.concat(
+                        context.getUsedTables().keySet().stream().map(reference -> reference.tableName),
+                        context.getUsedViews().keySet().stream())
+                .anyMatch(name -> name.catalog.equals(catalog) && dbs.contains(name.db))
+                && !context.metadataVersionsMatch());
+    }
+
+    /** Single-pass eager eviction for a batch of tables whose revisions were already advanced. */
+    public void evictEntriesAboutTables(Set<Long> tableIds, Set<FullTableName> tableNames) {
+        if ((tableIds == null || tableIds.isEmpty()) && (tableNames == null || tableNames.isEmpty())) {
+            return;
+        }
+        invalidateEntries(context -> (context.getUsedTables().entrySet().stream()
+                .anyMatch(entry -> (tableIds != null && tableIds.contains(entry.getValue().id))
+                        || (tableNames != null && tableNames.contains(entry.getKey().tableName)))
+                || (tableNames != null && context.getUsedViews().keySet().stream().anyMatch(tableNames::contains)))
+                && !context.metadataVersionsMatch());
     }
 
     public void invalidateAll() {
         metadataVersions.invalidateAll();
         sqlCaches.invalidateAll();
+        reconcileIndexes();
     }
 
     public void invalidateAboutDatabase(String catalog, String db) {
@@ -162,21 +272,31 @@ public class NereidsSqlCacheManager {
 
     private void invalidateAboutNamespace(String catalog, String db) {
         metadataVersions.invalidateNamespace(catalog, db);
-        invalidateEntries(context -> Stream.concat(
+        invalidateEntries(context -> matchesNamespace(context, catalog, db));
+    }
+
+    private static boolean matchesTable(SqlCacheContext context, long tableId, FullTableName tableName) {
+        return context.getUsedTables().entrySet().stream()
+                .anyMatch(entry -> (tableId != -1L && entry.getValue().id == tableId)
+                        || (tableName != null && entry.getKey().tableName.equals(tableName)))
+                || (tableName != null && context.getUsedViews().containsKey(tableName));
+    }
+
+    private static boolean matchesNamespace(SqlCacheContext context, String catalog, String db) {
+        return Stream.concat(
                 context.getUsedTables().keySet().stream().map(reference -> reference.tableName),
                 context.getUsedViews().keySet().stream())
-                .anyMatch(name -> name.catalog.equals(catalog) && (db == null || name.db.equals(db))));
+                .anyMatch(name -> name.catalog.equals(catalog) && (db == null || name.db.equals(db)));
     }
 
     private void invalidateEntries(Predicate<SqlCacheContext> affected) {
-        Set<String> invalidateKeys = new LinkedHashSet<>();
         for (Entry<String, SqlCacheContext> entry : sqlCaches.asMap().entrySet()) {
             SqlCacheContext context = entry.getValue();
             if (affected.test(context)) {
-                invalidateKeys.add(entry.getKey());
+                // Conditional remove avoids deleting a newer valid entry inserted under the same SQL key.
+                sqlCaches.asMap().remove(entry.getKey(), context);
             }
         }
-        sqlCaches.invalidateAll(invalidateKeys);
     }
 
     public static synchronized void updateConfig() {
@@ -189,19 +309,25 @@ public class NereidsSqlCacheManager {
             return;
         }
 
-        Cache<String, SqlCacheContext> sqlCaches = buildSqlCaches(
+        Cache<String, SqlCacheContext> newSqlCaches = sqlCacheManager.buildSqlCaches(
                 Config.sql_cache_manage_num,
                 Config.expire_sql_cache_in_fe_second
         );
-        sqlCaches.putAll(sqlCacheManager.sqlCaches.asMap());
-        sqlCaches.cleanUp();
-        sqlCacheManager.sqlCaches = sqlCaches;
+        newSqlCaches.putAll(sqlCacheManager.sqlCaches.asMap());
+        sqlCacheManager.sqlCaches = newSqlCaches;
+        newSqlCaches.cleanUp();
+        sqlCacheManager.reconcileIndexes();
     }
 
-    private static Cache<String, SqlCacheContext> buildSqlCaches(int sqlCacheNum, long expireAfterAccessSeconds) {
-        Caffeine<Object, Object> cacheBuilder = Caffeine.newBuilder()
+    private Cache<String, SqlCacheContext> buildSqlCaches(int sqlCacheNum, long expireAfterAccessSeconds) {
+        Caffeine<String, SqlCacheContext> cacheBuilder = Caffeine.newBuilder()
                 // auto evict cache when jvm memory too low
-                .softValues();
+                .softValues()
+                .removalListener((String key, SqlCacheContext value, RemovalCause cause) -> {
+                    if (key != null && cause != RemovalCause.REPLACED) {
+                        onSqlCacheRemoved(key, value);
+                    }
+                });
         if (sqlCacheNum > 0) {
             cacheBuilder.maximumSize(sqlCacheNum);
         }
@@ -210,6 +336,93 @@ public class NereidsSqlCacheManager {
         }
 
         return cacheBuilder.build();
+    }
+
+    private void putSqlCache(String key, SqlCacheContext context) {
+        EntryDependencies deps = EntryDependencies.of(context);
+        synchronized (lockFor(key)) {
+            // Put primary entry BEFORE indexing so any invalidateAboutTable that observes key in the
+            // reverse index is guaranteed to invalidate this put entry, while holding lockFor(key)
+            // serializes index publication with any concurrent removal callback.
+            sqlCaches.put(key, context);
+            EntryDependencies previous = keyDependencies.put(key, deps);
+            for (Long tableId : deps.tableIds) {
+                tableIdToSqlKeys.compute(tableId, (id, keys) -> {
+                    Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
+                    target.add(key);
+                    return target;
+                });
+            }
+            for (FullTableName name : deps.names) {
+                nameToSqlKeys.compute(name, (n, keys) -> {
+                    Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
+                    target.add(key);
+                    return target;
+                });
+            }
+            if (previous != null) {
+                for (Long oldId : previous.tableIds) {
+                    if (!deps.tableIds.contains(oldId)) {
+                        removeKeyFromTableIdIndex(key, oldId);
+                    }
+                }
+                for (FullTableName oldName : previous.names) {
+                    if (!deps.names.contains(oldName)) {
+                        removeKeyFromNameIndex(key, oldName);
+                    }
+                }
+            }
+            // Guard against immediate eviction/invalidation before returning.
+            if (sqlCaches.getIfPresent(key) == null) {
+                cleanupKeyLocked(key, null);
+            }
+        }
+    }
+
+    private void onSqlCacheRemoved(String key, SqlCacheContext removedValue) {
+        synchronized (lockFor(key)) {
+            if (sqlCaches.getIfPresent(key) != null) {
+                return;
+            }
+            cleanupKeyLocked(key, removedValue);
+        }
+    }
+
+    private void cleanupKeyLocked(String key, SqlCacheContext removedValue) {
+        EntryDependencies deps = keyDependencies.remove(key);
+        if (deps == null && removedValue != null) {
+            deps = EntryDependencies.of(removedValue);
+        }
+        if (deps != null) {
+            for (Long tableId : deps.tableIds) {
+                removeKeyFromTableIdIndex(key, tableId);
+            }
+            for (FullTableName name : deps.names) {
+                removeKeyFromNameIndex(key, name);
+            }
+        }
+    }
+
+    private void reconcileIndexes() {
+        for (String key : new ArrayList<>(keyDependencies.keySet())) {
+            if (sqlCaches.getIfPresent(key) == null) {
+                onSqlCacheRemoved(key, null);
+            }
+        }
+    }
+
+    private void removeKeyFromTableIdIndex(String key, long tableId) {
+        tableIdToSqlKeys.computeIfPresent(tableId, (id, keys) -> {
+            keys.remove(key);
+            return keys.isEmpty() ? null : keys;
+        });
+    }
+
+    private void removeKeyFromNameIndex(String key, FullTableName name) {
+        nameToSqlKeys.computeIfPresent(name, (n, keys) -> {
+            keys.remove(key);
+            return keys.isEmpty() ? null : keys;
+        });
     }
 
     /**
@@ -443,13 +656,21 @@ public class NereidsSqlCacheManager {
     }
 
     private void publishIfDependenciesValid(ConnectContext context, String key, SqlCacheContext candidate) {
+        // Release temporary pre-resolution watches (such as unselected candidate MTMVs) before
+        // validating and retaining this context in sqlCaches.
+        candidate.clearWatchedMetadataVersions();
         // Validate against fresh MVCC snapshots instead of the executing statement's retained metadata.
         StatementContext executing = context.getStatementContext();
         try (StatementContext validation = new StatementContext(context, null)) {
             context.setStatementContext(validation);
             boolean changed = dependenciesChanged(context.getEnv(), candidate, validation).changed;
             if (!changed) {
-                sqlCaches.put(key, candidate);
+                putSqlCache(key, candidate);
+                // Close the race with concurrent invalidateAboutTable: if metadataVersions moved
+                // while indexing or putting, evict immediately instead of waiting for next lookup.
+                if (!candidate.metadataVersionsMatch()) {
+                    sqlCaches.invalidate(key);
+                }
             }
         } catch (Throwable t) {
             LOG.warn("Skip publishing SQL cache for query {} because dependency validation failed",
@@ -584,9 +805,11 @@ public class NereidsSqlCacheManager {
             return true;
         }
         try {
-            return version.schemaVersion >= 0
-                    && (version.baseIndexId != table.getBaseIndexId()
-                        || version.schemaVersion != table.getBaseSchemaVersion());
+            return (version.sqlCacheTopologyVersion >= 0
+                        && version.sqlCacheTopologyVersion != table.getSqlCacheTopologyVersion())
+                    || (version.schemaVersion >= 0
+                        && (version.baseIndexId != table.getBaseIndexId()
+                            || version.schemaVersion != table.getBaseSchemaVersion()));
         } finally {
             table.readUnlock();
         }
@@ -798,6 +1021,127 @@ public class NereidsSqlCacheManager {
         private IsChanged(boolean changed, boolean invalidCache) {
             this.changed = changed;
             this.invalidCache = invalidCache;
+        }
+    }
+
+    private static final class EntryDependencies {
+        private final Set<Long> tableIds;
+        private final Set<FullTableName> names;
+
+        private EntryDependencies(Set<Long> tableIds, Set<FullTableName> names) {
+            this.tableIds = tableIds;
+            this.names = names;
+        }
+
+        private static EntryDependencies of(SqlCacheContext context) {
+            Set<Long> ids = new LinkedHashSet<>();
+            Set<FullTableName> tableNames = new LinkedHashSet<>();
+            Map<TableReference, TableVersion> usedTables = context.getUsedTables();
+            if (usedTables != null) {
+                for (Entry<TableReference, TableVersion> entry : usedTables.entrySet()) {
+                    if (entry.getValue() != null && entry.getValue().id != -1L) {
+                        ids.add(entry.getValue().id);
+                    }
+                    if (entry.getKey() != null && entry.getKey().tableName != null) {
+                        tableNames.add(entry.getKey().tableName);
+                    }
+                }
+            }
+            Map<FullTableName, String> usedViews = context.getUsedViews();
+            if (usedViews != null) {
+                for (FullTableName viewName : usedViews.keySet()) {
+                    if (viewName != null) {
+                        tableNames.add(viewName);
+                    }
+                }
+            }
+            return new EntryDependencies(ids, tableNames);
+        }
+    }
+
+    private final class IndexedSqlCacheView implements Cache<String, SqlCacheContext> {
+        @Override
+        public SqlCacheContext getIfPresent(Object key) {
+            return sqlCaches.getIfPresent(key);
+        }
+
+        @Override
+        public SqlCacheContext get(String key, Function<? super String, ? extends SqlCacheContext> mappingFunction) {
+            SqlCacheContext value = sqlCaches.get(key, mappingFunction);
+            if (value != null) {
+                putSqlCache(key, value);
+            }
+            return value;
+        }
+
+        @Override
+        public Map<String, SqlCacheContext> getAllPresent(Iterable<?> keys) {
+            return sqlCaches.getAllPresent(keys);
+        }
+
+        @Override
+        public Map<String, SqlCacheContext> getAll(
+                Iterable<? extends String> keys,
+                Function<Iterable<? extends String>, Map<String, SqlCacheContext>> mappingFunction) {
+            Map<String, SqlCacheContext> result = sqlCaches.getAll(keys, mappingFunction);
+            for (Entry<String, SqlCacheContext> entry : result.entrySet()) {
+                if (entry.getValue() != null) {
+                    putSqlCache(entry.getKey(), entry.getValue());
+                }
+            }
+            return result;
+        }
+
+        @Override
+        public void put(String key, SqlCacheContext value) {
+            putSqlCache(key, value);
+        }
+
+        @Override
+        public void putAll(Map<? extends String, ? extends SqlCacheContext> map) {
+            for (Entry<? extends String, ? extends SqlCacheContext> entry : map.entrySet()) {
+                putSqlCache(entry.getKey(), entry.getValue());
+            }
+        }
+
+        @Override
+        public void invalidate(Object key) {
+            sqlCaches.invalidate(key);
+        }
+
+        @Override
+        public void invalidateAll(Iterable<?> keys) {
+            sqlCaches.invalidateAll(keys);
+        }
+
+        @Override
+        public void invalidateAll() {
+            NereidsSqlCacheManager.this.invalidateAll();
+        }
+
+        @Override
+        public long estimatedSize() {
+            return sqlCaches.estimatedSize();
+        }
+
+        @Override
+        public CacheStats stats() {
+            return sqlCaches.stats();
+        }
+
+        @Override
+        public ConcurrentMap<String, SqlCacheContext> asMap() {
+            return sqlCaches.asMap();
+        }
+
+        @Override
+        public void cleanUp() {
+            sqlCaches.cleanUp();
+        }
+
+        @Override
+        public Policy<String, SqlCacheContext> policy() {
+            return sqlCaches.policy();
         }
     }
 }
