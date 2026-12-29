@@ -250,6 +250,32 @@ class DeltaLakeRestoreTest extends DeltaLakeWriteTestBase {
     }
 
     @Test
+    void preservesForeignClusteringProviderThroughSuccessiveCheckpoints() throws Exception {
+        table = warehouse.resolve("db/t");
+        location = table.toUri().toString();
+        DeltaKernelCompat.createTable(runtime.engine, location, DATA,
+                DataLayoutSpec.clustered(List.of(new Column("id"))),
+                Map.of("delta.checkpointInterval", "1"), null);
+        var add = file("foreign.parquet");
+        Files.createFile(table.resolve("foreign.parquet"));
+        add.put("stats", "{\"numRecords\":2}");
+        add.put("clusteringProvider", "other");
+        log(1, Map.of("add", add));
+        log(2, Map.of("commitInfo", Map.of("operation", "WRITE")));
+        for (long version = 1; version <= 2; version++) {
+            DeltaKernelCompat.recoveredCommitHooks(runtime.engine, latest(), version);
+            Assertions.assertEquals(version, latest().getLogSegment().getCheckpointVersionOpt().orElseThrow());
+        }
+        log(3, Map.of("remove", add));
+        restore(2);
+        Assertions.assertEquals("other", actions(4, "add").get(0).path("clusteringProvider").asText());
+        var restored = latest();
+        Assertions.assertEquals(4L, restored.getLogSegment().getCheckpointVersionOpt().orElseThrow());
+        Assertions.assertEquals("other", DeltaKernelCompat.collectActiveOptimizeFiles(
+                runtime.engine, restored, true, false).get(0).clusteringProvider());
+    }
+
+    @Test
     void refusesStalePlanEvenWhenNewVersionOnlyChangesMetadata() throws Exception {
         var target = setupTable(Map.of());
         var destination = DeltaKernelCompat.AlterTarget.filesystem(runtime.engine, location,

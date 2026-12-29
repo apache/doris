@@ -925,6 +925,19 @@ final class DeltaKernelCompat {
     private static final StructType CLUSTERED_FILE = AddFile.FULL_SCHEMA.add("clusteringProvider", StringType.STRING);
     private static final StructType CLUSTERED_ACTION = new StructType().add("add", CLUSTERED_FILE);
 
+    // Kernel 4.4.1 writes the replay batches directly to the checkpoint. Its AddFile schema
+    // omits clusteringProvider, so include it on both JSON and previous checkpoint inputs.
+    static StructType checkpointProjection(StructType schema) {
+        if (!schema.equals(SingleAction.CHECKPOINT_SCHEMA)
+                && !schema.equals(LogReplay.withSidecarFileSchema(SingleAction.CHECKPOINT_SCHEMA))) {
+            return schema;
+        }
+        List<StructField> fields = new ArrayList<>(schema.fields());
+        int add = schema.indexOf("add");
+        fields.set(add, fields.get(add).withDataType(CLUSTERED_FILE));
+        return new StructType(fields);
+    }
+
     private static Row publishRestore(Row action, DeltaLakeRestorePlan plan) {
         if (!action.isNullAt(SingleAction.COMMIT_INFO_ORDINAL)) {
             var fields = copyFields(action.getStruct(SingleAction.COMMIT_INFO_ORDINAL));
@@ -2154,6 +2167,9 @@ final class DeltaKernelCompat {
 
     private static void runHook(Engine engine, PostCommitHook hook, long version, Path path) {
         try {
+            if (hook.getType() == PostCommitHook.PostCommitHookType.CHECKPOINT) {
+                engine = new DeltaCheckpointEngine(engine);
+            }
             hook.threadSafeInvoke(engine);
         } catch (IOException | RuntimeException e) {
             LOG.warn("Delta {} hook failed after committing version {} of {}", hook.getType(), version, path, e);
