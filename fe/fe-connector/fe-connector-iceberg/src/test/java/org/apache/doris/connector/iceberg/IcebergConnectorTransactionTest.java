@@ -388,6 +388,7 @@ public class IcebergConnectorTransactionTest {
         d.setContentSizeInBytes(256L);
         d.setAffectedRows(99L);
         d.setSplitOffsets(Arrays.asList(4L, 512L));
+        d.setPartitionValuesIsNull(Arrays.asList(false, true));
         d.setDeleteOnlyRows(2L);
 
         IcebergConnectorTransaction txn = txnFor(opsReturning(null), new RecordingConnectorContext());

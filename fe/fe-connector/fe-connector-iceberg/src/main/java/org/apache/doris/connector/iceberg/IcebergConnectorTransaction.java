@@ -816,44 +816,33 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         updateRewriteFiles(new ArrayList<>(matched.values()));
     }
 
-    /**
-     * Affected-row count for the statement. New BE reports the rows affected by standalone DELETE
-     * actions separately from UPDATE's internal delete/insert pair. When that action-scoped count is
-     * present, add it to the data rows. Older BE plans fall back to the legacy data-first heuristic
-     * so a rolling upgrade does not double-count UPDATE's internal position deletes.
-     */
+    private static boolean isDeleteCommit(TIcebergCommitData commitData) {
+        return commitData.isSetFileContent()
+                && (commitData.getFileContent() == TFileContent.POSITION_DELETES
+                || commitData.getFileContent() == TFileContent.DELETION_VECTOR);
+    }
+
     @Override
     public long getUpdateCnt() {
         long dataRows = 0;
         long deleteRows = 0;
         long deleteOnlyRows = 0;
-        boolean hasActionScopedDeleteRows = false;
         for (TIcebergCommitData commitData : commitDataList) {
             long affectedRows = commitData.isSetAffectedRows()
                     ? commitData.getAffectedRows()
                     : commitData.getRowCount();
-            if (DELETE_ONLY_ROWS_FIELD != null && commitData.isSet(DELETE_ONLY_ROWS_FIELD)) {
-                hasActionScopedDeleteRows = true;
-                deleteOnlyRows += (long) commitData.getFieldValue(DELETE_ONLY_ROWS_FIELD);
-            }
-            if (commitData.isSetFileContent()
-                    && (commitData.getFileContent() == TFileContent.POSITION_DELETES
-                    || commitData.getFileContent() == TFileContent.DELETION_VECTOR)) {
+            if (isDeleteCommit(commitData)) {
                 deleteRows += affectedRows;
+                if (DELETE_ONLY_ROWS_FIELD != null && commitData.isSet(DELETE_ONLY_ROWS_FIELD)) {
+                    deleteOnlyRows += (long) commitData.getFieldValue(DELETE_ONLY_ROWS_FIELD);
+                }
             } else {
                 dataRows += affectedRows;
             }
         }
-        if (hasActionScopedDeleteRows) {
-            if (dataRows == 0) {
-                // A mixed-version delete-only MERGE can contain unmarked old-BE producers as well as marked new-BE
-                // producers. The full delete total already contains both; adding only the marked subset would
-                // drop rows reported by the old BEs.
-                return deleteRows;
-            }
-            return dataRows + deleteOnlyRows;
-        }
-        return dataRows > 0 ? dataRows : deleteRows;
+        // UPDATE already counts through its replacement row. With no data rows, count every
+        // delete, including those from older BEs that omit the standalone DELETE count.
+        return dataRows > 0 ? dataRows + deleteOnlyRows : deleteRows;
     }
 
     @Override
@@ -1210,9 +1199,7 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
         List<TIcebergCommitData> dataCommitData = new ArrayList<>();
         List<TIcebergCommitData> deleteCommitData = new ArrayList<>();
         for (TIcebergCommitData commitData : commitDataList) {
-            if (commitData.isSetFileContent()
-                    && (commitData.getFileContent() == TFileContent.POSITION_DELETES
-                    || commitData.getFileContent() == TFileContent.DELETION_VECTOR)) {
+            if (isDeleteCommit(commitData)) {
                 deleteCommitData.add(commitData);
             } else {
                 dataCommitData.add(commitData);

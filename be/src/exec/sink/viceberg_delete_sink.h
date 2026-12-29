@@ -22,6 +22,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -52,10 +53,17 @@ struct IcebergFileDeletion {
     IcebergFileDeletion(int32_t spec_id, std::string data_json)
             : partition_spec_id(spec_id), partition_data_json(std::move(data_json)) {}
 
+    void add_position(uint64_t position, bool unchecked_standalone_delete);
+    int64_t merge_standalone_deletes();
+
     int32_t partition_spec_id = 0;
     std::string partition_data_json;
     roaring::Roaring64Map rows_to_delete;
+    // Only unchecked MERGE needs a second bitmap, for DELETEs with no matching UPDATE.
+    std::unique_ptr<roaring::Roaring64Map> standalone_deletes;
 };
+
+using IcebergFileDeletions = std::map<std::string, IcebergFileDeletion, std::less<>>;
 
 /**
  * Sink for writing Iceberg position delete files.
@@ -90,18 +98,15 @@ private:
     /**
      * Extract $row_id column from block and group by file_path.
      */
-    Status _collect_position_deletes(const Block& block,
-                                     std::map<std::string, IcebergFileDeletion>& file_deletions,
+    Status _collect_position_deletes(const Block& block, IcebergFileDeletions& file_deletions,
                                      const IColumn* unchecked_merge_operations = nullptr);
 
     /**
      * Write grouped position deletes to delete files
      */
-    Status _write_position_delete_files(
-            const std::map<std::string, IcebergFileDeletion>& file_deletions);
+    Status _write_position_delete_files(const IcebergFileDeletions& file_deletions);
 
-    Status _write_deletion_vector_files(
-            const std::map<std::string, IcebergFileDeletion>& file_deletions);
+    Status _write_deletion_vector_files(const IcebergFileDeletions& file_deletions);
 
     struct DeletionVectorBlob {
         std::string referenced_data_file;
@@ -156,10 +161,8 @@ private:
     // TODO: All deletions are held in memory until close(). Consider flushing
     //  per-file when the upstream guarantees file_path ordering, or flushing
     //  when estimated memory exceeds a threshold, to reduce peak memory usage.
-    std::map<std::string, IcebergFileDeletion> _file_deletions;
-    // Unchecked MERGE retains only DELETE positions that have no UPDATE in _file_deletions.
-    std::map<std::string, roaring::Roaring64Map> _unchecked_standalone_deletes;
-    // A fully overlapping MERGE still needs an exact count after the standalone map becomes empty.
+    IcebergFileDeletions _file_deletions;
+    // A fully overlapping MERGE must report zero even after all standalone bitmaps are gone.
     bool _saw_unchecked_standalone_deletes = false;
     std::map<std::string, std::vector<TIcebergDeleteFileDesc>> _rewritable_delete_files;
 

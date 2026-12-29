@@ -239,7 +239,7 @@ TEST_F(VIcebergDeleteSinkTest, TestCollectPositionDeletes) {
                                        doris::BeConsts::ICEBERG_ROWID_COL));
 
     // Extract and group
-    std::map<std::string, IcebergFileDeletion> file_deletions;
+    IcebergFileDeletions file_deletions;
     Status status = sink->_collect_position_deletes(block, file_deletions);
     ASSERT_TRUE(status.ok());
 
@@ -300,7 +300,7 @@ TEST_F(VIcebergDeleteSinkTest, TestCollectPositionDeletesByFieldNames) {
     block.insert(ColumnWithTypeAndName(std::move(struct_col), struct_type,
                                        doris::BeConsts::ICEBERG_ROWID_COL));
 
-    std::map<std::string, IcebergFileDeletion> file_deletions;
+    IcebergFileDeletions file_deletions;
     Status status = sink->_collect_position_deletes(block, file_deletions);
     ASSERT_TRUE(status.ok());
 
@@ -349,7 +349,7 @@ TEST_F(VIcebergDeleteSinkTest, TestCollectPositionDeletesRejectNonStandardFieldN
     block.insert(ColumnWithTypeAndName(std::move(struct_col), struct_type,
                                        doris::BeConsts::ICEBERG_ROWID_COL));
 
-    std::map<std::string, IcebergFileDeletion> file_deletions;
+    IcebergFileDeletions file_deletions;
     Status status = sink->_collect_position_deletes(block, file_deletions);
     ASSERT_FALSE(status.ok());
 }
@@ -400,7 +400,7 @@ TEST_F(VIcebergDeleteSinkTest, TestCollectPositionDeletesFallbackPartitionInfo) 
     block.insert(ColumnWithTypeAndName(std::move(struct_col), struct_type,
                                        doris::BeConsts::ICEBERG_ROWID_COL));
 
-    std::map<std::string, IcebergFileDeletion> file_deletions;
+    IcebergFileDeletions file_deletions;
     Status status = sink->_collect_position_deletes(block, file_deletions);
     ASSERT_TRUE(status.ok());
 
@@ -440,7 +440,7 @@ TEST_F(VIcebergDeleteSinkTest, TestCollectPositionDeletesInvalidRowPosition) {
     block.insert(ColumnWithTypeAndName(std::move(struct_col), struct_type,
                                        doris::BeConsts::ICEBERG_ROWID_COL));
 
-    std::map<std::string, IcebergFileDeletion> file_deletions;
+    IcebergFileDeletions file_deletions;
     Status status = sink->_collect_position_deletes(block, file_deletions);
     ASSERT_FALSE(status.ok());
 }
@@ -600,7 +600,7 @@ TEST_F(VIcebergDeleteSinkTest, TestWritePositionDeletesCommitsTableLocation) {
     ASSERT_TRUE(sink->init_properties(&pool).ok());
     sink->_state = &state;
 
-    std::map<std::string, IcebergFileDeletion> file_deletions;
+    IcebergFileDeletions file_deletions;
     auto [it, inserted] =
             file_deletions.emplace(data_file_path, IcebergFileDeletion(1, "[\"p=1\"]"));
     ASSERT_TRUE(inserted);
@@ -686,7 +686,7 @@ TEST_F(VIcebergDeleteSinkTest, RewriteAvroPositionDeletesIntoDeletionVector) {
         ASSERT_TRUE(sink->init_properties(&pool).ok());
         RuntimeState state {TQueryOptions(), TQueryGlobals()};
         sink->_state = &state;
-        std::map<std::string, IcebergFileDeletion> deletions;
+        IcebergFileDeletions deletions;
         auto& deletion = deletions.try_emplace(data_file, 0, "").first->second;
         deletion.rows_to_delete.add(uint64_t(7));
         deletion.rows_to_delete.add(uint64_t(11));
@@ -737,7 +737,7 @@ TEST_F(VIcebergDeleteSinkTest, TestWriteDeletionVectorsToSingleSharedPuffin) {
     ObjectPool pool;
     ASSERT_TRUE(sink->init_properties(&pool).ok());
 
-    std::map<std::string, IcebergFileDeletion> file_deletions;
+    IcebergFileDeletions file_deletions;
     auto [file1_it, file1_inserted] =
             file_deletions.emplace(first_data_file, IcebergFileDeletion(1, "[\"p=1\"]"));
     ASSERT_TRUE(file1_inserted);
@@ -843,7 +843,7 @@ TEST_F(VIcebergDeleteSinkTest, TestCloseDeleteOnlyRowsAttachToSingleCommitItem) 
         ObjectPool pool;
         ASSERT_TRUE(sink->init_properties(&pool).ok());
 
-        std::map<std::string, IcebergFileDeletion> file_deletions;
+        IcebergFileDeletions file_deletions;
         auto [file1_it, file1_inserted] =
                 file_deletions.emplace("file1.parquet", IcebergFileDeletion(1, "[\"p=1\"]"));
         ASSERT_TRUE(file1_inserted);

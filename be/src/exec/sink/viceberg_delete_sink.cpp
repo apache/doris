@@ -22,6 +22,8 @@
 #include <rapidjson/writer.h>
 #include <zlib.h>
 
+#include <string_view>
+
 #include "common/logging.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/column/column_nullable.h"
@@ -271,22 +273,11 @@ Status VIcebergDeleteSink::close(Status close_status, std::optional<int64_t> del
         return close_status;
     }
 
-    // All standalone DELETEs can overlap UPDATEs. Override the raw action count even when the
-    // standalone map is empty so a fully overlapping MERGE reports zero DELETEs.
     if (_saw_unchecked_standalone_deletes) {
         DORIS_CHECK(delete_only_rows.has_value());
         int64_t distinct_deletes = 0;
-        auto it = _unchecked_standalone_deletes.begin();
-        while (it != _unchecked_standalone_deletes.end()) {
-            auto& positions = _file_deletions.at(it->first).rows_to_delete;
-            distinct_deletes += it->second.cardinality();
-            if (positions.isEmpty()) {
-                // Take ownership without copying the bitmap for a file with only DELETEs.
-                positions.swap(it->second);
-            } else {
-                positions |= it->second;
-            }
-            it = _unchecked_standalone_deletes.erase(it);
+        for (auto& [path, deletion] : _file_deletions) {
+            distinct_deletes += deletion.merge_standalone_deletes();
         }
         delete_only_rows = distinct_deletes;
     }
@@ -383,9 +374,42 @@ int VIcebergDeleteSink::_get_row_id_column_index(const Block& block) {
     return -1;
 }
 
-Status VIcebergDeleteSink::_collect_position_deletes(
-        const Block& block, std::map<std::string, IcebergFileDeletion>& file_deletions,
-        const IColumn* unchecked_merge_operations) {
+void IcebergFileDeletion::add_position(uint64_t position, bool unchecked_standalone_delete) {
+    // UPDATE already counts its replacement data row. It owns the position regardless of
+    // which action arrives first, even when the other action is in a different block.
+    if (unchecked_standalone_delete) {
+        if (!rows_to_delete.contains(position)) {
+            if (!standalone_deletes) {
+                standalone_deletes = std::make_unique<roaring::Roaring64Map>();
+            }
+            standalone_deletes->add(position);
+        }
+        return;
+    }
+    if (standalone_deletes && standalone_deletes->removeChecked(position) &&
+        standalone_deletes->isEmpty()) {
+        standalone_deletes.reset();
+    }
+    rows_to_delete.add(position);
+}
+
+int64_t IcebergFileDeletion::merge_standalone_deletes() {
+    if (!standalone_deletes) {
+        return 0;
+    }
+    const auto count = standalone_deletes->cardinality();
+    if (rows_to_delete.isEmpty()) {
+        rows_to_delete.swap(*standalone_deletes);
+    } else {
+        rows_to_delete |= *standalone_deletes;
+    }
+    standalone_deletes.reset();
+    return count;
+}
+
+Status VIcebergDeleteSink::_collect_position_deletes(const Block& block,
+                                                     IcebergFileDeletions& file_deletions,
+                                                     const IColumn* unchecked_merge_operations) {
     // Find row id column
     int row_id_col_idx = _get_row_id_column_index(block);
     if (row_id_col_idx < 0) {
@@ -487,59 +511,41 @@ Status VIcebergDeleteSink::_collect_position_deletes(
 
     // Group by file_path using roaring bitmap
     for (size_t i = 0; i < block.rows(); ++i) {
-        std::string file_path = file_path_col->get_data_at(i).to_string();
-        int64_t row_position = row_position_col->get_element(i);
+        const auto file_path = file_path_col->get_data_at(i).to_string_view();
+        const int64_t row_position = row_position_col->get_element(i);
         if (row_position < 0) {
             return Status::InternalError("Invalid row_position {} in row_id column", row_position);
         }
 
-        int32_t partition_spec_id = _partition_spec_id;
-        std::string partition_data_json = _partition_data_json;
-        if (spec_id_col != nullptr) {
-            partition_spec_id = spec_id_col->get_element(i);
-        }
-        if (partition_data_col != nullptr) {
-            partition_data_json = partition_data_col->get_data_at(i).to_string();
-        }
+        const int32_t partition_spec_id =
+                spec_id_col ? spec_id_col->get_element(i) : _partition_spec_id;
+        const std::string_view partition_data_json =
+                partition_data_col ? partition_data_col->get_data_at(i).to_string_view()
+                                   : std::string_view(_partition_data_json);
 
-        auto [iter, inserted] = file_deletions.emplace(
-                file_path, IcebergFileDeletion(partition_spec_id, partition_data_json));
-        if (!inserted) {
-            if (iter->second.partition_spec_id != partition_spec_id ||
-                iter->second.partition_data_json != partition_data_json) {
-                LOG(WARNING) << fmt::format(
-                        "Mismatched partition info for file {}, existing spec_id={}, data={}, "
-                        "new spec_id={}, data={}",
-                        file_path, iter->second.partition_spec_id, iter->second.partition_data_json,
-                        partition_spec_id, partition_data_json);
-            }
+        // The views borrow this block's storage. Only a new file needs owned strings.
+        auto iter = file_deletions.lower_bound(file_path);
+        if (iter == file_deletions.end() || iter->first != file_path) {
+            iter = file_deletions.try_emplace(iter, std::string(file_path), partition_spec_id,
+                                              std::string(partition_data_json));
+        } else if (iter->second.partition_spec_id != partition_spec_id ||
+                   iter->second.partition_data_json != partition_data_json) {
+            LOG(WARNING) << fmt::format(
+                    "Mismatched partition info for file {}, existing spec_id={}, data={}, "
+                    "new spec_id={}, data={}",
+                    file_path, iter->second.partition_spec_id, iter->second.partition_data_json,
+                    partition_spec_id, partition_data_json);
         }
-        const auto position = static_cast<uint64_t>(row_position);
-        auto& positions = iter->second.rows_to_delete;
-        // An unchecked MERGE can send the same position in different blocks. The UPDATE owns
-        // that position: its replacement row already contributes to the affected-row count.
-        if (unchecked_merge_operations &&
-            unchecked_merge_operations->get_int(i) == kDeleteOperation) {
-            if (!positions.contains(position)) {
-                _unchecked_standalone_deletes[file_path].add(position);
-            }
-            continue;
-        }
-        // An UPDATE-only block may omit the operation column. Drop any earlier DELETE for the
-        // same position before adding it to the UPDATE bitmap, and release empty bitmaps.
-        if (auto standalone = _unchecked_standalone_deletes.find(file_path);
-            standalone != _unchecked_standalone_deletes.end() &&
-            standalone->second.removeChecked(position) && standalone->second.isEmpty()) {
-            _unchecked_standalone_deletes.erase(standalone);
-        }
-        positions.add(position);
+        const bool standalone_delete = unchecked_merge_operations &&
+                                       unchecked_merge_operations->get_int(i) == kDeleteOperation;
+        iter->second.add_position(static_cast<uint64_t>(row_position), standalone_delete);
     }
 
     return Status::OK();
 }
 
 Status VIcebergDeleteSink::_write_position_delete_files(
-        const std::map<std::string, IcebergFileDeletion>& file_deletions) {
+        const IcebergFileDeletions& file_deletions) {
     DORIS_CHECK(_output_location.has_value());
     constexpr size_t kBatchSize = 4096;
     for (const auto& [data_file_path, deletion] : file_deletions) {
@@ -699,7 +705,7 @@ std::string VIcebergDeleteSink::_get_file_extension() const {
 }
 
 Status VIcebergDeleteSink::_write_deletion_vector_files(
-        const std::map<std::string, IcebergFileDeletion>& file_deletions) {
+        const IcebergFileDeletions& file_deletions) {
     DORIS_CHECK(_output_location.has_value());
     std::vector<DeletionVectorBlob> blobs;
     for (const auto& [data_file_path, deletion] : file_deletions) {

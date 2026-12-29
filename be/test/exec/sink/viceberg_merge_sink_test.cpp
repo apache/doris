@@ -546,7 +546,7 @@ TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeCountsDistinctStandaloneDeletes)
 
     auto check = [&](const std::vector<int8_t>& first_ops, const std::vector<int8_t>& second_ops,
                      int64_t expected_data_rows, int64_t expected_positions,
-                     int64_t expected_standalone_deletes) {
+                     int64_t expected_standalone_deletes, bool other_files = false) {
         ObjectPool pool;
         IcebergWriteMockRuntimeState state;
         state.set_be_exec_version(SUPPORT_ICEBERG_MERGE_CARDINALITY_VERSION - 1);
@@ -569,16 +569,22 @@ TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeCountsDistinctStandaloneDeletes)
         RuntimeProfile profile("rolling_upgrade_iceberg_merge_sink");
         ASSERT_TRUE(sink.open(&state, &profile).ok());
 
-        // Row i in both blocks addresses the same physical position in shared-file.parquet.
-        Block first = build_block_with_ops(first_ops, false);
-        Block second = build_block_with_ops(second_ops, false);
-        ASSERT_TRUE(sink.write(&state, first).ok());
-        ASSERT_TRUE(sink.write(&state, second).ok());
+        // Reuse the same position numbers after the first block's strings go out of scope.
+        {
+            Block first = build_block_with_ops(first_ops, false);
+            ASSERT_TRUE(sink.write(&state, first).ok());
+        }
+        {
+            Block second = build_block_with_ops(second_ops, other_files);
+            ASSERT_TRUE(sink.write(&state, second).ok());
+        }
         EXPECT_TRUE(sink._matched_row_positions.empty());
         int64_t retained_standalone_deletes = 0;
-        for (const auto& entry : sink._delete_writer->_unchecked_standalone_deletes) {
-            EXPECT_FALSE(entry.second.isEmpty());
-            retained_standalone_deletes += entry.second.cardinality();
+        for (const auto& [path, deletion] : sink._delete_writer->_file_deletions) {
+            if (deletion.standalone_deletes) {
+                EXPECT_FALSE(deletion.standalone_deletes->isEmpty());
+                retained_standalone_deletes += deletion.standalone_deletes->cardinality();
+            }
         }
         EXPECT_EQ(expected_standalone_deletes, retained_standalone_deletes);
         ASSERT_TRUE(sink.close(Status::OK()).ok());
@@ -587,33 +593,45 @@ TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeCountsDistinctStandaloneDeletes)
         state.append_iceberg_commit_datas(&commits);
         int64_t data_rows = 0;
         int64_t deleted_positions = 0;
-        int64_t standalone_deletes = 0;
+        int marker_count = 0;
         for (const auto& commit : commits) {
             if (commit.file_content == TFileContent::DATA) {
                 data_rows += commit.row_count;
             } else {
                 ASSERT_EQ(TFileContent::POSITION_DELETES, commit.file_content);
                 deleted_positions += commit.row_count;
-                ASSERT_TRUE(commit.__isset.delete_only_rows);
-                standalone_deletes += commit.delete_only_rows;
+                if (commit.__isset.delete_only_rows) {
+                    ++marker_count;
+                    EXPECT_EQ(expected_standalone_deletes, commit.delete_only_rows);
+                }
             }
         }
         EXPECT_EQ(expected_data_rows, data_rows);
         EXPECT_EQ(expected_positions, deleted_positions);
-        EXPECT_EQ(expected_standalone_deletes, standalone_deletes);
+        EXPECT_EQ(1, marker_count);
     };
 
     // Repeated pure deletes still write and report one position.
-    check({kDeleteOperation}, {kDeleteOperation}, 0, 1, 1);
+    ASSERT_NO_FATAL_FAILURE(check({kDeleteOperation}, {kDeleteOperation}, 0, 1, 1));
     // Two deletes of the same target plus one new row affect two rows.
-    check({kDeleteOperation}, {kDeleteOperation, kInsertOperation}, 1, 1, 1);
+    ASSERT_NO_FATAL_FAILURE(
+            check({kDeleteOperation}, {kDeleteOperation, kInsertOperation}, 1, 1, 1));
     // Positions 20 and 30 each receive DELETE and UPDATE, in opposite orders. Both updates
     // already count via their replacement data rows. Only position 10 is a standalone delete.
-    check({kDeleteOperation, kUpdateOperation, kDeleteOperation},
-          {kDeleteOperation, kDeleteOperation, kUpdateOperation, kInsertOperation}, 3, 3, 1);
+    ASSERT_NO_FATAL_FAILURE(check(
+            {kDeleteOperation, kUpdateOperation, kDeleteOperation},
+            {kDeleteOperation, kDeleteOperation, kUpdateOperation, kInsertOperation}, 3, 3, 1));
     // Fully overlapping actions retain two physical positions and report zero standalone deletes.
-    check({kDeleteOperation, kDeleteOperation}, {kUpdateOperation, kUpdateOperation}, 2, 2, 0);
-    check({kUpdateOperation, kUpdateOperation}, {kDeleteOperation, kDeleteOperation}, 2, 2, 0);
+    ASSERT_NO_FATAL_FAILURE(check({kDeleteOperation, kDeleteOperation},
+                                  {kUpdateOperation, kUpdateOperation}, 2, 2, 0));
+    ASSERT_NO_FATAL_FAILURE(check({kUpdateOperation, kUpdateOperation},
+                                  {kDeleteOperation, kDeleteOperation}, 2, 2, 0));
+    // The insert-only block passes through. A mixed block must filter operations with row ids.
+    ASSERT_NO_FATAL_FAILURE(check({kInsertOperation, kInsertOperation},
+                                  {kInsertOperation, kDeleteOperation, kUpdateOperation}, 4, 2, 1));
+    // Equal row positions in different files are independent. Only one file carries the count.
+    ASSERT_NO_FATAL_FAILURE(
+            check({kDeleteOperation}, {kUpdateOperation, kDeleteOperation}, 1, 3, 2, true));
 }
 
 TEST_F(VIcebergMergeSinkTest, TestRollingUpgradeWriterOmissionFenceIsVariantOnly) {

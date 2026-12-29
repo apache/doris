@@ -128,12 +128,10 @@ Status VIcebergMergeSink::write(RuntimeState* state, Block& block) {
     }
 
     const auto& op_column = output_block.get_by_position(_operation_idx).column;
-    const auto* op_data = remove_nullable(op_column).get();
+    const auto op_data = remove_nullable(op_column);
 
     IColumn::Filter delete_filter(output_block.rows(), 0);
     IColumn::Filter insert_filter(output_block.rows(), 0);
-    bool has_delete = false;
-    bool has_insert = false;
     size_t delete_rows = 0;
     size_t insert_rows = 0;
     size_t delete_only_rows = 0;
@@ -147,7 +145,6 @@ Status VIcebergMergeSink::write(RuntimeState* state, Block& block) {
         }
         if (delete_op) {
             delete_filter[i] = 1;
-            has_delete = true;
             ++delete_rows;
             if (op == kDeleteOperation) {
                 ++delete_only_rows;
@@ -155,7 +152,6 @@ Status VIcebergMergeSink::write(RuntimeState* state, Block& block) {
         }
         if (insert_op) {
             insert_filter[i] = 1;
-            has_insert = true;
             ++insert_rows;
         }
     }
@@ -175,7 +171,7 @@ Status VIcebergMergeSink::write(RuntimeState* state, Block& block) {
     // A delete-only plan omits the data writer, which it does not need and which a BE before Variant
     // writes could not open for a Variant target schema. Reject a mismatched FE plan before
     // dereferencing it.
-    if (has_insert && !_writes_data_files) {
+    if (insert_rows != 0 && !_writes_data_files) {
         return Status::InternalError(
                 "Iceberg delete-only merge sink received a data insert operation");
     }
@@ -185,27 +181,31 @@ Status VIcebergMergeSink::write(RuntimeState* state, Block& block) {
     skip_io = _skip_io;
 #endif
 
-    if (has_delete && !skip_io) {
-        Block delete_block = output_block;
-        std::vector<int> delete_indices {_row_id_idx};
-        delete_block.erase_not_in(delete_indices);
-        Block::filter_block_internal(&delete_block, delete_filter);
+    if (delete_rows != 0 && !skip_io) {
+        const bool all_delete = delete_rows == output_block.rows();
+        Block delete_block {output_block.get_by_position(_row_id_idx)};
+        if (!all_delete) {
+            Block::filter_block_internal(&delete_block, delete_filter);
+        }
         // An unchecked MERGE can repeat a target position. Only blocks with standalone DELETEs
         // need to distinguish their actions from UPDATEs in the delete writer.
         ColumnPtr unchecked_operations;
         if (!_require_merge_cardinality_check && delete_only_rows != 0) {
-            unchecked_operations = op_data->filter(delete_filter, delete_rows);
+            unchecked_operations =
+                    all_delete ? op_data : op_data->filter(delete_filter, delete_rows);
         }
         RETURN_IF_ERROR(_delete_writer->write(delete_block, unchecked_operations.get()));
     }
 
-    if (has_insert && !skip_io) {
+    if (insert_rows != 0 && !skip_io) {
         if (_data_column_indices.empty()) {
             return Status::InternalError("Iceberg merge sink has no data columns for insert");
         }
         Block insert_block = output_block;
         insert_block.erase_not_in(_data_column_indices);
-        Block::filter_block_internal(&insert_block, insert_filter);
+        if (insert_rows != output_block.rows()) {
+            Block::filter_block_internal(&insert_block, insert_filter);
+        }
         RETURN_IF_ERROR(_table_writer->write_prepared_block(insert_block));
     }
 
