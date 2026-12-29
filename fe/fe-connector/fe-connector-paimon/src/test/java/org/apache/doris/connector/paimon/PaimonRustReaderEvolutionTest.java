@@ -81,10 +81,30 @@ public class PaimonRustReaderEvolutionTest {
     public void testFormattedString() throws Exception {
         for (DataType source : Arrays.asList(DataTypes.FLOAT(), DataTypes.DOUBLE(), DataTypes.TIME(3),
                 DataTypes.TIMESTAMP(3), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3))) {
-            for (DataType target : Arrays.asList(DataTypes.STRING(), DataTypes.VARCHAR(30), DataTypes.CHAR(30))) {
+            assertPadding(source, DataTypes.CHAR(30), !source.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE));
+            for (DataType target : Arrays.asList(DataTypes.STRING(), DataTypes.VARCHAR(30))) {
                 assertNestedEvolution(source, target, !source.is(DataTypeRoot.TIMESTAMP_WITH_LOCAL_TIME_ZONE));
             }
         }
+    }
+
+    @Test
+    public void testFixedWidthEvolution() throws Exception {
+        assertPadding(DataTypes.INT(), DataTypes.CHAR(3), true);
+        assertPadding(DataTypes.CHAR(3), DataTypes.CHAR(10), true);
+        assertPadding(DataTypes.BYTES(), DataTypes.BINARY(8), true);
+    }
+
+    private void assertPadding(DataType source, DataType target, boolean scalar) throws Exception {
+        Assertions.assertEquals(scalar, canRead(source, target));
+        DataType oldRow = DataTypes.ROW(DataTypes.FIELD(2, "a", source));
+        DataType newRow = DataTypes.ROW(DataTypes.FIELD(2, "a", target));
+        Assertions.assertEquals(scalar, canRead(oldRow, newRow));
+        Assertions.assertFalse(canRead(DataTypes.ARRAY(source), DataTypes.ARRAY(target)));
+        Assertions.assertFalse(canRead(DataTypes.ARRAY(oldRow), DataTypes.ARRAY(newRow)));
+        Assertions.assertFalse(canRead(DataTypes.MAP(source, DataTypes.INT()), DataTypes.MAP(target, DataTypes.INT())));
+        Assertions.assertFalse(canRead(DataTypes.MAP(DataTypes.INT(), source), DataTypes.MAP(DataTypes.INT(), target)));
+        Assertions.assertTrue(canRead(DataTypes.ARRAY(newRow), DataTypes.ARRAY(newRow)));
     }
 
     @Test
@@ -138,7 +158,6 @@ public class PaimonRustReaderEvolutionTest {
         assertNestedEvolution(DataTypes.DATE(), DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3), false);
         assertNestedEvolution(DataTypes.TIMESTAMP(6), DataTypes.TIMESTAMP(3), true);
         assertNestedEvolution(DataTypes.VARCHAR(10), DataTypes.VARCHAR(3), true);
-        assertNestedEvolution(DataTypes.CHAR(3), DataTypes.CHAR(10), true);
     }
 
     @Test

@@ -144,7 +144,7 @@ final class PaimonRustReaderCapabilities {
             TableSchema source = table.schemaManager().schema(id);
             if (source != null && hasCompatibleSchemaVersion(source)) {
                 return new FileSchema(source, !hasIncompatibleEvolution(
-                        source.fields(), schema.fields(), PaimonRustReaderCapabilities::unsupportedCast));
+                        source.fields(), schema.fields(), false, PaimonRustReaderCapabilities::unsupportedCast));
             }
         } catch (RuntimeException e) {
             // A missing historical schema cannot establish compatibility for either path.
@@ -187,14 +187,14 @@ final class PaimonRustReaderCapabilities {
     }
 
     static boolean hasIncompatibleEvolution(List<DataField> oldFields, List<DataField> newFields,
-            BiPredicate<DataType, DataType> unsupported) {
+            boolean repeated, BiPredicate<DataType, DataType> unsupported) {
         Map<Integer, DataType> oldTypes = new HashMap<>();
         for (DataField field : oldFields) {
             oldTypes.put(field.id(), field.type());
         }
         for (DataField field : newFields) {
             DataType oldType = oldTypes.get(field.id());
-            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), unsupported)) {
+            if (oldType != null && hasIncompatibleEvolution(oldType, field.type(), repeated, unsupported)) {
                 return true;
             }
         }
@@ -202,25 +202,28 @@ final class PaimonRustReaderCapabilities {
     }
 
     private static boolean hasIncompatibleEvolution(DataType oldType, DataType newType,
-            BiPredicate<DataType, DataType> unsupported) {
+            boolean repeated, BiPredicate<DataType, DataType> unsupported) {
         if (oldType.equalsIgnoreNullable(newType)) {
             return false;
         }
         if (oldType instanceof RowType && newType instanceof RowType) {
             return hasIncompatibleEvolution(((RowType) oldType).getFields(),
-                    ((RowType) newType).getFields(), unsupported);
+                    ((RowType) newType).getFields(), repeated, unsupported);
         }
         if (oldType instanceof ArrayType && newType instanceof ArrayType) {
             return hasIncompatibleEvolution(((ArrayType) oldType).getElementType(),
-                    ((ArrayType) newType).getElementType(), unsupported);
+                    ((ArrayType) newType).getElementType(), true, unsupported);
         }
         if (oldType instanceof MapType && newType instanceof MapType) {
             MapType oldMap = (MapType) oldType;
             MapType newMap = (MapType) newType;
-            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), unsupported)
-                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), unsupported);
+            return hasIncompatibleEvolution(oldMap.getKeyType(), newMap.getKeyType(), true, unsupported)
+                    || hasIncompatibleEvolution(oldMap.getValueType(), newMap.getValueType(), true, unsupported);
         }
-        return unsupported.test(oldType, newType);
+        // Rust pads every element before filtering or merging. File rows do not bound the
+        // number of elements inside an array or map, even through intermediate ROW fields.
+        return (repeated && newType.isAnyOf(DataTypeRoot.CHAR, DataTypeRoot.BINARY))
+                || unsupported.test(oldType, newType);
     }
 
     private static boolean unsupportedCast(DataType oldType, DataType newType) {

@@ -370,6 +370,46 @@ public class PaimonRustReaderCompatibilityTest {
         assertRead(evolved, rust, row -> row.getString(0).toString(), List.of("abc", "\u00a0"));
     }
 
+    @ParameterizedTest
+    @CsvSource({"scan.ignore-lost-files,true", "scan.ignore-corrupt-files,true",
+            "scan.ignore-lost-files,false", "scan.ignore-corrupt-files,false"})
+    public void testIgnoredFilesDuringEvolution(String option, boolean ignore) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("v", DataTypes.VARCHAR(10)),
+                Map.of("bucket", "-1", "write-only", "true", option, Boolean.toString(ignore)));
+        commit(table, GenericRow.of(BinaryString.fromString("abcdef")));
+        DataSplit old = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        Path path = new Path(old.bucketPath(), old.dataFiles().get(0).fileName());
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(evolved, GenericRow.of(BinaryString.fromString("new")));
+        if (ignore) {
+            if ("scan.ignore-lost-files".equals(option)) {
+                Assertions.assertTrue(table.fileIO().delete(path, false));
+            } else {
+                table.fileIO().overwriteFileUtf8(path, "incomplete");
+            }
+        }
+        assertRead(evolved, !ignore, row -> row.getString(0).toString(),
+                ignore ? List.of("new") : List.of("abc", "new"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"0.05", "0.05d", "0x1.0p-1"})
+    public void testRowSidecarEvolution(String ratio) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("v", DataTypes.VARCHAR(10)),
+                Map.of("bucket", "-1", "row-tracking.enabled", "true", "data-evolution.enabled", "true",
+                        "data-evolution.row-sidecar.enabled", "true",
+                        "data-evolution.row-sidecar.max-selection-ratio", ratio));
+        commit(table, GenericRow.of(BinaryString.fromString("abcdef")));
+        DataSplit original = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertTrue(original.dataFiles().get(0).extraFiles().stream().anyMatch(f -> f.endsWith(".row")));
+        // The extra decoder only restricts newly admitted reads.
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead(original));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(evolved, false, row -> row.getString(0).toString(), List.of("abc"));
+    }
+
     @Test
     public void rowDecoderReadsDroppedTimestampBeforeProjection() throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())

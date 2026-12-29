@@ -55,7 +55,7 @@ final class PaimonRustReaderExpansion {
     private static final int MAX_MERGE_FILES = 256;
     private static final int MAX_MERGE_ROWS = 64 * 1024;
     private static final int MAX_MERGE_BYTES = 64 * 1024 * 1024;
-    private final FileStoreTable table;
+    private final boolean dataEvolution;
     private final TableSchema schema;
     private final PaimonMergeSections mergeSections;
     private final boolean tableCompatible;
@@ -85,10 +85,10 @@ final class PaimonRustReaderExpansion {
 
     PaimonRustReaderExpansion(FileStoreTable table, Set<Integer> readFieldIds, LongFunction<TableSchema> fileSchema) {
         this.fileSchema = fileSchema;
-        this.table = table;
         this.schema = table.schema();
         this.mergeSections = new PaimonMergeSections(table);
         CoreOptions options = table.coreOptions();
+        dataEvolution = options.dataEvolutionEnabled();
         lookup = options.changelogProducer() == CoreOptions.ChangelogProducer.LOOKUP;
         ignorePersistedDeletes = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 && options.ignoreDelete();
@@ -111,7 +111,9 @@ final class PaimonRustReaderExpansion {
         // Both merge_map and distinct ROW equality can scan all keys for each entry.
         // Keep the original small merge limits even for insert-only collections.
         quadraticMaps = reducers.stream().anyMatch(field -> comparesMapEntries(field, schema.options()));
-        tableCompatible = compatibleOptions(schema, reducers);
+        // Java can skip unavailable inputs. Rust would abort the whole split on the first read error.
+        tableCompatible = !options.scanIgnoreLostFile() && !options.scanIgnoreCorruptFile()
+                && compatibleOptions(schema, reducers);
     }
 
     private static List<DataField> mergeInputs(TableSchema schema, CoreOptions options, Set<Integer> readFieldIds) {
@@ -269,10 +271,10 @@ final class PaimonRustReaderExpansion {
             }
             String format = DataFilePathFactory.formatIdentifier(file.fileName());
             FileSupport source = fileSupport(file.schemaId(), format);
-            // Sparse data-evolution reads can switch to a ROW sidecar after split planning.
-            boolean rowSidecar = !file.extraFiles().isEmpty() && table.coreOptions().dataEvolutionEnabled()
-                    && file.extraFiles().stream().anyMatch(name -> name.endsWith(".row"));
-            if (!source.compatible() || (rowSidecar && !fileSupport(file.schemaId(), "row").compatible())) {
+            // A ROW companion can replace the planned decoder at runtime. The SDKs also
+            // parse its selection thresholds differently, even on a full scan.
+            if (!source.compatible() || (dataEvolution && file.extraFiles().stream()
+                    .anyMatch(name -> name.endsWith(".row")))) {
                 return false;
             }
             if (merge && ((incompatibleRetractions && file.deleteRowCount().orElse(-1L) != 0L)
@@ -354,7 +356,7 @@ final class PaimonRustReaderExpansion {
                 }
             }
             if (key.id() != schema.id() && PaimonRustReaderCapabilities.hasIncompatibleEvolution(
-                    source.fields(), schema.fields(), (from, to) -> unsupportedCast(from, to, avro || row))) {
+                    source.fields(), schema.fields(), false, (from, to) -> unsupportedCast(from, to, avro || row))) {
                 return FileSupport.INCOMPATIBLE;
             }
             return new FileSupport(true, Set.copyOf(names));
