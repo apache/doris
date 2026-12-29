@@ -63,7 +63,8 @@ public:
         if constexpr (Mode == CastModeType::NonStrictMode) {
             auto nullable_col_to = create_empty_nullable_column(nested_to_type);
             // may write nulls to nullable_col_to
-            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, {}));
+            RETURN_IF_ERROR(
+                    serde->from_string_batch(*col_from, *nullable_col_to, {}, parent_null_map));
             target_column.column = std::move(nullable_col_to);
         } else if constexpr (Mode == CastModeType::StrictMode) {
             MutableColumnPtr column_to = nested_to_type->create_column();

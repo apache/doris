@@ -19,10 +19,13 @@
 #include "core/column/column_const.h"
 #include "core/column/column_struct.h"
 #include "core/data_type/data_type_array.h"
+#include "core/data_type/data_type_date.h"
 #include "core/data_type/data_type_date_or_datetime_v2.h"
+#include "core/data_type/data_type_date_time.h"
 #include "core/data_type/data_type_decimal.h"
 #include "core/data_type/data_type_file.h"
 #include "core/data_type/data_type_ipv4.h"
+#include "core/data_type/data_type_ipv6.h"
 #include "core/data_type/data_type_jsonb.h"
 #include "core/data_type/data_type_map.h"
 #include "core/data_type/data_type_number.h"
@@ -295,14 +298,11 @@ TEST_F(FunctionCastTest, jsonb_destination_reuses_parser_across_string_rows) {
     }
 }
 
-namespace {
+namespace cast_null_mask_test_detail {
 
 void check_all_null_string_cast(FunctionContext* ctx,
                                 const CastWrapper::FunctionContextWrapperType& fn,
-                                const DataTypePtr& from_type, const DataTypePtr& target,
-                                const DataTypePtr& to_type) {
-    auto default_value = target->create_column();
-    default_value->insert_default();
+                                const DataTypePtr& from_type, const DataTypePtr& to_type) {
     auto all_null_col = ColumnHelper::create_nullable_column<DataTypeString>(
             {"not_valid", "{bad", "99999999999999999999", ""}, {1, 1, 1, 1});
     Block block = {{std::move(all_null_col), from_type, "from"}, {nullptr, to_type, "to"}};
@@ -312,25 +312,25 @@ void check_all_null_string_cast(FunctionContext* ctx,
     ASSERT_EQ(result.size(), 4);
     for (size_t i = 0; i < 4; ++i) {
         EXPECT_TRUE(result.is_null_at(i));
-        EXPECT_EQ(result.get_nested_column().compare_at(i, 0, *default_value, 1), 0);
     }
 }
 
-void check_mixed_valid_string_cast(FunctionContext* ctx,
-                                   const CastWrapper::FunctionContextWrapperType& fn,
-                                   const DataTypePtr& from_type, const DataTypePtr& to_type,
-                                   const std::string& valid_input) {
-    auto mixed_valid_col = ColumnHelper::create_nullable_column<DataTypeString>(
-            {"not_valid", "{bad", "99999999999999999999", valid_input}, {1, 1, 1, 0});
-    Block block = {{std::move(mixed_valid_col), from_type, "from"}, {nullptr, to_type, "to"}};
+void check_sparse_valid_string_cast(FunctionContext* ctx,
+                                    const CastWrapper::FunctionContextWrapperType& fn,
+                                    const DataTypePtr& from_type, const DataTypePtr& to_type,
+                                    const std::string& valid_input) {
+    auto sparse_valid_col = ColumnHelper::create_nullable_column<DataTypeString>(
+            {"not_valid", valid_input, "{bad_long_hidden_payload", valid_input}, {1, 0, 1, 0});
+    Block block = {{std::move(sparse_valid_col), from_type, "from"}, {nullptr, to_type, "to"}};
     ASSERT_TRUE(fn(ctx, block.get_by_position(0), block.get_by_position(1), block.rows(), nullptr)
                         .ok());
     const auto& result = assert_cast<const ColumnNullable&>(*block.get_by_position(1).column);
     ASSERT_EQ(result.size(), 4);
     EXPECT_TRUE(result.is_null_at(0));
-    EXPECT_TRUE(result.is_null_at(1));
+    EXPECT_FALSE(result.is_null_at(1));
     EXPECT_TRUE(result.is_null_at(2));
     EXPECT_FALSE(result.is_null_at(3));
+    EXPECT_EQ(result.get_nested_column().compare_at(1, 3, result.get_nested_column(), 1), 0);
 }
 
 void check_mixed_invalid_string_cast(FunctionContext* ctx,
@@ -351,9 +351,9 @@ void check_mixed_invalid_string_cast(FunctionContext* ctx,
     }
 }
 
-void verify_all_null_string_cast_mode(RuntimeState* state, const DataTypePtr& from_type,
-                                      const DataTypePtr& target, const std::string& valid_input,
-                                      bool strict) {
+void verify_string_cast_null_mask_mode(RuntimeState* state, const DataTypePtr& from_type,
+                                       const DataTypePtr& target, const std::string& valid_input,
+                                       bool strict) {
     const auto to_type = make_nullable(target);
     SCOPED_TRACE(from_type->get_name() + " -> " + target->get_name() +
                  (strict ? " strict" : " non-strict"));
@@ -361,21 +361,109 @@ void verify_all_null_string_cast_mode(RuntimeState* state, const DataTypePtr& fr
     ctx->set_enable_strict_mode(strict);
     auto fn = get_cast_wrapper(ctx.get(), from_type, to_type);
     ASSERT_TRUE(fn != nullptr);
-    check_all_null_string_cast(ctx.get(), fn, from_type, target, to_type);
-    check_mixed_valid_string_cast(ctx.get(), fn, from_type, to_type, valid_input);
+    check_all_null_string_cast(ctx.get(), fn, from_type, to_type);
+    check_sparse_valid_string_cast(ctx.get(), fn, from_type, to_type, valid_input);
     check_mixed_invalid_string_cast(ctx.get(), fn, from_type, to_type, strict);
 }
 
-void verify_all_null_string_cast_case(RuntimeState* state, const DataTypePtr& from_type,
-                                      const DataTypePtr& target, const std::string& valid_input) {
+void verify_string_cast_null_mask_case(RuntimeState* state, const DataTypePtr& from_type,
+                                       const DataTypePtr& target, const std::string& valid_input) {
     for (bool strict : {false, true}) {
-        verify_all_null_string_cast_mode(state, from_type, target, valid_input, strict);
+        verify_string_cast_null_mask_mode(state, from_type, target, valid_input, strict);
     }
 }
 
-} // namespace
+void verify_serde_from_string_batch_null_map(const DataTypePtr& target, const std::string& valid_a,
+                                             const std::string& valid_b,
+                                             const DataTypeSerDe::FormatOptions& options) {
+    SCOPED_TRACE(target->get_name());
+    auto serde = target->get_serde();
 
-TEST_F(FunctionCastTest, all_null_string_fast_path_scalar_and_complex_targets) {
+    auto expected_input = ColumnString::create();
+    expected_input->insert_data(valid_a.data(), valid_a.size());
+    expected_input->insert_data(valid_b.data(), valid_b.size());
+    auto expected_col = create_empty_nullable_column(target);
+    ASSERT_TRUE(serde->from_string_batch(*expected_input, *expected_col, options).ok());
+    ASSERT_FALSE(expected_col->is_null_at(0));
+    ASSERT_FALSE(expected_col->is_null_at(1));
+
+    // Interleave masked valid rows, unmasked valid rows, masked invalid rows of different length,
+    // and unmasked invalid rows so offset tracking and null-map skipping are both exercised.
+    auto sparse_input = ColumnString::create();
+    const std::vector<std::string> rows = {valid_a, valid_a, "not_a_valid_value_payload", "bad",
+                                           valid_b};
+    for (const auto& s : rows) {
+        sparse_input->insert_data(s.data(), s.size());
+    }
+    const NullMap sparse_mask = {1, 0, 1, 0, 0};
+    auto sparse_col = create_empty_nullable_column(target);
+    ASSERT_TRUE(
+            serde->from_string_batch(*sparse_input, *sparse_col, options, sparse_mask.data()).ok());
+    ASSERT_EQ(sparse_col->size(), 5);
+    EXPECT_TRUE(sparse_col->is_null_at(0));
+    EXPECT_FALSE(sparse_col->is_null_at(1));
+    EXPECT_TRUE(sparse_col->is_null_at(2));
+    EXPECT_TRUE(sparse_col->is_null_at(3));
+    EXPECT_FALSE(sparse_col->is_null_at(4));
+    EXPECT_EQ(
+            sparse_col->get_nested_column().compare_at(1, 0, expected_col->get_nested_column(), 1),
+            0);
+    EXPECT_EQ(
+            sparse_col->get_nested_column().compare_at(4, 1, expected_col->get_nested_column(), 1),
+            0);
+
+    // All-NULL mask over valid strings must produce all NULL rows without parsing them.
+    const NullMap all_null_mask = {1, 1, 1, 1, 1};
+    auto all_null_col = create_empty_nullable_column(target);
+    ASSERT_TRUE(
+            serde->from_string_batch(*sparse_input, *all_null_col, options, all_null_mask.data())
+                    .ok());
+    ASSERT_EQ(all_null_col->size(), 5);
+    for (size_t i = 0; i < 5; ++i) {
+        EXPECT_TRUE(all_null_col->is_null_at(i));
+    }
+}
+
+} // namespace cast_null_mask_test_detail
+
+TEST_F(FunctionCastTest, from_string_batch_respects_null_map_for_all_serdes) {
+    RuntimeState state;
+    DataTypeSerDe::FormatOptions options;
+    options.timezone = &state.timezone_obj();
+    options.converted_from_string = true;
+
+    struct SerdeCase {
+        DataTypePtr target;
+        std::string valid_a;
+        std::string valid_b;
+    };
+    const std::vector<SerdeCase> cases = {
+            {std::make_shared<DataTypeBool>(), "true", "false"},
+            {std::make_shared<DataTypeInt32>(), "42", "-7"},
+            {std::make_shared<DataTypeFloat64>(), "3.5", "-1.25"},
+            {std::make_shared<DataTypeDecimal32>(9, 2), "12.34", "56.78"},
+            {std::make_shared<DataTypeDate>(), "2024-01-15", "2024-02-20"},
+            {std::make_shared<DataTypeDateTime>(), "2024-01-15 10:20:30", "2024-02-20 11:22:33"},
+            {std::make_shared<DataTypeDateV2>(), "2024-01-15", "2024-02-20"},
+            {std::make_shared<DataTypeDateTimeV2>(6), "2024-01-15 10:20:30.123456",
+             "2024-02-20 11:22:33.654321"},
+            {std::make_shared<DataTypeTimeV2>(6), "10:20:30.123456", "11:22:33.654321"},
+            {std::make_shared<DataTypeTimeStampTz>(6), "2024-01-15 10:20:30+00:00",
+             "2024-02-20 11:22:33+00:00"},
+            {std::make_shared<DataTypeTimeStampNs>(), "2024-01-15 10:20:30.123456789",
+             "2024-02-20 11:22:33.987654321"},
+            {std::make_shared<DataTypeIPv4>(), "127.0.0.1", "10.0.0.1"},
+            {std::make_shared<DataTypeIPv6>(), "::1", "2001:db8::1"},
+            {std::make_shared<DataTypeUUID>(), "00000000-0000-0000-0000-000000000001",
+             "00000000-0000-0000-0000-000000000002"},
+    };
+    for (const auto& tc : cases) {
+        ASSERT_NO_FATAL_FAILURE(cast_null_mask_test_detail::verify_serde_from_string_batch_null_map(
+                tc.target, tc.valid_a, tc.valid_b, options));
+    }
+}
+
+TEST_F(FunctionCastTest, string_cast_null_mask_scalar_jsonb_and_complex_targets) {
     const auto str_type = std::make_shared<DataTypeString>();
     const auto from_type = make_nullable(str_type);
     const auto int_nullable = make_nullable(std::make_shared<DataTypeInt32>());
@@ -404,12 +492,12 @@ TEST_F(FunctionCastTest, all_null_string_fast_path_scalar_and_complex_targets) {
     };
     RuntimeState state;
     for (const auto& tc : cases) {
-        ASSERT_NO_FATAL_FAILURE(
-                verify_all_null_string_cast_case(&state, from_type, tc.target, tc.valid_input));
+        ASSERT_NO_FATAL_FAILURE(cast_null_mask_test_detail::verify_string_cast_null_mask_case(
+                &state, from_type, tc.target, tc.valid_input));
     }
 }
 
-TEST_F(FunctionCastTest, all_null_string_fast_path_excludes_file_complex_targets) {
+TEST_F(FunctionCastTest, all_null_string_cast_rejects_file_complex_targets) {
     const auto from_type = make_nullable(std::make_shared<DataTypeString>());
     const auto file_nullable = make_nullable(std::make_shared<DataTypeFile>());
     const DataTypes unsupported_targets = {
@@ -434,7 +522,7 @@ TEST_F(FunctionCastTest, all_null_string_fast_path_excludes_file_complex_targets
     }
 }
 
-TEST_F(FunctionCastTest, all_null_string_fast_path_const_and_char_varchar_sources) {
+TEST_F(FunctionCastTest, string_cast_null_mask_const_and_char_varchar_sources) {
     const auto str_from = make_nullable(std::make_shared<DataTypeString>());
     const auto int_target = std::make_shared<DataTypeInt32>();
     const auto int_to = make_nullable(int_target);
@@ -458,13 +546,13 @@ TEST_F(FunctionCastTest, all_null_string_fast_path_const_and_char_varchar_source
         EXPECT_TRUE(out->only_null());
     }
 
-    // CHAR and VARCHAR sources share the same is_string_type() fast path and fallback behavior.
+    // CHAR and VARCHAR sources share the same non-strict/strict null_map skipping path.
     const DataTypes string_sources = {
             make_nullable(std::make_shared<DataTypeString>(16, TYPE_CHAR)),
             make_nullable(std::make_shared<DataTypeString>(16, TYPE_VARCHAR))};
     for (const auto& from_type : string_sources) {
-        ASSERT_NO_FATAL_FAILURE(
-                verify_all_null_string_cast_case(&state, from_type, int_target, "42"));
+        ASSERT_NO_FATAL_FAILURE(cast_null_mask_test_detail::verify_string_cast_null_mask_case(
+                &state, from_type, int_target, "42"));
     }
 }
 

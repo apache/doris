@@ -262,30 +262,15 @@ WrapperType prepare_remove_nullable(const CastOptions& options, const DataTypePt
         const bool replace_null_data_to_default = need_replace_null_data_to_default(
                 options, from_type_not_nullable, to_type_not_nullable);
         auto nested_wrapper = prepare_impl(options, from_type_not_nullable, to_type_not_nullable);
-        const auto to_pt = to_type_not_nullable->get_primitive_type();
-        const bool can_fast_all_null_string_cast =
-                is_string_type(from_type_not_nullable->get_primitive_type()) &&
-                (is_number(to_pt) || is_date_type(to_pt) || is_time_type(to_pt) ||
-                 is_timestamptz_type(to_pt) || is_timestamp_ns_type(to_pt) || is_ip(to_pt) ||
-                 to_pt == TYPE_UUID || to_pt == TYPE_JSONB ||
-                 ((to_pt == TYPE_ARRAY || to_pt == TYPE_MAP || to_pt == TYPE_STRUCT) &&
-                  !contains_file_type(to_type_not_nullable)));
 
         return [nested_wrapper = std::move(nested_wrapper), from_type_not_nullable,
-                to_type_not_nullable, to_type, replace_null_data_to_default,
-                can_fast_all_null_string_cast](
+                to_type_not_nullable, replace_null_data_to_default](
                        RuntimeState* state, const ColumnWithTypeAndName& source,
                        ColumnWithTypeAndName& target, size_t input_rows_count,
                        const NullMap::value_type* parent_null_map = nullptr) {
             NullableColumnInfo source_info;
             if (source.type->is_nullable()) {
                 source_info = source.get_nullable_column_info();
-            }
-            if (can_fast_all_null_string_cast && source_info.only_null && !source_info.is_const) {
-                auto res_col = to_type->create_column();
-                res_col->insert_many_defaults(input_rows_count);
-                target.column = std::move(res_col);
-                return Status::OK();
             }
             auto nested_source =
                     source_info.is_nullable

@@ -130,7 +130,7 @@ public:
         auto serde = nested_to_type->get_serde();
         if constexpr (Mode == CastModeType::NonStrictMode) {
             auto nullable_col_to = create_empty_nullable_column(nested_to_type);
-            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, {}));
+            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, {}, null_map));
             target_column.column = std::move(nullable_col_to);
         } else {
             MutableColumnPtr column_to = nested_to_type->create_column();

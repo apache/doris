@@ -70,7 +70,8 @@ public:
         } else {
             auto nullable_col_to = create_empty_nullable_column(nested_to_type);
             // may write nulls to nullable_col_to
-            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, options));
+            RETURN_IF_ERROR(serde->from_string_batch(*col_from, *nullable_col_to, options,
+                                                     parent_null_map));
             target_column.column = std::move(nullable_col_to);
         }
 

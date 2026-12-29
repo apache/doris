@@ -55,9 +55,9 @@ public:
                                    const FormatOptions& options) const override;
 
     /// these functions are for both TYPE_DATE and TYPE_DATETIME. we set field according to T.
-    Status from_string_batch(
-            const ColumnString& str, ColumnNullable& column,
-            const typename DataTypeNumberSerDe<T>::FormatOptions& options) const final;
+    Status from_string_batch(const ColumnString& str, ColumnNullable& column,
+                             const typename DataTypeNumberSerDe<T>::FormatOptions& options,
+                             const NullMap::value_type* null_map = nullptr) const final;
 
     Status from_string_strict_mode_batch(
             const ColumnString& str, IColumn& column,

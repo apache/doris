@@ -183,7 +183,8 @@ Status DataTypeTimeV2SerDe::write_column_to_mysql_binary(const IColumn& column,
 // NOLINTBEGIN(readability-function-size)
 // NOLINTBEGIN(readability-function-cognitive-complexity)
 Status DataTypeTimeV2SerDe::from_string_batch(const ColumnString& col_str, ColumnNullable& col_res,
-                                              const FormatOptions& options) const {
+                                              const FormatOptions& options,
+                                              const NullMap::value_type* null_map) const {
     auto& col_data = assert_cast<ColumnTimeV2&>(col_res.get_nested_column());
     auto& col_nullmap = col_res.get_null_map_column();
     size_t row = col_str.size();
@@ -191,6 +192,11 @@ Status DataTypeTimeV2SerDe::from_string_batch(const ColumnString& col_str, Colum
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
     for (size_t i = 0; i < row; ++i) {
+        if (null_map && null_map[i]) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = 0;
+            continue;
+        }
         auto str = col_str.get_data_at(i);
         TimeValue::TimeType res;
         // set false to `is_strict`, it will not set error code cuz we dont need then speed up the process.

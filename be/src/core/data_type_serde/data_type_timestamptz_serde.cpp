@@ -251,7 +251,8 @@ Status DataTypeTimeStampTzSerDe::from_olap_string(const std::string& str, Field&
 
 Status DataTypeTimeStampTzSerDe::from_string_batch(const ColumnString& col_str,
                                                    ColumnNullable& col_res,
-                                                   const FormatOptions& options) const {
+                                                   const FormatOptions& options,
+                                                   const NullMap::value_type* null_map) const {
     auto& col_data = assert_cast<ColumnTimeStampTz&>(col_res.get_nested_column());
     auto& col_nullmap = col_res.get_null_map_column();
     size_t row = col_str.size();
@@ -259,6 +260,11 @@ Status DataTypeTimeStampTzSerDe::from_string_batch(const ColumnString& col_str,
 
     CastParameters params {.status = Status::OK(), .is_strict = false};
     for (size_t i = 0; i < row; ++i) {
+        if (null_map && null_map[i]) {
+            col_nullmap.get_data()[i] = true;
+            col_data.get_data()[i] = TimestampTzValue(TimestampTzValue::default_column_value());
+            continue;
+        }
         auto str = col_str.get_data_at(i);
         TimestampTzValue res;
         if (!CastToTimestampTz::from_string(str, res, params, options.timezone, _scale))

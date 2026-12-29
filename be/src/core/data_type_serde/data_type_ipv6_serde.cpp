@@ -225,18 +225,23 @@ Status DataTypeIPv6SerDe::write_column_to_orc(const std::string& timezone, const
 }
 
 Status DataTypeIPv6SerDe::from_string_batch(const ColumnString& str, ColumnNullable& column,
-                                            const FormatOptions& options) const {
+                                            const FormatOptions& options,
+                                            const NullMap::value_type* null_map) const {
     const auto size = str.size();
     column.resize(size);
 
     auto& column_to = assert_cast<ColumnType&>(column.get_nested_column());
     auto& vec_to = column_to.get_data();
-    auto& null_map = column.get_null_map_data();
+    auto& res_null_map = column.get_null_map_data();
 
     CastParameters params;
     params.is_strict = false;
     for (size_t i = 0; i < size; ++i) {
-        null_map[i] = !CastToIPv6::from_string(str.get_data_at(i), vec_to[i], params);
+        if (null_map && null_map[i]) {
+            res_null_map[i] = 1;
+            continue;
+        }
+        res_null_map[i] = !CastToIPv6::from_string(str.get_data_at(i), vec_to[i], params);
     }
     return Status::OK();
 }

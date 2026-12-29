@@ -52,7 +52,8 @@ public:
             auto to_nullable_type = make_nullable(to_type);
             column_to = to_nullable_type->create_column();
             auto& nullable_col_to = assert_cast<ColumnNullable&>(*column_to);
-            RETURN_IF_ERROR(serde->from_string_batch(col_from, nullable_col_to, options));
+            RETURN_IF_ERROR(
+                    serde->from_string_batch(col_from, nullable_col_to, options, parent_null_map));
         } else if constexpr (Mode == CastModeType::StrictMode) {
             column_to = to_type->create_column();
             RETURN_IF_ERROR(serde->from_string_strict_mode_batch(col_from, *column_to, options,

@@ -42,7 +42,7 @@ public:
 
         if constexpr (Mode == CastModeType::NonStrictMode) {
             auto column_to = create_empty_nullable_column(nested_to_type);
-            RETURN_IF_ERROR(serde->from_string_batch(column_from, *column_to, {}));
+            RETURN_IF_ERROR(serde->from_string_batch(column_from, *column_to, {}, parent_null_map));
             target_column.column = std::move(column_to);
         } else {
             auto column_to = nested_to_type->create_column();
