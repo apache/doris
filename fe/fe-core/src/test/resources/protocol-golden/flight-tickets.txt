@@ -1,0 +1,29 @@
+cluster: 42
+token id: T1
+token: flight-test-token
+issued: 1700000000000
+expires: 1700000300000
+
+id: 6699 3
+host: 10.1.2.3
+port: 8060
+ticket: 1a2b-3&10.1.2.3&8060&v1&42&T1&1700000000000&1700000300000&dBM0/bLdGg6goSSoTf1zk9LRF8DndinabI9qJNtx4Mc=
+
+id: -1 -9223372036854775808
+host: doris-be-0.doris-be.svc.cluster.local
+port: 8060
+ticket: ffffffffffffffff-8000000000000000&doris-be-0.doris-be.svc.cluster.local&8060&v1&42&T1&1700000000000&1700000300000&WQL4meNMbNP1Mi5/EKvcx/YC3IK224SRTrF8ogUS7tc=
+
+id: 1 2
+host: 2001:db8::1
+port: 8060
+ticket: 1-2&2001:db8::1&8060&v1&42&T1&1700000000000&1700000300000&aVGoGpQ2cdUgDGhgXD8pzWV2wZ42GTljZf6u4SAwsnY=
+
+id: 1 2
+host: 10.1.2.3
+port: 8060
+ticket: 1-2&10.1.2.3&8060&v1&42&T1&1700000000000&1700000300000&gfkY60xrvE5ay3BCp51NNtugT9vhScQzzRJrXzTi2SY=
+id: 1 3
+host: 10.1.2.4
+port: 8060
+ticket: 1-3&10.1.2.4&8060&v1&42&T1&1700000000000&1700000300000&QgITX1TuIwVfSmEu13lf+8SfiB/T6IdlEQT+Pf/D3mI=

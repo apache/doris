@@ -1189,6 +1189,11 @@ under the License.
               statement end). A bare connector.getMetadata(session) elsewhere in fe-core is a build
               error. See build-support/check-fe-core-metadata-funnel.sh
               (self-test build-support/tests/test-fe-core-metadata-funnel.sh).
+
+              Arch gate: no new references to the client protocols. The MySQL and Arrow Flight SQL
+              code is to move into modules that depend on fe-core, so the rest of fe-core must not
+              reference it. See build-support/check-fe-protocol-boundary.sh
+              (self-test build-support/tests/test-fe-protocol-boundary.sh).
             -->
             <plugin>
                 <groupId>org.codehaus.mojo</groupId>
@@ -1203,6 +1208,19 @@ under the License.
                         </goals>
                         <configuration>
                             <executable>${project.basedir}/../../build-support/check-fe-core-metadata-funnel.sh</executable>
+                            <arguments>
+                                <argument>${project.basedir}</argument>
+                            </arguments>
+                        </configuration>
+                    </execution>
+                    <execution>
+                        <id>check-fe-protocol-boundary</id>
+                        <phase>validate</phase>
+                        <goals>
+                            <goal>exec</goal>
+                        </goals>
+                        <configuration>
+                            <executable>${project.basedir}/../../build-support/check-fe-protocol-boundary.sh</executable>
                             <arguments>
                                 <argument>${project.basedir}</argument>
                             </arguments>
