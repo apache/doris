@@ -2234,6 +2234,61 @@ TEST(ColumnMapperLocalizeFiltersTest, PartiallyMappedStructRootPredicateStaysAbo
     EXPECT_TRUE(request.conjuncts.empty());
 }
 
+TEST(ColumnMapperLocalizeFiltersTest, ArrayMapRequiresTableStructNamesAndOrder) {
+    auto items = [](const std::string& second, bool reordered) {
+        auto a = field_id_col("a", 12, make_nullable(i32()), reordered ? 1 : 0);
+        auto b = field_id_col(second, 13, make_nullable(i32()), reordered ? 0 : 1);
+        if (reordered) {
+            std::swap(a, b);
+        }
+        auto element = struct_col("element", 11, {a, b}, 0);
+        element.type = make_nullable(element.type);
+        auto array = array_col("items", 10, element, 0);
+        array.type = make_nullable(array.type);
+        return array;
+    };
+    enum class Layout { MATCHING, REORDERED, RENAMED, RENAMED_FULL_TYPE_ONLY };
+    auto check_layout = [&](TableColumnMappingMode mode, Layout layout) {
+        const bool reordered = layout == Layout::REORDERED;
+        const bool renamed = layout == Layout::RENAMED || layout == Layout::RENAMED_FULL_TYPE_ONLY;
+        auto table = items("renamed_b", false);
+        auto file = items(renamed ? "b" : "renamed_b", reordered);
+        auto expected = field_id_col("expected", 14, make_nullable(str()), 1);
+        if (mode == TableColumnMappingMode::BY_NAME) {
+            set_name_identifiers(&table, 0);
+            set_name_identifiers(&file, 0);
+            set_name_identifiers(&expected, 1);
+        }
+        if (layout == Layout::RENAMED_FULL_TYPE_ONLY) {
+            table.children.clear();
+        }
+        ASSERT_TRUE(table.type->equals(*file.type));
+        ParquetColumnMapper mapper({.mode = mode});
+        ASSERT_TRUE(mapper.create_mapping({table, expected}, {}, {file, expected}).ok());
+
+        // element_at(array_map(e -> try_cast(e AS STRING), items), 1) = expected
+        auto call = std::make_shared<TestFunctionExpr>(
+                "array_map", make_nullable(std::make_shared<DataTypeArray>(expected.type)),
+                TExprNodeType::LAMBDA_FUNCTION_CALL_EXPR);
+        call->add_child(std::make_shared<TestFunctionExpr>(
+                "e -> try_cast(e AS STRING)", expected.type, TExprNodeType::LAMBDA_FUNCTION_EXPR));
+        call->add_child(table_slot(11, 0, table.type, "items"));
+        auto predicate = binary_predicate(TExprOpcode::EQ, array_element_at(call, expected.type, 1),
+                                          table_slot(12, 1, expected.type, "expected"));
+        TableFilter filter {.conjunct = VExprContext::create_shared(predicate),
+                            .global_indices = {GlobalIndex(0), GlobalIndex(1)}};
+        FileScanRequest request;
+        ASSERT_TRUE(mapper.create_scan_request({filter}, {table, expected}, &request).ok());
+        EXPECT_EQ(mapper.mappings()[0].is_trivial, !reordered);
+        EXPECT_EQ(request.conjuncts.empty(), layout != Layout::MATCHING);
+    };
+    check_layout(TableColumnMappingMode::BY_NAME, Layout::MATCHING);
+    check_layout(TableColumnMappingMode::BY_NAME, Layout::REORDERED);
+    check_layout(TableColumnMappingMode::BY_FIELD_ID, Layout::MATCHING);
+    check_layout(TableColumnMappingMode::BY_FIELD_ID, Layout::RENAMED);
+    check_layout(TableColumnMappingMode::BY_FIELD_ID, Layout::RENAMED_FULL_TYPE_ONLY);
+}
+
 // A physical s.inner=5 must not discard a row whose logical s.inner is a missing child's
 // default (0) or NULL. Exercise literal shortcuts, split-local same-type casts, and RF wrappers.
 TEST(ColumnMapperLocalizeFiltersTest, PartiallyMappedWholeStructShortcutsStayAboveFileReader) {

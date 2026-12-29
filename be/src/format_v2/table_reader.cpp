@@ -2130,8 +2130,30 @@ Status TableReader::_build_partition_prune_block(Block* block) const {
             value_column = column.type->create_column_const(1, *partition_value);
         }
         block->insert({std::move(value_column), column.type, column.name});
+        if (column.is_partition_key && _truncates_partition_strings()) {
+            _truncate_partition_value_for_pruning(block, block->columns() - 1);
+        }
     }
     return Status::OK();
+}
+
+// Partition values come from split metadata without a file width. Both pruning stages
+// must see the same bounded string as the scanner, without changing the split metadata.
+void TableReader::_truncate_partition_value_for_pruning(Block* block, size_t idx) const {
+    if (_runtime_state == nullptr ||
+        !_runtime_state->query_options().truncate_char_or_varchar_columns) {
+        return;
+    }
+    auto& column = block->get_by_position(idx);
+    const auto type = remove_nullable(column.type);
+    if (type->get_primitive_type() != TYPE_CHAR && type->get_primitive_type() != TYPE_VARCHAR) {
+        return;
+    }
+    const auto len = assert_cast<const DataTypeString&>(*type).len();
+    if (len > 0) {
+        column.column = column.column->convert_to_full_column_if_const();
+        _truncate_char_or_varchar_column(block, idx, len);
+    }
 }
 
 Status TableReader::_parse_delete_predicates(const SplitReadOptions& options) {

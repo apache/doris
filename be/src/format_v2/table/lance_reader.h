@@ -66,6 +66,8 @@ public:
     Status close() override;
 
 private:
+    bool _truncates_partition_strings() const override { return false; }
+
     struct DatasetKey {
         std::string uri;
         int64_t version = 0;

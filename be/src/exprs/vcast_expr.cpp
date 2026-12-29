@@ -240,7 +240,7 @@ const std::string& VCastExpr::expr_name() const {
 std::string VCastExpr::debug_string() const {
     std::stringstream out;
     out << cast_name() << " Expr(CAST " << get_child(0)->data_type()->get_name() << " to "
-        << _target_data_type->get_name() << "){";
+        << _data_type->get_name() << "){";
     bool first = true;
     for (const auto& input_expr : children()) {
         if (first) {
