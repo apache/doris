@@ -260,6 +260,18 @@ class CompareLiteralTest extends TestWithFeService {
     }
 
     @Test
+    public void testSignedZero() {
+        checkCompareSameType(0, new DoubleLiteral(-0.0), new DoubleLiteral(0.0));
+        checkCompareSameType(0, new DoubleLiteral(0.0), new DoubleLiteral(-0.0));
+        checkCompareSameType(0, new FloatLiteral(-0.0f), new FloatLiteral(0.0f));
+        checkCompareSameType(0, new FloatLiteral(0.0f), new FloatLiteral(-0.0f));
+        checkCompareSameType(0, new DoubleLiteral(-0.0), new FloatLiteral(0.0f));
+        checkCompareSameType(0, new FloatLiteral(-0.0f), new DoubleLiteral(0.0));
+        checkCompareSameType(-1, new DoubleLiteral(-1.0), new DoubleLiteral(0.0));
+        checkCompareSameType(1, new DoubleLiteral(1.0), new DoubleLiteral(0.0));
+    }
+
+    @Test
     public void testComplex() throws Exception {
         // array type
         checkCompareSameType(0,

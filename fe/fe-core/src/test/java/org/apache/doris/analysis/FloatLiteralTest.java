@@ -64,6 +64,19 @@ public class FloatLiteralTest {
     }
 
     @Test
+    public void testSignedZeroCompareEqualsAndHash() {
+        FloatLiteral negativeZero = new FloatLiteral(-0.0);
+        FloatLiteral positiveZero = new FloatLiteral(0.0);
+        Assertions.assertEquals(0, negativeZero.compareLiteral(positiveZero));
+        Assertions.assertEquals(0, positiveZero.compareLiteral(negativeZero));
+        Assertions.assertEquals(positiveZero, negativeZero);
+        Assertions.assertEquals(negativeZero, positiveZero);
+        Assertions.assertEquals(positiveZero.hashCode(), negativeZero.hashCode());
+        Assertions.assertTrue(new FloatLiteral(-1.0).compareLiteral(positiveZero) < 0);
+        Assertions.assertTrue(new FloatLiteral(1.0).compareLiteral(positiveZero) > 0);
+    }
+
+    @Test
     public void testFloatGetStringValue() {
         Assertions.assertEquals("0", new FloatLiteral(0d, Type.FLOAT).accept(ExprToStringValueVisitor.INSTANCE, StringValueContext.forQuery(FormatOptions.getDefault())));
         Assertions.assertEquals("0", new FloatLiteral(0.0, Type.FLOAT).accept(ExprToStringValueVisitor.INSTANCE, StringValueContext.forQuery(FormatOptions.getDefault())));

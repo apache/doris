@@ -65,7 +65,12 @@ public abstract class NumericLiteral extends Literal implements ComparableLitera
                     || other instanceof DecimalLiteral || other instanceof DecimalV3Literal) {
                 return this.getBigDecimalValue().compareTo(((NumericLiteral) other).getBigDecimalValue());
             }
-            return Double.compare(this.getDouble(), ((Literal) other).getDouble());
+            double left = this.getDouble();
+            double right = ((Literal) other).getDouble();
+            if (left == right) {
+                return 0;
+            }
+            return Double.compare(left, right);
         }
         if (other instanceof NullLiteral) {
             return 1;
