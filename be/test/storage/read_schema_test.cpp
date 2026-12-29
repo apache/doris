@@ -430,10 +430,15 @@ TEST(ReadSchemaTest, TabletColumnFromSlotKeepsTypeDetails) {
     EXPECT_TRUE(char_column.has_default_value());
     EXPECT_EQ("ab", char_column.default_value());
 
-    TabletColumn varchar_column = ReadSchema::tablet_column_from_slot(SlotDescriptor(
-            create_tslot(std::make_shared<DataTypeString>(10, TYPE_VARCHAR), "c", 1)));
+    auto varchar_tslot =
+            create_tslot(make_nullable(std::make_shared<DataTypeString>(10, TYPE_VARCHAR)), "c", 1);
+    varchar_tslot.__set_col_default_value("");
+    TabletColumn varchar_column =
+            ReadSchema::tablet_column_from_slot(SlotDescriptor(varchar_tslot));
     EXPECT_EQ(FieldType::OLAP_FIELD_TYPE_VARCHAR, varchar_column.type());
     EXPECT_EQ(12, varchar_column.length());
+    EXPECT_TRUE(varchar_column.has_default_value());
+    EXPECT_EQ("", varchar_column.default_value());
 
     TabletColumn string_column = ReadSchema::tablet_column_from_slot(SlotDescriptor(
             create_tslot(std::make_shared<DataTypeString>(FE_STRING_LENGTH, TYPE_STRING), "c", 1)));

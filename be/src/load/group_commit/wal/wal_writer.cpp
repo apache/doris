@@ -27,6 +27,7 @@
 #include "io/fs/file_system.h"
 #include "io/fs/file_writer.h"
 #include "io/fs/local_file_system.h"
+#include "io/fs/local_file_writer.h"
 #include "io/fs/path.h"
 #include "load/group_commit/wal/wal_manager.h"
 #include "runtime/cluster_info.h"
@@ -91,9 +92,24 @@ Status WalWriter::init(const io::FileSystemSPtr& fs) {
     if (!exists) {
         RETURN_IF_ERROR(fs->create_directory(parent_path));
     }
-    RETURN_IF_ERROR(fs->create_file(_file_name, &_file_writer));
+    io::FileWriterPtr file_writer;
+    RETURN_IF_ERROR(fs->create_file(_file_name, &file_writer));
+    if (config::group_commit_wal_sync_before_ack) {
+        // Persist the new WAL's directory entry before any load can acknowledge it.
+        // Keeping file_writer local ensures a sync_dir failure aborts and unlinks the file.
+        RETURN_IF_ERROR(io::sync_dir(parent_path));
+    }
+    _file_writer = std::move(file_writer);
     LOG(INFO) << "create wal " << _file_name;
     return Status::OK();
+}
+
+size_t WalWriter::bytes_appended() const {
+    return _file_writer->bytes_appended();
+}
+
+Status WalWriter::sync() {
+    return _file_writer->sync();
 }
 
 Status WalWriter::finalize() {

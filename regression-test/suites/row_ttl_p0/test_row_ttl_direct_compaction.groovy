@@ -38,7 +38,7 @@ suite("test_row_ttl_direct_compaction", "nonConcurrent") {
             "order_qt_gc_after_${vertical}"("SELECT * FROM row_ttl_direct_gc ORDER BY k")
             if (!isCloudMode()) {
                 def metaUrl = sql_return_maparray("SHOW TABLETS FROM row_ttl_direct_gc")[0].MetaUrl
-                def (code, out, err) = curl("GET", metaUrl)
+                def (code, out, err) = opsGet(metaUrl)
                 def physicalRows = parseJson(out.trim()).rs_metas.sum { it.num_rows as long }
                 "qt_gc_physical_${vertical}"("SELECT ${physicalRows} AS physical_rows")
             }

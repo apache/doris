@@ -34,6 +34,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.TreeMap;
 import java.util.function.LongSupplier;
 
 /** Immutable file coordinates carried by the MVCC pin, including across INSERT planning attempts. */
@@ -84,6 +85,12 @@ final class PaimonSchemaPin {
                 pin.put(PREFIX + path + "snapshot", snapshotDigest(data, snapshotId));
             }
         }
+    }
+
+    // Only internal file coordinates participate. They include schema and snapshot digests,
+    // branch shape and fallback history. Map iteration order must not affect a cross-FE fetch.
+    static String fingerprint(Map<String, String> coordinates) {
+        return digest(new TreeMap<>(coordinates).toString());
     }
 
     static void validate(Table table, Map<String, String> pin) {

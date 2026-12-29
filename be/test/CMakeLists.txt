@@ -183,7 +183,9 @@ else()
         -Wl,--whole-archive vector_search_test -Wl,--no-whole-archive)
 endif()
 set_target_properties(doris_be_test PROPERTIES COMPILE_FLAGS "-fno-access-control")
-target_compile_options(doris_be_test PRIVATE -include gtest/gtest.h -Wno-shadow -Wno-shadow-field)
+# The private PCH already includes gtest. Keep CMake's -include first.
+target_compile_options(doris_be_test PRIVATE
+    "$<${no_pch}:SHELL:-include gtest/gtest.h>" -Wno-shadow -Wno-shadow-field)
 
 option(ENABLE_BE_UT_PCH "Enable a private precompiled header for doris_be_test" OFF)
 if (ENABLE_BE_UT_PCH)
@@ -195,6 +197,7 @@ if (ENABLE_BE_UT_PCH)
     # Keep the preamble to headers commonly parsed by tests so edits to storage
     # and runtime internals do not invalidate every test object.
     target_precompile_headers(doris_be_test PRIVATE
+        ${macos_pch_header}
         <gtest/gtest.h>
         <core/block/block.h>
         <core/data_type/data_type_number.h>

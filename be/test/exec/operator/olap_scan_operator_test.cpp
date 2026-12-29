@@ -343,7 +343,7 @@ TEST_F(OlapScanOperatorTsoPruningTest, EmptyWindowSkipsScannersAndSignalsEos) {
 
     EXPECT_TRUE(_local_state->_scanners.empty());
     EXPECT_TRUE(_local_state->_eos);
-    EXPECT_EQ(_local_state->_scan_dependency->is_blocked_by(nullptr), nullptr);
+    EXPECT_TRUE(_local_state->_scan_dependency->ready());
     EXPECT_EQ(_local_state->_rowsets_pruned_by_tso_counter->value(), 2);
     EXPECT_EQ(_local_state->_segments_pruned_by_tso_counter->value(), 5);
     EXPECT_EQ(_local_state->_tablets_pruned_by_tso_counter->value(), 1);
@@ -362,7 +362,7 @@ TEST_F(OlapScanOperatorTsoPruningTest, EmptyBootstrapDoesNotStartMinDeltaScanner
 
     EXPECT_TRUE(_local_state->_scanners.empty());
     EXPECT_TRUE(_local_state->_eos);
-    EXPECT_EQ(_local_state->_scan_dependency->is_blocked_by(nullptr), nullptr);
+    EXPECT_TRUE(_local_state->_scan_dependency->ready());
     EXPECT_EQ(_local_state->_rowsets_pruned_by_tso_counter->value(), 1);
     EXPECT_EQ(_local_state->_segments_pruned_by_tso_counter->value(), 2);
     EXPECT_EQ(_local_state->_tablets_pruned_by_tso_counter->value(), 1);
@@ -410,7 +410,7 @@ protected:
         _state->get_query_ctx()->init_runtime_predicates({desc});
         _runtime_predicate = &_state->get_query_ctx()->get_runtime_predicate(10);
         _runtime_predicate->set_detected_source();
-        ASSERT_TRUE(_runtime_predicate->init_target(0, {{_slot->id(), _slot}}, 0).ok());
+        ASSERT_TRUE(_runtime_predicate->init_target(0, _slot, 0).ok());
         _shared_predicate = _runtime_predicate->get_predicate(0);
         if (std::get<1>(GetParam())) {
             ASSERT_TRUE(_runtime_predicate

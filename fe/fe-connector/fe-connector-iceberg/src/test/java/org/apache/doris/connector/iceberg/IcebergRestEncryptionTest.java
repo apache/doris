@@ -33,6 +33,7 @@ import org.apache.iceberg.DataFile;
 import org.apache.iceberg.DataFiles;
 import org.apache.iceberg.FileMetadata;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.GenericBlobMetadata;
 import org.apache.iceberg.GenericStatisticsFile;
 import org.apache.iceberg.ImmutableGenericPartitionStatisticsFile;
 import org.apache.iceberg.LocationProviders;
@@ -59,6 +60,7 @@ import org.apache.iceberg.io.FileIO;
 import org.apache.iceberg.io.InputFile;
 import org.apache.iceberg.io.LocationProvider;
 import org.apache.iceberg.io.OutputFile;
+import org.apache.iceberg.puffin.StandardBlobTypes;
 import org.apache.iceberg.rest.RESTCatalogProperties;
 import org.apache.iceberg.rest.responses.LoadTableResponse;
 import org.apache.iceberg.rest.responses.LoadTableResponseParser;
@@ -229,6 +231,29 @@ class IcebergRestEncryptionTest {
         } finally {
             FixtureKms.denied.set(false);
             FixtureKms.wrongKey.set(false);
+        }
+    }
+
+    @Test
+    void currentRewriteStatisticsKeepRefsOnlyHistoryLazy() throws Exception {
+        try (MemoryEncryptedTable writer = new MemoryEncryptedTable()) {
+            writer.append();
+            writer.append();
+            BaseTable table = new BaseTable(writer, "fixture");
+            table.rewriteManifests().rewriteIf(manifest -> true).commit();
+            long id = table.currentSnapshot().snapshotId();
+            Assertions.assertEquals("replace", table.currentSnapshot().operation());
+            GenericBlobMetadata blob = new GenericBlobMetadata(StandardBlobTypes.APACHE_DATASKETCHES_THETA_V1,
+                    id, table.currentSnapshot().sequenceNumber(), List.of(1), Map.of("ndv", "2"));
+            table.updateStatistics().setStatistics(new GenericStatisticsFile(id,
+                    "memory://statistics.puffin", 100, 20, List.of(blob))).commit();
+            try (Fixture fixture = new Fixture(true, writer.current(), true,
+                    new RecordingConnectorContext(), true, true)) {
+                Table loaded = fixture.load();
+                Assertions.assertEquals(2, IcebergPuffinStatistics.read(loaded, loaded.currentSnapshot())
+                        .columnNdvs().get(1).ndv());
+                Assertions.assertEquals(0, fixture.allSnapshotRequests.get());
+            }
         }
     }
 

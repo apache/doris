@@ -24,6 +24,7 @@ import org.apache.doris.catalog.DatabaseIf;
 import org.apache.doris.catalog.OlapTableWrapper;
 import org.apache.doris.catalog.TableIf;
 import org.apache.doris.datasource.CatalogIf;
+import org.apache.doris.datasource.ExternalView;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
 import org.apache.doris.mysql.privilege.AccessControllerManager.DataPolicyContext;
 import org.apache.doris.nereids.CascadesContext;
@@ -198,6 +199,8 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         for (Slot slot : logicalPlan.getOutput()) {
             outputColumns.add(slot.getName());
         }
+        Set<String> replaced = table instanceof ExternalView view ? view.getReplacedColumnNames() : Set.of();
+        outputColumns.addAll(replaced);
         DataPolicyContext policyContext = validatedPolicy != null ? validatedPolicy
                 : statementContext.hasPartitionPolicyObservation(table)
                         ? accessManager.captureDataPolicyContext(currentUserIdentity, ctlName, dbName, tableName,
@@ -205,6 +208,14 @@ public class LogicalCheckPolicy<CHILD_TYPE extends Plan> extends LogicalUnary<CH
         Map<String, DataMaskSpec> masksByColumn = policyContext == null
                 ? accessManager.evalDataMaskPolicies(currentUserIdentity, ctlName, dbName, tableName, outputColumns)
                 : accessManager.evalDataMaskPolicies(policyContext, statementContext);
+        // Do not silently drop a mask configured on a SQL output renamed by this view.
+        for (String name : replaced) {
+            if (masksByColumn.containsKey(name.toLowerCase(Locale.ROOT))) {
+                throw new AnalysisException("Review the mask on renamed view column '" + name
+                        + "' of " + table.getNameWithFullQualifiers()
+                        + " and align the stored SQL aliases with the declared columns");
+            }
+        }
         for (Slot slot : logicalPlan.getOutput()) {
             Optional<DataMaskSpec> dataMaskPolicy = Optional.ofNullable(
                     masksByColumn.get(slot.getName().toLowerCase(Locale.ROOT)));

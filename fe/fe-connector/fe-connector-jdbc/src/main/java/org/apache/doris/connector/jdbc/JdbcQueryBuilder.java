@@ -801,8 +801,9 @@ public final class JdbcQueryBuilder {
 
         // 0b. Fallback expressions with no arguments are pre-rendered SQL fragments
         if (func.getArguments().isEmpty() && !funcName.matches("^[a-zA-Z_][a-zA-Z0-9_]*$")) {
-            // The function name is actually a SQL snippet from Expr.toSql() fallback
-            return funcName;
+            // Pre-rendered expressions such as CASE hide their literals from literalToSql.
+            // Keep the whole fragment local when remote backslash handling could change its meaning.
+            return funcName.indexOf('\\') >= 0 ? null : funcName;
         }
 
         // 1. Check for time arithmetic patterns (years_add → DATE_ADD)
@@ -866,6 +867,11 @@ public final class JdbcQueryBuilder {
         Object val = lit.getValue();
         if (val instanceof List) {
             // An ARRAY literal has no spelling the remote dialects share, and its elements' text is not SQL.
+            return null;
+        }
+        // Backslash escapes depend on the remote dialect and session. Binary literals use hex instead.
+        if (val instanceof String && ((String) val).indexOf('\\') >= 0
+                && !"VARBINARY".equalsIgnoreCase(lit.getType().getTypeName())) {
             return null;
         }
         if (dbType == JdbcDbType.MYSQL && "UUID".equalsIgnoreCase(lit.getType().getTypeName())

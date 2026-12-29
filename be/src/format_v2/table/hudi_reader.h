@@ -29,6 +29,7 @@ namespace doris::format::hudi {
 class HudiReader final : public format::NativeTableReader {
 public:
     ENABLE_FACTORY_CREATOR(HudiReader);
+    HudiReader() : NativeTableReader(FileReadSemantics::hudi()) {}
     ~HudiReader() final = default;
 
     Status init(format::TableReadOptions&& options) override;
@@ -54,9 +55,6 @@ protected:
     Status annotate_file_schema(std::vector<format::ColumnDefinition>* file_schema);
 
 private:
-    static bool annotate_uuid_leaves(const format::ColumnDefinition& table_column,
-                                     format::ColumnDefinition* file_column,
-                                     format::TableColumnMappingMode mode);
     int64_t _split_schema_id = -1;
 };
 
@@ -70,15 +68,13 @@ public:
 
     Status init(format::TableReadOptions&& options) override;
     Status prepare_split(const format::SplitReadOptions& options) override;
-    Status build_physical_splits(const FileScanSplit& source_split,
-                                 std::vector<FileScanSplit>* splits, bool* was_split) override;
+    Result<ScanSplitPlan> build_physical_splits(const FileScanSplit& source_split) override;
     Status refresh_conjuncts(
             VExprContextSPtrs conjuncts,
             std::optional<uint64_t> condition_cache_digest = std::nullopt,
             bool all_runtime_filters_applied = false,
             std::shared_ptr<const format::PredicateSnapshot> predicate_snapshot = nullptr) override;
     Status get_block(Block* block, bool* eos) override;
-    bool current_split_pruned() const override;
     bool current_split_uses_aggregate_pushdown() const override;
     Status abort_split() override;
     Status close() override;

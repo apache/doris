@@ -36,9 +36,12 @@ class HttpAuthenticationTest {
         server.executor = serverThreads
         server.createContext('/') { exchange ->
             def response = [authorization: exchange.requestHeaders.getFirst('Authorization'),
+                            query: exchange.requestURI.rawQuery,
                             body: exchange.requestBody.getText('UTF-8')]
             byte[] bytes = JsonOutput.toJson(response).getBytes('UTF-8')
-            exchange.responseHeaders.set('Content-Type', 'application/json; charset=UTF-8')
+            if (exchange.requestURI.path == '/') {
+                exchange.responseHeaders.set('Content-Type', 'application/json; charset=UTF-8')
+            }
             exchange.sendResponseHeaders(200, bytes.length)
             exchange.responseBody.withCloseable { it.write(bytes) }
         }
@@ -62,6 +65,16 @@ class HttpAuthenticationTest {
             futures.each { it.get(10, TimeUnit.SECONDS) }
             assertEquals('Basic cm9vdDo=', Http.GET(url, true, false).authorization)
             assertEquals('Basic cm9vdDo=', Http.POST(url, null, true).authorization)
+            def response = Http.opsGet(url + 'api/show_config?conf_item=threads', true, false)
+            assertEquals('conf_item=threads', response.query)
+            assertEquals('Basic cm9vdDo=', response.authorization)
+            def explicit = Http.opsGet(url + 'api/profile?query_id=a%2Bb', true, false, 'reader', 'pass')
+            assertEquals('query_id=a%2Bb', explicit.query)
+            assertEquals('Basic cmVhZGVyOnBhc3M=', explicit.authorization)
+            def anonymous = Http.opsGet(url + 'api/meta/header/42', true, false, '')
+            assertNull(anonymous.authorization)
+            assertNull(anonymous.query)
+            assertNull(Http.GET(url + 'api/show_config', true, false).query)
         } finally {
             Http.enableTls = originalTls
             server.stop(0)

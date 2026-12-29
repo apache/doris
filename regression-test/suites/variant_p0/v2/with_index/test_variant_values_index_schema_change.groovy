@@ -35,7 +35,7 @@ suite("test_variant_values_index_schema_change", "p0,nonConcurrent") {
     }
     def metadata = { String table ->
         def tablet = sql_return_maparray("SHOW TABLETS FROM ${table}")[0]
-        def (code, out, err) = curl("GET", tablet.MetaUrl + "?byte_to_base64=true")
+        def (code, out, err) = opsGet(tablet.MetaUrl + "?byte_to_base64=true")
         assertEquals(0, code, err)
         def meta = parseJson(out)
         // Lightweight changes live in newly written rowset schemas; the tablet's creation schema is older.

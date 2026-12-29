@@ -48,6 +48,7 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.ConcurrentMap;
+import java.util.function.UnaryOperator;
 
 public class Role implements GsonPostProcessable {
     private static final Logger LOG = LogManager.getLogger(Role.class);
@@ -416,10 +417,15 @@ public class Role implements GsonPostProcessable {
     }
 
     public boolean checkTblPriv(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs) {
+        return checkTblPriv(ctl, db, tbl, wanted, savedPrivs, null);
+    }
+
+    boolean checkTblPriv(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs,
+            UnaryOperator<String> tableNameKey) {
         if (checkGlobalInternal(wanted, savedPrivs)
                 || checkCatalogInternal(ctl, wanted, savedPrivs)
                 || checkDbInternal(ctl, db, wanted, savedPrivs)
-                || checkTblInternal(ctl, db, tbl, wanted, savedPrivs)) {
+                || checkTblInternal(ctl, db, tbl, wanted, savedPrivs, tableNameKey)) {
             return true;
         }
 
@@ -471,8 +477,13 @@ public class Role implements GsonPostProcessable {
         return false;
     }
 
-    private boolean checkTblInternal(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs) {
-        tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs);
+    private boolean checkTblInternal(String ctl, String db, String tbl, PrivPredicate wanted, PrivBitSet savedPrivs,
+            UnaryOperator<String> tableNameKey) {
+        if (tableNameKey == null) {
+            tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs);
+        } else {
+            tablePrivTable.getPrivs(ctl, db, tbl, savedPrivs, tableNameKey);
+        }
         return Privilege.satisfy(savedPrivs, wanted);
     }
 

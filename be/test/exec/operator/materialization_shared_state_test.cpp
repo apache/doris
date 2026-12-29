@@ -26,6 +26,8 @@
 #include "core/field.h"
 #include "exec/operator/materialization_opertor.h"
 #include "exec/pipeline/dependency.h"
+#include "exprs/vexpr_context.h"
+#include "exprs/vslot_ref.h"
 #include "runtime/runtime_profile.h"
 #include "testutil/mock/mock_runtime_state.h"
 
@@ -59,11 +61,18 @@ void set_lance_fetch_profile(PMultiGetBlockV2* response_block, int64_t scale) {
 
 } // namespace
 
-TEST(MaterializationOperatorTimingTest, PushDoesNotDuplicateFrameworkExecTimer) {
+class MaterializationOperatorTimingTest : public testing::Test {
+protected:
+    void SetUp() override;
+
     ObjectPool pool;
+    RuntimeProfile profile {"materialization_timing"};
     MockRuntimeState state;
-    // Even an empty-block timing test needs a real tuple: OperatorXBase builds
-    // a RowDescriptor from the plan and requires non-empty, resolvable tuple IDs.
+    MaterializationOperator* op = nullptr;
+};
+
+void MaterializationOperatorTimingTest::SetUp() {
+    // OperatorXBase builds a RowDescriptor from the plan and requires a resolvable tuple ID.
     TTupleDescriptor tuple;
     tuple.__set_id(0);
     TDescriptorTable thrift_desc;
@@ -77,9 +86,8 @@ TEST(MaterializationOperatorTimingTest, PushDoesNotDuplicateFrameworkExecTimer) 
     node.__set_node_type(TPlanNodeType::MATERIALIZATION_NODE);
     node.__set_row_tuples({0});
     node.__set_nullable_tuples({false});
-    MaterializationOperator op(&pool, node, 0, state.desc_tbl());
-    RuntimeProfile profile("materialization_timing");
-    auto local = MaterializationLocalState::create_unique(&state, &op);
+    op = pool.add(new MaterializationOperator(&pool, node, 0, state.desc_tbl()));
+    auto local = MaterializationLocalState::create_unique(&state, op);
     LocalStateInfo info {.parent_profile = &profile,
                          .scan_ranges = {},
                          .shared_state = nullptr,
@@ -87,16 +95,133 @@ TEST(MaterializationOperatorTimingTest, PushDoesNotDuplicateFrameworkExecTimer) 
                          .task_idx = 0};
     ASSERT_TRUE(local->init(&state, info).ok());
     local->_materialization_state.rpc_struct_inited = true;
-    auto* timer = local->exec_time_counter();
     state.resize_op_id_to_local_state(-1);
     state.emplace_local_state(0, std::move(local));
+}
+
+TEST_F(MaterializationOperatorTimingTest, PushDoesNotDuplicateFrameworkExecTimer) {
+    auto* timer = op->get_local_state(&state).exec_time_counter();
     Block block;
     const auto before = timer->value();
     // The framework owns ExecTime. Direct push calls must not contribute a second sample.
     for (int i = 0; i < 100; ++i) {
-        ASSERT_TRUE(op.push(&state, &block, false).ok());
+        ASSERT_TRUE(op->push(&state, &block, false).ok());
     }
     EXPECT_EQ(before, timer->value());
+}
+
+class MaterializationFetchTest : public MaterializationOperatorTimingTest {
+protected:
+    class FetchStub final : public PBackendService_Stub {
+    public:
+        FetchStub() : PBackendService_Stub(nullptr) {}
+
+        void multiget_data_v2(google::protobuf::RpcController*, const PMultiGetRequestV2* request,
+                              PMultiGetResponseV2* response,
+                              google::protobuf::Closure* done) override {
+            ++calls;
+            response->mutable_topn_lazy_materialization_file_cache_stats()->set_local_io_count(1);
+            for (const auto& desc : request->request_block_descs()) {
+                auto* block = response->add_blocks();
+                if (desc.row_id_size() > 0) {
+                    *block->mutable_block() = result;
+                }
+            }
+            done->Run();
+        }
+
+        int calls = 0;
+        PBlock result;
+    };
+
+    void SetUp() override {
+        ASSERT_NO_FATAL_FAILURE(MaterializationOperatorTimingTest::SetUp());
+        auto& shared = op->get_local_state(&state)._materialization_state;
+        for (int i = 0; i < 2; ++i) {
+            op->_rowid_exprs.push_back(
+                    VExprContext::create_shared(VSlotRef::create_shared(i, i, -1, type, "rowid")));
+            const auto value = std::to_string(i + 1);
+            auto column = type->create_column();
+            column->insert_data(value.data(), value.size());
+            Block result({{std::move(column), type, "value"}});
+            shared.response_blocks.emplace_back(result.clone_empty());
+            stubs[i] = std::make_shared<FetchStub>();
+            size_t uncompressed = 0;
+            size_t compressed = 0;
+            int64_t time = 0;
+            ASSERT_TRUE(result.serialize(0, &stubs[i]->result, &uncompressed, &compressed, &time,
+                                         CompressionTypePB::LZ4)
+                                .ok());
+            auto& rpc = shared.rpc_struct_map[i + 1];
+            rpc.stub = stubs[i];
+            rpc.cntl = std::make_unique<brpc::Controller>();
+            rpc.request.add_request_block_descs();
+            rpc.request.add_request_block_descs();
+        }
+    }
+
+    // Each entry identifies the backend for one relation. Zero represents a NULL RowID.
+    void check_batch(std::array<int, 2> backends, int calls1, int calls2) {
+        Block input;
+        for (int id : backends) {
+            auto column = type->create_column();
+            if (id == 0) {
+                column->insert_default();
+            } else {
+                GlobalRowLoacationV2 loc(0, id, 1, 0);
+                column->insert_data(reinterpret_cast<const char*>(&loc), sizeof(loc));
+            }
+            input.insert({std::move(column), type, "rowid"});
+        }
+        ASSERT_TRUE(op->push(&state, &input, false).ok());
+        EXPECT_EQ(calls1, stubs[0]->calls);
+        EXPECT_EQ(calls2, stubs[1]->calls);
+        Block output;
+        bool eos = false;
+        ASSERT_TRUE(op->pull(&state, &output, &eos).ok());
+        ASSERT_EQ(1, output.rows());
+        ASSERT_EQ(2, output.columns());
+        EXPECT_FALSE(eos);
+        for (int i = 0; i < 2; ++i) {
+            check_value(output.get_by_position(i).column, backends[i]);
+        }
+    }
+
+    static void check_value(const ColumnPtr& column, int backend) {
+        if (backend == 0) {
+            EXPECT_TRUE(column->is_null_at(0));
+        } else {
+            ASSERT_FALSE(column->is_null_at(0));
+            EXPECT_EQ(std::to_string(backend), column->get_data_at(0).to_string());
+        }
+    }
+
+    const DataTypePtr type = make_nullable(std::make_shared<DataTypeString>());
+    std::array<std::shared_ptr<FetchStub>, 2> stubs;
+};
+
+TEST_F(MaterializationFetchTest, FetchOnlyFromBackendsWithRowsInCurrentBatch) {
+    ASSERT_NO_FATAL_FAILURE(check_batch({0, 1}, 1, 0));
+    ASSERT_NO_FATAL_FAILURE(check_batch({2, 0}, 1, 1));
+    ASSERT_NO_FATAL_FAILURE(check_batch({1, 2}, 2, 2));
+    ASSERT_NO_FATAL_FAILURE(check_batch({0, 0}, 2, 2));
+
+    // Skipped backends must not contribute I/O stats from their previous batch again.
+    const auto& stats = op->get_local_state(&state)
+                                ._materialization_state._topn_lazy_materialization_backend_stats;
+    EXPECT_EQ(2, stats.at(1).local_io_count);
+    EXPECT_EQ(2, stats.at(2).local_io_count);
+}
+
+TEST_F(MaterializationFetchTest, EmptyEosDoesNotFetch) {
+    Block empty;
+    ASSERT_TRUE(op->push(&state, &empty, true).ok());
+    EXPECT_EQ(0, stubs[0]->calls);
+    EXPECT_EQ(0, stubs[1]->calls);
+    bool eos = false;
+    ASSERT_TRUE(op->pull(&state, &empty, &eos).ok());
+    EXPECT_TRUE(eos);
+    EXPECT_EQ(0, empty.rows());
 }
 
 class MaterializationSharedStateTest : public testing::Test {

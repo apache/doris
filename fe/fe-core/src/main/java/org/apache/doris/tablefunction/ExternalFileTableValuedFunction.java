@@ -66,6 +66,7 @@ import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.properties.S3CompatibleFileSystemProperties;
 import org.apache.doris.fs.FileSystemFactory;
 import org.apache.doris.mysql.privilege.PrivPredicate;
+import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.NotSupportedException;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.ScanContext;
@@ -306,11 +307,18 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
     protected Map<String, String> parseCommonProperties(Map<String, String> properties) throws AnalysisException {
         Map<String, String> mergedProperties = Maps.newHashMap();
         if (properties.containsKey("resource")) {
-            Resource resource = Env.getCurrentEnv().getResourceMgr().getResource(properties.get("resource"));
-            if (resource == null) {
-                throw new AnalysisException("Can not find resource: " + properties.get("resource"));
+            String name = properties.get("resource");
+            ConnectContext ctx = ConnectContext.get();
+            StatementContext statement = ctx == null ? null : ctx.getStatementContext();
+            // Use the planner's view-level authorization inside a persisted view privilege boundary.
+            if (statement == null || !statement.isInViewPrivilegeBoundary()) {
+                checkResourceUsage(ctx, name);
             }
-            this.resourceName = Optional.of(properties.get("resource"));
+            Resource resource = Env.getCurrentEnv().getResourceMgr().getResource(name);
+            if (resource == null) {
+                throw new AnalysisException("Can not find resource: " + name);
+            }
+            this.resourceName = Optional.of(name);
             mergedProperties = resource.getCopiedProperties();
         }
         mergedProperties.putAll(properties);
@@ -738,14 +746,16 @@ public abstract class ExternalFileTableValuedFunction extends TableValuedFunctio
         return false;
     }
 
+    @Override
     public void checkAuth(ConnectContext ctx) {
-        if (resourceName.isPresent()) {
-            if (!Env.getCurrentEnv().getAccessManager()
-                    .checkResourcePriv(ctx, resourceName.get(), PrivPredicate.USAGE)) {
-                String message = ErrorCode.ERR_RESOURCE_ACCESS_DENIED_ERROR.formatErrorMsg(
-                        PrivPredicate.USAGE.getPrivs().toString(), resourceName.get());
-                throw new org.apache.doris.nereids.exceptions.AnalysisException(message);
-            }
+        resourceName.ifPresent(name -> checkResourceUsage(ctx, name));
+    }
+
+    private static void checkResourceUsage(ConnectContext ctx, String name) {
+        if (ctx == null || !Env.getCurrentEnv().getAccessManager().checkResourcePriv(ctx, name, PrivPredicate.USAGE)) {
+            String message = ErrorCode.ERR_RESOURCE_ACCESS_DENIED_ERROR.formatErrorMsg(
+                    PrivPredicate.USAGE.getPrivs().toString(), name);
+            throw new org.apache.doris.nereids.exceptions.AnalysisException(message);
         }
     }
 }

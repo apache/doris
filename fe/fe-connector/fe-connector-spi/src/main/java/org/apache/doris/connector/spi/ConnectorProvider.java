@@ -199,6 +199,14 @@ public interface ConnectorProvider extends PluginFactory {
     }
 
     /**
+     * Additional ENGINE names this gateway routes to sibling plugins during CREATE TABLE.
+     * The sibling remains the unique owner of the engine name at registration.
+     */
+    default Set<String> delegatedCreateTableEngineNames() {
+        return Collections.emptySet();
+    }
+
+    /**
      * The formats this plugin reads through the file table functions, as in
      * {@code s3("uri" = ..., "format" = "<name>")}, in lower case; empty (the default) when it reads none.
      *

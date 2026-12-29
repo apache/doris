@@ -117,6 +117,41 @@ TEST(NativeColumnSelectVectorTest, MatchesPerRowReferenceAcrossFilterAndNullPatt
     }
 }
 
+// NOLINTNEXTLINE(readability-function-cognitive-complexity): Use one oracle across run lengths.
+TEST(NativeColumnSelectVectorTest, LongNullRunsWithOffsetMatchScalarReference) {
+    using namespace column_select_vector_test;
+    ColumnSelectVector selection;
+    for (uint16_t length : {31, 32, 33, 65, 65535}) {
+        SCOPED_TRACE(length);
+        const std::vector<uint16_t> runs {length, length, length, length};
+        const size_t count = 4 * length;
+        std::vector<uint8_t> bytes {0, 1};
+        std::vector<ReadType> expected;
+        NullMap nulls {1};
+        NullMap expected_nulls {1};
+        for (size_t i = 0; i < count; ++i) {
+            const bool is_null = (i / length) % 2 != 0;
+            const bool keep = i % 3 != 0;
+            const uint8_t keep_byte = i % 2 ? 0xff : 1;
+            bytes.push_back(keep ? keep_byte : 0);
+            if (keep) {
+                expected_nulls.push_back(is_null);
+                expected.push_back(is_null ? ReadType::NULL_DATA : ReadType::CONTENT);
+            } else {
+                expected.push_back(is_null ? ReadType::FILTERED_NULL : ReadType::FILTERED_CONTENT);
+            }
+        }
+        FilterMap filter;
+        ASSERT_TRUE(filter.init(bytes.data(), bytes.size(), false).ok());
+        ASSERT_TRUE(selection.init(runs, count, &nulls, &filter, filter_offset, nullptr).ok());
+        EXPECT_EQ(selection.num_values(), count);
+        EXPECT_EQ(selection.num_nulls(), count / 2);
+        EXPECT_EQ(selection.num_filtered(), (count + 2) / 3);
+        EXPECT_EQ(nulls, expected_nulls);
+        check_read_types(selection, expected);
+    }
+}
+
 TEST(NativeColumnSelectVectorTest, ReusesSelectionForAnEmptyFilteredSlice) {
     const uint8_t filter_bytes[] {1, 0, 1};
     FilterMap filter;
@@ -135,6 +170,35 @@ TEST(NativeColumnSelectVectorTest, ReusesSelectionForAnEmptyFilteredSlice) {
     EXPECT_EQ(selection.num_filtered(), 0);
     ColumnSelectVector::DataReadType type;
     EXPECT_EQ(selection.get_next_run<true>(&type), 0);
+}
+
+TEST(NativeColumnSelectVectorTest, CompactsNonNullDictionaryIdsInInputOrder) {
+    constexpr size_t count = 69;
+    const std::vector<uint16_t> null_runs {count};
+    std::vector<uint8_t> filter_bytes(count + 2);
+    filter_bytes[1] = 1;
+    ColumnSelectVector selection;
+    for (const size_t mode : {0, 1, 2, 3}) {
+        std::vector<uint32_t> ids;
+        std::vector<uint32_t> expected;
+        for (size_t i = 0; i < count; ++i) {
+            ids.push_back(static_cast<uint32_t>(1000 + i));
+            const bool keep = mode == 1 || (mode == 2 && i % 3 != 1) ||
+                              (mode == 3 && (i < 16 || i == 34 || i == count - 1));
+            filter_bytes[i + 2] = keep ? (i % 2 == 0 ? 1 : 0xff) : 0;
+            if (keep) {
+                expected.push_back(ids.back());
+            }
+        }
+        FilterMap filter;
+        ASSERT_TRUE(filter.init(filter_bytes.data(), filter_bytes.size(), false).ok());
+        ASSERT_TRUE(selection.init(null_runs, count, nullptr, &filter, 2).ok());
+        const size_t kept = selection.compact_non_null_indices(ids);
+        ids.resize(kept);
+        EXPECT_EQ(ids, expected);
+        ColumnSelectVector::DataReadType type;
+        EXPECT_EQ(selection.get_next_run<true>(&type), 0);
+    }
 }
 
 } // namespace doris::format::parquet::native

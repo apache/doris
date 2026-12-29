@@ -169,8 +169,9 @@ BlockTransformChain build_transform_chain(const RowsetWriterContext& context) {
             return BlockTransformChain {};
         }
         // changelog sub-writer: only the source -> changelog-schema derivation.
-        // No parse or row-store stage is needed: FE rejects a VARIANT column on
-        // a changelog table, and the hidden row-store column is a hidden
+        // No parse or row-store stage is needed: a VARIANT column is already a
+        // ColumnVariantV2, which the changelog writer shreds with the changelog
+        // schema's own column, and the hidden row-store column is a hidden
         // non-key column, which the changelog schema drops. Plain (no probe) for
         // DUP and no-BEFORE upserts; MoW (with probe) for partial update or the
         // BEFORE image.

@@ -20,6 +20,7 @@ package org.apache.doris.connector.fluss;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 
 import org.apache.fluss.metadata.TablePath;
 import org.junit.jupiter.api.Assertions;
@@ -91,7 +92,7 @@ public class FlussConnectorLakeSiblingTest {
         FlussConnector connector = connector(context);
 
         Map<String, String> properties = lakeProperties("/lake");
-        Connector sibling = connector.getOrCreateLakeSibling(properties);
+        SiblingConnector sibling = connector.getOrCreateLakeSibling(properties);
 
         Assertions.assertNotNull(sibling);
         // The type string is what the engine matches against the installed plugins; the fluss plugin
@@ -105,8 +106,8 @@ public class FlussConnectorLakeSiblingTest {
         RecordingContext context = new RecordingContext();
         FlussConnector connector = connector(context);
 
-        Connector first = connector.getOrCreateLakeSibling(lakeProperties("/lake"));
-        Connector second = connector.getOrCreateLakeSibling(lakeProperties("/lake"));
+        SiblingConnector first = connector.getOrCreateLakeSibling(lakeProperties("/lake"));
+        SiblingConnector second = connector.getOrCreateLakeSibling(lakeProperties("/lake"));
 
         // Equal-by-value properties, not the same map instance: every statement synthesizes a fresh map
         // from the table's properties, so an identity-keyed cache would build a paimon catalog per query.
@@ -153,7 +154,7 @@ public class FlussConnectorLakeSiblingTest {
         RecordingContext context = new RecordingContext();
         FlussConnector connector = connector(context);
         RecordingLakeSibling sibling =
-                (RecordingLakeSibling) connector.getOrCreateLakeSibling(lakeProperties("/lake"));
+                connector.getOrCreateLakeSibling(lakeProperties("/lake")).call(RecordingLakeSibling.class::cast);
 
         // Routing is by handle OWNERSHIP, asked of the sibling — the fluss side cannot recognize a foreign
         // handle by class across the plugin split, so "is it yours?" is the only question available.
@@ -180,7 +181,7 @@ public class FlussConnectorLakeSiblingTest {
         Assertions.assertTrue(context.requestedTypes.isEmpty(), "refresh must not force-build paimon");
 
         RecordingLakeSibling sibling =
-                (RecordingLakeSibling) connector.getOrCreateLakeSibling(lakeProperties("/lake"));
+                connector.getOrCreateLakeSibling(lakeProperties("/lake")).call(RecordingLakeSibling.class::cast);
         connector.invalidateTable("db", "tbl");
         connector.invalidateDb("db");
         connector.invalidatePartition("db", "tbl", Collections.singletonList("dt=20260101"));
@@ -195,7 +196,7 @@ public class FlussConnectorLakeSiblingTest {
         RecordingContext context = new RecordingContext();
         FlussConnector connector = connector(context);
         RecordingLakeSibling sibling =
-                (RecordingLakeSibling) connector.getOrCreateLakeSibling(lakeProperties("/lake"));
+                connector.getOrCreateLakeSibling(lakeProperties("/lake")).call(RecordingLakeSibling.class::cast);
 
         TablePath source = TablePath.of("db", "orders");
         TablePath lake = TablePath.of("archive", "orders_lake");
@@ -225,7 +226,7 @@ public class FlussConnectorLakeSiblingTest {
         RecordingContext context = new RecordingContext();
         FlussConnector connector = connector(context);
         RecordingLakeSibling sibling =
-                (RecordingLakeSibling) connector.getOrCreateLakeSibling(lakeProperties("/lake"));
+                connector.getOrCreateLakeSibling(lakeProperties("/lake")).call(RecordingLakeSibling.class::cast);
 
         connector.close();
 

@@ -1051,6 +1051,46 @@ DataTypePtr variant_path_least_common_type(const DataTypePtr& left, const DataTy
     return path_least_common_type(left, right);
 }
 
+UInt32 variant_decimal_precision(const IColumn& column) {
+    const auto* nullable = check_and_get_column<ColumnNullable>(column);
+    const auto& nested = nullable ? nullable->get_nested_column() : column;
+    if (const auto* array = check_and_get_column<ColumnArray>(nested)) {
+        return variant_decimal_precision(array->get_data());
+    }
+    const auto* decimal = check_and_get_column<ColumnDecimal128V3>(nested);
+    if (!decimal) {
+        return 0;
+    }
+    // Scale promotion can leave the payload of NULL array elements uninitialized.
+    const auto& data = decimal->get_data();
+    const auto* null_map = nullable ? nullable->get_null_map_data().data() : nullptr;
+    __int128 magnitude = 0;
+    for (size_t i = 0; i < data.size(); ++i) {
+        if (null_map && null_map[i]) {
+            continue;
+        }
+        const auto value = data[i].value;
+        magnitude = std::max(magnitude, value < 0 ? -value : value);
+    }
+    UInt32 precision = std::max<UInt32>(1, decimal->get_scale());
+    while (magnitude > DataTypeDecimal128::get_max_digits_number(precision)) {
+        ++precision;
+    }
+    return precision;
+}
+
+DataTypePtr with_variant_decimal_precision(const DataTypePtr& type, UInt32 precision) {
+    if (precision == 0 || precision == max_decimal_precision<TYPE_DECIMAL128I>()) {
+        return type;
+    }
+    const auto base = remove_nullable(type);
+    const auto* array = typeid_cast<const DataTypeArray*>(base.get());
+    DataTypePtr result = array ? std::make_shared<DataTypeArray>(with_variant_decimal_precision(
+                                         array->get_nested_type(), precision))
+                               : create_decimal(precision, base->get_scale(), false);
+    return type->is_nullable() ? make_nullable(result) : result;
+}
+
 DataTypePtr normalize_variant_path_integer_widths(const DataTypePtr& type) {
     const DataTypePtr base = remove_nullable(type);
     if (const auto* array = typeid_cast<const DataTypeArray*>(base.get())) {

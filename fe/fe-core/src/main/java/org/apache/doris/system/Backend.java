@@ -143,7 +143,7 @@ public class Backend implements Writable {
     // tag type -> tag value.
     // A backend can only be assigned to one tag type, and each type can only have one value.
     @SerializedName("tagMap")
-    private Map<String, String> tagMap = Maps.newHashMap();
+    private volatile Map<String, String> tagMap = Maps.newHashMap();
 
     private boolean isSmoothUpgradeSrc = false; // This be process is old process when doing smooth upgrade
     private boolean isSmoothUpgradeDst = false; // This be process is new process when doing smooth upgrade

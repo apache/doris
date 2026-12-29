@@ -62,7 +62,7 @@ suite("st10_drop_table_cleanup") {
                 def clearUrl = backendIdToBackendIP.get(backendId) + ":" + backendIdToBackendHttpPort.get(backendId) + "/api/file_cache?op=clear&sync=true"
                 httpTest {
                     endpoint ""
-                    uri clearUrl
+                    opsUri clearUrl
                     op "get"
                     body ""
                     check { respCode, body ->

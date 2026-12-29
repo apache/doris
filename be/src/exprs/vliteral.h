@@ -46,12 +46,8 @@ public:
         }
     }
 
-    VLiteral(const DataTypePtr& type, const Field& field) : VExpr(type, false) {
-        _data_type = type;
-        _column_ptr = _data_type->create_column_const(1, field);
-        _node_type = TExprNodeType::LITERAL;
-        _expr_name = _data_type->get_name();
-    }
+    VLiteral(const DataTypePtr& type, const Field& field)
+            : VLiteral(type, field, TExprNodeType::LITERAL) {}
 
 #ifdef BE_TEST
     VLiteral() = default;
@@ -86,7 +82,11 @@ public:
     }
 
 protected:
-    VLiteral(const DataTypePtr& type) : VExpr(type, false) {}
+    VLiteral(const DataTypePtr& type, const Field& field, TExprNodeType::type node_type)
+            : VExpr(type, node_type),
+              _column_ptr(type->create_column_const(1, field)),
+              _expr_name(type->get_name()) {}
+
     ColumnPtr _column_ptr;
     std::string _expr_name;
 };

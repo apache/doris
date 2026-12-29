@@ -38,6 +38,7 @@
 #include "core/block/block.h"
 #include "exec/operator/olap_scan_operator.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/pipeline/shared_state.h"
 #include "exec/scan/mock_simplified_scan_scheduler.h"
 #include "exec/scan/olap_scanner.h"
 #include "exec/scan/scan_node.h"

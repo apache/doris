@@ -389,9 +389,6 @@ Status PaimonRustTableReader::prepare_split(const format::SplitReadOptions& opti
     _split_eof = false;
     _current_range = options.current_range;
     RETURN_IF_ERROR(format::TableReaderRuntime::prepare_split(options));
-    if (current_split_pruned()) {
-        return Status::OK();
-    }
     if (_is_table_level_count_active()) {
         // No rust pipeline is opened; get_block emits the synthetic count rows.
         return Status::OK();

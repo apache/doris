@@ -16,6 +16,7 @@
 // under the License.
 
 import org.apache.doris.regression.suite.Suite
+import org.apache.doris.regression.util.Http
 
 /**
  * Parses the MergedProfile section of a Doris query profile and returns
@@ -244,12 +245,8 @@ Suite.metaClass.profile_plan_tree = { String profileText ->
 Suite.metaClass.profile_text_from_id = { String queryId ->
     Suite suite = delegate as Suite
     def dst  = 'http://' + suite.context.config.feHttpAddress
-    def conn = new URL("${dst}/api/profile/text?query_id=${queryId}").openConnection()
-    conn.setRequestMethod("GET")
-    def user     = suite.context.config.feHttpUser     ?: "root"
-    def pass     = suite.context.config.feHttpPassword ?: ""
-    def encoding = Base64.getEncoder().encodeToString("${user}:${pass}".getBytes("UTF-8"))
-    conn.setRequestProperty("Authorization", "Basic ${encoding}")
+    def conn = Http.opsRequest("${dst}/api/profile/text?query_id=${queryId}",
+            suite.context.config.feHttpUser ?: "root", suite.context.config.feHttpPassword).openConnection()
     conn.setConnectTimeout(5000)
     conn.setReadTimeout(15000)
     return conn.getInputStream().getText()

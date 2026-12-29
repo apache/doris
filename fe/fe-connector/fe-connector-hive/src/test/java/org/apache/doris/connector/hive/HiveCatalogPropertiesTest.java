@@ -273,7 +273,7 @@ class HiveCatalogPropertiesTest {
     }
 
     @Test
-    void submittedMetaCacheKeysOfBothEnginesMustNameAKnownOption() {
+    void submittedMetaCacheKeysOfSiblingsMustNameAKnownOption() {
         HiveConnectorProvider provider = new HiveConnectorProvider();
         IllegalArgumentException misspelled = Assertions.assertThrows(IllegalArgumentException.class,
                 () -> provider.validateProperties(
@@ -284,6 +284,12 @@ class HiveCatalogPropertiesTest {
                 () -> provider.validateProperties(HiveTestProperties.mapWith("meta.cache.hive.file.enable", "1")));
         Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validateProperties(
                 HiveTestProperties.mapWith("meta.cache.iceberg.table.ttl-second", "-2")));
+        Assertions.assertDoesNotThrow(() -> provider.validateProperties(
+                HiveTestProperties.mapWith("meta.cache.paimon.partition_view.max-weight", "64MB")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validatePropertiesForUpdate(
+                HiveTestProperties.minimalMap(), Map.of("meta.cache.paimon.partition_view.max-weight", "invalid")));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> provider.validateProperties(
+                HiveTestProperties.mapWith("meta.cache.paimon.table.ttl-second", "-2")));
         // A key stored by an earlier statement is not validated again by an unrelated ALTER.
         Assertions.assertDoesNotThrow(() -> provider.validatePropertiesForUpdate(
                 HiveTestProperties.mapWith("meta.cache.hive.file.max-weigth", "64MB"),

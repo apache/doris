@@ -18,6 +18,7 @@
 #include "format_v2/table/load_reader.h"
 
 #include <cmath>
+#include <unordered_map>
 
 #include "core/column/column_array.h"
 #include "core/column/column_complex.h"
@@ -44,10 +45,71 @@ namespace doris::format {
 
 namespace {
 
+// STRUCT casts are positional. Build a view in the destination's field order for each
+// consumer, sharing the original leaves so a sibling alias can still read the file order.
+struct LoadProjection {
+    size_t index = 0;
+    DataTypePtr type;
+    std::vector<LoadProjection> children;
+
+    bool reorders_fields() const {
+        for (size_t i = 0; i < children.size(); ++i) {
+            if (children[i].index != i || children[i].reorders_fields()) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    ColumnPtr apply(const ColumnPtr& input) const {
+        if (!type) {
+            return input;
+        }
+        if (type->is_nullable()) {
+            const auto& nullable = assert_cast<const ColumnNullable&>(*input);
+            return ColumnNullable::create(project_nested(*nullable.get_nested_column_ptr()),
+                                          nullable.get_null_map_column_ptr());
+        }
+        return project_nested(*input);
+    }
+
+    ColumnPtr project_nested(const IColumn& input) const {
+        switch (remove_nullable(type)->get_primitive_type()) {
+        case TYPE_ARRAY: {
+            const auto& array = assert_cast<const ColumnArray&>(input);
+            return ColumnArray::create(children[0].apply(array.get_data_ptr()),
+                                       array.get_offsets_ptr());
+        }
+        case TYPE_MAP: {
+            const auto& map = assert_cast<const ColumnMap&>(input);
+            // The text cast kept the last value of each key, while a typed cast can pass
+            // through an unchanged MAP. Normalize a separate wrapper to preserve other aliases.
+            auto projected =
+                    ColumnMap::create(map.get_keys_ptr(), children[0].apply(map.get_values_ptr()),
+                                      map.get_offsets_ptr());
+            THROW_IF_ERROR(projected->deduplicate_keys());
+            return projected;
+        }
+        default: {
+            const auto& record = assert_cast<const ColumnStruct&>(input);
+            Columns fields;
+            fields.reserve(children.size());
+            for (const auto& child : children) {
+                fields.push_back(child.apply(record.get_column_ptr(child.index)));
+            }
+            return ColumnStruct::create(fields);
+        }
+        }
+    }
+};
+
+bool plan_struct_fields(const DataTypeStruct& a, const DataTypeStruct& b, LoadProjection& plan);
+
 // FE source expressions retain their VARCHAR contract. Only consumers whose value semantics
 // agree with a typed cast may bypass that view; in particular STRUCT equality ignores names.
-bool same_load_value_shape(const DataTypePtr& from, const DataTypePtr& to) {
-    if (from->is_nullable() && !to->is_nullable()) {
+bool plan_load_shape(const DataTypePtr& from, const DataTypePtr& to, LoadProjection& plan,
+                     bool root = false) {
+    if (!root && from->is_nullable() && !to->is_nullable()) {
         return false;
     }
     const auto source = remove_nullable(from);
@@ -67,37 +129,98 @@ bool same_load_value_shape(const DataTypePtr& from, const DataTypePtr& to) {
                (a == TYPE_BIGINT && b == TYPE_LARGEINT) || (a == TYPE_FLOAT && b == TYPE_DOUBLE);
     }
     switch (source->get_primitive_type()) {
-    case TYPE_ARRAY:
-        return same_load_value_shape(assert_cast<const DataTypeArray&>(*source).get_nested_type(),
-                                     assert_cast<const DataTypeArray&>(*target).get_nested_type());
-    case TYPE_MAP: {
-        const auto& a = assert_cast<const DataTypeMap&>(*source);
-        const auto& b = assert_cast<const DataTypeMap&>(*target);
-        return same_load_value_shape(a.get_key_type(), b.get_key_type()) &&
-               same_load_value_shape(a.get_value_type(), b.get_value_type());
-    }
-    case TYPE_STRUCT: {
-        const auto& a = assert_cast<const DataTypeStruct&>(*source);
-        const auto& b = assert_cast<const DataTypeStruct&>(*target);
-        if (a.get_element_names() != b.get_element_names()) {
+    case TYPE_ARRAY: {
+        LoadProjection child;
+        if (!plan_load_shape(assert_cast<const DataTypeArray&>(*source).get_nested_type(),
+                             assert_cast<const DataTypeArray&>(*target).get_nested_type(), child)) {
             return false;
         }
-        for (size_t i = 0; i < a.get_elements().size(); ++i) {
-            if (!same_load_value_shape(a.get_element(i), b.get_element(i))) {
-                return false;
-            }
+        if (child.type) {
+            plan.type = std::make_shared<DataTypeArray>(child.type);
+            plan.children.push_back(std::move(child));
         }
-        return true;
+        break;
     }
+    case TYPE_MAP: {
+        // Avro map keys are always strings. Only values can contain reordered records.
+        const auto& a = assert_cast<const DataTypeMap&>(*source);
+        const auto& b = assert_cast<const DataTypeMap&>(*target);
+        LoadProjection key;
+        LoadProjection value;
+        if (!plan_load_shape(a.get_key_type(), b.get_key_type(), key) || key.type ||
+            !plan_load_shape(a.get_value_type(), b.get_value_type(), value)) {
+            return false;
+        }
+        // A permutation elsewhere in this record also bypasses the recursive text cast.
+        // Retain paths to unchanged maps so the projected view can normalize their keys.
+        plan.type =
+                value.type ? std::make_shared<DataTypeMap>(a.get_key_type(), value.type) : source;
+        plan.children.push_back(std::move(value));
+        break;
+    }
+    case TYPE_STRUCT:
+        if (!plan_struct_fields(assert_cast<const DataTypeStruct&>(*source),
+                                assert_cast<const DataTypeStruct&>(*target), plan)) {
+            return false;
+        }
+        break;
     default:
         return source->equals(*target);
     }
+    if (plan.type && from->is_nullable()) {
+        plan.type = make_nullable(plan.type);
+    }
+    return true;
 }
 
-bool can_bind_typed_load_cast(const DataTypePtr& from, const DataTypePtr& to) {
+bool plan_struct_fields(const DataTypeStruct& a, const DataTypeStruct& b, LoadProjection& plan) {
+    const auto count = a.get_elements().size();
+    if (count != b.get_elements().size()) {
+        return false;
+    }
+    const bool reordered = a.get_element_names() != b.get_element_names();
+    std::unordered_map<std::string, size_t> positions;
+    if (reordered) {
+        for (size_t i = 0; i < count; ++i) {
+            positions.emplace(a.get_element_name(i), i);
+        }
+    }
+    std::vector<LoadProjection> children(count);
+    bool changed = reordered;
+    for (size_t i = 0; i < count; ++i) {
+        auto& child = children[i];
+        child.index = i;
+        if (reordered) {
+            // Only a bijection can use the typed path. Keep defaults and missing fields
+            // on the original parser path.
+            auto pos = positions.extract(b.get_element_name(i));
+            if (pos.empty()) {
+                return false;
+            }
+            child.index = pos.mapped();
+        }
+        if (!plan_load_shape(a.get_element(child.index), b.get_element(i), child)) {
+            return false;
+        }
+        changed |= child.type != nullptr;
+    }
+    if (changed) {
+        DataTypes types;
+        types.reserve(count);
+        for (const auto& child : children) {
+            types.push_back(child.type ? child.type : a.get_element(child.index));
+        }
+        plan.type = std::make_shared<DataTypeStruct>(types, b.get_element_names());
+        plan.children = std::move(children);
+    }
+    return true;
+}
+
+bool can_bind_typed_load_cast(const DataTypePtr& from, const DataTypePtr& to,
+                              LoadProjection& plan) {
     const auto source = remove_nullable(from);
     const auto target = remove_nullable(to);
-    if (same_load_value_shape(source, target)) {
+    if (plan_load_shape(from, to, plan, true)) {
         return !is_string_type(target->get_primitive_type()) ||
                source->get_primitive_type() == TYPE_VARBINARY;
     }
@@ -287,7 +410,7 @@ struct LoadTableReader::AvroLoadState {
                     primitive == TYPE_ARRAY || primitive == TYPE_MAP || primitive == TYPE_STRUCT;
             for (size_t row = 0; row < rows; ++row) {
                 if (!input->is_null_at(row)) {
-                    if (complex) {
+                    if (complex || use_json) {
                         text->write(*input, row, out, use_json, false, options);
                     } else {
                         const auto& nested = type->is_nullable()
@@ -313,6 +436,7 @@ struct LoadTableReader::AvroLoadState {
         View view = View::LEXICAL;
         size_t source = 0;
         size_t argument_depth = 1;
+        std::optional<size_t> projection = std::nullopt;
     };
     static VExprSPtr consumer(const VExprContextSPtr& expr, const Binding& binding) {
         auto result = expr->root();
@@ -323,6 +447,8 @@ struct LoadTableReader::AvroLoadState {
     }
     std::vector<Source> sources;
     std::vector<Binding> bindings;
+    std::vector<LoadProjection> projections;
+    size_t projection_start = 0;
     VExprContextSPtrs destinations;
 
     void require_lexical(const VExprContextSPtr& expr) {
@@ -380,14 +506,24 @@ struct LoadTableReader::AvroLoadState {
             if (!source.file_position.has_value()) {
                 return {};
             }
+            LoadProjection plan;
             if (is_load_cast(root.node_type) &&
-                can_bind_typed_load_cast(source.type, input_consumer->data_type())) {
+                can_bind_typed_load_cast(source.type, input_consumer->data_type(), plan)) {
                 source.typed = true;
-                return {.view = View::TYPED, .source = position, .argument_depth = node + 1};
+                Binding binding {
+                        .view = View::TYPED, .source = position, .argument_depth = node + 1};
+                if (plan.type && plan.reorders_fields()) {
+                    plan.index = position;
+                    binding.projection = projections.size();
+                    projections.push_back(std::move(plan));
+                }
+                return binding;
             }
-            // Complex Avro values need JSON escaping only for actual JSON consumers; native
-            // ARRAY/MAP/STRUCT parsers use the separate lexical view and prefix grammar.
-            if (is_complex_type(remove_nullable(source.type)->get_primitive_type()) &&
+            // Raw BYTES and numeric BOOL text lose their JSON semantics at the root too.
+            // Keep STRING inputs lexical because they may already contain JSON documents.
+            const auto primitive = remove_nullable(source.type)->get_primitive_type();
+            if ((is_complex_type(primitive) || primitive == TYPE_VARBINARY ||
+                 primitive == TYPE_BOOLEAN) &&
                 needs_json(root, expr, input_consumer)) {
                 source.json = true;
                 return {.view = View::JSON, .source = position, .argument_depth = node + 1};
@@ -410,6 +546,7 @@ struct LoadTableReader::AvroLoadState {
                 source.json_position = next++;
             }
         }
+        projection_start = next;
     }
 
     Status prepare_destinations(const TupleDescriptor& source_tuple,
@@ -422,11 +559,15 @@ struct LoadTableReader::AvroLoadState {
                 continue;
             }
             const auto& source = sources[binding.source];
-            const auto position =
+            auto position =
                     binding.view == View::TYPED ? source.typed_position : source.json_position;
-            const auto type = binding.view == View::TYPED
-                                      ? source.type
-                                      : make_nullable(std::make_shared<DataTypeString>());
+            auto type = binding.view == View::TYPED
+                                ? source.type
+                                : make_nullable(std::make_shared<DataTypeString>());
+            if (binding.projection) {
+                position = projection_start + *binding.projection;
+                type = projections[*binding.projection].type;
+            }
             VExprContextSPtr expr;
             RETURN_IF_ERROR(VExpr::create_expr_tree(
                     scan_params.expr_of_dest_slot.at(destination_tuple.slots()[i]->id()), expr));
@@ -686,6 +827,14 @@ Status LoadTableReader::_materialize_missing_values() {
 }
 
 Status LoadTableReader::_convert(Block* output) {
+    if (_avro_load) {
+        // Project after pre-filtering so aliases share the filtered columns and null maps.
+        for (const auto& plan : _avro_load->projections) {
+            const auto position = _avro_load->sources[plan.index].typed_position;
+            _source.insert({plan.apply(_source.get_by_position(position).column), plan.type,
+                            "load_projected"});
+        }
+    }
     const size_t rows = _source.rows();
     auto keep = ColumnUInt8::create(rows, 1);
     const std::vector<BitmapValue>* skip = nullptr;

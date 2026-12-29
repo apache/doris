@@ -373,6 +373,7 @@ Status RemoteDorisFileReader::open(std::shared_ptr<FileScanRequest> request) {
     SCOPED_TIMER(_total_time);
     SCOPED_TIMER(_open_stream_time);
     RETURN_IF_ERROR(FileReader::open(std::move(request)));
+    RETURN_IF_ERROR(FileBlockProjector::build_plan(*this, *_request, &_projection_plan));
     RETURN_IF_ERROR(_open_stream());
     _eof = false;
     return Status::OK();
@@ -409,11 +410,13 @@ Status RemoteDorisFileReader::get_block(Block* file_block, size_t* rows, bool* e
         return Status::OK();
     }
 
+    FileBlockProjector projector(_projection_plan, file_block);
     {
         SCOPED_TIMER(_materialize_time);
-        RETURN_IF_ERROR(_materialize_record_batch(*batch, file_block, rows));
+        RETURN_IF_ERROR(_materialize_record_batch(*batch, projector.decode_block(), rows));
     }
     _record_scan_rows(cast_set<int64_t>(*rows));
+    projector.project(_materialize_time);
     {
         SCOPED_TIMER(_filter_time);
         RETURN_IF_ERROR(

@@ -238,7 +238,7 @@ namespace {
 class CountingScanConjunct final : public VExpr {
 public:
     CountingScanConjunct(double cost, size_t& cost_calls)
-            : VExpr(std::make_shared<DataTypeBool>(), false),
+            : VExpr(std::make_shared<DataTypeBool>(), TExprNodeType::PREDICATE),
               _cost(cost),
               _cost_calls(cost_calls) {}
 

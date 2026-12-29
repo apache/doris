@@ -34,6 +34,8 @@ public:
     ~VWalWriter();
     Status init();
     Status write_wal(Block* block);
+    size_t bytes_appended() const { return _wal_writer->bytes_appended(); }
+    Status sync();
     Status close();
 
 private:

@@ -45,10 +45,12 @@ public:
     Status get_schema(std::vector<ColumnDefinition>* file_schema) const override;
     std::unique_ptr<TableColumnMapper> create_column_mapper(
             TableColumnMapperOptions options) const override;
-    Status validate_read_schema(const std::string& schema,
-                                const std::string& projected_schema = {}) const override;
+    // After init(), check the writer schema against Hive's Avro reader schema. When Hive
+    // supplies a separate projection, direct decoding must preserve intermediate conversions
+    // such as INT to FLOAT rounding before a DOUBLE result.
+    Status validate_reader_schema(const std::string& reader_schema,
+                                  const std::string& projected_schema = {}) const override;
     bool supports_rowid_fetch() const override { return true; }
-    bool supports_nullability_only_projection() const override { return true; }
     Status open(std::shared_ptr<FileScanRequest> request) override;
     void set_batch_size(size_t batch_size) override;
     Status get_block(Block* file_block, size_t* rows, bool* eof) override;

@@ -234,6 +234,9 @@ public:
     virtual PrunedInfo set_capacity(size_t capacity) = 0;
     virtual size_t get_capacity() = 0;
 
+    // Effective max charge accepted by the target shard for `key` (excluding handle overhead).
+    virtual size_t max_entry_charge(const CacheKey& key) { return 0; }
+
     virtual size_t get_element_count() = 0;
 
 private:
@@ -368,6 +371,7 @@ public:
 
     size_t get_usage();
     size_t get_capacity();
+    size_t max_entry_charge(const CacheKey& key);
     size_t get_element_count();
 
 private:
@@ -436,6 +440,7 @@ public:
     size_t get_element_count() override;
     PrunedInfo set_capacity(size_t capacity) override;
     size_t get_capacity() override;
+    size_t max_entry_charge(const CacheKey& key) override;
 
 private:
     // LRUCache can only be created and managed with LRUCachePolicy.

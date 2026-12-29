@@ -27,6 +27,7 @@ import org.apache.doris.connector.cache.MetaCache;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimate;
 import org.apache.doris.connector.cache.MetaCacheSizeEstimator;
 import org.apache.doris.connector.cache.ReflectiveObjectSizeEstimator;
+import org.apache.doris.connector.spi.ConnectorTableSchema;
 import org.apache.doris.datasource.NameMapping;
 import org.apache.doris.datasource.SchemaCacheKey;
 import org.apache.doris.datasource.SchemaCacheValue;
@@ -41,6 +42,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.OptionalLong;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -193,6 +195,31 @@ public class ExternalCatalogMetaCacheTest {
             Assertions.assertTrue(cache.isCatalogInitialized(1L));
         } finally {
             refreshExecutor.shutdownNow();
+        }
+    }
+
+    @Test
+    public void delegatedSchemaCanDeclineRetentionWithoutDisablingOtherTables() {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            TestExternalMetaCache cache = new TestExternalMetaCache(executor);
+            cache.initCatalog(1L, Collections.emptyMap());
+            MetaCache<SchemaCacheKey, SchemaCacheValue> entry = cache.entry(
+                    1L, "schema", SchemaCacheKey.class, SchemaCacheValue.class);
+            SchemaCacheKey ordinary = new SchemaCacheKey(NameMapping.createForTest(1L, "db", "plain"));
+            SchemaCacheKey delegated = new SchemaCacheKey(NameMapping.createForTest(1L, "db", "delegated"));
+            SchemaCacheValue plain = new SchemaCacheValue(List.of());
+            entry.put(ordinary, plain);
+            for (long ttl : new long[] {0, -1, 60}) {
+                SchemaCacheValue schema = new PluginDrivenSchemaCacheValue(List.of(), List.of(), List.of(),
+                        Map.of(), Collections.emptySet(), null, List.of(),
+                        new ConnectorTableSchema.Delegation("sibling", OptionalLong.of(ttl)));
+                entry.put(delegated, schema);
+                Assertions.assertSame(ttl > 0 ? schema : null, entry.getIfPresent(delegated));
+                Assertions.assertSame(plain, entry.getIfPresent(ordinary));
+            }
+        } finally {
+            executor.shutdownNow();
         }
     }
 

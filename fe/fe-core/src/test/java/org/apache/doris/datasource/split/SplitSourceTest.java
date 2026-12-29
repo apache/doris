@@ -204,6 +204,7 @@ public class SplitSourceTest {
 
     private Backend backend;
     private SplitAssignment assignment;
+    private SplitGenerator generator;
     private List<Split> splits;
     private List<TScanRangeLocations> ranges;
 
@@ -233,7 +234,8 @@ public class SplitSourceTest {
             ranges.add(range);
             locations.put(split, range);
         }
-        assignment = new SplitAssignment(policy, Mockito.mock(SplitGenerator.class),
+        generator = Mockito.mock(SplitGenerator.class);
+        assignment = new SplitAssignment(policy, generator,
                 (be, properties, split, keys, admission) -> locations.get(split),
                 Collections.emptyMap(), Collections.emptyList(), true, 3, 8);
     }
@@ -351,6 +353,37 @@ public class SplitSourceTest {
         Assertions.assertEquals(capacity - 1, firstQueue.size());
         assignment.notifyQueueSpace(first);
         Assertions.assertEquals(1, resumed.get(), "a registered callback is removed after notification");
+    }
+
+    @Test
+    void bindsResourcesAtDispatchAfterRangesWereQueued() throws Exception {
+        assignment.addToQueue(splits);
+        Mockito.doAnswer(invocation -> {
+            for (TScanRangeLocations location : invocation.<List<TScanRangeLocations>>getArgument(0)) {
+                location.getScanRange().getExtScanRange().getFileScanRange().getRanges().get(0)
+                        .setPath("bound-content");
+            }
+            return null;
+        }).when(generator).bindBlobReadResources(Mockito.anyList());
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        List<TScanRangeLocations> dispatched = source.getNextBatch(2);
+        Assertions.assertEquals(2, dispatched.size());
+        for (TScanRangeLocations location : dispatched) {
+            Assertions.assertEquals("bound-content", location.getScanRange().getExtScanRange()
+                    .getFileScanRange().getRanges().get(0).getPath());
+        }
+        Mockito.verify(generator).bindBlobReadResources(ranges.subList(0, 2));
+    }
+
+    @Test
+    void bindingFailureStopsLazyDispatch() throws Exception {
+        assignment.addToQueue(splits);
+        Mockito.doThrow(new IllegalStateException("unassigned content source"))
+                .when(generator).bindBlobReadResources(Mockito.anyList());
+        SplitSource source = new SplitSource(backend, assignment, 1000);
+        UserException error = Assertions.assertThrows(UserException.class, () -> source.getNextBatch(2));
+        Assertions.assertTrue(error.getMessage().contains("unassigned content source"));
+        Assertions.assertTrue(assignment.isStop());
     }
 
     @Test

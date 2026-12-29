@@ -369,13 +369,11 @@ Status RowIdStorageReader::read_batch_doris_format_row(
 
     std::unordered_map<IteratorKey, IteratorItem, HashOfIteratorKey> iterator_map;
     std::unordered_map<SegKey, SegItem, HashOfSegKey> seg_map;
-    std::string row_store_buffer;
-    RowStoreReadStruct row_store_read_struct(row_store_buffer);
+    RowStoreReadStruct row_store;
     if (request_block_desc.fetch_row_store()) {
         for (int i = 0; i < request_block_desc.slots_size(); ++i) {
-            row_store_read_struct.serdes.emplace_back(slots[i].type()->get_serde());
-            row_store_read_struct.col_uid_to_idx[slots[i].col_unique_id()] = i;
-            row_store_read_struct.default_values.emplace_back(slots[i].col_default_value());
+            row_store.serdes.emplace_back(slots[i].type()->get_serde());
+            row_store.col_uid_to_idx[slots[i].col_unique_id()] = i;
         }
     }
 
@@ -445,9 +443,9 @@ Status RowIdStorageReader::read_batch_doris_format_row(
         scan_blocks[batch_idx] = Block(slots, row_ids.size());
         RETURN_IF_ERROR(read_doris_format_row(
                 id_file_map, scan_batch.file_mapping, row_ids, slots, fetch_columns,
-                row_store_read_struct, stats, acquire_tablet_ms, acquire_rowsets_ms,
-                acquire_segments_ms, lookup_row_data_ms, seg_map, iterator_map,
-                file_cache_miss_policy, scan_blocks[batch_idx]));
+                request_block_desc.fetch_row_store() ? &row_store : nullptr, stats,
+                acquire_tablet_ms, acquire_rowsets_ms, acquire_segments_ms, lookup_row_data_ms,
+                seg_map, iterator_map, file_cache_miss_policy, scan_blocks[batch_idx]));
     }
 
     scatter_scan_blocks_to_result_block(row_id_block_idx, scan_blocks, result_block);
@@ -1089,9 +1087,9 @@ Status RowIdStorageReader::read_doris_format_row(
         const std::shared_ptr<IdFileMap>& id_file_map,
         const std::shared_ptr<FileMapping>& file_mapping, const std::vector<uint32_t>& row_ids,
         std::vector<SlotDescriptor>& slots, const std::vector<TabletColumn>& fetch_columns,
-        RowStoreReadStruct& row_store_read_struct, OlapReaderStatistics& stats,
-        int64_t* acquire_tablet_ms, int64_t* acquire_rowsets_ms, int64_t* acquire_segments_ms,
-        int64_t* lookup_row_data_ms, std::unordered_map<SegKey, SegItem, HashOfSegKey>& seg_map,
+        RowStoreReadStruct* row_store, OlapReaderStatistics& stats, int64_t* acquire_tablet_ms,
+        int64_t* acquire_rowsets_ms, int64_t* acquire_segments_ms, int64_t* lookup_row_data_ms,
+        std::unordered_map<SegKey, SegItem, HashOfSegKey>& seg_map,
         std::unordered_map<IteratorKey, IteratorItem, HashOfIteratorKey>& iterator_map,
         io::FileCacheMissPolicy file_cache_miss_policy, Block& result_block) {
     auto [tablet_id, rowset_id, segment_id] = file_mapping->get_doris_format_info();
@@ -1155,67 +1153,70 @@ Status RowIdStorageReader::read_doris_format_row(
         segment = seg_item.segment;
     }
 
-    // if row_store_read_struct not empty, means the line we should read from row_store
-    if (!row_store_read_struct.default_values.empty()) {
+    auto result_columns_guard = result_block.mutate_columns_scoped();
+    MutableColumns& result_columns = result_columns_guard.mutable_columns();
+    if (row_store) {
         if (!tablet->tablet_schema()->has_row_store_for_all_columns()) {
             return Status::InternalError("Tablet {} does not have row store for all columns",
                                          tablet->tablet_id());
         }
-        auto result_columns_guard = result_block.mutate_columns_scoped();
-        MutableColumns& result_columns = result_columns_guard.mutable_columns();
         io::IOContext io_ctx;
         io_ctx.reader_type = ReaderType::READER_QUERY;
         io_ctx.file_cache_stats = &stats.file_cache_stats;
         io_ctx.file_cache_miss_policy = file_cache_miss_policy;
         for (auto row_id : row_ids) {
             RowLocation loc(rowset_id, segment->id(), cast_set<uint32_t>(row_id));
-            row_store_read_struct.row_store_buffer.clear();
+            row_store->row_store_buffer.clear();
             RETURN_IF_ERROR(scope_timer_run(
                     [&]() {
                         return tablet->lookup_row_data({}, loc, rowset, stats,
-                                                       row_store_read_struct.row_store_buffer,
-                                                       false, &io_ctx);
+                                                       row_store->row_store_buffer, false, &io_ctx);
                     },
                     lookup_row_data_ms));
 
-            RETURN_IF_ERROR(JsonbSerializeUtil::jsonb_to_columns(
-                    row_store_read_struct.serdes, row_store_read_struct.row_store_buffer.data(),
-                    row_store_read_struct.row_store_buffer.size(),
-                    row_store_read_struct.col_uid_to_idx, result_columns,
-                    row_store_read_struct.default_values, {}));
+            DORIS_TRY(JsonbSerializeUtil::append_present_columns(
+                    row_store->serdes, row_store->row_store_buffer.data(),
+                    row_store->row_store_buffer.size(), row_store->col_uid_to_idx, result_columns,
+                    {}));
         }
-    } else {
-        for (int x = 0; x < slots.size(); ++x) {
-            auto column_guard = result_block.mutate_column_scoped(x);
-            MutableColumnPtr& column = column_guard.mutable_column();
-            IteratorKey iterator_key {.tablet_id = tablet_id,
-                                      .rowset_id = rowset_id,
-                                      .segment_id = segment_id,
-                                      .slot_id = slots[x].id()};
-            IteratorItem& iterator_item =
-                    iterator_map.try_emplace(iterator_key, stats).first->second;
-            if (iterator_item.segment == nullptr) {
-                iterator_item.segment = segment;
-                iterator_item.storage_read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
-                iterator_item.storage_read_options.io_ctx.file_cache_miss_policy =
-                        file_cache_miss_policy;
-                // A rowid fetch bypasses TabletReader, so copy the rowset context it would have
-                // supplied. For example, a rowset with commit_tso=100 must expose 100 through
-                // __DORIS_COMMIT_TSO_COL__ instead of its on-disk placeholder 0.
-                iterator_item.storage_read_options.version = rowset->version();
-                iterator_item.storage_read_options.commit_tso = rowset->commit_tso();
+    }
+
+    for (size_t x = 0; x < slots.size(); ++x) {
+        MutableColumnPtr& column = result_columns[x];
+        if (row_store) {
+            if (column->size() == row_ids.size()) {
+                continue;
             }
-            if (x >= fetch_columns.size()) {
-                return Status::InternalError(
-                        "fetch request carries {} column descs for {} slots, slot {} has none",
-                        fetch_columns.size(), slots.size(), slots[x].col_name());
-            }
-            const TabletColumn& read_column = fetch_columns[x];
-            set_slot_access_paths(slots[x], read_column, iterator_item.storage_read_options);
-            RETURN_IF_ERROR(segment->seek_and_read_by_rowid(read_column, &slots[x], row_ids, column,
-                                                            iterator_item.storage_read_options,
-                                                            iterator_item.iterator));
+            // A missing UID leaves a shorter column. Read it in row-id order so the segment
+            // reader resolves stored values and schema defaults just as a normal scan does.
+            column->clear();
         }
+        IteratorKey iterator_key {.tablet_id = tablet_id,
+                                  .rowset_id = rowset_id,
+                                  .segment_id = segment_id,
+                                  .slot_id = slots[x].id()};
+        IteratorItem& iterator_item = iterator_map.try_emplace(iterator_key, stats).first->second;
+        if (iterator_item.segment == nullptr) {
+            iterator_item.segment = segment;
+            iterator_item.storage_read_options.io_ctx.reader_type = ReaderType::READER_QUERY;
+            iterator_item.storage_read_options.io_ctx.file_cache_miss_policy =
+                    file_cache_miss_policy;
+            // A rowid fetch bypasses TabletReader, so copy the rowset context it would have
+            // supplied. For example, a rowset with commit_tso=100 must expose 100 through
+            // __DORIS_COMMIT_TSO_COL__ instead of its on-disk placeholder 0.
+            iterator_item.storage_read_options.version = rowset->version();
+            iterator_item.storage_read_options.commit_tso = rowset->commit_tso();
+        }
+        if (x >= fetch_columns.size()) {
+            return Status::InternalError(
+                    "fetch request carries {} column descs for {} slots, slot {} has none",
+                    fetch_columns.size(), slots.size(), slots[x].col_name());
+        }
+        const TabletColumn& read_column = fetch_columns[x];
+        set_slot_access_paths(slots[x], read_column, iterator_item.storage_read_options);
+        RETURN_IF_ERROR(segment->seek_and_read_by_rowid(read_column, &slots[x], row_ids, column,
+                                                        iterator_item.storage_read_options,
+                                                        iterator_item.iterator));
     }
     return Status::OK();
 }

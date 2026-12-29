@@ -294,11 +294,11 @@ suite("iceberg_rest_s3_storage_vended_test", "p2,external") {
         """
 
         /****************S3********************/
-        String s3_parent_path = getConfigOrDefault("AWSS3Bucket", "selectdb-qa-datalake-test-hk")
+        String s3_parent_path = requireConf("awsBucket")
         /****************OSS*******************/
-        String oss_parent_path = getConfigOrDefault("aliYunBucket", getS3BucketName())
+        String oss_parent_path = requireConf("ossBucket")
         /****************COS*******************/
-        String cos_parent_path = getConfigOrDefault("COSS3Bucket", "sdb-qa-datalake-test-1308700295");
+        String cos_parent_path = requireConf("cosBucket");
 
 
         // -------- REST on OSS --------

@@ -33,6 +33,7 @@ import org.apache.doris.connector.spi.ConnectorType;
 import org.apache.doris.connector.spi.ConnectorViewDefinition;
 import org.apache.doris.connector.spi.ConnectorViewMetadata;
 import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.SiblingConnector;
 
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
@@ -147,10 +148,8 @@ public class HiveConnectorMetadataViewTest {
         client.put(icebergView("without_mirror", VIRTUAL_VIEW, "hdfs://warehouse/views/metadata.json", null));
         client.put(icebergView("wrong_hms_type", "EXTERNAL_TABLE", null, "SELECT 8"));
         HiveConnectorMetadata metadata = new HiveConnectorMetadata(
-                client, HiveTestProperties.minimal(), new FakeConnectorContext(), () -> {
+                client, HiveTestProperties.minimal(), new FakeConnectorContext(), type -> {
                     throw new AssertionError("Without dialect mode an Iceberg view never reaches the Iceberg sibling");
-                }, () -> {
-                    throw new AssertionError("Not a Hudi table");
                 }, handle -> {
                     throw new AssertionError("View operations do not need a scan handle");
                 });
@@ -179,9 +178,9 @@ public class HiveConnectorMetadataViewTest {
         client.put(icebergView("without_mirror", VIRTUAL_VIEW, "hdfs://warehouse/views/metadata.json", null));
         RecordingViewSibling sibling = new RecordingViewSibling();
         HiveConnectorMetadata metadata = new HiveConnectorMetadata(
-                client, dialectModeProperties(), new FakeConnectorContext(), () -> sibling,
-                () -> {
-                    throw new AssertionError("An Iceberg view must use the Iceberg sibling");
+                client, dialectModeProperties(), new FakeConnectorContext(), type -> {
+                    Assertions.assertEquals(HiveTableType.ICEBERG, type);
+                    return new SiblingConnector(type.connectorType(), sibling);
                 }, handle -> {
                     throw new AssertionError("View operations do not need a scan handle");
                 });
@@ -258,6 +257,18 @@ public class HiveConnectorMetadataViewTest {
         Assertions.assertEquals(Arrays.asList("id", "name"),
                 def.getColumns().stream().map(ConnectorColumn::getName).collect(Collectors.toList()),
                 "view columns come from the metastore table columns (non-empty)");
+    }
+
+    @Test
+    public void partitionedViewIncludesTrailingPartitionColumns() {
+        FakeHmsClient client = new FakeHmsClient();
+        client.put(HmsTableInfo.builder().dbName(DB).tableName("v").tableType(VIRTUAL_VIEW)
+                .viewExpandedText("SELECT id, p FROM base")
+                .columns(List.of(col("id", "INT")))
+                .partitionKeys(List.of(col("p", "STRING"))).build());
+
+        ConnectorViewDefinition def = metadataOf(client).getViewDefinition(null, DB, "v");
+        Assertions.assertEquals(List.of("id", "p"), def.getColumns().stream().map(ConnectorColumn::getName).toList());
     }
 
     @Test

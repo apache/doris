@@ -987,6 +987,9 @@ public class PaimonJniScannerTest {
                     if ("rowType".equals(method.getName())) {
                         return tableType;
                     }
+                    if ("options".equals(method.getName())) {
+                        return Collections.emptyMap();
+                    }
                     if ("newReadBuilder".equals(method.getName())) {
                         return readBuilder;
                     }

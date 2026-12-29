@@ -24,15 +24,6 @@
 #include "format_v2/orc/orc_reader.h"
 #include "format_v2/parquet/parquet_reader.h"
 namespace doris::format {
-FileFormatCapabilities FileReaderFactory::capabilities(FileFormat format) {
-    switch (format) {
-    case FileFormat::PARQUET:
-    case FileFormat::ORC:
-        return {.physical_splits = true};
-    default:
-        return {};
-    }
-}
 Status FileReaderFactory::create(FileFormat format, const FileReadResource& resource,
                                  const FileReadSemantics& semantics,
                                  const FileReaderServices& services,

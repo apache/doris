@@ -786,8 +786,7 @@ Status decode_list_orc_values(const DataTypeSerDeSPtr& nested_serde, IColumn& ne
     auto child_view = orc_serde_utils::make_child_orc_view(
             orc_view, file_element_type, selected_element_type, orc_list->elements.get(),
             child_rows, child_selection);
-    RETURN_IF_ERROR(
-            orc_serde_utils::read_orc_child_column(nested_serde, element_column, child_view));
+    RETURN_IF_ERROR(orc_serde_utils::read_orc_column(nested_serde, element_column, child_view));
     array_column.get_data_ptr() = std::move(element_column);
     return Status::OK();
 }

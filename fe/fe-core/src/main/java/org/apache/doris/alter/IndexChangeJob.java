@@ -204,6 +204,16 @@ public class IndexChangeJob implements Writable {
         return requested.getColumnUniqueIds(currentSchema).stream().anyMatch(ids::contains);
     }
 
+    // Only a partition DROP keeps the original index ID in the catalog. A replacement ANN
+    // on the same column conflicts with the job but does not make it a partition DROP.
+    public boolean isPartitionIndexDrop(OlapTable olapTable) {
+        if (!isDropOp) {
+            return false;
+        }
+        List<Long> currentIndexIds = olapTable.getIndexIds();
+        return alterInvertedIndexes.stream().anyMatch(index -> currentIndexIds.contains(index.getIndexId()));
+    }
+
     public void setCloudClusterName(String cloudClusterName) {
         this.cloudClusterName = cloudClusterName;
     }
@@ -366,6 +376,11 @@ public class IndexChangeJob implements Writable {
         try {
             int originSchemaHash = olapTable.getSchemaHashByIndexId(originIndexId);
             Partition partition = olapTable.getPartition(partitionId);
+            // A storage policy can reach the BE before the FE meta, and remote data sizes come from tablet
+            // reports, so check the partition again before sending the tasks.
+            if (isPartitionIndexDrop(olapTable)) {
+                SchemaChangeHandler.checkPartitionHoldsOnlyLocalData(olapTable, partition);
+            }
             MaterializedIndex origIdx = partition.getIndex(originIndexId);
             for (Tablet originTablet : origIdx.getTablets()) {
                 long taskSignature = Env.getCurrentEnv().getNextId();

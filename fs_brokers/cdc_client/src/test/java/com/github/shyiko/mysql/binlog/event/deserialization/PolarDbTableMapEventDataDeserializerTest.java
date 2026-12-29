@@ -59,6 +59,28 @@ class PolarDbTableMapEventDataDeserializerTest {
     }
 
     @Test
+    void decodesEnumAndSetColumnCharsetsWithoutVisibility() throws IOException {
+        byte[] data = {11, 2, 8, 33};
+        TableMapEventMetadata metadata = new TableMapEventMetadataDeserializer().deserialize(
+                new ByteArrayInputStream(data), 2, 0);
+
+        assertEquals(Arrays.asList(8, 33), metadata.getEnumAndSetColumnCharsets());
+        assertNull(metadata.getVisibility());
+    }
+
+    @Test
+    void readsVisibilityAfterEnumAndSetColumnCharsets() throws IOException {
+        // Collation IDs 8 and 255, followed by a bitmap with only the first column visible.
+        byte[] data = {11, 4, 8, (byte) 0xfc, (byte) 0xff, 0, 12, 1, (byte) 0x80};
+        TableMapEventMetadata metadata = new TableMapEventMetadataDeserializer().deserialize(
+                new ByteArrayInputStream(data), 2, 0);
+
+        assertEquals(Arrays.asList(8, 255), metadata.getEnumAndSetColumnCharsets());
+        assertEquals(1, metadata.getVisibility().cardinality());
+        assertEquals(0, metadata.getVisibility().nextSetBit(0));
+    }
+
+    @Test
     void preservesDefaultMySqlVisibilityAndVectorDimensions() throws IOException {
         byte[] metadataBytes = {12, 7, (byte) 0xff, (byte) 0xff, (byte) 0xff,
             (byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xf8, 13, 1, 4};

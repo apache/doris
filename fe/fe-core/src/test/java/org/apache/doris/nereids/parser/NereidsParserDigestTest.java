@@ -21,6 +21,7 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.common.Pair;
 import org.apache.doris.nereids.StatementContext;
+import org.apache.doris.nereids.trees.plans.commands.insert.InsertIntoTableCommand;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.ConnectContext;
 
@@ -28,6 +29,7 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
 import java.util.List;
+import java.util.Optional;
 
 public class NereidsParserDigestTest extends ParserTestBase {
 
@@ -35,6 +37,47 @@ public class NereidsParserDigestTest extends ParserTestBase {
             List<Pair<LogicalPlan, StatementContext>> logicalPlanList) {
         String digest = logicalPlanList.get(0).first.toDigest();
         Assertions.assertEquals(expected, digest);
+    }
+
+    private Optional<String> selectDigest(NereidsParser parser, String sql) {
+        return Assertions.assertInstanceOf(InsertIntoTableCommand.class, parser.parseSingle(sql)).getSelectDigest();
+    }
+
+    @Test
+    public void testInsertSelectDigest() {
+        NereidsParser parser = new NereidsParser();
+        String insert = "INSERT INTO internal.mysql.dst ";
+        String select = "SELECT a FROM src WHERE b > 1";
+        String expected = parser.parseSingle(select).toDigest();
+        Assertions.assertEquals(expected, selectDigest(parser, insert + select).orElseThrow());
+        Assertions.assertEquals(expected, selectDigest(parser, "INSERT INTO internal.mysql.other_dst (c) "
+                + "SELECT a FROM src WHERE b > 2").orElseThrow());
+        Assertions.assertEquals(expected, selectDigest(parser, insert + "PARTITION(p1) WITH LABEL lbl "
+                + select).orElseThrow());
+        Assertions.assertNotEquals(expected, selectDigest(parser, insert + "SELECT a FROM src2 WHERE b > 1")
+                .orElseThrow());
+
+        String with = "WITH c AS (SELECT * FROM src) ";
+        String query = "SELECT a FROM (SELECT * FROM c) t ORDER BY a LIMIT 1";
+        String withDigest = parser.parseSingle(with + query).toDigest();
+        Assertions.assertEquals(withDigest, selectDigest(parser, with + insert + query).orElseThrow());
+        Assertions.assertEquals(withDigest, selectDigest(parser, insert + with + query).orElseThrow());
+        String mixed = "VALUES (1) UNION ALL SELECT a FROM src";
+        Assertions.assertEquals(parser.parseSingle(mixed).toDigest(),
+                selectDigest(parser, insert + mixed).orElseThrow());
+    }
+
+    @Test
+    public void testInsertWithoutSelectDigest() {
+        NereidsParser parser = new NereidsParser();
+        String insert = "INSERT INTO internal.mysql.dst ";
+        String with = "WITH c AS (SELECT * FROM src) ";
+        Assertions.assertTrue(selectDigest(parser, insert + "VALUES (1)").isEmpty());
+        Assertions.assertTrue(selectDigest(parser, with + insert + "VALUES (1)").isEmpty());
+        Assertions.assertTrue(selectDigest(parser, insert + with + "VALUES (1) ORDER BY 1 LIMIT 1").isEmpty());
+        Assertions.assertTrue(selectDigest(parser, insert
+                + "VALUES (1) EXCEPT (VALUES (2) UNION ALL VALUES (3) ORDER BY 1 LIMIT 1)").isEmpty());
+        Assertions.assertTrue(selectDigest(parser, "WARM UP SELECT * FROM test_table").isEmpty());
     }
 
     @Test

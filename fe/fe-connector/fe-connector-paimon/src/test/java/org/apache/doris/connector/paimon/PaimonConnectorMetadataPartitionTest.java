@@ -18,6 +18,9 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorPartitionInfo;
+import org.apache.doris.connector.spi.DorisConnectorException;
+import org.apache.doris.connector.spi.handle.ConnectorTableHandle;
+import org.apache.doris.connector.spi.mvcc.ConnectorMvccSnapshot;
 import org.apache.doris.connector.spi.scan.ConnectorPartitionValues;
 
 import org.apache.paimon.CoreOptions;
@@ -29,6 +32,7 @@ import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.fs.local.LocalFileIO;
 import org.apache.paimon.partition.Partition;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.sink.BatchTableCommit;
 import org.apache.paimon.table.sink.BatchTableWrite;
@@ -420,6 +424,74 @@ public class PaimonConnectorMetadataPartitionTest {
     }
 
     @Test
+    void partitionValuesRestoresThePlannedGenerationOnAnotherFrontend(@TempDir Path warehouse) throws Exception {
+        try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
+                new org.apache.paimon.fs.Path(warehouse.toUri()))) {
+            catalog.createDatabase("db", false);
+            Identifier id = Identifier.create("db", "t");
+            Schema schema = Schema.newBuilder().column("id", DataTypes.INT())
+                    .column("pt", DataTypes.STRING()).partitionKeys("pt").build();
+            catalog.createTable(id, schema, false);
+            ConnectorMvccSnapshot empty = partitionPin(catalog);
+            appendPartition(catalog.getTable(id), "first");
+            ConnectorMvccSnapshot first = partitionPin(catalog);
+            appendPartition(catalog.getTable(id), "second");
+
+            Assertions.assertEquals(List.of(), partitionsAt(catalog, empty));
+            Assertions.assertEquals(List.of("pt=first"), partitionsAt(catalog, first));
+            Assertions.assertEquals(2, partitionsAt(catalog, partitionPin(catalog)).size());
+
+            FileStoreTable physical = (FileStoreTable) catalog.getTable(id);
+            physical.snapshotManager().deleteSnapshot(first.getSnapshotId());
+            Assertions.assertFalse(physical.snapshotManager().snapshotExists(first.getSnapshotId()));
+            Assertions.assertThrows(RuntimeException.class, () -> partitionsAt(catalog, first));
+
+            // DROP/CREATE reuses both IDs. Even the projected type stays the same.
+            catalog.dropTable(id, false);
+            catalog.createTable(id, schema, false);
+            appendPartition(catalog.getTable(id), "replacement");
+            ConnectorMvccSnapshot replacement = partitionPin(catalog);
+            Assertions.assertEquals(first.getSnapshotId(), replacement.getSnapshotId());
+            Assertions.assertEquals(first.getSchemaId(), replacement.getSchemaId());
+            Assertions.assertThrows(DorisConnectorException.class, () -> partitionsAt(catalog, first));
+            Assertions.assertEquals(List.of("pt=replacement"), partitionsAt(catalog, replacement));
+        }
+    }
+
+    private static PaimonConnectorMetadata frontend(Catalog catalog) {
+        return new PaimonConnectorMetadata(new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog, Map.of()),
+                PaimonCatalogProperties.of(Map.of()), new RecordingConnectorContext());
+    }
+
+    private static ConnectorMvccSnapshot partitionPin(Catalog catalog) {
+        PaimonConnectorMetadata planner = frontend(catalog);
+        ConnectorTableHandle handle = planner.getTableHandle(null, "db", "t").orElseThrow();
+        return planner.beginQuerySnapshot(null, handle).orElseThrow();
+    }
+
+    private static List<String> partitionsAt(Catalog catalog, ConnectorMvccSnapshot plan) {
+        PaimonConnectorMetadata master = frontend(catalog);
+        ConnectorTableHandle handle = master.getTableHandle(null, "db", "t").orElseThrow();
+        ConnectorMvccSnapshot restored = master.restorePartitionValuesSnapshot(null, handle, plan.getSnapshotId(),
+                plan.getSchemaId(), plan.getPartitionValuesFingerprint().orElseThrow());
+        ConnectorTableHandle selected = master.applySnapshot(null, handle, restored);
+        master.getTableSchema(null, selected, restored);
+        return master.listPartitions(null, selected, Optional.empty()).stream()
+                .map(ConnectorPartitionInfo::getPartitionName).toList();
+    }
+
+    private static void appendPartition(Table table, String partition) throws Exception {
+        BatchWriteBuilder builder = table.newBatchWriteBuilder();
+        try (BatchTableWrite write = builder.newWrite()) {
+            write.write(GenericRow.of(1, BinaryString.fromString(partition)));
+            List<CommitMessage> messages = write.prepareCommit();
+            try (BatchTableCommit commit = builder.newCommit()) {
+                commit.commit(messages);
+            }
+        }
+    }
+
+    @Test
     public void catalogReaderPolicyIsPreservedDuringPartitionEnumeration(@TempDir Path warehouse)
             throws Exception {
         try (Catalog catalog = new FileSystemCatalog(LocalFileIO.create(),
@@ -432,15 +504,7 @@ public class PaimonConnectorMetadataPartitionTest {
                     .partitionKeys("pt")
                     .option("scan.manifest.parallelism", "0")
                     .build(), false);
-            Table physicalTable = catalog.getTable(identifier);
-            BatchWriteBuilder writeBuilder = physicalTable.newBatchWriteBuilder();
-            try (BatchTableWrite write = writeBuilder.newWrite()) {
-                write.write(GenericRow.of(1, BinaryString.fromString("p1")));
-                List<CommitMessage> messages = write.prepareCommit();
-                try (BatchTableCommit commit = writeBuilder.newCommit()) {
-                    commit.commit(messages);
-                }
-            }
+            appendPartition(catalog.getTable(identifier), "p1");
             PaimonCatalogOps ops = new PaimonCatalogOps.CatalogBackedPaimonCatalogOps(catalog,
                     Collections.singletonMap("scan.manifest.parallelism", "1"));
             PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(

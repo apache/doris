@@ -1016,8 +1016,8 @@ Status OlapScanLocalState::_sync_cloud_tablets(RuntimeState* state) {
                     }
                     Defer defer([&] {
                         if (_pending_tablets_num.fetch_sub(1) == 1) {
-                            _cloud_tablet_dependency->set_ready();
                             _sync_cloud_tablets_watcher.stop();
+                            _cloud_tablet_dependency->set_ready();
                         }
                     });
                     auto tablet =
@@ -1052,8 +1052,7 @@ Status OlapScanLocalState::prepare(RuntimeState* state) {
     _read_sources.resize(_scan_ranges.size());
 
     if (config::is_cloud_mode()) {
-        if (!_cloud_tablet_dependency ||
-            _cloud_tablet_dependency->is_blocked_by(nullptr) != nullptr) {
+        if (!_cloud_tablet_dependency || !_cloud_tablet_dependency->ready()) {
             // Remote tablet still in-flight.
             return Status::OK();
         }

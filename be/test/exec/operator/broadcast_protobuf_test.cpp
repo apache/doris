@@ -315,7 +315,7 @@ TEST(BroadcastProtobufTest, QueueAccountsSharedCacheOnceAndReleasesAdmissionChar
     limiter->acquire(*holder);
     EXPECT_EQ(limiter->_total_queue_buffer_size, charge);
     EXPECT_EQ(limiter->_total_queue_blocks_count, 1);
-    EXPECT_EQ(dependency->is_blocked_by(nullptr), dependency.get());
+    EXPECT_FALSE(dependency->ready());
 
     std::vector<std::shared_ptr<BroadcastPBlockHolder>> channels(8, holder);
     holder.reset();
@@ -326,7 +326,7 @@ TEST(BroadcastProtobufTest, QueueAccountsSharedCacheOnceAndReleasesAdmissionChar
     channels.clear();
     EXPECT_EQ(limiter->_total_queue_buffer_size, 0);
     EXPECT_EQ(limiter->_total_queue_blocks_count, 0);
-    EXPECT_EQ(dependency->is_blocked_by(nullptr), nullptr);
+    EXPECT_TRUE(dependency->ready());
 }
 
 TEST(BroadcastProtobufTest, RejectsOversizedBatchBeforeBrpcBypassesProtobufSizeCheck) {

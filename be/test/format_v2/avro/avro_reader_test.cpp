@@ -2284,7 +2284,7 @@ TEST_F(AvroReaderTest, ValidatesPhysicalReaderSchemaBeforeSqlCasts) {
         write_header_json(record(writer));
         auto input = reader();
         ASSERT_TRUE(initialize(input.get()).ok());
-        EXPECT_FALSE(input->validate_read_schema(record(read)).ok());
+        EXPECT_FALSE(input->validate_reader_schema(record(read)).ok());
     }
     for (const auto& [writer, read] :
          std::vector<std::pair<std::string, std::string>> {{date, date},
@@ -2295,14 +2295,14 @@ TEST_F(AvroReaderTest, ValidatesPhysicalReaderSchemaBeforeSqlCasts) {
         write_header_json(record(writer));
         auto input = reader();
         ASSERT_TRUE(initialize(input.get()).ok());
-        EXPECT_TRUE(input->validate_read_schema(record(read)).ok());
+        EXPECT_TRUE(input->validate_reader_schema(record(read)).ok());
     }
     write_header_json(record(R"("long")", "Value"));
     auto input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
-    EXPECT_FALSE(input->validate_read_schema(record(R"("long")", "value")).ok());
-    EXPECT_TRUE(input->validate_read_schema(record(R"("long")", "added")).ok());
-    EXPECT_TRUE(input->validate_read_schema(record(R"("long")", "Value", "other")).ok());
+    EXPECT_FALSE(input->validate_reader_schema(record(R"("long")", "value")).ok());
+    EXPECT_TRUE(input->validate_reader_schema(record(R"("long")", "added")).ok());
+    EXPECT_TRUE(input->validate_reader_schema(record(R"("long")", "Value", "other")).ok());
 }
 
 TEST_F(AvroReaderTest, RejectsHiveAnnotationCaseVariantsBeforeCompilerErasure) {
@@ -2327,12 +2327,12 @@ TEST_F(AvroReaderTest, RejectsHiveAnnotationCaseVariantsBeforeCompilerErasure) {
             write_header_json(schema(annotated));
             auto writer_annotation = reader();
             ASSERT_TRUE(initialize(writer_annotation.get()).ok());
-            EXPECT_FALSE(writer_annotation->validate_read_schema(schema(annotated)).ok());
+            EXPECT_FALSE(writer_annotation->validate_reader_schema(schema(annotated)).ok());
             EXPECT_TRUE(writer_annotation->close().ok());
             write_header_json(schema(physical));
             auto reader_annotation = reader();
             ASSERT_TRUE(initialize(reader_annotation.get()).ok());
-            EXPECT_FALSE(reader_annotation->validate_read_schema(schema(annotated)).ok());
+            EXPECT_FALSE(reader_annotation->validate_reader_schema(schema(annotated)).ok());
         }
     }
 }
@@ -2353,7 +2353,7 @@ TEST_F(AvroReaderTest, RejectsDuplicateSchemaKeysBeforeDefaultConstruction) {
     auto input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
     EXPECT_FALSE(
-            input->validate_read_schema(
+            input->validate_reader_schema(
                          R"({"type":"record","name":"r","fields":[{"name":"v","type":["null","long"],"default":null,"default":null}]})")
                     .ok());
 }
@@ -3925,13 +3925,13 @@ TEST_F(AvroReaderTest, OrdinaryUuidReaderSchemaKeepsItsLogicalIdentity) {
     write_header_json(uuid, encoded);
     auto input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
-    EXPECT_TRUE(input->validate_read_schema(uuid, uuid).ok());
-    EXPECT_FALSE(input->validate_read_schema(plain, plain).ok());
+    EXPECT_TRUE(input->validate_reader_schema(uuid, uuid).ok());
+    EXPECT_FALSE(input->validate_reader_schema(plain, plain).ok());
     ASSERT_TRUE(input->close().ok());
     write_header_json(plain, encoded);
     input = reader();
     ASSERT_TRUE(initialize(input.get()).ok());
-    EXPECT_FALSE(input->validate_read_schema(uuid, uuid).ok());
+    EXPECT_FALSE(input->validate_reader_schema(uuid, uuid).ok());
     EXPECT_TRUE(input->close().ok());
 }
 

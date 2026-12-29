@@ -802,7 +802,8 @@ doris::Status FaissVectorIndex::ann_topn_search(const float* query_vec, int k,
         // efSearch must be >= k to guarantee k results are returned
         param->efSearch = std::max(hnsw_params->ef_search, k);
         param->check_relative_distance = hnsw_params->check_relative_distance;
-        param->bounded_queue = hnsw_params->bounded_queue;
+        // FAISS's unbounded HNSW search ignores the selector and can return filtered-out rows.
+        param->bounded_queue = hnsw_params->bounded_queue || id_sel != nullptr;
         param->sel = id_sel.get();
         search_param.reset(param);
     } else if (_index_type == AnnIndexType::IVF || _index_type == AnnIndexType::IVF_ON_DISK) {
@@ -957,7 +958,8 @@ doris::Status FaissVectorIndex::range_search(const float* query_vec, const float
             SCOPED_RAW_TIMER(&result.engine_prepare_ns);
             param->efSearch = hnsw_params->ef_search;
             param->check_relative_distance = hnsw_params->check_relative_distance;
-            param->bounded_queue = hnsw_params->bounded_queue;
+            // FAISS's unbounded HNSW search treats a range result handler as k = 1.
+            param->bounded_queue = true;
         }
         search_param.reset(param);
     } else if (ivf_params != nullptr) {

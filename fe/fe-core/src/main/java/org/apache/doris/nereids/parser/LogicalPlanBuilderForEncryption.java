@@ -57,6 +57,22 @@ public class LogicalPlanBuilderForEncryption extends LogicalPlanBuilder {
     }
 
     @Override
+    public LogicalPlan visitCreateView(DorisParser.CreateViewContext ctx) {
+        // The execution builder stores the query as text for deferred analysis.
+        visitQuery(ctx.query());
+        return super.visitCreateView(ctx);
+    }
+
+    @Override
+    public LogicalPlan visitAlterView(DorisParser.AlterViewContext ctx) {
+        // ALTER VIEW ... MODIFY COMMENT has no query body.
+        if (ctx.query() != null) {
+            visitQuery(ctx.query());
+        }
+        return super.visitAlterView(ctx);
+    }
+
+    @Override
     public Map<String, String> visitPropertyItemList(DorisParser.PropertyItemListContext ctx) {
         Map<String, String> properties = super.visitPropertyItemList(ctx);
         if (preserveFormatting && ctx != null) {

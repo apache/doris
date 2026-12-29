@@ -338,8 +338,7 @@ Status MaterializationSharedState::merge_multi_response(RuntimeProfile* profile)
         // Each BE's response.blocks(i) corresponds to the i-th relation's fetched columns.
         for (auto& [backend_id, rpc_struct] : rpc_struct_map) {
             const auto request_row_count = rpc_struct.request.request_block_descs(i).row_id_size();
-            // An empty request may have no response block when its RPC fails. It cannot
-            // contribute rows to block_order_results, so there is nothing to deserialize.
+            // This relation can be empty even when another relation needed rows from this BE.
             if (request_row_count == 0) {
                 continue;
             }
@@ -705,10 +704,13 @@ Status MaterializationOperator::push(RuntimeState* state, Block* in_block, bool 
         bthread::CountdownEvent counter(static_cast<int>(size));
         MonotonicStopWatch rpc_timer(true);
         for (auto& [backend_id, rpc_struct] : local_state._materialization_state.rpc_struct_map) {
-            auto* callback = brpc::NewCallback(fetch_callback, &counter);
-            // The response object is reused across batches. Clear it so an ignored failure for
-            // an empty request cannot expose a response left by an earlier batch.
+            // A backend skipped this batch may still have a response from the previous batch.
             rpc_struct.response.Clear();
+            if (count_request_rows(rpc_struct.request) == 0) {
+                counter.signal();
+                continue;
+            }
+            auto* callback = brpc::NewCallback(fetch_callback, &counter);
             rpc_struct.cntl->set_timeout_ms(state->execution_timeout() * 1000);
             // send brpc request
             rpc_struct.stub->multiget_data_v2(rpc_struct.cntl.get(), &rpc_struct.request,

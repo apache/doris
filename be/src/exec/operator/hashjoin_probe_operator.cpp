@@ -585,6 +585,11 @@ Status HashJoinProbeOperatorX::prepare(RuntimeState* state) {
         conjunct->root()->collect_slot_column_ids(_should_not_lazy_materialized_column_ids);
     }
 
+    // Residual/mark ON predicates may read remote FILE content using slots from both
+    // inputs, so they cannot always be extracted into a child projection before the join.
+    _blockable |= VExpr::contains_blockable_function(_other_join_conjuncts) ||
+                  VExpr::contains_blockable_function(_mark_join_conjuncts);
+
     RETURN_IF_ERROR(
             VExpr::prepare(_probe_expr_ctxs, state, _child->operator_row_desc_after_projection()));
     // Prepare ASOF probe-side expression against probe child's row_desc directly.

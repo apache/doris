@@ -36,7 +36,7 @@
 #include "format/table/iceberg_delete_file_reader_helper.h"
 #include "format/table/parquet_utils.h"
 #include "format_v2/parquet/parquet_profile.h"
-#include "format_v2/table/iceberg_reader.h"
+#include "format_v2/table/iceberg_initial_default.h"
 #include "format_v2/table/iceberg_schema_utils.h"
 #include "io/file_factory.h"
 #include "runtime/descriptors.h"
@@ -162,8 +162,9 @@ protected:
         configure_mapper_options(&plan->options);
         // Deleted-row projections use the same raw BINARY contract as data scans, including
         // WKB shapes that typed spatial decoding cannot represent.
-        return format::TableColumnMapper::bind_binary_outputs(_projected_columns, &plan->schema,
-                                                              plan->options);
+        return format::TableColumnMapper::bind_output_types(format::FileValueRepresentation::BINARY,
+                                                            _projected_columns, &plan->schema,
+                                                            plan->options);
     }
 
     void configure_mapper_options(format::TableColumnMapperOptions* options) const {

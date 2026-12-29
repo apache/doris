@@ -42,6 +42,9 @@ enum RunMode {
 @Slf4j
 @CompileStatic
 class Config {
+    private static final Set<String> AWS_FIXTURE_KEYS =
+            ["awsBucket", "awsEndpoint", "awsRegion", "awsAccessKey", "awsSecretKey"] as Set<String>
+
     public String jdbcUrl
     public String jdbcUser
     public String jdbcPassword
@@ -358,6 +361,7 @@ class Config {
             }
             config = Config.fromConfigObject(configObj)
         }
+        config.otherConfigs.putAll(cmd.getOptionProperties("conf"))
         fillDefaultConfig(config)
 
         config.suitePath = FileUtils.getCanonicalPath(cmd.getOptionValue(pathOpt, config.suitePath))
@@ -595,19 +599,15 @@ class Config {
         log.info("caseNamePrefix is ${config.caseNamePrefix}".toString())
         log.info("validateBackupPrefix is ${config.validateBackupPrefix}".toString())
         log.info("dryRun is ${config.dryRun}".toString())
-        def s3SourceList = ["aliyun", "aliyun-internal", "tencent", "huawei", "azure", "gcp"]
-        if (s3SourceList.contains(config.s3Source)) {
-            log.info("s3Source is ${config.s3Source}".toString())
-            log.info("s3Provider is ${config.otherConfigs.get("s3Provider")}".toString())
-            log.info("s3BucketName is ${config.otherConfigs.get("s3BucketName")}".toString())
-            log.info("s3Region is ${config.otherConfigs.get("s3Region")}".toString())
-            log.info("s3Endpoint is ${config.otherConfigs.get("s3Endpoint")}".toString())
-        } else {
-            throw new Exception("The s3Source '${config.s3Source}' is invalid, optional values ${s3SourceList}")
+        def s3Sources = ["aliyun", "aliyun-internal", "tencent", "huawei", "aws", "azure", "gcp"]
+        if (config.s3Source != null && !s3Sources.contains(config.s3Source)) {
+            throw new IllegalArgumentException("Invalid s3Source '${config.s3Source}'; expected one of ${s3Sources}")
         }
-
-        Properties props = cmd.getOptionProperties("conf")
-        config.otherConfigs.putAll(props)
+        log.info("s3Source is ${config.s3Source}".toString())
+        log.info("s3Provider is ${config.otherConfigs.get('s3Provider')}".toString())
+        log.info("s3BucketName is ${config.otherConfigs.get('s3BucketName')}".toString())
+        log.info("s3Region is ${config.otherConfigs.get('s3Region')}".toString())
+        log.info("s3Endpoint is ${config.otherConfigs.get('s3Endpoint')}".toString())
 
         // mainly auth_xxx cases use defaultDb, these suites better not use defaultDb
         config.createDefaultDb()
@@ -727,7 +727,8 @@ class Config {
                 .toSet()
         for (def kv : obj.toProperties().entrySet()) {
             String key = kv.getKey() as String
-            if (!declareFileNames.contains(key)) {
+            // Storage fixtures also use these typed AWS settings through Suite.getConf.
+            if (!declareFileNames.contains(key) || AWS_FIXTURE_KEYS.contains(key)) {
                 config.otherConfigs.put(key, kv.getValue())
             }
         }
@@ -770,80 +771,36 @@ class Config {
     }
 
     static void fillDefaultConfig(Config config) {
-        if (config.s3Source == null) {
-            config.s3Source = "aliyun"
-            log.info("Set s3Source to 'aliyun' because not specify.".toString())
+        String fixtureSource = StorageConfig.selectFixtureProvider(config.otherConfigs)
+        if (fixtureSource != null) {
+            config.s3Source = fixtureSource
         }
 
-        if (config.otherConfigs.get("s3Provider") == null) {
-            def s3Provider = "OSS"
-            if (config.s3Source == "aliyun" || config.s3Source == "aliyun-internal") {
-                s3Provider = "OSS"
-            } else if (config.s3Source == "tencent") {
-                s3Provider = "COS"
-            } else if (config.s3Source == "huawei") {
-                s3Provider = "OBS"
-            } else if (config.s3Source == "azure") {
-                s3Provider = "Azure" // case insensitive test
-            } else if (config.s3Source == "gcp") {
-                s3Provider = "GCP"
+        // Older configs may also derive fixture coordinates without sharing credentials.
+        if (config.s3Source != null) {
+            def providers = [aliyun: "OSS", "aliyun-internal": "OSS", tencent: "COS",
+                             huawei: "OBS", aws: "S3", azure: "Azure", gcp: "GCP"]
+            def provider = providers[config.s3Source]
+            if (provider && !config.otherConfigs.get("s3Provider")) {
+                config.otherConfigs.put("s3Provider", provider)
             }
-            config.otherConfigs.put("s3Provider", "${s3Provider}")
-            log.info("Set s3Provider to '${s3Provider}' because not specify.".toString())
-        }
-        if (config.otherConfigs.get("s3BucketName") == null) {
-            def s3BucketName = "doris-regression-hk"
-            if (config.s3Source == "aliyun") {
-                s3BucketName = "doris-regression-hk"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3BucketName = "doris-regression-bj"
-            } else if (config.s3Source == "tencent") {
-                s3BucketName = "doris-build-1308700295"
-            } else if (config.s3Source == "huawei") {
-                s3BucketName = "doris-build"
-            } else if (config.s3Source == "azure") {
-                s3BucketName = "qa-build"
-            } else if (config.s3Source == "gcp") {
-                s3BucketName = "doris-regression"
+
+            def ossKeys = ["ossBucket", "ossRegion", "ossEndpoint"]
+            def storageKeys = [
+                aliyun: ossKeys,
+                "aliyun-internal": ossKeys,
+                tencent: ["cosBucket", "cosRegion", "cosEndpoint"],
+                huawei: ["obsBucket", "obsRegion", "obsEndpoint"],
+                aws: ["awsBucket", "awsRegion", "awsEndpoint"],
+                azure: ["azureContainer", "azureRegion", "azureBlobEndpoint"],
+                gcp: ["gcsBucket", "gcsRegion", "gcsEndpoint"],
+            ][config.s3Source]
+            ["s3BucketName", "s3Region", "s3Endpoint"].eachWithIndex { key, index ->
+                def value = storageKeys == null ? null : config.otherConfigs.get(storageKeys[index])
+                if (!config.otherConfigs.get(key) && value) {
+                    config.otherConfigs.put(key, value)
+                }
             }
-            config.otherConfigs.put("s3BucketName", "${s3BucketName}")
-            log.info("Set s3BucketName to '${s3BucketName}' because not specify.".toString())
-        }
-        if (config.otherConfigs.get("s3Region") == null) {
-            def s3Region = "oss-cn-hongkong"
-            if (config.s3Source == "aliyun") {
-                s3Region = "oss-cn-hongkong"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3Region = "oss-cn-beijing"
-            } else if (config.s3Source == "tencent") {
-                s3Region = "ap-beijing"
-            } else if (config.s3Source == "huawei") {
-                s3Region = "cn-north-4"
-            } else if (config.s3Source == "azure") {
-                s3Region = "azure-region"
-            } else if (config.s3Source == "gcp") {
-                s3Region = "us-central1"
-            }
-            config.otherConfigs.put("s3Region", "${s3Region}")
-            log.info("Set s3Region to '${s3Region}' because not specify.".toString())
-        }
-        if (config.otherConfigs.get("s3Endpoint") == null) {
-            def s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-            if (config.s3Source == "aliyun") {
-                s3Endpoint = "oss-cn-hongkong.aliyuncs.com"
-            } else if (config.s3Source == "aliyun-internal") {
-                s3Endpoint = "oss-cn-beijing-internal.aliyuncs.com"
-            } else if (config.s3Source == "tencent") {
-                s3Endpoint = "cos.ap-beijing.myqcloud.com"
-            } else if (config.s3Source == "huawei") {
-                s3Endpoint = "obs.cn-north-4.myhuaweicloud.com"
-            } else if (config.s3Source == "azure") {
-                s3Endpoint = "azure-endpoint"
-            } else if (config.s3Source == "gcp") {
-                s3Endpoint = "storage.googleapis.com"
-            }
-            config.otherConfigs.put("s3Endpoint", "${s3Endpoint}")
-            log.info("Set s3Endpoint to '${s3Endpoint}' because not specify.".toString())
         }
 
         if (config.caseNamePrefix == null) {
