@@ -892,12 +892,14 @@ void FragmentMgr::_collect_invalid_queries(
                                  -> Status {
         for (const auto& it : map) {
             if (auto q_ctx = it.second.lock()) {
+                // Keep the context alive until apply() releases the shard lock. Its destructor
+                // can re-enter the map through remove_query_context().
+                q_contexts.push_back(q_ctx);
                 // Cross-cluster query: coordinator FE is not in local `running_fes`,
                 // we should not cancel it based on local coordinator liveness.
                 if (q_ctx->get_query_source() == QuerySource::EXTERNAL_FRONTEND) {
                     continue;
                 }
-                q_contexts.push_back(q_ctx);
                 const int64_t fe_process_uuid = q_ctx->get_fe_process_uuid();
 
                 if (fe_process_uuid == 0) {
