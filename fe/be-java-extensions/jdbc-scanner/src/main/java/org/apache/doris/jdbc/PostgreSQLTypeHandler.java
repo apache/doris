@@ -93,6 +93,9 @@ public class PostgreSQLTypeHandler extends DefaultTypeHandler {
                     return null;
                 }
                 try {
+                    if (type.getChildTypes().get(0).getType() == ColumnType.Type.STRING) {
+                        return readStringArray(array);
+                    }
                     ColumnType leaf = type;
                     while (leaf.getType() == ColumnType.Type.ARRAY) {
                         leaf = leaf.getChildTypes().get(0);
@@ -158,6 +161,28 @@ public class PostgreSQLTypeHandler extends DefaultTypeHandler {
             default:
                 return null;
         }
+    }
+
+    private static List<?> readStringArray(Array array) throws SQLException {
+        String baseType = array.getBaseTypeName();
+        if ("text".equals(baseType) || "varchar".equals(baseType)) {
+            return convertArrayToList(array.getArray());
+        }
+        // For types mapped to STRING, getArray() can return non-String objects or fail
+        // decoding values such as numeric NaN as BigDecimal. Read the driver text directly.
+        List<String> values = new ArrayList<>();
+        try (ResultSet elements = array.getResultSet()) {
+            while (elements.next()) {
+                // In binary transfer mode pgJDBC can stringify bytea as a Java array identity.
+                if ("bytea".equals(baseType)) {
+                    byte[] bytes = elements.getBytes(2);
+                    values.add(bytes == null ? null : pgByteArrayToHexString(bytes));
+                } else {
+                    values.add(elements.getString(2));
+                }
+            }
+        }
+        return values;
     }
 
     private static List<?> readTimestampArray(Array array, ColumnType childType) throws SQLException {
