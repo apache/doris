@@ -163,6 +163,20 @@ bool QuantileState::has_digest(const Block& block) {
     return false;
 }
 
+bool QuantileState::has_digest(const MutableBlock& block) {
+    for (const auto& column : block.mutable_columns()) {
+        if (!column) {
+            continue;
+        }
+        const IColumn& data = *column;
+        if (visit_quantiles(data, 0, data.size(),
+                            [](const QuantileState& state) { return state._type == TDIGEST; })) {
+            return true;
+        }
+    }
+    return false;
+}
+
 Status QuantileState::prepare_for_serialization(const Block& block) {
     RETURN_IF_CATCH_EXCEPTION({
         for (const auto& col : block) {

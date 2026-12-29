@@ -58,6 +58,7 @@
 #include "core/column/column_const.h"
 #include "core/data_type/data_type.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/value/quantile_state.h"
 #include "cpp/sync_point.h"
 #include "exec/sink/autoinc_buffer.h"
 #include "exec/sink/vrow_distribution.h"
@@ -68,6 +69,7 @@
 #include "load/memtable/memtable_memory_limiter.h"
 #include "runtime/descriptors.h"
 #include "runtime/exec_env.h"
+#include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/memory/memory_reclamation.h"
 #include "runtime/query_context.h"
 #include "runtime/runtime_profile.h"
@@ -950,8 +952,23 @@ Status VNodeChannel::add_block(Block* block, const Payload* payload) {
     }
     _write_bytes.fetch_add(_cur_mutable_block->bytes());
 
+    // A few rows can retain more than half the LOAD budget in shared TDigest arrays
+    // that bytes() omits. Give the sender work before another similar batch arrives.
+    // Do not queue extra small RPCs behind a pending batch or bypass reservations.
+    auto should_send_digests = [&] {
+        const auto& options = _state->query_options();
+        if (_pending_batches_num > 0 ||
+            (options.__isset.enable_reserve_memory && options.enable_reserve_memory)) {
+            return false;
+        }
+        const auto tracker = _state->query_mem_tracker();
+        const auto limit = tracker->limit();
+        return tracker->type() == MemTrackerLimiter::Type::LOAD && limit > 0 &&
+               tracker->consumption() >= limit / 2 &&
+               QuantileState::has_digest(*_cur_mutable_block);
+    };
     if (_cur_mutable_block->rows() >= _batch_size ||
-        _cur_mutable_block->bytes() > config::doris_scanner_row_bytes) {
+        _cur_mutable_block->bytes() > config::doris_scanner_row_bytes || should_send_digests()) {
         {
             SCOPED_ATOMIC_TIMER(&_queue_push_lock_ns);
             std::lock_guard<std::mutex> l(_pending_batches_lock);

@@ -19,6 +19,9 @@
 
 #include <gtest/gtest.h>
 
+#include <thread>
+
+#include "agent/be_exec_version_manager.h"
 #include "common/config.h"
 #include "common/exception.h"
 #include "core/block/block.h"
@@ -28,15 +31,21 @@
 #include "core/data_type/data_type_quantilestate.h"
 #include "core/value/quantile_state.h"
 #include "exec/pipeline/dependency.h"
+#include "exec/sink/sink_test_utils.h"
+#include "exec/sink/vtablet_block_convertor.h"
+#include "exec/sink/vtablet_finder.h"
 #include "exec/sink/writer/vfile_result_writer.h"
 #include "exec/sink/writer/vtablet_writer.h"
 #include "exec/sink/writer/vtablet_writer_v2.h"
 #include "runtime/exec_env.h"
 #include "runtime/fragment_mgr.h"
 #include "runtime/memory/global_memory_arbitrator.h"
+#include "runtime/memory/mem_tracker.h"
 #include "runtime/memory/mem_tracker_limiter.h"
+#include "runtime/query_context.h"
 #include "runtime/thread_context.h"
 #include "runtime/workload_management/resource_context.h"
+#include "testutil/mock/mock_runtime_state.h"
 #include "testutil/test_config.h"
 
 namespace doris {
@@ -195,6 +204,205 @@ static void check_recycled_digest(MemTrackerLimiter::Type type) {
     ASSERT_TRUE(writer.sink(&second, true).ok());
     EXPECT_EQ(0, second.rows());
     EXPECT_EQ(1, writer._get_block_from_queue().block->rows());
+}
+
+DORIS_TEST_CONFIG(AsyncResultWriterTest, V1SendsDigestsBeforeEndOfStreamUnderLoadPressure) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(AsyncResultWriterTest, V1SendsDigestsBeforeEndOfStreamUnderLoadPressure) {
+    struct TabletStub final : PBackendService_Stub {
+        TabletStub() : PBackendService_Stub(nullptr) {}
+        void tablet_writer_add_block(google::protobuf::RpcController*,
+                                     const PTabletWriterAddBlockRequest* request,
+                                     PTabletWriterAddBlockResult*,
+                                     google::protobuf::Closure* done) override {
+            EXPECT_FALSE(request->eos());
+            EXPECT_TRUE(request->has_block());
+            EXPECT_EQ(calls++, request->packet_seq());
+            EXPECT_EQ(2, request->tablet_ids_size());
+            for (auto id : request->tablet_ids()) {
+                EXPECT_EQ(100, id);
+            }
+            done->Run();
+        }
+        int calls = 0;
+    };
+
+    MockRuntimeState state;
+    state._query_options.__set_dry_run_query(false);
+    state._query_options.__set_enable_reserve_memory(false);
+    state._query_options.__set_be_exec_version(BeExecVersionManager::get_newest_version());
+    auto load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "V1-digests");
+    state.set_query_mem_tracker(load);
+    state.get_query_ctx()->resource_ctx()->memory_context()->set_mem_tracker(load);
+
+    // One index and one node. Drive the sender explicitly so the test never races the poller.
+    AsyncWriterHarness harness;
+    VTabletWriter writer(TDataSink {}, EMPTY_OUTPUT_EXPRS, harness.dependency,
+                         harness.finish_dependency);
+    harness.prepare(&writer);
+    writer._state = &state;
+    writer._pool = state.obj_pool();
+    writer._mem_tracker = std::make_shared<MemTracker>("V1");
+    TDescriptorTableBuilder builder;
+    TTupleDescriptorBuilder tuple;
+    tuple.add_slot(TSlotDescriptorBuilder()
+                           .type(TYPE_INT)
+                           .nullable(false)
+                           .column_name("c1")
+                           .column_pos(1)
+                           .build());
+    tuple.add_slot(TSlotDescriptorBuilder()
+                           .type(TYPE_QUANTILE_STATE)
+                           .nullable(false)
+                           .column_name("q")
+                           .column_pos(2)
+                           .build());
+    tuple.build(&builder);
+    auto descriptors = builder.desc_tbl();
+    TOlapTableSchemaParam schema;
+    schema.slot_descs = descriptors.slotDescriptors;
+    schema.tuple_desc = descriptors.tupleDescriptors.front();
+    auto& index = schema.indexes.emplace_back();
+    index.id = 10;
+    index.columns = {"c1", "q"};
+    writer._schema = std::make_shared<OlapTableSchemaParam>();
+    ASSERT_TRUE(writer._schema->init(schema).ok());
+    auto partition = sink_test_utils::build_partition_param(index.id);
+    writer._vpartition = writer._pool->add(new VOlapTablePartitionParam(writer._schema, partition));
+    ASSERT_TRUE(writer._vpartition->init().ok());
+    writer._tablet_finder = std::make_unique<OlapTabletFinder>(
+            writer._vpartition, OlapTabletFinder::FindTabletMode::FIND_TABLET_EVERY_ROW);
+    writer._block_convertor =
+            std::make_unique<OlapTableBlockConvertor>(writer._schema->tuple_desc());
+    ASSERT_TRUE(writer._init_row_distribution().ok());
+    auto channel = std::make_shared<IndexChannel>(&writer, index.id, nullptr);
+    writer._channels.push_back(channel);
+    auto node = std::make_shared<VNodeChannel>(&writer, channel.get(), 1);
+    channel->_channels_by_tablet[100].push_back(node);
+    node->_state = &state;
+    node->_batch_size = 8192;
+    auto stub = std::make_shared<TabletStub>();
+    node->_stub = stub;
+    node->_send_block_callback = WriteBlockCallback<PTabletWriterAddBlockResult>::create_shared();
+    node->_send_block_callback->addSuccessHandler([](const auto&, const auto&) {});
+
+    // Copy already processed states so first-read compression does not set the budget.
+    QuantileState samples;
+    for (int i = 0; i < 4096; ++i) {
+        samples.add_value(i);
+    }
+    (void)samples.get_serialized_size();
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load);
+    auto make_batch = [&](Block& block) -> Status {
+        RETURN_IF_CATCH_EXCEPTION({
+            auto values = ColumnQuantileState::create();
+            values->insert_value(samples.copy_for_result());
+            values->insert_value(samples.copy_for_result());
+            block.insert({ColumnInt32::create(2, 1), std::make_shared<DataTypeInt32>(), "c1"});
+            block.insert({std::move(values), std::make_shared<DataTypeQuantileState>(), "q"});
+        });
+        return Status::OK();
+    };
+
+    Block first;
+    ASSERT_TRUE(make_batch(first).ok());
+    const auto bytes = load->consumption();
+    ASSERT_GT(bytes, 0);
+    load->set_limit(bytes + bytes / 2);
+    for (int batch = 0; batch < 2; ++batch) {
+        Block input;
+        if (batch == 0) {
+            input.swap(first);
+        } else {
+            auto st = make_batch(input);
+            ASSERT_TRUE(st.ok()) << st;
+        }
+        const auto& values =
+                assert_cast<const ColumnQuantileState&>(*input.get_by_position(1).column);
+        std::weak_ptr<void> digest = values.get_data()[0]._tdigest_ptr;
+        ASSERT_LT(input.bytes(), config::doris_scanner_row_bytes);
+        auto st = writer.write(&state, input);
+        ASSERT_TRUE(st.ok()) << st;
+        input.clear_column_data();
+        ASSERT_FALSE(digest.expired());
+        // Confirm the cap really excludes a second batch while the node holds this one.
+        Block blocked;
+        auto rejected = make_batch(blocked);
+        ASSERT_TRUE(rejected.is<ErrorCode::MEM_LIMIT_EXCEEDED>()) << rejected;
+        ASSERT_EQ(1, node->_pending_batches_num.load());
+        ASSERT_TRUE(node->_send_block_callback->try_set_in_flight());
+        std::thread sender([&] { node->try_send_pending_block(&state); });
+        sender.join();
+        EXPECT_EQ(batch + 1, stub->calls);
+        EXPECT_EQ(0, node->_pending_batches_num.load());
+        EXPECT_TRUE(digest.expired());
+    }
+}
+
+DORIS_TEST_CONFIG(AsyncResultWriterTest, V1KeepsBatchingWithoutDigestPressure) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST_F(AsyncResultWriterTest, V1KeepsBatchingWithoutDigestPressure) {
+    MockRuntimeState state;
+    auto load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "V1-batching");
+    state.set_query_mem_tracker(load);
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load);
+    AsyncWriterHarness harness;
+    VTabletWriter writer(TDataSink {}, EMPTY_OUTPUT_EXPRS, harness.dependency,
+                         harness.finish_dependency);
+    writer._tablet_finder = std::make_unique<OlapTabletFinder>(
+            nullptr, OlapTabletFinder::FindTabletMode::FIND_TABLET_EVERY_ROW);
+    IndexChannel index(&writer, 10, nullptr);
+    VNodeChannel node(&writer, &index, 1);
+    node._state = &state;
+    node._batch_size = 8192;
+
+    QuantileState value;
+    auto column = ColumnQuantileState::create();
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+        if (i == 7) {
+            column->insert_value(value);
+        }
+    }
+    column->insert_value(std::move(value));
+    Block input;
+    input.insert({std::move(column), std::make_shared<DataTypeQuantileState>(), "q"});
+    RowPartTabletIds routes;
+    routes.partition_ids.push_back(1);
+    routes.tablet_ids.push_back(100);
+    Payload payload {std::make_unique<IColumn::Selector>(), &routes, {0}, {}};
+    payload.row_ids->push_back(0);
+    const auto bytes = load->consumption();
+    ASSERT_GT(bytes, 0);
+    load->set_limit(bytes + bytes / 2);
+    state._query_options.__set_enable_reserve_memory(false);
+    // The source contains a digest but only an explicit value belongs to this node.
+    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(0, node._pending_batches_num.load());
+    payload.row_ids->front() = 1;
+    load->set_limit(4 * bytes);
+    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(0, node._pending_batches_num.load());
+    load->set_limit(bytes + bytes / 2);
+    state._query_options.__set_enable_reserve_memory(true);
+    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(0, node._pending_batches_num.load());
+
+    // Pressure can flush the accumulated rows once. A queued batch still allows
+    // normal batching, including a flush at the original row threshold.
+    state._query_options.__set_enable_reserve_memory(false);
+    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    ASSERT_EQ(1, node._pending_batches_num.load());
+    EXPECT_EQ(4, node._pending_blocks.front().first->rows());
+    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(1, node._pending_batches_num.load());
+    node._batch_size = 2;
+    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(2, node._pending_batches_num.load());
 }
 
 DORIS_TEST_CONFIG(AsyncResultWriterTest, VTabletWriterRecyclesDigestWithinOneBatchLimit) {

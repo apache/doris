@@ -340,6 +340,8 @@ TEST_F(QueryCacheTest, ChecksDigestsInsideWrappers) {
         auto check = [&](const std::string& name, ColumnPtr column, DataTypePtr wrapped) {
             const auto key = name + std::to_string(count);
             SCOPED_TRACE(key);
+            auto status = wrapped->check_column(*column);
+            ASSERT_TRUE(status.ok()) << status;
             CacheResult result;
             result.push_back(Block::create_unique());
             result.back()->insert({std::move(column), std::move(wrapped), "q"});
@@ -348,7 +350,9 @@ TEST_F(QueryCacheTest, ChecksDigestsInsideWrappers) {
             EXPECT_EQ(count == 8, cache->lookup(key, 1, &hit));
         };
         check("const", ColumnConst::create(values(), 2), type);
-        check("array", ColumnArray::create(values(), ColumnArray::ColumnOffsets::create(1, 1)),
+        check("array",
+              ColumnArray::create(make_nullable(values()),
+                                  ColumnArray::ColumnOffsets::create(1, 1)),
               std::make_shared<DataTypeArray>(type));
         check("map",
               ColumnMap::create(ColumnInt32::create(1, 7), values(),

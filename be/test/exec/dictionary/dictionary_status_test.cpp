@@ -22,7 +22,11 @@
 
 #include "common/config.h"
 #include "core/block/columns_with_type_and_name.h"
+#include "core/column/column_complex.h"
 #include "core/column/column_string.h"
+#include "core/column/column_vector.h"
+#include "core/data_type/data_type_bitmap.h"
+#include "core/data_type/data_type_hll.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/data_type/data_type_number.h"
 #include "core/data_type/data_type_quantilestate.h"
@@ -40,36 +44,64 @@
 
 namespace doris {
 
-TEST(DictSinkTest, RejectsUnsupportedValuesBeforeStaging) {
-    auto prepare = [](const DataTypePtr& last_type) -> Status {
-        MockRuntimeState state;
-        ObjectPool pool;
-        const DataTypes types {std::make_shared<DataTypeString>(),
-                               std::make_shared<DataTypeInt32>(), last_type};
-        MockRowDescriptor desc(types, &pool);
-        std::vector<TExpr> expressions(types.size());
-        for (size_t i = 0; i < types.size(); ++i) {
-            desc.tuple_descriptors()[0]->slots()[i]->_id = i;
-            state._mock_desc_tbl->add_slot_descriptor(i, i);
-            auto& node = expressions[i].nodes.emplace_back();
-            node.__set_node_type(TExprNodeType::SLOT_REF);
-            node.__set_type(types[i]->to_thrift());
-            node.__set_is_nullable(types[i]->is_nullable());
-            node.slot_ref.__set_slot_id(i);
+static Status prepare_dictionary_sink(const DataTypes& types, size_t key_count,
+                                      TDictLayoutType::type layout = TDictLayoutType::HASH_MAP,
+                                      Block* first_batch = nullptr) {
+    MockRuntimeState state;
+    ObjectPool pool;
+    MockRowDescriptor desc(types, &pool);
+    std::vector<TExpr> expressions(types.size());
+    for (size_t i = 0; i < types.size(); ++i) {
+        desc.tuple_descriptors()[0]->slots()[i]->_id = i;
+        state._mock_desc_tbl->add_slot_descriptor(i, i);
+        auto& node = expressions[i].nodes.emplace_back();
+        node.__set_node_type(TExprNodeType::SLOT_REF);
+        node.__set_type(types[i]->to_thrift());
+        node.__set_is_nullable(types[i]->is_nullable());
+        node.slot_ref.__set_slot_id(i);
+    }
+
+    TDictionarySink dict;
+    dict.dictionary_name = "refresh";
+    dict.layout_type = layout;
+    for (size_t i = 0; i < types.size(); ++i) {
+        if (i < key_count) {
+            dict.key_output_expr_slots.push_back(i);
+        } else {
+            dict.value_output_expr_slots.push_back(i);
+            dict.value_names.emplace_back(i + 1 == types.size() ? "value" : "count");
         }
+    }
+    DictSinkOperatorX sink(0, desc, expressions, dict);
+    auto child = std::make_shared<MockChildOperator>();
+    child->set_parallel_tasks(1);
+    RETURN_IF_ERROR(sink.set_child(child));
+    RETURN_IF_ERROR(sink.prepare(&state));
+    if (first_batch == nullptr) {
+        return Status::OK();
+    }
+    RuntimeProfile profile("dict-key");
+    auto shared = sink.create_shared_state();
+    LocalSinkStateInfo info {.task_idx = 0,
+                             .parent_profile = &profile,
+                             .sender_id = 0,
+                             .shared_state = shared.get(),
+                             .shared_state_map = {},
+                             .tsink = TDataSink {}};
+    RETURN_IF_ERROR(sink.setup_local_state(&state, info));
+    RETURN_IF_ERROR(sink.sink_impl(&state, first_batch, false));
+    first_batch->clear_column_data();
+    auto& local = sink.get_local_state(&state);
+    EXPECT_EQ(1, local._dict_input_block.rows());
+    return local.close(&state, Status::Cancelled("stop after first dictionary batch"));
+}
 
-        TDictionarySink dict;
-        dict.dictionary_name = "refresh";
-        dict.key_output_expr_slots = {0};
-        dict.value_output_expr_slots = {1, 2};
-        dict.value_names = {"count", "value"};
-        DictSinkOperatorX sink(0, desc, expressions, dict);
-        auto child = std::make_shared<MockChildOperator>();
-        child->set_parallel_tasks(1);
-        RETURN_IF_ERROR(sink.set_child(child));
-        return sink.prepare(&state);
+TEST(DictSinkTest, RejectsUnsupportedValuesBeforeStaging) {
+    auto prepare = [](const DataTypePtr& last_type) {
+        return prepare_dictionary_sink(
+                {std::make_shared<DataTypeString>(), std::make_shared<DataTypeInt32>(), last_type},
+                1);
     };
-
     EXPECT_TRUE(prepare(make_nullable(std::make_shared<DataTypeString>())).ok());
     DataTypePtr quantile = std::make_shared<DataTypeQuantileState>();
     for (const auto& type : {quantile, make_nullable(quantile)}) {
@@ -78,6 +110,79 @@ TEST(DictSinkTest, RejectsUnsupportedValuesBeforeStaging) {
         EXPECT_NE(std::string::npos, st.to_string().find("value")) << st;
         EXPECT_NE(std::string::npos, st.to_string().find(type->get_name())) << st;
     }
+}
+
+TEST(DictSinkTest, ChecksKeyTypesForEachLayout) {
+    auto number = std::make_shared<DataTypeInt32>();
+    auto str = std::make_shared<DataTypeString>();
+    EXPECT_TRUE(prepare_dictionary_sink({make_nullable(str), number}, 1).ok());
+    EXPECT_TRUE(prepare_dictionary_sink({number, str, number}, 2).ok());
+    EXPECT_FALSE(
+            prepare_dictionary_sink({number, std::make_shared<DataTypeBitMap>(), number}, 2).ok());
+    EXPECT_FALSE(prepare_dictionary_sink({std::make_shared<DataTypeHLL>(), number}, 1).ok());
+    EXPECT_TRUE(prepare_dictionary_sink({str, number}, 1, TDictLayoutType::IP_TRIE).ok());
+    EXPECT_FALSE(prepare_dictionary_sink({number, str}, 1, TDictLayoutType::IP_TRIE).ok());
+}
+
+static void check_rejected_digest_key(const DataTypePtr& type, bool composite) {
+    auto number = std::make_shared<DataTypeInt32>();
+    Block input;
+    if (composite) {
+        input.insert({ColumnInt32::create(1, 1), number, "key"});
+    }
+    auto column = ColumnQuantileState::create();
+    QuantileState value;
+    for (int i = 0; i < 4096; ++i) {
+        value.add_value(i);
+    }
+    column->insert_value(std::move(value));
+    ColumnPtr key = std::move(column);
+    if (type->is_nullable()) {
+        key = make_nullable(key);
+    }
+    input.insert({std::move(key), type, "q"});
+    input.insert({ColumnInt32::create(1, 7), number, "count"});
+    auto st = prepare_dictionary_sink(input.get_data_types(), input.columns() - 1,
+                                      TDictLayoutType::HASH_MAP, &input);
+    EXPECT_EQ(1, input.rows());
+    EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << st;
+    EXPECT_NE(std::string::npos, st.to_string().find("key")) << st;
+    EXPECT_NE(std::string::npos, st.to_string().find(type->get_name())) << st;
+}
+
+DORIS_TEST_CONFIG(DictSinkTest, RejectsDigestKeysBeforeStaging) {
+    config::mem_tracker_consume_min_size_bytes = 1;
+}
+
+TEST(DictSinkTest, RejectsDigestKeysBeforeStaging) {
+    auto number = std::make_shared<DataTypeInt32>();
+    DictionaryFactory factory;
+    auto* env = ExecEnv::GetInstance();
+    auto* previous = env->dict_factory();
+    env->_dict_factory = &factory;
+    Defer restore {[&] { env->_dict_factory = previous; }};
+    const auto dict_bytes = factory.mem_tracker()->consumption();
+    auto load = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::LOAD, "dict-key");
+    {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load);
+        // A supported key reaches non-EOS staging and cancellation. An unsupported
+        // key must leave the same input with its producer, before that handoff.
+        Block valid;
+        valid.insert({ColumnInt32::create(1, 1), number, "key"});
+        valid.insert({ColumnInt32::create(1, 7), number, "count"});
+        auto status =
+                prepare_dictionary_sink({number, number}, 1, TDictLayoutType::HASH_MAP, &valid);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(0, valid.rows());
+    }
+    DataTypePtr digest = std::make_shared<DataTypeQuantileState>();
+    for (const auto& type : {digest, make_nullable(digest)}) {
+        SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(load);
+        ASSERT_NO_FATAL_FAILURE(check_rejected_digest_key(type, false));
+        ASSERT_NO_FATAL_FAILURE(check_rejected_digest_key(type, true));
+    }
+    EXPECT_EQ(0, load->consumption());
+    EXPECT_EQ(dict_bytes, factory.mem_tracker()->consumption());
 }
 
 DORIS_TEST_CONFIG(DictSinkTest, CancelDropsBufferedInputUnderDictTracker) {

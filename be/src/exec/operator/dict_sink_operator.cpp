@@ -17,10 +17,13 @@
 
 #include "exec/operator/dict_sink_operator.h"
 
+#include "common/exception.h"
 #include "common/status.h"
 #include "core/block/block.h"
 #include "core/block/column_with_type_and_name.h"
 #include "core/data_type/data_type_nullable.h"
+#include "core/data_type/primitive_type.h"
+#include "exec/common/hash_table/hash_key_type.h"
 #include "exec/common/util.hpp"
 #include "exprs/function/complex_hash_map_dictionary.h"
 #include "exprs/function/dictionary.h"
@@ -150,6 +153,11 @@ Status DictSinkOperatorX::prepare(RuntimeState* state) {
     RETURN_IF_ERROR(VExpr::prepare(_output_vexpr_ctxs, state, _row_desc));
     RETURN_IF_ERROR(VExpr::open(_output_vexpr_ctxs, state));
 
+    // Resolve slots against load_dict's input before staging any rows. A rejected
+    // digest key or value would otherwise be released on the dictionary tracker.
+    const Block input_schema(VectorizedUtils::create_columns_with_type_and_name(_row_desc));
+    DataTypes key_types;
+    key_types.reserve(_key_output_expr_slots.size());
     for (auto key_expr_id : _key_output_expr_slots) {
         auto key_expr = _output_vexpr_ctxs[key_expr_id]->root();
         if (!key_expr->is_slot_ref()) {
@@ -157,11 +165,25 @@ Status DictSinkOperatorX::prepare(RuntimeState* state) {
                     "DictSinkOperatorX expr must be slot ref , but now is {}",
                     key_expr->expr_name());
         }
+        auto type = key_expr->execute_type(&input_schema);
+        // Composite keys can fall back to serialization, but ColumnComplexType
+        // (e.g. QUANTILE_STATE) does not implement the hash-key serializer.
+        if (is_var_len_object(type->get_primitive_type())) {
+            return Status::InvalidArgument("Dictionary({}) key has unsupported type {}",
+                                           _dictionary_name, type->get_name());
+        }
+        key_types.push_back(std::move(type));
     }
-
-    // Resolve slot types against the same input schema as load_dict. Staging an
-    // unsupported QUANTILE_STATE could release a load's digest on the dictionary tracker.
-    const Block input_schema(VectorizedUtils::create_columns_with_type_and_name(_row_desc));
+    if (_layout_type == TDictLayoutType::HASH_MAP) {
+        // Use the same key selection as ComplexHashMapDictionary, independently of
+        // the attribute types accepted by IDictionary::cast_type.
+        RETURN_IF_CATCH_EXCEPTION({ (void)get_hash_key_type(key_types); });
+    } else if (_layout_type == TDictLayoutType::IP_TRIE &&
+               (key_types.size() != 1 ||
+                !is_string_type(key_types.front()->get_primitive_type()))) {
+        return Status::InvalidArgument("Dictionary({}) IP_TRIE requires one string key",
+                                       _dictionary_name);
+    }
     for (size_t i = 0; i < _value_output_expr_slots.size(); ++i) {
         auto value_expr = _output_vexpr_ctxs[_value_output_expr_slots[i]]->root();
         if (!value_expr->is_slot_ref()) {
