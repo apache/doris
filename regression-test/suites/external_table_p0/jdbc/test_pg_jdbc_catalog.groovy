@@ -49,6 +49,11 @@ suite("test_pg_jdbc_catalog", "p0,external,pg,external_docker,external_docker_pg
             "driver_url" = "${driver_url}",
             "driver_class" = "org.postgresql.Driver"
         );"""
+        // PostgreSQL records zero dimensions for _uuid and one for uuid[].
+        sql """CALL EXECUTE_STMT("${catalog_name}", "DROP TABLE IF EXISTS catalog_pg_test.test_uuid_arrays")"""
+        sql """CALL EXECUTE_STMT("${catalog_name}", "CREATE TABLE catalog_pg_test.test_uuid_arrays (
+                id int PRIMARY KEY, implicit_ids _uuid NOT NULL DEFAULT '{}'::uuid[],
+                explicit_ids uuid[] NOT NULL DEFAULT '{}'::uuid[])")"""
         sql """use ${internal_db_name}"""
         sql  """ drop table if exists ${internal_db_name}.${inDorisTable} """
         sql  """
@@ -162,6 +167,16 @@ suite("test_pg_jdbc_catalog", "p0,external,pg,external_docker,external_docker_pg
         // test arrays whose values are all NULL or empty
         order_qt_test_array_no_values_desc """desc test_array_no_values;"""
         order_qt_test_array_no_values """select * from test_array_no_values order by id;"""
+
+        sql """CALL EXECUTE_STMT("${catalog_name}", "INSERT INTO catalog_pg_test.test_uuid_arrays (id) VALUES (1)")"""
+        sql """CALL EXECUTE_STMT("${catalog_name}", "INSERT INTO catalog_pg_test.test_uuid_arrays VALUES
+                (2, ARRAY['${uuid1}'::uuid], ARRAY['${uuid2}'::uuid, NULL, '${uuid1}'::uuid])")"""
+        def uuidRows = sql """SELECT * FROM test_uuid_arrays ORDER BY id"""
+        def expectedUuidRows = sql """SELECT CAST(1 AS INT) AS id, CAST([] AS ARRAY<STRING>), CAST([] AS ARRAY<STRING>)
+                                      UNION ALL
+                                      SELECT 2, ARRAY('${uuid1}'), ARRAY('${uuid2}', NULL, '${uuid1}')
+                                      ORDER BY id"""
+        assertEquals(expectedUuidRows, uuidRows)
 
         // test test ctas
         sql """ drop table if exists internal.${internal_db_name}.${test_ctas} """
