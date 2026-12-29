@@ -91,6 +91,7 @@ import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.FormatTable;
+import org.apache.paimon.table.PrimaryKeyTableUtils;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.BucketVectorSearchSplit;
 import org.apache.paimon.table.source.DataSplit;
@@ -1124,7 +1125,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 ? new PaimonRustReaderSelector(session, backendsSupportRust,
                         source, rustStorageProperties(),
                         usesFallbackRead(table, paimonHandle), incrementalRead, hasVariantProjection,
-                        source == table && projected.length > 0 ? readFieldIds : Set.of())
+                        // Audit and read-optimized views preserve physical field IDs
+                        // even when synthetic columns change their positions.
+                        projected.length > 0 ? readFieldIds : Set.of())
                 : null;
 
         // An append-only main branch can fall back to a primary-key branch. Use the
@@ -3224,25 +3227,17 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             Set<Integer> projected = fieldIds.get();
             boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
             if (partial) {
-                // Follow the SDK's groups, including those that can delete an entire
-                // row. Match by ID since fallback branches can use different names.
-                Set<String> read = new HashSet<>(required);
-                branch.rowType().getFields().stream().filter(f -> projected.contains(f.id()))
-                        .forEach(f -> read.add(f.name()));
-                String deletes = options.toConfiguration()
-                        .get(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP);
-                if (deletes != null) {
-                    read.addAll(List.of(deletes.split(",")));
-                }
-                branch.options().forEach((key, value) -> {
-                    if (PartialUpdateMergeFunction.isSequenceGroupOption(key)) {
-                        List<String> order = PartialUpdateMergeFunction.sequenceGroupOrderingFields(key);
-                        if (!Collections.disjoint(read, order) || !Collections.disjoint(read,
-                                PartialUpdateMergeFunction.sequenceGroupProtectedFields(value))) {
-                            required.addAll(order);
-                        }
-                    }
-                });
+                // A shared sequence field has one effective comparator. Let the
+                // same SDK factory as the reader resolve it and any delete groups.
+                RowType read = new RowType(branch.rowType().getFields().stream()
+                        .filter(field -> projected.contains(field.id()) || required.contains(field.name())).toList());
+                RowType adjusted = PrimaryKeyTableUtils.createMergeFunctionFactory(branch.schema())
+                        .adjustReadType(read);
+                Set<String> ordering = branch.options().keySet().stream()
+                        .filter(PartialUpdateMergeFunction::isSequenceGroupOption)
+                        .flatMap(key -> PartialUpdateMergeFunction.sequenceGroupOrderingFields(key).stream())
+                        .collect(Collectors.toSet());
+                adjusted.getFieldNames().stream().filter(ordering::contains).forEach(required::add);
             }
             for (DataField field : branch.rowType().getFields()) {
                 if (!field.type().is(DataTypeFamily.CONSTRUCTED)) {

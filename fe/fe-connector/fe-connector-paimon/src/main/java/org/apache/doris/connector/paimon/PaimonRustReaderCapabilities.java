@@ -84,12 +84,13 @@ final class PaimonRustReaderCapabilities {
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
         List<DataField> inputs = mergeInputs(schema, options, readFieldIds);
-        requiresJavaMerge = options.snapshotSequenceOrdering()
-                || (schema != null && !schema.primaryKeys().isEmpty()
-                        && needsJavaMergeTypes(schema, options, requiresReduction, inputs));
+        MergeSupport support = schema == null || schema.primaryKeys().isEmpty()
+                ? MergeSupport.FULL : mergeSupport(schema, options, requiresReduction, inputs);
+        requiresJavaMerge = options.snapshotSequenceOrdering() || support == MergeSupport.JAVA;
         List<DataField> reducers = requiresReduction && schema != null
                 ? reducerInputs(schema, options, inputs) : List.of();
-        incompatibleRetractions = reducers.stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
+        incompatibleRetractions = support == MergeSupport.INSERT_ONLY
+                || reducers.stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         // Rust's ROW equaliser repeatedly scans the other map for each key.
         // Keep the original small merge limits even for insert-only collections.
         distinctMaps = reducers.stream().anyMatch(field -> collectsDistinctMaps(field, schema.options()));
@@ -123,7 +124,11 @@ final class PaimonRustReaderCapabilities {
         return inputs.stream().filter(field -> !excluded.contains(field.name())).toList();
     }
 
-    private static boolean needsJavaMergeTypes(TableSchema schema, CoreOptions options, boolean reduction,
+    private enum MergeSupport {
+        FULL, INSERT_ONLY, JAVA
+    }
+
+    private static MergeSupport mergeSupport(TableSchema schema, CoreOptions options, boolean reduction,
             List<DataField> inputs) {
         Set<String> compared = new HashSet<>(schema.trimmedPrimaryKeys());
         Set<String> sequence = new HashSet<>(options.sequenceField());
@@ -135,23 +140,33 @@ final class PaimonRustReaderCapabilities {
                 }
             }
         }
+        MergeSupport support = MergeSupport.FULL;
         for (DataField field : inputs) {
             // Java reverses the entire nested comparison. Arrow keeps child nulls
             // first in both directions, which can select a different winning row.
             if (sequence.contains(field.name()) && !options.sequenceFieldSortOrderIsAscending()
                     && field.type().is(DataTypeFamily.CONSTRUCTED)) {
-                return true;
+                return MergeSupport.JAVA;
             }
             if (compared.contains(field.name()) && needsJavaComparison(field.type())) {
-                return true;
+                return MergeSupport.JAVA;
             }
-            // Reducers can concatenate a typed null with a decoded value. Rust widens
-            // nested fields to nullable on read, but builds nulls from the declared type.
-            if (reduction && hasRequiredChild(field.type()) && !schema.primaryKeys().contains(field.name())) {
-                return true;
+            if (!reduction || !hasRequiredChild(field.type())
+                    || (schema.primaryKeys().contains(field.name()) && !sequence.contains(field.name()))) {
+                continue;
             }
+            // Decoded children are nullable, but synthetic nulls use the declared type.
+            // First/last retain a decoded cell even for null input until a retract clears it.
+            String function = sequence.contains(field.name()) ? "last_value"
+                    : schema.options().getOrDefault("fields." + field.name() + ".aggregate-function",
+                            schema.options().get("fields.default-aggregate-function"));
+            if (options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE
+                    || !("first_value".equals(function) || "last_value".equals(function))) {
+                return MergeSupport.JAVA;
+            }
+            support = MergeSupport.INSERT_ONLY;
         }
-        return false;
+        return support;
     }
 
     private static String sequenceGroupNames(String key) {
@@ -350,6 +365,10 @@ final class PaimonRustReaderCapabilities {
     }
 
     private static boolean requiresJavaRetraction(DataField field, Map<String, String> options) {
+        // Both SDKs skip this reducer's retract, even when other fields process the delete.
+        if (Boolean.parseBoolean(options.get("fields." + field.name() + ".ignore-retract"))) {
+            return false;
+        }
         String function = options.getOrDefault("fields." + field.name() + ".aggregate-function",
                 options.get("fields.default-aggregate-function"));
         // An empty floating sum must negate +0.0. Array retractions can compare nested

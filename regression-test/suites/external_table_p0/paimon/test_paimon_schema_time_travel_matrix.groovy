@@ -668,6 +668,11 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("""select size(cast(events as array<struct<keep:bigint,detail:struct<b:int>>>)),
                         size(array_map(x -> x,events)), size(array_map(x -> 1,array_map(y -> 1,events)))
                         from shape_history""", [[2,2,2]])
+                check("""select id,size(array_repeat(v,id)) from
+                        (select payload.detail.b v,id from sibling_history union all
+                         select payload.detail.b v,id from sibling_history) u order by id""", [[1,1],[1,1],[2,2],[2,2]])
+                check("""select size(array_repeat(cast(payload as struct<keep:bigint,detail:struct<b:int>>),id))
+                        from sibling_history order by id""", [[1],[2]])
                 check("""select size(array_repeat(if(id=1,payload,null),id)),
                         size(array_repeat(case when id=1 then payload when id=2 then null else payload end,id))
                         from sibling_history order by id""", [[1,1],[2,2]])

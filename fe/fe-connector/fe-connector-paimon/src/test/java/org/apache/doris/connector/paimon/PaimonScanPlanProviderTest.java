@@ -2513,6 +2513,46 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void sharedSequenceFieldUsesEffectiveOrderingGroup(@TempDir Path warehouse) throws Exception {
+        LocalFileIO io = LocalFileIO.create();
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("a", DataTypes.INT()).column("b", DataTypes.INT()).column("r", DataTypes.INT())
+                .column("sb", DataTypes.ROW(DataTypes.FIELD(5, "x", DataTypes.INT())))
+                .primaryKey("id").option("bucket", "1").option("write-only", "true")
+                .option("merge-engine", "partial-update").option("fields.r.sequence-group", "a")
+                .option("fields.sb,r.sequence-group", "b").build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        for (int i = 1; i <= 2; i++) {
+            BatchWriteBuilder builder = table.newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(1, i, i, i, GenericRow.of(i)));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        manager.commitChanges(List.of(SchemaChange.addColumn(
+                new String[] {"sb", "y"}, DataTypes.INT(), null, null)));
+        manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"sb", "x"})));
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = FileStoreTableFactory.create(io, location);
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", "true"));
+        PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), table.primaryKeys());
+        // A shared ordering column has a single effective comparator in the SDK.
+        for (String name : List.of("r", "a", "b")) {
+            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(
+                    new PaimonColumnHandle(name, table.rowType().getFieldIndex(name)))).build();
+            if (name.equals("b")) {
+                Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                        () -> provider.planScan(session, request)).getMessage().contains("no common child"));
+            } else {
+                Assertions.assertFalse(provider.planScan(session, request).isEmpty(), name);
+            }
+        }
+    }
+
+    @Test
     public void nestedMergeInputsSurviveProjection(@TempDir Path warehouse) throws Exception {
         for (String engine : List.of("deduplicate", "partial-update", "aggregation")) {
             org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.resolve(engine).toUri());
@@ -2583,7 +2623,8 @@ public class PaimonScanPlanProviderTest {
                 .option("bucket", "1").option("write-only", "true").option("deletion-vectors.enabled", "false")
                 .option("merge-engine", "aggregation").option("fields.v.aggregate-function", "collect")
                 .option("fields.v.distinct", "true").option("fields.w.aggregate-function", "collect")
-                .option("fields.w.distinct", "true").option("fields.required_items.aggregate-function", "last_value")
+                .option("fields.w.distinct", "true")
+                .option("fields.required_items.aggregate-function", "last_non_null_value")
                 .build());
         FileStoreTable table = FileStoreTableFactory.create(io, location);
         for (int i = 0; i < 2; i++) {
@@ -2602,14 +2643,18 @@ public class PaimonScanPlanProviderTest {
         PaimonTableHandle handle = new PaimonTableHandle("db", "events", List.of(), List.of("id"));
         ConnectorSession session = sessionWithProps(Map.of(
                 "enable_paimon_rust_reader", "true", "enable_file_scanner_v2", "true"));
-        for (String column : List.of("v", "w", "required_items")) {
-            ConnectorScanRequest request = ConnectorScanRequest.builder(handle, List.of(
-                    new PaimonColumnHandle(column, table.rowType().getFieldIndex(column))))
-                    .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
-            List<ConnectorScanRange> ranges = provider.planScan(session, request);
-            Assertions.assertEquals(1, ranges.size());
-            Assertions.assertEquals("v".equals(column) ? "PAIMON_RUST" : "PAIMON_JNI",
-                    ranges.get(0).getProperties().get("paimon.reader_type"), column);
+        for (PaimonTableHandle target : List.of(handle, auditHandle(table))) {
+            String rust = target.isSystemTable() ? "PAIMON_RUST_AUDIT" : "PAIMON_RUST";
+            for (String column : List.of("v", "w", "required_items")) {
+                int index = table.rowType().getFieldIndex(column) + (target.isSystemTable() ? 1 : 0);
+                ConnectorScanRequest request = ConnectorScanRequest.builder(target,
+                        List.of(new PaimonColumnHandle(column, index)))
+                        .backendCapabilities(Set.of(PaimonRustReaderSelector.BACKEND_CAPABILITY)).build();
+                List<ConnectorScanRange> ranges = provider.planScan(session, request);
+                Assertions.assertEquals(1, ranges.size());
+                Assertions.assertEquals("v".equals(column) ? rust : "PAIMON_JNI",
+                        ranges.get(0).getProperties().get("paimon.reader_type"), target.getTableName() + "." + column);
+            }
         }
     }
 

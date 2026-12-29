@@ -47,6 +47,7 @@ import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
+import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
@@ -357,6 +358,17 @@ public class LogicalFileScanTest {
             }
             StructType wider = new StructType(List.of(new StructField("keep", BigIntType.INSTANCE, true, ""),
                     new StructField("detail", IntegerType.INSTANCE, true, "")));
+            for (Expression copy : List.of(new Cast(item, wider), new TryCast(item, wider),
+                    new Cast(unused, BigIntType.INSTANCE), new Cast(events, ArrayType.of(wider)))) {
+                collect.accept(new Cardinality(new ArrayRepeat(copy, one)));
+                Assertions.assertEquals(Map.of(List.of(), false), statement.getConnectorReadPaths(events.getExprId()));
+            }
+            collect.accept(new Cardinality(new ArrayRepeat(new Cast(unused, SmallIntType.INSTANCE), one)));
+            Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), true),
+                    statement.getConnectorReadPaths(events.getExprId()));
+            collect.accept(new Cardinality(new ArrayRepeat(new Cast(assertion, IntegerType.INSTANCE), one)));
+            Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), false),
+                    statement.getConnectorReadPaths(events.getExprId()));
             collect.accept(new Cardinality(new Cast(events, ArrayType.of(wider))));
             Assertions.assertEquals(Map.of(List.of("events"), false),
                     statement.getConnectorReadPaths(events.getExprId()));
@@ -402,6 +414,30 @@ public class LogicalFileScanTest {
                     Assertions.assertEquals(Map.of(List.of("events"), false),
                             statement.getConnectorReadPaths(events.getExprId()));
                 }
+                ArrayEnumerate source = Mockito.spy(new ArrayEnumerate(events));
+                Expression mapped = source;
+                for (int i = 0; i < 8; i++) {
+                    ArrayItemReference y = new ArrayItemReference("y", new Array(one));
+                    Expression wrapper = new ArrayMap(new Lambda(List.of("y"), mapped, List.of(y)));
+                    ArrayItemReference x = new ArrayItemReference("x", new ElementAt(wrapper, one));
+                    Expression body = new If(new IsNull(x.toSlot()), one, new Add(x.toSlot(), one));
+                    mapped = new ArrayMap(new Lambda(List.of("x"), body, List.of(x)));
+                }
+                Mockito.clearInvocations(source);
+                collect.accept(mapped);
+                // Validity and data requests re-enter the same nested lambda body.
+                Mockito.verify(source, Mockito.atMost(2)).accept(Mockito.any(), Mockito.any());
+                Assertions.assertEquals(Map.of(List.of("events"), false),
+                        statement.getConnectorReadPaths(events.getExprId()));
+                ArrayItemReference outer = new ArrayItemReference("e", events);
+                ArrayItemReference y = new ArrayItemReference("y", new Array(one));
+                Expression capture = new ArrayMap(new Lambda(List.of("y"), outer.toSlot(), List.of(y)));
+                Expression capturedItem = new ElementAt(capture, one);
+                Expression fields = new Add(new ElementAt(capturedItem, keep), new ElementAt(capturedItem, detail));
+                collect.accept(new ArrayMap(new Lambda(List.of("e"), fields, List.of(outer))));
+                Assertions.assertEquals(Map.of(List.of("events", "*", "keep"), true,
+                                List.of("events", "*", "detail"), true),
+                        statement.getConnectorReadPaths(events.getExprId()));
                 ArrayItemReference inner = Mockito.spy(new ArrayItemReference("x", events));
                 Expression nested = new ArrayMap(new Lambda(List.of("x"), one, List.of(inner)));
                 for (int i = 0; i < 8; i++) {
@@ -515,6 +551,19 @@ public class LogicalFileScanTest {
         statement.setHasNestedColumns(true);
         JobContext job = Mockito.mock(JobContext.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(job.getCascadesContext().getStatementContext()).thenReturn(statement);
+        Alias scalar = new Alias(new ElementAt(left, new StringLiteral("detail")));
+        LogicalProject<?> branch = new LogicalProject<>(List.of(scalar), scan.withCachedOutput(List.of(left)));
+        SlotReference result = new SlotReference("v", IntegerType.INSTANCE, true);
+        LogicalUnion copies = new LogicalUnion(Qualifier.ALL, List.of(result),
+                List.of(List.of((SlotReference) scalar.toSlot())), List.of(), false, List.of(branch));
+        Alias size = new Alias(new Cardinality(new ArrayRepeat(result, new IntegerLiteral(2))));
+        collectAndPrune(new LogicalProject<>(List.of(size), copies), job);
+        Assertions.assertEquals(Map.of(List.of(), false), statement.getConnectorReadPaths(left.getExprId()));
+        statement.resetConnectorStatementScope();
+        collectAndPrune(new LogicalProject<>(List.of(size, result), copies), job);
+        Assertions.assertEquals(Boolean.TRUE, statement.getConnectorReadPaths(left.getExprId())
+                .get(List.of("payload", "detail")));
+        statement.resetConnectorStatementScope();
         for (Qualifier qualifier : List.of(Qualifier.ALL, Qualifier.DISTINCT)) {
             LogicalUnion union = new LogicalUnion(qualifier, List.of(output), List.of(List.of(left), List.of(right)),
                     List.of(), false,

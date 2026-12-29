@@ -298,6 +298,15 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
     public Void visitLogicalProject(LogicalProject<? extends Plan> project, StatementContext context) {
         AccessPathExpressionCollector exprCollector
                 = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
+        if (logicalOnly) {
+            // A sibling expression may only discard this slot. Record direct
+            // outputs first so their demand is independent of projection order.
+            for (NamedExpression output : project.getProjects()) {
+                if (output instanceof Slot && !allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
+                    exprCollector.collect(output);
+                }
+            }
+        }
         for (NamedExpression output : project.getProjects()) {
             // e.g. select element_at(s, 'city') from (select s from tbl)a;
             // we will not treat the inner `s` access all path
@@ -374,7 +383,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         for (Entry<Slot, Slot> slots : cteConsumer.getConsumerToProducerOutputMap().entrySet()) {
             Slot outerSlot = slots.getKey();
 
-            if (shouldCollectAccessPath(outerSlot)) {
+            if (logicalOnly || shouldCollectAccessPath(outerSlot)) {
                 int outerSlotId = outerSlot.getExprId().asInt();
                 int innerSlotId = slots.getValue().getExprId().asInt();
                 allSlotToAccessPaths.putAll(innerSlotId, allSlotToAccessPaths.get(outerSlotId));
@@ -399,12 +408,12 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
                 for (int i = 0; i < inputs.size(); i++) {
                     Slot input = inputs.get(i);
-                    if (input.getDataType() instanceof NestedColumnPrunable) {
-                        Slot result = output.get(i);
-                        for (CollectAccessPathResult access : List.copyOf(
-                                allSlotToAccessPaths.get(result.getExprId().asInt()))) {
-                            expressions.collectProjected(input, result.getDataType(), access);
-                        }
+                    // A scalar alias can come from a nested field. Propagate both
+                    // discarded copies and real reads so one cannot mask the other.
+                    Slot result = output.get(i);
+                    for (CollectAccessPathResult access : List.copyOf(
+                            allSlotToAccessPaths.get(result.getExprId().asInt()))) {
+                        expressions.collectProjected(input, result.getDataType(), access);
                     }
                 }
             }

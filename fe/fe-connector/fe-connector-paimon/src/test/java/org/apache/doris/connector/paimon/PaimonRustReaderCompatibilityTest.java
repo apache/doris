@@ -1351,7 +1351,8 @@ public class PaimonRustReaderCompatibilityTest {
             PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table);
             for (boolean retract : List.of(false, true)) {
                 if (retract) {
-                    commit(table, GenericRow.ofKind(RowKind.DELETE, 1, new GenericArray(new Object[0])));
+                    commit(table, GenericRow.ofKind(RowKind.DELETE, 1,
+                            new GenericArray(new Object[] {GenericRow.of(7.0)})));
                 }
                 List<Split> splits = table.newReadBuilder().newScan().plan().splits();
                 Assertions.assertEquals(1, splits.size());
@@ -1379,6 +1380,51 @@ public class PaimonRustReaderCompatibilityTest {
         List<Split> splits = table.newReadBuilder().newScan().plan().splits();
         Assertions.assertEquals(1, splits.size());
         Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead((DataSplit) splits.get(0)));
+    }
+
+    @Test
+    public void ignoredFloatingRetractionAllowsDistinctRows() throws Exception {
+        for (boolean ignore : List.of(false, true)) {
+            FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                    .column("w", DataTypes.DOUBLE()).primaryKey("id"), Map.of(
+                            "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                            "fields.v.distinct", "true", "fields.w.aggregate-function", "sum",
+                            "fields.w.ignore-retract", Boolean.toString(ignore),
+                            "aggregation.remove-record-on-delete", "false"));
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), 1.0));
+            commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}), 2.0));
+            commit(table, GenericRow.ofKind(RowKind.DELETE, 1, new GenericArray(new Object[0]), 3.0));
+            List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+            Assertions.assertEquals(1, splits.size());
+            PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+            Assertions.assertEquals(ignore, reader.canRead((DataSplit) splits.get(0)));
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"first_value", "last_value"})
+    public void requiredChildrenCanUseSourceRowsUntilRetraction(String function) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("w", DataTypes.ARRAY(DataTypes.INT().notNull())).primaryKey("id"), Map.of(
+                        "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                        "fields.v.distinct", "true", "fields.w.aggregate-function", function,
+                        "aggregation.remove-record-on-delete", "false"));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), new GenericArray(new int[] {1})),
+                GenericRow.of(2, new GenericArray(new Object[0]), null));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
+                new GenericArray(new int[] {2})), GenericRow.of(2, new GenericArray(new Object[0]), null));
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+        for (boolean retract : List.of(false, true)) {
+            if (retract) {
+                commit(table, GenericRow.ofKind(RowKind.DELETE, 1,
+                        new GenericArray(new Object[] {GenericRow.of(7)}), new GenericArray(new int[] {2})));
+            }
+            List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+            Assertions.assertEquals(1, splits.size());
+            Assertions.assertEquals(!retract, reader.canRead((DataSplit) splits.get(0)));
+        }
     }
 
     @Test

@@ -109,7 +109,6 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
-import java.util.Stack;
 
 /**
  * collect the access path, for example: `select element_at(s, 'data')` has access path: ['s', 'data']
@@ -120,8 +119,31 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     private boolean skipMetaPath;
     private final boolean logicalOnly;
     private Multimap<Integer, CollectAccessPathResult> slotToAccessPaths;
-    private final Stack<Map<ExprId, Set<CollectAccessPathResult>>> lambdaPaths = new Stack<>();
-    private Map<Expression, Set<CollectAccessPathResult>> visitedLambdaInputs = new IdentityHashMap<>(2);
+    private LambdaScope scope = new LambdaScope(null);
+
+    // A nested body can be reached again for a different output path. Retain
+    // both the visited inputs and their demands on enclosing bindings. Sharing
+    // across different parents would incorrectly reuse captured slot bindings.
+    private static final class LambdaScope {
+        private final LambdaScope parent;
+        private final Map<Lambda, LambdaScope> children = new IdentityHashMap<>(2);
+        private final Map<Expression, Set<CollectAccessPathResult>> visited = new IdentityHashMap<>(2);
+        private final Map<ExprId, Set<CollectAccessPathResult>> requests = Maps.newLinkedHashMap();
+
+        private LambdaScope(LambdaScope parent) {
+            this.parent = parent;
+        }
+
+        private LambdaScope enter(Lambda lambda) {
+            return children.computeIfAbsent(lambda, key -> {
+                LambdaScope child = new LambdaScope(this);
+                for (ArrayItemReference argument : key.getLambdaArguments()) {
+                    child.requests.put(argument.getExprId(), new LinkedHashSet<>());
+                }
+                return child;
+            });
+        }
+    }
 
     public AccessPathExpressionCollector(
             StatementContext statementContext, Multimap<Integer, CollectAccessPathResult> slotToAccessPaths,
@@ -183,6 +205,11 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         } else if (input instanceof Alias) {
             // Dotted access can retain a synthetic alias around the copied field.
             collectUnused(input.child(0));
+        } else if (input instanceof Cast cast
+                && !Cast.mayFailOnNonNullInput(cast.child().getDataType(), cast.getDataType())) {
+            // Only total conversions can discard the output without losing a
+            // conversion error. The child can still have observable computations.
+            collectUnused(cast.child());
         } else if (input instanceof If conditional) {
             // An unused conditional still evaluates the predicate, but copies
             // of the chosen result do not require its historical payload.
@@ -550,7 +577,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         // NULL_MAP_ONLY mode which would read only the null bitmap.
         if (!(dataType instanceof NestedColumnPrunable) && !dataType.isStringLikeType()
                 && !(dataType instanceof VariantType)
-                && context.accessPathBuilder.isEmpty() && slotReference.nullable()) {
+                && context.accessPathBuilder.isEmpty() && (logicalOnly || slotReference.nullable())) {
             int slotId = slotReference.getExprId().asInt();
             slotToAccessPaths.put(slotId,
                     new CollectAccessPathResult(
@@ -651,8 +678,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visitArrayItemSlot(ArrayItemSlot arrayItemSlot, CollectorContext context) {
-        for (int i = lambdaPaths.size() - 1; i >= 0; i--) {
-            Set<CollectAccessPathResult> paths = lambdaPaths.get(i).get(arrayItemSlot.getExprId());
+        for (LambdaScope current = scope; current != null; current = current.parent) {
+            Set<CollectAccessPathResult> paths = current.requests.get(arrayItemSlot.getExprId());
             if (paths != null) {
                 paths.add(context.snapshot());
                 break;
@@ -1195,7 +1222,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     private Void collectLambdaInput(Expression input, CollectorContext context) {
         // Distinct result paths can both request the same input paths (e.g. validity
         // and data in IF). Re-expanding them on every visit is exponential in depth.
-        if (visitedLambdaInputs.computeIfAbsent(input, ignored -> new LinkedHashSet<>()).add(context.snapshot())) {
+        if (scope.visited.computeIfAbsent(input, ignored -> new LinkedHashSet<>()).add(context.snapshot())) {
             input.accept(this, context);
         }
         return null;
@@ -1211,20 +1238,13 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     private Void collectArrayPathInLambda(Lambda lambda, CollectorContext context, UnusedArray unused) {
         List<ArrayItemReference> arguments = lambda.getLambdaArguments();
-        Map<ExprId, Set<CollectAccessPathResult>> requests = Maps.newLinkedHashMap();
-        for (ArrayItemReference argument : arguments) {
-            requests.put(argument.getExprId(), new LinkedHashSet<>());
-        }
         List<String> path = context.accessPathBuilder.getPathList();
         if (!path.isEmpty() && path.get(0).equals(AccessPathInfo.ACCESS_ALL)) {
             context.accessPathBuilder.removePrefix();
         }
 
-        // The body may capture an outer slot. Share visited inputs only within
-        // one binding scope, then expand all bound arguments in the caller's scope.
-        Map<Expression, Set<CollectAccessPathResult>> outer = visitedLambdaInputs;
-        visitedLambdaInputs = new IdentityHashMap<>(2);
-        lambdaPaths.push(requests);
+        LambdaScope body = scope.enter(lambda);
+        scope = body;
         try {
             if (unused == UnusedArray.SKIP) {
                 collectUnused(lambda.getLambdaFunction());
@@ -1232,11 +1252,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 lambda.getLambdaFunction().accept(this, context);
             }
         } finally {
-            lambdaPaths.pop();
-            visitedLambdaInputs = outer;
+            scope = body.parent;
         }
         for (ArrayItemReference argument : arguments) {
-            Set<CollectAccessPathResult> paths = requests.get(argument.getExprId());
+            Set<CollectAccessPathResult> paths = body.requests.get(argument.getExprId());
             Expression input = argument.child(0);
             for (CollectAccessPathResult request : paths) {
                 CollectorContext element = new CollectorContext(context.statementContext, request.isPredicate());
