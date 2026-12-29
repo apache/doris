@@ -2152,6 +2152,8 @@ public class IcebergScanPlanProviderTest {
                 .filter(Optional.of(eqInt("p", 1))).build());
         Assertions.assertEquals(1, filtered.size());
         Assertions.assertEquals("s3://b/db/pt/p1.parquet", filtered.get(0).getPath().get());
+        Assertions.assertTrue(provider.supportsPartitionEnforcedFilters());
+        Assertions.assertEquals(Collections.singleton(0), filtered.get(0).getPartitionEnforcedConjuncts());
 
         // Sanity: with no predicate, both partitions' files are enumerated.
         List<ConnectorScanRange> all = provider.planScan(null,
@@ -3449,6 +3451,13 @@ public class IcebergScanPlanProviderTest {
         Assertions.assertTrue(applicableProps.containsKey(
                 ScanNodePropertyKeys.REQUIRED_CURRENT_BACKEND_SEMANTICS),
                 "the partition whose task carries the equality delete must retain the rolling-upgrade fence");
+
+        List<ConnectorScanRange> ranges = provider.planScan(null, ConnectorScanRequest.builder(
+                new IcebergTableHandle("db1", "partition_pruned_eqdel"), columns)
+                .filter(Optional.of(eqInt("p", 2))).build());
+        Assertions.assertEquals(1, ranges.size());
+        Assertions.assertEquals(1, deleteCount(ranges.get(0)));
+        Assertions.assertTrue(ranges.get(0).getPartitionEnforcedConjuncts().isEmpty());
     }
 
     @Test
@@ -4999,6 +5008,24 @@ public class IcebergScanPlanProviderTest {
         List<TFieldPtr> fields = params.getHistorySchemaInfo().get(0).getRootField().getFields();
         Assertions.assertEquals("ID", fields.get(0).getFieldPtr().getName());
         Assertions.assertEquals("Name", fields.get(1).getFieldPtr().getName());
+    }
+
+    @Test
+    public void partitionKeyListPreservesCommasInSourceNames() throws Exception {
+        Schema schema = new Schema(
+                Types.NestedField.required(1, "left,right", Types.IntegerType.get()),
+                Types.NestedField.required(2, "left", Types.IntegerType.get()));
+        PartitionSpec spec = PartitionSpec.builderFor(schema).identity("left,right").build();
+        Table table = createTable("comma_key", schema, spec,
+                Collections.singletonMap(TableProperties.FORMAT_VERSION, "2"));
+        IcebergScanPlanProvider provider = new IcebergScanPlanProvider(
+                IcebergCatalogProperties.of(Collections.emptyMap()), opsReturning(table));
+        IcebergTableHandle handle = new IcebergTableHandle("db1", "comma_key");
+        Assertions.assertFalse(provider.getPathPartitionKeys(null, handle).isPresent());
+        Map<String, String> props = provider.getScanNodeProperties(null, handle,
+                Collections.singletonList(new IcebergColumnHandle("left,right", 1)), Optional.empty());
+        Assertions.assertEquals("left,right", props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS));
+        Assertions.assertEquals("[\"left,right\"]", props.get(ScanNodePropertyKeys.PATH_PARTITION_KEYS + ".json"));
     }
 
     @Test

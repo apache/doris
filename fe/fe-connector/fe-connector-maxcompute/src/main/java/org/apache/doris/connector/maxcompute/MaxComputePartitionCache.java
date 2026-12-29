@@ -51,10 +51,10 @@ import java.util.Objects;
  * <p><b>Read-only projection.</b> Only partition specs are retained, not SDK partitions and their ODPS clients.
  * Consumers share the specs by reference and must treat them as read-only.
  *
- * <p><b>TCCL.</b> The entry is contextual-only + manual-miss + no auto-refresh, so the loader runs synchronously
- * on the CALLING thread — keeping TCCL/classloading byte-identical to today's uncached ODPS call (a background
- * refresh thread would not inherit the caller's pin). Mirrors {@code CachingHmsClient} / {@code
- * HiveFileListingCache}'s entry construction.
+ * <p><b>TCCL.</b> A miss loads synchronously on the CALLING thread — keeping TCCL/classloading byte-identical to
+ * today's uncached ODPS call. A listing that is read again after FE's refresh interval is reloaded in the
+ * background on an FE thread, which does not inherit the caller's pin, so that reload pins this plugin's class
+ * loader itself.
  *
  * <p><b>Failures are not cached.</b> The loader never caches a failed load (matching the framework's
  * null-is-a-miss / exception-propagates contract), so a transient ODPS failure does not poison the listing for
@@ -100,14 +100,16 @@ public class MaxComputePartitionCache {
         Map<String, String> props = properties == null ? Collections.emptyMap() : properties;
         CacheSpec spec = CacheSpec.fromProperties(props, ENGINE, ENTRY_PARTITION,
                 CacheSpec.of(true, DEFAULT_TTL_SECOND, DEFAULT_PARTITION_CAPACITY));
+        this.lister = Objects.requireNonNull(lister, "lister can not be null");
         this.cache = owner.create(MetaCacheDefinition
                 .<PartitionKey, List<PartitionSpec>>builder("max-compute-partition", spec,
                         key -> ScopePath.table(key.dbName, key.tableName))
                 .budgetGroup(ENTRY_PARTITION)
                 // A long partition list would exhaust the visit budget of a whole-value walk.
                 .sizeEstimator(MetaCacheSizeEstimators.reflectiveEachElement())
+                .loader(this::refreshPartitions)
+                .autoRefresh()
                 .build());
-        this.lister = Objects.requireNonNull(lister, "lister can not be null");
     }
 
     /**
@@ -117,14 +119,28 @@ public class MaxComputePartitionCache {
      * read-only (the codebase-wide metadata-cache convention).
      */
     public List<PartitionSpec> getPartitions(String dbName, String tableName) {
-        return cache.get(new PartitionKey(dbName, tableName), key -> {
-            List<Partition> partitions = lister.list(key.dbName, key.tableName);
-            List<PartitionSpec> specs = new ArrayList<>(partitions.size());
-            for (Partition partition : partitions) {
-                specs.add(partition.getPartitionSpec());
-            }
-            return Collections.unmodifiableList(specs);
-        });
+        return cache.get(new PartitionKey(dbName, tableName), this::listPartitions);
+    }
+
+    private List<PartitionSpec> listPartitions(PartitionKey key) {
+        List<Partition> partitions = lister.list(key.dbName, key.tableName);
+        List<PartitionSpec> specs = new ArrayList<>(partitions.size());
+        for (Partition partition : partitions) {
+            specs.add(partition.getPartitionSpec());
+        }
+        return Collections.unmodifiableList(specs);
+    }
+
+    /** The background refresh: the same listing, with this plugin's class loader pinned on the FE thread. */
+    private List<PartitionSpec> refreshPartitions(PartitionKey key) {
+        Thread thread = Thread.currentThread();
+        ClassLoader previous = thread.getContextClassLoader();
+        thread.setContextClassLoader(MaxComputePartitionCache.class.getClassLoader());
+        try {
+            return listPartitions(key);
+        } finally {
+            thread.setContextClassLoader(previous);
+        }
     }
 
     /** Drops the cached partition listing for one table. Backs {@code REFRESH TABLE}. */

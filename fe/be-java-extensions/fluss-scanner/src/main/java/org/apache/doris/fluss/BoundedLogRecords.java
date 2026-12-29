@@ -23,6 +23,7 @@ import org.apache.fluss.client.table.scanner.ScanRecord;
 import org.apache.fluss.client.table.scanner.log.LogScanner;
 import org.apache.fluss.client.table.scanner.log.ScanRecords;
 import org.apache.fluss.metadata.TableBucket;
+import org.apache.fluss.row.InternalRow;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -79,7 +80,7 @@ class BoundedLogRecords implements Closeable {
         }
     }
 
-    private final LogScanner logScanner;
+    private final FlussLogScanner logScanner;
     private final TableBucket tableBucket;
     private final long logStopOffset;
     private final long logStartOffset;
@@ -99,15 +100,23 @@ class BoundedLogRecords implements Closeable {
      */
     BoundedLogRecords(FlussConnection connection, Table table, TableBucket tableBucket, int[] projection,
             long logStartOffset, long logStopOffset) {
-        this(table.newScan().project(projection).createLogScanner(), tableBucket, logStartOffset,
+        this(tableBucket, logStartOffset,
                 logStopOffset, table.getTableInfo().getTableConfig().isDataLakeEnabled(),
                 table.getTableInfo().getTablePath().toString(),
-                new FlussLogRangeProbe(connection, tableBucket), System::nanoTime);
+                new FlussLogRangeProbe(connection, tableBucket), System::nanoTime, table, projection,
+                table.newScan().project(projection).createLogScanner());
     }
 
     BoundedLogRecords(LogScanner scanner, TableBucket tableBucket, long logStartOffset,
             long logStopOffset, boolean lakeEnabled, String tablePath, LogRangeProbe probe,
             LongSupplier nanoTime) {
+        this(tableBucket, logStartOffset, logStopOffset, lakeEnabled,
+                tablePath, probe, nanoTime, null, null, scanner);
+    }
+
+    BoundedLogRecords(TableBucket tableBucket, long logStartOffset,
+            long logStopOffset, boolean lakeEnabled, String tablePath, LogRangeProbe probe,
+            LongSupplier nanoTime, Table table, int[] projection, LogScanner scanner) {
         this.tableBucket = tableBucket;
         this.logStartOffset = logStartOffset;
         this.logStopOffset = logStopOffset;
@@ -116,8 +125,10 @@ class BoundedLogRecords implements Closeable {
         this.probe = probe;
         this.nanoTime = nanoTime;
         this.nextOffset = logStartOffset;
-        this.lastProbeAt = nanoTime.getAsLong();
+        // Create the running scanner last and protect every fallible step, including allocation.
         try {
+            this.lastProbeAt = nanoTime.getAsLong();
+            this.logScanner = new FlussLogScanner(scanner, table, projection);
             Long partitionId = tableBucket.getPartitionId();
             if (partitionId == null) {
                 scanner.subscribe(tableBucket.getBucket(), logStartOffset);
@@ -134,7 +145,10 @@ class BoundedLogRecords implements Closeable {
             }
             throw e;
         }
-        this.logScanner = scanner;
+    }
+
+    InternalRow row(ScanRecord record) {
+        return logScanner.row(record);
     }
 
     /** Whether the range has been read to its end; polling after that returns nothing more. */
@@ -150,7 +164,7 @@ class BoundedLogRecords implements Closeable {
         if (finished) {
             return new ArrayList<>();
         }
-        ScanRecords scanRecords = logScanner.poll(timeout);
+        ScanRecords scanRecords = logScanner.poll(timeout, tableBucket, nextOffset);
         List<ScanRecord> records = new ArrayList<>();
         for (ScanRecord record : scanRecords.records(tableBucket)) {
             long offset = record.logOffset();
@@ -211,10 +225,6 @@ class BoundedLogRecords implements Closeable {
 
     @Override
     public void close() throws IOException {
-        try {
-            logScanner.close();
-        } catch (Exception e) {
-            throw new IOException("Failed to close the fluss log scanner", e);
-        }
+        logScanner.close();
     }
 }

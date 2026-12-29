@@ -33,17 +33,17 @@ import java.util.List;
  */
 public class RewriteDataGroup {
     private final List<FileScanTask> tasks;
+    private final long targetFileSizeBytes;
     private long totalSize;
     private int deleteFileCount;
 
-    public RewriteDataGroup() {
-        this.tasks = new ArrayList<>();
-        this.totalSize = 0;
-        this.deleteFileCount = 0;
+    public RewriteDataGroup(long targetFileSizeBytes) {
+        this(new ArrayList<>(), targetFileSizeBytes);
     }
 
-    public RewriteDataGroup(List<FileScanTask> tasks) {
+    public RewriteDataGroup(List<FileScanTask> tasks, long targetFileSizeBytes) {
         this.tasks = tasks;
+        this.targetFileSizeBytes = targetFileSizeBytes;
         this.totalSize = tasks.stream().mapToLong(task -> task.file().fileSizeInBytes()).sum();
         this.deleteFileCount = tasks.stream().mapToInt(task -> task.deletes() != null ? task.deletes().size() : 0)
                 .sum();
@@ -79,6 +79,13 @@ public class RewriteDataGroup {
      */
     public long getTotalSize() {
         return totalSize;
+    }
+
+    /**
+     * Get the target size in bytes for each output data file in this group.
+     */
+    public long getTargetFileSizeBytes() {
+        return targetFileSizeBytes;
     }
 
     /**

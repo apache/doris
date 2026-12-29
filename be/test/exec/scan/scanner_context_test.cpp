@@ -154,6 +154,8 @@ public:
         // First one is input tuple, second one is output tuple.
         tnode.row_tuples.push_back(TTupleId(0));
         tnode.row_tuples.push_back(TTupleId(1));
+        // Match the fixture's unlimited shared_limit. The Thrift default is LIMIT 0.
+        tnode.__set_limit(-1);
         tbl_desc.tableType = TTableType::OLAP_TABLE;
 
         tuple_desc.id = 0;

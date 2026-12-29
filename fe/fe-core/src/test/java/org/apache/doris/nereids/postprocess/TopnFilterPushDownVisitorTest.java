@@ -27,10 +27,13 @@ import org.apache.doris.nereids.properties.LogicalProperties;
 import org.apache.doris.nereids.properties.OrderKey;
 import org.apache.doris.nereids.trees.expressions.Add;
 import org.apache.doris.nereids.trees.expressions.Alias;
+import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.EqualTo;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
+import org.apache.doris.nereids.trees.expressions.functions.ai.AIFilter;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.JoinType;
 import org.apache.doris.nereids.trees.plans.LimitPhase;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -55,6 +58,7 @@ import org.apache.doris.nereids.trees.plans.physical.PhysicalTopN;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalUnion;
 import org.apache.doris.nereids.trees.plans.physical.PhysicalWindow;
 import org.apache.doris.nereids.types.IntegerType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.util.PlanConstructor;
 
 import org.junit.jupiter.api.Assertions;
@@ -135,6 +139,14 @@ public class TopnFilterPushDownVisitorTest {
         assertEligibility(plan, source(alias.toSlot()), true);
         Alias computed = new Alias(new Add(key, new IntegerLiteral(1)), "computed");
         assertEligibility(new PhysicalProject<>(List.of(computed), null, scan), source(computed.toSlot()), false);
+    }
+
+    @Test
+    public void testTopNFilterStopsAtNondeterministicAlias() {
+        Alias alias = new Alias(new Cast(new AIFilter(new StringLiteral("resource"),
+                new Cast(key, StringType.INSTANCE)), IntegerType.INSTANCE), "p");
+        Plan project = new PhysicalProject<>(List.of(alias), null, scan(key));
+        Assertions.assertTrue(push(project, source(alias.toSlot())).getTopnFilters().isEmpty());
     }
 
     @Test

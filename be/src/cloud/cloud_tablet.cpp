@@ -1266,9 +1266,10 @@ Result<RowsetSharedPtr> CloudTablet::pick_a_rowset_for_index_change(int schema_v
 
 std::vector<RowsetSharedPtr> CloudTablet::pick_candidate_rowsets_to_base_compaction_unlocked() {
     std::vector<RowsetSharedPtr> candidate_rowsets;
+    const int64_t cur_alter_version = alter_version();
     for (const auto& [version, rs] : _rs_version_map) {
         if (version.first != 0 && version.first < _cumulative_point &&
-            (_alter_version == -1 || version.second <= _alter_version)) {
+            (cur_alter_version == -1 || version.second <= cur_alter_version)) {
             candidate_rowsets.push_back(rs);
         }
     }

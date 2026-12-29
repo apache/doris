@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector.cache;
 
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.List;
@@ -25,6 +26,7 @@ import java.util.Objects;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -118,13 +120,22 @@ public final class CatalogMetaCache implements AutoCloseable {
                         nonNullDefinition.name(), nonNullDefinition.budgetGroup(), catalogMaxWeight,
                         nonNullDefinition.cacheSpec().getMaxWeight());
             }
+            Duration refreshAfterWrite = nonNullDefinition.refreshAfterWrite();
+            Executor refreshExecutor = nonNullDefinition.refreshExecutor();
+            if (nonNullDefinition.autoRefresh()) {
+                MetaCacheGovernance.AutoRefresh autoRefresh = MetaCacheGovernance.autoRefresh();
+                refreshAfterWrite = autoRefresh.interval();
+                refreshExecutor = autoRefresh.executor();
+            }
+            Duration expireAfterWrite = nonNullDefinition.expireAtRefreshInterval()
+                    ? MetaCacheGovernance.autoRefresh().interval() : null;
             MetaCache<K, V> created = new MetaCache<>(nonNullDefinition,
                     registry.createCacheWithMetaRemovalListener(nonNullDefinition.name(),
                             nonNullDefinition.cacheSpec(), nonNullDefinition.removalListener(),
-                            nonNullDefinition.discardListener(),
-                            nonNullDefinition.refreshAfterWrite(), nonNullDefinition.refreshExecutor(),
+                            nonNullDefinition.discardListener(), refreshAfterWrite, refreshExecutor,
                             entryBudget == null ? null : nonNullDefinition.sizeEstimator(), entryBudget,
-                            nonNullDefinition.retentionPredicate(), nonNullDefinition.accessTtlSeconds()));
+                            nonNullDefinition.retentionPredicate(), nonNullDefinition.accessTtlSeconds(),
+                            nonNullDefinition.loader(), expireAfterWrite));
             entries.put(nonNullDefinition.name(), created);
             return created;
         } catch (RuntimeException | Error throwable) {

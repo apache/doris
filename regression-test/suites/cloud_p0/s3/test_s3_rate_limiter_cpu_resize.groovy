@@ -17,7 +17,7 @@
 
 import org.apache.doris.regression.suite.ClusterOptions
 
-suite("test_s3_rate_limiter_cgroup_cpu_resize", "docker") {
+suite("test_s3_rate_limiter_cpu_resize", "docker") {
     long getQpsPerCore = 11
     long putQpsPerCore = 13
     long getBytesPerCore = 1024 * 1024
@@ -31,7 +31,7 @@ suite("test_s3_rate_limiter_cgroup_cpu_resize", "docker") {
     options.recyclerNum = 0
     options.beConfigs += [
             "enable_s3_rate_limiter=true",
-            "s3_rate_limiter_cpu_cores_override=0",
+            "s3_rate_limiter_cpu_cores_override=2",
             "s3_get_requests_per_second_per_core=${getQpsPerCore}",
             "s3_put_requests_per_second_per_core=${putQpsPerCore}",
             "s3_get_requests_per_second_max=0",
@@ -43,40 +43,13 @@ suite("test_s3_rate_limiter_cgroup_cpu_resize", "docker") {
     ]
 
     docker(options) {
-        // This case isolates the process-wide cgroup-to-limiter rebuild. Internal-vault
-        // request mapping and throttling are covered by test_s3_rate_limiter.
+        // Use the core override to exercise the daemon independently of host CPU quotas.
+        // Internal-vault request mapping and throttling are covered by test_s3_rate_limiter.
         def be = cluster.getBeByIndex(1)
         assertNotNull(be)
 
-        String beContainer = "doris-${cluster.name}-be-1"
         File beLog = new File(be.getLogFilePath())
         assertTrue(beLog.exists(), "BE log does not exist: ${beLog}")
-
-        String cgroupV2Enabled = cmd("docker exec ${beContainer} sh -c " +
-                "'if [ -f /sys/fs/cgroup/cgroup.controllers ]; then echo true; else echo false; fi'")
-                .trim()
-        assertEquals("true", cgroupV2Enabled, "this case requires a cgroup v2 Docker host")
-
-        int onlineCpus = cmd("docker exec ${beContainer} getconf _NPROCESSORS_ONLN")
-                .trim().toInteger()
-        assertTrue(onlineCpus >= 2,
-                "the Docker host needs at least 2 online CPUs, actual=${onlineCpus}")
-
-        String cgroupMembership = cmd("docker exec ${beContainer} cat /proc/self/cgroup").trim()
-        logger.info("BE container cgroup membership: ${cgroupMembership}")
-
-        def readCpuQuotaCores = {
-            String cpuMax = cmd("docker exec ${beContainer} cat /sys/fs/cgroup/cpu.max").trim()
-            logger.info("BE container cpu.max: ${cpuMax}")
-            def fields = cpuMax.split(/\s+/)
-            assertEquals(2, fields.size(), "invalid cpu.max content: ${cpuMax}")
-            assertFalse(fields[0] == "max", "cpu.max is unlimited: ${cpuMax}")
-
-            long quota = fields[0].toLong()
-            long period = fields[1].toLong()
-            assertTrue(quota > 0 && period > 0, "invalid cpu.max content: ${cpuMax}")
-            return (quota + period - 1).intdiv(period)
-        }
 
         def expectedResetLogs = { int cores ->
             long getQps = getQpsPerCore * cores
@@ -93,11 +66,12 @@ suite("test_s3_rate_limiter_cgroup_cpu_resize", "docker") {
             ]
         }
 
-        def updateCpuQuotaAndWaitForLimiter = { int cores ->
+        def updateCoreOverrideAndWaitForLimiter = { int cores ->
             int logOffset = beLog.getText("UTF-8").length()
-            cmd("docker update --cpus=${cores} ${beContainer}")
-            assertEquals(cores as long, readCpuQuotaCores(),
-                    "docker update did not apply a ${cores}-CPU quota")
+            def (code, out, err) = curl("POST", "http://${be.host}:${be.httpPort}/api/update_config?" +
+                    "s3_rate_limiter_cpu_cores_override=${cores}&persist=false")
+            assertEquals(0, code, "Failed to set CPU override to ${cores}: ${err}")
+            assertEquals("OK", parseJson(out)[0].status, "Failed to set CPU override to ${cores}: ${out}")
 
             List<String> expectedLogs = expectedResetLogs(cores)
             awaitUntil(35, 1) {
@@ -107,10 +81,9 @@ suite("test_s3_rate_limiter_cgroup_cpu_resize", "docker") {
             }
         }
 
-        // Ensure the daemon's first 10-second refresh has initialized the manager before
-        // changing the cgroup quota, so both updates exercise an in-place limiter rebuild.
+        // Let the first 10-second refresh initialize the limiters at two cores before resizing.
         sleep(12000)
-        updateCpuQuotaAndWaitForLimiter(1)
-        updateCpuQuotaAndWaitForLimiter(2)
+        updateCoreOverrideAndWaitForLimiter(1)
+        updateCoreOverrideAndWaitForLimiter(2)
     }
 }

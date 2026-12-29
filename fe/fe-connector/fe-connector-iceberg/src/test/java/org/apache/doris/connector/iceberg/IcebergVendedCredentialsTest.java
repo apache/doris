@@ -185,6 +185,29 @@ class IcebergVendedCredentialsTest {
     }
 
     @Test
+    void laterDataAndDeleteRequestsRefreshWithoutMutatingIssuedScanProperties() throws Exception {
+        properties.put(AGE, "60");
+        initial.remove("s3.session-token-expires-at-ms");
+        replacement.remove("s3.session-token-expires-at-ms");
+        withTable((catalog, table) -> {
+            Assertions.assertTrue(table.io().newInputFile(location + "/metadata/a.avro").exists());
+            Assertions.assertEquals("initial", signedToken.get());
+            IcebergTableHandle handle = new IcebergTableHandle("db", "events");
+            Map<String, String> first = scanProperties(table, handle, "initial");
+            clock.addAndGet(60001);
+            for (String path : List.of("/data/rows.parquet", "/data/deletes.parquet")) {
+                signedToken.set(null);
+                Assertions.assertTrue(table.io().newInputFile(location + path).exists());
+                Assertions.assertEquals("renewed", signedToken.get());
+            }
+            assertPlan(table);
+            Assertions.assertEquals(1, refreshes.get());
+            // A later batch must not rewrite a range already sent to a reader.
+            Assertions.assertEquals("initial", first.get("location.AWS_TOKEN"));
+        });
+    }
+
+    @Test
     void unauthorizedRefreshRetiresOnlyTheRejectedTableSession() throws Exception {
         tableAuth = true;
         properties.put("rest.auth.type", "oauth2");
@@ -548,6 +571,8 @@ class IcebergVendedCredentialsTest {
                     break;
                 case "/bucket/table-other/a.avro":
                 case "/bucket/manifests/events/a.avro":
+                case "/bucket/table/data/rows.parquet":
+                case "/bucket/table/data/deletes.parquet":
                 case "/bucket/table/metadata/a.avro":
                     signedToken.set(exchange.getRequestHeaders().getFirst("x-amz-security-token"));
                     exchange.sendResponseHeaders(200, -1);
