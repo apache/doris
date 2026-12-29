@@ -16,6 +16,7 @@
 #pragma once
 
 #include <functional>
+#include <iterator>
 #include <list>
 #include <memory>
 #include <mutex>

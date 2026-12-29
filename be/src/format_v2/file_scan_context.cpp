@@ -19,6 +19,8 @@
 
 #include <thrift/protocol/TBinaryProtocol.h>
 
+#include <utility>
+
 #include "common/cast_set.h"
 #include "common/status.h"
 #include "runtime/memory/mem_tracker_limiter.h"
