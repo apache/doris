@@ -1251,7 +1251,6 @@ TEST_F(SchemaUtilTest, CastMaterializedScalarLeavesToVariant) {
     auto check_leaf = [&](const DataTypePtr& type, StringRef value) {
         auto nested = type->create_column();
         ASSERT_TRUE(type->from_string(value, nested.get()).ok()) << type->get_name();
-        const auto* payload = nested.get();
         auto leaf = ColumnNullable::create(std::move(nested), ColumnUInt8::create(1, 0));
         leaf->insert_default();
         ColumnPtr result;
@@ -1261,7 +1260,8 @@ TEST_F(SchemaUtilTest, CastMaterializedScalarLeavesToVariant) {
         const auto& output = assert_cast<const ColumnNullable&>(*result);
         const auto& variant = assert_cast<const ColumnVariantV2&>(output.get_nested_column());
         const auto& inner = assert_cast<const ColumnNullable&>(variant.typed_column());
-        EXPECT_EQ(&inner.get_nested_column(), payload);
+        EXPECT_EQ(&inner, leaf.get());
+        EXPECT_NE(&inner.get_null_map_column(), &output.get_null_map_column());
         EXPECT_EQ(inner.get_null_map_data()[0], 0);
         EXPECT_EQ(inner.get_null_map_data()[1], 1);
         EXPECT_EQ(output.get_null_map_data(), (NullMap {0, 1}));
@@ -1272,6 +1272,8 @@ TEST_F(SchemaUtilTest, CastMaterializedScalarLeavesToVariant) {
         std::vector<char> encoded(variant.serialize_size_at(1));
         EXPECT_EQ(variant.serialize_impl(encoded.data(), 1), encoded.size());
     };
+    check_leaf(std::make_shared<DataTypeInt64>(), StringRef("42"));
+    check_leaf(std::make_shared<DataTypeFloat64>(), StringRef("3.25"));
     check_leaf(std::make_shared<DataTypeString>(), StringRef("中文abc"));
     check_leaf(std::make_shared<DataTypeDateV2>(), StringRef("2024-02-29"));
     check_leaf(std::make_shared<DataTypeDateTimeV2>(6), StringRef("9999-12-31 23:59:59.999999"));
@@ -1279,6 +1281,27 @@ TEST_F(SchemaUtilTest, CastMaterializedScalarLeavesToVariant) {
     check_leaf(std::make_shared<DataTypeDecimal64>(18, 3), StringRef("999999999999999.999"));
     check_leaf(std::make_shared<DataTypeDecimal128>(38, 6),
                StringRef("99999999999999999999999999999999.999999"));
+}
+
+TEST_F(SchemaUtilTest, MaterializedScalarValidatesVisibleValues) {
+    const auto target = make_nullable(std::make_shared<DataTypeVariantV2>());
+    auto check = [&](MutableColumnPtr values, const DataTypePtr& type) {
+        auto leaf = ColumnNullable::create(std::move(values), ColumnUInt8::create(1, 0));
+        ColumnPtr result;
+        auto wrap = [&] {
+            return variant_util::cast_column({leaf->get_ptr(), make_nullable(type), ""}, target,
+                                             &result);
+        };
+        EXPECT_TRUE(wrap().is<ErrorCode::INVALID_ARGUMENT>());
+        leaf->get_null_map_data()[0] = 1;
+        ASSERT_TRUE(wrap().ok());
+        EXPECT_TRUE(result->is_null_at(0));
+    };
+    check(ColumnDateV2::create(1, DateV2Value<DateV2ValueType> {}),
+          std::make_shared<DataTypeDateV2>());
+    auto decimal = ColumnDecimal32::create(0, 2);
+    decimal->insert_value(Decimal32 {1000000000});
+    check(std::move(decimal), std::make_shared<DataTypeDecimal32>(9, 2));
 }
 
 TEST_F(SchemaUtilTest, TestCastColumnPropagatesVariantV2Failure) {

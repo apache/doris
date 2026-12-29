@@ -182,6 +182,39 @@ TEST(CastVariantV2FromTest, EncodedScalarGroupsRestoreInputOrderAndNullFailures)
     EXPECT_EQ(nullable.get_null_map_data()[3], 1);
 }
 
+TEST(CastVariantV2FromTest, TypedScalarIdentityReusesOnlyCompatibleNullMaps) {
+    auto source = typed_ints();
+    const auto type = std::make_shared<DataTypeInt32>();
+    const auto& typed = source->typed_column();
+    const NullMap same {0, 1, 0};
+    auto plain = execute_from_variant(source->get_ptr(), type);
+    ASSERT_TRUE(plain.status.ok()) << plain.status;
+    EXPECT_EQ(plain.column.get(), &typed);
+    auto matched = execute_from_variant(source->get_ptr(), type, same.data());
+    ASSERT_TRUE(matched.status.ok()) << matched.status;
+    EXPECT_EQ(matched.column.get(), &typed);
+
+    const NullMap extra {1, 0, 0};
+    auto masked = execute_from_variant(source->get_ptr(), type, extra.data());
+    ASSERT_TRUE(masked.status.ok()) << masked.status;
+    EXPECT_EQ(nullable_result(masked.column).get_null_map_data(), (NullMap {1, 1, 0}));
+    EXPECT_EQ(nullable_result(plain.column).get_null_map_data(), same);
+}
+
+TEST(CastVariantV2FromTest, TypedDecimalRescalesWhenTargetScaleDiffers) {
+    auto values = ColumnDecimal32::create(0, 2);
+    values->insert_value(Decimal32 {123});
+    auto source = ColumnVariantV2::create_typed(
+            ColumnNullable::create(std::move(values), ColumnUInt8::create(1, 0)),
+            std::make_shared<DataTypeDecimal32>(9, 2));
+    auto cast = execute_from_variant(source->get_ptr(), std::make_shared<DataTypeDecimal32>(9, 3));
+    ASSERT_TRUE(cast.status.ok()) << cast.status;
+    const auto& result = nullable_result(cast.column);
+    ASSERT_FALSE(result.is_null_at(0));
+    EXPECT_EQ(assert_cast<const ColumnDecimal32&>(result.get_nested_column()).get_data()[0].value,
+              1230);
+}
+
 TEST(CastVariantV2FromTest, TypedScalarDelegatesToConcreteNonStrictCast) {
     ColumnPtr source = typed_ints();
     CastResult cast = execute_from_variant(source, std::make_shared<DataTypeInt64>());
