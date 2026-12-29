@@ -54,7 +54,9 @@ import org.apache.iceberg.TableOperations;
 import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.CommitStateUnknownException;
 import org.apache.iceberg.exceptions.NotFoundException;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.inmemory.InMemoryCatalog;
@@ -2988,7 +2990,7 @@ public class IcebergConnectorTransactionTest {
     }
 
     @Test
-    public void rewriteDetectsConcurrentDeleteOnRewrittenFile() {
+    public void rewriteDetectsConcurrentDeleteOnRewrittenFile() throws IOException {
         // A concurrent writer adds a position-delete file targeting the very data file we are rewriting. The
         // rewrite must fail loud rather than silently drop that concurrent delete (a data-loss bug). This pins
         // the conflict-detection BEHAVIOR of the REWRITE commit. NOTE (verified by mutation check): the throw is
@@ -3014,10 +3016,47 @@ public class IcebergConnectorTransactionTest {
                 .addDeletes(fileScopedDelete(table.spec(), "s3://b/db1/t1/del.parquet", "s3://b/db1/t1/old.parquet"))
                 .commit();
 
-        txn.addCommitData(commitBytes(dataFileItem("s3://b/db1/t1/compacted.parquet", 5L, 2048L)));
-
-        Assertions.assertThrows(DorisConnectorException.class, txn::commit,
+        String output = reportRewriteOutput(txn, table);
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit,
                 "validateFromSnapshot must detect the new delete added to a rewritten data file since the pin");
+        Assertions.assertInstanceOf(ValidationException.class, error.getCause());
+        Assertions.assertThrows(NotFoundException.class, () -> table.io().newInputFile(output).exists(),
+                "the rejected rewrite must remove its replacement file");
+    }
+
+    @Test
+    public void rewriteKeepsPublishedFileWhenCommitOutcomeIsUnknown() throws IOException {
+        InMemoryCatalog catalog = freshCatalog();
+        TableIdentifier id = TableIdentifier.of("db1", "t1");
+        Table table = catalog.createTable(id, SCHEMA, PartitionSpec.unpartitioned());
+        table.newAppend().appendFile(dataFile(table.spec(), "s3://b/db1/t1/old.parquet", 5L)).commit();
+        TableOperations ops = ((HasTableOperations) table).operations();
+        Table uncertain = new BaseTable((TableOperations) Proxy.newProxyInstance(TableOperations.class.getClassLoader(),
+                new Class<?>[] {TableOperations.class}, (proxy, method, args) -> {
+                    Object result = invokeUnwrapped(ops, method, args);
+                    if ("commit".equals(method.getName())) {
+                        throw new CommitStateUnknownException(new IOException("lost commit response"));
+                    }
+                    return result;
+                }), table.name());
+        IcebergConnectorTransaction txn = txnFor(opsReturning(uncertain), new RecordingConnectorContext());
+        txn.beginWrite(SESSION, "db1", "t1", rewriteCtx());
+        txn.updateRewriteFiles(currentDataFiles(table));
+        String output = reportRewriteOutput(txn, table);
+
+        DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class, txn::commit);
+        Assertions.assertInstanceOf(CommitStateUnknownException.class, error.getCause());
+        Assertions.assertEquals(output, onlyAddedDataFile(catalog.loadTable(id)).location());
+        Assertions.assertTrue(table.io().newInputFile(output).exists());
+    }
+
+    private static String reportRewriteOutput(IcebergConnectorTransaction txn, Table table) throws IOException {
+        String path = "s3://b/db1/t1/" + UUID.randomUUID() + ".parquet";
+        try (PositionOutputStream stream = table.io().newOutputFile(path).create()) {
+            stream.write(1);
+        }
+        txn.addCommitData(commitBytes(dataFileItem(path, 5L, 1L)));
+        return path;
     }
 
     @Test

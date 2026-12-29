@@ -62,6 +62,7 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.Transactions;
 import org.apache.iceberg.encryption.EncryptionManager;
+import org.apache.iceberg.exceptions.CleanableFailure;
 import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
@@ -852,8 +853,17 @@ public class IcebergConnectorTransaction implements ConnectorTransaction, Rewrit
             // Build the SDK operation (manifest scan hits the remote metastore) and flush it, both under the
             // FE-injected auth context (Kerberos UGI), mirroring legacy finish*/commitTransaction.
             context.executeAuthenticated(() -> {
-                buildPendingOperation();
-                transaction.commitTransaction();
+                try {
+                    buildPendingOperation();
+                    transaction.commitTransaction();
+                } catch (RuntimeException e) {
+                    // A rewrite can conflict during staging or SDK replay. Only a definite rejection
+                    // permits deleting the worker files. An unknown outcome may already reference them.
+                    if (writeOperation == WriteOperation.REWRITE && e instanceof CleanableFailure) {
+                        rollback();
+                    }
+                    throw e;
+                }
                 return null;
             });
         } catch (Exception e) {
