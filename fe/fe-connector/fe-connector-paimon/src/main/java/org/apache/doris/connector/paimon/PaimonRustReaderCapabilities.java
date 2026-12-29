@@ -116,9 +116,8 @@ final class PaimonRustReaderCapabilities {
         requiredInputs = Set.copyOf(required);
         // Lookup compaction can leave a premerged value alongside its base. Rust only
         // skips that base when the changelog producer explicitly enables lookup.
-        boolean unsupportedOrder = options.snapshotSequenceOrdering()
+        requiresJavaMerge = support == MergeSupport.JAVA || options.snapshotSequenceOrdering()
                 || (options.forceLookup() && options.changelogProducer() != CoreOptions.ChangelogProducer.LOOKUP);
-        requiresJavaMerge = unsupportedOrder || support == MergeSupport.JAVA;
         List<DataField> reducers = requiresReduction && schema != null
                 ? reducerInputs(schema, options, inputs) : List.of();
         incompatibleRetractions = support == MergeSupport.INSERT_ONLY
@@ -129,11 +128,10 @@ final class PaimonRustReaderCapabilities {
         boolean supported = schema != null && hasCompatibleSchemaVersion(schema)
                 && hasRustCompatibleTimestamps(schema.fields());
         this.tableCompatible = supported && hasCompatibleAggregates(schema, reducers);
-        nestedMerge = supported && !schema.primaryKeys().isEmpty() && !unsupportedOrder
+        // Applying expansion checks to small nested merges can switch existing queries
+        // to JNI, which prunes unselected children before comparing sequence values.
+        nestedMerge = supported && !schema.primaryKeys().isEmpty()
                 && inputs.stream().anyMatch(field -> needsNestedMerge(field, options))
-                && inputs.stream().noneMatch(field -> hasRequiredChild(field.type()))
-                && reducers.stream().noneMatch(field -> requiresJavaRetraction(field, schema.options())
-                        && !needsNestedMerge(field, options))
                 && hasCompatibleAggregates(schema, reducerInputs(schema, options, schema.fields()), true);
     }
 
@@ -266,13 +264,10 @@ final class PaimonRustReaderCapabilities {
                 && options.mergeEngine() != CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             return false;
         }
-        Map<String, String> config = options.toMap();
-        String function = config.getOrDefault("fields." + field.name() + ".aggregate-function",
-                config.getOrDefault("fields.default-aggregate-function", "last_non_null_value"));
-        if ("merge_map".equals(function) && field.type() instanceof MapType map) {
-            return map.getKeyType().is(DataTypeFamily.CONSTRUCTED);
-        }
-        return containsRow(field.type());
+        // A projected child may be absent in an old map value. Dropping the
+        // entire entry before merging would let a lower sequence value win.
+        return containsRow(field.type())
+                || (field.type() instanceof MapType map && map.getKeyType().is(DataTypeFamily.CONSTRUCTED));
     }
 
     private static boolean containsRow(DataType type) {
@@ -292,7 +287,7 @@ final class PaimonRustReaderCapabilities {
         long bytes = MAX_SMALL_MERGE_BYTES;
         for (DataFileMeta file : split.dataFiles()) {
             if (file.rowCount() <= 0 || file.rowCount() > rows || file.fileSize() <= 0 || file.fileSize() > bytes
-                    || (ignorePersistedDeletes && file.deleteRowCount().orElse(-1L) != 0L)) {
+                    || (!requiresReduction && ignorePersistedDeletes && file.deleteRowCount().orElse(-1L) != 0L)) {
                 return false;
             }
             String format = DataFilePathFactory.formatIdentifier(file.fileName());
@@ -417,6 +412,7 @@ final class PaimonRustReaderCapabilities {
                     return FileSupport.INCOMPATIBLE;
                 }
             }
+            boolean physical = true;
             Set<String> names = new HashSet<>();
             for (DataField field : source.fields()) {
                 if (avro && invalidAvroField(field)) {
@@ -424,22 +420,23 @@ final class PaimonRustReaderCapabilities {
                 }
                 // ROW decodes the entire physical record, including dropped and unprojected fields.
                 if (row && (!hasRustCompatibleTimestamps(field.type()) || mayDecodeNullKey(field.type(), false))) {
-                    return FileSupport.INCOMPATIBLE;
+                    physical = false;
                 }
                 // ORC decodes even millisecond timestamps into i64 nanoseconds before casting.
                 // Match physical inputs by ID so renames and hidden sequence fields stay covered.
                 if (readInputs.contains(field.id()) && (orc || avro)
                         && ((orc && PaimonScanPlanProvider.containsTimestampType(field.type()))
                                 || mayDecodeNullKey(field.type(), avro))) {
-                    return FileSupport.INCOMPATIBLE;
+                    physical = false;
                 }
                 if (requiredInputs.contains(field.id()) && !field.type().isNullable()) {
                     names.add(field.name());
                 }
             }
             boolean current = key.id() == schema.id();
-            boolean compatible = current || !hasIncompatibleEvolution(source.fields(), schema.fields(),
-                    avro || row ? Evolution.UNORDERED_MAPS : Evolution.ORDERED_MAPS);
+            boolean compatible = physical && (current || !hasIncompatibleEvolution(
+                    source.fields(), schema.fields(),
+                    avro || row ? Evolution.UNORDERED_MAPS : Evolution.ORDERED_MAPS));
             boolean smallMergeTypes = nestedMerge && (current || !hasIncompatibleEvolution(
                     source.fields(), schema.fields(), Evolution.SMALL_MERGE));
             return new FileSupport(compatible, smallMergeTypes, Set.copyOf(names));

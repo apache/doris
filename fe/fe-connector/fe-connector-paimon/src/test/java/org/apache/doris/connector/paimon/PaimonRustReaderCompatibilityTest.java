@@ -1215,6 +1215,26 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void smallMergeKeepsMapEntryWhenValueGainsAChild() throws Exception {
+        DataType value = DataTypes.ROW(DataTypes.FIELD(2, "a", DataTypes.INT()));
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.MAP(DataTypes.INT().notNull(), value))
+                .column("seq", DataTypes.DOUBLE()).primaryKey("id").option("sequence.field", "seq"),
+                aggregate("merge_map"));
+        commit(table, GenericRow.of(1, new GenericMap(Map.of(1, GenericRow.of(11))), 2.0));
+        table.schemaManager().commitChanges(List.of(
+                SchemaChange.addColumn(new String[] {"v", "value", "b"}, DataTypes.INT(), null, null)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        commit(evolved, GenericRow.of(1, new GenericMap(Map.of(1, GenericRow.of(22, 99))), 1.0));
+        // The first entry has the higher sequence, including for its missing child.
+        assertRead(evolved, true, row -> {
+            InternalRow winner = row.getMap(1).valueArray().getRow(0, 2);
+            Assertions.assertTrue(winner.isNullAt(1));
+            return winner.getInt(0);
+        }, List.of(11));
+    }
+
+    @Test
     public void preserveSmallMergesWithRowMapKeys() throws Exception {
         DataType key = DataTypes.ROW(DataTypes.FIELD(2, "x", DataTypes.INT())).notNull();
         FileStoreTable table = table(DataTypes.MAP(key, DataTypes.INT()), aggregate("merge_map"));
@@ -1632,10 +1652,20 @@ public class PaimonRustReaderCompatibilityTest {
             commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), 1.0));
             commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}), 2.0));
             commit(table, GenericRow.ofKind(RowKind.DELETE, 1, new GenericArray(new Object[0]), 3.0));
+            PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+            DataSplit small = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+            Assertions.assertEquals(3, small.dataFiles().size());
+            Assertions.assertTrue(reader.canRead(small));
+            // Only the expanded range requires a proven compatible retraction. Keep the
+            // same three overlapping files and add two keys outside their range.
+            for (int id : List.of(2, 3)) {
+                commit(table, GenericRow.of(id, new GenericArray(new Object[0]), 0.0));
+            }
             List<Split> splits = table.newReadBuilder().newScan().plan().splits();
             Assertions.assertEquals(1, splits.size());
-            PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
-            Assertions.assertEquals(ignore, reader.canRead((DataSplit) splits.get(0)));
+            DataSplit expanded = (DataSplit) splits.get(0);
+            Assertions.assertEquals(5, expanded.dataFiles().size());
+            Assertions.assertEquals(ignore, reader.canRead(expanded));
         }
     }
 
@@ -1671,10 +1701,15 @@ public class PaimonRustReaderCompatibilityTest {
         FileStoreTable relaxed = FileStoreTableFactory.create(table.fileIO(), table.location());
         PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(relaxed);
         Assertions.assertTrue(reader.canRead(split));
+        // Exercise new admissions with enough disjoint files to exceed the four-file limit.
+        for (int id : List.of(3, 4)) {
+            commit(relaxed, GenericRow.of(id, new GenericArray(new Object[0]), null, null));
+        }
         commit(relaxed, GenericRow.of(2, new GenericArray(new Object[0]), null, null));
         List<Split> updated = relaxed.newReadBuilder().newScan().plan().splits();
         // The new nullable row is alone in its key range and bypasses reduction.
         Assertions.assertEquals(1, updated.size());
+        Assertions.assertEquals(5, ((DataSplit) updated.get(0)).dataFiles().size());
         Assertions.assertTrue(reader.canRead((DataSplit) updated.get(0)));
         commit(relaxed, GenericRow.of(2, new GenericArray(new Object[0]), null, null));
         updated = relaxed.newReadBuilder().newScan().plan().splits();
@@ -1733,6 +1768,10 @@ public class PaimonRustReaderCompatibilityTest {
         commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
                 new GenericArray(new int[] {2})), GenericRow.of(2, new GenericArray(new Object[0]), null));
         PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+        // Disjoint files increase fan-in without changing which rows can reach the reducer.
+        for (int id : List.of(4, 5, 6)) {
+            commit(table, GenericRow.of(id, new GenericArray(new Object[0]), null));
+        }
         for (boolean retract : List.of(false, true)) {
             if (retract) {
                 // A lone delete in another key range does not retract any aggregate value.
@@ -1745,7 +1784,9 @@ public class PaimonRustReaderCompatibilityTest {
             }
             List<Split> splits = table.newReadBuilder().newScan().plan().splits();
             Assertions.assertEquals(1, splits.size());
-            Assertions.assertEquals(!retract || supportsRetract, reader.canRead((DataSplit) splits.get(0)));
+            DataSplit expanded = (DataSplit) splits.get(0);
+            Assertions.assertEquals(retract ? 7 : 5, expanded.dataFiles().size());
+            Assertions.assertEquals(!retract || supportsRetract, reader.canRead(expanded));
         }
     }
 

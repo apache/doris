@@ -290,9 +290,10 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                         ["jni"], ["jni"])
             }
             // The sequence still decides the winner when only the value is projected.
-            check("select v from ordered_rows", [[10]], ["jni"], ["jni"])
-            // Selecting just b must not remove a from the sequence comparison on JNI fallback.
-            check("select struct_element(seq,'b'),v from ordered_rows", [[1.0,10]], ["jni"], ["jni"])
+            check("select v from ordered_rows", [[10]], ["jni"], ["rust"])
+            // Compare both readers with the complete sequence. JNI prunes before merging.
+            check("select struct_element(seq,'a'),struct_element(seq,'b'),v from ordered_rows",
+                    [[2,1.0,10]], ["jni"], ["rust"])
             // Scalar distinct uses Java. A sibling ROW projection must still be eligible for Rust.
             check("select size(w) from distinct_rows", [[1]], ["jni"], ["jni"])
             // The repeated first row must be removed even though count-limit is ignored.
@@ -453,7 +454,8 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             INSERT INTO paimon.${database}.distinct_retract SELECT 1, array(struct(7.0D)), '-D';
         """
         sql "refresh table distinct_rows"
-        def settings = ["enable_file_scanner_v2", "enable_profile", "force_jni_scanner", "enable_paimon_rust_reader"]
+        def settings = ["enable_file_scanner_v2", "enable_profile", "force_jni_scanner", "enable_paimon_rust_reader",
+                        "enable_prune_nested_column"]
         def saved = settings.collectEntries { [(it): sql("select @@${it}")[0][0]] }
         try {
             sql "set enable_file_scanner_v2=true"
@@ -466,6 +468,9 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 new ProfileAction(context).getProfile(queryId,
                         ["Profile Completion State: COMPLETE", "PaimonRustReader"])
             }
+            // With pruning enabled Rust still compares a before b, even when only b is returned.
+            sql "set enable_prune_nested_column=true"
+            checkRust("select struct_element(seq,'b'),v from ordered_rows", [[1.0d,10]])
             // Retract a matching ROW, preserving the preceding null element.
             checkRust("select id,size(v) from distinct_retract where v[1] is null", [[1,1L]])
             ['distinct_rows', 'distinct_rows$audit_log'].each { source ->

@@ -395,6 +395,40 @@ public class PaimonRustReaderSelectorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(strings = {"required", "collect", "orc", "lookup"})
+    public void smallSequenceMergeKeepsHiddenChildren(String variant) throws Exception {
+        Path location = new Path(fileLocation("sequence-children"));
+        LocalFileIO io = LocalFileIO.create();
+        boolean orc = "orc".equals(variant);
+        DataType child = "required".equals(variant) ? DataTypes.INT().notNull() : DataTypes.INT();
+        DataType ordering = orc ? DataTypes.TIMESTAMP(3) : DataTypes.DOUBLE();
+        if ("lookup".equals(variant)) {
+            ordering = DataTypes.INT();
+        }
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.INT()).column("seq", DataTypes.ROW(
+                        DataTypes.FIELD(3, "a", child),
+                        DataTypes.FIELD(4, "b", ordering)))
+                .primaryKey("id").option("bucket", "1").option("sequence.field", "seq")
+                .option("merge-engine", "aggregation").option("fields.v.aggregate-function", "last_value")
+                .option("deletion-vectors.enabled", "false");
+        if ("lookup".equals(variant)) {
+            schema.option("force-lookup", "true").option("write-only", "true");
+        }
+        if ("collect".equals(variant)) {
+            schema.column("w", DataTypes.ARRAY(DataTypes.INT())).option("fields.w.aggregate-function", "collect");
+        }
+        new FileSystemSchemaManager(io, location).createTable(schema.build());
+        FileStoreTable table = FileStoreTableFactory.create(io, location);
+        PaimonRustReaderSelector reader = selector(enabledSession(), true, table, Map.of(), false, false, false);
+        DataFileMeta[] files = new DataFileMeta[5];
+        String suffix = orc ? ".orc" : ".parquet";
+        Arrays.setAll(files, i -> keyedFile("data-" + i + suffix, 0, 0L));
+        Assertions.assertTrue(reader.canRead(split(false, false, Arrays.copyOf(files, 2))));
+        Assertions.assertFalse(reader.canRead(split(false, false, files)));
+    }
+
     @Test
     public void nestedMergeDoesNotRelaxLimitsOrAdmitNewCasts() throws Exception {
         Path location = new Path(fileLocation("nested-sequence"));
