@@ -124,6 +124,33 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
     }
 
     @Test
+    public void rollbackRetiresClientInitializedFromTentativeUrl() throws Exception {
+        JdbcExternalCatalog catalog = new JdbcExternalCatalog(902L, "remote", null,
+                ImmutableMap.of(JdbcResource.JDBC_URL, "jdbc:mysql://example.invalid/source"), "");
+        Map<String, String> original = catalog.getProperties();
+        JdbcClient candidate = Mockito.mock(JdbcClient.class);
+        JdbcClient restored = Mockito.mock(JdbcClient.class);
+        Mockito.when(candidate.getDbType()).thenReturn("mysql");
+        Mockito.when(restored.getDbType()).thenReturn("mysql");
+        try (MockedStatic<JdbcClient> clients = Mockito.mockStatic(JdbcClient.class)) {
+            clients.when(() -> JdbcClient.createJdbcClient(Mockito.any(JdbcClientConfig.class)))
+                    .thenReturn(candidate, restored);
+            catalog.tryModifyCatalogProps(ImmutableMap.of(JdbcResource.JDBC_URL, "jdbc:mysql://example.invalid/other"));
+            catalog.makeSureInitialized();
+            Assertions.assertSame(candidate, catalog.getJdbcClient());
+            catalog.rollBackCatalogProps(original);
+            Mockito.verify(candidate).closeClient();
+            JdbcTable table = new JdbcTable();
+            catalog.configureJdbcTable(table, "source");
+            Assertions.assertSame(restored, catalog.getJdbcClient());
+            Assertions.assertEquals(original.get(JdbcResource.JDBC_URL), table.getJdbcUrl());
+            Assertions.assertFalse(catalog.queryConnectionChanged(table));
+        } finally {
+            catalog.onClose();
+        }
+    }
+
+    @Test
     public void rejectTentativeUrlBeforeClientReset() throws Exception {
         Table sink = Env.getCurrentInternalCatalog().getDbOrMetaException("query_planning")
                 .getTableOrMetaException("sink");
@@ -143,6 +170,7 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
             statement.preloadQueryTableFunctionsBeforeLock();
             TestQuery bound = new TestQuery(params, catalog);
             Assertions.assertEquals(1, bound.getTableColumns().size());
+            Map<String, String> properties = catalog.getProperties();
             JdbcTable original = new JdbcTable();
             catalog.configureJdbcTable(original, "source");
             Assertions.assertFalse(catalog.queryConnectionChanged(original));
@@ -153,6 +181,8 @@ public class QueryTableFunctionLockTest extends TestWithFeService {
             Assertions.assertThrows(AnalysisException.class,
                     () -> bound.getScanNode(null, desc, connectContext.getSessionVariable()));
             Mockito.verify(desc, Mockito.never()).setTable(Mockito.any());
+            catalog.rollBackCatalogProps(properties);
+            Assertions.assertSame(client, catalog.getJdbcClient());
         } finally {
             catalog.onClose();
         }

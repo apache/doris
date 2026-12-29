@@ -137,6 +137,17 @@ public class JdbcExternalCatalog extends ExternalCatalog {
     }
 
     @Override
+    public synchronized void rollBackCatalogProps(Map<String, String> props) {
+        super.rollBackCatalogProps(props);
+        // A first query can initialize the client from a tentative ALTER. Retaining that client
+        // would make every retry compare the rejected connection with the restored properties.
+        if (jdbcClient != null && queryConnectionChanged(getJdbcUrl(), getJdbcUser(), getJdbcPasswd(),
+                getDriverClass(), getDriverUrl(), getCheckSum())) {
+            resetToUninitialized(false);
+        }
+    }
+
+    @Override
     public synchronized void resetToUninitialized(boolean invalidCache) {
         super.resetToUninitialized(invalidCache);
         this.identifierMapping = new JdbcIdentifierMapping(
@@ -370,13 +381,19 @@ public class JdbcExternalCatalog extends ExternalCatalog {
     // ALTER stages properties before resetting the live client. Check the values actually
     // copied to the scan, since the candidate can be rolled back before we read the catalog again.
     public boolean queryConnectionChanged(JdbcTable table) {
+        return queryConnectionChanged(table.getJdbcUrl(), table.getJdbcUser(), table.getJdbcPasswd(),
+                table.getDriverClass(), table.getDriverUrl(), table.getCheckSum());
+    }
+
+    private boolean queryConnectionChanged(String url, String user, String password, String driverClass,
+            String driverUrl, String checksum) {
         JdbcClientConfig config = queryClientConfig;
-        return config == null || !Objects.equals(config.getJdbcUrl(), table.getJdbcUrl())
-                || !Objects.equals(config.getUser(), table.getJdbcUser())
-                || !Objects.equals(config.getPassword(), table.getJdbcPasswd())
-                || !Objects.equals(config.getDriverClass(), table.getDriverClass())
-                || !Objects.equals(config.getDriverUrl(), table.getDriverUrl())
-                || !Objects.equals(queryDriverChecksum, table.getCheckSum());
+        return config == null || !Objects.equals(config.getJdbcUrl(), url)
+                || !Objects.equals(config.getUser(), user)
+                || !Objects.equals(config.getPassword(), password)
+                || !Objects.equals(config.getDriverClass(), driverClass)
+                || !Objects.equals(config.getDriverUrl(), driverUrl)
+                || !Objects.equals(queryDriverChecksum, checksum);
     }
 
     private void setCommonJdbcTableProperties(JdbcTable jdbcTable, String tableName, JdbcClient jdbcClient) {
