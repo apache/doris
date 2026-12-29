@@ -29,6 +29,6 @@ suite("test_non_nullable_es_mtmv", "p2,external") {
             "type" = "es", "hosts" = "http://${host}:${port}",
             "nodes_discovery" = "false", "enable_keyword_sniff" = "true"
         )"""
-        checkNonNullableMvRewrite("${catalog}.default_db.test1", "test1", "non_nullable_es${version}_mv")
+        checkNonNullableMvRewrite("${catalog}.default_db.test1", "test1", "non_nullable_es${version}_mv", true)
     }
 }

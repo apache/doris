@@ -291,6 +291,7 @@ public:
 
     /// Account a completed query disk hit that bypassed get_or_set, using complete block sizes.
     void record_query_cache_hit(const FileBlocks& blocks);
+    void record_query_cache_hit(size_t count, size_t bytes);
 
     /// Diagnostic snapshot of resident DOWNLOADED intervals, clipped to the requested range.
     /// Handles irregular block boundaries; never loads metadata, reserves space or touches LRU.
