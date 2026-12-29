@@ -4225,8 +4225,8 @@ TEST(LanceTableReaderTypeTest, NormalizesOnlyVisibleDecimal256MapKeys) {
 
 TEST(LanceTableReaderTypeTest, RejectsDecimal256ValuesOutsideDeclaredPrecision) {
     const auto type = arrow::decimal256(7, 3);
-    // The second value is 2^128 + 1, which would fit the target precision after truncation.
-    for (const auto* unscaled : {"10000000", "340282366920938463463374607431768211457"}) {
+    // The last value is 2^128 + 1, which would fit the target precision after truncation.
+    for (const auto* unscaled : {"10000000", "-10000000", "340282366920938463463374607431768211457"}) {
         SCOPED_TRACE(unscaled);
         auto value = arrow::Decimal256::FromString(unscaled);
         ASSERT_TRUE(value.ok()) << value.status().ToString();
@@ -4237,7 +4237,8 @@ TEST(LanceTableReaderTypeTest, RejectsDecimal256ValuesOutsideDeclaredPrecision) 
         std::shared_ptr<arrow::Array> normalized;
         const auto status = normalize_lance_arrow_array_for_test(arrow::field("value", type),
                                                                  *array, &normalized);
-        EXPECT_FALSE(status.ok());
+        ASSERT_FALSE(status.ok());
+        EXPECT_NE(std::string::npos, status.to_string().find("out of range for decimal128(7, 3)"));
     }
 }
 
