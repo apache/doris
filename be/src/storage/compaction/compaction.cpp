@@ -1912,6 +1912,9 @@ void Compaction::construct_index_compaction_columns(RowsetWriterContext& ctx) {
         }
         return;
     }
+    // CLucene merges all indexes of a column together, so one index that cannot be merged excludes
+    // its column.
+    std::set<int32_t> columns_to_rebuild;
     for (const auto& index : _cur_tablet_schema->inverted_indexes()) {
         auto col_unique_ids = index->col_unique_ids();
         // check if column unique ids is empty to avoid crash
@@ -1981,6 +1984,7 @@ void Compaction::construct_index_compaction_columns(RowsetWriterContext& ctx) {
             }
         }
         if (is_continue) {
+            columns_to_rebuild.insert(col_unique_id);
             continue;
         }
         bool all_have_inverted_index =
@@ -1993,6 +1997,9 @@ void Compaction::construct_index_compaction_columns(RowsetWriterContext& ctx) {
         if (all_have_inverted_index) {
             ctx.columns_to_do_index_compaction.insert(col_unique_id);
         }
+    }
+    for (int32_t col_unique_id : columns_to_rebuild) {
+        ctx.columns_to_do_index_compaction.erase(col_unique_id);
     }
 }
 
