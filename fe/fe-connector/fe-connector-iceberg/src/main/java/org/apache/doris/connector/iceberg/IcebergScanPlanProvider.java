@@ -2264,12 +2264,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
     }
 
     /**
-     * Compute {@link #buildRange}'s per-file invariants and, when {@code scratch} is non-null, store them into
-     * it so the file's remaining byte-slices reuse them. Uses {@code task.deletes()} (identical across a
-     * file's slices) for the delete carriers. Mirrors the former inline per-slice computation exactly — same
-     * partition-JSON / identity-map ordering, same fail-loud on a non-parquet/orc/avro file, same v3 row-lineage —
-     * so the memoized range is byte-identical to the per-slice recompute. The scratch fields are assigned only
-     * after the fail-loud check, so a rejected file never leaves a half-populated scratch.
+     * Store per-file invariants in the caller-owned {@code scratch} so all slices reuse the same values.
+     * The caller must supply and close it because it also owns the key reader, even for a single slice.
+     * Use {@code task.deletes()} (identical across slices) and preserve the partition ordering and v3 row
+     * lineage of {@link #buildRange}. Validate the file format before publishing the memoized file.
      */
     private PerFileScratch computePerFileInvariants(Table table, Schema scanSchema, DataFile dataFile,
             FileScanTask task, int formatVersion, boolean partitioned,
@@ -2358,7 +2356,7 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
         if (encryption != null && !"parquet".equals(fileFormat) && !"avro".equals(fileFormat)) {
             throw new IllegalArgumentException("Iceberg encryption [UNSUPPORTED_FILE_FORMAT]");
         }
-        PerFileScratch file = scratch != null ? scratch : new PerFileScratch();
+        PerFileScratch file = scratch;
         file.file = dataFile;
         file.partitionSpecId = partitionSpecId;
         file.partitionDataJson = partitionDataJson;
