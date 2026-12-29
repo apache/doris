@@ -48,6 +48,7 @@ class ClusterOptions {
     // don't add whitespace in feConfigs items,
     // for example, ' xx = yy ' is bad, should use 'xx=yy'
     List<String> feConfigs = [
+        "http_token=${Http.opsHttpToken}".toString(),
         'allow_empty_password_for_root_admin=true',
         'heartbeat_interval_second=5',
         'workload_group_check_interval_ms=1000',
@@ -56,6 +57,7 @@ class ClusterOptions {
     // don't add whitespace in beConfigs items,
     // for example, ' xx = yy ' is bad, should use 'xx=yy'
     List<String> beConfigs = [
+        "http_token=${Http.opsHttpToken}".toString(),
         'max_sys_mem_available_low_water_mark_bytes=0', //no check mem available memory
         'report_disk_state_interval_seconds=2',
         'report_random_wait=false',
@@ -972,7 +974,7 @@ class SuiteCluster {
                 maskNext = false
                 continue
             }
-            masked += arg
+            masked += (arg.startsWith('http_token=') ? 'http_token=***' : arg)
             if (sensitiveOptions.contains(arg)) {
                 maskNext = true
             }
