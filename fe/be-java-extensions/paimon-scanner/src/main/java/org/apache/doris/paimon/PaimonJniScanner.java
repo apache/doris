@@ -374,7 +374,8 @@ public class PaimonJniScanner extends JniScanner {
             source.options().keySet().stream().filter(PartialUpdateMergeFunction::isSequenceGroupOption)
                     .forEach(key -> sequence.addAll(PartialUpdateMergeFunction.sequenceGroupOrderingFields(key)));
         }
-        Integer oldestMaxId = null;
+        DataSplit data = (DataSplit) split;
+        List<RowType> history = null;
         boolean changed = false;
         for (int i = 0; i < currentFields.size(); i++) {
             DataField field = currentFields.get(i);
@@ -385,40 +386,72 @@ public class PaimonJniScanner extends JniScanner {
             if (field.type().equals(full.type()) || !field.isPrunedFrom(full)) {
                 continue;
             }
+            boolean preserveParent = false;
             if (!sequence.contains(field.name())) {
                 if (!partial && options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
                     continue;
                 }
                 String function = AggregateMergeFunction.getAggFuncName(
                         field.name(), options, source.primaryKeys(), sequence);
-                // A positional reducer needs no siblings. Reading one can force an invalid historical cast.
-                if ("first_value".equals(function) || "last_value".equals(function)) {
-                    continue;
-                }
-                if ("first_non_null_value".equals(function)
-                        || "last_non_null_value".equals(function) || "first_not_null_value".equals(function)) {
-                    // Null-skipping reducers need an older child only if the requested children
-                    // may all be missing. Paimon assigns increasing IDs when adding fields.
-                    if (oldestMaxId == null) {
-                        oldestMaxId = oldestSchemaMaxId(source, (DataSplit) split);
-                    }
-                    if (RowType.currentHighestFieldId(Collections.singletonList(field)) <= oldestMaxId) {
+                if ("collect".equals(function) || "nested_update".equals(function)) {
+                    // Concatenation needs no siblings. Equality for DISTINCT and retractions does.
+                    boolean compare = "collect".equals(function) ? options.fieldCollectAggDistinct(field.name())
+                            : source.options().containsKey("fields." + field.name() + ".nested-key");
+                    if (!compare && data.dataFiles().stream()
+                            .allMatch(file -> file.deleteRowCount().orElse(-1L) == 0)) {
                         continue;
                     }
+                } else if ("first_non_null_value".equals(function) || "last_non_null_value".equals(function)
+                        || "first_not_null_value".equals(function)) {
+                    preserveParent = true;
+                } else {
+                    continue;
                 }
             }
-            currentFields.set(i, full);
-            readFields.set(i, requiresDatetimeV2PrecisionRepair
-                    ? full.newType(createSafeTimestampReadType(full.type())) : full);
-            changed = true;
+            if (history == null) {
+                history = data.dataFiles().stream().map(DataFileMeta::schemaId).distinct()
+                        .filter(id -> id != source.schema().id())
+                        .map(id -> source.schemaManager().schema(id).logicalRowType()).collect(Collectors.toList());
+            }
+            DataField input = mergeInput(field, full, history, preserveParent);
+            if (input != field) {
+                currentFields.set(i, input);
+                readFields.set(i, requiresDatetimeV2PrecisionRepair
+                        ? input.newType(createSafeTimestampReadType(input.type())) : input);
+                changed = true;
+            }
         }
         return changed;
     }
 
-    private static int oldestSchemaMaxId(FileStoreTable source, DataSplit split) {
-        long current = source.schema().id();
-        long oldest = split.dataFiles().stream().mapToLong(DataFileMeta::schemaId).min().orElse(current);
-        return oldest == current ? Integer.MAX_VALUE : source.schemaManager().schema(oldest).highestFieldId();
+    private static DataField mergeInput(DataField field, DataField full,
+            List<RowType> history, boolean preserveParent) {
+        List<DataType> oldTypes = history.stream().filter(row -> row.containsField(field.id()))
+                .map(row -> row.getField(field.id()).type()).collect(Collectors.toList());
+        if (!preserveParent) {
+            // Java reuses mutable converted ROWs across elements and sorted runs. Keep the
+            // requested projection if widening could introduce a historical cast.
+            return oldTypes.stream().allMatch(type -> type.equalsIgnoreNullable(full.type())) ? full : field;
+        }
+        if (!(field.type() instanceof RowType) || oldTypes.stream().anyMatch(type -> !(type instanceof RowType))) {
+            return field;
+        }
+        RowType requested = (RowType) field.type();
+        List<RowType> rows = oldTypes.stream().map(RowType.class::cast).collect(Collectors.toList());
+        // A ROW with only newly added children looks null to Java. One unchanged sibling
+        // preserves parent nullness without forcing casts on unrelated historical fields.
+        if (rows.stream().allMatch(row -> requested.getFields().stream().anyMatch(f -> row.containsField(f.id())))) {
+            return field;
+        }
+        for (DataField child : ((RowType) full.type()).getFields()) {
+            if (rows.stream().allMatch(row -> row.containsField(child.id())
+                    && row.getField(child.id()).type().equalsIgnoreNullable(child.type()))) {
+                List<DataField> fields = new ArrayList<>(requested.getFields());
+                fields.add(child);
+                return field.newType(new RowType(requested.isNullable(), fields));
+            }
+        }
+        return field;
     }
 
     private static Table dataSource(Table source) {

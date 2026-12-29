@@ -293,6 +293,16 @@ public class PaimonRustReaderCompatibilityTest {
 
     @ParameterizedTest
     @ValueSource(strings = {"csv", "json"})
+    public void textPrimaryKeyMergeUsesJava(String format) throws Exception {
+        FileStoreTable table = table(DataTypes.INT(), Map.of("file.format", format, "file.compression", "none"));
+        for (int i = 1; i <= 5; i++) {
+            commit(table, GenericRow.of(1, i));
+        }
+        assertRead(table, false, row -> row.getInt(1), List.of(5));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"csv", "json"})
     public void localTimestampInTextKeepsWriterZone(String format) throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT())
                 .column("v", DataTypes.TIMESTAMP_WITH_LOCAL_TIME_ZONE(3)),
@@ -312,24 +322,29 @@ public class PaimonRustReaderCompatibilityTest {
         table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.STRING(), true)));
         FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
         assertRead(evolved, false, row -> row.getString(1).toString(), List.of("{true -> yes}"));
-        DataSplit split = (DataSplit) evolved.newReadBuilder().newScan().plan().splits().get(0);
-        Assertions.assertTrue(new PaimonRustReaderCapabilities(evolved, Set.of(0)).canRead(split));
     }
 
     @ParameterizedTest
-    @CsvSource({"field-delimiter,|", "seq,|", "delimiter,|", "sep,|", "csv.field-delimiter,|", "sep,§"})
-    public void csvEvolutionUsesTheJavaDelimiter(String option, String delimiter) throws Exception {
+    @CsvSource({"csv,sep,|", "csv,field-delimiter,|", "csv,csv.field-delimiter,|", "json,delimiter,§"})
+    public void textEvolutionKeepsJavaParsing(String format, String option, String delimiter) throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("tag", DataTypes.STRING()).column("v", DataTypes.INT()),
-                Map.of("bucket", "-1", "file.format", "csv", "file.compression", "none", option, delimiter));
+                Map.of("bucket", "-1", "file.format", format, "file.compression", "none", option, delimiter));
         commit(table, GenericRow.of(BinaryString.fromString("x"), 7));
         table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.STRING(), true)));
         FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
-        assertRead(evolved, "|".equals(delimiter), row -> row.getString(0) + ":" + row.getString(1), List.of("x:7"));
-        TableSchema scan = JsonSerdeUtil.fromJson(PaimonTableDescriptor.describeForScan(
-                evolved, "db", "t", Map.of()).getSchemaJson(), TableSchema.class);
-        Assertions.assertEquals(delimiter, scan.options().get("csv.field-delimiter"));
-        Assertions.assertEquals("csv.field-delimiter".equals(option),
-                evolved.schema().options().containsKey("csv.field-delimiter"));
+        assertRead(evolved, false, row -> row.getString(0) + ":" + row.getString(1), List.of("x:7"));
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"none", "gzip"})
+    public void csvNarrowingPreservesNonBreakingSpace(String compression) throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("v", DataTypes.VARCHAR(10)),
+                Map.of("bucket", "-1", "file.format", "csv", "file.compression", compression,
+                        "file.suffix.include.compression", "true"));
+        commit(table, GenericRow.of(BinaryString.fromString("\u00a0")));
+        table.schemaManager().commitChanges(List.of(SchemaChange.updateColumnType("v", DataTypes.VARCHAR(3), true)));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        assertRead(evolved, false, row -> row.getString(0).toString(), List.of("\u00a0"));
     }
 
     @Test

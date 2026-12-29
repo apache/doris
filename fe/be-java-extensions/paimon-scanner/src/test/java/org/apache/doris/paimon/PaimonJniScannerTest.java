@@ -22,6 +22,7 @@ import org.apache.doris.jni.spi.vec.ColumnType;
 import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.catalog.Identifier;
+import org.apache.paimon.data.BinaryString;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
 import org.apache.paimon.data.GenericRow;
@@ -145,7 +146,7 @@ public class PaimonJniScannerTest {
                 DataTypes.FIELD(3, "a", DataTypes.INT()), DataTypes.FIELD(4, "b", DataTypes.INT()));
         Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
                 .column("v", DataTypes.ARRAY(DataTypes.MAP(key, value)))
-                .option("fields.v.aggregate-function", "collect");
+                .option("fields.v.aggregate-function", "collect").option("fields.v.distinct", "true");
         GenericMap first = new GenericMap(Collections.singletonMap(GenericRow.of(1), GenericRow.of(2, 3)));
         GenericMap second = new GenericMap(Collections.singletonMap(GenericRow.of(1), GenericRow.of(4, 5)));
         assertProjectedMerge(schema, GenericRow.of(1, new GenericArray(new Object[] {first})),
@@ -159,6 +160,7 @@ public class PaimonJniScannerTest {
     @Test
     public void valueReducersSkipUnrelatedHistoricalCasts() throws Exception {
         checkHistoricalCast("last_value", 8);
+        checkHistoricalCast("primary-key", 8);
         checkHistoricalCast("first_non_null_value", 7);
     }
 
@@ -174,8 +176,113 @@ public class PaimonJniScannerTest {
                 "v", "struct<a:int>", Collections.singletonMap("a", expected));
     }
 
+    @Test
+    public void mixedOldAndNewChildren() throws Exception {
+        checkAddedChild("struct<a:int,c:int>", true);
+        checkAddedChild("struct<c:int>", false);
+    }
+
+    private void checkAddedChild(String projection, boolean readExisting) throws Exception {
+        DataType value = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.BOOLEAN()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", value).option("fields.v.aggregate-function", "first_non_null_value");
+        String[] path = {"v", "b"};
+        Map<String, Object> expected = new HashMap<>();
+        if (readExisting) {
+            expected.put("a", 7);
+        }
+        expected.put("c", null);
+        assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(7, null)),
+                GenericRow.of(1, GenericRow.of(8, null, 99)),
+                Arrays.asList(SchemaChange.updateColumnType(path, DataTypes.STRING(), true),
+                        SchemaChange.updateColumnType(path, DataTypes.DATE(), true),
+                        SchemaChange.addColumn(new String[] {"v", "c"}, DataTypes.INT(), null, null)),
+                "v", projection, expected);
+    }
+
+    @Test
+    public void collectKeepsProjectedElements() throws Exception {
+        DataType value = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.BOOLEAN()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(value)).option("fields.v.aggregate-function", "collect");
+        String[] path = {"v", "element", "b"};
+        assertProjectedMerge(schema, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7, null)})),
+                GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(8, null)})),
+                Arrays.asList(SchemaChange.updateColumnType(path, DataTypes.STRING(), true),
+                        SchemaChange.updateColumnType(path, DataTypes.DATE(), true)),
+                "v", "array<struct<a:int>>",
+                Arrays.asList(Collections.singletonMap("a", 7), Collections.singletonMap("a", 8)));
+    }
+
+    @Test
+    public void projectedArraysDoNotReuseConvertedRows() throws Exception {
+        checkConvertedArray("collect", false);
+        checkConvertedArray("collect", true);
+        checkConvertedArray("nested_update", false);
+    }
+
+    private void checkConvertedArray(String function, boolean distinct) throws Exception {
+        DataType value = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.STRING()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(value)).option("fields.v.aggregate-function", function);
+        if (distinct) {
+            schema.option("fields.v.distinct", "true");
+        }
+        GenericArray old = new GenericArray(new Object[] {GenericRow.of(1, BinaryString.fromString("10")),
+                GenericRow.of(2, BinaryString.fromString("20"))});
+        GenericArray recent = new GenericArray(new Object[] {GenericRow.of(3, 30)});
+        assertProjectedMerge(schema, GenericRow.of(1, old), GenericRow.of(1, recent),
+                Collections.singletonList(SchemaChange.updateColumnType(
+                        new String[] {"v", "element", "b"}, DataTypes.INT(), true)),
+                "v", "array<struct<a:int>>", Arrays.asList(Collections.singletonMap("a", 1),
+                        Collections.singletonMap("a", 2), Collections.singletonMap("a", 3)));
+    }
+
+    @Test
+    public void projectedMapDoesNotReuseConvertedValues() throws Exception {
+        DataType value = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.STRING()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.MAP(DataTypes.INT().notNull(), value))
+                .option("fields.v.aggregate-function", "merge_map");
+        Map<Integer, GenericRow> old = new HashMap<>();
+        old.put(1, GenericRow.of(1, BinaryString.fromString("10")));
+        old.put(2, GenericRow.of(2, BinaryString.fromString("20")));
+        Map<Integer, Object> expected = new HashMap<>();
+        for (int i = 1; i <= 3; i++) {
+            expected.put(i, Collections.singletonMap("a", i));
+        }
+        assertProjectedMerge(schema, GenericRow.of(1, new GenericMap(old)),
+                GenericRow.of(1, new GenericMap(Collections.singletonMap(3, GenericRow.of(3, 30)))),
+                Collections.singletonList(SchemaChange.updateColumnType(
+                        new String[] {"v", "value", "b"}, DataTypes.INT(), true)),
+                "v", "map<int,struct<a:int>>", expected);
+    }
+
+    @Test
+    public void reorderedSequenceWithUnselectedCast() throws Exception {
+        DataType value = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.STRING()));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("seq", value).column("v", DataTypes.INT()).option("sequence.field", "seq")
+                .option("fields.v.aggregate-function", "last_value");
+        assertProjectedMerge(schema, GenericRow.of(1, GenericRow.of(2, BinaryString.fromString("10")), 10),
+                GenericRow.of(1, GenericRow.of(1, BinaryString.fromString("20")), 20), Collections.emptyList(),
+                SchemaChange.updateColumnType(new String[] {"seq", "b"}, DataTypes.INT(), true),
+                "seq,v", "struct<a:int>#int", Collections.singletonMap("a", 2), 10);
+    }
+
     private void assertProjectedMerge(Schema.Builder schema, GenericRow first, GenericRow second,
             List<SchemaChange> changes, String fields, String types, Object... expected) throws Exception {
+        assertProjectedMerge(schema, first, second, changes, (SchemaChange) null, fields, types, expected);
+    }
+
+    private void assertProjectedMerge(Schema.Builder schema, GenericRow first, GenericRow second,
+            List<SchemaChange> changes, SchemaChange afterWrites, String fields, String types, Object... expected)
+            throws Exception {
         org.apache.doris.jni.spi.utils.OffHeap.setTesting();
         try (org.apache.paimon.catalog.Catalog catalog = new org.apache.paimon.catalog.FileSystemCatalog(
                 LocalFileIO.create(), new org.apache.paimon.fs.Path(
@@ -197,6 +304,10 @@ public class PaimonJniScannerTest {
                     write.write(row);
                     commit.commit(write.prepareCommit());
                 }
+            }
+            if (afterWrites != null) {
+                catalog.alterTable(id, Collections.singletonList(afterWrites), false);
+                table = catalog.getTable(id);
             }
             Map<String, String> params = createBaseParams();
             params.put("required_fields", fields);

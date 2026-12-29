@@ -20,9 +20,8 @@ package org.apache.doris.connector.paimon;
 import com.google.common.collect.ImmutableSet;
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.casting.CastExecutors;
-import org.apache.paimon.format.csv.CsvOptions;
 import org.apache.paimon.io.DataFileMeta;
-import org.apache.paimon.options.Options;
+import org.apache.paimon.io.DataFilePathFactory;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.source.DataSplit;
@@ -285,7 +284,14 @@ final class PaimonRustReaderCapabilities {
                     return false;
                 }
             }
-            FileSupport source = fileSupport(file.schemaId(), file.fileFormat());
+            // Rust and Java text parsers disagree on whitespace, delimiter aliases, typed
+            // map keys and local timestamps. Do not expand merges or evolution to these files.
+            String format = DataFilePathFactory.formatIdentifier(file.fileName());
+            if ((merge || file.schemaId() != schema.id()) && ("csv".equalsIgnoreCase(format)
+                    || "json".equalsIgnoreCase(format) || "text".equalsIgnoreCase(format))) {
+                return false;
+            }
+            FileSupport source = fileSupport(file.schemaId(), format);
             // Sparse data-evolution reads can switch to a ROW sidecar after split planning.
             boolean rowSidecar = !file.extraFiles().isEmpty() && table.coreOptions().dataEvolutionEnabled()
                     && file.extraFiles().stream().anyMatch(name -> name.endsWith(".row"));
@@ -326,17 +332,7 @@ final class PaimonRustReaderCapabilities {
         boolean avro = "avro".equalsIgnoreCase(key.format());
         boolean row = "row".equalsIgnoreCase(key.format());
         boolean orc = "orc".equalsIgnoreCase(key.format());
-        boolean json = "json".equalsIgnoreCase(key.format());
-        boolean csv = "csv".equalsIgnoreCase(key.format());
         try {
-            if (csv) {
-                // Java accepts a single character. Rust requires one byte for each parser option.
-                CsvOptions parser = new CsvOptions(new Options(schema.options()));
-                if (parser.fieldDelimiter().charAt(0) > 127 || parser.quoteCharacter().charAt(0) > 127
-                        || parser.escapeCharacter().charAt(0) > 127) {
-                    return FileSupport.INCOMPATIBLE;
-                }
-            }
             TableSchema source = schema;
             if (key.id() != schema.id()) {
                 source = table.schemaManager().schema(key.id());
@@ -349,12 +345,6 @@ final class PaimonRustReaderCapabilities {
             for (DataField field : source.fields()) {
                 // ROW decodes the entire physical record, including dropped and unprojected fields.
                 if (row && (!hasRustCompatibleTimestamps(field.type()) || mayDecodeNullKey(field.type(), false))) {
-                    return FileSupport.INCOMPATIBLE;
-                }
-                // CSV and JSON store local timestamps without an offset. Rust assumes UTC.
-                // JSON object keys are strings, even for typed MAP keys such as BOOLEAN.
-                if ((csv || (json && readInputs.contains(field.id())))
-                        && (PaimonRustReaderSelector.containsTimestampLtz(field.type()) || containsMap(field.type()))) {
                     return FileSupport.INCOMPATIBLE;
                 }
                 // ORC decodes even millisecond timestamps into i64 nanoseconds before casting.
@@ -528,17 +518,12 @@ final class PaimonRustReaderCapabilities {
 
     static TableSchema scanSchema(TableSchema schema) {
         Map<String, String> options = schema.options();
-        // Java accepts delimiter aliases such as sep. Rust otherwise parses the whole line as one field.
-        String delimiter = new Options(options).getOptional(CsvOptions.FIELD_DELIMITER).orElse(null);
-        if (delimiter == null && options.keySet().stream().noneMatch(key -> key.endsWith(".count-limit"))) {
+        if (options.keySet().stream().noneMatch(key -> key.endsWith(".count-limit"))) {
             return schema;
-        }
-        Map<String, String> scan = new HashMap<>(options);
-        if (delimiter != null) {
-            scan.put(CsvOptions.FIELD_DELIMITER.key(), delimiter);
         }
         // Java applies count-limit to nested_update only. Rust also truncates
         // collect, so remove the limit only for that reducer in the scan descriptor.
+        Map<String, String> scan = new HashMap<>(options);
         for (DataField field : schema.fields()) {
             String prefix = "fields." + field.name();
             if ("collect".equals(options.getOrDefault(prefix + ".aggregate-function",
