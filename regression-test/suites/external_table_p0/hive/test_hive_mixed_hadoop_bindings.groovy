@@ -54,6 +54,17 @@ suite("test_hive_mixed_hadoop_bindings", "p0,external") {
         exception "Unsupported Hadoop property: fs.s3a.unknown"
     }
 
+    sql "drop catalog if exists test_hive_azure_hdfs"
+    sql """create catalog test_hive_azure_hdfs properties (
+        "type" = "hms", "hive.metastore.uris" = "thrift://127.0.0.1:9083", "test_connection" = "false",
+        "azure.endpoint" = "https://acct.blob.core.windows.net", "azure.account_name" = "acct",
+        "azure.account_key" = "key", "fs.azure.readaheadqueue.depth" = "8"
+    )"""
+    test {
+        sql """alter catalog test_hive_azure_hdfs set properties ("fs.azure.unlisted" = "unused")"""
+        exception "Unsupported Hadoop property: fs.azure.unlisted"
+    }
+
     sql "drop catalog if exists test_hive_juicefs_gcs"
     sql """create catalog test_hive_juicefs_gcs properties (
         "type" = "hms", "hive.metastore.uris" = "thrift://127.0.0.1:9083", "test_connection" = "false",

@@ -283,8 +283,18 @@ public class ExportJobTest {
                 + "<value>viewfs://warehouse</value></property></configuration>");
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
         try {
-            assertWriterRoot("viewfs:///data/out_", Map.of("hadoop.config.resources", "site.xml"),
-                    "viewfs://warehouse");
+            Map<String, String> xml = Map.of("hadoop.config.resources", "site.xml");
+            assertWriterRoot("viewfs:///data/out_", xml, "viewfs://warehouse");
+            String path = "viewfs:/data/out_";
+            assertWriterRoot(path, xml, "viewfs://warehouse");
+            Files.writeString(dir.resolve("site.xml"), "<configuration><property><name>fs.defaultFS</name>"
+                    + "<value>viewfs:///</value></property></configuration>");
+            BrokerDesc desc = new BrokerDesc("HDFS", StorageType.HDFS, xml, path);
+            String export = desc.getFileLocationForExport(path);
+            Assertions.assertEquals("viewfs:///data/out_", export);
+            Assertions.assertEquals(export, desc.getFileLocationForExport(export));
+            assertWriterRoot(path, xml, "viewfs:///");
+            assertWriterRoot(export, xml, "viewfs:///");
         } finally {
             if (previous == null) {
                 System.clearProperty("doris.hadoop.config.dir");

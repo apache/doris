@@ -520,6 +520,30 @@ suite("test_insert_into_hdfs_tvf", "p0,external") {
                 "order_qt_${tag}"("""SELECT * FROM hdfs(
                     ${hdfsReadProps("viewfs_overwrite/*", "csv")})""")
             }
+
+            // Exercise the unnamed mount even on FEs where EXPORT cannot delete existing files.
+            Files.writeString(resource, """<configuration>
+                <property><name>fs.defaultFS</name><value>viewfs:///</value></property>
+                <property><name>hadoop.username</name><value>${hdfsUserName}</value></property>
+                <property><name>fs.viewfs.mounttable.default.link./warehouse</name>
+                    <value>${defaultFS}${hdfsBasePath}</value></property>
+            </configuration>""")
+            def label = "viewfs_" + UUID.randomUUID().toString().replace("-", "")
+            def overwrite = getFeConfig("enable_delete_existing_files").toBoolean()
+            sql """EXPORT TABLE test_insert_into_hdfs_tvf_src WHERE c_int = 1000
+                TO "viewfs:/warehouse/viewfs_overwrite/export_"
+                PROPERTIES ("label" = "${label}", "columns" = "c_int", "delete_existing_files" = "${overwrite}")
+                WITH HDFS ("hadoop.config.resources" = "${resource.fileName}")"""
+            awaitUntil(60) {
+                def job = sql("SHOW EXPORT WHERE LABEL = '${label}'")[0]
+                if (job[2] == "CANCELLED") {
+                    throw new IllegalStateException("ViewFS export failed: ${job[10]}")
+                }
+                job[2] == "FINISHED"
+            }
+            // Read the whole directory on overwrite to catch any rows left by the preceding TVF write.
+            def files = overwrite ? "viewfs_overwrite/*" : "viewfs_overwrite/export_*"
+            order_qt_viewfs_export """SELECT * FROM hdfs(${hdfsReadProps(files, "csv")})"""
         } finally {
             Files.delete(resource)
         }

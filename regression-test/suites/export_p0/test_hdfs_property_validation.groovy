@@ -116,6 +116,19 @@ suite("test_hdfs_property_validation", "p0") {
             "s3.access_key" = "test-ak", "s3.secret_key" = "test-sk",
             "hadoop.config.resources" = "shared-site.xml", "delete_existing_files" = "true") SELECT 1
     """
+    // WITH S3 binds before table lookup. Stop there so the test needs no object store.
+    test {
+        sql """
+            LOAD LABEL shared_site_load (
+                DATA INFILE("s3://reader-bucket/input/*") INTO TABLE missing_shared_site_table
+            ) WITH S3 (
+                "s3.endpoint" = "http://127.0.0.1:9000", "s3.region" = "us-east-1",
+                "s3.access_key" = "test-ak", "s3.secret_key" = "test-sk",
+                "hadoop.config.resources" = "shared-site.xml")
+        """
+        exception "Unknown table 'missing_shared_site_table'"
+    }
+
     // Ordinary HDFS writers still need the NameNode list when overriding a node address.
     test {
         sql """
@@ -124,6 +137,15 @@ suite("test_hdfs_property_validation", "p0") {
                 "dfs.nameservices" = "cold", "dfs.namenode.rpc-address.cold.nn2" = "nn2:8020") SELECT 1
         """
         exception "Missing property: dfs.ha.namenodes.cold"
+    }
+
+    test {
+        sql """
+            EXPLAIN INSERT INTO hdfs(
+                "file_path" = "hdfs://cold/test/output_", "format" = "csv",
+                "fs.defaultFS" = "hdfs://cold", "dfs.namenode.rpc-address.cold.nn2" = "nn2:8020") SELECT 1
+        """
+        exception "Unsupported Hadoop property: dfs.namenode.rpc-address.cold.nn2"
     }
 
     // The file prefix is not a URI to parse. Only its filesystem root is a routing hint.

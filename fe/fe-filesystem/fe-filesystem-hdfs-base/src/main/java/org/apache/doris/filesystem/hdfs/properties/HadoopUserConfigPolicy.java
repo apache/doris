@@ -31,6 +31,7 @@ import java.net.URI;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -271,6 +272,16 @@ final class HadoopUserConfigPolicy {
         return key.startsWith(NODES) || key.startsWith(ADDRESS) || key.startsWith(FAILOVER);
     }
 
+    // With a BE-only topology, only the resource's logical HDFS authority may own RPC overrides.
+    private static List<String> storagePolicyService(Map<String, String> raw) {
+        String fs = raw.getOrDefault("fs.defaultFS", "").trim();
+        if (!validDefaultFs(fs, Set.of("hdfs"), null)) {
+            return List.of();
+        }
+        String name = URI.create(fs).getRawAuthority();
+        return name == null || name.contains(":") ? List.of() : List.of(name);
+    }
+
     // The client also loads hdfs-site.xml from HADOOP_CONF_DIR. Use its declarations for
     // key ownership, but never expose the rest of the client defaults as statement properties.
     static Set<String> activeHaKeys(Map<String, String> raw, Map<String, String> xml, boolean forStoragePolicy) {
@@ -284,10 +295,14 @@ final class HadoopUserConfigPolicy {
             services = site.get("dfs.nameservices");
         }
         Set<String> keys = new HashSet<>();
-        for (String service : HdfsPropertiesUtils.splitAndTrim(services)) {
-            keys.add(FAILOVER + service);
+        List<String> names = services == null && forStoragePolicy
+                ? storagePolicyService(raw) : HdfsPropertiesUtils.splitAndTrim(services);
+        for (String service : names) {
             String nodesKey = NODES + service;
-            keys.add(nodesKey);
+            if (services != null) {
+                keys.add(FAILOVER + service);
+                keys.add(nodesKey);
+            }
             String nodes = raw.getOrDefault(nodesKey, xml.get(nodesKey));
             if (nodes == null) {
                 if (site == null) {

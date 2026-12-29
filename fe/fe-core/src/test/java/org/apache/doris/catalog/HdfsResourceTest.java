@@ -30,6 +30,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.api.parallel.Resources;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
@@ -112,6 +114,8 @@ public class HdfsResourceTest {
         Map<String, String> partial = new HashMap<>(resource);
         partial.put(rpc, "nn2:8020");
         Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofHdfs(partial));
+        partial.remove("dfs.nameservices");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> StorageAdapter.ofHdfs(partial));
         for (Map<String, String> invalid : List.of(
                 Map.of(rpc, "nn2:8020", "dfs.ha.namenodes.cold", "nn1,nn3"),
                 Map.of(rpc, "nn2:8020", "dfs.ha.namenodes.cold", ""),
@@ -124,12 +128,21 @@ public class HdfsResourceTest {
             snapshot.putAll(invalid);
             Assertions.assertThrows(IllegalArgumentException.class,
                     () -> HdfsResource.storagePolicyParams(snapshot), invalid::toString);
+            snapshot.remove("dfs.nameservices");
+            Assertions.assertThrows(IllegalArgumentException.class,
+                    () -> HdfsResource.storagePolicyParams(snapshot), invalid::toString);
         }
     }
 
-    @Test
+    @ParameterizedTest
+    @CsvSource({
+        "hdfs://ns, ns, dfs.namenode.rpc-address.ns.nn2, nn2:8020",
+        "hdfs://cold, , dfs.namenode.rpc-address.cold.nn2, nn2:8020",
+        "jfs://volume, , juicefs.meta, redis://localhost:6379/0"
+    })
     @ResourceLock(Resources.SYSTEM_PROPERTIES)
-    public void testInvalidLegacyResourceDoesNotBlockPolicyBatch(@TempDir Path dir) throws Exception {
+    public void testInvalidLegacyResourceDoesNotBlockPolicyBatch(String fs, String service, String key, String value,
+            @TempDir Path dir) throws Exception {
         Files.writeString(dir.resolve("site.xml"), "<configuration/>");
         String previous = System.setProperty("doris.hadoop.config.dir", dir.toString());
         try (MockedStatic<Env> mockedEnv = Mockito.mockStatic(Env.class)) {
@@ -139,10 +152,15 @@ public class HdfsResourceTest {
             Mockito.when(env.getResourceMgr()).thenReturn(manager);
             HdfsResource legacy = new HdfsResource("legacy");
             legacy.id = 1L;
-            legacy.setProperties(ImmutableMap.of("fs.defaultFS", "hdfs://ns", "root_path", "/old",
+            Map<String, String> saved = new HashMap<>(Map.of("fs.defaultFS", fs, "root_path", "/old",
                     "hadoop.config.resources", "site.xml", HdfsResource.HADOOP_SHORT_CIRCUIT, "true",
-                    HdfsResource.HADOOP_SOCKET_PATH, "/old/socket", "dfs.nameservices", "ns",
-                    "dfs.namenode.rpc-address.ns.nn2", "nn2:8020"));
+                    HdfsResource.HADOOP_SOCKET_PATH, "/old/socket"));
+            // A cold backend can have both the nameservice and its nodes in its own hdfs-site.xml.
+            if (service != null) {
+                saved.put("dfs.nameservices", service);
+            }
+            saved.put(key, value);
+            legacy.setProperties(ImmutableMap.copyOf(saved));
             manager.replayCreateResource(legacy);
             HdfsResource current = new HdfsResource("current");
             current.id = 2L;
@@ -157,10 +175,12 @@ public class HdfsResourceTest {
             TPushStoragePolicyReq fallback = task.toThrift();
             Assertions.assertEquals(2, fallback.getResourceSize());
             Assertions.assertEquals(2, fallback.getStoragePolicySize());
-            Map<String, String> params = fallback.getResource().get(0).getHdfsStorageParam().getHdfsConf().stream()
+            THdfsParams sent = fallback.getResource().get(0).getHdfsStorageParam();
+            Assertions.assertEquals(fs, sent.getFsName());
+            Map<String, String> params = sent.getHdfsConf().stream()
                     .collect(Collectors.toMap(THdfsConf::getKey, THdfsConf::getValue));
-            // Only the BE's hdfs-site.xml lists the nodes for this resource.
-            Assertions.assertEquals("nn2:8020", params.get("dfs.namenode.rpc-address.ns.nn2"));
+            Assertions.assertEquals(service, params.get("dfs.nameservices"));
+            Assertions.assertEquals(value, params.get(key));
             Assertions.assertFalse(params.containsKey(HdfsResource.HADOOP_SOCKET_PATH));
             Assertions.assertEquals("false", params.get(HdfsResource.HADOOP_SHORT_CIRCUIT));
             Assertions.assertEquals("/old/socket", legacy.getCopiedProperties().get(HdfsResource.HADOOP_SOCKET_PATH));

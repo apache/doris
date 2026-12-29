@@ -91,12 +91,6 @@ public class HdfsProperties extends HdfsCompatibleProperties {
         }
     }
 
-    /** The policy consumer is the BE, whose own hdfs-site.xml can supply the rest of the topology. */
-    public Map<String, String> storagePolicyConfig() {
-        bindDeclaredProperties();
-        return loadHadoopConfig(hadoopConfigResources, null, true);
-    }
-
     @Override
     protected void doInitNormalizeAndCheckProps() {
         Map<String, String> props = loadHadoopConfig(hadoopConfigResources, exportPath);

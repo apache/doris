@@ -20,6 +20,7 @@ package org.apache.doris.fs;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.util.DatasourcePrintableMap;
 import org.apache.doris.datasource.storage.StorageRegistry;
+import org.apache.doris.datasource.storage.StorageTypeId;
 import org.apache.doris.extension.loader.ApiVersionGate;
 import org.apache.doris.extension.loader.ClassLoadingPolicy;
 import org.apache.doris.extension.loader.DirectoryPluginRuntimeManager;
@@ -28,6 +29,7 @@ import org.apache.doris.extension.loader.LoadReport;
 import org.apache.doris.extension.loader.PluginHandle;
 import org.apache.doris.extension.loader.PluginRegistry;
 import org.apache.doris.filesystem.FileSystem;
+import org.apache.doris.filesystem.Location;
 import org.apache.doris.filesystem.properties.FileSystemProperties;
 import org.apache.doris.filesystem.spi.FileSystemProvider;
 import org.apache.doris.foundation.property.StoragePropertiesException;
@@ -243,14 +245,35 @@ public class FileSystemPluginManager {
     }
 
     public FileSystemProperties bindPrimary(Map<String, String> properties, String exportPath) {
+        return bindPrimary(properties, exportPath, false);
+    }
+
+    private static boolean isS3Path(Map<String, String> properties, String exportPath) {
+        String path = exportPath;
+        if (path == null) {
+            // A TVF can rebind from a case-sensitive map. Its read URI takes priority over file_path.
+            for (Map.Entry<String, String> entry : properties.entrySet()) {
+                if ("uri".equalsIgnoreCase(entry.getKey())) {
+                    StorageTypeId type = StorageRegistry.fromScheme(Location.of(entry.getValue()).scheme());
+                    return type == StorageTypeId.S3 || type == StorageTypeId.HTTP;
+                }
+                if ("file_path".equalsIgnoreCase(entry.getKey())) {
+                    path = entry.getValue();
+                }
+            }
+        }
+        // Only reads support s3a:// and s3n:// aliases. Preserve the native writer's schemes.
+        return path != null && (path.regionMatches(true, 0, "s3://", 0, 5)
+                || path.regionMatches(true, 0, "http://", 0, 7)
+                || path.regionMatches(true, 0, "https://", 0, 8));
+    }
+
+    public FileSystemProperties bindPrimary(Map<String, String> properties, String exportPath, boolean declaredS3) {
         boolean useGuess = !hasAnyExplicitFsSupport(properties);
         Map<String, String> probeView = withProbeContext(properties);
-        // S3 TVFs carry their path in the properties, including when BrokerDesc rebinds a read.
-        // Ignore a shared site file only for guessing. Bind the selected provider with the full input.
-        String path = exportPath != null ? exportPath : properties.getOrDefault("uri", properties.get("file_path"));
-        if (path != null && (path.regionMatches(true, 0, "s3://", 0, 5)
-                || path.regionMatches(true, 0, "http://", 0, 7)
-                || path.regionMatches(true, 0, "https://", 0, 8))) {
+        // WITH S3 keeps the path in DATA INFILE. Ignore shared XML only for provider selection.
+        if (properties.containsKey("hadoop.config.resources")
+                && ((declaredS3 && exportPath == null) || isS3Path(properties, exportPath))) {
             probeView = Maps.filterKeys(probeView, key -> !"hadoop.config.resources".equals(key));
         }
         for (StorageRegistry.Provider meta : StorageRegistry.Provider.values()) {
@@ -370,10 +393,13 @@ public class FileSystemPluginManager {
         boolean s3 = matches.contains(StorageRegistry.Provider.S3) || matches.contains(StorageRegistry.Provider.MINIO)
                 || matches.contains(StorageRegistry.Provider.COS) || matches.contains(StorageRegistry.Provider.OBS)
                 || matches.contains(StorageRegistry.Provider.OSS);
-        if (s3 || matches.contains(StorageRegistry.Provider.GCS)) {
+        boolean s3a = s3 || matches.contains(StorageRegistry.Provider.GCS);
+        boolean azure = matches.contains(StorageRegistry.Provider.AZURE);
+        if (s3a || azure) {
             // Keep substitutions visible to the Hadoop policy so it rejects them as usual.
-            inputs.entrySet().removeIf(e -> (S3A_OPTIONS.contains(e.getKey())
-                    || (s3 && S3_CLIENT_OPTIONS.contains(e.getKey()))) && !e.getValue().contains("${"));
+            inputs.entrySet().removeIf(e -> ((s3a && S3A_OPTIONS.contains(e.getKey()))
+                    || (s3 && S3_CLIENT_OPTIONS.contains(e.getKey()))
+                    || (azure && "fs.azure.readaheadqueue.depth".equals(e.getKey()))) && !e.getValue().contains("${"));
         }
         if (matches.contains(StorageRegistry.Provider.OSS_HDFS) && hasHdfsFamily(matches)) {
             // Keep the generic default visible to its owner even when both aliases are present.

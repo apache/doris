@@ -67,7 +67,7 @@ public class StorageDesc extends ResourceDesc {
         }
         Map<String, String> inputs = getProperties();
         if (!inputs.isEmpty()) {
-            this.storageAdapter = StorageAdapter.of(inputs);
+            this.storageAdapter = StorageAdapter.of(inputs, null, storageType == StorageBackend.StorageType.S3);
         }
     }
 

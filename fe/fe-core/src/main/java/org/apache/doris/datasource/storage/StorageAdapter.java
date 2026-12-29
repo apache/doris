@@ -225,6 +225,10 @@ public final class StorageAdapter {
     }
 
     public static StorageAdapter of(Map<String, String> origProps, String exportPath) {
+        return of(origProps, exportPath, false);
+    }
+
+    public static StorageAdapter of(Map<String, String> origProps, String exportPath, boolean declaredS3) {
         // JuiceFS has no explicit support flag. An OUTFILE destination can be its only routing hint.
         if (StringUtils.startsWithIgnoreCase(exportPath, "jfs://")
                 && origProps.entrySet().stream().noneMatch(e -> ("uri".equalsIgnoreCase(e.getKey())
@@ -234,7 +238,7 @@ public final class StorageAdapter {
             inputs.put("uri", HadoopUri.fileSystemRoot(exportPath));
             return new StorageAdapter(manager().bindPrimary(inputs, exportPath), origProps);
         }
-        return new StorageAdapter(manager().bindPrimary(origProps, exportPath), origProps);
+        return new StorageAdapter(manager().bindPrimary(origProps, exportPath, declaredS3), origProps);
     }
 
     /** The hdfs() TVF always selects the HDFS reader/writer, even when a routing flag is present. */
@@ -274,11 +278,6 @@ public final class StorageAdapter {
     /** Qualify the ViewFS prefix and set the literal filesystem root stripped by the writer. */
     public String prepareTvfSinkPath(String path, Map<String, String> writerProperties) {
         if (spi.kind() == StorageKind.HDFS_COMPATIBLE && StringUtils.startsWithIgnoreCase(path, "viewfs:/")) {
-            // Hadoop accepts both viewfs:/dir and viewfs:///dir. The writer strips a literal root.
-            String suffix = path.substring("viewfs:".length());
-            if (!suffix.startsWith("//")) {
-                path = "viewfs://" + suffix;
-            }
             String resolved = resolveHadoopExportPath(path);
             writerProperties.put("fs.defaultFS", HadoopUri.fileSystemRoot(resolved));
             return resolved;
@@ -288,6 +287,10 @@ public final class StorageAdapter {
 
     /** Bind the same filesystem when EXPORT is converted to OUTFILE. */
     public String resolveHadoopExportPath(String path) {
+        // Hadoop accepts viewfs:/dir, but the writer strips the literal viewfs:/// root.
+        if (StringUtils.startsWithIgnoreCase(path, "viewfs:/") && !path.startsWith("//", "viewfs:".length())) {
+            path = "viewfs://" + path.substring("viewfs:".length());
+        }
         String root = HadoopUri.fileSystemRoot(path);
         if (root.endsWith(":///")) {
             // An unnamed URI can refer to the named mount table in the site configuration.
@@ -345,7 +348,9 @@ public final class StorageAdapter {
     }
 
     public static Map<String, String> hdfsStoragePolicyOverrides(Map<String, String> snapshot) {
-        return provider("HDFS").storagePolicyOverrides(snapshot);
+        // HDFS and JuiceFS resources share the HDFS wire type. Bind by the stored filesystem.
+        String fs = StringUtils.trim(snapshot.get("fs.defaultFS"));
+        return provider(StorageUriUtils.isJfsLocation(fs) ? "JFS" : "HDFS").storagePolicyOverrides(snapshot);
     }
 
     /** Preserve the selected plugin and operator XML while validating the OUTFILE SQL inputs again. */

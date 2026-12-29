@@ -426,6 +426,23 @@ public class SpiBindRoutingParityTest {
     }
 
     @Test
+    public void testAzureReadAheadStaysWithAzure() {
+        String key = "fs.azure.readaheadqueue.depth";
+        Map<String, String> props = new HashMap<>(Map.of("azure.endpoint", "https://acct.blob.core.windows.net",
+                "azure.account_name", "acct", "azure.account_key", "key", key, "8"));
+        List<FileSystemProperties> bindings = manager.bindAll(props);
+        Assertions.assertEquals(List.of("HDFS", "AZURE"),
+                bindings.stream().map(FileSystemProperties::providerName).collect(Collectors.toList()));
+        Assertions.assertFalse(bindings.get(0).rawProperties().containsKey(key));
+        Map<String, String> azure = bindings.get(1).toHadoopProperties().orElseThrow().toHadoopConfigurationMap();
+        Assertions.assertEquals("8", azure.get(key));
+        Assertions.assertEquals(8, IcebergCatalogFactory.buildHadoopConfiguration(props, azure).getInt(key, -1));
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(Map.of(key, "8")));
+        props.put(key, "${unresolved}");
+        Assertions.assertThrows(IllegalArgumentException.class, () -> manager.bindAll(props));
+    }
+
+    @Test
     public void testAzureGovCloudDfsEndpointBindsAzureNotMinio() {
         // The Azure claim is host-suffix based over the LIVE Config.azure_blob_host_suffixes
         // list (injected into the guess probe view); MinIO — the "any other S3-compatible"

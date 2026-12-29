@@ -47,6 +47,8 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
@@ -85,14 +87,27 @@ public class S3TableValuedFunctionTest {
         }
     }
 
-    @Test
-    public void testNativeS3WithSharedHadoopConfig() throws Exception {
+    @ParameterizedTest
+    @CsvSource({"uri,s3", "uri,s3a", "uri,s3n", "URI,s3"})
+    public void testNativeS3WithSharedHadoopConfig(String key, String scheme) throws Exception {
         Map<String, String> props = new HashMap<>(PROPERTIES);
+        props.remove("uri");
+        props.put(key, scheme + "://bucket/logs/*");
         props.put("hadoop.config.resources", "site.xml");
         S3TableValuedFunction tvf = new S3TableValuedFunction(props);
         Assertions.assertEquals(PROPERTIES.get("uri"), tvf.getFilePath());
         Assertions.assertEquals("S3", tvf.getBrokerDesc().getStorageAdapter().getSpiProperties().providerName());
         Assertions.assertEquals("us-west-2", tvf.getBackendConnectProperties().get("AWS_REGION"));
+    }
+
+    @Test
+    public void testReadUriTakesPriorityOverFilePath() throws Exception {
+        Map<String, String> props = new HashMap<>(PROPERTIES);
+        props.put("file_path", "unused");
+        props.put("hadoop.config.resources", "site.xml");
+        S3TableValuedFunction tvf = new S3TableValuedFunction(props);
+        Assertions.assertEquals(PROPERTIES.get("uri"), tvf.getFilePath());
+        Assertions.assertEquals("S3", tvf.getBrokerDesc().getStorageAdapter().getSpiProperties().providerName());
     }
 
     @Test

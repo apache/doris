@@ -33,6 +33,7 @@ import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLikeLiteral;
 import org.apache.doris.nereids.trees.plans.commands.info.LabelNameInfo;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
+import org.apache.doris.persist.gson.GsonUtils;
 import org.apache.doris.thrift.TFileFormatType;
 import org.apache.doris.thrift.TFileType;
 import org.apache.doris.utframe.TestWithFeService;
@@ -82,6 +83,20 @@ public class LoadCommandTest extends TestWithFeService {
                 + "        DISTRIBUTED BY HASH(`dt_h`) BUCKETS 4\n"
                 + "        PROPERTIES (\"replication_num\" = \"1\");";
         createTable(createTableBitmapSql);
+    }
+
+    @Test
+    public void testS3LoadWithSharedSiteFile() throws Exception {
+        String path = "s3://load-bucket/customer";
+        String sql = "LOAD LABEL shared_site_load(DATA INFILE('" + path + "') INTO TABLE customer) WITH S3("
+                + "'s3.endpoint'='s3.us-east-1.amazonaws.com', 's3.region'='us-east-1', "
+                + "'s3.access_key'='ak', 's3.secret_key'='sk', 'hadoop.config.resources'='site.xml')";
+        BrokerDesc desc = ((LoadCommand) new NereidsParser().parseSingle(sql)).getBrokerDesc();
+        Assertions.assertEquals("S3", desc.getStorageAdapter().getSpiProperties().providerName());
+        Assertions.assertEquals(path, desc.getFileLocation(path));
+        BrokerDesc replay = GsonUtils.GSON.fromJson(GsonUtils.GSON.toJson(desc), BrokerDesc.class);
+        Assertions.assertEquals("S3", replay.getStorageAdapter().getSpiProperties().providerName());
+        Assertions.assertEquals(path, replay.getFileLocation(path));
     }
 
     @Test

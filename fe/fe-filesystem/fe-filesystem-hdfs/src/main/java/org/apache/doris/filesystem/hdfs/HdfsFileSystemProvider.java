@@ -20,11 +20,8 @@ package org.apache.doris.filesystem.hdfs;
 import org.apache.doris.filesystem.FileSystem;
 import org.apache.doris.filesystem.hdfs.properties.HdfsProperties;
 
-import org.apache.hadoop.conf.Configuration;
-
 import java.io.IOException;
 import java.net.URI;
-import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -71,29 +68,6 @@ public class HdfsFileSystemProvider implements HdfsCompatibleProvider<HdfsProper
         }
         return properties.containsKey("dfs.nameservices")
                 || properties.containsKey("hadoop.kerberos.principal");
-    }
-
-    @Override
-    public Map<String, String> storagePolicyOverrides(Map<String, String> resource) {
-        Map<String, String> clientProperties = new HdfsProperties(resource).storagePolicyConfig();
-        // The task does not send the XML variables referenced by these flags. Resolve booleans
-        // with Hadoop, but leave socket path variables for the process that opens the socket.
-        Configuration config = HdfsConfigBuilder.build(clientProperties);
-        String enabled = "dfs.client.read.shortcircuit";
-        if (!config.getBoolean(enabled, false)) {
-            return Map.of();
-        }
-        Map<String, String> overrides = new HashMap<>();
-        overrides.put(enabled, "true");
-        String socket = clientProperties.get("dfs.domain.socket.path");
-        if (socket != null && !socket.isBlank()) {
-            overrides.put("dfs.domain.socket.path", socket);
-        }
-        String legacy = "dfs.client.use.legacy.blockreader.local";
-        if (config.getBoolean(legacy, false)) {
-            overrides.put(legacy, "true");
-        }
-        return overrides;
     }
 
     @Override

@@ -371,7 +371,13 @@ public abstract class HdfsCompatibleProperties
         return loadHadoopConfig(resourceConfig, exportPath, false);
     }
 
-    protected Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath, boolean forStoragePolicy) {
+    /** HDFS and JuiceFS resources share the site XML option. The receiving BE supplies its own topology. */
+    public Map<String, String> storagePolicyConfig() {
+        bindDeclaredProperties();
+        return loadHadoopConfig(matchedProperties.get("hadoop.config.resources"), null, true);
+    }
+
+    private Map<String, String> loadHadoopConfig(String resourceConfig, String exportPath, boolean forStoragePolicy) {
         if (siteConfig == null) {
             siteConfig = Collections.unmodifiableMap(HdfsConfigFileLoader.load(resourceConfig));
         }
