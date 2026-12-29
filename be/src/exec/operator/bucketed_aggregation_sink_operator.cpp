@@ -655,6 +655,34 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                                                          const uint32_t* starts) {
     auto& p = Base::_parent->template cast<BucketedAggSinkOperatorX>();
 
+    const bool use_simple_count = Base::_shared_state->use_simple_count;
+    auto create_mapped = [&]() -> AggregateDataPtr {
+        if (use_simple_count) {
+            return nullptr;
+        }
+        auto* mapped =
+                _arena->aligned_alloc(p._total_size_of_aggregate_states, p._align_aggregate_states);
+        auto st = _create_agg_status(mapped);
+        if (!st) {
+            throw Exception(st.code(), st.to_string());
+        }
+        return mapped;
+    };
+    auto creator_for_null_key = [&](auto& mapped) { mapped = create_mapped(); };
+
+    // Each emplace calls on_mapped for the same row before the next lookup. A new
+    // string key can account for its first row in the insert itself.
+    bool counted_on_insert = false;
+    auto on_mapped = [&](uint32_t row, auto& mapped) {
+        if (!use_simple_count) {
+            places[row] = mapped;
+        } else if (counted_on_insert) {
+            counted_on_insert = false;
+        } else {
+            reinterpret_cast<UInt64&>(mapped) += starts ? starts[row + 1] - starts[row] : 1;
+        }
+    };
+
     // Use bucket 0's method to compute keys and hash values for all rows.
     // All buckets use the same hash key type, so the hash function is identical.
     std::visit(
@@ -671,50 +699,22 @@ void BucketedAggSinkLocalState::_emplace_into_hash_table(AggregateDataPtr* place
                               agg_method.init_serialized_keys(key_columns, num_rows);
                           }
 
-                          const bool use_simple_count = Base::_shared_state->use_simple_count;
-
-                          auto creator = [this, &p, use_simple_count](const auto& ctor, auto& key,
-                                                                      auto& origin) {
+                          // Weighted runs and frozen buckets account for rows in their own paths.
+                          const bool count_on_insert =
+                                  std::is_same_v<typename HashMethodType::Key, BucketedStringKey> &&
+                                  use_simple_count && starts == nullptr && _freeze.empty();
+                          auto creator = [&](const auto& ctor, auto& key, auto& origin) {
                               HashMethodType::try_presis_key_and_origin(key, origin, *_arena);
-                              if (use_simple_count) {
-                                  AggregateDataPtr mapped = nullptr;
-                                  ctor(key, mapped);
+                              if (count_on_insert) {
+                                  ctor(key, reinterpret_cast<AggregateDataPtr>(UInt64 {1}));
+                                  counted_on_insert = true;
                               } else {
-                                  auto mapped =
-                                          _arena->aligned_alloc(p._total_size_of_aggregate_states,
-                                                                p._align_aggregate_states);
-                                  auto st = _create_agg_status(mapped);
-                                  if (!st) {
-                                      throw Exception(st.code(), st.to_string());
-                                  }
-                                  ctor(key, mapped);
-                              }
-                          };
-
-                          auto creator_for_null_key = [this, &p, use_simple_count](auto& mapped) {
-                              if (use_simple_count) {
-                                  mapped = nullptr;
-                              } else {
-                                  mapped = _arena->aligned_alloc(p._total_size_of_aggregate_states,
-                                                                 p._align_aggregate_states);
-                                  auto st = _create_agg_status(mapped);
-                                  if (!st) {
-                                      throw Exception(st.code(), st.to_string());
-                                  }
+                                  ctor(key, create_mapped());
                               }
                           };
 
                           {
                               SCOPED_TIMER(_hash_table_emplace_timer);
-
-                              auto on_mapped = [&](uint32_t row, auto& mapped) {
-                                  if (use_simple_count) {
-                                      reinterpret_cast<UInt64&>(mapped) +=
-                                              starts ? starts[row + 1] - starts[row] : 1;
-                                  } else {
-                                      places[row] = mapped;
-                                  }
-                              };
 
                               // A single bucket can consume the whole batch without scattering.
                               if (_num_buckets == 1) {
