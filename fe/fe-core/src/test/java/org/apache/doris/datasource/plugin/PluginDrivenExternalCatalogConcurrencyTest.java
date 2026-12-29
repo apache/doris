@@ -523,6 +523,10 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
             PluginDrivenQueryTableValueFunction bound = new PluginDrivenQueryTableValueFunction(params);
             Assertions.assertThrows(IllegalStateException.class, bound::getTableColumns);
             Assertions.assertNull(catalog.getConnectorDirect(), "binding must not initialize the new connector");
+            Mockito.when(session.getCatalogName()).thenReturn("renamed");
+            Assertions.assertThrows(IllegalStateException.class, bound::getTableColumns);
+            Assertions.assertNull(catalog.getConnectorDirect(), "rename must not initialize a different connector");
+            Mockito.when(session.getCatalogName()).thenReturn("remote");
             catalog.makeSureInitialized();
             Assertions.assertSame(replacement, catalog.getConnectorDirect());
             Assertions.assertThrows(IllegalStateException.class, bound::getTableColumns);

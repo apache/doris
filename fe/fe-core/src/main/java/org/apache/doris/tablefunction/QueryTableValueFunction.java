@@ -46,10 +46,11 @@ public abstract class QueryTableValueFunction extends TableValuedFunctionIf {
     private static final String CATALOG = "catalog";
     private static final String QUERY = "query";
     protected CatalogIf catalogIf;
+    protected final String catalogName;
     protected final String query;
 
     public QueryTableValueFunction(Map<String, String> params) throws AnalysisException {
-        String catalogName = params.get(CATALOG);
+        this.catalogName = params.get(CATALOG);
         this.query = params.get(QUERY);
         this.catalogIf = Env.getCurrentEnv().getCatalogMgr().getCatalog(catalogName);
     }
@@ -82,7 +83,7 @@ public abstract class QueryTableValueFunction extends TableValuedFunctionIf {
             PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalogIf;
             ConnectorSession session = pluginCatalog.buildConnectorSession();
             ConnectorMetadata metadata = PluginDrivenMetadata.get(
-                    session, pluginCatalog.getQueryConnector(session));
+                    session, pluginCatalog.getQueryConnector(session, catalogName));
             if (metadata instanceof ConnectorPassthroughSqlOps) {
                 return new PluginDrivenQueryTableValueFunction(params);
             }

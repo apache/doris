@@ -62,7 +62,7 @@ public class PluginDrivenQueryTableValueFunction extends QueryTableValueFunction
         PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalogIf;
         ConnectorSession session = pluginCatalog.buildConnectorSession();
         ConnectorMetadata metadata = PluginDrivenMetadata.get(
-                session, pluginCatalog.getQueryConnector(session));
+                session, pluginCatalog.getQueryConnector(session, catalogName));
         // The factory already refused a catalog whose metadata does not implement this.
         ConnectorTableSchema schema =
                 ((ConnectorPassthroughSqlOps) metadata).getColumnsFromQuery(session, query);
@@ -78,6 +78,6 @@ public class PluginDrivenQueryTableValueFunction extends QueryTableValueFunction
                 ScanContext.builder().clusterName(sv.resolveCloudClusterName())
                         .beExecVersion(ConnectContext.get().getStatementContext().getBeExecVersion())
                         .build(),
-                pluginCatalog.getQueryConnector(session), session, queryHandle);
+                pluginCatalog.getQueryConnector(session, catalogName), session, queryHandle);
     }
 }

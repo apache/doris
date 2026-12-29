@@ -672,8 +672,13 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
     }
 
     /** Resolve query() against the same connector from schema preload through scan construction. */
-    public Connector getQueryConnector(ConnectorSession session) {
-        String key = "query-connector:" + session.getCatalogName();
+    public Connector getQueryConnector(ConnectorSession session, String queryCatalogName) {
+        // RENAME reuses this catalog object but detaches its connector. Looking up the new
+        // name would miss the statement binding and initialize a connector under planner locks.
+        if (!queryCatalogName.equals(session.getCatalogName())) {
+            throw new IllegalStateException("Query catalog changed during planning, please retry");
+        }
+        String key = "query-connector:" + queryCatalogName;
         QueryBinding binding = session.getStatementScope().getIfPresent(key);
         if (binding == null) {
             Connector current = getConnector();
