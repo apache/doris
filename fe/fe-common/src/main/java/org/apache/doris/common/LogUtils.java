@@ -93,7 +93,7 @@ public class LogUtils {
                     sb.append(text, copied, valueQuoteStart + 1).append(CLOUD_UNIQUE_ID_MASK);
                     copied = endQuote;
                 }
-                pos = findNextCloudUniqueIdKey(text, endQuote >= 0 ? endQuote + 1 : len);
+                pos = findNextCloudUniqueIdKey(text, endQuote >= 0 ? endQuote + 1 : valueQuoteStart + 1);
             } else {
                 pos = findNextCloudUniqueIdKey(text, keyEnd);
             }
@@ -131,6 +131,9 @@ public class LogUtils {
                 i++;
             } else if (c == '"') {
                 return i;
+            } else if (c == '\n' || c == '\r') {
+                // Protobuf escapes newlines in string values. Never pair quotes across fields.
+                return -1;
             }
         }
         return -1;

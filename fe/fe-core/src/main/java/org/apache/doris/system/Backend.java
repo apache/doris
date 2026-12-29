@@ -913,11 +913,12 @@ public class Backend implements Writable {
     }
 
     private Map<String, String> getTagMapForLog() {
-        String cloudUniqueId = tagMap.get(Tag.CLOUD_UNIQUE_ID);
+        Map<String, String> tags = tagMap;
+        String cloudUniqueId = tags.get(Tag.CLOUD_UNIQUE_ID);
         if (cloudUniqueId == null || cloudUniqueId.isEmpty()) {
-            return tagMap;
+            return tags;
         }
-        Map<String, String> masked = Maps.newHashMap(tagMap);
+        Map<String, String> masked = Maps.newHashMap(tags);
         masked.put(Tag.CLOUD_UNIQUE_ID, LogUtils.CLOUD_UNIQUE_ID_MASK);
         return masked;
     }

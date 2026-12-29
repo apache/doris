@@ -103,8 +103,10 @@ public class LogUtilsCloudUniqueIdMaskTest {
         Assertions.assertEquals("cloud_unique_id: \"******\" ip: \"1.2.3.4\"",
                 LogUtils.maskCloudUniqueIdInLog(escaped));
 
-        Cloud.ClusterPB cluster = buildCluster();
+        // A field label at the end of the description must not hide the next node's ID from the scanner.
+        Cloud.ClusterPB cluster = buildCluster().toBuilder().setDesc("Node attribute: cloud_unique_id:").build();
         String maskedCluster = LogUtils.maskCloudUniqueIdInLog(cluster);
+        Assertions.assertTrue(maskedCluster.contains(cluster.getDesc()));
         Assertions.assertFalse(maskedCluster.contains(SECRET_UID));
         Assertions.assertFalse(maskedCluster.contains(PREV_SECRET_UID));
         Assertions.assertTrue(maskedCluster.contains("keep_val"));
