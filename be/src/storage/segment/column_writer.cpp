@@ -35,6 +35,7 @@
 #include "core/data_type/data_type_agg_state.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/types.h"
+#include "exec/common/variant_util.h"
 #include "io/fs/file_writer.h"
 #include "storage/index/bloom_filter/bloom_filter_index_writer.h"
 #include "storage/index/inverted/clucene/inverted_index_writer.h"
@@ -342,7 +343,9 @@ Status ColumnWriter::create_variant_writer(const ColumnWriterOptions& opts,
     // - Regular extracted subcolumns: use `VariantSubcolumnWriter`.
     // The root VARIANT column itself uses `VariantColumnWriter`.
     if (column->is_extracted_column()) {
-        if (column->name().find(DOC_VALUE_COLUMN_PATH) != std::string::npos) {
+        if (column->variant_enable_doc_mode() &&
+            variant_util::parse_binary_bucket(column->path_info_ptr()->copy_pop_front().get_path(),
+                                              DOC_VALUE_COLUMN_PATH)) {
             *writer = std::make_unique<VariantDocCompactWriter>(
                     opts, std::make_shared<TabletColumn>(*column));
             return Status::OK();

@@ -237,6 +237,7 @@ private:
 
     ordinal_t _next_rowid = 0;
     VariantWriterInputFormat _input_format = VariantWriterInputFormat::UNSET;
+    int _bucket_value = -1;
     std::unique_ptr<VariantShredder> _v2_shredder;
     size_t _num_rows = 0;
     ColumnWriterOptions _opts;

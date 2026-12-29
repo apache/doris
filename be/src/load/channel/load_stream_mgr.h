@@ -53,13 +53,10 @@ public:
         return result;
     }
 
-    // only used by ut. Under the lock, because clear_load() destroys the LoadStream inside
-    // erase(), and the size drops before the destruction is over: a test that waits for 0 and then
-    // destroys the storage engine would otherwise destroy it while a rowset builder of the stream
-    // still holds a token of the engine's calc delete bitmap thread pool.
+    // Tests must not tear down the engine while a detached stream still owns a bitmap token.
     size_t get_load_stream_num() {
         std::lock_guard<std::mutex> lock(_lock);
-        return _load_streams_map.size();
+        return _load_streams_map.size() + _closing_streams;
     }
 
     FifoThreadPool* heavy_work_pool() { return _heavy_work_pool; }
@@ -68,6 +65,7 @@ public:
 
 private:
     std::mutex _lock;
+    size_t _closing_streams = 0;
     std::unordered_map<UniqueId, LoadStreamPtr> _load_streams_map;
     std::unique_ptr<ThreadPool> _file_writer_thread_pool;
 

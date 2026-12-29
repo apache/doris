@@ -372,6 +372,7 @@ Status IndexFileWriter::add_snii_index(const TabletIndex* index_meta, uint32_t d
     input.mem_reporter = mem_reporter;
     snii_resolve_index_write_params(options.is_direct_load, !input.encoded_norms.empty(), &input);
     RETURN_IF_ERROR(_snii_compound_writer->add_logical_index(input, std::move(null_docids)));
+    _index_ids.emplace_back(index_meta->index_id(), index_meta->get_index_suffix());
     ++_snii_index_count;
     return Status::OK();
 }
@@ -394,6 +395,7 @@ Status IndexFileWriter::add_snii_blob_index(
     RETURN_IF_ERROR(_snii_compound_writer->add_blob_index(
             cast_set<uint64_t>(index_meta->index_id()), index_meta->get_index_suffix(), kind,
             std::move(cold_files), std::move(hot_files)));
+    _index_ids.emplace_back(index_meta->index_id(), index_meta->get_index_suffix());
     ++_snii_index_count;
     return Status::OK();
 }
@@ -457,6 +459,7 @@ Status IndexFileWriter::add_snii_index_streamed(
     if (mem_reporter != nullptr) {
         _snii_memory_reporters.push_back(std::move(mem_reporter));
     }
+    _index_ids.emplace_back(index_meta->index_id(), index_meta->get_index_suffix());
     ++_snii_index_count;
     return Status::OK();
 }
@@ -575,8 +578,31 @@ Result<std::unique_ptr<IndexSearcherBuilder>> IndexFileWriter::_construct_index_
     return IndexSearcherBuilder::create_index_searcher_builder(reader_type);
 }
 
+static void delete_staging_directory(lucene::store::Directory* dir) {
+    if (std::strcmp(dir->getObjectName(), "DorisFSDirectory") == 0) {
+        static_cast<DorisFSDirectory*>(dir)->deleteDirectory();
+    }
+}
+
+void IndexFileWriter::discard_staging() {
+    abandon_snii_staging();
+    for (const auto& [key, dir] : _indices_dirs) {
+        try {
+            delete_staging_directory(dir.get());
+        } catch (CLuceneError& err) {
+            // Try the remaining directories even when one index cannot be removed.
+            LOG(WARNING) << "Failed to discard staging for index " << key.first << ": "
+                         << err.what();
+        }
+    }
+}
+
 Status IndexFileWriter::begin_close() {
     DCHECK(!_closed) << debug_string();
+    _index_ids.reserve(_index_ids.size() + _indices_dirs.size());
+    for (const auto& [id, directory] : _indices_dirs) {
+        _index_ids.push_back(id);
+    }
     _closed = true;
     if (_storage_format == InvertedIndexStorageFormatPB::SNII) {
         if (_snii_compound_writer == nullptr) {
@@ -624,12 +650,7 @@ Status IndexFileWriter::begin_close() {
     try {
         RETURN_IF_ERROR(_index_storage_format->write());
         for (const auto& entry : _indices_dirs) {
-            const auto& dir = entry.second;
-            // delete index path, which contains separated inverted index files
-            if (std::strcmp(dir->getObjectName(), "DorisFSDirectory") == 0) {
-                auto* compound_dir = static_cast<DorisFSDirectory*>(dir.get());
-                compound_dir->deleteDirectory();
-            }
+            delete_staging_directory(entry.second.get());
         }
     } catch (CLuceneError& err) {
         if (_storage_format == InvertedIndexStorageFormatPB::V1) {

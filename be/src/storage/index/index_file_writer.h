@@ -100,6 +100,8 @@ public:
     // serialization fails, while this one covers a segment that failed AFTER its
     // indexes staged successfully, when nothing else will ever seal them.
     void abandon_snii_staging();
+    // Discard temporary index files when a segment is abandoned before begin_close().
+    void discard_staging();
     // Write-path facts for one SNII index flush.
     struct SniiAddIndexOptions {
         // This flush serves a stream/broker load (DataWriteType::TYPE_DIRECT):
@@ -186,6 +188,13 @@ public:
     InvertedIndexStorageFormatPB get_storage_format() const { return _storage_format; }
     void set_file_writer_opts(const io::FileWriterOptions& opts) { _opts = opts; }
     std::vector<std::string> get_index_file_names() const;
+    // Physical VARIANT indexes include paths absent from the tablet schema. This snapshot
+    // survives finish_close() releasing their directories, for segment rename/cache eviction.
+    // Read it after begin_close(), which seals the set of materialized indexes.
+    const std::vector<std::pair<int64_t, std::string>>& get_index_ids() const {
+        DCHECK(_closed);
+        return _index_ids;
+    }
     std::string debug_string() const;
 
     // Get internal file writer (for merge file index collection)
@@ -221,6 +230,7 @@ private:
     // Member variables...
     // The CLucene directories of V1 and V2, one per index. SNII opens none.
     InvertedIndexDirectoryMap _indices_dirs;
+    std::vector<std::pair<int64_t, std::string>> _index_ids;
     // SNII only: the staging of each ANN index open_ann_sink() opened, under the
     // same key as _indices_dirs. Empty under V1 and V2.
     std::map<std::pair<int64_t, std::string>, SniiAnnStagingEntry> _snii_ann_staging;

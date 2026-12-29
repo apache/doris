@@ -64,9 +64,14 @@ Status VariantStatsCaculator::calculate_variant_stats(const Block* block, size_t
             // Get the column from the block
             const auto& column = block->get_by_position(i).column;
 
-            // Check if this is a sparse column or sub column
-            // Treat both single sparse column and bucketized sparse columns (.b{i}) as sparse
-            if (column_path.find("__DORIS_VARIANT_SPARSE__") != std::string::npos) {
+            // A logical leaf like metric__DORIS_VARIANT_SPARSE__backup is not a map.
+            const bool is_sparse = tablet_column.type() == FieldType::OLAP_FIELD_TYPE_MAP && [&] {
+                const auto relative = tablet_column.path_info_ptr()->copy_pop_front();
+                return relative.get_path() == SPARSE_COLUMN_PATH ||
+                       variant_util::parse_binary_bucket(relative.get_path(), SPARSE_COLUMN_PATH)
+                               .has_value();
+            }();
+            if (is_sparse) {
                 // This is a sparse column from variant column
                 // get variant_max_sparse_column_statistics_size from tablet_schema
                 size_t variant_max_sparse_column_statistics_size =
