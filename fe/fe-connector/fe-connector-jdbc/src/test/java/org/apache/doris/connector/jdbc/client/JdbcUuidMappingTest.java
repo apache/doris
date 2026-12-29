@@ -45,6 +45,19 @@ class JdbcUuidMappingTest {
     }
 
     @Test
+    void postgresArrayWithoutDeclaredDimensionsKeepsItsArrayType() {
+        JdbcConnectorClient postgres = new JdbcPostgreSQLConnectorClient("test", JdbcDbType.POSTGRESQL,
+                "jdbc:postgresql://localhost/test", false, Collections.emptyMap(), Collections.emptyMap(), false, false);
+        ConnectorType array = ConnectorType.arrayOf(ConnectorType.of("UUID"));
+        for (int dimensions : new int[] {0, 1, 2}) {
+            JdbcFieldInfo field = new JdbcFieldInfo("items", Optional.of("_uuid"), Types.ARRAY,
+                    Optional.of(0), Optional.of(0), Optional.of(dimensions));
+            Assertions.assertEquals(dimensions == 2 ? ConnectorType.arrayOf(array) : array,
+                    postgres.jdbcTypeToConnectorType(field));
+        }
+    }
+
+    @Test
     void nativeUuidNamesRetainTheirLogicalType() {
         JdbcConnectorClient[] clients = {
                 new JdbcPostgreSQLConnectorClient("test", JdbcDbType.POSTGRESQL, "jdbc:postgresql://localhost/test",
