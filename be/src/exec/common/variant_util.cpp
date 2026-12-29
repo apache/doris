@@ -254,14 +254,20 @@ DataTypePtr get_base_type_of_array(const DataTypePtr& type) {
 }
 
 Status cast_column(const ColumnWithTypeAndName& arg, const DataTypePtr& type, ColumnPtr* result) {
-    // A materialized STRING can be projected as bytes. Hashing and encoding still
-    // validate UTF-8. Keep the inner mask for other casts and a separate SQL mask for IF.
+    // Keep the materialized scalar and its inner nulls. The SQL mask can change independently.
+    const auto primitive = arg.type->get_primitive_type();
     if (type->get_primitive_type() == TYPE_VARIANT && type->is_nullable() &&
-        arg.type->get_primitive_type() == TYPE_STRING && is_column_nullable(*arg.column)) {
+        is_supported_variant_typed_identity(primitive) && is_column_nullable(*arg.column)) {
         const auto& leaf = assert_cast<const ColumnNullable&>(*arg.column);
-        auto typed = ColumnVariantV2::create_typed(arg.column, remove_nullable(arg.type));
-        *result = ColumnNullable::create(std::move(typed),
-                                         leaf.get_null_map_column().clone_resized(leaf.size()));
+        RETURN_IF_CATCH_EXCEPTION({
+            auto typed = ColumnVariantV2::create_typed(arg.column, remove_nullable(arg.type));
+            // STRING projections preserve raw bytes. Hashing and encoding validate UTF-8.
+            if (primitive != TYPE_STRING) {
+                typed->validate_typed_rows();
+            }
+            *result = ColumnNullable::create(std::move(typed),
+                                             leaf.get_null_map_column().clone_resized(leaf.size()));
+        });
         return Status::OK();
     }
 
