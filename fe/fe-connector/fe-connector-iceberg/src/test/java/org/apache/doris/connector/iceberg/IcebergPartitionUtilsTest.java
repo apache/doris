@@ -30,6 +30,7 @@ import org.apache.iceberg.PartitionData;
 import org.apache.iceberg.PartitionSpec;
 import org.apache.iceberg.Schema;
 import org.apache.iceberg.Table;
+import org.apache.iceberg.TableProperties;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
 import org.apache.iceberg.expressions.Expressions;
@@ -197,6 +198,27 @@ public class IcebergPartitionUtilsTest {
         Assertions.assertEquals(1, merged.size());
         Assertions.assertEquals(2, merged.get(0).existingFilesCount());
         assertSingleRangeRowCount(table, ConnectorPartitionInfo.UNKNOWN);
+    }
+
+    @Test
+    public void oneAddedAndOneExistingFileInTheSameManifestRequireARepresentableSum() {
+        assertMergedManifestBound(100, 10, 110);
+        assertMergedManifestBound(Long.MAX_VALUE, 1, ConnectorPartitionInfo.UNKNOWN);
+    }
+
+    private static void assertMergedManifestBound(long existingRows, long addedRows, long expected) {
+        PartitionSpec spec = PartitionSpec.builderFor(RELATED_SCHEMA).day("ts").build();
+        Table table = tableWith(RELATED_SCHEMA, spec);
+        String day = "ts_day=2024-01-02";
+        appendRangeFile(table, spec, day, existingRows);
+        table.updateProperties().set(TableProperties.MANIFEST_MIN_MERGE_COUNT, "2").commit();
+        table.newAppend().appendFile(rangeFile(spec, day, addedRows)).commit();
+
+        var manifests = table.currentSnapshot().dataManifests(table.io());
+        Assertions.assertEquals(1, manifests.size());
+        Assertions.assertEquals(1, manifests.get(0).addedFilesCount());
+        Assertions.assertEquals(1, manifests.get(0).existingFilesCount());
+        assertSingleRangeRowCount(table, expected);
     }
 
     @Test

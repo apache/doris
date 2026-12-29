@@ -969,14 +969,17 @@ final class IcebergPartitionUtils {
                 // Leave pruning to Iceberg instead of building invalid Doris RANGE boundaries.
                 return false;
             }
-            String transformName = partitionField.transform().toString();
-            if (!YEAR.equals(transformName) && !MONTH.equals(transformName)
-                    && !DAY.equals(transformName) && !HOUR.equals(transformName)) {
+            if (!isTimePartitionTransform(partitionField)) {
                 return false;
             }
             allFields.add(table.schema().findColumnName(partitionField.sourceId()));
         }
         return allFields.size() == 1;
+    }
+
+    private static boolean isTimePartitionTransform(PartitionField field) {
+        String transform = field.transform().toString();
+        return YEAR.equals(transform) || MONTH.equals(transform) || DAY.equals(transform) || HOUR.equals(transform);
     }
 
     /**
@@ -1015,8 +1018,10 @@ final class IcebergPartitionUtils {
         Snapshot scanSnapshot = scan.snapshot();
         List<IcebergRawPartition> partitions = new ArrayList<>();
         try (CloseableIterable<FileScanTask> scanTasks = scan.planFiles()) {
-            // Keep the proof with the shared raw data so LIST, SHOW and RANGE need only one PARTITIONS scan.
-            long rowCountUpperBound = supportsRangeRowCount(table) && isValidRelatedTable(table)
+            // This cache key includes the current spec, not retained specs or the table format. Derive the
+            // candidate from the pinned manifest list. The RANGE view checks its own frozen format on publication.
+            List<PartitionField> fields = table.spec().fields();
+            long rowCountUpperBound = fields.size() == 1 && isTimePartitionTransform(fields.get(0))
                     && scanSnapshot.manifestListLocation() != null
                     ? specZeroSnapshotRowCountUpperBound(scanSnapshot.allManifests(partitionsTable.io()))
                     : ConnectorPartitionInfo.UNKNOWN;
