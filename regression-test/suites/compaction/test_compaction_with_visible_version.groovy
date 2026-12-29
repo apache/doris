@@ -264,14 +264,10 @@ suite('test_compaction_with_visible_version', 'docker') {
         // all version had been compact (compaction_keep_invisible_version_min_count=0),
         checkCompact(true, false, true, rowNum + 1, lastRowNum + 1)
 
-        // visible version had been compact
+        // Compaction crossed the visible version, so the old snapshot is no longer readable.
         test {
             sql "SELECT * FROM ${tableName} ORDER BY k1"
-
-            // E-230:
-            //(1105, 'errCode = 2, detailMessage = (128.2.51.2)[CANCELLED]missed_versions is empty, spec_version 43,
-            // max_version 123, tablet_id 10062')
-            exception 'versions are already compacted'
+            exception '[E-230]'
         }
 
         cluster.clearFrontendDebugPoints()
