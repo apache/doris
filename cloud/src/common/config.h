@@ -232,8 +232,9 @@ CONF_String(arn_ak, "");
 CONF_String(arn_sk, "");
 CONF_Int64(internal_stage_objects_expire_time_second, "259200"); // 3 * 24 * 3600 seconds
 
-// format with base64: eg, "cloudcloudcloudcloud" -> "c2VsZWN0ZGJzZWxlY3RkYnNlbGVjdGRic2VsZWN0ZGI="
-CONF_String(encryption_key, "c2VsZWN0ZGJzZWxlY3RkYnNlbGVjdGRic2VsZWN0ZGI=");
+// Root key in base64 format, 32 bytes when decoded. It is only used if KMS is disabled and no root key has been saved in
+// fdb yet. If it is empty, a random key is generated.
+CONF_String(encryption_key, "");
 CONF_String(encryption_method, "AES_256_ECB");
 
 // Temporary configs for upgrade

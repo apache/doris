@@ -16,7 +16,11 @@
 // under the License.
 
 #include <gen_cpp/cloud.pb.h>
+#include <glog/logging.h>
 #include <gtest/gtest.h>
+
+#include <mutex>
+#include <string>
 
 #include "common/config.h"
 #include "common/defer.h"
@@ -114,6 +118,75 @@ TEST(EncryptionTest, RootKeyTestWithoutKms) {
     ASSERT_EQ(ret, 0);
     ASSERT_EQ(global_encryption_key_info_map.size(), 1);
     ASSERT_EQ(global_encryption_key_info_map.at(item.key_id()), decoded_string);
+}
+
+class CapturingLogSink final : public google::LogSink {
+public:
+    CapturingLogSink() { google::AddLogSink(this); }
+    ~CapturingLogSink() override { google::RemoveLogSink(this); }
+
+    void send(google::LogSeverity, const char*, const char*, int, const google::LogMessageTime&,
+              const char* message, std::size_t message_len) override {
+        std::lock_guard lock(mutex_);
+        messages_.append(message, message_len).append("\n");
+    }
+
+    std::string messages() const {
+        std::lock_guard lock(mutex_);
+        return messages_;
+    }
+
+private:
+    mutable std::mutex mutex_;
+    std::string messages_;
+};
+
+TEST(EncryptionTest, GeneratedRootKeyWithoutKms) {
+    using namespace doris::cloud;
+
+    std::string old_encryption_key = config::encryption_key;
+    DORIS_CLOUD_DEFER {
+        config::encryption_key = old_encryption_key;
+        global_encryption_key_info_map.clear();
+    };
+    config::enable_kms = false;
+    config::encryption_key = "";
+
+    auto init_root_key = [](TxnKv* txn_kv) {
+        global_encryption_key_info_map.clear();
+        EXPECT_EQ(init_global_encryption_key_info_map(txn_kv), 0);
+        EXPECT_EQ(global_encryption_key_info_map.size(), 1);
+        return global_encryption_key_info_map[1];
+    };
+
+    CapturingLogSink logs;
+    auto mem_kv1 = std::make_shared<MemTxnKv>();
+    auto mem_kv2 = std::make_shared<MemTxnKv>();
+    ASSERT_EQ(mem_kv1->init(), 0);
+    ASSERT_EQ(mem_kv2->init(), 0);
+
+    // Each deployment has its own key, and a restart does not change it
+    std::string root_key1 = init_root_key(mem_kv1.get());
+    std::string root_key2 = init_root_key(mem_kv2.get());
+    ASSERT_EQ(root_key1.length(), 32);
+    ASSERT_EQ(root_key2.length(), 32);
+    ASSERT_NE(root_key1, root_key2);
+    ASSERT_EQ(root_key1, init_root_key(mem_kv1.get()));
+    ASSERT_EQ(root_key2, init_root_key(mem_kv2.get()));
+
+    // The key is not in the log
+    std::string val;
+    std::unique_ptr<Transaction> txn;
+    ASSERT_EQ(mem_kv1->create_txn(&txn), TxnErrorCode::TXN_OK);
+    ASSERT_EQ(txn->get(system_meta_service_encryption_key_info_key(), &val), TxnErrorCode::TXN_OK);
+    EncryptionKeyInfoPB key_info;
+    ASSERT_TRUE(key_info.ParseFromString(val));
+    std::string encoded_key = key_info.items(0).key();
+    ASSERT_EQ(encoded_key.length(), 44);
+    std::string messages = logs.messages();
+    ASSERT_NE(messages.find("put server encryption_key"), std::string::npos);
+    ASSERT_NE(messages.find("get server encryption_root_key"), std::string::npos);
+    ASSERT_EQ(messages.find(encoded_key), std::string::npos);
 }
 
 TEST(EncryptionTest, DecryptKmsInfo) {
