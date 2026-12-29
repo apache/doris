@@ -165,7 +165,10 @@ public class PostgreSQLTypeHandler extends DefaultTypeHandler {
 
     private static List<?> readStringArray(Array array) throws SQLException {
         String baseType = array.getBaseTypeName();
-        if ("text".equals(baseType) || "varchar".equals(baseType)) {
+        // pgJDBC already returns strings for these types. Avoid building a result row per element.
+        int jdbcType = array.getBaseType();
+        if (jdbcType == Types.CHAR || jdbcType == Types.VARCHAR
+                || "json".equals(baseType) || "jsonb".equals(baseType)) {
             return convertArrayToList(array.getArray());
         }
         // For types mapped to STRING, getArray() can return non-String objects or fail

@@ -25,9 +25,29 @@ import org.mockito.Mockito;
 
 import java.sql.Array;
 import java.sql.ResultSet;
+import java.sql.Types;
 import java.util.Arrays;
 
 class PostgreSQLArrayTest {
+    @Test
+    void keepBulkReadsForStringArrays() throws Exception {
+        PostgreSQLTypeHandler handler = new PostgreSQLTypeHandler();
+        ColumnType type = ColumnType.parseType("items", "array<string>");
+        ResultSet result = Mockito.mock(ResultSet.class);
+        for (String name : Arrays.asList("text", "varchar", "bpchar", "json", "jsonb")) {
+            Array array = Mockito.mock(Array.class);
+            Mockito.when(result.getArray(1)).thenReturn(array);
+            Mockito.when(array.getBaseTypeName()).thenReturn(name);
+            int jdbcType = name.startsWith("json") ? Types.OTHER : "bpchar".equals(name) ? Types.CHAR : Types.VARCHAR;
+            Mockito.when(array.getBaseType()).thenReturn(jdbcType);
+            Mockito.when(array.getArray()).thenReturn(new String[] {"{}", null});
+            Object raw = handler.getColumnValue(result, 1, type, null);
+            Assertions.assertEquals(Arrays.asList("{}", null), raw, name);
+            Mockito.verify(array, Mockito.never()).getResultSet();
+            Mockito.verify(array).free();
+        }
+    }
+
     @Test
     void readStringMappedNumericArrayWithoutBigDecimalConversion() throws Exception {
         PostgreSQLTypeHandler handler = new PostgreSQLTypeHandler();
