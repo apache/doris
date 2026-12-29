@@ -104,14 +104,12 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
             statement = command[-1]
             if "SHOW BACKENDS" in statement:
                 self.assertNotEqual(kwargs["stderr"], subprocess.STDOUT)
-                kwargs["stderr"].write("mysql: Deprecated program name\n")
+                os.write(kwargs["stderr"].fileno(), b"mysql: Deprecated program name\n")
                 probes.append(statement)
                 return subprocess.CompletedProcess(command, 0,
                         stdout="BackendId\tHost\tHeartbeatPort\n1\t127.0.0.1\t9050\n")
             adds.append(statement)
-            if len(adds) == 1:
-                raise subprocess.TimeoutExpired(command, 10)
-            return subprocess.CompletedProcess(command, 1)
+            raise subprocess.TimeoutExpired(command, 10, stderr=b"ADD warning\n")
 
         with patch("private_rpc_tls_fixture.subprocess.run", side_effect=mysql):
             with patch("private_rpc_tls_fixture.time.monotonic", side_effect=lambda: 121 if len(adds) > 1 else 0):
@@ -119,6 +117,31 @@ class PrivateRpcTlsFixtureTest(unittest.TestCase):
                     fixture.register_backends()
         self.assertEqual(1, len(adds), "A committed ADD must not be repeated after its reply is lost")
         self.assertEqual(1, len(probes))
+        log = (fixture.logs / "local-register-backend-1.log").read_text()
+        self.assertTrue(log.startswith("ADD warning\nmysql: Deprecated program name\nBackendId"), log)
+
+    def test_duplicate_backend_after_timed_out_probe_requires_endpoint_check(self):
+        fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
+        self.addCleanup(fixture.close)
+        fixture.clusters = {"local": {"ports": {"fe": {"query_port": 9030}},
+                                      "backends": [{"heartbeat_service_port": 9050}]}}
+        fixture.logs.mkdir(parents=True, exist_ok=True)
+        replies = [
+            subprocess.TimeoutExpired("mysql", 10, stderr=b"ADD warning\n"),
+            subprocess.TimeoutExpired("mysql", 10, output=b"partial SHOW\n"),
+            subprocess.CompletedProcess([], 1, stderr="Backend already exists\n"),
+            subprocess.CompletedProcess([], 0, stdout="Host\tHeartbeatPort\n127.0.0.1\t9050\n"),
+        ]
+        with patch("private_rpc_tls_fixture.subprocess.run", side_effect=replies) as mysql:
+            with patch("private_rpc_tls_fixture.time.sleep"):
+                fixture.register_backends()
+        statements = [call.args[0][-1] for call in mysql.call_args_list]
+        self.assertEqual(4, len(statements))
+        for command, expected in zip(statements, ["ADD BACKEND", "SHOW BACKENDS"] * 2):
+            self.assertIn(expected, command)
+        log = (fixture.logs / "local-register-backend-1.log").read_text()
+        self.assertEqual("ADD warning\npartial SHOW\nBackend already exists\n"
+                         "Host\tHeartbeatPort\n127.0.0.1\t9050\n", log)
 
     def test_backend_registration_does_not_accept_another_heartbeat_endpoint(self):
         fixture = Fixture(self.package(self.root / "package"), self.root / "logs")
