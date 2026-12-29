@@ -43,6 +43,82 @@
 namespace doris {
 using roaring::Roaring;
 
+TEST(BitmapMemoryTest, BatchBufferDefersTrackerUntilOverflow) {
+    auto tracker =
+            MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-buffer");
+    SCOPED_SWITCH_THREAD_MEM_TRACKER_LIMITER(tracker);
+    auto& memory = *thread_context()->thread_mem_tracker_mgr;
+    const auto owners = tracker.use_count();
+    {
+        detail::BitmapBatchBuffer<uint64_t> buffer;
+        EXPECT_TRUE(buffer.view().empty());
+        EXPECT_EQ(tracker.use_count(), owners);
+        for (uint64_t i = 0; i < 16; ++i) {
+            buffer.push_back(i);
+        }
+        memory.flush_untracked_mem();
+        EXPECT_EQ(tracker.use_count(), owners);
+        EXPECT_EQ(tracker->consumption(), 0);
+        // The first heap allocation must check the query limit, leaving the
+        // inline values available if reserve throws.
+        tracker->set_limit(1);
+        tracker->set_enable_check_limit(true);
+        {
+            ++enable_thread_catch_bad_alloc;
+            Defer restore([&] { --enable_thread_catch_bad_alloc; });
+            EXPECT_THROW(buffer.push_back(16), Exception);
+        }
+        ASSERT_EQ(buffer.view().size(), 16);
+        EXPECT_EQ(tracker.use_count(), owners);
+        tracker->set_enable_check_limit(false);
+        buffer.push_back(16);
+        memory.flush_untracked_mem();
+        EXPECT_GE(tracker->consumption(), 17 * static_cast<int64_t>(sizeof(uint64_t)));
+        for (uint64_t i = 17; i < 65; ++i) {
+            buffer.push_back(i);
+        }
+        ASSERT_EQ(buffer.view().size(), 65);
+        for (uint64_t i = 0; i < 65; ++i) {
+            EXPECT_EQ(buffer.view()[i], i);
+        }
+    }
+    memory.flush_untracked_mem();
+    EXPECT_EQ(tracker.use_count(), owners);
+    EXPECT_EQ(tracker->consumption(), 0);
+}
+
+DORIS_TEST_CONFIG(BitmapMemoryTest, FastUnionMixedBatchOverflow) {
+    config::enable_set_in_bitmap_value = true;
+}
+
+TEST(BitmapMemoryTest, FastUnionMixedBatchOverflow) {
+    // Each of the three independently grown buffers crosses its inline capacity.
+    std::vector<BitmapValue> inputs(17 * 4);
+    std::vector<const BitmapValue*> batch;
+    for (uint64_t i = 0; i < 17; ++i) {
+        const auto start = i * 64;
+        auto* group = &inputs[i * 4];
+        for (uint64_t j = 0; j < 33; ++j) {
+            group[0].add(start + j);
+        }
+        group[1].add(start + 40);
+        group[1].add(start + 41);
+        group[2].add(start + 48);
+        // group[3] stays empty.
+        for (size_t j = 0; j < 4; ++j) {
+            batch.push_back(&group[j]);
+        }
+    }
+    BitmapValue result;
+    result.fastunion(batch);
+    EXPECT_EQ(result.cardinality(), 17 * 36);
+    for (uint64_t i = 0; i < 17; ++i) {
+        EXPECT_TRUE(result.contains(i * 64 + 32));
+        EXPECT_TRUE(result.contains(i * 64 + 41));
+        EXPECT_TRUE(result.contains(i * 64 + 48));
+    }
+}
+
 TEST(BitmapMemoryTest, TracksSparseContainersWithinOneMapEntry) {
     auto tracker =
             MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY, "bitmap-growth");

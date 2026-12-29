@@ -393,21 +393,21 @@ public:
                     assert_cast<const ColumnNullable&, TypeCheckOnRelease::DISABLE>(*columns[0]);
             const auto& column = assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(
                     nullable_column.get_nested_column());
-            detail::BitmapVector<const BitmapValue*> values;
+            detail::BitmapBatchBuffer<const BitmapValue*> values;
             for (auto row : rows) {
                 if (!nullable_column.is_null_at(row)) {
                     values.push_back(&(column.get_data()[row]));
                 }
             }
-            this->data(place).add_batch(values);
+            this->data(place).add_batch(values.view());
         } else if constexpr (std::is_same_v<ColVecType, ColumnBitmap>) {
             const auto& column =
                     assert_cast<const ColVecType&, TypeCheckOnRelease::DISABLE>(*columns[0]);
-            detail::BitmapVector<const BitmapValue*> values;
+            detail::BitmapBatchBuffer<const BitmapValue*> values;
             for (auto row : rows) {
                 values.push_back(&(column.get_data()[row]));
             }
-            this->data(place).add_batch(values);
+            this->data(place).add_batch(values.view());
         }
     }
 

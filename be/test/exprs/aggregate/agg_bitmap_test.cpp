@@ -21,6 +21,7 @@
 #include <string>
 #include <vector>
 
+#include "common/config.h"
 #include "core/column/column.h"
 #include "core/column/column_complex.h"
 #include "core/column/column_nullable.h"
@@ -39,6 +40,7 @@
 #include "runtime/memory/mem_tracker.h"
 #include "runtime/memory/mem_tracker_limiter.h"
 #include "runtime/thread_context.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 
 const int agg_test_batch_size = 10;
@@ -253,8 +255,7 @@ TEST(AggBitmapTest, bitmap_union_count_test) {
 }
 
 static void check_bitmap_union_count_batch(AggregateFunctionSimpleFactory& factory, bool nullable,
-                                           bool empty, bool grouped) {
-    constexpr int count = 4096;
+                                           bool empty, bool grouped, int count = 4096) {
     std::vector<int> rows(count);
     for (int i = 0; i < count; ++i) {
         rows[i] = i;
@@ -292,7 +293,10 @@ static void check_bitmap_union_count_batch(AggregateFunctionSimpleFactory& facto
             function->add_batch_single_place(count, state.get(), columns, arena);
         }
         thread_context()->thread_mem_tracker_mgr->flush_untracked_mem();
-        if (empty) {
+        if (grouped && values <= 16) {
+            EXPECT_EQ(batch.peak_consumption(), 0);
+            EXPECT_EQ(tracker->consumption(), 0);
+        } else if (empty) {
             EXPECT_GE(batch.peak_consumption(),
                       values * static_cast<int64_t>(sizeof(const BitmapValue*)));
             EXPECT_EQ(batch.consumption(), 0);
@@ -306,6 +310,23 @@ static void check_bitmap_union_count_batch(AggregateFunctionSimpleFactory& facto
     EXPECT_EQ(result.get_element(0), empty ? 0 : values);
     function->destroy(state.get());
     EXPECT_EQ(tracker->consumption(), 0);
+}
+
+DORIS_TEST_CONFIG(AggBitmapTest, SmallBitmapUnionCountBatches) {
+    config::enable_set_in_bitmap_value = true;
+}
+
+TEST(AggBitmapTest, SmallBitmapUnionCountBatches) {
+    AggregateFunctionSimpleFactory factory;
+    register_aggregate_function_bitmap(factory);
+    for (bool nullable : {false, true}) {
+        SCOPED_TRACE(nullable);
+        const int stride = nullable ? 2 : 1;
+        // NULL rows must not fill the inline buffer. At 17 non-null EMPTY values
+        // only the pointer buffer allocates, isolating its tracked fallback.
+        check_bitmap_union_count_batch(factory, nullable, false, true, 16 * stride);
+        check_bitmap_union_count_batch(factory, nullable, true, true, 17 * stride);
+    }
 }
 
 TEST(AggBitmapTest, BitmapUnionCountAccountsBatchState) {

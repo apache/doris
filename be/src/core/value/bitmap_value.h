@@ -34,6 +34,7 @@
 #include <memory>
 #include <new>
 #include <numeric>
+#include <optional>
 #include <queue>
 #include <roaring/roaring.hh>
 #include <set>
@@ -135,6 +136,41 @@ struct BitmapAllocator {
 
 template <typename T>
 using BitmapVector = std::vector<T, BitmapAllocator<T>>;
+
+// A group of singletons uses only one of fastunion's three buffers. Even an
+// empty BitmapVector takes a shared tracker reference, so defer constructing
+// the vector itself until the first 16 pointers or IDs no longer suffice.
+template <typename T>
+class BitmapBatchBuffer {
+public:
+    static constexpr size_t INLINE_CAPACITY = 16;
+
+    void push_back(T value) {
+        if (_inline_size < INLINE_CAPACITY) {
+            _inline[_inline_size++] = value;
+            return;
+        }
+        if (!_heap) {
+            BitmapVector<T> expanded;
+            expanded.reserve(2 * INLINE_CAPACITY);
+            expanded.insert(expanded.end(), _inline.begin(), _inline.end());
+            _heap.emplace(std::move(expanded));
+        }
+        _heap->push_back(value);
+    }
+
+    std::span<T> view() {
+        if (_heap) {
+            return *_heap;
+        }
+        return {_inline.data(), _inline_size};
+    }
+
+private:
+    std::array<T, INLINE_CAPACITY> _inline;
+    size_t _inline_size = 0;
+    std::optional<BitmapVector<T>> _heap;
+};
 
 // CRoaring callbacks must never throw. Collect the net and high-water deltas
 // while the library owns the stack, then apply them at the C++ boundary.
@@ -1940,25 +1976,26 @@ public:
     }
 
     BitmapValue& fastunion(std::span<const BitmapValue* const> values) {
-        detail::BitmapVector<const detail::Roaring64Map*> bitmaps;
-        detail::BitmapVector<uint64_t> single_values;
-        detail::BitmapVector<const BitmapSmallSet*> sets;
+        detail::BitmapBatchBuffer<const detail::Roaring64Map*> bitmaps_buffer;
+        detail::BitmapBatchBuffer<uint64_t> single_values_buffer;
+        detail::BitmapBatchBuffer<const BitmapSmallSet*> sets_buffer;
         for (const auto* value : values) {
             switch (value->_type) {
             case EMPTY:
                 break;
             case SINGLE:
-                single_values.push_back(value->_sv);
+                single_values_buffer.push_back(value->_sv);
                 break;
             case BITMAP:
-                bitmaps.push_back(value->_bitmap.get());
+                bitmaps_buffer.push_back(value->_bitmap.get());
                 break;
             case SET:
-                sets.push_back(&value->_set);
+                sets_buffer.push_back(&value->_set);
                 break;
             }
         }
 
+        const auto bitmaps = bitmaps_buffer.view();
         if (!bitmaps.empty()) {
             _prepare_bitmap_for_write();
             switch (_type) {
@@ -1984,12 +2021,14 @@ public:
             _type = BITMAP;
         }
 
+        const auto sets = sets_buffer.view();
         if (!sets.empty()) {
-            for (auto& set : sets) {
+            for (const auto* set : sets) {
                 this->add_many(set->data(), set->size());
             }
         }
 
+        const auto single_values = single_values_buffer.view();
         if (!single_values.empty()) {
             this->add_many(single_values.data(), single_values.size());
         }
