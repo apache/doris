@@ -2597,6 +2597,30 @@ TEST_F(BlockFileCacheTest, fd_cache_remove) {
     }
 }
 
+TEST_F(BlockFileCacheTest, fd_cache_admission_after_resize) {
+    auto* cache = FDCache::instance();
+    const auto hash = BlockFileCache::hash("resized");
+    FileReaderSPtr reader;
+    ASSERT_TRUE(global_local_filesystem()->open_file(tmp_file, &reader).ok());
+    ASSERT_EQ(cache->file_reader_cache_size(), 0);
+    ASSERT_TRUE(set_fd_limit(0).ok());
+    cache->insert_file_reader({hash, 0}, reader);
+    EXPECT_EQ(cache->file_reader_cache_size(), 0);
+
+    ASSERT_TRUE(set_fd_limit(2).ok());
+    cache->insert_file_reader({hash, 0}, reader);
+    cache->insert_file_reader({hash, 1}, reader);
+    ASSERT_EQ(cache->file_reader_cache_size(), 2);
+    ASSERT_TRUE(set_fd_limit(1).ok());
+    cache->insert_file_reader({hash, 2}, reader);
+    EXPECT_LE(cache->file_reader_cache_size(), 2);
+    cache->remove_file_reader({hash, 0});
+    cache->remove_file_reader({hash, 1});
+    cache->insert_file_reader({hash, 3}, reader);
+    EXPECT_EQ(cache->file_reader_cache_size(), 1);
+    EXPECT_EQ(cache->get_file_reader({hash, 3}), reader);
+}
+
 TEST_F(BlockFileCacheTest, fd_cache_evict) {
     if (fs::exists(cache_base_path)) {
         fs::remove_all(cache_base_path);
@@ -2626,7 +2650,7 @@ TEST_F(BlockFileCacheTest, fd_cache_evict) {
     context.stats = &rstats;
     context.cache_type = io::FileCacheType::NORMAL;
     auto key = io::BlockFileCache::hash("key1");
-    config::file_cache_max_file_reader_cache_size = 2;
+    ASSERT_TRUE(set_fd_limit(2).ok());
     {
         auto holder = cache.get_or_set(key, 0, 9, context); /// Add range [0, 8]
         auto blocks = fromHolder(holder);
@@ -3242,7 +3266,7 @@ TEST_F(BlockFileCacheTest, io_error) {
         fs::remove_all(cache_base_path);
     }
     fs::create_directories(cache_base_path);
-    config::file_cache_max_file_reader_cache_size = 0;
+    ASSERT_TRUE(set_fd_limit(0).ok());
     test_file_cache(io::FileCacheType::NORMAL);
     TUniqueId query_id;
     query_id.hi = 1;

@@ -96,7 +96,7 @@ FDCache* FDCache::instance() {
 }
 
 std::shared_ptr<FileReader> FDCache::get_file_reader(const AccessKeyAndOffset& key) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
+    if (config::get_file_cache_max_file_reader_cache_size() <= 0) [[unlikely]] {
         return nullptr;
     }
     DCHECK(ExecEnv::GetInstance());
@@ -108,14 +108,19 @@ std::shared_ptr<FileReader> FDCache::get_file_reader(const AccessKeyAndOffset& k
 }
 
 void FDCache::insert_file_reader(const AccessKeyAndOffset& key,
-                                 std::shared_ptr<FileReader> file_reader) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
+                                 std::shared_ptr<FileReader> file_reader, bool evict_if_full) {
+    std::lock_guard wlock(_mtx);
+    const auto limit = config::get_file_cache_max_file_reader_cache_size();
+    if (limit <= 0 || _file_reader_list.size() > static_cast<size_t>(limit)) {
+        // After a live shrink, let normal removals drain excess readers.
         return;
     }
-    std::lock_guard wlock(_mtx);
 
     if (auto iter = _file_name_to_reader.find(key); iter == _file_name_to_reader.end()) {
-        if (config::file_cache_max_file_reader_cache_size == _file_reader_list.size()) {
+        if (_file_reader_list.size() == static_cast<size_t>(limit)) {
+            if (!evict_if_full) {
+                return;
+            }
             _file_name_to_reader.erase(_file_reader_list.back().first);
             _file_reader_list.pop_back();
         }
@@ -125,9 +130,7 @@ void FDCache::insert_file_reader(const AccessKeyAndOffset& key,
 }
 
 void FDCache::remove_file_reader(const AccessKeyAndOffset& key) {
-    if (config::file_cache_max_file_reader_cache_size == 0) [[unlikely]] {
-        return;
-    }
+    // An entry admitted before the cache was disabled still owns its descriptor.
     DCHECK(ExecEnv::GetInstance());
     std::lock_guard wlock(_mtx);
     if (auto iter = _file_name_to_reader.find(key); iter != _file_name_to_reader.end()) {
@@ -351,9 +354,10 @@ size_t FSFileCacheStorage::try_read_cached(const FileCacheKey& key, size_t value
     if (!file_reader) {
         // Avoid speculative metadata I/O when the descriptor cache is disabled or
         // already full. Ordinary local reads retain their existing opening policy.
-        const auto limit = config::file_cache_max_file_reader_cache_size;
+        const auto limit = config::get_file_cache_max_file_reader_cache_size();
         if (limit <= 0 || fd_cache->file_reader_cache_size() >= static_cast<size_t>(limit) ||
-            !get_or_open_file_reader(key, &file_reader, &all_paths_missing).ok()) {
+            !get_or_open_file_reader(key, &file_reader, &all_paths_missing, /*evict_if_full=*/false)
+                     .ok()) {
             return 0;
         }
     }
@@ -383,7 +387,7 @@ Status FSFileCacheStorage::read_to_iobuf(const FileCacheKey& key, size_t value_o
 
 Status FSFileCacheStorage::get_or_open_file_reader(const FileCacheKey& key,
                                                    FileReaderSPtr* file_reader,
-                                                   bool* all_paths_missing) {
+                                                   bool* all_paths_missing, bool evict_if_full) {
     if (all_paths_missing != nullptr) {
         *all_paths_missing = false;
     }
@@ -427,7 +431,7 @@ Status FSFileCacheStorage::get_or_open_file_reader(const FileCacheKey& key,
         }
     }
 
-    FDCache::instance()->insert_file_reader(fd_key, *file_reader);
+    FDCache::instance()->insert_file_reader(fd_key, *file_reader, evict_if_full);
     return Status::OK();
 }
 

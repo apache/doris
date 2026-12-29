@@ -117,13 +117,19 @@ public:
 
     ~BlockFileCacheTest() override {
         _file_cache.reset();
-        config::file_cache_max_file_reader_cache_size = _old_fd_limit;
+        if (config::get_file_cache_max_file_reader_cache_size() != _old_fd_limit) {
+            EXPECT_TRUE(set_fd_limit(_old_fd_limit).ok());
+        }
         config::enable_file_cache_query_limit = _old_query_limit;
         config::enable_evict_file_cache_in_advance = _old_evict;
         config::file_cache_enter_disk_resource_limit_mode_percent = _old_disk_limit;
         config::file_cache_exit_disk_resource_limit_mode_percent = _old_disk_exit;
         config::enable_read_cache_file_directly = _old_direct_read;
         config::enable_async_file_cache_write = _old_async_write;
+    }
+
+    static Status set_fd_limit(int64_t limit) {
+        return config::set_config("file_cache_max_file_reader_cache_size", std::to_string(limit));
     }
 
     static void SetUpTestSuite() {
@@ -147,7 +153,7 @@ public:
 private:
     inline static std::optional<test::ScopedTempDirectory> _cache_dir;
     std::optional<test::ScopedFileCache> _file_cache {std::in_place};
-    const int64_t _old_fd_limit = config::file_cache_max_file_reader_cache_size;
+    const int64_t _old_fd_limit = config::get_file_cache_max_file_reader_cache_size();
     const bool _old_query_limit = config::enable_file_cache_query_limit;
     const bool _old_evict = config::enable_evict_file_cache_in_advance;
     const int32_t _old_disk_limit = config::file_cache_enter_disk_resource_limit_mode_percent;

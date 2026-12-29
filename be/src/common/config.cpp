@@ -1584,6 +1584,20 @@ DEFINE_Validator(s3_write_buffer_size, [](int64_t value) {
 // Log interval when doing s3 upload task
 DEFINE_mInt32(s3_file_writer_log_interval_second, "60");
 DEFINE_mInt64(file_cache_max_file_reader_cache_size, "1000000");
+static std::atomic<int64_t> atomic_file_cache_max_file_reader_cache_size {1000000};
+DEFINE_ON_UPDATE(file_cache_max_file_reader_cache_size, [](int64_t, int64_t value) {
+    atomic_file_cache_max_file_reader_cache_size.store(value, std::memory_order_relaxed);
+});
+
+int64_t get_file_cache_max_file_reader_cache_size() {
+    return atomic_file_cache_max_file_reader_cache_size.load(std::memory_order_relaxed);
+}
+
+void set_file_cache_max_file_reader_cache_size_at_startup(int64_t value) {
+    file_cache_max_file_reader_cache_size = value;
+    atomic_file_cache_max_file_reader_cache_size.store(value, std::memory_order_relaxed);
+}
+
 // When file cache is enabled, the configured bytes must be divisible by
 // file_cache_each_block_size so every non-EOF HDFS cache block is canonical.
 DEFINE_mInt64(hdfs_write_batch_buffer_size_mb, "1"); // 1MB
@@ -2554,6 +2568,8 @@ bool init(const char* conf_file, bool fill_conf_map, bool must_exist, bool set_t
     atomic_lookup_connection_cache_block_pool_size.store(
             static_cast<size_t>(lookup_connection_cache_block_pool_size),
             std::memory_order_relaxed);
+    atomic_file_cache_max_file_reader_cache_size.store(file_cache_max_file_reader_cache_size,
+                                                       std::memory_order_relaxed);
     atomic_enable_file_cache_io_adaptor_resident_read.store(
             enable_file_cache_io_adaptor_resident_read, std::memory_order_relaxed);
 
