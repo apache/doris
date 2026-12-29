@@ -276,12 +276,42 @@ class Fixture:
                     while True:
                         try:
                             result = subprocess.run(command, env=engine_environment(), timeout=10,
-                                                    stdout=output, stderr=subprocess.STDOUT)
+                                                    stdout=output, stderr=subprocess.PIPE, text=True)
+                            output.write(result.stderr or "")
                             if result.returncode == 0:
                                 break
+                            # A failed TCP connect cannot have committed ADD. Save the remaining startup
+                            # budget for another ADD instead of spending it probing an unreachable FE.
+                            if any(line.startswith(("ERROR 2002 ", "ERROR 2003 "))
+                                   for line in (result.stderr or "").splitlines()) and time.monotonic() < deadline:
+                                time.sleep(0.5)
+                                continue
                         except subprocess.TimeoutExpired:
                             # A starting FE can accept TCP before it can execute ALTER SYSTEM.
                             # Retry a timed-out probe within the same bounded startup deadline.
+                            pass
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("Private RPC fixture could not register its backend")
+                        # ADD may commit before the CLI times out. Repeating ADD then reports an existing
+                        # backend, so only a matching host and heartbeat endpoint proves this attempt succeeded.
+                        probe = command[:-1] + ["--batch", "--raw", "--execute=SHOW BACKENDS"]
+                        try:
+                            registered = subprocess.run(probe, env=engine_environment(), timeout=10,
+                                                        stdout=subprocess.PIPE, stderr=output, text=True)
+                            output.write(registered.stdout or "")
+                            rows = (registered.stdout or "").splitlines()
+                            if registered.returncode == 0 and rows:
+                                headers = rows[0].split("\t")
+                                if "Host" in headers and "HeartbeatPort" in headers:
+                                    host = headers.index("Host")
+                                    port = headers.index("HeartbeatPort")
+                                    matches = [row.split("\t") for row in rows[1:]]
+                                    if any(len(row) > max(host, port) and row[host] == "127.0.0.1"
+                                           and row[port] == str(backend["heartbeat_service_port"])
+                                           for row in matches):
+                                        break
+                        except subprocess.TimeoutExpired:
+                            # A status probe has the same ambiguous availability as the first request.
                             pass
                         if time.monotonic() >= deadline:
                             raise RuntimeError("Private RPC fixture could not register its backend")
