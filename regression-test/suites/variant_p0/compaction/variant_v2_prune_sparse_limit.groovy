@@ -20,6 +20,15 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
     sql "SET enable_sql_cache = false"
     sql "SET enable_query_cache = false"
     sql "SET group_commit = off_mode"
+    def snii = ', "inverted_index_storage_format"="SNII"'
+    def createTable = { tbl, variant, index = "", extra = "" ->
+        sql "DROP TABLE IF EXISTS ${tbl}"
+        sql """CREATE TABLE ${tbl} (
+            id INT NOT NULL, seq INT NOT NULL, v VARIANT<${variant}>${index}
+        ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
+        PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
+                   "disable_auto_compaction"="true"${extra})"""
+    }
     def layout = { tag, tbl ->
         quickRunTest(tag, "DESC ${tbl}", true) { row -> [row[0]] }
     }
@@ -30,20 +39,14 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
         // A top-level leaf can be dropped even when a demoted key fills the stats budget.
         [[0, 1], [0, 100], [1, 1]].each { count, limit ->
             def tbl = "variant_prune_typed_${count}_${limit}"
-            sql "DROP TABLE IF EXISTS ${tbl}"
-            sql """CREATE TABLE ${tbl} (
-                id INT NOT NULL, seq INT NOT NULL,
-                v VARIANT<'label': STRING, PROPERTIES(
+            createTable(tbl, """'label': STRING, PROPERTIES(
                     "variant_enable_doc_mode" = "false",
                     "variant_enable_nested_group" = "false",
                     "variant_enable_typed_paths_to_sparse" = "false",
                     "variant_doc_materialization_min_rows" = "0",
                     "variant_doc_hash_shard_count" = "4",
                     "variant_max_subcolumns_count" = "${count}",
-                    "variant_max_sparse_column_statistics_size" = "${limit}")>
-            ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
-            PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
-                       "disable_auto_compaction"="true")"""
+                    "variant_max_sparse_column_statistics_size" = "${limit}")""")
             sql """INSERT INTO ${tbl} VALUES
                 (1,1,parse_to_variant('{"label":"old"}')), (2,2,parse_to_variant('{"a":1}'))"""
             sql """INSERT INTO ${tbl} VALUES
@@ -57,18 +60,12 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
 
         // Keep p.x as evidence of children when p.y may be missing from sparse statistics.
         def nested = "variant_prune_nested"
-        sql "DROP TABLE IF EXISTS ${nested}"
-        sql """CREATE TABLE ${nested} (
-                id INT NOT NULL, seq INT NOT NULL,
-                v VARIANT<PROPERTIES("variant_enable_doc_mode" = "false",
-                    "variant_enable_nested_group" = "false",
-                    "variant_doc_materialization_min_rows" = "2",
-                    "variant_doc_hash_shard_count" = "1",
-                    "variant_max_subcolumns_count" = "3",
-                    "variant_max_sparse_column_statistics_size" = "1")>
-            ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
-            PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
-                       "disable_auto_compaction"="true")"""
+        createTable(nested, """PROPERTIES("variant_enable_doc_mode" = "false",
+                "variant_enable_nested_group" = "false",
+                "variant_doc_materialization_min_rows" = "2",
+                "variant_doc_hash_shard_count" = "1",
+                "variant_max_subcolumns_count" = "3",
+                "variant_max_sparse_column_statistics_size" = "1")""")
         sql """INSERT INTO ${nested} VALUES (1,1,parse_to_variant('{"p":{"x":7}}')),
                                             (2,2,parse_to_variant('{"p":{"x":7}}'))"""
         sql """INSERT INTO ${nested} VALUES (1,1,parse_to_variant('{"p":1}')),
@@ -84,15 +81,9 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
 
         // A typed ARRAY with an empty child must agree with a whole-document read.
         def parent = "variant_prune_array_parent"
-        sql "DROP TABLE IF EXISTS ${parent}"
-        sql """CREATE TABLE ${parent} (
-            id INT NOT NULL, seq INT NOT NULL,
-            v VARIANT<'p': ARRAY<INT>, PROPERTIES("variant_enable_doc_mode"="false",
+        createTable(parent, """'p': ARRAY<INT>, PROPERTIES("variant_enable_doc_mode"="false",
                 "variant_doc_materialization_min_rows"="0", "variant_max_subcolumns_count"="8",
-                "variant_enable_nested_group"="false", "variant_enable_typed_paths_to_sparse"="false")>
-        ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
-        PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
-                   "disable_auto_compaction"="true")"""
+                "variant_enable_nested_group"="false", "variant_enable_typed_paths_to_sparse"="false")""")
         sql """INSERT INTO ${parent} VALUES (1,1,parse_to_variant('{"p":{"x":1}}'))"""
         sql """INSERT INTO ${parent} VALUES (1,1,parse_to_variant('{"p":[1]}')),
                                             (2,2,parse_to_variant('{"p":[]}'))"""
@@ -121,17 +112,10 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
         sql "SET enable_add_index_for_new_data = true"
         [["old", false], ["absent", false], ["old", true], ["absent", true]].each { history, indexed ->
             def tblMixed = "variant_prune_mixed_${history}_${indexed}"
-            sql "DROP TABLE IF EXISTS ${tblMixed}"
-            sql """CREATE TABLE ${tblMixed} (
-                    id INT NOT NULL, seq INT NOT NULL,
-                    v VARIANT<PROPERTIES("variant_enable_doc_mode" = "false",
-                        "variant_enable_nested_group" = "false",
-                        "variant_doc_materialization_min_rows" = "0",
-                        "variant_max_subcolumns_count" = "8")>
-                ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
-                PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
-                           "disable_auto_compaction"="true", "inverted_index_storage_format"="SNII",
-                           "light_schema_change"="true")"""
+            createTable(tblMixed, """PROPERTIES("variant_enable_doc_mode" = "false",
+                    "variant_enable_nested_group" = "false",
+                    "variant_doc_materialization_min_rows" = "0",
+                    "variant_max_subcolumns_count" = "8")""", "", snii + ', "light_schema_change"="true"')
             def first = history == "old" ? '{"b":"old","d":"old"}' : '{"live":0}'
             sql """INSERT INTO ${tblMixed} VALUES (1,1,parse_to_variant('${first}'))"""
             sql """INSERT INTO ${tblMixed} VALUES (1,1,parse_to_variant('{"live":1}'))"""
@@ -162,14 +146,8 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
 
         // The first live ARRAY follows more than one 4096-row NULL backfill chunk.
         def late = "variant_prune_late_array"
-        sql "DROP TABLE IF EXISTS ${late}"
-        sql """CREATE TABLE ${late} (
-            id INT NOT NULL, seq INT NOT NULL,
-            v VARIANT<'a': ARRAY<INT>, PROPERTIES("variant_enable_doc_mode"="false",
-                "variant_enable_nested_group"="false", "variant_enable_typed_paths_to_sparse"="false")>
-        ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
-        PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
-                   "disable_auto_compaction"="true")"""
+        createTable(late, """'a': ARRAY<INT>, PROPERTIES("variant_enable_doc_mode"="false",
+                "variant_enable_nested_group"="false", "variant_enable_typed_paths_to_sparse"="false")""")
         sql """INSERT INTO ${late} SELECT number, number, parse_to_variant('{"keep":1}')
                FROM numbers("number"="5120")"""
         sql """INSERT INTO ${late} VALUES (5120,5120,parse_to_variant('{"a":[7]}')),
@@ -182,22 +160,17 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
 
         // 'gone' is extracted in the first segment and sparse in the second.
         // Its type is inferred late. Keep the leaf for either root index scope.
-        ["values", "subpath"].each { scope ->
+        ["none", "values", "subpath"].each { scope ->
             def tbl = "variant_prune_dynamic_${scope}"
             def props = scope == "values" ? 'PROPERTIES("variant_index_scope"="values","parser"="english")' : ''
-            sql "DROP TABLE IF EXISTS ${tbl}"
-            sql """CREATE TABLE ${tbl} (
-                id INT NOT NULL, seq INT NOT NULL,
-                v VARIANT<PROPERTIES(
+            def index = scope == "none" ? "" : ", INDEX ix(v) USING INVERTED ${props}"
+            createTable(tbl, """PROPERTIES(
                     "variant_enable_doc_mode" = "false",
                     "variant_enable_nested_group" = "false",
                     "variant_doc_materialization_min_rows" = "0",
                     "variant_max_subcolumns_count" = "1",
-                    "variant_max_sparse_column_statistics_size" = "100")>,
-                INDEX ix(v) USING INVERTED ${props}
-            ) UNIQUE KEY(id) ORDER BY(seq) DISTRIBUTED BY HASH(id) BUCKETS 1
-            PROPERTIES("replication_num"="1", "enable_unique_key_merge_on_write"="true",
-                       "disable_auto_compaction"="true", "inverted_index_storage_format"="SNII")"""
+                    "variant_max_sparse_column_statistics_size" = "100")""",
+                    index, snii)
             sql """INSERT INTO ${tbl} SELECT number, number, parse_to_variant('{"gone":"old"}')
                    FROM numbers("number"="12")"""
             sql """INSERT INTO ${tbl} VALUES
@@ -207,6 +180,12 @@ suite("variant_v2_prune_sparse_limit", "p0,nonConcurrent") {
                    parse_to_variant(concat('{"cold', CAST(number AS STRING), '":"live"}'))
                    FROM numbers("number"="14")"""
             trigger_and_wait_compaction(tbl, "full", 300)
+            if (scope == "none") {
+                checkFullOutput(tbl)
+                assertFalse(sql("DESC ${tbl}").any { it[0] == "v.gone" })
+                assertEquals([[14L, 0L]], sql("SELECT COUNT(*), COUNT(v['gone']) FROM ${tbl}"))
+                return
+            }
             layout("dynamic_${scope}", tbl)
             quickTest("counts_${scope}", "SELECT COUNT(*), COUNT(v['gone']) FROM ${tbl}")
             if (scope == "values") {
