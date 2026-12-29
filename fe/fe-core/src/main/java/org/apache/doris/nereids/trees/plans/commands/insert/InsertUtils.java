@@ -413,6 +413,10 @@ public class InsertUtils {
         ConnectContext context = ConnectContext.get();
         ExpressionRewriteContext rewriteContext = null;
         if (context != null && context.getStatementContext() != null) {
+            if (unboundLogicalSink instanceof UnboundConnectorTableSink) {
+                recordGeneratedDefaults(context.getStatementContext(), table.getId(), unboundLogicalSink.getColNames(),
+                        columns, unboundInlineTable.getConstantExprsList());
+            }
             rewriteContext = new ExpressionRewriteContext(
                     CascadesContext.initContext(
                             context.getStatementContext(), unboundInlineTable, PhysicalProperties.ANY
@@ -495,6 +499,39 @@ public class InsertUtils {
             optimizedRowConstructors.add(optimizedRowConstructor.build());
         }
         return plan.withChildren(new LogicalInlineTable(optimizedRowConstructors.build()));
+    }
+
+    // DEFAULT placeholders become ordinary NULL expressions during VALUES normalization. Preserve
+    // the distinction from an explicit SQL NULL for connector-generated columns.
+    static void recordGeneratedDefaults(StatementContext statement, long tableId, List<String> names,
+            List<Column> schema, List<List<NamedExpression>> rows) {
+        var rules = statement.getConnectorWriteRules(tableId);
+        if (rules.isEmpty()) {
+            return;
+        }
+        Set<String> generated = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+        generated.addAll(rules.get().getGeneratedColumns().keySet());
+        List<String> targets = CollectionUtils.isEmpty(names)
+                ? schema.stream().map(Column::getName).collect(Collectors.toList()) : names;
+        Set<String> implicit = Sets.newHashSet();
+        for (int i = 0; i < targets.size(); i++) {
+            String name = targets.get(i);
+            if (!generated.contains(name)) {
+                continue;
+            }
+            int defaults = 0;
+            for (List<NamedExpression> row : rows) {
+                if (row.isEmpty() || i < row.size() && row.get(i) instanceof DefaultValueSlot) {
+                    defaults++;
+                }
+            }
+            if (defaults == rows.size()) {
+                implicit.add(name);
+            } else if (defaults > 0) {
+                throw new AnalysisException("Cannot mix DEFAULT and explicit generated values for column " + name);
+            }
+        }
+        statement.setConnectorGeneratedDefaults(tableId, implicit);
     }
 
     static List<Column> connectorWriteSchema(TableIf table, boolean full) {
@@ -592,7 +629,8 @@ public class InsertUtils {
             PluginDrivenInsertCommandContext insertCtx) {
         statementContext.getConnectorWriteSchema(targetTableIf.getId())
                 .ifPresent(writeSchema -> insertCtx.setNormalizedWriteGeneration(writeSchema,
-                        statementContext.getConnectorWriteMetadataIdentity(targetTableIf.getId())));
+                        statementContext.getConnectorWriteMetadataIdentity(targetTableIf.getId()),
+                        statementContext.getConnectorGeneratedDefaults(targetTableIf.getId())));
     }
 
     /** Checks CREATE ownership after each attempt pins its independently resolved write target. */
@@ -631,6 +669,15 @@ public class InsertUtils {
                         statementContext.getConnectorWriteMetadataIdentity(targetTableIf.getId()))) {
             throw new AnalysisException("Table " + targetTableIf.getName()
                     + " changed while INSERT OVERWRITE was planning its write; retry the statement");
+        }
+        // The inner INSERT uses an already normalized child. Restore the DEFAULT markers only
+        // after verifying the new writer schema and metadata identity for this planning attempt.
+        if (!pluginCtx.getNormalizedGeneratedDefaults().isEmpty()) {
+            if (statementContext.getConnectorWriteRules(targetTableIf.getId()).isEmpty()) {
+                throw new AnalysisException("Missing generated column rules while re-binding INSERT OVERWRITE");
+            }
+            statementContext.setConnectorGeneratedDefaults(targetTableIf.getId(),
+                    pluginCtx.getNormalizedGeneratedDefaults());
         }
     }
 

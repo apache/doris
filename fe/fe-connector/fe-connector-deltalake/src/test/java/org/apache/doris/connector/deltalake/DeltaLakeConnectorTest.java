@@ -74,6 +74,9 @@ class DeltaLakeConnectorTest {
     void supportsFullColumnAnalysisOnly() throws Exception {
         try (Connector delta = connector()) {
             Assertions.assertTrue(delta.getCapabilities().contains(ConnectorCapability.SUPPORTS_COLUMN_AUTO_ANALYZE));
+            Assertions.assertTrue(delta.getCapabilities().contains(ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS));
+            Assertions.assertTrue(delta.getCapabilities().contains(ConnectorCapability.SUPPORTS_MODIFY_COLUMN_DEFAULT));
+            Assertions.assertTrue(delta.getCapabilities().contains(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS));
             Assertions.assertFalse(delta.getCapabilities().contains(ConnectorCapability.SUPPORTS_SAMPLE_ANALYZE));
         }
     }

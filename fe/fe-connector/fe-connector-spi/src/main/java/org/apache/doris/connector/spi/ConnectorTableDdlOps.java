@@ -102,4 +102,12 @@ public interface ConnectorTableDdlOps {
         throw new DorisConnectorException(
                 "SET TABLE PROPERTIES not supported");
     }
+
+    /**
+     * Atomically replace the ordered logical clustering keys. An empty list means CLUSTER BY NONE.
+     * Implementations resolve names on the current table version and reject unsupported layouts.
+     */
+    default void setClusteringColumns(ConnectorSession session, ConnectorTableHandle handle, List<String> columns) {
+        throw new DorisConnectorException("ALTER TABLE CLUSTER BY not supported");
+    }
 }

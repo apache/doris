@@ -93,6 +93,7 @@ import io.delta.kernel.internal.rowtracking.MaterializedRowTrackingColumn;
 import io.delta.kernel.internal.snapshot.LogSegment;
 import io.delta.kernel.internal.tablefeatures.TableFeature;
 import io.delta.kernel.internal.tablefeatures.TableFeatures;
+import io.delta.kernel.internal.types.TypeWideningChecker;
 import io.delta.kernel.internal.util.ColumnMapping;
 import io.delta.kernel.internal.util.ColumnMapping.ColumnMappingMode;
 import io.delta.kernel.internal.util.FileNames;
@@ -112,6 +113,7 @@ import io.delta.kernel.types.BooleanType;
 import io.delta.kernel.types.DataType;
 import io.delta.kernel.types.DateType;
 import io.delta.kernel.types.DecimalType;
+import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.IntegerType;
 import io.delta.kernel.types.LongType;
 import io.delta.kernel.types.MapType;
@@ -120,6 +122,7 @@ import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
 import io.delta.kernel.types.TimestampNTZType;
 import io.delta.kernel.types.TimestampType;
+import io.delta.kernel.types.TypeChange;
 import io.delta.kernel.types.VariantType;
 import io.delta.kernel.utils.CloseableIterable;
 import io.delta.kernel.utils.CloseableIterator;
@@ -206,13 +209,42 @@ final class DeltaKernelCompat {
     static CreateResult createTable(Engine engine, String tablePath, CreateTableTransactionBuilder builder,
             DataLayoutSpec layout, Map<String, String> properties, String description, DeltaLakeCatalogType catalog,
             DeltaLakeCommitReceipt.Source source) {
+        return createTable(engine, tablePath, builder, layout, properties, description, catalog, source, Map.of());
+    }
+
+    static CreateResult createTable(Engine engine, String tablePath, CreateTableTransactionBuilder builder,
+            DataLayoutSpec layout, Map<String, String> properties, String description, DeltaLakeCatalogType catalog,
+            DeltaLakeCommitReceipt.Source source, Map<String, FieldMetadata> columnMetadata) {
         var guard = new DeltaLakeCommitReceipt.Guard(source, true);
         Committer delegate = ((CreateTableTransactionBuilderImpl) builder).getCommitterOpt()
                 .orElse(DefaultFileSystemManagedTableOnlyCommitter.INSTANCE);
         builder.withCommitter(guard.wrap(delegate));
+        Map<String, String> tableProperties = new LinkedHashMap<>(properties);
+        String enable = tableProperties.remove(DeltaLakeColumnDefaults.PROPERTY);
+        if (enable != null && !"supported".equalsIgnoreCase(enable)) {
+            throw new DorisConnectorException("Expected supported for " + DeltaLakeColumnDefaults.PROPERTY);
+        }
         TransactionImpl transaction = (TransactionImpl) builder.withDataLayoutSpec(layout)
-                .withTableProperties(properties).withMaxRetries(0).build(engine);
+                .withTableProperties(tableProperties).withMaxRetries(0).build(engine);
         Metadata metadata = preparedMetadata(transaction, description);
+        if (enable != null || !columnMetadata.isEmpty()) {
+            // Kernel's default validator requires Iceberg V3. The native sink receives fully materialized
+            // columns. Attach expressions to the mapped fields in the same version-zero commit.
+            List<StructField> fields = new ArrayList<>();
+            for (StructField field : metadata.getSchema().fields()) {
+                FieldMetadata extra = columnMetadata.get(field.getName());
+                fields.add(extra == null ? field : field.withNewMetadata(FieldMetadata.builder()
+                        .fromMetadata(field.getMetadata()).fromMetadata(extra).build()));
+            }
+            metadata = metadata.withNewSchema(new StructType(fields));
+            Protocol protocol = upgradeProtocol(transaction.getProtocol(), metadata,
+                    enable != null || DeltaLakeColumnDefaults.present(metadata.getSchema()))
+                    .orElse(transaction.getProtocol());
+            transaction = new TransactionImpl(true, transaction.getDataPath(), Optional.empty(), ENGINE_INFO,
+                    Operation.CREATE_TABLE, Optional.of(protocol), Optional.of(metadata), transaction.getCommitter(),
+                    Optional.empty(), transaction.getEffectiveClusteringColumns(), Optional.of(0), 0,
+                    System::currentTimeMillis);
+        }
         validateDdl(tablePath, transaction.getProtocol(), metadata, catalog);
         try {
             commitDdl(engine, transaction, guard);
@@ -253,7 +285,16 @@ final class DeltaKernelCompat {
     }
 
     static void updateSchema(AlterTarget target, Function<Snapshot, StructType> evolve) {
-        alterTable(target, snapshot -> {
+        updateSchema(target, evolve, false);
+    }
+
+    static void editExistingSchema(AlterTarget target, Function<Snapshot, StructType> evolve) {
+        updateSchema(target, evolve, true);
+    }
+
+    private static void updateSchema(AlterTarget target, Function<Snapshot, StructType> evolve,
+            boolean requireSameSchema) {
+        alterTable(target, requireSameSchema, snapshot -> {
             StructType updated = evolve.apply(snapshot);
             if (ColumnMapping.getColumnMappingMode(snapshot.getTableProperties()) == ColumnMappingMode.NONE) {
                 return updateUnmappedSchema((SnapshotImpl) snapshot, updated);
@@ -261,10 +302,13 @@ final class DeltaKernelCompat {
             // Kernel otherwise uses the logical name as the physical name for additions to an existing table.
             // After a rename or drop that name can still identify a different column in older Parquet files.
             Metadata proposed = snapshot.getMetadata().withNewSchema(updated);
-            StructType mapped = ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true)
-                    .orElse(proposed).getSchema();
+            Metadata mapped = ColumnMapping.updateColumnMappingMetadataIfNeeded(proposed, true).orElse(proposed);
+            if (snapshot.getProtocol().supportsFeature(TableFeatures.ALLOW_COLUMN_DEFAULTS_W_FEATURE)
+                    || DeltaLakeColumnDefaults.present(updated)) {
+                return updateMappedDefaults((SnapshotImpl) snapshot, mapped);
+            }
             return (TransactionImpl) snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
-                    .withUpdatedSchema(mapped).withMaxRetries(0).build(target.engine());
+                    .withUpdatedSchema(mapped.getSchema()).withMaxRetries(0).build(target.engine());
         });
     }
 
@@ -273,12 +317,29 @@ final class DeltaKernelCompat {
     }
 
     static void updateProperties(AlterTarget target, Map<String, String> properties) {
-        alterTable(target, snapshot -> (TransactionImpl) snapshot
-                .buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
-                .withTablePropertiesAdded(properties).withMaxRetries(0).build(target.engine()));
+        updateProperties(target, properties, null);
     }
 
-    private static void alterTable(AlterTarget target, Function<Snapshot, TransactionImpl> prepare) {
+    static void updateProperties(AlterTarget target, Map<String, String> properties, List<String> clustering) {
+        alterTable(target, clustering != null, snapshot -> {
+            var builder = snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.MANUAL_UPDATE)
+                    .withTablePropertiesAdded(properties).withMaxRetries(0);
+            if (clustering != null) {
+                Map<String, StructField> fields = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+                snapshot.getSchema().fields().forEach(field -> fields.put(field.getName(), field));
+                if (clustering.isEmpty() && !TableFeatures.isClusteringTableFeatureSupported(snapshot.getProtocol())) {
+                    throw new DorisConnectorException("Cannot clear clustering on an unclustered Delta Lake table");
+                }
+                builder.withClusteringColumns(clustering.isEmpty() ? List.of()
+                        : DeltaLakeDdl.layoutColumns(clustering, fields));
+            }
+            return (TransactionImpl) builder.build(target.engine());
+        });
+    }
+
+    private static void alterTable(AlterTarget target, boolean requireSameSchema,
+            Function<Snapshot, TransactionImpl> prepare) {
+        StructType initialSchema = null;
         String tablePath = target.path();
         Engine engine = target.engine();
         for (int retries = 0; ; retries++) {
@@ -291,7 +352,16 @@ final class DeltaKernelCompat {
             if (!target.id().equals(tableId(snapshot))) {
                 throw new DorisConnectorException("Delta table was replaced during ALTER TABLE: " + tablePath);
             }
+            // A concurrent DROP + ADD can bind the same logical path to a new physical field.
+            // Do not replay a destructive edit on that field. Independent top-level additions can rebase.
+            if (requireSameSchema && initialSchema != null && !initialSchema.equals(snapshot.getSchema())) {
+                throw new DorisConnectorException("Delta schema changed during ALTER TABLE, retry the statement");
+            }
+            initialSchema = snapshot.getSchema();
             validateAppend(snapshot, target.catalog());
+            if (DeltaLakeWriteRules.required(snapshot)) {
+                throw new DorisConnectorException("Delta Lake ALTER cannot change generatedColumns dependencies");
+            }
             var guard = new DeltaLakeCommitReceipt.Guard(target.source(), false);
             Snapshot wrapped = withCommitter(engine, snapshot, guard.wrap(snapshot.getCommitter()));
             TransactionImpl transaction = prepare.apply(wrapped);
@@ -389,19 +459,47 @@ final class DeltaKernelCompat {
     }
 
     private static TransactionImpl updateUnmappedSchema(SnapshotImpl snapshot, StructType updated) {
-        // Kernel's withUpdatedSchema requires field IDs. On an unmapped table we only allow insertion of
-        // nullable fields or a top-level comment edit, which can be validated by exact logical identity.
-        validateUnmappedChange(snapshot.getSchema(), updated);
+        // Kernel's withUpdatedSchema requires field IDs. An unmapped field is identified by its exact
+        // name in its parent. Match siblings by name, never by ordinal, even after a reorder.
+        updated = evolveUnmapped(snapshot, snapshot.getSchema(), updated);
         Metadata metadata = snapshot.getMetadata().withNewSchema(updated);
         // Kernel matches whole flattened paths using dots that cannot span multiple line breaks.
         new SchemaIterable(updated).stream().map(element -> element.getField().getName())
                 .filter(name -> INVALID_UNMAPPED_NAME.matcher(name).find()).findFirst().ifPresent(name -> {
                     throw new DorisConnectorException("Invalid Delta column name without column mapping: " + name);
                 });
-        SchemaUtils.validateSchema(updated, false, false, false);
+        SchemaUtils.validateSchema(DeltaLakeColumnDefaults.withoutDefaults(updated), false, false, false);
+        return schemaTransaction(snapshot, metadata);
+    }
+
+    private static TransactionImpl updateMappedDefaults(SnapshotImpl snapshot, Metadata mapped) {
+        // Use the same by-ID validation and history builder as Kernel's mapped schema update.
+        // Only the default expressions are validated by Doris instead of the Iceberg-specific parser.
+        StructType schema = mapped.getSchema();
+        SchemaUtils.validateSchema(DeltaLakeColumnDefaults.withoutDefaults(schema), true, false, false);
+        SchemaUtils.validatePartitionColumns(schema, snapshot.getPartitionColumnNames());
+        Set<String> clustering = new HashSet<>();
+        for (Column column : snapshot.getPhysicalClusteringColumns().orElse(List.of())) {
+            String[] parts = column.getNames();
+            clustering.add(parts[parts.length - 1]);
+        }
+        var widened = SchemaUtils.validateSchemaEvolutionById(snapshot.getSchema(), schema, clustering,
+                Math.toIntExact(TableConfig.COLUMN_MAPPING_MAX_COLUMN_ID.fromMetadata(snapshot.getMetadata())),
+                false, TableConfig.ICEBERG_WRITER_COMPAT_V1_ENABLED.fromMetadata(mapped),
+                TableConfig.TYPE_WIDENING_ENABLED.fromMetadata(mapped));
+        return schemaTransaction(snapshot, widened.map(mapped::withNewSchema).orElse(mapped));
+    }
+
+    private static Optional<Protocol> upgradeProtocol(Protocol current, Metadata metadata, boolean enableDefaults) {
+        Set<TableFeature> features = enableDefaults ? Set.of(TableFeatures.ALLOW_COLUMN_DEFAULTS_W_FEATURE) : Set.of();
+        return TableFeatures.autoUpgradeProtocolBasedOnMetadata(metadata, features, current)
+                .map(result -> mergeRestoreProtocol(current, result._1));
+    }
+
+    private static TransactionImpl schemaTransaction(SnapshotImpl snapshot, Metadata metadata) {
         MaterializedRowTrackingColumn.throwIfColumnNamesConflictWithSchema(metadata);
-        Optional<Protocol> upgrade = TableFeatures.autoUpgradeProtocolBasedOnMetadata(metadata,
-                Set.of(), snapshot.getProtocol()).map(result -> result._1);
+        Optional<Protocol> upgrade = upgradeProtocol(snapshot.getProtocol(), metadata,
+                DeltaLakeColumnDefaults.present(metadata.getSchema()));
         TableFeatures.validateKernelCanWriteToTable(upgrade.orElse(snapshot.getProtocol()), metadata,
                 snapshot.getPath());
         return new TransactionImpl(false, snapshot.getDataPath(), Optional.of(snapshot), ENGINE_INFO,
@@ -409,29 +507,71 @@ final class DeltaKernelCompat {
                 Optional.empty(), Optional.of(0), 0, System::currentTimeMillis);
     }
 
-    private static void validateUnmappedChange(StructType previous, StructType updated) {
-        boolean adding = updated.length() > previous.length();
-        int matched = 0;
-        int comments = 0;
+    static void validateWidening(Snapshot snapshot, String name, DataType from, DataType to) {
+        Protocol protocol = snapshot.getProtocol();
+        if (!TableConfig.TYPE_WIDENING_ENABLED.fromMetadata(snapshot.getMetadata())
+                || !protocol.supportsFeature(TableFeatures.TYPE_WIDENING_RW_FEATURE)) {
+            throw new DorisConnectorException("Changing Delta Lake column " + name
+                    + " requires stable typeWidening and delta.enableTypeWidening=true");
+        }
+        if (!TypeWideningChecker.isWideningSupported(from, to)
+                || !DeltaLakeFeatureCheck.supportedWidening(from, to)) {
+            throw new DorisConnectorException("Unsupported Delta Lake type widening for " + name
+                    + ": " + from + " -> " + to);
+        }
+    }
+
+    private static StructType evolveUnmapped(Snapshot snapshot, StructType previous, StructType updated) {
+        Map<String, StructField> remaining = new HashMap<>();
+        previous.fields().forEach(field -> remaining.put(field.getName(), field));
+        List<StructField> fields = new ArrayList<>(updated.length());
         for (StructField field : updated.fields()) {
-            if (matched < previous.length() && previous.at(matched).getName().equals(field.getName())) {
-                StructField old = previous.at(matched++);
-                if (old.equals(field)) {
-                    continue;
+            StructField old = remaining.remove(field.getName());
+            if (old == null) {
+                if (!field.isNullable()) {
+                    throw new DorisConnectorException("Cannot add required Delta Lake column " + field.getName());
                 }
-                if (!adding && ++comments == 1 && old.equals(field.withNewMetadata(old.getMetadata()))
-                        && old.getMetadata().equalsIgnoreKeys(field.getMetadata(), Set.of("comment"))) {
-                    continue;
-                }
-            } else if (adding && field.isNullable()) {
-                continue;
+                fields.add(field);
+            } else {
+                fields.add(evolveUnmappedField(snapshot, old, field));
             }
-            throw new DorisConnectorException("Unsupported unmapped Delta schema change at " + field.getName()
-                    + ": only nullable columns may be added or one column comment changed");
         }
-        if (matched != previous.length()) {
-            throw new DorisConnectorException("Unmapped Delta schema changes must preserve existing columns and order");
+        if (!remaining.isEmpty()) {
+            throw new DorisConnectorException("Unmapped Delta schema changes must preserve existing columns: "
+                    + remaining.keySet());
         }
+        return new StructType(fields);
+    }
+
+    private static StructField evolveUnmappedField(Snapshot snapshot, StructField old, StructField field) {
+        if (old.equals(field)) {
+            return old;
+        }
+        if ((old.isNullable() && !field.isNullable()) || !old.getTypeChanges().equals(field.getTypeChanges())
+                || !old.getMetadata().equalsIgnoreKeys(field.getMetadata(), Set.of("comment",
+                        DeltaLakeColumnDefaults.KEY))) {
+            throw new DorisConnectorException("Invalid unmapped Delta schema change at " + old.getName());
+        }
+        DataType from = old.getDataType();
+        DataType to = field.getDataType();
+        if (from.equals(to)) {
+            return field;
+        }
+        if (from instanceof StructType a && to instanceof StructType b) {
+            return field.withDataType(evolveUnmapped(snapshot, a, b));
+        }
+        if (from instanceof ArrayType a && to instanceof ArrayType b) {
+            return field.withDataType(new ArrayType(evolveUnmappedField(snapshot, a.getElementField(),
+                    b.getElementField())));
+        }
+        if (from instanceof MapType a && to instanceof MapType b) {
+            return field.withDataType(new MapType(evolveUnmappedField(snapshot, a.getKeyField(), b.getKeyField()),
+                    evolveUnmappedField(snapshot, a.getValueField(), b.getValueField())));
+        }
+        validateWidening(snapshot, field.getName(), from, to);
+        List<TypeChange> changes = new ArrayList<>(old.getTypeChanges());
+        changes.add(new TypeChange(from, to));
+        return field.withTypeChanges(changes);
     }
 
     private static void commitDdl(Engine engine, TransactionImpl transaction, DeltaLakeCommitReceipt.Guard guard) {
@@ -1889,6 +2029,26 @@ final class DeltaKernelCompat {
         return new WriteAttempt(pinned, mixedCdf, catalog != null);
     }
 
+    private static Transaction dataTransaction(Engine engine, Snapshot snapshot, int retries) {
+        if (!DeltaLakeWriteRules.required(snapshot)) {
+            return snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE).withMaxRetries(retries)
+                    .build(engine);
+        }
+        // Kernel's data transform cannot compute generated columns. The engine has already bound the
+        // projections for every new row. The only other actions here preserve rows or remove them.
+        // Keep the snapshot, committer, protocol, OCC and all unrelated writer feature checks intact.
+        TableFeatures.validateKernelCanReadTheTable(snapshot.getProtocol(), snapshot.getPath());
+        for (TableFeature feature : snapshot.getProtocol().getImplicitlyAndExplicitlySupportedFeatures()) {
+            if (feature != TableFeatures.GENERATED_COLUMNS_W_FEATURE
+                    && !feature.hasKernelWriteSupport(snapshot.getMetadata())) {
+                throw new DorisConnectorException("Unsupported Delta Lake writer feature: " + feature.featureName());
+            }
+        }
+        return new TransactionImpl(false, snapshot.getDataPath(), Optional.of((SnapshotImpl) snapshot), ENGINE_INFO,
+                Operation.WRITE, Optional.empty(), Optional.empty(), snapshot.getCommitter(), Optional.empty(),
+                Optional.empty(), Optional.of(retries), 0, System::currentTimeMillis);
+    }
+
     record WriteAttempt(Snapshot snapshot, boolean mixedCdf, boolean managed) {
         TransactionCommitResult commit(Engine engine, DeltaLakeWriteSchema schema,
                 Collection<TDeltaLakeCommitData> files, FileRemovals removals, boolean selfRead) throws IOException {
@@ -1916,8 +2076,7 @@ final class DeltaKernelCompat {
                     throw new DorisConnectorException("Delta " + opName + " row ID allocation overflow", e);
                 }
             }
-            Transaction txn = snapshot.buildUpdateTableTransaction(ENGINE_INFO, Operation.WRITE)
-                    .withMaxRetries(removals == null && !managed && !selfRead ? 10 : 0).build(engine);
+            Transaction txn = dataTransaction(engine, snapshot, removals == null && !managed && !selfRead ? 10 : 0);
             Row state = txn.getTransactionState(engine);
             List<Row> actions = new ArrayList<>(files.size() + (removals == null ? 0 : removals.actions.size()));
             if (removals != null) {
@@ -2553,6 +2712,27 @@ final class DeltaKernelCompat {
         DeltaLakeWriterFeatureCheck.check(metadata.getId(), catalogType, protocol.getMinWriterVersion(),
                 protocol.getWriterFeatures(), TableFeatures.hasCheckConstraints(metadata),
                 new SchemaIterable(metadata.getSchema()).stream().map(SchemaIterable.SchemaElement::getField));
+        new SchemaIterable(metadata.getSchema()).stream()
+                .filter(element -> element.getField().getMetadata().contains(DeltaLakeWriteRules.GENERATION))
+                .forEach(element -> {
+                    var field = element.getField();
+                    if (!element.isStructField() || element.getParentStructFieldAndPath().isPresent()
+                            || !(field.getMetadata().get(DeltaLakeWriteRules.GENERATION) instanceof String sql)
+                            || sql.isBlank() || field.getMetadata().contains(DeltaLakeColumnDefaults.KEY)) {
+                        throw new DorisConnectorException("Invalid Delta Lake generatedColumns field: "
+                                + element.getNamePath());
+                    }
+                });
+        new SchemaIterable(metadata.getSchema()).stream()
+                .filter(element -> element.getField().getMetadata().contains(DeltaLakeColumnDefaults.KEY))
+                .forEach(element -> {
+                    if (!protocol.supportsFeature(TableFeatures.ALLOW_COLUMN_DEFAULTS_W_FEATURE)
+                            || !element.isStructField() || element.getParentStructFieldAndPath().isPresent()) {
+                        throw new DorisConnectorException("Delta Lake CURRENT_DEFAULT requires allowColumnDefaults "
+                                + "and a top-level column: " + element.getNamePath());
+                    }
+                    DeltaLakeColumnDefaults.forWrite(element.getField());
+                });
     }
 
     static void checkAppendOnly(Metadata metadata, boolean isOverwrite) {

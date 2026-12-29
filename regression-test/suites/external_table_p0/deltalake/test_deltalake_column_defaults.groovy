@@ -1,0 +1,61 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_deltalake_column_defaults", "p0,external,deltalake,external_docker") {
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableDeltaLakeTest"))) {
+        return
+    }
+    def support = this.evaluate(new File(context.file.parentFile, "fixtures/delete_support.groovy")).newInstance(delegate)
+    support.filesystem("delta_default_columns", "m7_defaults")
+    support.withSpark("m7_defaults") { reference, actions ->
+        sql "drop table if exists update_clock"
+        test {
+            sql """create table update_clock (id int, updated datetime(6) default current_timestamp(6)
+                   on update current_timestamp(6))"""
+            exception "ON UPDATE is not supported for external column"
+        }
+        sql "drop table if exists with_defaults"
+        String remote = "delta.`${support.warehouse}/m7_defaults/with_defaults`"
+        sql """create table with_defaults (id int, n int not null default '7', label string default 'start')
+                properties ('delta.columnMapping.mode'='name')"""
+        sql "insert into with_defaults (id) values (1)"
+        sql "insert into with_defaults (id, label) values (2, null)"
+        sql "insert into with_defaults values (3, default, default)"
+        sql "alter table with_defaults add column extra int null"
+        sql "alter table with_defaults modify column extra int default '42'"
+        sql "insert into with_defaults (id) select 4"
+        sql "alter table with_defaults modify column n int default '9'"
+        sql "insert into with_defaults (id, label) values (5, 'doris')"
+        test {
+            sql "alter table with_defaults add column bad int default '4'"
+            exception "ADD COLUMN cannot set DEFAULT"
+        }
+        assertSparkDorisResultEquals(reference("""select * from values
+                (1,7,'start',null), (2,7,null,null), (3,7,'start',null), (4,7,'start',42), (5,9,'doris',42)
+                as expected(id, n, label, extra) order by id"""), sql("select * from with_defaults order by id"))
+        assertSparkDorisResultEquals(reference("select * from ${remote} order by id"),
+                sql("select * from with_defaults order by id"))
+        reference("insert into ${remote} (id) values (6)")
+        reference("alter table ${remote} alter column label set default 'spark'")
+        sql "refresh table with_defaults"
+        sql "insert into with_defaults (id) values (7)"
+        assertSparkDorisResultEquals(reference("select * from ${remote} order by id"),
+                sql("select * from with_defaults order by id"))
+        assertSparkDorisResultEquals(reference("select 7, 9, 'spark', 42"),
+                sql("select * from with_defaults where id = 7"))
+    }
+}

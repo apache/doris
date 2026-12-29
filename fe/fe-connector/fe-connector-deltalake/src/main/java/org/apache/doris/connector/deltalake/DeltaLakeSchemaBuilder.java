@@ -50,6 +50,7 @@ import org.apache.thrift.TSerializer;
 import org.apache.thrift.protocol.TBinaryProtocol;
 
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.List;
@@ -102,7 +103,8 @@ final class DeltaLakeSchemaBuilder {
         }
         snapshot.getClusteringColumnInfos().filter(columnsInfo -> !columnsInfo.isEmpty()).ifPresent(columnsInfo ->
                 tableProperties.put(DeltaLakeDdl.CLUSTERING_COLUMNS, columnsInfo.stream()
-                        .map(info -> String.join(".", info.getLogicalColumn().getNames()))
+                        .map(info -> Arrays.stream(info.getLogicalColumn().getNames())
+                                .map(DeltaLakeDdl::clusteringIdentifier).collect(Collectors.joining(".")))
                         .collect(Collectors.joining(","))));
         DeltaLakePartitionValues.partitionKeysCsv(snapshot.getPartitionColumnNames())
                 .ifPresent(keys -> tableProperties.put(ConnectorTableSchema.PARTITION_COLUMNS_KEY, keys));
@@ -118,7 +120,17 @@ final class DeltaLakeSchemaBuilder {
         // Nereids rejects a cast from a nullable struct child to a required child even when
         // each written value is non-null. Allow it in the expression type and enforce the actual
         // constraints per row in the BE using writeSchema().
-        return columns(snapshot, true, true, true);
+        List<ConnectorColumn> columns = columns(snapshot, true, true, true);
+        for (int i = 0; i < columns.size(); i++) {
+            StructField field = snapshot.getSchema().at(i);
+            if (field.getMetadata().contains(DeltaLakeWriteRules.GENERATION)) {
+                // The generated value is evaluated over the coerced target row, after initial slot binding.
+                columns.set(i, columns.get(i).withDefaultValueSql("NULL"));
+            } else if (field.getMetadata().contains(DeltaLakeColumnDefaults.KEY)) {
+                columns.set(i, columns.get(i).withDefaultValueSql(DeltaLakeColumnDefaults.forWrite(field)));
+            }
+        }
+        return columns;
     }
 
     private static List<ConnectorColumn> columns(Snapshot snapshot, boolean mapTimestampTz, boolean mapVarbinary,

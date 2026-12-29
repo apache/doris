@@ -44,6 +44,16 @@ public final class ConnectorWriteSchemaUtils {
     private ConnectorWriteSchemaUtils() {
     }
 
+    // MERGE can have different explicit column sets in each branch. Recompute generated columns from
+    // the chosen post-image and reject direct assignments before those branches are combined.
+    static void rejectGeneratedAssignment(ConnectContext context, ExternalTable table, String name) {
+        if (context.getStatementContext().getConnectorWriteRules(table.getId())
+                .map(rules -> rules.getGeneratedColumns().keySet().stream().anyMatch(name::equalsIgnoreCase))
+                .orElse(false)) {
+            throw new AnalysisException("Cannot assign generated column " + name + " in UPDATE or MERGE");
+        }
+    }
+
     static List<Column> pinAndGet(ConnectContext context, ExternalTable table) {
         if (!(table instanceof PluginDrivenExternalTable)) {
             return table.getBaseSchema(true);

@@ -121,6 +121,10 @@ public class ExternalRowLevelUpdatePlanBuilder {
         // afterwards so a cached identity can never fence output bound from a newer connector generation.
         PluginDrivenExternalTable table = (PluginDrivenExternalTable) target;
         PluginDrivenExternalTable.WriteSchemaSnapshot writeSchema = table.getWriteSchemaSnapshot();
+        for (EqualTo assignment : assignments) {
+            List<String> parts = ((UnboundSlot) assignment.left()).getNameParts();
+            ConnectorWriteSchemaUtils.rejectGeneratedAssignment(ctx, table, parts.get(parts.size() - 1));
+        }
         List<EqualTo> resolvedAssignments = assignments.stream()
                 .map(assignment -> (EqualTo) assignment.withChildren(ImmutableList.of(
                         assignment.left(),

@@ -46,7 +46,8 @@ class DeltaLakeWriterFeatureCheckTest {
         Set<String> writerFeatures = Set.of("columnMapping", "timestampNtz", "typeWidening", "typeWidening-preview",
                 "v2Checkpoint", "deletionVectors", "changeDataFeed", "vacuumProtocolCheck", "appendOnly",
                 "rowTracking", "inCommitTimestamp", "domainMetadata", "materializePartitionColumns", "clustering",
-                "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants");
+                "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants",
+                "allowColumnDefaults", "generatedColumns", "checkConstraints", "identityColumns");
         Metadata metadata = metadata(NOT_NULL, Map.of());
         DeltaKernelCompat.checkWriterFeatures(protocol(writerFeatures), metadata, DeltaLakeCatalogType.FILESYSTEM);
         // Older protocols implicitly support features such as generated columns without actually using them.
@@ -67,8 +68,7 @@ class DeltaLakeWriterFeatureCheckTest {
 
     @Test
     void rejectsAllUnsupportedAndUnknownWriterFeaturesByName() {
-        Set<String> unsupported = Set.of("checkConstraints", "generatedColumns", "identityColumns",
-                "allowColumnDefaults", "icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
+        Set<String> unsupported = Set.of("icebergCompatV2", "icebergCompatV3", "icebergWriterCompatV1",
                 "icebergWriterCompatV3", "collations", "collations-preview", "geospatial", "checkpointProtection",
                 "futureWriterFeature");
         Metadata metadata = metadata(NOT_NULL, Map.of());
@@ -104,7 +104,7 @@ class DeltaLakeWriterFeatureCheckTest {
     }
 
     @Test
-    void rejectsConstraintsAndGeneratedAndIdentityMetadataOnLegacyTables() {
+    void rejectsConstraintsAndIdentityMetadataOnLegacyTables() {
         FieldMetadata generated = FieldMetadata.builder().putString("delta.generationExpression", "id + 1").build();
         FieldMetadata identity = FieldMetadata.builder().putLong("delta.identity.start", 1)
                 .putLong("delta.identity.step", 1).putBoolean("delta.identity.allowExplicitInsert", false).build();
@@ -115,7 +115,11 @@ class DeltaLakeWriterFeatureCheckTest {
                 () -> DeltaKernelCompat.checkWriterFeatures(new Protocol(2, 6), metadata,
                         DeltaLakeCatalogType.FILESYSTEM));
         Assertions.assertTrue(error.getMessage().contains("checkConstraints"));
-        Assertions.assertTrue(error.getMessage().contains("generatedColumns"));
+        StructType onlyGenerated = NOT_NULL.add("incremented", IntegerType.INTEGER, generated);
+        DeltaKernelCompat.checkWriterFeatures(new Protocol(1, 4), metadata(onlyGenerated, Map.of()),
+                DeltaLakeCatalogType.FILESYSTEM);
+        Assertions.assertThrows(DorisConnectorException.class, () -> DeltaKernelCompat.checkWriterFeatures(
+                protocol(Set.of("invariants")), metadata(onlyGenerated, Map.of()), DeltaLakeCatalogType.FILESYSTEM));
         Assertions.assertTrue(error.getMessage().contains("identityColumns"));
     }
 

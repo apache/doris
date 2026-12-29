@@ -1069,6 +1069,15 @@ public class BindSink implements AnalysisRuleFactory {
                     Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER), materializedStaticPartitionValues);
             LogicalProject<?> fullOutputProject =
                     getOutputProjectByCoercion(targetWriteSchema, child, columnToOutput);
+            var rules = ctx.statementContext.getConnectorWriteRules(table.getId());
+            if (!sink.isRewrite() && rules.isPresent()) {
+                Set<String> supplied = Sets.newTreeSet(String.CASE_INSENSITIVE_ORDER);
+                bindColumns.forEach(column -> supplied.add(column.getName()));
+                supplied.addAll(staticPartitionColNames);
+                ctx.statementContext.getConnectorGeneratedDefaults(table.getId()).forEach(supplied::remove);
+                return boundSink.withChildAndUpdateOutput(ConnectorWriteRuleBinder.apply(rules.get(),
+                        ctx.cascadesContext, fullOutputProject, targetWriteSchema, supplied, false));
+            }
             return boundSink.withChildAndUpdateOutput(fullOutputProject);
         }
         // Name-mapped connector tables (JDBC / ES): keep columns in user-specified order because the

@@ -225,11 +225,13 @@ class DeltaLakeDdlTest {
             metadata.createDatabase(null, "db", Map.of());
             for (var invalid : List.of(
                     table("../escape"), table("t").columns(List.of()),
+                    table("t").columns(List.of(new ConnectorColumn("m", ConnectorType.mapOf(
+                            ConnectorType.arrayOf(ConnectorType.of("VARIANT")), ID.getType()), "", true, null))),
                     table("t").columns(List.of(ID, new ConnectorColumn("id", ID.getType(), "", true, null))),
                     table("t").columns(List.of(new ConnectorColumn("n", ID.getType(), "", true, null, false, true))),
                     table("t").columns(List.of(
                             new ConnectorColumn("n", ID.getType(), "", true, null, false, false, true))),
-                    table("t").columns(List.of(new ConnectorColumn("n", ID.getType(), "", true, "1"))),
+                    table("t").columns(List.of(new ConnectorColumn("n", ID.getType(), "", true, "2147483648"))),
                     table("t").columns(List.of(ID.withDefaultValueSql("NULL"))),
                     table("t").bucketSpec(new ConnectorBucketSpec(List.of("id"), 4, "hash")),
                     table("t").sortOrder(List.of(new ConnectorSortField("id", true, false))),
@@ -247,7 +249,7 @@ class DeltaLakeDdlTest {
                     table("t").properties(Map.of("delta.inCommitTimestampEnablementTimestamp", "1")),
                     table("t").properties(Map.of("delta.inCommitTimestampEnablementVersion", "1")),
                     table("t").properties(Map.of("delta.constraints.positive", "ID > 0")),
-                    table("t").properties(Map.of("delta.feature.allowColumnDefaults", "supported")),
+                    table("t").properties(Map.of("delta.feature.allowColumnDefaults", "disabled")),
                     table("t").properties(Map.of("delta.appendOnly", "invalid-boolean")))) {
                 Assertions.assertThrows(DorisConnectorException.class,
                         () -> metadata.createTable(null, invalid.build()), invalid.build().toString());

@@ -1,0 +1,118 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+suite("test_deltalake_generated_columns", "p0,external,deltalake,external_docker") {
+    if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enableDeltaLakeTest"))) {
+        return
+    }
+    def support = this.evaluate(new File(context.file.parentFile, "fixtures/delete_support.groovy")).newInstance(delegate)
+    support.filesystem("delta_generated", "m7_generated")
+    support.withSpark("m7_generated") { reference, actions ->
+        sql "drop table if exists generated_by_doris"
+        sql """create table generated_by_doris (id int, x int, doubled int generated always as (x * 2))"""
+        sql "insert into generated_by_doris (id, x) values (1, 9)"
+        String created = "delta.`${support.warehouse}/m7_generated/generated_by_doris`"
+        reference("insert into ${created} (id, x) values (2, 10)")
+        sql "refresh table generated_by_doris"
+        assertSparkDorisResultEquals(reference("select id, x, x * 2 from ${created} order by id"),
+                sql("select * from generated_by_doris order by id"))
+        sql "drop table if exists incompatible_generation"
+        test {
+            sql "create table incompatible_generation (id int, f double generated always as (id))"
+            exception "Generated expression type does not match column f"
+        }
+        sql "drop table if exists generated_predicate"
+        sql """create table generated_predicate (id int, X int, flag boolean generated always as
+                ((`x` > 0 and `x` < 10) or `x` is null))"""
+        sql "insert into generated_predicate (id, x) values (1, 0), (2, 4), (3, 12), (4, null)"
+        String predicateTable = "delta.`${support.warehouse}/m7_generated/generated_predicate`"
+        reference("insert into ${predicateTable} (id, x) values (5, 9), (6, 10)")
+        sql "refresh table generated_predicate"
+        assertSparkDorisResultEquals(reference("""select id, x, cast((x > 0 and x < 10) or x is null as int)
+                from ${predicateTable} order by id"""),
+                sql("select id, x, cast(flag as int) from generated_predicate order by id"))
+
+        sql "drop table if exists generated_names"
+        sql """create table generated_names (`group` int, `a.b` int, label varchar(10),
+                combined int generated always as (`group` + `a.b`),
+                copied string generated always as (label), tag string generated always as ('fixed'))
+                properties ('delta.columnMapping.mode'='name')"""
+        sql "insert into generated_names (`group`, `a.b`, label) values (1, 4, 'east')"
+        String names = "delta.`${support.warehouse}/m7_generated/generated_names`"
+        reference("insert into ${names} (`group`, `a.b`, label) values (2, 6, 'west')")
+        sql "refresh table generated_names"
+        assertSparkDorisResultEquals(reference("select `group` + `a.b`, label, 'fixed' from ${names} order by `group`"),
+                sql("select combined, copied, tag from generated_names order by `group`"))
+
+        sql "drop table if exists generated_from_partition"
+        sql """create table generated_from_partition (id int, region string,
+                missing boolean generated always as (region is null)) partition by list(region) ()"""
+        sql "insert into generated_from_partition (id, region) values (1, ''), (2, null), (3, 'east')"
+        String partitions = "delta.`${support.warehouse}/m7_generated/generated_from_partition`"
+        assertSparkDorisResultEquals(reference("select id, region, cast(region is null as int) from ${partitions} order by id"),
+                sql("select id, region, cast(missing as int) from generated_from_partition order by id"))
+
+        sql "drop table if exists generated_partition"
+        sql """create table generated_partition (id int, source_region string,
+                region string generated always as (source_region)) partition by list(region) ()"""
+        def initial = sql('select max(version) from `generated_partition$history`')
+        test {
+            sql "insert into generated_partition (id, source_region) values (1, '')"
+            exception "Empty generated partition value"
+        }
+        assertEquals(initial, sql('select max(version) from `generated_partition$history`'))
+
+        sql "drop table if exists derived_values"
+        String remote = "delta.`${support.warehouse}/m7_generated/derived_values`"
+        reference("""create table ${remote} (id int, x int, doubled int generated always as (x * 2))
+                    using delta""")
+        sql "refresh catalog delta_generated"
+        sql "insert into derived_values (id, x) values (1, 4), (2, null)"
+        sql "insert into derived_values values (3, 12, 24), (4, null, null)"
+        sql "insert into derived_values values (7, 13, default)"
+        assertSparkDorisResultEquals(reference("select 7, 13, 26"),
+                sql("select * from derived_values where id = 7"))
+        test {
+            sql "insert into derived_values values (8, 13, default), (9, 12, 24)"
+            exception "Cannot mix DEFAULT"
+        }
+        def before = sql('select max(version) from `derived_values$history`')
+        test {
+            sql "insert into derived_values values (5, 6, 12), (6, 6, null)"
+            exception "Generated column mismatch"
+        }
+        assertEquals(before, sql('select max(version) from `derived_values$history`'))
+        sql "update derived_values set x = x + 1 where id = 1"
+        test {
+            sql "update derived_values set doubled = 777 where id = 3"
+            exception "Cannot assign generated column"
+        }
+        sql """merge into derived_values d using (select 3 as id, 20 as x union all select 5, 30) s
+               on d.id = s.id when matched then update set x = s.x
+               when not matched then insert (id, x) values (s.id, s.x)"""
+        reference("insert into ${remote} (id,x) values (6, 100)")
+        sql "refresh table derived_values"
+        assertSparkDorisResultEquals(reference("select id, x, x * 2 from ${remote} order by id"),
+                sql("select id, x, doubled from derived_values order by id"))
+        assertSparkDorisResultEquals(reference("select * from ${remote} order by id"),
+                sql("select * from derived_values order by id"))
+        sql "insert overwrite table derived_values values (21, 31, default), (22, null, default)"
+        assertSparkDorisResultEquals(reference("select id, x, x * 2 from ${remote} order by id"),
+                sql("select * from derived_values order by id"))
+        assertEquals(2L, sql("select count(*) from derived_values")[0][0] as long)
+    }
+}

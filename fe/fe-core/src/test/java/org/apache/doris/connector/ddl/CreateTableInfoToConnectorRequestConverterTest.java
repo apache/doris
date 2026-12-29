@@ -27,12 +27,16 @@ import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
 import org.apache.doris.connector.spi.ddl.ConnectorSortField;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
+import org.apache.doris.nereids.trees.plans.commands.CreateTableCommand;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.DefaultValue;
 import org.apache.doris.nereids.trees.plans.commands.info.DistributionDescriptor;
+import org.apache.doris.nereids.trees.plans.commands.info.GeneratedColumnDesc;
 import org.apache.doris.nereids.trees.plans.commands.info.PartitionDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.PartitionTableInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.SortFieldInfo;
@@ -40,6 +44,8 @@ import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
+import org.apache.doris.qe.AutoCloseConnectContext;
+import org.apache.doris.qe.ConnectContext;
 
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableMap;
@@ -77,6 +83,45 @@ public class CreateTableInfoToConnectorRequestConverterTest {
         Assertions.assertNull(plain.translateToCatalogStyleForSchemaChange().getConnectorDefaultValueSql());
         Assertions.assertNull(explicit.translateToCatalogStyleForSchemaChange().getConnectorDefaultValueSql());
         Assertions.assertNull(explicit.translateToCatalogStyle().getConnectorDefaultValueSql());
+    }
+
+    @Test
+    public void generatedColumnExpressionsRemainSeparateFromDefaults() {
+        ColumnDefinition id = new ColumnDefinition("id", IntegerType.INSTANCE, true);
+        ColumnDefinition out = new ColumnDefinition("derived", IntegerType.INSTANCE, true);
+        out.setGeneratedColumnDesc(new GeneratedColumnDesc("id", new UnboundSlot("id")));
+        CreateTableInfo info = stubInfo("t", Arrays.asList(id, out), null, null, "",
+                Collections.emptyMap(), false);
+        ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter.convert(info, "db");
+        Assertions.assertEquals(ImmutableMap.of("derived", "id"), request.getGeneratedColumns());
+        Assertions.assertNull(request.getColumns().get(1).getDefaultValueSql());
+    }
+
+    @Test
+    public void generatedPredicateSurvivesCreateAndWriteParsing() {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+            scope.call();
+            NereidsParser parser = new NereidsParser();
+            String predicate = "(`x` > 0 AND `x` < 10) OR `x` IS NULL";
+            CreateTableCommand create = (CreateTableCommand) parser.parseSingle(
+                    "CREATE TABLE t (x INT, flag BOOLEAN GENERATED ALWAYS AS (" + predicate + "))");
+            ConnectorCreateTableRequest request = CreateTableInfoToConnectorRequestConverter.convert(
+                    create.getCreateTableInfo(), "db");
+            String stored = request.getGeneratedColumns().get("flag");
+            Assertions.assertEquals(parser.parseExpression(predicate), parser.parseExpression(stored), stored);
+        }
+    }
+
+    @Test
+    public void onUpdateCannotBeConvertedToJustAnInsertDefault() {
+        try (AutoCloseConnectContext scope = new AutoCloseConnectContext(new ConnectContext())) {
+            scope.call();
+            CreateTableCommand create = (CreateTableCommand) new NereidsParser().parseSingle(
+                    "CREATE TABLE t (updated DATETIME(6) DEFAULT CURRENT_TIMESTAMP(6) ON UPDATE CURRENT_TIMESTAMP(6))");
+            AnalysisException error = Assertions.assertThrows(AnalysisException.class,
+                    () -> CreateTableInfoToConnectorRequestConverter.convert(create.getCreateTableInfo(), "db"));
+            Assertions.assertTrue(error.getMessage().contains("ON UPDATE"));
+        }
     }
 
     @Test

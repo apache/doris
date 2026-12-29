@@ -189,7 +189,8 @@ public final class ConnectorType {
                     throw new IllegalArgumentException("STRUCT field name count (" + fieldNames.size()
                             + ") must match child type count (" + children.size() + ")");
                 }
-                if (fieldNames.contains(null)) {
+                // List.of rejects a null lookup even when every field name is present.
+                if (fieldNames.stream().anyMatch(Objects::isNull)) {
                     throw new IllegalArgumentException("STRUCT field names must not contain null: " + fieldNames);
                 }
                 break;

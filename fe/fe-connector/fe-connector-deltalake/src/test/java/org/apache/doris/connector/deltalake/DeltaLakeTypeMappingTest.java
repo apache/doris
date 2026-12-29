@@ -64,7 +64,7 @@ class DeltaLakeTypeMappingTest {
                 Map.entry("VARIANT_COMPUTE_V2", VariantType.VARIANT));
         supported.forEach((name, expected) -> Assertions.assertEquals(expected,
                 DeltaLakeTypeMapping.toDeltaType(ConnectorType.of(name)), name));
-        for (String name : List.of("DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128")) {
+        for (String name : List.of("DECIMALV2", "DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128")) {
             Assertions.assertEquals(new DecimalType(1, 0), DeltaLakeTypeMapping.toDeltaType(
                     ConnectorType.of(name, 1, 0)));
         }
@@ -79,17 +79,35 @@ class DeltaLakeTypeMappingTest {
     @Test
     void rejectsUnsupportedOrOutOfRangeWriteTypes() {
         for (String name : List.of("JSON", "JSONB", "BITMAP", "HLL", "QUANTILE_STATE", "TIME", "TIMEV2",
-                "IPV4", "IPV6", "LARGEINT", "DECIMALV2", "DECIMAL256", "UNKNOWN")) {
+                "IPV4", "IPV6", "LARGEINT", "DECIMAL256", "UNKNOWN")) {
             Assertions.assertThrows(DorisConnectorException.class,
                     () -> DeltaLakeTypeMapping.toDeltaType(ConnectorType.of(name)), name);
         }
-        for (ConnectorType invalid : List.of(ConnectorType.of("DECIMALV3", 39, 10),
+        for (ConnectorType invalid : List.of(ConnectorType.of("DECIMALV2", 39, 9),
+                ConnectorType.of("DECIMALV2", 3, 4), ConnectorType.of("DECIMALV3", 39, 10),
                 ConnectorType.of("DECIMALV3", 0, 0), ConnectorType.of("DECIMAL64", 9, -1),
                 ConnectorType.of("DECIMAL128", 5, 6), ConnectorType.of("TIMESTAMPTZ", 7, 0),
                 ConnectorType.of("DATETIME", 7, 0), ConnectorType.of("DATETIMEV2", 7, 0),
                 ConnectorType.arrayOf(ConnectorType.of("JSON")))) {
             Assertions.assertThrows(DorisConnectorException.class, () -> DeltaLakeTypeMapping.toDeltaType(invalid));
         }
+    }
+
+    @Test
+    void rejectsMapAndVariantAnywhereInTheKeyButAllowsThemInValues() {
+        ConnectorType number = ConnectorType.of("INT");
+        ConnectorType variant = ConnectorType.of("VARIANT_COMPUTE_V2");
+        ConnectorType map = ConnectorType.mapOf(number, variant);
+        for (ConnectorType key : List.of(map, variant, ConnectorType.arrayOf(variant),
+                ConnectorType.structOf(List.of("child"), List.of(ConnectorType.arrayOf(map))))) {
+            DorisConnectorException error = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> DeltaLakeTypeMapping.toDeltaType(ConnectorType.mapOf(key, number)));
+            Assertions.assertTrue(error.getMessage().contains("MAP key"), error.getMessage());
+        }
+        Assertions.assertDoesNotThrow(() -> DeltaLakeTypeMapping.toDeltaType(ConnectorType.mapOf(
+                ConnectorType.structOf(List.of("child"), List.of(ConnectorType.arrayOf(number))), map)));
+        Assertions.assertEquals(new DecimalType(27, 9),
+                DeltaLakeTypeMapping.toDeltaType(ConnectorType.of("DECIMALV2", 27, 9)));
     }
 
     @Test

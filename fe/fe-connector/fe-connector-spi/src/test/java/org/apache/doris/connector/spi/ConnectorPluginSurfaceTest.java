@@ -88,9 +88,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Majors through 55 on master describe different interfaces. This branch adds
-        // maintenance procedure and rewrite group support.
-        Assertions.assertEquals("57.0", version.getProperty("api.version"));
+        // Version 75 adds Delta schema evolution, generated columns and default changes.
+        Assertions.assertEquals("75.0", version.getProperty("api.version"));
     }
 
     /** Root entry points plus provider/handle types returned to connector plugins. */
@@ -121,6 +120,7 @@ public class ConnectorPluginSurfaceTest {
             ConnectorRowLevelDmlRequest.class,
             org.apache.doris.connector.spi.write.ConnectorWriteDistribution.class,
             ConnectorWritePlanProvider.class,
+            org.apache.doris.connector.spi.write.ConnectorWriteRules.class,
             org.apache.doris.extension.spi.Plugin.class,
             org.apache.doris.extension.spi.PluginFactory.class,
             org.apache.doris.extension.spi.PluginContext.class,

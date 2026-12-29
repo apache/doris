@@ -72,7 +72,7 @@ final class DeltaLakeTypeMapping {
             case "BIGINT" -> LongType.LONG;
             case "FLOAT" -> FloatType.FLOAT;
             case "DOUBLE" -> DoubleType.DOUBLE;
-            case "DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128" -> {
+            case "DECIMALV2", "DECIMALV3", "DECIMAL32", "DECIMAL64", "DECIMAL128" -> {
                 int precision = type.getPrecision();
                 int scale = type.getScale();
                 if (precision < 1 || precision > 38 || scale < 0 || scale > precision) {
@@ -93,8 +93,11 @@ final class DeltaLakeTypeMapping {
             }
             case "VARIANT", "VARIANT_COMPUTE_V2" -> VariantType.VARIANT;
             case "ARRAY" -> new ArrayType(toDeltaType(type.getChildren().get(0)), type.isChildNullable(0));
-            case "MAP" -> new MapType(toDeltaType(type.getChildren().get(0)), toDeltaType(type.getChildren().get(1)),
-                    type.isChildNullable(1));
+            case "MAP" -> {
+                DataType key = toDeltaType(type.getChildren().get(0));
+                validateMapKey(key);
+                yield new MapType(key, toDeltaType(type.getChildren().get(1)), type.isChildNullable(1));
+            }
             case "STRUCT" -> {
                 List<StructField> fields = new ArrayList<>();
                 for (int i = 0; i < type.getChildren().size(); i++) {
@@ -105,6 +108,18 @@ final class DeltaLakeTypeMapping {
             }
             default -> throw new DorisConnectorException("Unsupported Doris type for Delta Lake writes: " + type);
         };
+    }
+
+    // Spark's checkForMapKeyType walks the whole key, including structs and arrays.
+    static void validateMapKey(DataType key) {
+        if (key instanceof MapType || key instanceof VariantType) {
+            throw new DorisConnectorException("Delta Lake MAP key cannot contain MAP or VARIANT: " + key);
+        }
+        if (key instanceof StructType struct) {
+            struct.fields().forEach(field -> validateMapKey(field.getDataType()));
+        } else if (key instanceof ArrayType array) {
+            validateMapKey(array.getElementType());
+        }
     }
 
     static StructField toDeltaField(String name, ConnectorType type, boolean nullable, String comment) {

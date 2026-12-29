@@ -373,6 +373,17 @@ class DeltaLakeWriterFeaturesWriteTest extends DeltaLakeWriteTestBase {
         } else if ("checkConstraints".equals(feature)) {
             properties = Map.of("delta.constraints.positive_id", "id > 0");
             protocol = Map.of("minReaderVersion", 1, "minWriterVersion", 3);
+        } else if ("generatedColumns".equals(feature)) {
+            schema = DATA.add("derived", IntegerType.INTEGER, true, FieldMetadata.builder()
+                    .putString("delta.generationExpression", "id + 1").build());
+        } else if ("identityColumns".equals(feature)) {
+            schema = DATA.add("auto", LongType.LONG, true, FieldMetadata.builder()
+                    .putLong("delta.identity.start", 1).putLong("delta.identity.step", 1)
+                    .putBoolean("delta.identity.allowExplicitInsert", false).build());
+        } else if ("allowColumnDefaults".equals(feature)) {
+            schema = DATA.add("extra", LongType.LONG, true, FieldMetadata.builder()
+                    .putString("CURRENT_DEFAULT", "unsupported_remote_function()").build());
+            diagnostic = "CURRENT_DEFAULT";
         } else if ("unsupportedWidening".equals(feature)) {
             schema = DATA.add(new StructField("bad", StringType.STRING, true)
                     .withTypeChanges(List.of(new TypeChange(DateType.DATE, StringType.STRING))));

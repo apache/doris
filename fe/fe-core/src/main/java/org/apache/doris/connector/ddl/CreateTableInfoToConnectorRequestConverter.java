@@ -29,6 +29,8 @@ import org.apache.doris.connector.spi.ddl.ConnectorSortField;
 import org.apache.doris.datasource.connector.converter.ConnectorColumnConverter;
 import org.apache.doris.nereids.analyzer.UnboundFunction;
 import org.apache.doris.nereids.analyzer.UnboundSlot;
+import org.apache.doris.nereids.exceptions.AnalysisException;
+import org.apache.doris.nereids.rules.analysis.ConnectorWriteRuleBinder;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
@@ -41,7 +43,11 @@ import org.apache.doris.nereids.types.DataType;
 
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.TreeSet;
 
 /**
  * Converts a nereids {@link CreateTableInfo} into a connector-SPI
@@ -70,6 +76,7 @@ public final class CreateTableInfoToConnectorRequestConverter {
                 .dbName(dbName)
                 .tableName(info.getTableName())
                 .columns(convertColumns(info.getColumnDefinitions()))
+                .generatedColumns(generatedColumns(info.getColumnDefinitions()))
                 .partitionSpec(convertPartition(info.getPartitionTableInfo()))
                 .bucketSpec(convertBucket(info.getDistribution()))
                 .sortOrder(convertSortOrder(info.getSortOrderFields()))
@@ -81,6 +88,23 @@ public final class CreateTableInfoToConnectorRequestConverter {
 
     // -------- columns --------
 
+    private static Map<String, String> generatedColumns(List<ColumnDefinition> defs) {
+        if (defs == null || defs.stream().noneMatch(d -> d.getGeneratedColumnDesc().isPresent())) {
+            return Collections.emptyMap();
+        }
+        Set<String> ordinary = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
+        defs.stream().filter(d -> d.getGeneratedColumnDesc().isEmpty()).forEach(d -> ordinary.add(d.getName()));
+        Map<String, String> generated = new LinkedHashMap<>();
+        for (ColumnDefinition def : defs) {
+            def.getGeneratedColumnDesc().ifPresent(desc -> {
+                ConnectorWriteRuleBinder.validateGeneration(desc.getExpression(), ordinary);
+                // CompoundPredicate.toSql() uses AND[...] and OR[...], which are not executable SQL.
+                generated.put(def.getName(), desc.getOriginalSql());
+            });
+        }
+        return generated;
+    }
+
     private static List<ConnectorColumn> convertColumns(
             List<ColumnDefinition> defs) {
         if (defs == null || defs.isEmpty()) {
@@ -88,6 +112,10 @@ public final class CreateTableInfoToConnectorRequestConverter {
         }
         List<ConnectorColumn> out = new ArrayList<>(defs.size());
         for (ColumnDefinition d : defs) {
+            // ConnectorColumn carries INSERT defaults only. Never silently drop an ON UPDATE clause.
+            if (d.hasOnUpdateDefaultValue()) {
+                throw new AnalysisException("ON UPDATE is not supported for external column " + d.getName());
+            }
             DataType nereidsType = d.getType();
             ConnectorType type = ConnectorColumnConverter.toConnectorType(
                     nereidsType.toCatalogDataType());

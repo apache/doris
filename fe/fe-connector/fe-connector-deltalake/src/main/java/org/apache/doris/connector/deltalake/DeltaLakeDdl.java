@@ -24,11 +24,13 @@ import org.apache.doris.connector.spi.ddl.ConnectorCreateTableRequest;
 import org.apache.doris.connector.spi.ddl.ConnectorPartitionField;
 import org.apache.doris.connector.spi.ddl.ConnectorPartitionSpec;
 
+import io.delta.kernel.TableManager;
 import io.delta.kernel.engine.Engine;
 import io.delta.kernel.expressions.Column;
 import io.delta.kernel.transaction.DataLayoutSpec;
 import io.delta.kernel.types.ArrayType;
 import io.delta.kernel.types.DataType;
+import io.delta.kernel.types.FieldMetadata;
 import io.delta.kernel.types.MapType;
 import io.delta.kernel.types.StructField;
 import io.delta.kernel.types.StructType;
@@ -60,11 +62,14 @@ final class DeltaLakeDdl {
 
     static DeltaKernelCompat.CreateResult createTable(Engine engine, String path, ConnectorCreateTableRequest request) {
         CreateSpec spec = createSpec(request, false);
-        return DeltaKernelCompat.createTable(engine, path, spec.schema(), spec.layout(), spec.properties(),
-                request.getComment());
+        var builder = TableManager.buildCreateTableTransaction(path, spec.schema(), DeltaKernelCompat.ENGINE_INFO);
+        return DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), spec.properties(),
+                request.getComment(), DeltaLakeCatalogType.FILESYSTEM, DeltaKernelCompat.filesystemCommitSource(path),
+                spec.columnMetadata());
     }
 
-    record CreateSpec(StructType schema, DataLayoutSpec layout, Map<String, String> properties) {
+    record CreateSpec(StructType schema, DataLayoutSpec layout, Map<String, String> properties,
+            Map<String, FieldMetadata> columnMetadata) {
     }
 
     static CreateSpec createSpec(ConnectorCreateTableRequest request, boolean allowLocation) {
@@ -76,12 +81,31 @@ final class DeltaLakeDdl {
         }
         List<StructField> fields = new ArrayList<>();
         Map<String, StructField> byName = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
+        Map<String, FieldMetadata> columnMetadata = new LinkedHashMap<>();
+        Map<String, String> generated = new LinkedHashMap<>(request.getGeneratedColumns());
         for (ConnectorColumn column : request.getColumns()) {
             StructField field = toField(column);
+            String expression = generated.remove(field.getName());
+            if (expression != null) {
+                if (expression.isBlank() || column.getDefaultValue() != null || column.getDefaultValueSql() != null
+                        || field.getDataType().isNested() || field.getDataType() instanceof VariantType) {
+                    throw new DorisConnectorException("Invalid generated Delta Lake column " + field.getName());
+                }
+                columnMetadata.put(field.getName(),
+                        FieldMetadata.builder().putString(DeltaLakeWriteRules.GENERATION, expression).build());
+            } else if (column.getDefaultValue() != null || column.getDefaultValueSql() != null) {
+                String sql = column.getDefaultValue() == null ? "NULL"
+                        : DeltaLakeColumnDefaults.fromDdl(field, column.getDefaultValue());
+                columnMetadata.put(field.getName(),
+                        FieldMetadata.builder().putString(DeltaLakeColumnDefaults.KEY, sql).build());
+            }
             if (byName.put(field.getName(), field) != null) {
                 throw new DorisConnectorException("Duplicate Delta Lake column: " + field.getName());
             }
             fields.add(field);
+        }
+        if (!generated.isEmpty()) {
+            throw new DorisConnectorException("Unknown generated Delta Lake columns: " + generated.keySet());
         }
         Map<String, String> supplied = new LinkedHashMap<>(request.getProperties());
         if (allowLocation) {
@@ -95,8 +119,7 @@ final class DeltaLakeDdl {
             if (spec != null) {
                 throw new DorisConnectorException("Delta Lake clustering requires columns and excludes PARTITION BY");
             }
-            List<String> names = Arrays.stream(clustering.split(",", -1)).map(String::trim).toList();
-            layout = DataLayoutSpec.clustered(layoutColumns(names, byName));
+            layout = DataLayoutSpec.clustered(layoutColumns(clusteringNames(clustering), byName));
         } else if (spec != null) {
             if (spec.hasExplicitPartitionValues() || (spec.getStyle() != ConnectorPartitionSpec.Style.IDENTITY
                     && spec.getStyle() != ConnectorPartitionSpec.Style.LIST)) {
@@ -112,14 +135,14 @@ final class DeltaLakeDdl {
             }
             layout = DataLayoutSpec.partitioned(layoutColumns(names, byName));
         }
-        return new CreateSpec(new StructType(fields), layout, properties);
+        return new CreateSpec(new StructType(fields), layout, properties, columnMetadata);
     }
 
     static StructField toField(ConnectorColumn column) {
-        if (column.isAggregated() || column.isAutoInc() || column.getDefaultValue() != null
-                || column.getDefaultValueSql() != null) {
+        if (column.isAggregated() || column.isAutoInc() || column.getDefaultValueSql() != null
+                && (!column.isNullable() || !"NULL".equals(column.getDefaultValueSql()))) {
             throw new DorisConnectorException("Delta Lake column " + column.getName()
-                    + " does not support aggregation, AUTO_INCREMENT or DEFAULT");
+                    + " does not support aggregation, AUTO_INCREMENT or a write-time default expression");
         }
         return DeltaLakeTypeMapping.toDeltaField(column.getName(), column.getType(),
                 column.isNullable(), column.getComment());
@@ -169,7 +192,24 @@ final class DeltaLakeDdl {
         return result;
     }
 
-    private static List<Column> layoutColumns(List<String> names, Map<String, StructField> schema) {
+    static String clusteringIdentifier(String name) {
+        return name.codePoints().allMatch(c -> Character.isLetterOrDigit(c) || c == '_')
+                ? name : "`" + name.replace("`", "``") + "`";
+    }
+
+    static List<String> clusteringNames(String value) {
+        if (!value.contains("`")) {
+            return Arrays.stream(value.split(",", -1)).map(String::trim).toList();
+        }
+        return DeltaLakeWriteSchema.parseColumns(value, CLUSTERING_COLUMNS).stream().map(column -> {
+            if (column.getNames().length != 1) {
+                throw new DorisConnectorException("Delta clustering requires top-level columns");
+            }
+            return column.getNames()[0];
+        }).toList();
+    }
+
+    static List<Column> layoutColumns(List<String> names, Map<String, StructField> schema) {
         if (names.isEmpty()) {
             throw new DorisConnectorException("Delta Lake data layout requires at least one column");
         }

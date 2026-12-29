@@ -45,6 +45,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.AddColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddRollupOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterTableOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ClusterByOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceBranchOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CreateOrReplaceTagOp;
@@ -141,8 +142,16 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
 
     static void checkColumnOperationsSupported(TableIf table, List<AlterTableOp> alterTableOps)
             throws AnalysisException {
-        if (table instanceof PluginDrivenExternalTable
-                && ((PluginDrivenExternalTable) table).supportsNestedColumnSchemaChange()) {
+        if (alterTableOps.stream().anyMatch(ClusterByOp.class::isInstance)) {
+            if (!(table instanceof PluginDrivenExternalTable)) {
+                throw new AnalysisException("CLUSTER BY requires an external connector that supports clustering");
+            }
+            if (alterTableOps.size() != 1) {
+                throw new AnalysisException("CLUSTER BY must be the only ALTER TABLE clause");
+            }
+            return;
+        }
+        if (table instanceof PluginDrivenExternalTable external && external.supportsNestedColumnSchemaChange()) {
             checkExternalCompoundColumnOperations(alterTableOps);
             for (AlterTableOp alterTableOp : alterTableOps) {
                 ColumnDefinition columnDefinition = getColumnDefinition(alterTableOp);
@@ -164,10 +173,10 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
                 if (properties != null && !properties.isEmpty()) {
                     throw new AnalysisException("PROPERTIES are not supported for external column operations");
                 }
-                checkExternalColumnDefinition(alterTableOp, columnDefinition);
+                checkExternalColumnDefinition(external, alterTableOp, columnDefinition);
                 if (alterTableOp instanceof AddColumnsOp) {
                     for (ColumnDefinition definition : ((AddColumnsOp) alterTableOp).getColumnDefinitions()) {
-                        checkExternalColumnDefinition(alterTableOp, definition);
+                        checkExternalColumnDefinition(external, alterTableOp, definition);
                     }
                 }
             }
@@ -248,8 +257,8 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
                 || alterTableOp instanceof ReorderColumnsOp;
     }
 
-    private static void checkExternalColumnDefinition(AlterTableOp alterTableOp, ColumnDefinition columnDefinition)
-            throws AnalysisException {
+    private static void checkExternalColumnDefinition(PluginDrivenExternalTable table, AlterTableOp alterTableOp,
+            ColumnDefinition columnDefinition) throws AnalysisException {
         if (columnDefinition == null) {
             return;
         }
@@ -262,8 +271,11 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
         if (alterTableOp instanceof ModifyColumnOp
                 && (columnDefinition.hasDefaultValue() || columnDefinition.hasOnUpdateDefaultValue())) {
             columnDefinition.validateComplexTypeDefaultValue();
-            throw new AnalysisException("Modifying default values is not supported for external columns: "
-                    + ((ModifyColumnOp) alterTableOp).getColumnPath().getFullPath());
+            if (columnDefinition.hasOnUpdateDefaultValue() || getNestedColumnPath(alterTableOp) != null
+                    || !table.supportsModifyColumnDefault()) {
+                throw new AnalysisException("Modifying default values is not supported for external columns: "
+                        + ((ModifyColumnOp) alterTableOp).getColumnPath().getFullPath());
+            }
         }
         if ((alterTableOp instanceof AddColumnOp || alterTableOp instanceof AddColumnsOp)
                 && columnDefinition.hasOnUpdateDefaultValue()) {
@@ -404,6 +416,7 @@ public class AlterTableCommand extends Command implements ForwardWithSync {
                             && table instanceof PluginDrivenExternalTable
                             && ((PluginDrivenExternalTable) table).supportsNestedColumnSchemaChange())
                     || alterTableOp instanceof ReorderColumnsOp
+                    || alterTableOp instanceof ClusterByOp
                     || alterTableOp instanceof ModifyTablePropertiesOp
                     || alterTableOp instanceof CreateOrReplaceBranchOp
                     || alterTableOp instanceof CreateOrReplaceTagOp

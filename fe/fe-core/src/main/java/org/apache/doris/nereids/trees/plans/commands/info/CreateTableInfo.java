@@ -61,6 +61,7 @@ import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.glue.translator.ExpressionTranslator;
 import org.apache.doris.nereids.glue.translator.PlanTranslatorContext;
 import org.apache.doris.nereids.properties.PhysicalProperties;
+import org.apache.doris.nereids.rules.analysis.ConnectorWriteRuleBinder;
 import org.apache.doris.nereids.rules.analysis.ExpressionAnalyzer;
 import org.apache.doris.nereids.rules.expression.ExpressionRewriteContext;
 import org.apache.doris.nereids.trees.expressions.Expression;
@@ -1182,14 +1183,19 @@ public class CreateTableInfo {
     }
 
     private void generatedColumnCommonCheck() {
+        if (!targetIsInternalCatalog && columns.stream().anyMatch(c -> c.getGeneratedColumnDesc().isPresent())) {
+            CatalogIf catalog = Env.getCurrentEnv().getCatalogMgr().getCatalog(ctlName);
+            if (!(catalog instanceof PluginDrivenExternalCatalog plugin)
+                    || !plugin.hasConnectorCapability(ConnectorCapability.SUPPORTS_GENERATED_COLUMNS)) {
+                throw new AnalysisException("Tables can only have generated columns if the olap engine is used"
+                        + " or the catalog supports generated columns");
+            }
+        }
         for (ColumnDefinition column : columns) {
             if (keysType == KeysType.AGG_KEYS && column.getGeneratedColumnDesc().isPresent()
                     && (!column.isKey() && !GENERATED_COLUMN_ALLOW_AGG_TYPE.contains(column.getAggType()))) {
                 throw new AnalysisException("The generated columns can be key columns, "
                         + "or value columns of replace and replace_if_not_null aggregation type.");
-            }
-            if (column.getGeneratedColumnDesc().isPresent() && !targetIsInternalCatalog) {
-                throw new AnalysisException("Tables can only have generated columns if the olap engine is used");
             }
         }
     }
@@ -1201,13 +1207,18 @@ public class CreateTableInfo {
                 new ArrayList<>());
         CascadesContext cascadesContext = CascadesContext.initContext(ctx.getStatementContext(), plan,
                 PhysicalProperties.ANY);
-        Map<String, Slot> columnToSlotReference = Maps.newHashMap();
+        // Connector writes resolve target columns case-insensitively. Bind the same names at CREATE.
+        Map<String, Slot> columnToSlotReference = targetIsInternalCatalog
+                ? Maps.newHashMap() : new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
         Map<String, ColumnDefinition> nameToColumnDefinition = Maps.newHashMap();
         Map<Slot, SlotRefAndIdx> translateMap = Maps.newHashMap();
         for (int i = 0; i < columns.size(); i++) {
             ColumnDefinition column = columns.get(i);
             Slot slot = new SlotReference(column.getName(), column.getType());
-            columnToSlotReference.put(column.getName(), slot);
+            // UnboundSlot.getName() quotes a single identifier containing a dot to distinguish it from a path.
+            String key = !targetIsInternalCatalog && column.getName().contains(".")
+                    ? new UnboundSlot(column.getName()).getName() : column.getName();
+            columnToSlotReference.put(key, slot);
             nameToColumnDefinition.put(column.getName(), column);
             SlotRef slotRef = new SlotRef(null, column.getName());
             slotRef.setType(column.getType().toCatalogDataType());
@@ -1237,6 +1248,10 @@ public class CreateTableInfo {
                             + Utils.convertFirstChar(e.getMessage()));
                 }
                 checkExpressionInGeneratedColumn(expr, column, nameToColumnDefinition);
+                if (!targetIsInternalCatalog) {
+                    ConnectorWriteRuleBinder.validateGenerationType(column.getName(), expr.getDataType(),
+                            column.getType());
+                }
                 TypeCoercionUtils.checkCanCastTo(expr.getDataType(), column.getType());
                 ExpressionToExpr translator = new ExpressionToExpr(i, translateMap);
                 Expr e = expr.accept(translator, planTranslatorContext);

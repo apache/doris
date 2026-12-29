@@ -30,6 +30,7 @@ import org.apache.doris.nereids.trees.plans.Plan;
 import org.apache.doris.nereids.trees.plans.commands.info.AddColumnsOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AddPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterTableOp;
+import org.apache.doris.nereids.trees.plans.commands.info.ClusterByOp;
 import org.apache.doris.nereids.trees.plans.commands.info.DropPartitionFieldOp;
 import org.apache.doris.nereids.trees.plans.commands.info.EnableFeatureOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ModifyColumnOp;
@@ -205,6 +206,24 @@ public class AlterTableCommandTest {
         Assertions.assertEquals(
                 "ALTER TABLE `internal`.`db`.`test` REPLACE PARTITION KEY bucket(16, id) WITH truncate(5, code) AS code_trunc",
                 alterTableCommand.toSql());
+    }
+
+    @Test
+    void clusterByKeepsIdentifiersSeparateAndRequiresOneExternalOperation() throws Exception {
+        var columns = parseAlter("ALTER TABLE t CLUSTER BY (`a,b`, `a``b`, `none`)").getOps();
+        ClusterByOp change = Assertions.assertInstanceOf(ClusterByOp.class, columns.get(0));
+        Assertions.assertEquals(List.of("a,b", "a`b", "none"), change.getColumns());
+        Assertions.assertEquals("CLUSTER BY (`a,b`, `a``b`, `none`)", change.toSql());
+        var clear = parseAlter("ALTER TABLE t CLUSTER BY NONE").getOps();
+        Assertions.assertTrue(((ClusterByOp) clear.get(0)).getColumns().isEmpty());
+        Assertions.assertEquals("CLUSTER BY NONE", clear.get(0).toSql());
+        var external = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        AlterTableCommand.checkColumnOperationsSupported(external, columns);
+        AlterTableCommand.checkColumnOperationsSupported(external, clear);
+        Assertions.assertThrows(AnalysisException.class, () -> AlterTableCommand.checkColumnOperationsSupported(
+                Mockito.mock(TableIf.class), columns));
+        Assertions.assertThrows(AnalysisException.class, () -> AlterTableCommand.checkColumnOperationsSupported(
+                external, parseAlter("ALTER TABLE t CLUSTER BY NONE, DROP COLUMN a").getOps()));
     }
 
     @Test
@@ -412,6 +431,26 @@ public class AlterTableCommandTest {
                 .translateToCatalogStyleForSchemaChange().isNullableSpecified());
         Assertions.assertTrue(notNullable.getColumnDef()
                 .translateToCatalogStyleForSchemaChange().isNullableSpecified());
+    }
+
+    @Test
+    void testModifyColumnDefaultRequiresExplicitCapability() throws AnalysisException {
+        PluginDrivenMvccExternalTable table = Mockito.mock(PluginDrivenMvccExternalTable.class);
+        Mockito.when(table.supportsNestedColumnSchemaChange()).thenReturn(true);
+        Mockito.when(table.hasWriteOnlyDefaults()).thenReturn(true);
+        var set = parseAlter("ALTER TABLE t MODIFY COLUMN c BIGINT DEFAULT 7").getOps();
+        Assertions.assertThrows(AnalysisException.class,
+                () -> AlterTableCommand.checkColumnOperationsSupported(table, set));
+        Mockito.when(table.supportsModifyColumnDefault()).thenReturn(true);
+        AlterTableCommand.checkColumnOperationsSupported(table, set);
+        AlterTableCommand.checkColumnOperationsSupported(table,
+                parseAlter("ALTER TABLE t MODIFY COLUMN c BIGINT DEFAULT NULL").getOps());
+        Assertions.assertThrows(org.apache.doris.nereids.exceptions.SyntaxParseException.class,
+                () -> parseAlter("ALTER TABLE t MODIFY COLUMN st.c BIGINT DEFAULT 7"));
+        var onUpdate = parseAlter("ALTER TABLE t MODIFY COLUMN ts DATETIME DEFAULT CURRENT_TIMESTAMP "
+                + "ON UPDATE CURRENT_TIMESTAMP").getOps();
+        Assertions.assertThrows(AnalysisException.class,
+                () -> AlterTableCommand.checkColumnOperationsSupported(table, onUpdate));
     }
 
     @Test

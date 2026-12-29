@@ -261,7 +261,8 @@ final class DeltaLakeGlueCatalog implements DeltaLakeTableResolver {
         }
         var builder = TableManager.buildCreateTableTransaction(path, spec.schema(), DeltaKernelCompat.ENGINE_INFO);
         var result = DeltaKernelCompat.createTable(engine, path, builder, spec.layout(), spec.properties(),
-                request.getComment(), DeltaLakeCatalogType.GLUE);
+                request.getComment(), DeltaLakeCatalogType.GLUE, DeltaKernelCompat.filesystemCommitSource(path),
+                spec.columnMetadata());
         Creation creation = new Creation(db, table,
                 DeltaLakeTableReference.filesystem(path), result.id(), result.writeFingerprint());
         Snapshot snapshot = TableManager.loadSnapshot(path).atVersion(0).build(engine);

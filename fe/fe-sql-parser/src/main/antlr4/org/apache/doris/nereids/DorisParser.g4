@@ -1051,6 +1051,7 @@ alterTableClause
     | MODIFY COLUMN columnDefWithPath columnPosition? fromRollup?
     properties=propertyClause?                                                      #modifyColumnClause
     | ORDER BY identifierList fromRollup? properties=propertyClause?                #reorderColumnsClause
+    | CLUSTER BY (identifierList | NONE)                                           #clusterByClause
     | ADD TEMPORARY? partitionDef
         (DISTRIBUTED BY (HASH hashKeys=identifierList | RANDOM)
             (BUCKETS (INTEGER_VALUE | autoBucket=AUTO))?)?

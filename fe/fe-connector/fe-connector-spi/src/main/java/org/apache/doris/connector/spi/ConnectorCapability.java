@@ -329,5 +329,10 @@ public enum ConnectorCapability {
      * <p><b>Scope: catalog-wide OR per-table.</b> An iceberg-on-HMS table inherits it through the per-table
      * set the gateway reflects from its sibling, exactly like {@link #SUPPORTS_NESTED_COLUMN_PRUNE}.</p>
      */
-    SUPPORTS_WRITE_ONLY_DEFAULTS
+    SUPPORTS_WRITE_ONLY_DEFAULTS,
+
+    /** Table-scoped opt-in for setting or clearing a top-level column default with MODIFY COLUMN. */
+    SUPPORTS_MODIFY_COLUMN_DEFAULT,
+    /** Catalog-wide opt-in to creating stored generated columns and enforcing them in the writer. */
+    SUPPORTS_GENERATED_COLUMNS
 }

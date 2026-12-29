@@ -947,6 +947,7 @@ import org.apache.doris.nereids.trees.plans.commands.info.AlterUserInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.AlterViewInfo;
 import org.apache.doris.nereids.trees.plans.commands.info.BuildIndexOp;
 import org.apache.doris.nereids.trees.plans.commands.info.CancelMTMVTaskInfo;
+import org.apache.doris.nereids.trees.plans.commands.info.ClusterByOp;
 import org.apache.doris.nereids.trees.plans.commands.info.ColocateGroupName;
 import org.apache.doris.nereids.trees.plans.commands.info.ColumnDefinition;
 import org.apache.doris.nereids.trees.plans.commands.info.CopyFromDesc;
@@ -4247,6 +4248,11 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
         return ctx.cols.stream().map(this::visitColumnDef).collect(Collectors.toList());
     }
 
+    private Optional<GeneratedColumnDesc> generatedColumn(DorisParser.ExpressionContext expr) {
+        return expr == null ? Optional.empty()
+                : Optional.of(new GeneratedColumnDesc(expr.getText(), getExpression(expr), getOriginSql(expr)));
+    }
+
     @Override
     public ColumnDefinition visitColumnDef(ColumnDefContext ctx) {
         String colName = ctx.colName.getText();
@@ -4338,9 +4344,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 autoIncInitValue = Long.valueOf(1);
             }
         }
-        Optional<GeneratedColumnDesc> desc = ctx.generatedExpr != null
-                ? Optional.of(new GeneratedColumnDesc(ctx.generatedExpr.getText(), getExpression(ctx.generatedExpr)))
-                : Optional.empty();
+        Optional<GeneratedColumnDesc> desc = generatedColumn(ctx.generatedExpr);
         return new ColumnDefinition(colName, colType, isKey, aggType, nullableType, autoIncInitValue, defaultValue,
                 onUpdateDefaultValue, comment, ctx.comment != null, true, desc);
     }
@@ -4395,9 +4399,7 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 autoIncInitValue = Long.valueOf(1);
             }
         }
-        Optional<GeneratedColumnDesc> desc = ctx.generatedExpr != null
-                ? Optional.of(new GeneratedColumnDesc(ctx.generatedExpr.getText(), getExpression(ctx.generatedExpr)))
-                : Optional.empty();
+        Optional<GeneratedColumnDesc> desc = generatedColumn(ctx.generatedExpr);
         ColumnDefinition columnDefinition = new ColumnDefinition(colName, colType, isKey, aggType, nullableType,
                 autoIncInitValue, Optional.empty(), Optional.empty(), comment, ctx.comment != null, true, desc);
         return new ColumnDefinitionWithPath(columnDefinition, columnPath);
@@ -6323,6 +6325,16 @@ public class LogicalPlanBuilder extends DorisParserBaseVisitor<Object> {
                 : Maps.newHashMap();
         return new ModifyColumnOp(columnDefinitionWithPath.columnDefinition, columnDefinitionWithPath.columnPath,
                 columnPosition, rollupName, properties);
+    }
+
+    @Override
+    public AlterTableOp visitClusterByClause(DorisParser.ClusterByClauseContext ctx) {
+        if (ctx.NONE() != null) {
+            return new ClusterByOp(List.of());
+        }
+        List<String> columns = visitIdentifierList(ctx.identifierList());
+        columns.forEach(column -> requireNonEmptyColumnIdentifier(ctx.identifierList(), column));
+        return new ClusterByOp(columns);
     }
 
     @Override

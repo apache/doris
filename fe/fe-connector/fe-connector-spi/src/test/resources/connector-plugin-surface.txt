@@ -22,7 +22,9 @@ org.apache.doris.connector.spi.Connector#testConnection(org.apache.doris.connect
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_COLUMN_AUTO_ANALYZE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_CONNECTOR_PARTITION_PRUNING
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_FIELD_ID_ACCESS_PATH
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_GENERATED_COLUMNS
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_METADATA_PRELOAD
+org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_MODIFY_COLUMN_DEFAULT
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_MVCC_SNAPSHOT
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_NESTED_COLUMN_PRUNE
 org.apache.doris.connector.spi.ConnectorCapability#enum:SUPPORTS_NESTED_COLUMN_SCHEMA_CHANGE
@@ -349,6 +351,7 @@ org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#getWriteColumns(
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#getWriteDistribution(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle):org.apache.doris.connector.spi.write.ConnectorWriteDistribution
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#getWriteMetadataIdentity(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle):java.lang.String
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#getWritePartitioning(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle):org.apache.doris.connector.spi.write.ConnectorWritePartitionSpec
+org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#getWriteRules(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.util.Optional):java.util.Optional
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#getWriteSortColumns(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle):java.util.List
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#getWriteSortColumns(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,java.util.List):java.util.List
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#planWrite(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorWriteHandle):org.apache.doris.connector.spi.write.ConnectorSinkPlan
@@ -360,6 +363,11 @@ org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#requiresPartitio
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#supportedOperations():java.util.Set
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#supportsWriteBranch():boolean
 org.apache.doris.connector.spi.write.ConnectorWritePlanProvider#validateRowLevelDml(org.apache.doris.connector.spi.ConnectorSession,org.apache.doris.connector.spi.handle.ConnectorTableHandle,org.apache.doris.connector.spi.write.ConnectorRowLevelDmlRequest):void
+org.apache.doris.connector.spi.write.ConnectorWriteRules#getChecks():java.util.Map
+org.apache.doris.connector.spi.write.ConnectorWriteRules#getEmptyAsNullColumns():java.util.Set
+org.apache.doris.connector.spi.write.ConnectorWriteRules#getGeneratedColumns():java.util.Map
+org.apache.doris.connector.spi.write.ConnectorWriteRules#isBound():boolean
+org.apache.doris.connector.spi.write.ConnectorWriteRules#markBound():void
 org.apache.doris.extension.spi.Plugin#close():void
 org.apache.doris.extension.spi.Plugin#initialize(org.apache.doris.extension.spi.PluginContext):void
 org.apache.doris.extension.spi.PluginContext#getProperties():java.util.Map

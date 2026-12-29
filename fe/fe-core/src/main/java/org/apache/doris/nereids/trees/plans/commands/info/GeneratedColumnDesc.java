@@ -35,13 +35,20 @@ public class GeneratedColumnDesc {
 
     private final GeneratedColumnType type;
     private final String exprSql;
+    private final String originalSql;
     private Expr expr;
     private final Expression expression;
     private Optional<Map<String, String>> sessionVariables = Optional.empty();
 
     /** constructor */
     public GeneratedColumnDesc(String exprSql, Expression expression) {
+        this(exprSql, expression, exprSql);
+    }
+
+    /** Keep the compact OLAP expression stable for schema comparisons, and the SQL text for connectors. */
+    public GeneratedColumnDesc(String exprSql, Expression expression, String originalSql) {
         this.exprSql = exprSql;
+        this.originalSql = originalSql;
         this.expression = expression;
         this.type = GeneratedColumnType.STORED;
     }
@@ -49,6 +56,10 @@ public class GeneratedColumnDesc {
     /** Defer parsing a copied expression until the source column's session settings are active. */
     public GeneratedColumnDesc(String exprSql) {
         this(exprSql, null);
+    }
+
+    public String getOriginalSql() {
+        return originalSql;
     }
 
     public Expr getExpr() {

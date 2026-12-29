@@ -304,6 +304,16 @@ public class BindExpression implements AnalysisRuleFactory {
             validateMergeNoLossyCoercion(sink.getCols(), sink.child(), ctx.cascadesContext.getCteContext());
         }
         List<NamedExpression> castExprs = coerceMergeOutput(sink.getCols(), outputExprs);
+        var rules = ctx.statementContext.getConnectorWriteRules(sink.getTargetTable().getId());
+        if (sink.isWritesDataFiles() && rules.isPresent()) {
+            Plan input = castExprs.equals(outputExprs) ? sink.child() : new LogicalProject<>(castExprs, sink.child());
+            List<Column> outputColumns = sink.getCols().stream()
+                    .filter(column -> column.isVisible() || column.isReservedPassthrough())
+                    .collect(ImmutableList.toImmutableList());
+            return (LogicalExternalRowLevelMergeSink<Plan>) sink.withChildAndUpdateOutput(
+                    ConnectorWriteRuleBinder.apply(rules.get(), ctx.cascadesContext, input, outputColumns,
+                            ImmutableSet.of(), true));
+        }
         if (castExprs.equals(outputExprs)) {
             if (sink.getOutputExprs().equals(outputExprs)) {
                 return sink;

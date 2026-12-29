@@ -32,7 +32,8 @@ final class DeltaLakeWriterFeatureCheck {
             "columnMapping", "timestampNtz", "typeWidening", "typeWidening-preview", "v2Checkpoint",
             "deletionVectors", "changeDataFeed", "vacuumProtocolCheck", "appendOnly", "rowTracking",
             "inCommitTimestamp", "domainMetadata", "materializePartitionColumns", "clustering",
-            "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants");
+            "variantType", "variantType-preview", "variantShredding", "variantShredding-preview", "invariants",
+            DeltaLakeColumnDefaults.FEATURE);
 
     private DeltaLakeWriterFeatureCheck() {
     }
@@ -54,7 +55,9 @@ final class DeltaLakeWriterFeatureCheck {
         if (catalogType == DeltaLakeCatalogType.UC) {
             unsupported.remove("catalogManaged");
         }
-        // Legacy writer protocols carry active constraints and generated/identity columns only in metadata.
+        // Upgrading legacy protocols to writer version 7 makes even inactive legacy features explicit.
+        // Check actual requirements in the schema and configuration below, including on legacy tables.
+        unsupported.removeAll(Set.of("checkConstraints", "generatedColumns", "identityColumns"));
         if (hasCheckConstraints) {
             unsupported.add("checkConstraints");
         }
@@ -63,7 +66,8 @@ final class DeltaLakeWriterFeatureCheck {
             if (metadata.contains("delta.invariants")) {
                 unsupported.add("invariants (delta.invariants on column " + field.getName() + ")");
             }
-            if (metadata.contains("delta.generationExpression")) {
+            if (metadata.contains(DeltaLakeWriteRules.GENERATION)
+                    && (writerVersion < 4 || writerVersion == 7 && !writerFeatures.contains("generatedColumns"))) {
                 unsupported.add("generatedColumns");
             }
             if (metadata.getEntries().keySet().stream().anyMatch(key -> key.startsWith("delta.identity."))) {

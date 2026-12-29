@@ -197,6 +197,7 @@ public class ExternalRowLevelMergePlanBuilder {
                         + column.getName() + "' in table '" + getTargetTable(ctx).getName() + "' is not allowed.");
             }
             if (colNameToExpression.containsKey(column.getName())) {
+                ConnectorWriteSchemaUtils.rejectGeneratedAssignment(ctx, targetTable, column.getName());
                 Expression value = ConnectorWriteSchemaUtils.resolveExplicitDefault(
                         colNameToExpression.remove(column.getName()), column);
                 projection.add(ConnectorWriteSchemaUtils.resolveDefaultReferences(
@@ -269,6 +270,7 @@ public class ExternalRowLevelMergePlanBuilder {
             if (value == null) {
                 value = ConnectorWriteSchemaUtils.resolveDefault(column);
             } else {
+                ConnectorWriteSchemaUtils.rejectGeneratedAssignment(ctx, targetTable, column.getName());
                 value = ConnectorWriteSchemaUtils.resolveExplicitDefault(value, column);
                 value = ConnectorWriteSchemaUtils.resolveDefaultReferences(
                         value, columns, targetTable, ctx,

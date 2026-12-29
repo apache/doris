@@ -562,6 +562,10 @@ public class PluginDrivenExternalTable extends ExternalTable {
         return hasCapability(ConnectorCapability.SUPPORTS_WRITE_ONLY_DEFAULTS);
     }
 
+    public boolean supportsModifyColumnDefault() {
+        return hasCapability(ConnectorCapability.SUPPORTS_MODIFY_COLUMN_DEFAULT);
+    }
+
     /**
      * Whether this table supports a table-scoped capability, resolved connector-wide OR per-table. A
      * uniform-format connector (iceberg — every table orc/parquet) declares the capability for all its tables
@@ -1232,8 +1236,12 @@ public class PluginDrivenExternalTable extends ExternalTable {
             }
             String identity = provider.getWriteMetadataIdentity(session, handle.get());
             ConnectContext ctx = ConnectContext.get();
-            if (identity != null && ctx != null && ctx.getStatementContext() != null) {
-                ctx.getStatementContext().setConnectorWriteMetadataIdentity(getId(), identity);
+            if (ctx != null && ctx.getStatementContext() != null) {
+                if (identity != null) {
+                    ctx.getStatementContext().setConnectorWriteMetadataIdentity(getId(), identity);
+                }
+                provider.getWriteRules(session, handle.get(), branchName)
+                        .ifPresent(rules -> ctx.getStatementContext().setConnectorWriteRules(getId(), rules));
             }
             return connectorColumns.map(ConnectorColumnConverter::convertColumns);
         }));
