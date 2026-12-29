@@ -30,12 +30,18 @@ import org.apache.doris.nereids.trees.expressions.ExprId;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
 import org.apache.doris.nereids.trees.expressions.Not;
+import org.apache.doris.nereids.trees.expressions.SessionVarGuardExpr;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CollectList;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MapAggV2;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MaxBy;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MinBy;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayCount;
@@ -84,9 +90,15 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromEntrie
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Reverse;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.TrimArray;
+import org.apache.doris.nereids.trees.expressions.functions.window.FirstOrLastValue;
+import org.apache.doris.nereids.trees.expressions.functions.window.Lag;
+import org.apache.doris.nereids.trees.expressions.functions.window.Lead;
+import org.apache.doris.nereids.trees.expressions.functions.window.NthValue;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLikeLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.Literal;
 import org.apache.doris.nereids.trees.expressions.visitor.DefaultExpressionVisitor;
@@ -199,13 +211,38 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         return expr.accept(this, context);
     }
 
+    private Expression collectWindowKeys(WindowExpression window) {
+        // Frame selection is independent of which child of the returned row is observed.
+        window.getPartitionKeys().forEach(this::collect);
+        window.getOrderKeys().forEach(this::collect);
+        return SessionVarGuardExpr.getSessionVarGuardChild(window.getFunction());
+    }
+
+    private static boolean copiesValue(Expression expr) {
+        return expr instanceof AnyValue || expr instanceof FirstOrLastValue
+                || expr instanceof NthValue || expr instanceof Lead || expr instanceof Lag
+                || (expr instanceof MaxBy max && !max.isDistinct())
+                || (expr instanceof MinBy min && !min.isDistinct());
+    }
+
     private void collectUnused(Expression input) {
         if (input instanceof SlotReference) {
             // A copied element supplies neither offsets nor validity. A META marker
             // without a suffix distinguishes this from an unknown (full) projection.
             input.getInputSlots().forEach(slot -> slotToAccessPaths.put(slot.getExprId().asInt(),
                     new CollectAccessPathResult(List.of(slot.getName()), bottomPredicate, ColumnAccessPathType.META)));
-        } else if (input instanceof Alias) {
+        } else if (input instanceof WindowExpression window) {
+            collectUnused(collectWindowKeys(window));
+        } else if (copiesValue(input)) {
+            collectUnused(input.child(0));
+            for (int i = 1; i < input.arity(); i++) {
+                collect(input.child(i));
+            }
+        } else if (input instanceof NonNullable && input.child(0).nullable()) {
+            // A discarded assertion can still fail on a null input.
+            collect(new IsNull(input.child(0)));
+        } else if (input instanceof Alias || input instanceof Nullable || input instanceof NonNullable
+                || input instanceof SessionVarGuardExpr) {
             // Dotted access can retain a synthetic alias around the copied field.
             collectUnused(input.child(0));
         } else if (input instanceof Cast cast
@@ -320,7 +357,9 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 }
             }
         } else if (expr instanceof MapFromArrays || expr instanceof CreateMap
-                || expr instanceof MapFromEntries || expr instanceof DeduplicateMap) {
+                || expr instanceof MapFromEntries || expr instanceof DeduplicateMap
+                || (expr instanceof MapAggV2 agg && !agg.isDistinct())) {
+            // Ordinary MAP_AGG deduplicates by key alone. DISTINCT also compares values.
             collectMapConstructor(expr, context);
         } else {
             return false;
@@ -468,6 +507,27 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visit(Expression expr, CollectorContext context) {
+        if (logicalOnly && expr instanceof WindowExpression window) {
+            return collectWindowKeys(window).accept(this, context);
+        }
+        if (logicalOnly && (expr instanceof Nullable || expr instanceof NonNullable
+                || expr instanceof SessionVarGuardExpr)) {
+            // Nullability wrappers preserve nested offsets and the selected child.
+            collectInput(expr.child(0), context);
+            return null;
+        }
+        if (logicalOnly && copiesValue(expr)) {
+            // The selected input supplies the result. Ordering keys, offsets and ignore-null
+            // arguments are independent, while a LEAD/LAG default supplies the same result path.
+            collectBranch(expr, expr.child(0), context);
+            if (expr.arity() > 1) {
+                collect(expr.child(1));
+            }
+            if (expr instanceof Lead || expr instanceof Lag) {
+                collectBranch(expr, expr.child(2), context);
+            }
+            return null;
+        }
         if (logicalOnly && !context.accessPathBuilder.isEmpty() && collectConstructor(expr, context)) {
             return null;
         }
@@ -1508,6 +1568,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             return false;
         }
         if (origin instanceof ArrayType array && target instanceof ArrayType cast) {
+            // Serializing an element changes its byte length but preserves the array offsets.
+            if (check == CastCheck.METADATA && cast.getItemType().isStringLikeType()) {
+                return Cast.mayFailOnNonNullInput(array.getItemType(), cast.getItemType());
+            }
             return incompatibleCast(array.getItemType(), cast.getItemType(), check);
         }
         return origin instanceof NestedColumnPrunable || target instanceof NestedColumnPrunable

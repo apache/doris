@@ -44,14 +44,20 @@ import org.apache.doris.nereids.trees.expressions.CaseWhen;
 import org.apache.doris.nereids.trees.expressions.Cast;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
+import org.apache.doris.nereids.trees.expressions.OrderExpression;
 import org.apache.doris.nereids.trees.expressions.Slot;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.WindowExpression;
+import org.apache.doris.nereids.trees.expressions.functions.agg.AnyValue;
 import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
 import org.apache.doris.nereids.trees.expressions.functions.agg.CollectList;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MapAggV2;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MaxBy;
+import org.apache.doris.nereids.trees.expressions.functions.agg.MinBy;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
@@ -91,8 +97,16 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.MapFromEntrie
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapKeys;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapSize;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.MapValues;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.NonNullable;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Nvl;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Reverse;
+import org.apache.doris.nereids.trees.expressions.functions.window.FirstValue;
+import org.apache.doris.nereids.trees.expressions.functions.window.Lag;
+import org.apache.doris.nereids.trees.expressions.functions.window.LastValue;
+import org.apache.doris.nereids.trees.expressions.functions.window.Lead;
+import org.apache.doris.nereids.trees.expressions.functions.window.NthValue;
+import org.apache.doris.nereids.trees.expressions.literal.BooleanLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.IntegerLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
@@ -107,6 +121,7 @@ import org.apache.doris.nereids.types.FloatType;
 import org.apache.doris.nereids.types.IntegerType;
 import org.apache.doris.nereids.types.MapType;
 import org.apache.doris.nereids.types.SmallIntType;
+import org.apache.doris.nereids.types.StringType;
 import org.apache.doris.nereids.types.StructField;
 import org.apache.doris.nereids.types.StructType;
 import org.apache.doris.qe.ConnectContext;
@@ -186,6 +201,62 @@ public class LogicalFileScanTest {
                             statement.getConnectorReadPaths(payload.getExprId()));
                     statement.resetConnectorStatementScope();
                 }
+            }
+            Expression keep = new ElementAt(payload, new StringLiteral("keep"));
+            Expression detail = new ElementAt(payload, new StringLiteral("detail"));
+            Alias mapping = new Alias(new MapAggV2(keep, payload));
+            LogicalAggregate<?> mapped = new LogicalAggregate<>(List.of(), List.of(mapping), scan);
+            for (Expression use : List.of(new MapSize(mapping.toSlot()),
+                    new ElementAt(new ElementAt(mapping.toSlot(), new IntegerLiteral(7)), new StringLiteral("keep")))) {
+                collectAndPrune(new LogicalProject<>(List.of(new Alias(use)), mapped), job);
+                Assertions.assertEquals(use instanceof MapSize
+                                ? Map.of(List.of("payload", "keep"), true, List.of(), false)
+                                : Map.of(List.of("payload", "keep"), true),
+                        statement.getConnectorReadPaths(payload.getExprId()), use.toSql());
+                statement.resetConnectorStatementScope();
+            }
+            Alias distinctMap = new Alias(new MapAggV2(true, new IntegerLiteral(1), payload));
+            collectAndPrune(new LogicalProject<>(List.of(new Alias(new MapSize(distinctMap.toSlot()))),
+                    new LogicalAggregate<>(List.of(), List.of(distinctMap), scan)), job);
+            Assertions.assertEquals(Map.of(List.of("payload"), true),
+                    statement.getConnectorReadPaths(payload.getExprId()));
+            statement.resetConnectorStatementScope();
+            for (Expression key : List.of(keep, payload)) {
+                LogicalRepeat<?> repeat = new LogicalRepeat<>(List.of(List.of(key), List.of()),
+                        List.of(payload), LogicalRepeat.RepeatType.GROUPING_SETS, scan);
+                Alias selected = new Alias(new Cardinality(new ArrayAgg(payload)));
+                collectAndPrune(new LogicalAggregate<>(List.of(), List.of(selected), repeat), job);
+                List<String> path = key == payload ? List.of("payload") : List.of("payload", "keep");
+                Assertions.assertEquals(Map.of(path, true, List.of(), false),
+                        statement.getConnectorReadPaths(payload.getExprId()), key.toSql());
+                statement.resetConnectorStatementScope();
+            }
+            for (Expression function : List.of(new AnyValue(payload), new MinBy(payload, keep),
+                    new MaxBy(payload, keep), new FirstValue(payload), new LastValue(payload, BooleanLiteral.TRUE),
+                    new NthValue(payload, new IntegerLiteral(2)), new Lag(payload), new Lead(payload))) {
+                boolean aggregate = function instanceof AnyValue
+                        || function instanceof MinBy || function instanceof MaxBy;
+                Alias result = new Alias(aggregate ? function : new WindowExpression(function, List.of(),
+                        List.of(new OrderExpression(new OrderKey(new IntegerLiteral(1), true, true)))));
+                Plan plan = aggregate ? new LogicalAggregate<>(List.of(), List.of(result), scan)
+                        : new LogicalWindow<>(List.of(result), scan);
+                Alias selected = new Alias(new ElementAt(result.toSlot(), new StringLiteral("keep")));
+                collectAndPrune(new LogicalProject<>(List.of(selected), plan), job);
+                Assertions.assertEquals(Map.of(List.of("payload", "keep"), true),
+                        statement.getConnectorReadPaths(payload.getExprId()), function.toSql());
+                statement.resetConnectorStatementScope();
+            }
+            // Partition and order expressions are independent of the field selected from the output.
+            for (boolean partition : List.of(false, true)) {
+                Alias result = new Alias(new WindowExpression(new FirstValue(payload),
+                        List.of(partition ? detail : keep),
+                        List.of(new OrderExpression(new OrderKey(partition ? keep : detail, true, true)))));
+                LogicalWindow<?> window = new LogicalWindow<>(List.of(result), scan);
+                Alias selected = new Alias(new ElementAt(result.toSlot(), new StringLiteral("keep")));
+                collectAndPrune(new LogicalProject<>(List.of(selected), window), job);
+                Assertions.assertEquals(Map.of(List.of("payload", "keep"), true, List.of("payload", "detail"), true),
+                        statement.getConnectorReadPaths(payload.getExprId()));
+                statement.resetConnectorStatementScope();
             }
             SlotReference events = new SlotReference("events", ArrayType.of(type), true)
                     .withColumn(new Column("events", ArrayType.of(type).toCatalogDataType(), true));
@@ -340,6 +411,7 @@ public class LogicalFileScanTest {
             Expression unused = new ElementAt(item, detail);
             for (Expression expression : List.of(new Cardinality(new ArrayRepeat(unused, one)),
                     new Cardinality(new ArrayRepeat(new Alias(unused), one)),
+                    new Cardinality(new ArrayRepeat(new Nullable(unused), one)),
                     new Cardinality(new ArrayRepeat(new If(new IsNull(mask), item, item), one)),
                     new Cardinality(new ArrayRepeat(new CaseWhen(
                             List.of(new WhenClause(new IsNull(mask), item)), item), one)),
@@ -416,6 +488,15 @@ public class LogicalFileScanTest {
             collect.accept(new Cardinality(new ArrayRepeat(new Cast(assertion, IntegerType.INSTANCE), one)));
             Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), false),
                     statement.getConnectorReadPaths(events.getExprId()));
+            collect.accept(new Cardinality(new ArrayRepeat(new NonNullable(unused), one)));
+            Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), false),
+                    statement.getConnectorReadPaths(events.getExprId()));
+            for (Expression copy : List.of(new Nullable(events), new NonNullable(events),
+                    new Cast(events, ArrayType.of(StringType.INSTANCE)))) {
+                collect.accept(new Cardinality(copy));
+                Assertions.assertEquals(Map.of(List.of("events"), false),
+                        statement.getConnectorReadPaths(events.getExprId()), copy.toSql());
+            }
             collect.accept(new Cardinality(new Cast(events, ArrayType.of(wider))));
             Assertions.assertEquals(Map.of(List.of("events"), false),
                     statement.getConnectorReadPaths(events.getExprId()));
@@ -627,6 +708,33 @@ public class LogicalFileScanTest {
         statement.setHasNestedColumns(true);
         JobContext job = Mockito.mock(JobContext.class, Mockito.RETURNS_DEEP_STUBS);
         Mockito.when(job.getCascadesContext().getStatementContext()).thenReturn(statement);
+        CTEId id = StatementScopeIdGenerator.newCTEId();
+        LogicalRecursiveUnionAnchor<?> anchor = new LogicalRecursiveUnionAnchor<>(id,
+                scan.withCachedOutput(List.of(left)));
+        LogicalWorkTableReference work = new LogicalWorkTableReference(new RelationId(2), id,
+                anchor.getOutput(), List.of("r"));
+        SlotReference state = (SlotReference) work.getOutput().get(0);
+        for (boolean filter : List.of(false, true)) {
+            Plan step = filter ? new LogicalFilter<>(java.util.Set.of(
+                    new IsNull(new ElementAt(state, new StringLiteral("detail")))), work) : work;
+            Alias copy = new Alias(new Nullable(state));
+            Plan producer = new LogicalRecursiveUnionProducer<>("r", new LogicalProject<>(List.of(copy), step));
+            for (Qualifier qualifier : List.of(Qualifier.ALL, Qualifier.DISTINCT)) {
+                Plan recursive = new LogicalRecursiveUnion<>("r", qualifier, List.of(output),
+                        List.of(List.of(left), List.of((SlotReference) copy.toSlot())), List.of(anchor, producer));
+                collectAndPrune(new LogicalProject<>(
+                        List.of(new Alias(new ElementAt(output, new StringLiteral("keep")))), recursive), job);
+                Map<List<String>, Boolean> paths = statement.getConnectorReadPaths(left.getExprId());
+                if (qualifier == Qualifier.ALL) {
+                    Assertions.assertEquals(Boolean.TRUE, paths.get(List.of("payload", "keep")));
+                    Assertions.assertEquals(filter, paths.containsKey(List.of("payload", "detail")));
+                    Assertions.assertFalse(paths.containsKey(List.of("payload")));
+                } else {
+                    Assertions.assertTrue(paths.isEmpty() || Boolean.TRUE.equals(paths.get(List.of("payload"))));
+                }
+                statement.resetConnectorStatementScope();
+            }
+        }
         Alias scalar = new Alias(new ElementAt(left, new StringLiteral("detail")));
         LogicalProject<?> branch = new LogicalProject<>(List.of(scalar), scan.withCachedOutput(List.of(left)));
         SlotReference result = new SlotReference("v", IntegerType.INSTANCE, true);

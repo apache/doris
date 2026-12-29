@@ -2553,6 +2553,41 @@ public class PaimonScanPlanProviderTest {
     }
 
     @Test
+    public void disjointMergeSectionsDoNotCompareHiddenSequences(@TempDir Path warehouse) throws Exception {
+        org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.toUri());
+        LocalFileIO io = LocalFileIO.create();
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.createTable(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.INT()).column("seq", DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT())))
+                .primaryKey("id").option("bucket", "1").option("write-only", "true")
+                .option("sequence.field", "seq").build());
+        for (int id = 1; id <= 2; id++) {
+            if (id == 2) {
+                manager.commitChanges(List.of(SchemaChange.addColumn(
+                        new String[] {"seq", "b"}, DataTypes.INT(), null, null)));
+                manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"seq", "a"})));
+            }
+            BatchWriteBuilder builder = FileStoreTableFactory.create(io, location).newBatchWriteBuilder();
+            try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                write.write(GenericRow.of(id, id * 10, GenericRow.of(id + 6)));
+                commit.commit(write.prepareCommit());
+            }
+        }
+        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+        ops.table = FileStoreTableFactory.create(io, location);
+        PaimonScanPlanProvider provider = new PaimonScanPlanProvider(PaimonCatalogProperties.of(Map.of()), ops);
+        PaimonTableHandle handle = new PaimonTableHandle("db", "t", List.of(), List.of("id"));
+        ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", "true"));
+        ConnectorScanRequest scalar = ConnectorScanRequest.builder(handle,
+                List.of(new PaimonColumnHandle("id", 0), new PaimonColumnHandle("v", 1))).build();
+        Assertions.assertEquals(1, provider.planScan(session, scalar).size());
+        ConnectorScanRequest explicit = ConnectorScanRequest.builder(handle,
+                List.of(new PaimonColumnHandle("seq", 2))).build();
+        Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                () -> provider.planScan(session, explicit)).getMessage().contains("no common child"));
+    }
+
+    @Test
     public void nestedMergeInputsSurviveProjection(@TempDir Path warehouse) throws Exception {
         for (String engine : List.of("deduplicate", "partial-update", "aggregation")) {
             org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.resolve(engine).toUri());

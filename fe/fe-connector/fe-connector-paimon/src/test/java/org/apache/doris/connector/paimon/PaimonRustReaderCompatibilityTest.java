@@ -1448,6 +1448,15 @@ public class PaimonRustReaderCompatibilityTest {
         DataSplit split = (DataSplit) splits.get(0);
         Assertions.assertEquals(List.of(0L, 1L), split.dataFiles().stream().map(f -> f.schemaId()).sorted().toList());
         Assertions.assertTrue(new PaimonRustReaderCapabilities(evolved).canRead(split));
+
+        // Relaxing the parent constraint leaves both historical files fully populated.
+        evolved.schemaManager().commitChanges(List.of(SchemaChange.updateColumnNullability("w", true)));
+        FileStoreTable relaxed = FileStoreTableFactory.create(table.fileIO(), table.location());
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(relaxed);
+        Assertions.assertTrue(reader.canRead(split));
+        commit(relaxed, GenericRow.of(2, new GenericArray(new Object[0]), null, null));
+        List<Split> updated = relaxed.newReadBuilder().newScan().plan().splits();
+        Assertions.assertTrue(updated.stream().anyMatch(part -> !reader.canRead((DataSplit) part)));
     }
 
     @Test
@@ -1486,7 +1495,7 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @ParameterizedTest
-    @ValueSource(strings = {"first_value", "last_value"})
+    @ValueSource(strings = {"first_value", "last_value", "primary-key"})
     public void requiredChildrenCanUseSourceRowsUntilRetraction(String function) throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
                 .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))

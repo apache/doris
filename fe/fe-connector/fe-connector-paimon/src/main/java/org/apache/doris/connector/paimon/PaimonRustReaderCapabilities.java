@@ -180,13 +180,16 @@ final class PaimonRustReaderCapabilities {
                 return MergeSupport.JAVA;
             }
             support = MergeSupport.INSERT_ONLY;
-            if ("first_value".equals(function) || "last_value".equals(function)) {
+            // The primary-key reducer also keeps a decoded cell, including a null last input.
+            if ("first_value".equals(function) || "last_value".equals(function) || "primary-key".equals(function)) {
                 continue;
             }
             // Null-skipping reducers need a decoded source cell for every key, even after a rename.
             boolean skipsNulls = function == null || "last_non_null_value".equals(function)
                     || "first_non_null_value".equals(function) || "first_not_null_value".equals(function);
-            if (!skipsNulls || field.type().isNullable()) {
+            // Only the contributing file schemas determine whether the parent was required.
+            // A later relaxation cannot introduce nulls in an already written file.
+            if (!skipsNulls) {
                 return MergeSupport.JAVA;
             }
             requiredInputs.add(field.id());

@@ -672,6 +672,9 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("""select id,size(array_repeat(v,id)) from
                         (select payload.detail.b v,id from sibling_history union all
                          select payload.detail.b v,id from sibling_history) u order by id""", [[1,1],[1,1],[2,2],[2,2]])
+                check("""select struct_element(any_value(payload),'keep') from sibling_history where id=1""", [[7]])
+                check("""select struct_element(first_value(payload) over (order by id),'keep')
+                        from sibling_history order by id""", [[7],[7]])
                 check("select size(array_agg(payload)), size(collect_list(payload)) from sibling_history", [[2L,2L]])
                 check("""select struct_element(try_cast(payload as struct<keep:bigint,detail:struct<b:int>>),'keep')
                         from sibling_history order by id""", [[7L],[8L]])
@@ -692,6 +695,14 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                             if(assert_true(indexed[7].detail is null,'unexpected detail'),7,8))) from pair_history"""
                     exception "no common child"
                 }
+                check("""select id,size(array_agg(payload)) from sibling_history
+                        group by grouping sets ((id),()) order by id nulls last""", [[1,1],[2,1],[null,2]])
+                check("""with recursive r(n,p) as (select id,payload from sibling_history union all
+                        select cast(n+1 as int),p from r where n<2)
+                        select n,struct_element(p,'keep') k from r order by n,k""", [[1,7],[2,7],[2,8]])
+                check("select map_size(map_agg(id,payload)) from sibling_history", [[2]])
+                check("select size(nullable(events)),size(non_nullable(events)) from shape_history", [[2,2]])
+                check("select size(cast(events as array<string>)) from shape_history", [[2]])
                 check("select size(array_sort(events)),size(array_reverse_sort(events)) from shape_history", [[2,2]])
                 check("""select size(array_sort((x,y) -> 0, array_split(events,[false,true])))
                         from shape_history""", [[2]])

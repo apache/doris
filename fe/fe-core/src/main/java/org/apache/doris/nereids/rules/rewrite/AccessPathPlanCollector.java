@@ -52,8 +52,13 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnion;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnionAnchor;
+import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
+import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
+import org.apache.doris.nereids.trees.plans.logical.LogicalWorkTableReference;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.nereids.types.NestedColumnPrunable;
 import org.apache.doris.nereids.types.VariantType;
@@ -76,6 +81,8 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
     private Map<Slot, List<CollectAccessPathResult>> scanSlotToAccessPaths = new LinkedHashMap<>();
     private boolean skipMetaPath;
     private boolean logicalOnly;
+    // Share the retry budget across nested recursive terms to bound planner work.
+    private int remainingRecursiveRevisits = 8;
 
     // Validation must see metadata-only accesses before physical pruning normalizes them.
     Map<Slot, List<CollectAccessPathResult>> collectLogicalPaths(Plan root, StatementContext context) {
@@ -337,17 +344,45 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             )
                     );
                 }
-            } else if (logicalOnly && output instanceof Alias
-                    && allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
-                // A projection introduced below an aggregate must preserve the consumer's requirements.
-                for (CollectAccessPathResult access : allSlotToAccessPaths.get(output.getExprId().asInt())) {
-                    exprCollector.collectProjected(output.child(0), output.getDataType(), access);
-                }
             } else {
-                exprCollector.collect(output);
+                collectOutput(exprCollector, output);
             }
         }
         return project.child().accept(this, context);
+    }
+
+    private void collectOutput(AccessPathExpressionCollector collector, NamedExpression output) {
+        // Normalization introduces aliases at projects, aggregates and windows. Crossing any of
+        // these boundaries must preserve the consumer's field path, including metadata-only reads.
+        if (logicalOnly && output instanceof Alias && allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
+            for (CollectAccessPathResult access : allSlotToAccessPaths.get(output.getExprId().asInt())) {
+                collector.collectProjected(output.child(0), output.getDataType(), access);
+            }
+        } else {
+            collector.collect(output);
+        }
+    }
+
+    @Override
+    public Void visitLogicalRepeat(LogicalRepeat<? extends Plan> repeat, StatementContext context) {
+        if (!logicalOnly) {
+            return visit(repeat, context);
+        }
+        // GROUPING SETS compares grouping keys, but repeats other slots without reading their children.
+        AccessPathExpressionCollector collector = new AccessPathExpressionCollector(
+                context, allSlotToAccessPaths, false, skipMetaPath, true);
+        repeat.getGroupByExpressions().forEach(collector::collect);
+        repeat.getOutputExpressions().stream().filter(output -> !(output instanceof Slot))
+                .forEach(output -> collectOutput(collector, output));
+        return repeat.child().accept(this, context);
+    }
+
+    @Override
+    public Void visitLogicalWindow(LogicalWindow<? extends Plan> window, StatementContext context) {
+        AccessPathExpressionCollector collector = new AccessPathExpressionCollector(
+                context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
+        window.getWindowExpressions().forEach(output -> collectOutput(collector, output));
+        return window.child().accept(this, context);
     }
 
     @Override
@@ -362,25 +397,10 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         // Collect access paths from aggregate expressions (e.g. sum(length(str_col))) before
         // visiting children so that when the bottom project is processed next, str_col's offset
         // path is already recorded and the direct-DATA suppression guard can fire correctly.
-        if (logicalOnly) {
-            // Group keys are always observed. Aggregate aliases, like project aliases, can be
-            // consumed only for their container size or a specific nested field.
-            AccessPathExpressionCollector collector = new AccessPathExpressionCollector(
-                    context, allSlotToAccessPaths, false, skipMetaPath, true);
-            aggregate.getGroupByExpressions().forEach(collector::collect);
-            for (NamedExpression output : aggregate.getOutputExpressions()) {
-                Collection<CollectAccessPathResult> accesses = allSlotToAccessPaths.get(output.getExprId().asInt());
-                if (output instanceof Alias && !accesses.isEmpty()) {
-                    for (CollectAccessPathResult access : accesses) {
-                        collector.collectProjected(output.child(0), output.getDataType(), access);
-                    }
-                } else {
-                    collector.collect(output);
-                }
-            }
-        } else {
-            collectByExpressions(aggregate, context);
-        }
+        AccessPathExpressionCollector collector = new AccessPathExpressionCollector(
+                context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
+        aggregate.getGroupByExpressions().forEach(collector::collect);
+        aggregate.getOutputExpressions().forEach(output -> collectOutput(collector, output));
         return aggregate.child().accept(this, context);
     }
 
@@ -422,24 +442,57 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         if (logicalOnly && union.getQualifier() == Qualifier.ALL) {
             AccessPathExpressionCollector expressions = new AccessPathExpressionCollector(
                     context, allSlotToAccessPaths, false, skipMetaPath, true);
-            List<Slot> output = union.getOutput();
             for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
-                for (int i = 0; i < inputs.size(); i++) {
-                    Slot input = inputs.get(i);
-                    // A scalar alias can come from a nested field. Propagate both
-                    // discarded copies and real reads so one cannot mask the other.
-                    Slot result = output.get(i);
-                    for (CollectAccessPathResult access : List.copyOf(
-                            allSlotToAccessPaths.get(result.getExprId().asInt()))) {
-                        expressions.collectProjected(input, result.getDataType(), access);
-                    }
-                }
+                forwardUnionPaths(expressions, union.getOutput(), inputs);
             }
         }
         for (Plan child : union.children()) {
             child.accept(this, context);
         }
         return null;
+    }
+
+    private void forwardUnionPaths(AccessPathExpressionCollector expressions, List<Slot> output,
+            List<? extends Slot> inputs) {
+        for (int i = 0; i < inputs.size(); i++) {
+            // Scalar aliases can originate in nested fields. Propagate discarded copies as well as reads.
+            Slot result = output.get(i);
+            for (CollectAccessPathResult access : List.copyOf(allSlotToAccessPaths.get(result.getExprId().asInt()))) {
+                expressions.collectProjected(inputs.get(i), result.getDataType(), access);
+            }
+        }
+    }
+
+    @Override
+    public Void visitLogicalRecursiveUnion(LogicalRecursiveUnion<? extends Plan, ? extends Plan> union,
+            StatementContext context) {
+        if (!logicalOnly || union.getQualifier() != Qualifier.ALL
+                || !(union.left() instanceof LogicalRecursiveUnionAnchor<?> anchor)) {
+            return visit(union, context);
+        }
+        List<LogicalWorkTableReference> references = union.right().collectToList(
+                plan -> plan instanceof LogicalWorkTableReference work && work.getCteId().equals(anchor.getCteId()));
+        AccessPathExpressionCollector expressions = new AccessPathExpressionCollector(
+                context, allSlotToAccessPaths, false, skipMetaPath, true);
+        // A recursive filter or expression can read additional fields of the previous iteration.
+        // Feed those demands back into both branches before collecting the anchor.
+        while (true) {
+            forwardUnionPaths(expressions, union.getOutput(), union.getRegularChildOutput(1));
+            union.right().accept(this, context);
+            int before = allSlotToAccessPaths.size();
+            for (LogicalWorkTableReference work : references) {
+                forwardUnionPaths(expressions, work.getOutput(), union.getOutput());
+            }
+            if (before == allSlotToAccessPaths.size()) {
+                break;
+            }
+            if (remainingRecursiveRevisits-- <= 0) {
+                // A growing recurrence must fall back to complete values, never a partial fixed point.
+                return visit(union, context);
+            }
+        }
+        forwardUnionPaths(expressions, union.getOutput(), union.getRegularChildOutput(0));
+        return union.left().accept(this, context);
     }
 
     @Override

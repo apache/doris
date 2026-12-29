@@ -68,8 +68,10 @@ import org.apache.commons.lang3.StringUtils;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.paimon.CoreOptions;
+import org.apache.paimon.KeyValueFileStore;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
+import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.data.Timestamp;
 import org.apache.paimon.fs.FileIO;
 import org.apache.paimon.fs.Path;
@@ -77,6 +79,8 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
+import org.apache.paimon.mergetree.SortedRun;
+import org.apache.paimon.mergetree.compact.IntervalPartition;
 import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.options.Options;
@@ -135,6 +139,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -3222,22 +3227,24 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             List<DataField> inputs = new ArrayList<>();
             Map<String, Map<List<String>, Boolean>> comparisons = new HashMap<>();
             CoreOptions options = branch.coreOptions();
-            Set<String> required = new HashSet<>(options.sequenceField());
-            required.addAll(branch.primaryKeys());
+            Set<String> required = new HashSet<>(branch.primaryKeys());
+            Set<String> sequence = new HashSet<>(options.sequenceField());
+            List<DataField> ordering = new ArrayList<>();
             Set<Integer> projected = fieldIds.get();
             boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
             if (partial) {
                 // A shared sequence field has one effective comparator. Let the
                 // same SDK factory as the reader resolve it and any delete groups.
                 RowType read = new RowType(branch.rowType().getFields().stream()
-                        .filter(field -> projected.contains(field.id()) || required.contains(field.name())).toList());
+                        .filter(field -> projected.contains(field.id()) || required.contains(field.name())
+                                || sequence.contains(field.name())).toList());
                 RowType adjusted = PrimaryKeyTableUtils.createMergeFunctionFactory(branch.schema())
                         .adjustReadType(read);
-                Set<String> ordering = branch.options().keySet().stream()
+                Set<String> groupOrdering = branch.options().keySet().stream()
                         .filter(PartialUpdateMergeFunction::isSequenceGroupOption)
                         .flatMap(key -> PartialUpdateMergeFunction.sequenceGroupOrderingFields(key).stream())
                         .collect(Collectors.toSet());
-                adjusted.getFieldNames().stream().filter(ordering::contains).forEach(required::add);
+                adjusted.getFieldNames().stream().filter(groupOrdering::contains).forEach(required::add);
             }
             for (DataField field : branch.rowType().getFields()) {
                 if (!field.type().is(DataTypeFamily.CONSTRUCTED)) {
@@ -3245,6 +3252,8 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 if (required.contains(field.name())) {
                     inputs.add(field);
+                } else if (sequence.contains(field.name())) {
+                    ordering.add(field);
                 } else if (projected.contains(field.id())
                         && (partial || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE)) {
                     Map<List<String>, Boolean> paths = comparisonPaths(field, options, retracts);
@@ -3255,10 +3264,29 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 }
             }
             NativeCastChecks checks = new NativeCastChecks(handle, branch, casts, () -> new RowType(inputs));
+            NativeCastChecks sequences = new NativeCastChecks(handle, branch, casts, () -> new RowType(ordering));
+            Supplier<Comparator<InternalRow>> comparator = com.google.common.base.Suppliers.memoize(
+                    () -> branch.store() instanceof KeyValueFileStore store ? store.newKeyComparator() : null);
             return split -> {
                 if (!inputs.isEmpty()) {
                     for (DataFileMeta file : split.dataFiles()) {
                         checks.validateNestedFile(file, null, comparisons, 0);
+                    }
+                }
+                // One split can pack disjoint sections. Only overlapping runs can compare a
+                // hidden global sequence. Sequence groups and explicit reads are checked separately.
+                if (ordering.isEmpty() || split.dataFiles().size() < 2) {
+                    return;
+                }
+                if (comparator.get() == null) {
+                    split.dataFiles().forEach(file -> sequences.validateNestedFile(file, null, Map.of(), 0));
+                    return;
+                }
+                for (List<SortedRun> section : new IntervalPartition(split.dataFiles(), comparator.get()).partition()) {
+                    if (section.size() > 1) {
+                        for (SortedRun run : section) {
+                            run.files().forEach(file -> sequences.validateNestedFile(file, null, Map.of(), 0));
+                        }
                     }
                 }
             };
