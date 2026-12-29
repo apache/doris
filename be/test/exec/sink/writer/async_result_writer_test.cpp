@@ -380,25 +380,43 @@ TEST_F(AsyncResultWriterTest, V1KeepsBatchingWithoutDigestPressure) {
     ASSERT_GT(bytes, 0);
     load->set_limit(bytes + bytes / 2);
     state._query_options.__set_enable_reserve_memory(false);
-    // The source contains a digest but only an explicit value belongs to this node.
-    ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    // Many small appends under pressure should each advance the checked prefix by
+    // one. The source has a digest, but only explicit values reach this node.
+    constexpr size_t prefix = 16;
+    for (size_t row = 0; row < prefix; ++row) {
+        ASSERT_TRUE(node.add_block(&input, &payload).ok());
+        EXPECT_EQ(row + 1, node._digest_checked_rows);
+    }
     EXPECT_EQ(0, node._pending_batches_num.load());
+
+    // The digest arrives without pressure. Neither this append nor the next
+    // one with reservations enabled should advance the checked prefix.
     payload.row_ids->front() = 1;
     load->set_limit(4 * bytes);
     ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(prefix, node._digest_checked_rows);
     EXPECT_EQ(0, node._pending_batches_num.load());
+    payload.row_ids->front() = 0;
     load->set_limit(bytes + bytes / 2);
     state._query_options.__set_enable_reserve_memory(true);
     ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(prefix, node._digest_checked_rows);
     EXPECT_EQ(0, node._pending_batches_num.load());
 
-    // Pressure can flush the accumulated rows once. A queued batch still allows
-    // normal batching, including a flush at the original row threshold.
+    // Appending another explicit value must discover the earlier digest.
     state._query_options.__set_enable_reserve_memory(false);
     ASSERT_TRUE(node.add_block(&input, &payload).ok());
     ASSERT_EQ(1, node._pending_batches_num.load());
-    EXPECT_EQ(4, node._pending_blocks.front().first->rows());
+    const auto& queued = *node._pending_blocks.front().first;
+    ASSERT_EQ(prefix + 3, queued.rows());
+    EXPECT_TRUE(QuantileState::has_digest(queued, prefix));
+    EXPECT_FALSE(QuantileState::has_digest(queued, prefix + 1));
+    EXPECT_EQ(0, node._digest_checked_rows);
+
+    // A queued batch still allows normal batching at the original row threshold.
+    payload.row_ids->front() = 1;
     ASSERT_TRUE(node.add_block(&input, &payload).ok());
+    EXPECT_EQ(0, node._digest_checked_rows);
     EXPECT_EQ(1, node._pending_batches_num.load());
     node._batch_size = 2;
     ASSERT_TRUE(node.add_block(&input, &payload).ok());

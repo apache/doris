@@ -534,7 +534,9 @@ TEST_F(ArrowResultBlockBufferTest, NullArrayResetsOnlyItsOwnDigestRange) {
 
 static void check_quantile_flight_fetch(bool waiter_first) {
     MockRuntimeState state;
-    auto exprs = flight_output(std::make_shared<DataTypeQuantileState>());
+    auto type = std::make_shared<DataTypeQuantileState>();
+    auto exprs = flight_output(type);
+    exprs.emplace_back(VExprContext::create_shared(VSlotRef::create_shared(0, 0, -1, type, "v2")));
     auto buffer = std::make_shared<ArrowFlightResultBlockBuffer>(TUniqueId(), &state, nullptr, 16);
     auto tracker = buffer->mem_tracker();
     EXPECT_NE(state.get_query_ctx()->query_mem_tracker(), tracker);
@@ -567,10 +569,18 @@ static void check_quantile_flight_fetch(bool waiter_first) {
         if (!waiter_first) {
             ASSERT_EQ(1, buffer->_result_batch_queue.size());
             const auto& batch = *buffer->_result_batch_queue.front();
+            ASSERT_EQ(2, batch.columns());
+            ASSERT_EQ(2, batch.rows());
             const auto& col =
                     assert_cast<const ColumnQuantileState&>(*batch.get_by_position(0).column);
-            EXPECT_NE(source.lock(), col.get_element(0)._tdigest_ptr);
-            EXPECT_EQ(col.get_element(0)._tdigest_ptr, col.get_element(1)._tdigest_ptr);
+            const auto& repeat =
+                    assert_cast<const ColumnQuantileState&>(*batch.get_by_position(1).column);
+            const auto& copy = col.get_element(0)._tdigest_ptr;
+            ASSERT_NE(nullptr, copy);
+            EXPECT_NE(source.lock(), copy);
+            EXPECT_EQ(copy, col.get_element(1)._tdigest_ptr);
+            EXPECT_EQ(copy, repeat.get_element(0)._tdigest_ptr);
+            EXPECT_EQ(copy, repeat.get_element(1)._tdigest_ptr);
             EXPECT_GT(tracker->consumption() - initial, batch.bytes());
         }
     }

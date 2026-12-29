@@ -163,13 +163,13 @@ bool QuantileState::has_digest(const Block& block) {
     return false;
 }
 
-bool QuantileState::has_digest(const MutableBlock& block) {
+bool QuantileState::has_digest(const MutableBlock& block, size_t first_row) {
     for (const auto& column : block.mutable_columns()) {
-        if (!column) {
+        if (!column || first_row >= column->size()) {
             continue;
         }
         const IColumn& data = *column;
-        if (visit_quantiles(data, 0, data.size(),
+        if (visit_quantiles(data, first_row, data.size(),
                             [](const QuantileState& state) { return state._type == TDIGEST; })) {
             return true;
         }

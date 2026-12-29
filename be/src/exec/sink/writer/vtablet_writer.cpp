@@ -575,6 +575,7 @@ void VNodeChannel::clear_all_blocks() {
     std::queue<AddBlockReq> empty;
     std::swap(_pending_blocks, empty);
     _cur_mutable_block.reset();
+    _digest_checked_rows = 0;
 }
 
 // we don't need to send tablet_writer_cancel rpc request when
@@ -963,9 +964,16 @@ Status VNodeChannel::add_block(Block* block, const Payload* payload) {
         }
         const auto tracker = _state->query_mem_tracker();
         const auto limit = tracker->limit();
-        return tracker->type() == MemTrackerLimiter::Type::LOAD && limit > 0 &&
-               tracker->consumption() >= limit / 2 &&
-               QuantileState::has_digest(*_cur_mutable_block);
+        if (tracker->type() != MemTrackerLimiter::Type::LOAD || limit <= 0 ||
+            tracker->consumption() < limit / 2) {
+            return false;
+        }
+        // Include rows appended while the pressure check was disabled.
+        if (QuantileState::has_digest(*_cur_mutable_block, _digest_checked_rows)) {
+            return true;
+        }
+        _digest_checked_rows = _cur_mutable_block->rows();
+        return false;
     };
     if (_cur_mutable_block->rows() >= _batch_size ||
         _cur_mutable_block->bytes() > config::doris_scanner_row_bytes || should_send_digests()) {
@@ -986,6 +994,7 @@ Status VNodeChannel::add_block(Block* block, const Payload* payload) {
                        << " jobid:" << std::to_string(_state->load_job_id())
                        << " loadinfo:" << _load_info;
         }
+        _digest_checked_rows = 0;
         _cur_mutable_block = MutableBlock::create_unique(block->clone_empty());
         _cur_add_block_request->clear_tablet_ids();
         _cur_add_block_request->clear_partition_ids();
@@ -1500,6 +1509,7 @@ void VNodeChannel::mark_close(bool hang_wait) {
         // when prepare to close, add block to queue so that try_send_pending_block thread will send it.
         _pending_blocks.emplace(std::move(_cur_mutable_block), tmp_add_block_request);
         _pending_batches_num++;
+        _digest_checked_rows = 0;
         DCHECK(_pending_blocks.back().second->eos());
         _close_time_ms = UnixMillis();
         LOG(INFO) << channel_info()

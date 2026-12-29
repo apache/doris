@@ -58,7 +58,7 @@ public:
     // Only native TDIGEST cells have shared vector storage. Serialized AGG_STATE
     // columns and the inline forms of QUANTILE_STATE need no special handling.
     static bool has_digest(const Block& block);
-    static bool has_digest(const MutableBlock& block);
+    static bool has_digest(const MutableBlock& block, size_t first_row);
     static Status prepare_for_serialization(const Block& block);
 
     // The source must remain alive until this finishes. The destination owns
