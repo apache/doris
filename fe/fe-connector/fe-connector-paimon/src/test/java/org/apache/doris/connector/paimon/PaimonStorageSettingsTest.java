@@ -204,8 +204,21 @@ public class PaimonStorageSettingsTest {
         // Without a region, only BE cannot open the files. It reports that the region is missing.
         Configuration conf = new Configuration();
         conf.set("fs.s3a.endpoint", "s3.amazonaws.com");
-        Assertions.assertEquals(Map.of("AWS_ENDPOINT", "https://s3.amazonaws.com"),
+        Assertions.assertEquals(Map.of("AWS_ENDPOINT", "https://s3.us-east-1.amazonaws.com"),
                 PaimonStorageSettings.backendProperties(List.of(), table(LOCATION, conf), new Path(LOCATION)));
+    }
+
+    @Test
+    public void fipsServersStayFipsServers() {
+        StorageProperties typed = typedS3(Map.of("AWS_ENDPOINT", "s3.amazonaws.com"));
+        for (String flag : List.of("fs.s3a.endpoint.fips", "fs.s3a.bucket.warehouse.endpoint.fips")) {
+            FileStoreTable table = table(LOCATION, hadoopConf(
+                    Map.of("fs.s3a.endpoint", "s3.amazonaws.com", flag, "true")));
+            Assertions.assertEquals("https://s3-fips.us-east-1.amazonaws.com", PaimonStorageSettings.backendProperties(
+                    List.of(typed), table, table.location()).get("AWS_ENDPOINT"), flag);
+            // The Java writer uses S3A, so it needs the flag itself.
+            Assertions.assertEquals("true", PaimonStorageSettings.writerOptions(table, Map.of()).get(flag), flag);
+        }
     }
 
     @Test
@@ -230,6 +243,11 @@ public class PaimonStorageSettingsTest {
         Assertions.assertEquals(properties, PaimonStorageSettings.backendProperties(
                 List.of(typed), table, table.location()));
         Assertions.assertEquals(properties, PaimonStorageSettings.writerOptions(table, properties));
+        // S3A does not accept the flag for FIPS servers together with the server of the REST service.
+        Configuration site = new Configuration();
+        site.set("fs.s3a.endpoint.fips", "true");
+        site.set("fs.s3a.bucket.warehouse.endpoint.fips", "true");
+        Assertions.assertEquals(properties, PaimonStorageSettings.writerOptions(table(LOCATION, site), properties));
     }
 
     @Test
@@ -294,6 +312,10 @@ public class PaimonStorageSettingsTest {
         table = table(LOCATION, hadoopConf(Map.of("fs.s3a.endpoint", "http://hadoop:9000")));
         Assertions.assertEquals("typed-token", PaimonStorageSettings.backendProperties(
                 temporary, table, table.location()).get("AWS_TOKEN"));
+        // An empty token of S3A replaces it too.
+        table = table(LOCATION, hadoopConf(Map.of("fs.s3a.session.token", "")));
+        Assertions.assertFalse(PaimonStorageSettings.backendProperties(
+                temporary, table, table.location()).containsKey("AWS_TOKEN"));
     }
 
     @Test

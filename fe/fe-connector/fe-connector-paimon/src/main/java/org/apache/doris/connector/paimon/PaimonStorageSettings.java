@@ -28,7 +28,7 @@ import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FormatTable;
 import org.apache.paimon.table.Table;
 import software.amazon.awssdk.regions.Region;
-import software.amazon.awssdk.services.s3.S3Client;
+import software.amazon.awssdk.services.s3.endpoints.S3EndpointProvider;
 
 import java.util.Arrays;
 import java.util.HashMap;
@@ -36,6 +36,7 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.function.UnaryOperator;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -56,6 +57,7 @@ final class PaimonStorageSettings {
     private static final Pattern AWS_ENDPOINT =
             Pattern.compile("[./-]([a-z]{2}(-[a-z]+)+-\\d+)(\\.vpce)?\\.amazonaws\\.com");
     private static final String SSL = "connection.ssl.enabled";
+    private static final String FIPS = "endpoint.fips";
     private static final String PROVIDER_MAPPING = "aws.credentials.provider.mapping";
     private static final String STATIC_KEYS = "org.apache.hadoop.fs.s3a.SimpleAWSCredentialsProvider";
     private static final String TEMPORARY_KEYS = "org.apache.hadoop.fs.s3a.TemporaryAWSCredentialsProvider";
@@ -97,8 +99,11 @@ final class PaimonStorageSettings {
             translate(conf, List.of(S3A_PREFIX), options);
             // The Java writer uses S3A as FE does, so it gets the settings of FE, also those of other buckets.
             conf.getPropsWithPrefix(S3A_PREFIX).forEach((name, value) -> {
-                if ((BACKEND_NAMES.containsKey(name) || name.equals(SSL) || name.equals(PROVIDER_MAPPING)
-                        || name.startsWith("bucket.")) && !isHadoopDefault(conf, S3A_PREFIX + name)) {
+                boolean known = BACKEND_NAMES.containsKey(name) || Set.of(SSL, FIPS, PROVIDER_MAPPING).contains(name)
+                        || name.startsWith("bucket.");
+                // If FE has no endpoint, the writer keeps its own, and S3A only accepts this flag for a few of them.
+                boolean refused = name.endsWith(FIPS) && conf.get(S3A_PREFIX + "endpoint") == null;
+                if (known && !refused && !isHadoopDefault(conf, S3A_PREFIX + name)) {
                     options.put(S3A_PREFIX + name, value);
                 }
             });
@@ -164,8 +169,9 @@ final class PaimonStorageSettings {
         String endpoint = s3a.apply("endpoint");
         String region = s3a.apply("endpoint.region");
         String ssl = s3a.apply(SSL);
+        boolean fips = "true".equalsIgnoreCase(s3a.apply(FIPS));
         // A region belongs to its endpoint, so it does not count alone.
-        if (endpoint == null || (ssl == null && endpoint.equals(properties.get("AWS_ENDPOINT"))
+        if (endpoint == null || (ssl == null && !fips && endpoint.equals(properties.get("AWS_ENDPOINT"))
                 && Objects.equals(region, properties.get("AWS_REGION")))) {
             return;
         }
@@ -177,8 +183,9 @@ final class PaimonStorageSettings {
         }
         if (endpoint.isEmpty() || endpoint.endsWith("s3.amazonaws.com")) {
             // S3A leaves the server to the AWS library here, which takes the one of the region.
-            endpoint = "https://" + S3Client.serviceMetadata().endpointFor(
-                    Region.of(StringUtils.defaultIfEmpty(properties.get("AWS_REGION"), "us-east-1")));
+            Region awsRegion = Region.of(StringUtils.defaultIfEmpty(properties.get("AWS_REGION"), "us-east-1"));
+            endpoint = S3EndpointProvider.defaultProvider().resolveEndpoint(
+                    server -> server.region(awsRegion).useFips(fips)).join().url().toString();
         } else if (!endpoint.contains("://")) {
             // This flag decides about the protocol in S3A, and a configuration item in BE.
             endpoint = ("false".equalsIgnoreCase(ssl) ? "http://" : "https://") + endpoint;
@@ -218,7 +225,7 @@ final class PaimonStorageSettings {
         // A typed token belongs to the typed keys.
         if (usesToken) {
             properties.put("AWS_TOKEN", token);
-        } else if (!sameKeys) {
+        } else if (!sameKeys || "".equals(token)) {
             properties.remove("AWS_TOKEN");
         }
     }
