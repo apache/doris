@@ -100,8 +100,8 @@ public class ConnectorPluginSurfaceTest {
             Assertions.assertNotNull(in, "missing connector plugin API version resource");
             version.load(in);
         }
-        // Major 56 adds snapshot-scoped range partition row estimates.
-        Assertions.assertEquals("56.0", version.getProperty("api.version"));
+        // Major 57 adds snapshot-scoped range partition row estimates.
+        Assertions.assertEquals("57.0", version.getProperty("api.version"));
     }
 
     @Test

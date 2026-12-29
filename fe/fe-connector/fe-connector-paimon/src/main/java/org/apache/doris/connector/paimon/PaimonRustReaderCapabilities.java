@@ -277,14 +277,15 @@ final class PaimonRustReaderCapabilities {
             if (function == null) {
                 function = options.get("fields.default-aggregate-function");
             }
-            if (function != null && !supportsAggregate(function, field.type())) {
+            if (function != null && !supportsAggregate(function, field.type(), options, "fields." + field.name())) {
                 return false;
             }
         }
         return true;
     }
 
-    private static boolean supportsAggregate(String function, DataType type) {
+    private static boolean supportsAggregate(String function, DataType type, Map<String, String> options,
+            String prefix) {
         DataTypeRoot root = type.getTypeRoot();
         switch (function) {
             case "sum":
@@ -299,19 +300,24 @@ final class PaimonRustReaderCapabilities {
             case "merge_map":
                 return type instanceof MapType;
             case "merge_map_with_keytime":
-                if (!(type instanceof MapType)) {
-                    return false;
-                }
-                DataType value = ((MapType) type).getValueType();
-                return value instanceof RowType && ((RowType) value).getFieldCount() >= 2;
+                // Java compares timestamps as UTF-16 strings. Rust compares UTF-8 bytes, which
+                // can reverse the winner for supplementary characters even with a named ts-field.
+                return false;
             case "nested_update":
+                // Keyed reductions enumerate different hash maps in Java and Rust. Array order
+                // is observable through subscripts, including when one nested key is null.
+                return !options.containsKey(prefix + ".nested-key") && type instanceof ArrayType
+                        && ((ArrayType) type).getElementType() instanceof RowType;
             case "nested_partial_update":
-                return type instanceof ArrayType && ((ArrayType) type).getElementType() instanceof RowType;
+                // The Java factory requires a nested key for this variant.
+                return false;
             case "rbm32":
             case "rbm64":
             case "hll_sketch":
             case "theta_sketch":
-                return root == DataTypeRoot.VARBINARY;
+                // SQL exposes union bytes. Rust 0.6 differs on bitmap encoding and mixed HLL
+                // precision, and rejects compressed Theta sketches accepted by Java.
+                return false;
             case "min":
             case "max":
                 return integerWidth(root) != 0 || root == DataTypeRoot.FLOAT || root == DataTypeRoot.DOUBLE

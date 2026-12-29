@@ -33,6 +33,7 @@
 #include "core/assert_cast.h"
 #include "core/column/column.h"
 #include "core/column/column_const.h"
+#include "core/column/column_dispatcher.h"
 #include "core/column/column_nullable.h"
 #include "core/column/column_vector.h"
 #include "core/data_type/data_type.h"
@@ -311,50 +312,27 @@ void VRowDistribution::_filter_block_by_skip(Block* block, RowPartTabletIds& row
 
 Status VRowDistribution::_filter_block_by_skip_and_where_clause(
         Block* block, const VExprContextSPtr& where_clause, RowPartTabletIds& row_part_tablet_id) {
-    // TODO
-    //SCOPED_RAW_TIMER(&_stat.where_clause_ns);
     ColumnPtr filter_column;
     RETURN_IF_ERROR(where_clause->execute(block, filter_column));
 
-    auto& row_ids = row_part_tablet_id.row_ids;
-    auto& partition_ids = row_part_tablet_id.partition_ids;
-    auto& tablet_ids = row_part_tablet_id.tablet_ids;
-    if (const auto* nullable_column = check_and_get_column<ColumnNullable>(*filter_column)) {
-        auto rows = block->rows();
-        // row count of a block should not exceed UINT32_MAX
-        auto rows_uint32 = cast_set<uint32_t>(rows);
-        for (uint32_t i = 0; i < rows_uint32; i++) {
-            if (nullable_column->get_bool_inline(i) && !_skip[i]) {
-                row_ids.emplace_back(i);
-                partition_ids.emplace_back(_partitions[i]->id);
-                if (!_tablet_finder->is_adaptive_random_bucket()) {
-                    tablet_ids.emplace_back(_tablet_ids[i]);
+    ColumnDispatcher::dispatch_column<TYPE_BOOLEAN>(filter_column, [&]<typename View>(View filter) {
+        if constexpr (View::is_const) {
+            if (filter.size() != 0 && !filter.is_null_at(0) && filter.value_at(0)) {
+                _filter_block_by_skip(block, row_part_tablet_id);
+            }
+        } else {
+            const auto rows = cast_set<uint32_t>(block->rows());
+            for (uint32_t i = 0; i < rows; ++i) {
+                if (!filter.is_null_at(i) && filter.value_at(i) && !_skip[i]) {
+                    row_part_tablet_id.row_ids.emplace_back(i);
+                    row_part_tablet_id.partition_ids.emplace_back(_partitions[i]->id);
+                    if (!_tablet_finder->is_adaptive_random_bucket()) {
+                        row_part_tablet_id.tablet_ids.emplace_back(_tablet_ids[i]);
+                    }
                 }
             }
         }
-    } else if (const auto* const_column = check_and_get_column<ColumnConst>(*filter_column)) {
-        bool ret = const_column->get_bool(0);
-        if (!ret) {
-            return Status::OK();
-        }
-        // should we optimize?
-        _filter_block_by_skip(block, row_part_tablet_id);
-    } else {
-        const auto& filter = assert_cast<const ColumnUInt8&>(*filter_column).get_data();
-        auto rows = block->rows();
-        // row count of a block should not exceed UINT32_MAX
-        auto rows_uint32 = cast_set<uint32_t>(rows);
-        for (uint32_t i = 0; i < rows_uint32; i++) {
-            if (filter[i] != 0 && !_skip[i]) {
-                row_ids.emplace_back(i);
-                partition_ids.emplace_back(_partitions[i]->id);
-                if (!_tablet_finder->is_adaptive_random_bucket()) {
-                    tablet_ids.emplace_back(_tablet_ids[i]);
-                }
-            }
-        }
-    }
-
+    });
     return Status::OK();
 }
 

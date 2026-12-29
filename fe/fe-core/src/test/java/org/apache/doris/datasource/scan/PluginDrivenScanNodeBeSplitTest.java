@@ -19,8 +19,10 @@ package org.apache.doris.datasource.scan;
 
 import org.apache.doris.analysis.BoolLiteral;
 import org.apache.doris.analysis.Expr;
+import org.apache.doris.analysis.IsNullPredicate;
 import org.apache.doris.analysis.SlotDescriptor;
 import org.apache.doris.analysis.SlotId;
+import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.TableSample;
 import org.apache.doris.analysis.TupleDescriptor;
 import org.apache.doris.analysis.TupleId;
@@ -401,6 +403,36 @@ public class PluginDrivenScanNodeBeSplitTest {
                 Assertions.assertFalse(fixture.planned.get().isCountStarOnly());
                 Assertions.assertFalse(fixture.batchRequest().isCountStarOnly());
             }
+        }
+    }
+
+    @Test
+    public void eagerProviderMustOptInBeforeReadingRangeProofs() throws Exception {
+        try (Fixture fixture = new Fixture(new SessionVariable())) {
+            fixture.retainCharCarrier();
+            SlotDescriptor input = fixture.node.getTupleDesc().getSlots().get(0);
+            Expr predicate = new IsNullPredicate(new SlotRef(input), false);
+            fixture.node.getConjuncts().add(predicate);
+            fixture.node.setFilterOnlySlots(Set.of(input.getId()));
+            List<ConnectorScanRange> ranges = new ArrayList<>();
+            for (String file : List.of("a", "b")) {
+                ConnectorScanRange range = Mockito.mock(ConnectorScanRange.class, Mockito.CALLS_REAL_METHODS);
+                Mockito.when(range.getPath()).thenReturn(Optional.of("s3://bucket/" + file + ".parquet"));
+                Mockito.when(range.getLength()).thenReturn(MB);
+                Mockito.when(range.getFileSize()).thenReturn(MB);
+                Mockito.when(range.getPartitionEnforcedConjuncts()).thenReturn(Set.of(0));
+                ranges.add(range);
+            }
+            fixture.ranges = request -> ranges;
+            Assertions.assertEquals(2, fixture.node.getSplits(1).size());
+            Assertions.assertTrue(fixture.planned.get().getFilter().isPresent());
+            Mockito.verify(fixture.provider).supportsPartitionEnforcedFilters();
+            for (ConnectorScanRange range : ranges) {
+                Mockito.verify(range, Mockito.never()).getPartitionEnforcedConjuncts();
+            }
+            Deencapsulation.invoke(fixture.node, "pruneConjunctsFromNodeProperties");
+            Assertions.assertEquals(List.of(predicate), fixture.node.getConjuncts());
+            Assertions.assertEquals(List.of(input), fixture.node.getTupleDesc().getSlots());
         }
     }
 

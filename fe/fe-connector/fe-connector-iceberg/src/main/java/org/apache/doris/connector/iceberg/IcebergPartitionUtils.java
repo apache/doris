@@ -258,7 +258,7 @@ final class IcebergPartitionUtils {
 
     /**
      * Per-file map of identity partition column (case-preserved) to serialized value, skipping non-identity
-     * transforms and BINARY/FIXED columns (utf8 round-trip would corrupt those). Keys are resolved by field id
+     * transforms. Keys are resolved by field id
      * against {@code scanSchema}, matching {@code path_partition_keys}. Order-preserving (LinkedHashMap, spec
      * field order). Mirrors legacy {@code IcebergUtils.getIdentityPartitionInfoMap}.
      */
@@ -276,11 +276,6 @@ final class IcebergPartitionUtils {
             if (!partitionField.transform().isIdentity()) {
                 continue;
             }
-            TypeID partitionTypeId = field.type().typeId();
-            if (partitionTypeId == TypeID.BINARY || partitionTypeId == TypeID.FIXED) {
-                continue;
-            }
-
             String columnName =
                     topLevelSourceColumnName(scanSchema, partitionField.sourceId());
             if (columnName == null) {
@@ -288,7 +283,8 @@ final class IcebergPartitionUtils {
             }
             Object value = partitionData.get(i);
             try {
-                // UUID scan slots consume canonical UUID text, not binary partition hex.
+                // Hidden equality keys also need manifest-only BINARY/FIXED values. VARBINARY
+                // scan slots decode the hex form without passing arbitrary bytes through UTF-8.
                 String encoded = serializePartitionValue(field.type(), value, zone);
                 partitionInfoMap.put(columnName, encoded);
             } catch (UnsupportedOperationException e) {
@@ -477,8 +473,7 @@ final class IcebergPartitionUtils {
     /**
      * Faithful port of legacy {@code IcebergUtils.serializePartitionValue}: render a single partition value
      * to its string form, dispatching on the iceberg {@link Type}. {@code null} values pass through as
-     * {@code null}; BINARY/FIXED throw {@link UnsupportedOperationException} (a utf8 round-trip would corrupt
-     * the bytes). Package-private for direct parity testing.
+     * {@code null}. BINARY and FIXED use hexadecimal text to preserve non-UTF8 bytes and empty values.
      */
     static String serializePartitionValue(Type type, Object value, ZoneId zone) {
         switch (type.typeId()) {

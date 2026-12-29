@@ -755,8 +755,10 @@ Status append_value(const ::avro::GenericDatum& datum, const ColumnDefinition& s
         if (legacy_calendar) {
             RETURN_IF_ERROR(rebase_hybrid_day(&day));
         }
-        day += 719528;
-        if (day < 0 || !date.get_date_from_daynr(day)) {
+        // Legacy rebasing already returns a Doris calendar offset. Standard Avro counts
+        // Gregorian days, including 0000-02-29 which has no Doris DATE representation.
+        day = legacy_calendar ? day + DAYNR_OF_UNIX_EPOCH : epoch_days_to_daynr(day);
+        if (day <= 0 || !date.get_date_from_daynr(day)) {
             return Status::InvalidArgument("Avro date is out of range");
         }
         column->insert(Field::create_field<TYPE_DATEV2>(date));
@@ -1140,8 +1142,7 @@ struct AvroReader::Impl {
         return Status::OK();
     }
 
-    bool hive_compatible = false;
-    bool iceberg_compatible = false;
+    SchemaInterpretation dialect = SchemaInterpretation::STANDARD;
     bool timestamp_tz;
     bool varbinary;
     AvroTemporalPolicy temporal;
@@ -1164,17 +1165,16 @@ AvroReader::AvroReader(std::shared_ptr<io::FileSystemProperties>& system_propert
                        std::unique_ptr<io::FileDescription>& file_description,
                        std::shared_ptr<io::IOContext> io_ctx, RuntimeProfile* profile,
                        bool enable_mapping_timestamp_tz, bool enable_mapping_varbinary,
-                       std::optional<GlobalRowIdContext> global_rowid_context, bool hive_compatible,
-                       bool iceberg_compatible, std::optional<TFileEncryptionInfo> encryption,
+                       std::optional<GlobalRowIdContext> global_rowid_context,
+                       SchemaInterpretation dialect, std::optional<TFileEncryptionInfo> encryption,
                        ShardedKVCache* encrypted_file_cache)
         : FileReader(system_properties, file_description, std::move(io_ctx), profile),
           _impl(std::make_unique<Impl>()) {
     _impl->encryption = std::move(encryption);
     _impl->encrypted_file_cache = encrypted_file_cache;
-    _impl->hive_compatible = hive_compatible;
-    _impl->temporal.hive_compatible = hive_compatible;
-    _impl->iceberg_compatible = iceberg_compatible;
-    _impl->timestamp_tz = enable_mapping_timestamp_tz && !hive_compatible;
+    _impl->dialect = dialect;
+    _impl->temporal.hive_compatible = dialect == SchemaInterpretation::HIVE;
+    _impl->timestamp_tz = enable_mapping_timestamp_tz && dialect != SchemaInterpretation::HIVE;
     _impl->varbinary = enable_mapping_varbinary;
     _impl->global_rowid_context = global_rowid_context;
 }
@@ -1225,10 +1225,11 @@ Status AvroReader::init(RuntimeState* state) {
         _impl->temporal.timezone = state->timezone_obj();
         _impl->max_block_bytes = state->preferred_block_size_bytes();
     }
-    if (_impl->iceberg_compatible) {
+    if (_impl->dialect == SchemaInterpretation::ICEBERG ||
+        _impl->dialect == SchemaInterpretation::PAIMON) {
         static std::once_flag register_map;
         std::call_once(register_map, [] {
-            // Only Iceberg reads interpret this extension; ordinary schema compilation removes it
+            // Iceberg and Paimon both use array-encoded maps; ordinary schema compilation removes it
             // before the process-wide registry can change the underlying Avro ARRAY type.
             ::avro::CustomLogicalTypeRegistry::instance().registerType(
                     "map", [](const std::string&) {
@@ -1244,9 +1245,8 @@ Status AvroReader::init(RuntimeState* state) {
                 [this](const ::avro::GenericDatum& datum, bool before) {
                     Impl::checkpoint_callback(_impl.get(), datum, before);
                 },
-                &Impl::reserve_workspace, _profile, _impl->iceberg_compatible,
-                _impl->hive_compatible);
-        if (_impl->hive_compatible) {
+                &Impl::reserve_workspace, _profile, _impl->dialect);
+        if (_impl->dialect == SchemaInterpretation::HIVE) {
             RETURN_IF_ERROR(init_hive_temporal_policy(*_impl->reader, *_system_properties,
                                                       &_impl->temporal));
         }
@@ -1266,7 +1266,8 @@ Status AvroReader::init(RuntimeState* state) {
         if (root->leaves() != 0) {
             ColumnDefinition record;
             RETURN_IF_ERROR(build_schema(root, "row", 0, _impl->timestamp_tz, _impl->varbinary,
-                                         _impl->iceberg_compatible, &ancestors, &record));
+                                         _impl->dialect == SchemaInterpretation::ICEBERG,
+                                         &ancestors, &record));
             _impl->schema = std::move(record.children);
         }
         _impl->reconcile_scratch();

@@ -33,6 +33,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayMap;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.CreateStruct;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Lambda;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.Nullable;
 import org.apache.doris.nereids.trees.expressions.literal.StringLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.expressions.literal.TinyIntLiteral;
@@ -103,7 +104,14 @@ class IvmAggArrayAggProcessor extends IvmAggArrayProcessor {
     void appendDeltaAggregateOutputs(IvmAggTarget target, Slot dmlFactorSlot,
             List<NamedExpression> outputs, IvmAggExpressionBuilder ctx) {
         Expression elem = target.getExprArgs().get(0);
-        outputs.add(new Alias(new ArrayAgg(new CreateStruct(dmlFactorSlot, elem)),
+        // Pack the element as a nullable struct field. The element expression is captured from the
+        // base scan at normalize time, but its input nullability can be widened later (incremental
+        // stream scans read non-key NOT NULL columns as nullable, outer joins and set operations
+        // widen their outputs). AdjustNullable only propagates top-level nullability through the
+        // packed pairs column, so a field nullability derived from the input would leave the
+        // array_filter/array_map above the aggregate with a stale struct type. A fixed nullable
+        // field keeps the packed type independent of the input nullability.
+        outputs.add(new Alias(new ArrayAgg(new CreateStruct(dmlFactorSlot, new Nullable(elem))),
                 ctx.transientDeltaColumnName(target, PAIRS_SLOT)));
     }
 

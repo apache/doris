@@ -45,6 +45,8 @@ suite("test_paimon_deletion_vector_oss", "p2,external") {
 
         sql """use `${catalog_name}`.`db1`"""
 
+        checkPaimonDeletionVectorFixtures()
+
         def test_cases = { String force ->
             sql """ set force_jni_scanner=${force} """
             qt_1 """select count(*) from deletion_vector_orc;"""

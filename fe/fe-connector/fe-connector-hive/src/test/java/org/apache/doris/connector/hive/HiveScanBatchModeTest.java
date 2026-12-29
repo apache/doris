@@ -885,6 +885,27 @@ public class HiveScanBatchModeTest {
     }
 
     @Test
+    public void scanOfEveryPartitionRefusesNamesWithOtherPartitionKeys() throws Exception {
+        // The table was re-created outside Doris with other partition keys, and its names are still the old ones.
+        // Their directories are gone, and a missing directory is passed over: the scan would return no rows.
+        // MUTATION: no key check in planScan or in streamSplits -> no exception -> red.
+        CountingLister lister = new CountingLister();
+        HiveScanPlanProvider provider = provider(
+                new FakeHmsClient(Collections.singletonList("year=2024/month=01"), null), lister);
+        for (List<String> newKeys : Arrays.asList(Arrays.asList("month", "year"), Arrays.asList("year"))) {
+            ConnectorScanRequest request = scanOf(parquetHandle(newKeys));
+            String message = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(new FakeSession(), request)).getMessage();
+            Assertions.assertTrue(message.contains("does not match the table's partition keys"), message);
+            try (ConnectorSplitSource source = provider.streamSplits(new FakeSession(), request)) {
+                message = Assertions.assertThrows(DorisConnectorException.class, source::hasNext).getMessage();
+                Assertions.assertTrue(message.contains("does not match the table's partition keys"), message);
+            }
+        }
+        Assertions.assertEquals(0, lister.totalCalls);
+    }
+
+    @Test
     public void unprunedStreamingPassesCancellationToPartitionNameListing() throws Exception {
         ConnectorScanContext context = new ConnectorScanContext();
         HmsClient client = new FakeHmsClient() {

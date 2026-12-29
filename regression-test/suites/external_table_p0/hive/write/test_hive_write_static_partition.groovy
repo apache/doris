@@ -123,7 +123,24 @@ suite("test_hive_write_static_partition", "p0,external,hive,external_docker,exte
         assertEquals("tagG", p28ow[0][0]); assertEquals(700, p28ow[0][1])
         assertEquals("2026-07-28", p28ow[0][2])
 
-        hive_docker """ DROP TABLE IF EXISTS ${tableName}; """
+        // NULL and the empty string map to the same directory, but the BE looks up raw values.
+        // Compare the complete ordered snapshot across the rejected overwrite, including unrelated rows.
+        def readRows = {
+            sql """ select tag_value, user_id, ts, ts_date from ${tableName}
+                    order by ts, tag_value, user_id, ts_date; """
+        }
+        def beforeInsert = readRows()
+        def tag = UUID.randomUUID().toString()
+        sql """ INSERT INTO ${tableName} SELECT '${tag}', 'u9', 1000, CAST(NULL AS STRING); """
+        sql """ refresh catalog ${catalog_name}; """
+        def beforeOverwrite = readRows()
+        assertEquals(beforeInsert + [[tag, "u9", 1000, null]], beforeOverwrite)
+        test {
+            sql """ INSERT OVERWRITE TABLE ${tableName} SELECT 'conflict', 'u10', 901, ''; """
+            exception "partition ts_date=__HIVE_DEFAULT_PARTITION__ was reported as NEW but already exists in HMS"
+        }
+        sql """ refresh catalog ${catalog_name}; """
+        assertEquals(beforeOverwrite, readRows())
     }
 
     def testStaticPartitionMultiColumnWrite = { String catalog_name ->

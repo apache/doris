@@ -143,10 +143,46 @@ public class NereidsSqlCacheManager {
     /** Also accepts the identity of a table that has already been dropped or renamed. */
     public void invalidateAboutTable(long tableId, FullTableName invalidateTableName) {
         metadataVersions.invalidateTable(tableId, invalidateTableName);
-        invalidateEntries(context -> context.getUsedTables().entrySet().stream()
-                .anyMatch(entry -> entry.getValue().id == tableId
-                        || entry.getKey().tableName.equals(invalidateTableName))
-                || context.getUsedViews().containsKey(invalidateTableName));
+        invalidateEntries(context -> matchesTable(context, tableId, invalidateTableName));
+    }
+
+    /** Advance only the O(1) database metadata revision cell without sweeping cached entries. */
+    public void invalidateMetadataVersionsAboutDatabase(String catalog, String db) {
+        metadataVersions.invalidateNamespace(catalog, db);
+    }
+
+    /** Evict obsolete cached entries referencing {@code tableId} or {@code oldName} without advancing revisions. */
+    public void sweepEntriesAboutTable(long tableId, FullTableName oldName) {
+        invalidateEntries(context -> matchesTable(context, tableId, oldName) && !context.metadataVersionsMatch());
+    }
+
+    /** Single-pass eviction of obsolete cached entries for a batch of tables/views whose revisions were advanced. */
+    public void sweepEntriesAboutTables(Set<Long> tableIds, Set<FullTableName> tableNames) {
+        if ((tableIds == null || tableIds.isEmpty()) && (tableNames == null || tableNames.isEmpty())) {
+            return;
+        }
+        invalidateEntries(context -> (context.getUsedTables().entrySet().stream()
+                .anyMatch(entry -> (tableIds != null && tableIds.contains(entry.getValue().id))
+                        || (tableNames != null && tableNames.contains(entry.getKey().tableName)))
+                || (tableNames != null && context.getUsedViews().keySet().stream().anyMatch(tableNames::contains)))
+                && !context.metadataVersionsMatch());
+    }
+
+    /** Evict obsolete cached entries referencing {@code (catalog, db)} without advancing metadata revisions again. */
+    public void sweepEntriesAboutDatabase(String catalog, String db) {
+        invalidateEntries(context -> matchesNamespace(context, catalog, db) && !context.metadataVersionsMatch());
+    }
+
+    /** Single-pass eviction of obsolete cached entries for multiple databases in one catalog. */
+    public void sweepEntriesAboutDatabases(String catalog, Set<String> dbs) {
+        if (dbs == null || dbs.isEmpty()) {
+            return;
+        }
+        invalidateEntries(context -> Stream.concat(
+                        context.getUsedTables().keySet().stream().map(reference -> reference.tableName),
+                        context.getUsedViews().keySet().stream())
+                .anyMatch(name -> name.catalog.equals(catalog) && dbs.contains(name.db))
+                && !context.metadataVersionsMatch());
     }
 
     /**
@@ -194,21 +230,31 @@ public class NereidsSqlCacheManager {
 
     private void invalidateAboutNamespace(String catalog, String db) {
         metadataVersions.invalidateNamespace(catalog, db);
-        invalidateEntries(context -> Stream.concat(
+        invalidateEntries(context -> matchesNamespace(context, catalog, db));
+    }
+
+    private static boolean matchesTable(SqlCacheContext context, long tableId, FullTableName tableName) {
+        return context.getUsedTables().entrySet().stream()
+                .anyMatch(entry -> (tableId != -1L && entry.getValue().id == tableId)
+                        || (tableName != null && entry.getKey().tableName.equals(tableName)))
+                || (tableName != null && context.getUsedViews().containsKey(tableName));
+    }
+
+    private static boolean matchesNamespace(SqlCacheContext context, String catalog, String db) {
+        return Stream.concat(
                 context.getUsedTables().keySet().stream().map(reference -> reference.tableName),
                 context.getUsedViews().keySet().stream())
-                .anyMatch(name -> name.catalog.equals(catalog) && (db == null || name.db.equals(db))));
+                .anyMatch(name -> name.catalog.equals(catalog) && (db == null || name.db.equals(db)));
     }
 
     private void invalidateEntries(Predicate<SqlCacheContext> affected) {
-        Set<String> invalidateKeys = new LinkedHashSet<>();
         for (Entry<String, SqlCacheContext> entry : sqlCaches.asMap().entrySet()) {
             SqlCacheContext context = entry.getValue();
             if (affected.test(context)) {
-                invalidateKeys.add(entry.getKey());
+                // Conditional remove avoids deleting a newer valid entry inserted under the same SQL key.
+                sqlCaches.asMap().remove(entry.getKey(), context);
             }
         }
-        sqlCaches.invalidateAll(invalidateKeys);
     }
 
     public static synchronized void updateConfig() {
@@ -475,6 +521,9 @@ public class NereidsSqlCacheManager {
     }
 
     private void publishIfDependenciesValid(ConnectContext context, String key, SqlCacheContext candidate) {
+        // Release temporary pre-resolution watches (such as unselected candidate MTMVs) before
+        // validating and retaining this context in sqlCaches.
+        candidate.clearWatchedMetadataVersions();
         // Connector sessions also capture the current statement's scope, which can retain old table handles.
         StatementContext executing = context.getStatementContext();
         try (StatementContext validation = new StatementContext(context, null)) {

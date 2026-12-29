@@ -48,6 +48,39 @@ public class PaimonSchemaAtMemoTest {
     }
 
     @Test
+    public void boundHistoryRequiresMatchingPhysicalCoordinates() {
+        PaimonSchemaAtMemo memo = new PaimonSchemaAtMemo(10);
+        PaimonTableHandle table = handle("db", "events");
+        Map<String, String> options = PaimonScanParams.pinOptionsToSnapshot(Collections.emptyMap(), 1L);
+        PaimonTableHandle missing = table.withScanOptions(options);
+        Assertions.assertNotSame(memo.getOrLoad(missing, 0, PaimonSchemaAtMemoTest::snap),
+                memo.getOrLoad(missing, 0, PaimonSchemaAtMemoTest::snap));
+        Assertions.assertEquals(0, memo.size());
+
+        // Recreating a table can reuse both schema and snapshot numbers.
+        String prefix = "doris.internal.paimon.schema-pin.";
+        options.put(prefix + "schema", "first");
+        options.put(prefix + "shape", "data");
+        options.put(prefix + "schema-id", "1");
+        options.put(prefix + "snapshot-id", "1");
+        options.put(prefix + "snapshot", "one");
+        PaimonTableHandle first = table.withScanOptions(Map.copyOf(options));
+        PaimonCatalogOps.PaimonSchemaSnapshot cached = memo.getOrLoad(first, 0, PaimonSchemaAtMemoTest::snap);
+        Assertions.assertSame(cached, memo.getOrLoad(table.withScanOptions(Map.copyOf(options)), 0,
+                PaimonSchemaAtMemoTest::snap));
+        Assertions.assertNotSame(cached, memo.getOrLoad(table, 0, PaimonSchemaAtMemoTest::snap));
+        options.put(prefix + "schema", "second");
+        Assertions.assertNotSame(cached, memo.getOrLoad(table.withScanOptions(Map.copyOf(options)), 0,
+                PaimonSchemaAtMemoTest::snap));
+        options.put(prefix + "schema", "first");
+        options.put(prefix + "snapshot", "two");
+        Assertions.assertNotSame(cached, memo.getOrLoad(table.withScanOptions(Map.copyOf(options)), 0,
+                PaimonSchemaAtMemoTest::snap));
+        memo.invalidate("db", "events");
+        Assertions.assertEquals(0, memo.size());
+    }
+
+    @Test
     public void wideSchemaIsCachedUnderAWeightLimit() {
         // A walk of the whole snapshot ran out of the 10,000-visit budget at about 2,500 fields, so a wider schema
         // was read again on every time-travel query once a weight limit was set. MUTATION: estimating the snapshot

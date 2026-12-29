@@ -86,6 +86,25 @@ class PaimonMetaCacheCatalogTest {
     }
 
     @Test
+    void tableTtlDecidesWhetherTheTableObjectIsCached() throws Exception {
+        // -1 leaves the expiry to Paimon's own options. DDL rejects a TTL below -1, but a catalog created before
+        // that check can still carry one: it reads live, like 0. MUTATION: caching for every TTL but 0 -> at -2 the
+        // second read returns the cached table -> red.
+        for (long ttlSecond : new long[] {-2, -1, 0, 100}) {
+            RecordingCatalog recording = new RecordingCatalog();
+            try (CatalogMetaCache owner = CatalogMetaCache.unmanaged()) {
+                PaimonMetaCacheCatalog catalog = new PaimonMetaCacheCatalog(recording.catalog(), owner,
+                        100, ttlSecond, cacheOptions(Duration.ofDays(1), Duration.ofDays(1)),
+                        false, System::nanoTime);
+                catalog.getTable(TABLE);
+                catalog.getTable(TABLE);
+                Assertions.assertEquals(ttlSecond == -1 || ttlSecond == 100 ? 1 : 2, recording.tableLoads.get(),
+                        "ttl " + ttlSecond);
+            }
+        }
+    }
+
+    @Test
     void failedDecorationRollsBackCacheRegistrationsAndClosesCatalog() {
         RecordingCatalog failed = new RecordingCatalog();
         RecordingCatalog retry = new RecordingCatalog();

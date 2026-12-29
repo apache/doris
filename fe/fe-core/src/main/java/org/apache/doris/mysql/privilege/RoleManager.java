@@ -109,7 +109,7 @@ public class RoleManager implements Writable {
     }
 
     public Role revokePrivs(String name, TablePattern tblPattern, PrivBitSet privs,
-            Map<ColPrivilegeKey, Set<String>> colPrivileges, boolean errOnNonExist)
+            Map<ColPrivilegeKey, Set<String>> colPrivileges, boolean errOnNonExist, boolean allowMissingTableGrant)
             throws DdlException {
         Role existingRole = roles.get(name);
         if (existingRole == null) {
@@ -118,7 +118,7 @@ public class RoleManager implements Writable {
             }
             return null;
         }
-        existingRole.revokePrivs(tblPattern, privs, colPrivileges, errOnNonExist);
+        existingRole.revokePrivs(tblPattern, privs, colPrivileges, errOnNonExist && !allowMissingTableGrant);
         return existingRole;
     }
 

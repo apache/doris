@@ -40,6 +40,7 @@
 #include "common/status.h"
 #include "runtime/cluster_info.h"
 #include "runtime/exec_env.h"
+#include "testutil/test_config.h"
 #include "util/defer_op.h"
 #include "util/time.h"
 
@@ -100,6 +101,9 @@ public:
         default_action.sa_handler = SIG_DFL;
         sigemptyset(&default_action.sa_mask);
         ASSERT_EQ(sigaction(SIGCHLD, &default_action, &_original_sigchld_action), 0);
+        // Keep loopback requests isolated from services running on the test host.
+        test::set_config(config::cdc_client_port, 0);
+
         // Missing-env tests call unsetenv("JAVA_HOME"), which can free getenv()'s storage.
         // Own the saved values until TearDown() and any intermediate restores finish.
         _original_doris_home = snapshot_env("DORIS_HOME");

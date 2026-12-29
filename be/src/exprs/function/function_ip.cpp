@@ -17,9 +17,62 @@
 
 #include "exprs/function/function_ip.h"
 
+#include "core/column/prepared_view.h"
 #include "exprs/function/simple_function_factory.h"
 
 namespace doris {
+
+Status FunctionIsIPAddressInRange::execute_impl(FunctionContext* context, Block& block,
+                                                const ColumnNumbers& arguments, uint32_t result,
+                                                size_t input_rows_count) const {
+    DBUG_EXECUTE_IF("ip.inverted_index_filtered", {
+        auto req_id = DebugPoints::instance()->get_debug_param_or_default<int32_t>(
+                "ip.inverted_index_filtered", "req_id", 0);
+        return Status::Error<ErrorCode::INTERNAL_ERROR>(
+                "{} has already execute inverted index req_id {} , should not execute expr "
+                "with rows: {}",
+                get_name(), req_id, input_rows_count);
+    });
+    const auto& address = block.get_by_position(arguments[0]);
+    const auto cidrs = ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[1]).column);
+    auto networks = make_prepared_view(cidrs, [](StringRef text) -> std::optional<IPAddressCIDR> {
+        // An empty CIDR matches no address. Malformed nonempty CIDRs still throw.
+        if (text.size == 0) {
+            return std::nullopt;
+        }
+        return parse_ip_with_cidr(text.to_string_view());
+    });
+    if (address.type->get_primitive_type() == TYPE_IPV4) {
+        const auto ips = ColumnView<TYPE_IPV4>::create(address.column);
+        return ColumnExecutor::execute_binary<TYPE_BOOLEAN>(
+                block, result, input_rows_count, ips, networks,
+                [](IPv4 ip, const std::optional<IPAddressCIDR>& network) -> UInt8 {
+                    return network && network->_address.is_v4() &&
+                           match_ipv4_subnet(ip, network->_address.as_v4(), network->_prefix);
+                });
+    }
+    if (address.type->get_primitive_type() == TYPE_IPV6) {
+        const auto ips = ColumnView<TYPE_IPV6>::create(address.column);
+        return ColumnExecutor::execute_binary<TYPE_BOOLEAN>(
+                block, result, input_rows_count, ips, networks,
+                [](IPv6 ip, const std::optional<IPAddressCIDR>& network) -> UInt8 {
+                    return network && network->_address.is_v6() &&
+                           match_ipv6_subnet(reinterpret_cast<const UInt8*>(&ip),
+                                             network->_address.as_v6(), network->_prefix);
+                });
+    }
+    const auto ips = ColumnView<TYPE_STRING>::create(address.column);
+    return ColumnExecutor::execute_binary<TYPE_BOOLEAN>(
+            block, result, input_rows_count, ips, cidrs, [](StringRef ip, StringRef cidr) -> UInt8 {
+                // Empty CIDR short-circuits even a malformed address. Otherwise
+                // report an invalid address before attempting to parse the CIDR.
+                if (cidr.size == 0) {
+                    return 0;
+                }
+                const IPAddressVariant addr(ip.to_string_view());
+                return is_address_in_range(addr, parse_ip_with_cidr(cidr.to_string_view()));
+            });
+}
 
 void register_function_ip(SimpleFunctionFactory& factory) {
     /// IPv4 convert between string and num part

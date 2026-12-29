@@ -78,6 +78,7 @@ struct AdaptivePredicateStats {
     double cost_per_input_row_ns = 0;
     double survival_ratio = 1;
     size_t samples = 0;
+    size_t eligible_batches = 0;
 };
 
 struct ParquetAdaptiveSnapshot {
@@ -359,6 +360,7 @@ private:
             _current_dictionary_filters; // local id -> dict entry bitmap
     std::map<format::LocalColumnId, std::vector<std::pair<VExprContextSPtr, VExprSPtr>>>
             _current_dictionary_residual_conjuncts; // local id -> row-level residual conjuncts
+    int64_t _current_join_selection_rows = 0;       // extra sparse join bound for flat reader maps
     int64_t _current_row_group_rows = 0;            // current row group row count
     int _current_row_group_id = -1;                 // current row group id in parquet metadata
     int64_t _current_row_group_rows_read = 0;       // rows read in the current row group (cursor)
@@ -381,6 +383,7 @@ private:
     std::map<size_t, ColumnPtr> _pending_predicate_columns;
     SelectionVector _pending_output_selection;
 
+    std::optional<int64_t> _first_masked_row;
     bool _current_predicate_prefetched = false;
     bool _current_non_predicate_prefetched = false;
     bool _current_merge_range_active = false;

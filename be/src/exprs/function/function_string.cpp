@@ -39,7 +39,9 @@
 #include "common/status.h"
 #include "core/column/column.h"
 #include "core/column/column_execute_util.h"
+#include "core/column/column_executor.h"
 #include "core/column/column_string.h"
+#include "core/column/prepared_view.h"
 #include "core/data_type/data_type_nullable.h"
 #include "core/pod_array_fwd.h"
 #include "core/string_ref.h"
@@ -101,29 +103,13 @@ public:
 
     Status execute_impl(FunctionContext* context, Block& block, const ColumnNumbers& arguments,
                         uint32_t result, size_t input_rows_count) const override {
-        const auto input =
-                ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[0]).column);
-        auto res = ColumnInt128::create(input_rows_count, 0);
-        auto& values = res->get_data();
-        ColumnUInt8::MutablePtr null_map;
-        if (input.null_map != nullptr) {
-            null_map = ColumnUInt8::create(input_rows_count, 0);
-        }
-        for (size_t i = 0; i < input_rows_count; ++i) {
-            if (input.is_null_at(i)) {
-                null_map->get_data()[i] = 1;
-                continue;
-            }
-            const auto value = input.value_at(i);
-            values[i] = parse_data_size(std::string_view(value.data, value.size));
-        }
-        if (null_map) {
-            block.replace_by_position(result,
-                                      ColumnNullable::create(std::move(res), std::move(null_map)));
-        } else {
-            block.replace_by_position(result, std::move(res));
-        }
-        return Status::OK();
+        auto input = make_prepared_view(
+                ColumnView<TYPE_STRING>::create(block.get_by_position(arguments[0]).column),
+                [](StringRef value) {
+                    return parse_data_size(std::string_view(value.data, value.size));
+                });
+        return ColumnExecutor::execute_unary<TYPE_LARGEINT>(block, result, input_rows_count, input,
+                                                            [](Int128 value) { return value; });
     }
 
 private:
