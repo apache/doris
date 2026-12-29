@@ -22,9 +22,7 @@ suite("test_doris_jdbc_catalog_varbinary", "p0,external") {
     String jdbcUrl = context.config.catalogJdbcUrl
     String jdbcUser = context.config.jdbcUser
     String jdbcPassword = context.config.jdbcPassword
-    String s3_endpoint = getS3Endpoint()
-    String bucket = getS3BucketName()
-    String driver_url = "https://${bucket}.${s3_endpoint}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+    String driver_url = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     String catalog_name = "test_doris_jdbc_catalog_varbinary"
     String internal_db_name = "regression_test_jdbc_catalog_varbinary"
 

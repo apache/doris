@@ -512,8 +512,6 @@ struct HashJoinSharedState : public JoinSharedState {
     // Typed AsofIndexGroups stored in a variant (uint32_t for DateV2, uint64_t for
     // DateTimeV2/TimestampTZ, int64_t for TimestampNs)
     AsofIndexVariant asof_index_groups;
-    // build_row_index -> bucket_id for O(1) reverse lookup
-    std::vector<uint32_t> asof_build_row_to_bucket;
 };
 
 struct PartitionedHashJoinSharedState

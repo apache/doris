@@ -17,6 +17,7 @@
 
 package org.apache.doris.connector;
 
+import org.apache.doris.common.AnalysisException;
 import org.apache.doris.common.UserException;
 import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.datasource.scan.FederationBackendPolicy;
@@ -36,6 +37,13 @@ public final class ConnectorBackendCapabilities {
             return intersect(FederationBackendPolicy.getQueryAvailableBackends());
         } catch (UserException e) {
             throw new DorisConnectorException(e.getMessage(), e);
+        }
+    }
+
+    // Assignment can pick any eligible backend after planning, including during a rolling upgrade.
+    public static void requireNativeAvro(Iterable<Backend> backends) throws AnalysisException {
+        if (!intersect(backends).contains("native-avro-reader")) {
+            throw new AnalysisException("Avro reads require native-avro-reader support on all selected backends");
         }
     }
 

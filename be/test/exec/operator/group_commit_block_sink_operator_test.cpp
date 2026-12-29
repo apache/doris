@@ -50,8 +50,18 @@ TEST(GroupCommitBlockSinkTest, AsyncEosAfterInternalCancellation) {
     local._load_block_queue = queue;
     local._group_commit_mode = TGroupCommitMode::ASYNC_MODE;
     const UniqueId id(0, 1);
-    ASSERT_TRUE(queue->add_load_id(id, std::make_shared<Dependency>(0, 0, label)).ok());
+    // The task can collect both write dependencies before open() registers the load ID.
+    const auto deps = local.dependencies();
+    ASSERT_EQ(deps.size(), 2);
+    ASSERT_NE(deps[0], nullptr);
+    ASSERT_NE(deps[1], nullptr);
+    EXPECT_NE(deps[0], deps[1]);
+    EXPECT_TRUE(deps[0]->ready());
+    EXPECT_TRUE(deps[1]->ready());
+    local._put_block_dependency->block();
+    ASSERT_TRUE(queue->add_load_id(id, local._put_block_dependency).ok());
     queue->cancel(Status::Cancelled("internal load cancelled after append"));
+    EXPECT_TRUE(deps[1]->ready());
     EXPECT_TRUE(local._finish_load(id).ok());
     EXPECT_FALSE(queue->contain_load_id(id));
 }

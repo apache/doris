@@ -17,6 +17,10 @@
 
 package org.apache.doris.cdcclient.utils;
 
+import org.apache.doris.cdcclient.common.Env;
+import org.apache.doris.cdcclient.exception.CdcClientException;
+import org.apache.doris.job.cdc.request.WriteRecordRequest;
+
 import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.http.client.methods.CloseableHttpResponse;
 import org.apache.http.client.methods.HttpGet;
@@ -29,6 +33,7 @@ import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -47,8 +52,8 @@ import org.slf4j.LoggerFactory;
 public class SchemaChangeManager {
 
     private static final Logger LOG = LoggerFactory.getLogger(SchemaChangeManager.class);
-    private static final String SCHEMA_CHANGE_API = "http://%s/api/streaming/schema_change";
-    private static final String TABLE_SCHEMA_API = "http://%s/api/streaming/schema/%s/%s";
+    private static final String SCHEMA_CHANGE_API = "%s/api/streaming/schema_change";
+    private static final String TABLE_SCHEMA_API = "%s/api/streaming/schema/%s/%s";
     private static final ObjectMapper OBJECT_MAPPER = new ObjectMapper();
     private static final String COLUMN_EXISTS_MSG = "Can not add column which already exists";
     private static final String COLUMN_NOT_EXISTS_MSG = "Column does not exists";
@@ -180,7 +185,8 @@ public class SchemaChangeManager {
 
     private static HttpPost buildHttpPost(String feAddr, String token, String jobId, String sql)
             throws IOException {
-        String url = String.format(SCHEMA_CHANGE_API, feAddr);
+        String url =
+                String.format(SCHEMA_CHANGE_API, Env.getCurrentEnv().getInternalHttpUrl(feAddr));
         Map<String, Object> bodyMap = new HashMap<>();
         bodyMap.put("stmt", sql);
         String body = OBJECT_MAPPER.writeValueAsString(bodyMap);
@@ -212,10 +218,60 @@ public class SchemaChangeManager {
         return operation.getType() == SchemaChangeOperation.Type.ADD ? columnExists : !columnExists;
     }
 
-    private static Set<String> fetchTargetColumnNames(
+    public static Set<String> fetchTargetKeys(WriteRecordRequest request, String table) {
+        String db = request.getTargetDb();
+        JsonNode schema;
+        try {
+            schema =
+                    fetchTargetSchema(
+                            request.getFrontendAddress(),
+                            db,
+                            request.getToken(),
+                            request.getJobId(),
+                            table);
+        } catch (IOException e) {
+            String message =
+                    String.format(
+                            "Failed to fetch target keys for %s.%s. Reason: %s",
+                            db, table, ExceptionUtils.getRootCauseMessage(e));
+            CdcClientException error = new CdcClientException(message);
+            error.addSuppressed(e);
+            throw error;
+        }
+        if (!schema.hasNonNull("keysType")) {
+            LOG.warn(
+                    "Missing key type for {}.{}, updates will only write the after image",
+                    db,
+                    table);
+            return Set.of();
+        }
+        if (!"UNIQUE_KEYS".equals(schema.path("keysType").asText())) {
+            return Set.of();
+        }
+        Set<String> keys = new HashSet<>();
+        for (JsonNode column : schema.path("properties")) {
+            if ("Yes".equals(column.path("is_key").asText())) {
+                keys.add(column.path("name").asText());
+            }
+        }
+        if (keys.isEmpty()) {
+            LOG.warn(
+                    "Missing key columns for {}.{}, updates will only write the after image",
+                    db,
+                    table);
+        }
+        return keys;
+    }
+
+    private static JsonNode fetchTargetSchema(
             String feAddr, String db, String token, String jobId, String tableName)
             throws IOException {
-        String url = String.format(TABLE_SCHEMA_API, feAddr, db, tableName);
+        String url =
+                String.format(
+                        TABLE_SCHEMA_API,
+                        Env.getCurrentEnv().getInternalHttpUrl(feAddr),
+                        db,
+                        tableName);
         HttpGet request = new HttpGet(url);
         request.setHeader("token", token);
         request.setHeader("jobId", jobId);
@@ -235,7 +291,14 @@ public class SchemaChangeManager {
                 || !properties.isArray()) {
             throw new IOException("Failed to query Doris table schema: " + responseBody);
         }
+        return data;
+    }
 
+    private static Set<String> fetchTargetColumnNames(
+            String feAddr, String db, String token, String jobId, String tableName)
+            throws IOException {
+        JsonNode properties =
+                fetchTargetSchema(feAddr, db, token, jobId, tableName).path("properties");
         Set<String> columnNames = new TreeSet<>(String.CASE_INSENSITIVE_ORDER);
         for (JsonNode property : properties) {
             columnNames.add(property.path("name").asText());

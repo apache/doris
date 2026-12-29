@@ -17,9 +17,11 @@
 
 package org.apache.doris.connector.hive;
 
+import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.ConnectorMetadataCache;
 import org.apache.doris.connector.cache.ConnectorTableKey;
 import org.apache.doris.connector.cache.JvmSizeUtils;
+import org.apache.doris.connector.hms.CachingHmsClient;
 import org.apache.doris.connector.hms.HmsClient;
 import org.apache.doris.connector.hms.HmsDatabaseInfo;
 import org.apache.doris.connector.hms.HmsPartitionInfo;
@@ -49,17 +51,18 @@ import java.util.stream.Collectors;
  * {@code Optional.empty()} — fe-core's generic MTMV model already falls back to {@code listPartitions}), so —
  * like paimon's single typed field — there is exactly ONE enumeration hook to wrap.
  *
- * <p>Uses a {@link CountingHmsClient} double (no Mockito, no docker): the derivation seam
- * {@link HiveConnectorMetadata#listPartitions} wraps is {@code collectPartitionNames} -&gt;
- * {@code hmsClient.listPartitionNames}, so a cache HIT skips the whole loader (including the per-name
- * {@link HiveWriteUtils#toPartitionValues} parse + {@link ConnectorPartitionInfo} construction) and the call
- * count on {@code listPartitionNames} is the enumeration counter — the same seam
+ * <p>Uses a {@link CountingHmsClient} double (no Mockito, no docker). {@link HiveConnectorMetadata#listPartitions}
+ * reads the partition names on every call, from the names cache of {@link CachingHmsClient} in production, and a
+ * view cache HIT skips the per-name {@link HiveWriteUtils#toPartitionValues} parse +
+ * {@link ConnectorPartitionInfo} construction: it returns the same list instance. The call count on
+ * {@code listPartitionNames} is the enumeration counter — the same seam
  * {@link HiveConnectorMetadataPartitionListTest} already asserts seam-touch on.
  *
  * <p>Hive is snapshot-less (its {@code beginQuerySnapshot} always pins {@code -1}) and its
  * {@link HiveTableHandle} carries no schema version, so cache A's key is always
  * {@code (db, table, -1, -1)} for a given table — unlike iceberg/paimon there is no "distinct snapshot"
- * dimension to re-key on; only the explicit invalidation hooks (+ TTL) can force a re-derive.
+ * dimension to re-key on; a view is re-derived when the names it was built from change
+ * ({@link HiveConnectorPartitionViewRefreshTest}) or on the explicit invalidation hooks (+ TTL).
  */
 public class HiveConnectorMetadataPartitionViewCacheTest {
 
@@ -68,8 +71,8 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
             "year=2023/month=12",
             "year=2024/month=01");
 
-    private static HiveConnectorMetadata metadataWithCache(CountingHmsClient client,
-            ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache) {
+    private static HiveConnectorMetadata metadataWithCache(HmsClient client,
+            ConnectorMetadataCache<HivePartitionView> cache) {
         return new HiveConnectorMetadata(client, HiveTestProperties.minimal(), new FakeConnectorContext(),
                 type -> {
                     throw new UnsupportedOperationException();
@@ -80,8 +83,18 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
                 new HiveFileListingCache(HiveTestProperties.minimal()), cache);
     }
 
-    private static ConnectorMetadataCache<List<ConnectorPartitionInfo>> partitionViewCache() {
-        return new ConnectorMetadataCache<>("hive", "partition_view", Collections.emptyMap());
+    private static ConnectorMetadataCache<HivePartitionView> partitionViewCache() {
+        return partitionViewCache(CatalogMetaCache.unmanaged());
+    }
+
+    private static ConnectorMetadataCache<HivePartitionView> partitionViewCache(CatalogMetaCache owner) {
+        return new ConnectorMetadataCache<>(
+                owner, "hive-partition-view", "hive", "partition_view", Collections.emptyMap());
+    }
+
+    /** The names cache below the view, in the same owner: a hit of it costs no metastore call. */
+    private static HmsClient withNamesCache(CatalogMetaCache owner, HmsClient client) {
+        return new CachingHmsClient(owner, client, Collections.emptyMap());
     }
 
     private static HiveTableHandle handle() {
@@ -106,7 +119,23 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
         }
 
         Assertions.assertTrue(HivePartitionViewSizeEstimator.estimateEntry(
-                new ConnectorTableKey("db", "table", -1L, -1L), partitions).isComplete());
+                new ConnectorTableKey("db", "table", -1L, -1L), view(partitions)).isComplete());
+    }
+
+    private static HivePartitionView view(List<ConnectorPartitionInfo> partitions) {
+        return new HivePartitionView(names(partitions), PART_KEYS, partitions);
+    }
+
+    @Test
+    public void partitionViewWeightIncludesTheListingItWasBuiltFrom() {
+        ConnectorTableKey key = new ConnectorTableKey("db1", "t1", -1L, -1L);
+        List<ConnectorPartitionInfo> partitions = metadataWithCache(
+                new CountingHmsClient(PARTITIONS), null).listPartitions(null, handle(), Optional.empty());
+        long bytes = HivePartitionViewSizeEstimator.estimateEntry(key, view(partitions)).getBytes();
+        long withoutListing = HivePartitionViewSizeEstimator.estimateEntry(
+                key, new HivePartitionView(Collections.emptyList(), PART_KEYS, partitions)).getBytes();
+        Assertions.assertEquals(JvmSizeUtils.objectArraySize(PARTITIONS.size()) - JvmSizeUtils.objectArraySize(0),
+                bytes - withoutListing, "the listing adds its references; its strings are the partition names");
     }
 
     @Test
@@ -115,7 +144,7 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
         ConnectorTableKey key = new ConnectorTableKey("db1", "t1", -1L, -1L);
         List<ConnectorPartitionInfo> baseline = metadataWithCache(
                 new CountingHmsClient(partitionNames), null).listPartitions(null, handle(), Optional.empty());
-        long baselineBytes = HivePartitionViewSizeEstimator.estimateEntry(key, baseline).getBytes();
+        long baselineBytes = HivePartitionViewSizeEstimator.estimateEntry(key, view(baseline)).getBytes();
         String large = "x".repeat(1024 * 1024);
         String largeName = "year=" + large + "/month=01";
         long growth = JvmSizeUtils.stringSize(largeName) - JvmSizeUtils.stringSize("year=x/month=01")
@@ -123,10 +152,10 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
         for (int position : new int[] {0, 333, 998, 999}) {
             List<String> names = new ArrayList<>(partitionNames);
             names.set(position, largeName);
-            List<ConnectorPartitionInfo> view = metadataWithCache(
+            List<ConnectorPartitionInfo> partitions = metadataWithCache(
                     new CountingHmsClient(names), null).listPartitions(null, handle(), Optional.empty());
             Assertions.assertEquals(baselineBytes + growth,
-                    HivePartitionViewSizeEstimator.estimateEntry(key, view).getBytes(),
+                    HivePartitionViewSizeEstimator.estimateEntry(key, view(partitions)).getBytes(),
                     "the tail must neither be missed nor extrapolated at index " + position);
         }
     }
@@ -134,19 +163,19 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
     @Test
     public void listPartitionsCachesDerivedListAcrossQueries() {
         // WHY: cache A must memoize the BUILT List<ConnectorPartitionInfo> keyed by (db, table, -1, -1), so a
-        // repeated query on the same table skips the derived rebuild AND the hmsClient.listPartitionNames
-        // round-trip. MUTATION: not consulting the cache (compute directly every call) -> the seam runs twice
-        // -> red.
+        // repeated query on the same table skips the derived rebuild; the names cache below it skips the
+        // hmsClient.listPartitionNames round-trip. MUTATION: not consulting the view cache (compute directly every
+        // call) -> another list -> red; not reading the names through their cache -> two round-trips -> red.
         CountingHmsClient client = new CountingHmsClient(PARTITIONS);
-        ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache = partitionViewCache();
-        HiveConnectorMetadata md = metadataWithCache(client, cache);
+        CatalogMetaCache owner = CatalogMetaCache.unmanaged();
+        HiveConnectorMetadata md = metadataWithCache(withNamesCache(owner, client), partitionViewCache(owner));
         HiveTableHandle h = handle();
 
         List<ConnectorPartitionInfo> first = md.listPartitions(null, h, Optional.empty());
         List<ConnectorPartitionInfo> second = md.listPartitions(null, h, Optional.empty());
 
         Assertions.assertEquals(PARTITIONS, names(first));
-        Assertions.assertEquals(names(first), names(second), "the cached list is returned verbatim");
+        Assertions.assertSame(first, second, "the cached list is returned verbatim");
         Assertions.assertEquals(1, client.listPartitionNamesCalls,
                 "a cache hit must not re-enumerate (listPartitionNames once)");
         Assertions.assertFalse(client.getPartitionsCalled,
@@ -159,8 +188,7 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
         // predicate the connector resolves may fetch the surviving partitions by name. MUTATION: making the
         // unfiltered path call get_partitions_by_names -> the first assertion goes red.
         CountingHmsClient client = new CountingHmsClient(PARTITIONS);
-        ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache = partitionViewCache();
-        HiveConnectorMetadata md = metadataWithCache(client, cache);
+        HiveConnectorMetadata md = metadataWithCache(client, partitionViewCache());
         HiveTableHandle h = handle();
 
         md.listPartitions(null, h, Optional.empty());
@@ -177,12 +205,13 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
 
     @Test
     public void listPartitionsInvalidateTableForcesReEnumeration() {
-        // WHY: REFRESH TABLE (HiveConnector.invalidateTable -> cache.invalidateTable) must drop the cached list
-        // so the next query re-enumerates live. MUTATION: invalidateTable not wired -> the second call hits the
-        // stale entry -> listPartitionNamesCalls stays 1 -> red.
+        // WHY: REFRESH TABLE (HiveConnector.invalidateTable -> the catalog's one cache owner) must drop the cached
+        // names and the list built from them, so the next query re-enumerates live. MUTATION: invalidateTable not
+        // wired -> the second call hits the stale entries -> listPartitionNamesCalls stays 1 -> red.
         CountingHmsClient client = new CountingHmsClient(PARTITIONS);
-        ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache = partitionViewCache();
-        HiveConnectorMetadata md = metadataWithCache(client, cache);
+        CatalogMetaCache owner = CatalogMetaCache.unmanaged();
+        ConnectorMetadataCache<HivePartitionView> cache = partitionViewCache(owner);
+        HiveConnectorMetadata md = metadataWithCache(withNamesCache(owner, client), cache);
         HiveTableHandle h = handle();
 
         md.listPartitions(null, h, Optional.empty());
@@ -193,11 +222,13 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
 
     @Test
     public void listPartitionsInvalidateAllForcesReEnumeration() {
-        // WHY: REFRESH CATALOG (HiveConnector.invalidateAll -> cache.invalidateAll) must drop the cached list.
-        // MUTATION: invalidateAll not wired -> the second call hits -> listPartitionNamesCalls stays 1 -> red.
+        // WHY: REFRESH CATALOG (HiveConnector.invalidateAll -> the catalog's one cache owner) must drop the cached
+        // names and the list built from them. MUTATION: invalidateAll not wired -> the second call hits ->
+        // listPartitionNamesCalls stays 1 -> red.
         CountingHmsClient client = new CountingHmsClient(PARTITIONS);
-        ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache = partitionViewCache();
-        HiveConnectorMetadata md = metadataWithCache(client, cache);
+        CatalogMetaCache owner = CatalogMetaCache.unmanaged();
+        ConnectorMetadataCache<HivePartitionView> cache = partitionViewCache(owner);
+        HiveConnectorMetadata md = metadataWithCache(withNamesCache(owner, client), cache);
         HiveTableHandle h = handle();
 
         md.listPartitions(null, h, Optional.empty());
@@ -208,41 +239,38 @@ public class HiveConnectorMetadataPartitionViewCacheTest {
 
     @Test
     public void listPartitionsWithFilterBypassesCache() {
-        // WHY: a present filter must BYPASS the cache and compute directly -- and must NOT populate it either, so
-        // a later empty-filter (pruning) call still misses. Hive already ignores the filter value entirely
-        // (returns the full set regardless), but the cache-A key carries no filter dimension, so caching a
-        // filtered call's result would be indistinguishable from caching an unfiltered one; bypassing keeps the
-        // two paths independent, mirroring the iceberg/paimon pattern. MUTATION: caching regardless of filter ->
-        // the second filtered call hits (count stays 1) -> red; or a bypassed call populating the cache -> the
-        // following empty-filter call hits instead of missing -> red.
+        // WHY: a present filter must BYPASS the cache and compute directly -- and must NOT populate it either: the
+        // cache-A key carries no filter dimension, so a cached filtered result would be served to a later
+        // empty-filter (pruning) call. Bypassing keeps the two paths independent, mirroring the iceberg/paimon
+        // pattern. MUTATION: caching regardless of filter -> the second filtered call returns the cached list ->
+        // red, and the following empty-filter call returns the filtered one -> red.
         CountingHmsClient client = new CountingHmsClient(PARTITIONS);
-        ConnectorMetadataCache<List<ConnectorPartitionInfo>> cache = partitionViewCache();
-        HiveConnectorMetadata md = metadataWithCache(client, cache);
+        HiveConnectorMetadata md = metadataWithCache(client, partitionViewCache());
         HiveTableHandle h = handle();
 
         ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                 new ConnectorColumnRef("year", ConnectorType.of("STRING")),
                 new ConnectorLiteral(ConnectorType.of("STRING"), "2024"));
-        md.listPartitions(null, h, Optional.of(filter));
-        md.listPartitions(null, h, Optional.of(filter));
-        Assertions.assertEquals(2, client.listPartitionNamesCalls,
+        List<ConnectorPartitionInfo> filtered = md.listPartitions(null, h, Optional.of(filter));
+        Assertions.assertEquals(Collections.singletonList("year=2024/month=01"), names(filtered));
+        Assertions.assertNotSame(filtered, md.listPartitions(null, h, Optional.of(filter)),
                 "a present filter must bypass the cache (compute every call)");
-        md.listPartitions(null, h, Optional.empty());
-        Assertions.assertEquals(3, client.listPartitionNamesCalls,
-                "the empty-filter call must miss (filtered calls never populate)");
+        Assertions.assertEquals(PARTITIONS, names(md.listPartitions(null, h, Optional.empty())),
+                "the empty-filter call must not see a filtered result (filtered calls never populate)");
     }
 
     @Test
     public void listPartitionsNullCacheEnumeratesEveryCall() {
         // The convenience/test-ctor analogue: a null cache means compute directly every call -> the seam runs on
         // every query (no cross-query sharing). MUTATION: defaulting to a shared cache when null was intended ->
-        // listPartitionNamesCalls stays 1 -> red.
+        // the same list twice -> red.
         CountingHmsClient client = new CountingHmsClient(PARTITIONS);
         HiveConnectorMetadata md = metadataWithCache(client, null);
         HiveTableHandle h = handle();
 
-        md.listPartitions(null, h, Optional.empty());
-        md.listPartitions(null, h, Optional.empty());
+        List<ConnectorPartitionInfo> first = md.listPartitions(null, h, Optional.empty());
+        Assertions.assertNotSame(first, md.listPartitions(null, h, Optional.empty()),
+                "a null (disabled) cache must build the list every call");
         Assertions.assertEquals(2, client.listPartitionNamesCalls, "a null (disabled) cache must re-enumerate every call");
     }
 

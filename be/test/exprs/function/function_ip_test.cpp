@@ -47,6 +47,17 @@ TEST(FunctionIpTest, IPAddressVariantTypeTest) {
     EXPECT_TRUE(ipv6_zero.is_v6());
 }
 
+TEST(FunctionIpTest, IPv4PreparedParsing) {
+    const DataSet data = {{{std::string("192.168.0.1")}, int64_t {3232235521}},
+                          {{std::string("0.0.0.0")}, int64_t {0}},
+                          {{std::string("255.255.255.255")}, int64_t {4294967295}},
+                          {{std::string("256.1.2.3")}, Null()},
+                          {{std::string("")}, Null()},
+                          {{Null()}, Null()}};
+    check_function_all_arg_comb<DataTypeInt64, true>("ipv4_string_to_num_or_null",
+                                                     {PrimitiveType::TYPE_VARCHAR}, data);
+}
+
 TEST(FunctionIpTest, StringToNumRejectsEmbeddedNullTail) {
     std::string invalid_ipv4 = "192.168.0.1";
     invalid_ipv4.push_back('\0');
@@ -216,6 +227,65 @@ TEST(FunctionIpTest, FunctionIsIPAddressInRangeTest) {
     }
 }
 
+TEST(FunctionIpTest, RangeWithConstantNetworkAndVaryingAddresses) {
+    auto ip = ColumnIPv4::create();
+    ip->get_data() = {0x7f000001, 0x80000001, 0, 0x7fffffff};
+    auto cidr = ColumnString::create();
+    const std::string network = "127.0.0.0/8";
+    cidr->insert_data(network.data(), network.size());
+    auto addresses = ColumnNullable::create(std::move(ip), make_null_map({0, 0, 1, 0}));
+    auto networks = ColumnNullable::create(std::move(cidr), make_null_map({0}));
+    FunctionIsIPAddressInRange function;
+    auto ip_type = make_nullable(std::make_shared<DataTypeIPv4>());
+    auto cidr_type = make_nullable(std::make_shared<DataTypeString>());
+    Block block;
+    block.insert({std::move(addresses), ip_type, "ip"});
+    block.insert({ColumnConst::create(std::move(networks), 4), cidr_type, "cidr"});
+    block.insert({nullptr, function.get_return_type_impl({ip_type, cidr_type}), "result"});
+
+    ASSERT_TRUE(function.execute_impl(nullptr, block, {0, 1}, 2, 4).ok());
+    const auto output = ColumnView<TYPE_BOOLEAN>::create(block.get_by_position(2).column);
+    ASSERT_EQ(output.size(), 4);
+    EXPECT_FALSE(output.is_null_at(0));
+    EXPECT_EQ(output.value_at(0), 1);
+    EXPECT_FALSE(output.is_null_at(1));
+    EXPECT_EQ(output.value_at(1), 0);
+    EXPECT_TRUE(output.is_null_at(2));
+    EXPECT_FALSE(output.is_null_at(3));
+    EXPECT_EQ(output.value_at(3), 1);
+}
+
+TEST(FunctionIpTest, RangeSkipsNullRowsAndEmptyNetworks) {
+    const DataSet typed = {{{IPv6(1), std::string("::1/128")}, UInt8(1)},
+                           {{IPv6(1), std::string("127.0.0.1/32")}, UInt8(0)},
+                           {{IPv6(1), std::string("")}, UInt8(0)},
+                           {{Null(), std::string("malformed")}, Null()},
+                           {{IPv6(1), Null()}, Null()}};
+    check_function_all_arg_comb<DataTypeUInt8, true>("is_ip_address_in_range",
+                                                     {TYPE_IPV6, TYPE_VARCHAR}, typed);
+    const DataSet text = {{{std::string("invalid"), std::string("")}, UInt8(0)},
+                          {{std::string("invalid"), Null()}, Null()},
+                          {{Null(), std::string("invalid")}, Null()}};
+    check_function_all_arg_comb<DataTypeUInt8, true>("is_ip_address_in_range",
+                                                     {TYPE_VARCHAR, TYPE_VARCHAR}, text);
+}
+
+TEST(FunctionIpTest, RangePreservesParsingErrors) {
+    const DataSet invalid_cidr = {{{IPv4(1), std::string("bad")}, UInt8(0)}};
+    auto status = check_function<DataTypeUInt8>(
+            "is_ip_address_in_range", {Notnull {TYPE_IPV4}, ConstedNotnull {TYPE_VARCHAR}},
+            invalid_cidr, -1, -1, true);
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    EXPECT_NE(status.to_string().find("does not contain '/'"), std::string::npos) << status;
+
+    const DataSet invalid_both = {{{std::string("bad"), std::string("bad")}, UInt8(0)}};
+    status = check_function<DataTypeUInt8>("is_ip_address_in_range",
+                                           {Notnull {TYPE_VARCHAR}, Notnull {TYPE_VARCHAR}},
+                                           invalid_both, -1, -1, true);
+    EXPECT_TRUE(status.is<ErrorCode::INVALID_ARGUMENT>()) << status;
+    EXPECT_NE(status.to_string().find("Neither IPv4 nor IPv6"), std::string::npos) << status;
+}
+
 TEST(FunctionIpTest, FunctionIPv4ToIPv6Test) {
     std::string func_name = "ipv4_to_ipv6";
 
@@ -288,7 +358,7 @@ TEST(FunctionIpTest, FunctionCutIPv6Test) {
 
     InputTypeSet input_types = {PrimitiveType::TYPE_IPV6, PrimitiveType::TYPE_TINYINT,
                                 PrimitiveType::TYPE_TINYINT};
-    static_cast<void>(check_function<DataTypeString, true>(func_name, input_types, data_set));
+    check_function_all_arg_comb<DataTypeString, true>(func_name, input_types, data_set);
 
     std::array<uint8_t, 16> ipv6_bytes {0xff, 0x12, 0xcd, 0xab, 0x04, 0x00, 0x03, 0x00,
                                         0x02, 0x00, 0x01, 0x00, 0xb8, 0x0d, 0x01, 0x20};
@@ -298,8 +368,49 @@ TEST(FunctionIpTest, FunctionCutIPv6Test) {
             {{ipv6, (int8_t)1, (int8_t)0}, std::string("2001:db8:1:2:3:4:abcd:1200")},
             {{ipv6, (int8_t)3, (int8_t)0}, std::string("2001:db8:1:2:3:4:ab00:0")},
             {{ipv6, (int8_t)15, (int8_t)0}, std::string("2000::")}};
-    static_cast<void>(
-            check_function<DataTypeString, true>(func_name, input_types, odd_bytes_data_set));
+    check_function_all_arg_comb<DataTypeString, true>(func_name, input_types, odd_bytes_data_set);
+}
+
+TEST(FunctionIpTest, CutIPv6NullsSkipInvalidCounts) {
+    const InputTypeSet input_types = {TYPE_IPV6, TYPE_TINYINT, TYPE_TINYINT};
+    const DataSet data_set = {{{Null(), int8_t(127), int8_t(127)}, Null()},
+                              {{IPv6(1), Null(), int8_t(127)}, Null()},
+                              {{IPv6(1), int8_t(127), Null()}, Null()},
+                              {{IPv6(1), int8_t(0), int8_t(0)}, std::string("::1")}};
+    check_function_all_arg_comb<DataTypeString, true>("cut_ipv6", input_types, data_set);
+}
+
+TEST(FunctionIpTest, CutIPv6RejectsInvalidNonNullCounts) {
+    const InputTypeSet input_types = {Notnull {TYPE_IPV6}, Notnull {TYPE_TINYINT},
+                                      Notnull {TYPE_TINYINT}};
+    for (int argument : {2, 3}) {
+        const DataSet data_set = {
+                {{IPv6(1), int8_t(argument == 2 ? 17 : 0), int8_t(argument == 3 ? 17 : 0)},
+                 std::string("")}};
+        auto st = check_function<DataTypeString>("cut_ipv6", input_types, data_set, -1, -1, true);
+        EXPECT_TRUE(st.is<ErrorCode::INVALID_ARGUMENT>()) << st;
+        EXPECT_NE(st.to_string().find("Illegal value for argument " + std::to_string(argument)),
+                  std::string::npos)
+                << st;
+    }
+}
+
+TEST(FunctionIpTest, CutIPv6EmptyInput) {
+    FunctionCutIPv6 function;
+    const auto ipv6_type = std::make_shared<DataTypeIPv6>();
+    const auto count_type = std::make_shared<DataTypeInt8>();
+    for (bool nullable : {false, true}) {
+        DataTypes argument_types = {nullable ? make_nullable(ipv6_type) : ipv6_type, count_type,
+                                    count_type};
+        Block block;
+        for (const auto& type : argument_types) {
+            block.insert({type->create_column(), type, ""});
+        }
+        block.insert({nullptr, function.get_return_type_impl(argument_types), "result"});
+        ASSERT_TRUE(function.execute_impl(nullptr, block, {0, 1, 2}, 3, 0).ok());
+        EXPECT_EQ(block.get_by_position(3).column->size(), 0);
+        EXPECT_EQ(block.get_by_position(3).column->is_nullable(), nullable);
+    }
 }
 
 TEST(FunctionIpTest, NullablePayloadsAreIgnoredByRangeAndCutFunctions) {

@@ -57,7 +57,7 @@ public class SafeKvSnapshotAndLogBatchScannerTest {
 
         Assertions.assertThrows(IllegalStateException.class, () ->
                 SafeKvSnapshotAndLogBatchScanner.acquireScanners(
-                        factory, new TableBucket(1L, 0), 7L, 10L, 20L, new int[] {0}));
+                        factory, null, new TableBucket(1L, 0), 7L, 10L, 20L, new int[] {0}));
 
         Assertions.assertFalse(snapshotCreated.get(),
                 "a later subscription failure must have no asynchronous snapshot reader to cancel");
@@ -83,7 +83,7 @@ public class SafeKvSnapshotAndLogBatchScannerTest {
 
         Assertions.assertThrows(IllegalStateException.class, () ->
                 SafeKvSnapshotAndLogBatchScanner.acquireScanners(
-                        factory, new TableBucket(1L, 0), 7L, 10L, 20L, new int[] {0}));
+                        factory, null, new TableBucket(1L, 0), 7L, 10L, 20L, new int[] {0}));
 
         Assertions.assertTrue(log.subscribed.get(), "log subscription must precede snapshot creation");
         Assertions.assertTrue(log.closed.get(), "subscribed log reader was leaked");
@@ -110,7 +110,7 @@ public class SafeKvSnapshotAndLogBatchScannerTest {
         // prepare_split but before its first getNextBatch call.
         SafeKvSnapshotAndLogBatchScanner.ScannerResources resources =
                 SafeKvSnapshotAndLogBatchScanner.acquireScanners(
-                        factory, new TableBucket(1L, 0), 7L, 20L, 20L, new int[] {0});
+                        factory, null, new TableBucket(1L, 0), 7L, 20L, 20L, new int[] {0});
         Assertions.assertNotNull(resources.snapshotScanner);
         resources.snapshotScanner.close();
 
@@ -198,7 +198,7 @@ public class SafeKvSnapshotAndLogBatchScannerTest {
                     }
                 };
         return SafeKvSnapshotAndLogBatchScanner.acquireScanners(
-                factory, new TableBucket(1L, 0), 7L, 20L, 20L, new int[] {0});
+                factory, null, new TableBucket(1L, 0), 7L, 20L, 20L, new int[] {0});
     }
 
     private static class RecordingLogScanner implements LogScanner {

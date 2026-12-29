@@ -20,6 +20,7 @@
 #include <optional>
 #include <string>
 
+#include "format_v2/file_format.h"
 #include "format_v2/file_reader.h"
 namespace doris {
 class SlotDescriptor;
@@ -29,8 +30,6 @@ namespace doris::format {
 namespace parquet {
 class ParquetProfileCache;
 }
-// Schema dialect is mutually exclusive; representations remain independent choices.
-enum class SchemaInterpretation { STANDARD, HIVE, ICEBERG };
 // FROM_TABLE also decodes unannotated binary leaves when the table declares a UUID.
 // Text UUIDs still use the normal string cast.
 enum class UuidRepresentation { NATIVE, BINARY, FROM_TABLE };

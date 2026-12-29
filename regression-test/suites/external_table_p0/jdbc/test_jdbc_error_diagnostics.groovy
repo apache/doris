@@ -24,7 +24,7 @@ suite("test_jdbc_error_diagnostics", "p0,external") {
     String port = context.config.otherConfigs.get("mysql_57_port")
     String driverUrl = context.config.otherConfigs.get("jdbcDiagnosticsDriverUrl")
     if (driverUrl == null) {
-        driverUrl = "https://${getS3BucketName()}.${getS3Endpoint()}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
+        driverUrl = "${getS3Url('https')}/regression/jdbc_driver/mysql-connector-j-8.4.0.jar"
     }
     String adminUser = context.config.otherConfigs.get("jdbcDiagnosticsUser") ?: "root"
     String adminPassword = context.config.otherConfigs.get("jdbcDiagnosticsPassword") ?: "123456"

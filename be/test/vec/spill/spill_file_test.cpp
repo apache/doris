@@ -55,6 +55,7 @@
 #include "testutil/column_helper.h"
 #include "testutil/mock/mock_query_context.h"
 #include "testutil/mock/mock_runtime_state.h"
+#include "testutil/scoped_temp_dir.h"
 #include "testutil/test_config.h"
 #include "util/debug_points.h"
 #include "util/defer_op.h"
@@ -1977,6 +1978,22 @@ TEST_F(SpillFileTest, ReadDeserializeTimerIsRecorded) {
 // ═══════════════════════════════════════════════════════════════════════
 // SpillDataDir tests
 // ═══════════════════════════════════════════════════════════════════════
+
+TEST(SpillDataDirTest, ReleasesMetricsAfterLastOwner) {
+    const test::ScopedTempDirectory temp_dir {"spill_data_dir_metrics"};
+    const auto path = temp_dir.path().string();
+    const auto entity_name = "spill_data_dir." + path;
+    const Labels labels {{"path", path + "/" + SPILL_DIR_PREFIX}};
+    auto* registry = DorisMetrics::instance()->metric_registry();
+
+    {
+        LocalSpillDataDir first(path, 0);
+        ASSERT_NE(nullptr, registry->get_entity(entity_name, labels));
+        { LocalSpillDataDir second(path, 0); }
+        EXPECT_NE(nullptr, registry->get_entity(entity_name, labels));
+    }
+    EXPECT_EQ(nullptr, registry->get_entity(entity_name, labels));
+}
 
 TEST_F(SpillFileTest, DataDirCapacityTracking) {
     SpillFileSPtr spill_file;

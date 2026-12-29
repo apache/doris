@@ -117,7 +117,8 @@ public class HiveScanBatchModeTest {
                 .serializationLib("org.apache.hadoop.hive.serde2.avro.AvroSerDe")
                 .build();
         FakeSession session = new FakeSession(Collections.singletonMap("file_split_size", "10"));
-        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList()).build();
+        ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                .backendCapabilities(Collections.singleton("native-avro-reader")).build();
         List<ConnectorScanRange> streaming = new ArrayList<>();
         try (ConnectorSplitSource source = provider.streamSplits(session, request)) {
             while (source.hasNext()) {
@@ -211,6 +212,7 @@ public class HiveScanBatchModeTest {
                     .serializationLib("org.apache.hadoop.hive.serde2.avro.AvroSerDe")
                     .prunedPartitions(List.of(partition)).prunedPartitionsByName(Map.of("p=one", partition)).build();
             ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .backendCapabilities(Collections.singleton("native-avro-reader"))
                     .requiredPartitions(List.of("p=one")).build();
             FakeSession session = new FakeSession();
             DorisConnectorException failure = Assertions.assertThrows(DorisConnectorException.class,
@@ -248,6 +250,7 @@ public class HiveScanBatchModeTest {
                     .prunedPartitions(List.of(partition)).prunedPartitionsByName(Map.of("p=one", partition)).build();
             FakeSession session = new FakeSession();
             ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                    .backendCapabilities(Collections.singleton("native-avro-reader"))
                     .requiredPartitions(List.of("p=one")).build();
             List<List<ConnectorScanRange>> plans = new ArrayList<>();
             plans.add(provider.planScan(session, request));
@@ -305,6 +308,7 @@ public class HiveScanBatchModeTest {
                         .tableParameters(Map.of("avro.schema.literal", tableLiteral))
                         .prunedPartitions(List.of(partition)).prunedPartitionsByName(Map.of("p=one", partition)).build();
                 ConnectorScanRequest request = ConnectorScanRequest.builder(handle, Collections.emptyList())
+                        .backendCapabilities(Collections.singleton("native-avro-reader"))
                         .requiredPartitions(List.of("p=one")).build();
                 FakeSession session = new FakeSession();
                 Assertions.assertThrows(DorisConnectorException.class, () -> provider.planScan(session, request));
@@ -878,6 +882,27 @@ public class HiveScanBatchModeTest {
                 .prunedPartitions(Collections.singletonList(part("year=2024/month=01"))).build();
         Assertions.assertTrue(provider.planScanForPartitionBatch(new FakeSession(), scanOf(handle),
                 Collections.emptyList()).isEmpty());
+    }
+
+    @Test
+    public void scanOfEveryPartitionRefusesNamesWithOtherPartitionKeys() throws Exception {
+        // The table was re-created outside Doris with other partition keys, and its names are still the old ones.
+        // Their directories are gone, and a missing directory is passed over: the scan would return no rows.
+        // MUTATION: no key check in planScan or in streamSplits -> no exception -> red.
+        CountingLister lister = new CountingLister();
+        HiveScanPlanProvider provider = provider(
+                new FakeHmsClient(Collections.singletonList("year=2024/month=01"), null), lister);
+        for (List<String> newKeys : Arrays.asList(Arrays.asList("month", "year"), Arrays.asList("year"))) {
+            ConnectorScanRequest request = scanOf(parquetHandle(newKeys));
+            String message = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(new FakeSession(), request)).getMessage();
+            Assertions.assertTrue(message.contains("does not match the table's partition keys"), message);
+            try (ConnectorSplitSource source = provider.streamSplits(new FakeSession(), request)) {
+                message = Assertions.assertThrows(DorisConnectorException.class, source::hasNext).getMessage();
+                Assertions.assertTrue(message.contains("does not match the table's partition keys"), message);
+            }
+        }
+        Assertions.assertEquals(0, lister.totalCalls);
     }
 
     @Test
