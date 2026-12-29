@@ -20,7 +20,6 @@ package org.apache.doris.connector.paimon;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorType;
-import org.apache.doris.connector.spi.DorisConnectorException;
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 import org.apache.doris.connector.spi.pushdown.ConnectorColumnRef;
 import org.apache.doris.connector.spi.pushdown.ConnectorComparison;
@@ -34,7 +33,6 @@ import org.apache.paimon.catalog.Catalog;
 import org.apache.paimon.catalog.FileSystemCatalog;
 import org.apache.paimon.catalog.Identifier;
 import org.apache.paimon.data.BinaryRow;
-import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericRow;
 import org.apache.paimon.data.InternalRow;
 import org.apache.paimon.fs.local.LocalFileIO;
@@ -87,14 +85,11 @@ public class PaimonGlobalIndexScanTest {
             Identifier id = Identifier.create("db", "indexed_values");
             catalog.createTable(id, Schema.newBuilder().column("id", DataTypes.INT())
                     .column("payload", DataTypes.INT())
-                    .column("events", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT()))))
-                    .option("data-evolution.nested-field.enabled", "false")
                     .option("bucket", "-1").option("row-tracking.enabled", "true")
                     .option("data-evolution.enabled", "true").option("scalar-index.search-mode", "full")
                     .option("global-index.query-in-reader.enabled", Boolean.toString(deferred)).build(), false);
             FileStoreTable table = (FileStoreTable) catalog.getTable(id);
-            GenericArray events = new GenericArray(new Object[] {GenericRow.of(1)});
-            commitRows(table, GenericRow.of(10, 1, events), GenericRow.of(20, 2, events), GenericRow.of(30, 3, events));
+            commitRows(table, GenericRow.of(10, 1), GenericRow.of(20, 2), GenericRow.of(30, 3));
             PaimonMetaCacheCatalog cached = new PaimonMetaCacheCatalog(catalog, cache,
                     100, 3600, new Options(), true, System::nanoTime);
             PaimonScanPlanProvider provider = new PaimonScanPlanProvider(
@@ -125,7 +120,7 @@ public class PaimonGlobalIndexScanTest {
             long indexedSnapshot = table.latestSnapshot().get().id();
             // This matching row has no index entry. FULL mode must include it while the
             // pinned older snapshot must still return only the original matching row.
-            commitRows(table, GenericRow.of(10, 4, events));
+            commitRows(table, GenericRow.of(10, 4));
             ConnectorExpression filter = new ConnectorComparison(ConnectorComparison.Operator.EQ,
                     new ConnectorColumnRef("id", ConnectorType.of("INT")), ConnectorLiteral.ofInt(10));
             assertIndexedRows(provider, session, table, handle, columns, filter, deferred, Arrays.asList(1, 4));
@@ -151,15 +146,6 @@ public class PaimonGlobalIndexScanTest {
                 assertIndexedRows(provider, session, afterRefresh, handle, columns, filter,
                         nextDeferred, Arrays.asList(1, 4));
             }
-            // Both IndexQuerySplit and IndexedSplit must validate the underlying files.
-            catalog.alterTable(id, SchemaChange.addColumn(new String[] {"events", "element", "b"},
-                    DataTypes.INT(), null, null), false);
-            catalog.alterTable(id, SchemaChange.dropColumn(new String[] {"events", "element", "a"}), false);
-            cached.invalidateTable(id);
-            ConnectorScanRequest nested = request(handle, List.of(new PaimonColumnHandle("events", 2)
-                    .withLogicalReadPaths(Map.of(List.of("events"), false)))).filter(Optional.of(filter)).build();
-            Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
-                    () -> provider.planScan(nativeSession(), nested)).getMessage().contains("no common child"));
         }
     }
 

@@ -77,8 +77,6 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
-import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
-import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
 import org.apache.paimon.rest.RESTToken;
@@ -91,7 +89,6 @@ import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.FileStoreTableFactory;
 import org.apache.paimon.table.FormatTable;
-import org.apache.paimon.table.PrimaryKeyTableUtils;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.source.BucketVectorSearchSplit;
 import org.apache.paimon.table.source.DataSplit;
@@ -150,7 +147,6 @@ import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.function.BiPredicate;
-import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 
@@ -1164,6 +1160,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         String defaultFileFormat = table.options().getOrDefault(
                 CoreOptions.FILE_FORMAT.key(), "parquet");
 
+        // Separate DataSplit vs non-DataSplit
         List<DataSplit> dataSplits = new ArrayList<>();
         List<Split> nonDataSplits = new ArrayList<>();
         for (Split planned : paimonSplits) {
@@ -1192,6 +1189,30 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // splits). Session-only, so compute once here (before any split is built). DISTINCT from the
         // file-splitting targetSplitSize below — named weightDenominator to make a positional swap impossible.
         long weightDenominator = resolveSplitWeightDenominator(session);
+
+        // Only a resolved index has concrete row ranges. Deferred index queries still need the Java evaluator.
+        for (Split split : nonDataSplits) {
+            if (ignoreJni) {
+                // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:401).
+                continue;
+            }
+            if (requiresMetadataColumns) {
+                validateMetadataColumnReader(true, false);
+            }
+            if (!audit && split instanceof IndexedSplit && rustReaderSelector != null) {
+                IndexedSplit indexed = (IndexedSplit) split;
+                DataSplit data = indexed.dataSplit();
+                if (rustReaderSelector.canRead(data)) {
+                    // Serializing just the underlying files would discard the index's row selection.
+                    ranges.add(buildRustScanRange(data, defaultFileFormat,
+                            getPartitionInfoMap(table, data.partition(), session.getTimeZone()),
+                            weightDenominator, indexed::serialize, false));
+                    continue;
+                }
+            }
+            ranges.add(buildJniScanRange(jniWrappedSplit(splitSource.apply(split), split), defaultFileFormat,
+                    Collections.emptyMap(), false, weightDenominator));
+        }
 
         // COUNT(*) pushdown (FIX-COUNT-PUSHDOWN): collapse every split whose merged (post-merge /
         // post-deletion-vector) row count is precomputed into ONE count range carrying the summed
@@ -1226,15 +1247,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         Map<FileStoreTable, Map<Long, Boolean>> nativeCastSchemas = new java.util.IdentityHashMap<>();
         RowType scanReadType = new RowType(rowType.getFields().stream()
                 .filter(field -> readFieldIds.contains(field.id())).collect(Collectors.toList()));
-        Map<String, Map<List<String>, Boolean>> logicalPaths = logicalReadPaths(columns);
-        // BinlogTable wraps each physical value in a synthetic array of change records.
-        int pathDepth = PAIMON_BINLOG_SYSTEM_TABLE.equalsIgnoreCase(paimonHandle.getSysTableName()) ? 2 : 1;
-        Set<Integer> nestedIds = new HashSet<>();
-        // System tables can hide the base primary key while still merging on
-        // an unprojected ordering field. Check the physical split before narrowing.
-        boolean mayMerge = !table.primaryKeys().isEmpty() || keySource != null || paimonHandle.isSystemTable();
-        RowType validationType = mayMerge ? rowType : scanReadType;
-        validationType.getFields().forEach(field -> field.type().collectFieldIds(nestedIds));
         boolean readsTimestamp = containsTimestampType(scanReadType);
         boolean checkNativeCasts = !readFieldIds.isEmpty();
         // Native INT96/ORC materialization currently narrows these values to microseconds.
@@ -1246,60 +1258,13 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 () -> resolveSchemaDictTable(table, paimonHandle));
         // The wrappers read through JNI report the options of the main branch, but their splits come from a branch
         // of the pinned source, which the timestamp-history checks resolve the same way.
-        java.util.function.Supplier<Table> physicalSource = paimonHandle.isForceJni() || audit
+        java.util.function.Supplier<Table> binaryPartitionSourceTable = paimonHandle.isForceJni()
                 ? com.google.common.base.Suppliers.memoize(() -> withSchemaHistoryAuthentication(
                         () -> resolveTimestampHistoryTable(table, paimonHandle)))
                 : legacyOrcSchemaTable;
         int[] binaryPartitionFields = binaryPartitionFields(table);
         Map<FileStoreTable, Map<Long, Boolean>> legacyPartitionNameSchemas = new java.util.IdentityHashMap<>();
         Map<String, Boolean> fileExistence = new HashMap<>();
-        java.util.function.Function<FileStoreTable, NativeCastChecks> checksFor = splitTable ->
-                branchChecks.computeIfAbsent(splitTable, branch -> new NativeCastChecks(historyHandle, branch,
-                        nativeCastSchemas.computeIfAbsent(branch, k -> new HashMap<>()),
-                        () -> {
-                            // Audit and row-tracking wrappers add synthetic fields. Align by physical ID
-                            // before applying the positional mapping between fallback branches.
-                            RowType physical = physicalSource.get().rowType();
-                            return branch == table ? scanReadType : branchReadType(physical, branch, readFieldIds);
-                        }));
-
-        // DIFF compares full rows before projection. A projected check for the same schema
-        // cannot certify the unprojected fields used to determine whether a row changed.
-        Map<FileStoreTable, NativeCastChecks> diffChecks = new java.util.IdentityHashMap<>();
-        // Only a resolved index has concrete row ranges. Deferred index queries still need the Java evaluator.
-        for (Split split : nonDataSplits) {
-            if (ignoreJni) {
-                // FIX-L14: ignore_split_type=IGNORE_JNI drops JNI splits (legacy getSplits:401).
-                continue;
-            }
-            if (requiresMetadataColumns) {
-                validateMetadataColumnReader(true, false);
-            }
-            // Check the files even for deferred index queries. Keep the original wrapper
-            // for execution so its index predicate and authorization cannot be lost.
-            Split underlying = Splits.underlying(split);
-            if (underlying instanceof IncrementalSplit && physicalSource.get() instanceof FileStoreTable diffSource) {
-                FileStoreTable branch = legacyOrcSplitTable(diffSource, split);
-                diffChecks.computeIfAbsent(branch, key -> new NativeCastChecks(historyHandle, key,
-                        new HashMap<>(), key::rowType)).validateNestedProjection(underlying, Map.of(), 0);
-            } else if (!nestedIds.isEmpty() && physicalSource.get() instanceof FileStoreTable schemaSource) {
-                checksFor.apply(legacyOrcSplitTable(schemaSource, split))
-                        .validateNestedProjection(underlying, logicalPaths, pathDepth);
-            }
-            if (split instanceof IndexedSplit indexed) {
-                DataSplit data = indexed.dataSplit();
-                if (!audit && rustReaderSelector != null && rustReaderSelector.canRead(data)) {
-                    // Serializing just the underlying files would discard the index's row selection.
-                    ranges.add(buildRustScanRange(data, defaultFileFormat,
-                            getPartitionInfoMap(table, data.partition(), session.getTimeZone()),
-                            weightDenominator, indexed::serialize, false));
-                    continue;
-                }
-            }
-            ranges.add(buildJniScanRange(jniWrappedSplit(splitSource.apply(split), split), defaultFileFormat,
-                    Collections.emptyMap(), false, weightDenominator));
-        }
-
         // Process DataSplits
         for (DataSplit dataSplit : dataSplits) {
             if (isCountPushdownSplit(countPushdown, dataSplit)) {
@@ -1309,15 +1274,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 }
                 continue;
             }
-            // Native BLOB planning can return ranges before reader selection. Its Parquet anchor
-            // needs the same physical child to recover the parent struct's nullability.
-            if (!nestedIds.isEmpty() && physicalSource.get() instanceof FileStoreTable schemaSource) {
-                checksFor.apply(legacyOrcSplitTable(schemaSource, dataSplit))
-                        .validateNestedProjection(dataSplit, logicalPaths, pathDepth);
-            }
             if (binaryPartitionFields.length > 0) {
                 checkBinaryPartitionFiles(paimonHandle, table, dataSplit, binaryPartitionFields,
-                        physicalSource, legacyPartitionNameSchemas, fileExistence);
+                        binaryPartitionSourceTable, legacyPartitionNameSchemas, fileExistence);
             }
 
             Map<String, String> partitionValues = getPartitionInfoMap(
@@ -1358,10 +1317,14 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             boolean rustEligible = rustReaderSelector != null
                     && (audit ? rustReaderSelector.canReadAudit(dataSplit) : rustReaderSelector.canRead(dataSplit));
             boolean needsSdkCast = false;
-            boolean checkCasts = nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown);
-            if (checkCasts && physicalSource.get() instanceof FileStoreTable schemaSource) {
-                needsSdkCast = checksFor.apply(legacyOrcSplitTable(schemaSource, dataSplit))
-                        .requiresSdkCast(optRawFiles.get(), readsTimestamp);
+            if (nativeEligible && checkNativeCasts && (!rustEligible || aggregatePushdown)
+                    && legacyOrcSchemaTable.get() instanceof FileStoreTable schemaSource) {
+                FileStoreTable splitTable = legacyOrcSplitTable(schemaSource, dataSplit);
+                NativeCastChecks checks = branchChecks.computeIfAbsent(splitTable, branch ->
+                        new NativeCastChecks(historyHandle, branch,
+                                nativeCastSchemas.computeIfAbsent(branch, k -> new HashMap<>()),
+                                () -> branch == table ? scanReadType : branchReadType(rowType, branch, readFieldIds)));
+                needsSdkCast = checks.requiresSdkCast(optRawFiles.get(), readsTimestamp);
             }
             // Only the native reader can answer COUNT(column) and MIN/MAX from file footers.
             // Keep ordinary compatible scans on Rust, but preserve native aggregate pushdown.
@@ -1603,11 +1566,11 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                 .withBucket(split.bucket()).withBucketPath(split.bucketPath()).withTotalBuckets(split.totalBuckets())
                 .withDataFiles(split.dataFiles()).rawConvertible(false);
         split.deletionFiles().ifPresent(builder::withDataDeletionFiles);
-        DataSplit normalized = builder.build();
-        // Java dispatches by the wrapper, and the branches may reuse schema IDs.
+        // Fallback reads select the branch from the split wrapper, including after serialization.
+        DataSplit converted = builder.build();
         return split instanceof FallbackReadFileStoreTable.FallbackSplit fallback
-                ? (DataSplit) FallbackReadFileStoreTable.toFallbackSplit(normalized, fallback.isFallback())
-                : normalized;
+                ? (DataSplit) FallbackReadFileStoreTable.toFallbackSplit(converted, fallback.isFallback())
+                : converted;
     }
 
     private static boolean supportsJniPhysicalMetadata(Table table, DataSplit split) {
@@ -2955,8 +2918,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         List<DataField> fields = new ArrayList<>();
         for (int i = 0; i < scanType.getFieldCount(); i++) {
             if (readFieldIds.contains(scanType.getFields().get(i).id())) {
-                // Keep the query name for logical paths, but match files by the branch's own ID.
-                fields.add(branchType.getFields().get(i).newName(scanType.getFields().get(i).name()));
+                fields.add(branchType.getFields().get(i));
             }
         }
         return new RowType(fields);
@@ -2966,8 +2928,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         FileStoreTable base = PaimonTableDecorators.unwrapToFallbackOrBase(table);
         if (base instanceof FallbackReadFileStoreTable) {
             FallbackReadFileStoreTable pair = (FallbackReadFileStoreTable) base;
-            // The outer wrapper selects the branch. Unwrapping an index all the way
-            // to its files would lose that marker and use unrelated schema IDs.
+            // A query wrapper may sit above the branch marker.
             while (split instanceof QueryAuthSplit auth) {
                 split = auth.split();
             }
@@ -3086,98 +3047,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         }));
     }
 
-    private static Map<String, Map<List<String>, Boolean>> logicalReadPaths(
-            List<ConnectorColumnHandle> columns) {
-        Map<String, Map<List<String>, Boolean>> paths = new HashMap<>();
-        for (ConnectorColumnHandle handle : columns) {
-            if (handle instanceof PaimonColumnHandle column && !column.logicalReadPaths().isEmpty()) {
-                paths.put(column.getName().toLowerCase(Locale.ROOT), column.logicalReadPaths());
-            }
-        }
-        return paths;
-    }
-
-    // FormatReaderMapping prunes a struct recursively. Sharing a container ID alone
-    // does not preserve its null bit or offsets if every physical leaf disappeared.
-    static boolean missingPhysicalChild(DataType old, DataType current, List<String> path, int depth,
-            boolean needsValue) {
-        return new NestedProjection().missingPhysicalChild(old, current, path, depth, needsValue);
-    }
-
-    // Reuse the name index and validity checks across sibling paths. Structural hashes
-    // would traverse the same wide types again on every lookup.
-    private static final class NestedProjection {
-        private final Map<RowType, Map<String, List<DataField>>> fields = new java.util.IdentityHashMap<>();
-        private final Map<DataType, Map<DataType, Boolean>> leaves = new java.util.IdentityHashMap<>();
-
-        private boolean hasPhysicalLeaf(DataType old, DataType current) {
-            if (!current.is(DataTypeFamily.CONSTRUCTED)) {
-                return true;
-            }
-            return leaves.computeIfAbsent(old, ignored -> new java.util.IdentityHashMap<>())
-                    .computeIfAbsent(current, ignored -> findPhysicalLeaf(old, current));
-        }
-
-        private boolean findPhysicalLeaf(DataType old, DataType current) {
-            if (old instanceof RowType source && current instanceof RowType target) {
-                for (DataField field : target.getFields()) {
-                    if (source.containsField(field.id())
-                            && hasPhysicalLeaf(source.getField(field.id()).type(), field.type())) {
-                        return true;
-                    }
-                }
-                return false;
-            }
-            if (old instanceof ArrayType source && current instanceof ArrayType target) {
-                return hasPhysicalLeaf(source.getElementType(), target.getElementType());
-            }
-            if (old instanceof MapType source && current instanceof MapType target) {
-                return hasPhysicalLeaf(source.getKeyType(), target.getKeyType())
-                        && hasPhysicalLeaf(source.getValueType(), target.getValueType());
-            }
-            return true;
-        }
-
-        boolean missingPhysicalChild(DataType old, DataType current, List<String> path, int depth,
-                boolean needsValue) {
-            if (!hasPhysicalLeaf(old, current)) {
-                return true;
-            }
-            // A null test or length needs only the container. A whole value needs all its descendants.
-            String child = depth < path.size() ? path.get(depth) : null;
-            if (child == null && !needsValue) {
-                return false;
-            }
-            if (old instanceof RowType source && current instanceof RowType target) {
-                // Match the planner's normalized keys. Case-insensitive comparison also folds dotless i.
-                List<DataField> children = child == null ? target.getFields()
-                        : fields.computeIfAbsent(target, row -> row.getFields().stream()
-                                .collect(Collectors.groupingBy(field -> field.name().toLowerCase(Locale.ROOT))))
-                                .getOrDefault(child.toLowerCase(Locale.ROOT), List.of());
-                for (DataField field : children) {
-                    if (source.containsField(field.id())
-                            && missingPhysicalChild(source.getField(field.id()).type(), field.type(),
-                                    path, depth + 1, needsValue)) {
-                        return true;
-                    }
-                }
-            } else if (old instanceof ArrayType source && current instanceof ArrayType target) {
-                return missingPhysicalChild(source.getElementType(), target.getElementType(), path,
-                        depth + 1, needsValue);
-            } else if (old instanceof MapType source && current instanceof MapType target) {
-                // Element access (*) consumes keys for lookup and follows the remaining path on values.
-                boolean lookup = "*".equals(child);
-                return ((child == null || lookup || "KEYS".equals(child))
-                        && missingPhysicalChild(source.getKeyType(), target.getKeyType(), path,
-                                lookup ? path.size() : depth + 1, lookup || needsValue))
-                        || ((child == null || lookup || "VALUES".equals(child))
-                        && missingPhysicalChild(source.getValueType(), target.getValueType(), path,
-                                depth + 1, needsValue));
-            }
-            return false;
-        }
-    }
-
     // One instance per branch per scan. Building a RowType validates every field name, so
     // rebuilding it for each split would make planning proportional to splits times table width.
     final class NativeCastChecks {
@@ -3188,214 +3057,16 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final Supplier<Set<Integer>> fieldIds;
         private final Map<Long, Boolean> casts;
         private final Map<Long, Boolean> orcTimestamps = new HashMap<>();
-        private final Set<Long> checkedFullSchemas = new HashSet<>();
-        private final Map<Long, RowType> nestedSchemas = new HashMap<>();
-        private final Map<Long, Set<Integer>> checkedNestedFields = new HashMap<>();
-        private final Map<Boolean, Optional<Consumer<DataFileMeta>>> mergeChecks = new HashMap<>();
-        private final PaimonMergeSections mergeSections;
-        private final Supplier<NativeCastChecks> keyChecks;
 
         NativeCastChecks(PaimonTableHandle handle, FileStoreTable branch, Map<Long, Boolean> casts,
                 Supplier<RowType> projection) {
             this.handle = handle;
             this.branch = branch;
             this.currentSchemaId = branch.schema().id();
-            this.mergeSections = new PaimonMergeSections(branch);
-            this.keyChecks = com.google.common.base.Suppliers.memoize(() -> new NativeCastChecks(
-                    handle, branch, casts, () -> new RowType(branch.rowType().getFields().stream()
-                            .filter(f -> branch.primaryKeys().contains(f.name())
-                                    && f.type().is(DataTypeFamily.CONSTRUCTED)).toList())));
             this.casts = casts;
             this.projection = com.google.common.base.Suppliers.memoize(projection::get);
             this.fieldIds = com.google.common.base.Suppliers.memoize(() -> this.projection.get().getFields().stream()
                     .map(DataField::id).collect(Collectors.toSet()));
-        }
-
-        void validateNestedProjection(Split split,
-                Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
-            if (split instanceof DataSplit data) {
-                validateNestedProjection(data, logicalPaths, pathDepth);
-            } else if (split instanceof IncrementalSplit diff
-                    && !branch.coreOptions().dataEvolutionNestedFieldEnabled()) {
-                // A diff merges two snapshots. A surviving file on either side can supply the result.
-                for (DataFileMeta file : com.google.common.collect.Iterables.concat(
-                        diff.beforeFiles(), diff.afterFiles())) {
-                    validateNestedFile(file, null, logicalPaths, pathDepth);
-                }
-            }
-        }
-
-        private Optional<Consumer<DataFileMeta>> mergeValidator(boolean retracts) {
-            List<DataField> inputs = new ArrayList<>();
-            Map<String, Map<List<String>, Boolean>> comparisons = new HashMap<>();
-            CoreOptions options = branch.coreOptions();
-            Set<String> required = new HashSet<>(options.sequenceField());
-            Set<Integer> projected = fieldIds.get();
-            boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
-            if (partial) {
-                // A shared sequence field has one effective comparator. Let the
-                // same SDK factory as the reader resolve it and any delete groups.
-                RowType read = new RowType(branch.rowType().getFields().stream()
-                        .filter(field -> projected.contains(field.id()) || required.contains(field.name())
-                                || branch.primaryKeys().contains(field.name())).toList());
-                RowType adjusted = PrimaryKeyTableUtils.createMergeFunctionFactory(branch.schema())
-                        .adjustReadType(read);
-                Set<String> groupOrdering = branch.options().keySet().stream()
-                        .filter(PartialUpdateMergeFunction::isSequenceGroupOption)
-                        .flatMap(key -> PartialUpdateMergeFunction.sequenceGroupOrderingFields(key).stream())
-                        .collect(Collectors.toSet());
-                adjusted.getFieldNames().stream().filter(groupOrdering::contains).forEach(required::add);
-            }
-            for (DataField field : branch.rowType().getFields()) {
-                if (!field.type().is(DataTypeFamily.CONSTRUCTED)) {
-                    continue;
-                }
-                if (required.contains(field.name())) {
-                    inputs.add(field);
-                } else if (projected.contains(field.id())
-                        && (partial || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE)) {
-                    Map<List<String>, Boolean> paths = comparisonPaths(field, options, retracts);
-                    if (!paths.isEmpty()) {
-                        inputs.add(field);
-                        comparisons.put(field.name().toLowerCase(Locale.ROOT), paths);
-                    }
-                }
-            }
-            if (inputs.isEmpty()) {
-                return Optional.empty();
-            }
-            NativeCastChecks checks = new NativeCastChecks(handle, branch, casts, () -> new RowType(inputs));
-            return Optional.of(file -> checks.validateNestedFile(file, null, comparisons, 0));
-        }
-
-        private Map<List<String>, Boolean> comparisonPaths(DataField field, CoreOptions options, boolean retracts) {
-            String name = field.name();
-            String function = branch.options().getOrDefault("fields." + name + ".aggregate-function",
-                    branch.options().getOrDefault("fields.default-aggregate-function", ""));
-            // Keyless retractions compare entire elements. Keyed reducers inspect only
-            // keys and ordering fields, so an unrelated payload may still be unreadable.
-            // Partial updates can skip a persisted DELETE before invoking the
-            // sequence-group reducer, even if the original files predate ignore-delete.
-            boolean compareRetract = retracts && !options.fieldAggIgnoreRetract(name)
-                    && !(options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE && options.ignoreDelete());
-            Map<List<String>, Boolean> whole = Map.of(List.of(), true);
-            switch (function) {
-                case "collect":
-                    return options.fieldCollectAggDistinct(name) || compareRetract ? whole : Map.of();
-                case "nested_update":
-                case "nested_partial_update":
-                    List<String> keys = options.fieldNestedUpdateAggNestedKey(name);
-                    if (keys.isEmpty()) {
-                        return compareRetract ? whole : Map.of();
-                    }
-                    Map<List<String>, Boolean> paths = new HashMap<>();
-                    for (String key : keys) {
-                        paths.put(List.of("*", key), true);
-                    }
-                    if ("nested_update".equals(function)) {
-                        for (String order : options.fieldNestedUpdateAggNestedSequenceField(name)) {
-                            paths.put(List.of("*", order), true);
-                        }
-                    }
-                    return paths;
-                case "merge_map":
-                    return Map.of(List.of("KEYS"), true);
-                case "merge_map_with_keytime":
-                    if (field.type() instanceof MapType map && map.getValueType() instanceof RowType row) {
-                        String ts = options.fieldMergeMapTsField(name);
-                        // A map lookup consumes its keys as well as the selected value field.
-                        return Map.of(List.of("*", ts == null ? row.getFieldNames().get(row.getFieldCount() - 1) : ts),
-                                true);
-                    }
-                    return whole;
-                case "min":
-                case "max":
-                    return whole;
-                default:
-                    return Map.of();
-            }
-        }
-
-        private void validateNestedProjection(DataSplit split,
-                Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
-            // These tables already read a hidden physical child to anchor the parent.
-            if (branch.coreOptions().dataEvolutionNestedFieldEnabled()
-                    || split.dataFiles().stream().allMatch(file -> file.schemaId() == currentSchemaId)) {
-                return;
-            }
-            if (!split.isStreaming() && !split.rawConvertible() && !branch.primaryKeys().isEmpty()) {
-                // Keys are used to form sections even when no two versions compete.
-                NativeCastChecks keys = keyChecks.get();
-                if (!keys.fieldIds.get().isEmpty()) {
-                    split.dataFiles().forEach(file -> keys.validateNestedFile(file, null, Map.of(), 0));
-                }
-                // A DELETE can only compare values within its own section. Keep separate
-                // caches so an insert-only read cannot certify a later retraction.
-                boolean deletes = split.dataFiles().stream().anyMatch(f -> f.deleteRowCount().orElse(-1L) != 0);
-                if (mergeChecks.computeIfAbsent(deletes, this::mergeValidator).isPresent()) {
-                    for (List<DataFileMeta> files : mergeSections.reductions(split.dataFiles())) {
-                        boolean retracts = deletes && files.stream().anyMatch(f -> f.deleteRowCount().orElse(-1L) != 0);
-                        mergeChecks.computeIfAbsent(retracts, this::mergeValidator).ifPresent(files::forEach);
-                    }
-                }
-            }
-            if (branch.coreOptions().dataEvolutionEnabled() && split.dataFiles().size() > 1
-                    && split.dataFiles().stream().allMatch(file -> file.firstRowId() != null)) {
-                // Data evolution picks the newest writer of each column independently
-                // in each row range. An obsolete field cannot invalidate its replacement.
-                for (List<DataFileMeta> group : DataEvolutionSplitRead.mergeRangesAndSort(split.dataFiles())) {
-                    Set<Integer> supplied = new HashSet<>();
-                    for (DataFileMeta file : group) {
-                        validateNestedFile(file, supplied, logicalPaths, pathDepth);
-                    }
-                }
-            } else {
-                for (DataFileMeta file : split.dataFiles()) {
-                    validateNestedFile(file, null, logicalPaths, pathDepth);
-                }
-            }
-        }
-
-        private void validateNestedFile(DataFileMeta file, Set<Integer> supplied,
-                Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
-            long id = file.schemaId();
-            // A full file outside a merge checks the entire projection once per schema.
-            if (supplied == null && (id == currentSchemaId
-                    || (file.writeCols() == null && !checkedFullSchemas.add(id)))) {
-                return;
-            }
-            RowType old = nestedSchemas.computeIfAbsent(id, key -> key == currentSchemaId ? branch.rowType()
-                    : withSchemaHistoryAuthentication(() -> historicalType(handle, branch, key)));
-            // Repeated list membership would make wide partial updates quadratic.
-            Set<String> written = file.writeCols() == null ? null : new HashSet<>(file.writeCols());
-            Set<Integer> checked = checkedNestedFields.computeIfAbsent(id, key -> new HashSet<>());
-            for (DataField field : projection.get().getFields()) {
-                if (!field.type().is(DataTypeFamily.CONSTRUCTED) || !old.containsField(field.id())) {
-                    continue;
-                }
-                DataField source = old.getField(field.id());
-                if ((written != null && !written.contains(source.name()))
-                        || (supplied != null && !supplied.add(field.id()))
-                        || id == currentSchemaId || !checked.add(field.id())) {
-                    continue;
-                }
-                // Dropping all original children loses parent validity and offsets in both SDKs.
-                Map<List<String>, Boolean> paths = logicalPaths.getOrDefault(
-                        field.name().toLowerCase(Locale.ROOT), Map.of(List.of(), true));
-                NestedProjection nested = new NestedProjection();
-                for (Map.Entry<List<String>, Boolean> path : paths.entrySet()) {
-                    // A synthetic slot or the outer binlog array provides cardinality
-                    // independently of the underlying field and its null flag.
-                    if (path.getKey().size() < pathDepth && !path.getValue()) {
-                        continue;
-                    }
-                    if (nested.missingPhysicalChild(source.type(), field.type(), path.getKey(), pathDepth,
-                            path.getValue())) {
-                        throw new DorisConnectorException("Cannot read Paimon column " + field.name()
-                                + " because a nested struct has no common child with file schema " + id);
-                    }
-                }
-            }
         }
 
         boolean requiresSdkCast(List<RawFile> files, boolean readsTimestamp) {
@@ -4360,7 +4031,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final long generation;
         private final List<String> columnNames;
         private final List<Boolean> nestedProjections;
-        private final Map<String, Map<List<String>, Boolean>> logicalPaths;
         private final boolean rustBackendCapable;
         private final Optional<ConnectorExpression> filter;
         private final long limit;
@@ -4383,8 +4053,6 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             this.columnNames = request.getColumns().stream()
                     .map(PaimonScanReuseKey::toPaimonColumnName)
                     .collect(Collectors.toList());
-            // Two aliases can read the same physical column but require different historical children.
-            this.logicalPaths = logicalReadPaths(request.getColumns());
             this.nestedProjections = request.getColumns().stream()
                     .map(PaimonScanReuseKey::hasNestedProjection)
                     .collect(Collectors.toList());
@@ -4434,14 +4102,13 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
                     && Objects.equals(scanOptions, that.scanOptions)
                     && Objects.equals(columnNames, that.columnNames)
                     && Objects.equals(nestedProjections, that.nestedProjections)
-                    && Objects.equals(logicalPaths, that.logicalPaths)
                     && Objects.equals(filter, that.filter);
         }
 
         @Override
         public int hashCode() {
             return Objects.hash(databaseName, tableName, branchName,
-                    scanOptions, generation, columnNames, nestedProjections, logicalPaths,
+                    scanOptions, generation, columnNames, nestedProjections,
                     rustBackendCapable, filter, limit, countPushdown, aggregatePushdown, coarseSplitSize);
         }
 

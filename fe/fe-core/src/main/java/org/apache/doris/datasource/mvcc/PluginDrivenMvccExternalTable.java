@@ -761,15 +761,6 @@ public class PluginDrivenMvccExternalTable extends PluginDrivenExternalTable
         return schemaAt(snapshot);
     }
 
-    public boolean supportsNestedColumnPrune(Optional<MvccSnapshot> snapshot) {
-        // Two references in a self-join can have different nested fields. The ambient
-        // snapshot may describe the other branch or the latest schema.
-        return hasCapability(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE,
-                () -> getSchemaCacheValue(snapshot)
-                        .map(value -> ((PluginDrivenSchemaCacheValue) value).getTableCapabilities())
-                        .orElse(Collections.emptySet()));
-    }
-
     private Optional<SchemaCacheValue> schemaAt(Optional<MvccSnapshot> snapshot) {
         if (snapshot.isPresent() && snapshot.get() instanceof PluginDrivenMvccSnapshot) {
             SchemaCacheValue pinned = ((PluginDrivenMvccSnapshot) snapshot.get()).getPinnedSchema();

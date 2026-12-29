@@ -289,12 +289,13 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 check("select lower(hex(cast(v as string))) from binary_${fn}", [[bytes[2]]],
                         ["jni"], ["jni"])
             }
-            // The unselected first child decides both the winner and row equality.
-            check("select struct_element(seq,'b'),v from ordered_rows", [[1.0,10]], ["jni"], ["jni"])
+            // The sequence still decides the winner when only the value is projected.
+            check("select v from ordered_rows", [[10]], ["jni"], ["jni"])
             // Scalar distinct uses Java. A sibling ROW projection must still be eligible for Rust.
             check("select size(w) from distinct_rows", [[1]], ["jni"], ["jni"])
             // The repeated first row must be removed even though count-limit is ignored.
-            check("select size(v),struct_element(v[2],'b') from distinct_rows", [[2,5.0]], ["jni"], ["rust"])
+            check("select size(v),struct_element(v[2],'k'),struct_element(v[2],'b') from distinct_rows",
+                    [[2,2,5.0]], ["jni"], ["rust"])
             check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
             check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["jni"])
             check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["jni"])

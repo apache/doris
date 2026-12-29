@@ -28,7 +28,6 @@ import org.apache.doris.connector.spi.mvcc.ConnectorTimeTravelSpec;
 
 import org.apache.paimon.CoreOptions;
 import org.apache.paimon.types.DataField;
-import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypes;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.utils.DateTimeUtils;
@@ -39,7 +38,6 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
-import java.util.Optional;
 import java.util.OptionalLong;
 import java.util.Set;
 import java.util.TimeZone;
@@ -1234,64 +1232,20 @@ public class PaimonConnectorMetadataMvccTest {
     }
 
     @Test
-    public void nestedPruningDependsOnTheResolvedSchema() {
-        Set<ConnectorCapability> caps = new PaimonConnector(
-                Collections.emptyMap(), new RecordingConnectorContext()).getCapabilities();
-        Assertions.assertFalse(caps.contains(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE));
-        Assertions.assertFalse(caps.contains(ConnectorCapability.SUPPORTS_FIELD_ID_ACCESS_PATH));
+    public void connectorDeclaresNestedColumnPruneButNotFieldIdAccessPath() {
+        ConnectorContext ctx = new RecordingConnectorContext();
+        Set<ConnectorCapability> caps = new PaimonConnector(Collections.emptyMap(), ctx).getCapabilities();
 
-        for (String container : List.of("struct", "array", "map")) {
-            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
-            PaimonTableHandle handle = normalHandle(ops);
-            PaimonConnectorMetadata metadata = metadataWith(ops);
-            ops.schemaAt = nestedSchema(0, container, "old", 1);
-            ops.latestSchema = Optional.of(ops.schemaAt);
-            Assertions.assertTrue(prunes(metadata.getTableSchema(null, handle)));
-            Assertions.assertFalse(ops.log.contains("schemaAt:0"));
-
-            // A rename preserves field identity, while reusing the old name with a fresh ID does not.
-            ops.latestSchema = Optional.of(nestedSchema(1, container, "renamed", 1));
-            Assertions.assertTrue(prunes(metadata.getTableSchema(null, handle)));
-            ops.latestSchema = Optional.of(nestedSchema(2, container, "old", 3));
-            Assertions.assertFalse(prunes(metadata.getTableSchema(null, handle)), container);
-            ops.schemaAt = ops.latestSchema.get();
-            ConnectorMvccSnapshot pinned = ConnectorMvccSnapshot.builder().snapshotId(7L).schemaId(2L)
-                    .property("scan.snapshot-id", "7").build();
-            Assertions.assertFalse(prunes(metadata.getTableSchema(null, handle, pinned)), container + ops.log);
-            Assertions.assertTrue(prunes(metadata.getTableSchema(null, handle,
-                    ConnectorMvccSnapshot.builder().snapshotId(1L).schemaId(0L)
-                            .property("scan.snapshot-id", "1").build())));
-            Assertions.assertEquals(1, Collections.frequency(ops.log, "schemaAt:0"));
-        }
-    }
-
-    @Test
-    public void missingHistoryOnlyDisablesNestedPruningForRows() {
-        RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
-        PaimonTableHandle handle = normalHandle(ops);
-        PaimonConnectorMetadata metadata = metadataWith(ops);
-        ops.latestSchema = Optional.of(new PaimonCatalogOps.PaimonSchemaSnapshot(2,
-                rowType("id", "v").getFields(), List.of(), List.of()));
-        Assertions.assertTrue(prunes(metadata.getTableSchema(null, handle)));
-        Assertions.assertFalse(ops.log.contains("schemaAt:0"));
-        ops.latestSchema = Optional.of(nestedSchema(2, "array", "added", 3));
-        Assertions.assertFalse(prunes(metadata.getTableSchema(null, handle)));
-    }
-
-    private static boolean prunes(ConnectorTableSchema schema) {
-        return schema.getTableCapabilities().contains(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE);
-    }
-
-    private static PaimonCatalogOps.PaimonSchemaSnapshot nestedSchema(
-            long id, String container, String name, int childId) {
-        RowType row = DataTypes.ROW(DataTypes.FIELD(childId, name, DataTypes.INT()),
-                DataTypes.FIELD(2, "keep", DataTypes.INT()));
-        DataType type = switch (container) {
-            case "array" -> DataTypes.ARRAY(row);
-            case "map" -> DataTypes.MAP(DataTypes.INT(), row);
-            default -> row;
-        };
-        return new PaimonCatalogOps.PaimonSchemaSnapshot(id,
-                List.of(DataTypes.FIELD(0, "v", type)), List.of(), List.of());
+        // WHY: fe-core prunes nested types and plans Variant sub-path access paths for a table only when its
+        // connector declares SUPPORTS_NESTED_COLUMN_PRUNE. The paimon JNI scanner turns them into a paimon read
+        // type and Variant projections, and the native parquet/orc path resolves them by name. MUTATION:
+        // dropping SUPPORTS_NESTED_COLUMN_PRUNE -> paimon scans read whole nested and Variant columns -> red.
+        Assertions.assertTrue(caps.contains(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE),
+                "paimon must declare SUPPORTS_NESTED_COLUMN_PRUNE");
+        // Paimon carries no field id on the Doris column tree, so rewriting the access paths to ids would make
+        // every segment "-1", which BE matches neither as an id nor as a name, and the pruned leaves would read
+        // back NULL. MUTATION: declaring SUPPORTS_FIELD_ID_ACCESS_PATH on paimon -> this assertion red.
+        Assertions.assertFalse(caps.contains(ConnectorCapability.SUPPORTS_FIELD_ID_ACCESS_PATH),
+                "paimon must NOT declare SUPPORTS_FIELD_ID_ACCESS_PATH (its access paths are by name)");
     }
 }

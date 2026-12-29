@@ -42,7 +42,6 @@ import org.apache.doris.nereids.trees.expressions.functions.generator.PosExplode
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ElementAt;
 import org.apache.doris.nereids.trees.expressions.literal.StructLiteral;
 import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.algebra.SetOperation.Qualifier;
 import org.apache.doris.nereids.trees.plans.logical.LogicalAggregate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEAnchor;
 import org.apache.doris.nereids.trees.plans.logical.LogicalCTEConsumer;
@@ -52,13 +51,8 @@ import org.apache.doris.nereids.trees.plans.logical.LogicalFilter;
 import org.apache.doris.nereids.trees.plans.logical.LogicalGenerate;
 import org.apache.doris.nereids.trees.plans.logical.LogicalOlapScan;
 import org.apache.doris.nereids.trees.plans.logical.LogicalProject;
-import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnion;
-import org.apache.doris.nereids.trees.plans.logical.LogicalRecursiveUnionAnchor;
-import org.apache.doris.nereids.trees.plans.logical.LogicalRepeat;
 import org.apache.doris.nereids.trees.plans.logical.LogicalTVFRelation;
 import org.apache.doris.nereids.trees.plans.logical.LogicalUnion;
-import org.apache.doris.nereids.trees.plans.logical.LogicalWindow;
-import org.apache.doris.nereids.trees.plans.logical.LogicalWorkTableReference;
 import org.apache.doris.nereids.trees.plans.visitor.DefaultPlanVisitor;
 import org.apache.doris.nereids.types.NestedColumnPrunable;
 import org.apache.doris.nereids.types.VariantType;
@@ -80,17 +74,6 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
     private Multimap<Integer, CollectAccessPathResult> allSlotToAccessPaths = LinkedHashMultimap.create();
     private Map<Slot, List<CollectAccessPathResult>> scanSlotToAccessPaths = new LinkedHashMap<>();
     private boolean skipMetaPath;
-    private boolean logicalOnly;
-    private Plan logicalRoot;
-    // Share the retry budget across nested recursive terms to bound planner work.
-    private int remainingRecursiveRevisits = 8;
-
-    // Validation must see metadata-only accesses before physical pruning normalizes them.
-    Map<Slot, List<CollectAccessPathResult>> collectLogicalPaths(Plan root, StatementContext context) {
-        logicalOnly = true;
-        logicalRoot = root;
-        return collect(root, context);
-    }
 
     public void setSkipMetaPath(boolean skipMetaPath) {
         this.skipMetaPath = skipMetaPath;
@@ -114,23 +97,18 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         List<Slot> output = generate.getGeneratorOutput();
 
         AccessPathExpressionCollector exprCollector
-                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
-        // UNNEST keeps its join predicates on the generator. A column used only
-        // there still needs values before we can classify an output as unused.
-        generate.getConjuncts().forEach(exprCollector::collect);
+                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
         for (int i = 0; i < output.size(); i++) {
             Slot generatorOutput = output.get(i);
             Function function = generators.get(i);
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(
                     generatorOutput.getExprId().asInt());
-            if (logicalOnly) {
-                // An unused generated value contributes only cardinality. Drop its
-                // marker before interpreting paths as fields of a synthetic tuple.
-                accessPaths = accessPaths.stream().filter(access -> !access.isUnused()).toList();
-            }
             if (function instanceof Explode || function instanceof ExplodeOuter) {
                 if (accessPaths.isEmpty()) {
-                    function.children().forEach(exprCollector::collectGeneratorCardinality);
+                    // use the whole column
+                    for (Expression child : function.children()) {
+                        exprCollector.collect(child);
+                    }
                 } else if (function.arity() == 1
                         && function.child(0).getDataType().isVariantType()
                         && !isNestedGroupVariant(function.child(0))) {
@@ -147,10 +125,6 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                         for (Expression argument : function.children()) {
                             if (argument.getDataType().isVariantType() && !isNestedGroupVariant(argument)) {
                                 exprCollector.collect(argument);
-                            } else if (logicalOnly && argument.getDataType().isArrayType()) {
-                                // Every array contributes offsets, even when only another
-                                // argument supplies projected values.
-                                exprCollector.collectGeneratorCardinality(argument);
                             }
                         }
                     }
@@ -165,10 +139,6 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                             }
                             argumentContext.getAccessPathBuilder().addSuffix(path.subList(1, path.size()));
                             function.child(0).accept(exprCollector, argumentContext);
-                            continue;
-                        } else if (isPairNullCheck(accessPath)) {
-                            // The synthetic NULL marker is not a colN field. Only offsets are needed.
-                            function.children().forEach(exprCollector::collectGeneratorCardinality);
                             continue;
                         } else if (path.size() >= 2) {
                             // $c$1.col1.VALUES.b will be extract 'col1'
@@ -200,15 +170,13 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 }
             } else if (function instanceof ExplodeMap || function instanceof ExplodeMapOuter) {
                 if (accessPaths.isEmpty()) {
-                    function.children().forEach(exprCollector::collectGeneratorCardinality);
+                    // use the whole column
+                    for (Expression child : function.children()) {
+                        exprCollector.collect(child);
+                    }
                 } else {
                     for (CollectAccessPathResult accessPath : accessPaths) {
                         List<String> path = accessPath.getPath();
-                        if (isPairNullCheck(accessPath)) {
-                            // Testing the pair itself does not read the map's keys or values.
-                            exprCollector.collectGeneratorCardinality(function.child(0));
-                            continue;
-                        }
                         if (path.size() >= 2) {
                             if (path.get(1).equalsIgnoreCase(StructLiteral.COL_PREFIX + "1")) {
                                 // key
@@ -240,7 +208,10 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                 }
             } else if (function instanceof PosExplode || function instanceof PosExplodeOuter) {
                 if (accessPaths.isEmpty()) {
-                    function.children().forEach(exprCollector::collectGeneratorCardinality);
+                    // use the whole column
+                    for (Expression child : function.children()) {
+                        exprCollector.collect(child);
+                    }
                 } else {
                     boolean useWholeItem = false;
                     Set<Integer> prunedChildIndex = new TreeSet<>();
@@ -275,7 +246,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                     } else {
                         for (int j = 0; j < function.arity(); j++) {
                             if (!prunedChildIndex.contains(j)) {
-                                exprCollector.collectGeneratorCardinality(function.child(j));
+                                exprCollector.collect(function.child(j));
                             }
                         }
                     }
@@ -285,11 +256,6 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             }
         }
         return generate.child().accept(this, context);
-    }
-
-    private static boolean isPairNullCheck(CollectAccessPathResult access) {
-        return access.getType() == ColumnAccessPathType.META && access.getPath().size() == 2
-                && AccessPathInfo.ACCESS_NULL.equals(access.getPath().get(1));
     }
 
     // element_at keeps only the max sub-column count of a Variant input, so a NestedGroup argument
@@ -306,16 +272,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
     @Override
     public Void visitLogicalProject(LogicalProject<? extends Plan> project, StatementContext context) {
         AccessPathExpressionCollector exprCollector
-                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
-        if (logicalOnly) {
-            // A sibling expression may only discard this slot. Record direct
-            // outputs first so their demand is independent of projection order.
-            for (NamedExpression output : project.getProjects()) {
-                if (output instanceof Slot && !allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
-                    exprCollector.collect(output);
-                }
-            }
-        }
+                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, false, skipMetaPath);
         for (NamedExpression output : project.getProjects()) {
             // e.g. select element_at(s, 'city') from (select s from tbl)a;
             // we will not treat the inner `s` access all path
@@ -347,44 +304,10 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
                     );
                 }
             } else {
-                collectOutput(exprCollector, output);
+                exprCollector.collect(output);
             }
         }
         return project.child().accept(this, context);
-    }
-
-    private void collectOutput(AccessPathExpressionCollector collector, NamedExpression output) {
-        // Normalization introduces aliases at projects, aggregates and windows. Crossing any of
-        // these boundaries must preserve the consumer's field path, including metadata-only reads.
-        if (logicalOnly && output instanceof Alias && allSlotToAccessPaths.containsKey(output.getExprId().asInt())) {
-            for (CollectAccessPathResult access : allSlotToAccessPaths.get(output.getExprId().asInt())) {
-                collector.collectProjected(output.child(0), output.getDataType(), access);
-            }
-        } else {
-            collector.collect(output);
-        }
-    }
-
-    @Override
-    public Void visitLogicalRepeat(LogicalRepeat<? extends Plan> repeat, StatementContext context) {
-        if (!logicalOnly) {
-            return visit(repeat, context);
-        }
-        // GROUPING SETS compares grouping keys, but repeats other slots without reading their children.
-        AccessPathExpressionCollector collector = new AccessPathExpressionCollector(
-                context, allSlotToAccessPaths, false, skipMetaPath, true);
-        repeat.getGroupByExpressions().forEach(collector::collect);
-        repeat.getOutputExpressions().stream().filter(output -> !(output instanceof Slot))
-                .forEach(output -> collectOutput(collector, output));
-        return repeat.child().accept(this, context);
-    }
-
-    @Override
-    public Void visitLogicalWindow(LogicalWindow<? extends Plan> window, StatementContext context) {
-        AccessPathExpressionCollector collector = new AccessPathExpressionCollector(
-                context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
-        window.getWindowExpressions().forEach(output -> collectOutput(collector, output));
-        return window.child().accept(this, context);
     }
 
     @Override
@@ -399,10 +322,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         // Collect access paths from aggregate expressions (e.g. sum(length(str_col))) before
         // visiting children so that when the bottom project is processed next, str_col's offset
         // path is already recorded and the direct-DATA suppression guard can fire correctly.
-        AccessPathExpressionCollector collector = new AccessPathExpressionCollector(
-                context, allSlotToAccessPaths, false, skipMetaPath, logicalOnly);
-        aggregate.getGroupByExpressions().forEach(collector::collect);
-        aggregate.getOutputExpressions().forEach(output -> collectOutput(collector, output));
+        collectByExpressions(aggregate, context);
         return aggregate.child().accept(this, context);
     }
 
@@ -423,7 +343,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         for (Entry<Slot, Slot> slots : cteConsumer.getConsumerToProducerOutputMap().entrySet()) {
             Slot outerSlot = slots.getKey();
 
-            if (logicalOnly || shouldCollectAccessPath(outerSlot)) {
+            if (shouldCollectAccessPath(outerSlot)) {
                 int outerSlotId = outerSlot.getExprId().asInt();
                 int innerSlotId = slots.getValue().getExprId().asInt();
                 allSlotToAccessPaths.putAll(innerSlotId, allSlotToAccessPaths.get(outerSlotId));
@@ -439,75 +359,21 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     @Override
     public Void visitLogicalUnion(LogicalUnion union, StatementContext context) {
-        // UNION ALL forwards values positionally. DISTINCT consumes entire values for equality.
-        // Keep these paths out of physical pruning, which must also handle complex literals.
-        if (logicalOnly && union.getQualifier() == Qualifier.ALL) {
-            AccessPathExpressionCollector expressions = new AccessPathExpressionCollector(
-                    context, allSlotToAccessPaths, false, skipMetaPath, true);
-            for (List<SlotReference> inputs : union.getRegularChildrenOutputs()) {
-                forwardUnionPaths(expressions, union.getOutput(), inputs);
-            }
-        }
+        // now we will not prune complex type through union, because we can not prune the complex type's literal,
+        // for example, we can not prune the literal now: array(map(1, named_struct('a', 100, 'b', 100))),
+        // so we can not prune this sql:
+        // select element_at(map_values(s[0]), 'a')
+        // from (
+        //     select s from tbl
+        //     union all
+        //     select array(map(1, named_struct('a', 100, 'b', 100)))
+        // ) tbl;
+        //
+        // so we will not propagate access paths through the union
         for (Plan child : union.children()) {
             child.accept(this, context);
         }
         return null;
-    }
-
-    private void forwardUnionPaths(AccessPathExpressionCollector expressions, List<Slot> output,
-            List<? extends Slot> inputs) {
-        for (int i = 0; i < inputs.size(); i++) {
-            // Scalar aliases can originate in nested fields. Propagate discarded copies as well as reads.
-            Slot result = output.get(i);
-            for (CollectAccessPathResult access : List.copyOf(allSlotToAccessPaths.get(result.getExprId().asInt()))) {
-                expressions.collectProjected(inputs.get(i), result.getDataType(), access);
-            }
-        }
-    }
-
-    @Override
-    public Void visitLogicalRecursiveUnion(LogicalRecursiveUnion<? extends Plan, ? extends Plan> union,
-            StatementContext context) {
-        if (!logicalOnly || union.getQualifier() != Qualifier.ALL
-                || !(union.left() instanceof LogicalRecursiveUnionAnchor<?> anchor)) {
-            return visit(union, context);
-        }
-        List<LogicalWorkTableReference> references = union.right().collectToList(
-                plan -> plan instanceof LogicalWorkTableReference work && work.getCteId().equals(anchor.getCteId()));
-        AccessPathExpressionCollector expressions = new AccessPathExpressionCollector(
-                context, allSlotToAccessPaths, false, skipMetaPath, true);
-        // A later iteration can swap a projected column with an initially unused one.
-        // Start the latter as a discarded copy so its alias cannot force a whole-value read.
-        for (Slot slot : union.getOutput()) {
-            int id = slot.getExprId().asInt();
-            // A constant outer projection can discard every output. A bare plan root,
-            // on the other hand, returns its slots even without a consumer expression.
-            if (logicalRoot.getOutputSet().contains(slot)) {
-                expressions.collect(slot);
-            } else if (!allSlotToAccessPaths.containsKey(id)) {
-                allSlotToAccessPaths.put(id, new CollectAccessPathResult(
-                        List.of(slot.getName()), false, ColumnAccessPathType.META));
-            }
-        }
-        // A recursive filter or expression can read additional fields of the previous iteration.
-        // Feed those demands back into both branches before collecting the anchor.
-        while (true) {
-            forwardUnionPaths(expressions, union.getOutput(), union.getRegularChildOutput(1));
-            union.right().accept(this, context);
-            int before = allSlotToAccessPaths.size();
-            for (LogicalWorkTableReference work : references) {
-                forwardUnionPaths(expressions, work.getOutput(), union.getOutput());
-            }
-            if (before == allSlotToAccessPaths.size()) {
-                break;
-            }
-            if (remainingRecursiveRevisits-- <= 0) {
-                // A growing recurrence must fall back to complete values, never a partial fixed point.
-                return visit(union, context);
-            }
-        }
-        forwardUnionPaths(expressions, union.getOutput(), union.getRegularChildOutput(0));
-        return union.left().accept(this, context);
     }
 
     @Override
@@ -565,8 +431,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
             Collection<CollectAccessPathResult> accessPaths = allSlotToAccessPaths.get(slot.getExprId().asInt());
             if (!accessPaths.isEmpty()) {
                 scanSlotToAccessPaths.put(
-                        slot, logicalOnly ? List.copyOf(accessPaths)
-                                : normalizeDataSkippingOnlyAccessPaths(accessPaths));
+                        slot, normalizeDataSkippingOnlyAccessPaths(accessPaths));
             }
         }
         return null;
@@ -603,8 +468,7 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
 
     private void collectByExpressions(Plan plan, StatementContext context, boolean bottomPredicate) {
         AccessPathExpressionCollector exprCollector
-                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, bottomPredicate,
-                        skipMetaPath, logicalOnly);
+                = new AccessPathExpressionCollector(context, allSlotToAccessPaths, bottomPredicate, skipMetaPath);
         for (Expression expression : plan.getExpressions()) {
             exprCollector.collect(expression);
         }

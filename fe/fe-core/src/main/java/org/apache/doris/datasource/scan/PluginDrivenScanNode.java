@@ -235,11 +235,6 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
 
     // The columns Top-N lazy materialization fetches after this scan; see setTopnLazyMaterializedColumns.
     private List<String> topnLazyMaterializedColumns = Collections.emptyList();
-    private final Map<String, Map<List<String>, Boolean>> logicalReadPaths = new HashMap<>();
-
-    public void setLogicalReadPaths(String column, Map<List<String>, Boolean> paths) {
-        logicalReadPaths.put(column, paths);
-    }
 
     // COUNT(*) providers can promise metadata-only execution before planning, but TABLESAMPLE and
     // routing decisions may invalidate that promise. Keep these plans synchronous and fence their
@@ -3162,9 +3157,7 @@ public class PluginDrivenScanNode extends FileQueryScanNode {
                 String name = slot.getColumn().getName();
                 ConnectorColumnHandle ch = allHandles.get(name);
                 if (ch != null) {
-                    ConnectorColumnHandle projected = withProjectedFieldIds(ch, slot);
-                    Map<List<String>, Boolean> paths = logicalReadPaths.get(name);
-                    selected.add(paths == null ? projected : projected.withLogicalReadPaths(paths));
+                    selected.add(withProjectedFieldIds(ch, slot));
                 } else if (requiresPinnedColumnHandle(slot.getColumn(), pinnedNames)) {
                     throw new UserException("Column '" + name + "' of table "
                             + getTargetTable().getName() + " resolves in the pinned time-travel schema"

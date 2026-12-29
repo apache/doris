@@ -85,8 +85,6 @@ public class PluginDrivenScanNodeColumnPruningTest {
         Mockito.when(metadata.getColumnHandles(Mockito.any(), Mockito.any())).thenReturn(handles);
         Deencapsulation.setField(node, "cachedMetadata", metadata);
         Deencapsulation.setField(node, "metadataRead", Optional.empty());
-        // CALLS_REAL_METHODS bypasses the initializer for the per-scan projection map.
-        Deencapsulation.setField(node, "logicalReadPaths", new LinkedHashMap<>());
 
         TupleDescriptor desc = Mockito.mock(TupleDescriptor.class);
         ArrayList<SlotDescriptor> slotList = new ArrayList<>();
@@ -123,20 +121,6 @@ public class PluginDrivenScanNodeColumnPruningTest {
         Assertions.assertEquals(1, selected.size(),
                 "only the queried column may be projected, got: " + selected);
         Assertions.assertSame(all.get("c2"), selected.get(0));
-    }
-
-    @Test
-    public void testLogicalReadPathsApplyOnlyToTheMatchingSlot() {
-        Map<String, ConnectorColumnHandle> all = handles("c1", "c2");
-        PluginDrivenScanNode node = nodeWith(all, slotFor("c2"), slotFor("c1"));
-        Map<List<String>, Boolean> paths = Map.of(List.of("nested"), true);
-        node.setLogicalReadPaths("c1", paths);
-        ConnectorColumnHandle nested = Mockito.mock(ConnectorColumnHandle.class);
-        Mockito.when(all.get("c1").withLogicalReadPaths(paths)).thenReturn(nested);
-
-        List<ConnectorColumnHandle> selected = Deencapsulation.invoke(node, "buildColumnHandles");
-
-        Assertions.assertEquals(List.of(all.get("c2"), nested), selected);
     }
 
     @Test

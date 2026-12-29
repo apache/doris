@@ -19,8 +19,6 @@ package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.handle.ConnectorColumnHandle;
 
-import java.util.List;
-import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
 
@@ -35,18 +33,15 @@ public class PaimonColumnHandle implements ConnectorColumnHandle {
     private final String name;
     private final int fieldIndex;
     private final boolean nestedProjection;
-    private final Map<List<String>, Boolean> logicalReadPaths;
 
     public PaimonColumnHandle(String name, int fieldIndex) {
-        this(name, fieldIndex, false, Map.of());
+        this(name, fieldIndex, false);
     }
 
-    private PaimonColumnHandle(String name, int fieldIndex, boolean nestedProjection,
-            Map<List<String>, Boolean> logicalReadPaths) {
+    private PaimonColumnHandle(String name, int fieldIndex, boolean nestedProjection) {
         this.name = Objects.requireNonNull(name, "name");
         this.fieldIndex = fieldIndex;
         this.nestedProjection = nestedProjection;
-        this.logicalReadPaths = logicalReadPaths;
     }
 
     public String getName() {
@@ -67,17 +62,7 @@ public class PaimonColumnHandle implements ConnectorColumnHandle {
 
     @Override
     public ConnectorColumnHandle withProjectedFieldIds(Set<Integer> fieldIds) {
-        return new PaimonColumnHandle(name, fieldIndex, true, logicalReadPaths());
-    }
-
-    @Override
-    public ConnectorColumnHandle withLogicalReadPaths(Map<List<String>, Boolean> paths) {
-        return new PaimonColumnHandle(name, fieldIndex, nestedProjection, Map.copyOf(paths));
-    }
-
-    Map<List<String>, Boolean> logicalReadPaths() {
-        // A handle serialized by an older FE has no logical paths. Validate the entire column.
-        return logicalReadPaths == null ? Map.of() : logicalReadPaths;
+        return new PaimonColumnHandle(name, fieldIndex, true);
     }
 
     @Override

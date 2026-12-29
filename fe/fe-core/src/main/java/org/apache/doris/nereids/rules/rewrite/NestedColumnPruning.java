@@ -20,11 +20,9 @@ package org.apache.doris.nereids.rules.rewrite;
 import org.apache.doris.analysis.ColumnAccessPath;
 import org.apache.doris.analysis.ColumnAccessPathType;
 import org.apache.doris.common.Pair;
-import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.JobContext;
-import org.apache.doris.nereids.jobs.rewrite.RewriteJob;
 import org.apache.doris.nereids.rules.rewrite.AccessPathExpressionCollector.CollectAccessPathResult;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -34,7 +32,6 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Cardinality;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Length;
 import org.apache.doris.nereids.trees.plans.Plan;
-import org.apache.doris.nereids.trees.plans.logical.LogicalFileScan;
 import org.apache.doris.nereids.trees.plans.visitor.CustomRewriter;
 import org.apache.doris.nereids.types.ArrayType;
 import org.apache.doris.nereids.types.DataType;
@@ -81,41 +78,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
  */
 public class NestedColumnPruning implements CustomRewriter {
     public static final Logger LOG = LogManager.getLogger(NestedColumnPruning.class);
-
-    /** Validation depends on the original query even if NESTED_COLUMN_PRUNING is disabled. */
-    public static class ConnectorReadPaths implements RewriteJob {
-        @Override
-        public boolean isOnce() {
-            return true;
-        }
-
-        @Override
-        public void execute(JobContext jobContext) {
-            StatementContext statementContext = jobContext.getCascadesContext().getStatementContext();
-            if (statementContext.isShortCircuitQuery() || !statementContext.hasNestedColumns()) {
-                return;
-            }
-            Plan plan = jobContext.getCascadesContext().getRewritePlan();
-            boolean validatePaths = plan.anyMatch(
-                    node -> node instanceof LogicalFileScan
-                            && ((LogicalFileScan) node).getTable() instanceof PluginDrivenExternalTable);
-            if (validatePaths) {
-                new AccessPathPlanCollector().collectLogicalPaths(plan, statementContext).forEach((slot, accesses) -> {
-                    if (slot.getDataType() instanceof NestedColumnPrunable) {
-                        Map<List<String>, Boolean> paths = Maps.newHashMap();
-                        for (CollectAccessPathResult access : accesses) {
-                            boolean data = access.getType() != ColumnAccessPathType.META;
-                            List<String> path = access.getPath();
-                            // Strip the synthetic NULL/OFFSET only. A real field can have the same name.
-                            int end = data ? path.size() : path.size() - 1;
-                            paths.merge(List.copyOf(path.subList(0, end)), data, Boolean::logicalOr);
-                        }
-                        statementContext.setConnectorReadPaths(slot.getExprId(), Map.copyOf(paths));
-                    }
-                });
-            }
-        }
-    }
 
     @Override
     public Plan rewriteRoot(Plan plan, JobContext jobContext) {
@@ -622,6 +584,49 @@ public class NestedColumnPruning implements CustomRewriter {
             } else {
                 return cast.type;
             }
+        }
+
+        /** replacePathByAnotherTree */
+        public boolean replacePathByAnotherTree(
+                DataTypeAccessTree cast, List<String> path, int index, ColumnAccessPathType pathType) {
+            if (index >= path.size()) {
+                return true;
+            }
+            if (pathType == ColumnAccessPathType.META && index == path.size() - 1) {
+                String metaPath = path.get(index);
+                if (!metaPath.equals(AccessPathInfo.ACCESS_NULL)
+                        && !metaPath.equals(AccessPathInfo.ACCESS_OFFSET)) {
+                    throw new AnalysisException("unsupported metadata access path: " + metaPath);
+                }
+                // A type-changing cast can change both the physical OFFSET representation and
+                // nullness (for example, a failed string-to-number cast). Only translate the
+                // metadata suffix when the source and target node types are identical; otherwise
+                // visitCast falls back to reading the original value data before evaluating cast.
+                return type.equals(cast.type);
+            }
+            if (cast.type instanceof StructType) {
+                List<StructField> fields = ((StructType) cast.type).getFields();
+                for (int i = 0; i < fields.size(); i++) {
+                    String castFieldName = path.get(index);
+                    // Struct runtime keys are ROOT-normalized; broad folding can merge distinct siblings.
+                    if (fields.get(i).getName().equals(castFieldName)) {
+                        String originFieldName = ((StructType) type).getFields().get(i).getName();
+                        path.set(index, originFieldName);
+                        return children.get(originFieldName).replacePathByAnotherTree(
+                                cast.children.get(castFieldName), path, index + 1, pathType
+                        );
+                    }
+                }
+            } else if (cast.type instanceof ArrayType) {
+                return children.values().iterator().next().replacePathByAnotherTree(
+                        cast.children.values().iterator().next(), path, index + 1, pathType);
+            } else if (cast.type instanceof MapType) {
+                String fieldName = path.get(index);
+                return children.get(AccessPathInfo.ACCESS_MAP_VALUES).replacePathByAnotherTree(
+                        cast.children.get(fieldName), path, index + 1, pathType
+                );
+            }
+            return false;
         }
 
         /** setAccessByPath */

@@ -849,15 +849,6 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
             // Forward the pruned partitions so the connector reads only the surviving partitions
             // (mirrors the legacy MaxCompute / Hive branches below).
             pluginScanNode.setSelectedPartitions(fileScan.getSelectedPartitions());
-            for (Slot slot : slots) {
-                Map<List<String>, Boolean> paths = context.getStatementContext()
-                        .getConnectorReadPaths(slot.getExprId());
-                if (!paths.isEmpty()) {
-                    String name = slot instanceof SlotReference ref
-                            ? ref.getOriginalColumn().map(Column::getName).orElse(slot.getName()) : slot.getName();
-                    pluginScanNode.setLogicalReadPaths(name, paths);
-                }
-            }
             if (fileScan instanceof PhysicalLazyMaterializeFileScan) {
                 pluginScanNode.setTopnLazyMaterializedColumns(
                         lazyColumnNames(((PhysicalLazyMaterializeFileScan) fileScan).getLazySlots()));
@@ -3157,11 +3148,6 @@ public class PhysicalPlanTranslator extends DefaultPlanVisitor<PlanFragment, Pla
                                 : "table '" + table.getName() + "'"));
             }
             scanNode.getTupleDesc().getSlots().add(smallest);
-            // The execution slot supplies row cardinality only. No expression consumes its children.
-            if (scanNode instanceof PluginDrivenScanNode plugin && smallest.getColumn() != null) {
-                String name = smallest.getColumn().getName();
-                plugin.setLogicalReadPaths(name, Map.of(List.of(), false));
-            }
         }
         if (context.getSessionVariable() != null
                 && context.getSessionVariable().forbidUnknownColStats
