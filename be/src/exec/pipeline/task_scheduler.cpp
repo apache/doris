@@ -101,26 +101,21 @@ void TaskScheduler::_do_work(int index) {
             continue;
         }
 
-        // The task is already running, maybe block in now dependency wake up by other thread
-        // but the block thread still hold the task, so put it back to the queue, until the hold
-        // thread set task->set_running(false)
-        // set_running return the old value
-        if (task->set_running(true)) {
+        // A dependency can wake the task before the previous worker has returned.
+        auto execution_lock = task->try_acquire_execution_lock();
+        if (!execution_lock) {
             static_cast<void>(_task_queue.push_back(task, index));
             continue;
         }
 
         // A wake-up may have been queued while the previous worker was finishing.
-        // That worker holds the running flag through both close() and finalize().
         if (task->is_finalized()) {
-            task->set_running(false);
             continue;
         }
 
         auto fragment_context = task->fragment_context().lock();
         if (!fragment_context) {
             // Fragment already finished
-            task->set_running(false);
             continue;
         }
 
@@ -138,10 +133,8 @@ void TaskScheduler::_do_work(int index) {
             if (done || !status.ok()) {
                 auto id = task->pipeline_id();
                 close_task(task.get(), status, fragment_context.get());
-                task->set_running(false);
+                execution_lock.unlock();
                 fragment_context->decrement_running_task(id);
-            } else {
-                task->set_running(false);
             }
         }};
         try {

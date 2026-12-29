@@ -174,7 +174,7 @@ TEST_F(RuntimeFilterProducerHelperTest, wake_up_eraly) {
     column->insert(Field::create_field<TYPE_INT>(2));
     block.insert({std::move(column), std::make_shared<DataTypeInt32>(), "col1"});
 
-    _tasks[0]->set_wake_up_early();
+    _tasks[0]->_request_sink_termination();
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(helper.skip_process(_runtime_states[0].get()));
 }
 
