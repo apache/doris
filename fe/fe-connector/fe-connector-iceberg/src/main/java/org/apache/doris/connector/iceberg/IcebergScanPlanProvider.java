@@ -4337,6 +4337,10 @@ public class IcebergScanPlanProvider implements ConnectorScanPlanProvider {
                 return new DorisPartitionsTable(table, DorisPartitionsTable.MAX_AGGREGATION_BYTES,
                         scanContext::checkCancelled);
             }
+            if (MetadataTableType.MANIFESTS == MetadataTableType.from(handle.getSysTableName())) {
+                // SDK ManifestsTable collects and formats the whole list before a row budget sees it.
+                return new org.apache.iceberg.DorisManifestsTable(table, scanContext::checkCancelled);
+            }
         }
         return MetadataTableUtils.createMetadataTableInstance(
                 table,
