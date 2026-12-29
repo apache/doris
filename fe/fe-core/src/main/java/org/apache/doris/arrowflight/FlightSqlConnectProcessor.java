@@ -19,14 +19,13 @@ package org.apache.doris.arrowflight;
 
 import org.apache.doris.analysis.Expr;
 import org.apache.doris.analysis.StatementBase;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.common.ConnectionException;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.ErrorReport;
 import org.apache.doris.common.Status;
 import org.apache.doris.common.util.DebugUtil;
 import org.apache.doris.mysql.MysqlCommand;
-import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.trees.plans.commands.Command;
 import org.apache.doris.proto.InternalService;
@@ -34,7 +33,7 @@ import org.apache.doris.proto.Types;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.SessionVariable;
-import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.BackendResult;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.rpc.RpcException;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -52,7 +51,9 @@ import org.apache.logging.log4j.Logger;
 
 import java.io.ByteArrayInputStream;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
@@ -66,6 +67,9 @@ import java.util.concurrent.TimeoutException;
 public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoCloseable {
     private static final Logger LOG = LogManager.getLogger(FlightSqlConnectProcessor.class);
     private Schema arrowSchema;
+    // Where clients reach the backends that advertise an address of their own, by the part of the
+    // result each of them holds.
+    private final Map<BackendResult.Part, TNetworkAddress> publicAddresses = new HashMap<>();
     private FlightSqlQuerySchema.ExecutionBinding binding;
 
     public FlightSqlConnectProcessor(ConnectContext context) {
@@ -75,6 +79,14 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
 
     public Schema getArrowSchema() {
         return arrowSchema;
+    }
+
+    /**
+     * The address that the backend holding the part advertises to clients, without a port when it
+     * advertises none; null when it advertises no address.
+     */
+    TNetworkAddress getPublicAddress(BackendResult.Part part) {
+        return publicAddresses.get(part);
     }
 
     public void prepare(MysqlCommand command) {
@@ -131,9 +143,7 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
         } catch (RuntimeException e) {
             for (StatementBase statement : statements) {
                 if (statement instanceof LogicalPlanAdapter) {
-                    StatementContext statementContext = ((LogicalPlanAdapter) statement).getStatementContext();
-                    statementContext.close();
-                    statementContext.closeConnectorStatementScope();
+                    ((LogicalPlanAdapter) statement).getStatementContext().close();
                 }
             }
             handleQueryException(e, originStmt, null, null);
@@ -151,14 +161,11 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
     //     handleFieldList(tableName);
     // }
 
-    public void fetchArrowFlightSchema(int timeoutMs) {
-        if (ctx.getFlightSqlEndpointsLocations().isEmpty()) {
-            throw new RuntimeException("fetch arrow flight schema failed, no FlightSqlEndpointsLocations.");
-        }
-        for (FlightSqlEndpointsLocation endpointLoc : ctx.getFlightSqlEndpointsLocations()) {
-            TNetworkAddress address = endpointLoc.getResultInternalServiceAddr();
-            TUniqueId tid = endpointLoc.getFinstId();
-            ArrayList<Expr> resultOutputExprs = endpointLoc.getResultOutputExprs();
+    public void fetchArrowFlightSchema(BackendResult result, int timeoutMs) {
+        List<Expr> resultOutputExprs = result.outputExprs();
+        for (BackendResult.Part part : result.parts()) {
+            TNetworkAddress address = part.backend().getBrpcAddress();
+            TUniqueId tid = part.resultId();
             Types.PUniqueId queryId = Types.PUniqueId.newBuilder().setHi(tid.hi).setLo(tid.lo).build();
             try {
                 InternalService.PFetchArrowFlightSchemaRequest request
@@ -179,14 +186,14 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
                                     DebugUtil.printId(tid), resultStatus));
                 }
 
-                TNetworkAddress resultPublicAccessAddr = new TNetworkAddress();
                 if (pResult.hasBeArrowFlightIp()) {
-                    resultPublicAccessAddr.setHostname(pResult.getBeArrowFlightIp().toStringUtf8());
+                    TNetworkAddress publicAddress = new TNetworkAddress();
+                    publicAddress.setHostname(pResult.getBeArrowFlightIp().toStringUtf8());
+                    if (pResult.hasBeArrowFlightPort()) {
+                        publicAddress.setPort(pResult.getBeArrowFlightPort());
+                    }
+                    publicAddresses.put(part, publicAddress);
                 }
-                if (pResult.hasBeArrowFlightPort()) {
-                    resultPublicAccessAddr.setPort(pResult.getBeArrowFlightPort());
-                }
-                endpointLoc.setResultPublicAccessAddr(resultPublicAccessAddr);
                 if (pResult.hasSchema() && pResult.getSchema().size() > 0) {
                     try (RootAllocator rootAllocator = new RootAllocator(Integer.MAX_VALUE);
                             ArrowStreamReader arrowStreamReader = new ArrowStreamReader(
@@ -244,19 +251,12 @@ public class FlightSqlConnectProcessor extends ConnectProcessor implements AutoC
     @Override
     public void close() throws Exception {
         ctx.setCommand(MysqlCommand.COM_SLEEP);
-        // An external-table scan in batch mode keeps its coordinator alive past GetFlightInfo
-        // (registered as a deferred executor on the ConnectContext) so the BE can still fetch its
-        // splits during DoGet. Do NOT finalize those here; they are finalized when the next query
-        // starts, when the connection is torn down, or by the idle reaper in
-        // ConnectContext.checkTimeout. Every other executor (local results, results the BE buffers
-        // on its own, or a query that already failed) is finalized now. See #62259 and #67503.
-        for (StmtExecutor asynExecutor : returnResultFromRemoteExecutor) {
-            if (!asynExecutor.isDeferredForArrowFlight()) {
-                asynExecutor.finalizeQuery();
-            }
-        }
-        returnResultFromRemoteExecutor.clear();
-        if (executor != null && !executor.isDeferredForArrowFlight()) {
+        // A result left on the backends is released with the request, unless the backends still need
+        // this frontend for it: an external-table scan in batch mode fetches its splits from here
+        // during DoGet (see FlightProtocolAdapter#endRequest, #62259 and #67503).
+        FlightProtocolAdapter.of(ctx).endRequest();
+        // Every other statement -- its result is on this frontend, or it failed -- ends here.
+        if (executor != null && executor.getBackendResult() == null) {
             executor.finalizeQuery();
         }
         ctx.clear();

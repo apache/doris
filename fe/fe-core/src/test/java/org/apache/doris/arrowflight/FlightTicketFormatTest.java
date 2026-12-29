@@ -18,13 +18,14 @@
 package org.apache.doris.arrowflight;
 
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.TokenManager;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.FeConstants;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.qe.protocol.ProtocolGolden;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TUniqueId;
@@ -45,6 +46,8 @@ import org.mockito.MockedConstruction;
 import org.mockito.Mockito;
 
 import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 
 /**
@@ -62,7 +65,6 @@ import java.util.List;
  */
 public class FlightTicketFormatTest {
     private static final String GOLDEN_FILE = "flight-tickets.txt";
-    private static final TNetworkAddress FLIGHT_SERVER = new TNetworkAddress("flight.example.com", 8050);
     private static final int CLUSTER_ID = 42;
     private static final TokenManager.TokenEntry TOKEN = new TokenManager.TokenEntry("T1", "flight-test-token");
     // When the tickets of the golden file were issued, and for how long.
@@ -99,12 +101,11 @@ public class FlightTicketFormatTest {
         ProtocolGolden.verify(GOLDEN_FILE, actual);
     }
 
-    private static FlightSqlEndpointsLocation resultOn(String host, long idHi, long idLo) {
-        return new FlightSqlEndpointsLocation(new TUniqueId(idHi, idLo), FLIGHT_SERVER,
-                new TNetworkAddress(host, 8060), new ArrayList<>());
+    private static BackendResult.Part resultOn(String host, long idHi, long idLo) {
+        return BackendResultTestSupport.part(new TUniqueId(idHi, idLo), host, 8050, 8060);
     }
 
-    private static String render(FlightSqlEndpointsLocation... results) throws Exception {
+    private static String render(BackendResult.Part... results) throws Exception {
         List<String> tickets = ticketsFor(results);
         Assertions.assertEquals(results.length, tickets.size());
         // The producer signs all tickets of a request with the time of the request. The golden file needs a
@@ -114,8 +115,8 @@ public class FlightTicketFormatTest {
         FlightTicketSigner ofTheGolden = signer(ISSUED_MS, LIFETIME_SECONDS);
         StringBuilder text = new StringBuilder("\n");
         for (int i = 0; i < results.length; i++) {
-            TUniqueId id = results[i].getFinstId();
-            TNetworkAddress address = results[i].getResultInternalServiceAddr();
+            TUniqueId id = results[i].resultId();
+            TNetworkAddress address = results[i].backend().getBrpcAddress();
             String ticket = tickets.get(i);
             String unsigned = ticket.substring(0, ticket.indexOf("&v1&"));
             Assertions.assertEquals(ofTheRequest.sign(unsigned), ticket);
@@ -136,7 +137,7 @@ public class FlightTicketFormatTest {
     }
 
     // The tickets that GetFlightInfo answers with for a query whose execution leaves these results on backends.
-    private static List<String> ticketsFor(FlightSqlEndpointsLocation... results) throws Exception {
+    private static List<String> ticketsFor(BackendResult.Part... results) throws Exception {
         String query = "select k from t";
         ConnectContext ctx = ConnectContext.forFlight("token");
         Env env = Mockito.mock(Env.class, Mockito.RETURNS_DEEP_STUBS);
@@ -152,10 +153,8 @@ public class FlightTicketFormatTest {
         try (MockedConstruction<FlightSqlConnectProcessor> ignored = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class, (processor, context) -> {
                     Mockito.doAnswer(invocation -> {
-                        FlightProtocolAdapter.of(ctx).beforeQuery(ctx);
-                        for (FlightSqlEndpointsLocation result : results) {
-                            ctx.addFlightSqlEndpointsLocation(result);
-                        }
+                        FlightProtocolAdapter.of(ctx).acceptBackendResult(ctx,
+                                BackendResultTestSupport.resultIn(Arrays.asList(results), Collections.emptyList()));
                         return null;
                     }).when(processor).handleQuery(query);
                     Mockito.when(processor.getArrowSchema()).thenReturn(new Schema(new ArrayList<>()));

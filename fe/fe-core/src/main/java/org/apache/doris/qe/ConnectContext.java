@@ -33,7 +33,6 @@ import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery;
 import org.apache.doris.arrowflight.results.FlightSqlChannel;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.authentication.Principal;
 import org.apache.doris.catalog.Database;
 import org.apache.doris.catalog.DatabaseIf;
@@ -87,7 +86,6 @@ import org.apache.doris.thrift.TUserIdentity;
 import org.apache.doris.transaction.TransactionEntry;
 import org.apache.doris.transaction.TransactionStatus;
 
-import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.collect.Lists;
@@ -968,22 +966,6 @@ public class ConnectContext {
         return FlightProtocolAdapter.of(this).getRunningQuery();
     }
 
-    public void addFlightSqlEndpointsLocation(FlightSqlEndpointsLocation flightSqlEndpointsLocation) {
-        FlightProtocolAdapter.of(this).addEndpointsLocation(flightSqlEndpointsLocation);
-    }
-
-    public List<FlightSqlEndpointsLocation> getFlightSqlEndpointsLocations() {
-        return FlightProtocolAdapter.of(this).getEndpointsLocations();
-    }
-
-    /**
-     * Whether the result of the statement being executed comes from this frontend, or is left
-     * on the backends for the client to pull; see {@link ProtocolAdapter#returnsResultFromLocal}.
-     */
-    public boolean isReturnResultFromLocal() {
-        return protocolAdapter.returnsResultFromLocal(this);
-    }
-
     // The bearer token of an Arrow Flight SQL session, null for any other connection.
     public String getPeerIdentity() {
         return protocolAdapter instanceof FlightProtocolAdapter
@@ -1113,65 +1095,15 @@ public class ConnectContext {
         protocolAdapter.afterStatement(this);
     }
 
-    // Arrow Flight SQL only: the executors of queries whose results the client pulls from the
-    // backend later, see FlightProtocolAdapter. A connection of any other protocol has none.
-    public void addFlightSqlDeferredExecutor(StmtExecutor executor) {
-        FlightProtocolAdapter.of(this).addDeferredExecutor(executor);
-    }
-
-    public void closeFlightSqlDeferredExecutors() {
-        if (protocolAdapter instanceof FlightProtocolAdapter) {
-            ((FlightProtocolAdapter) protocolAdapter).closeDeferredExecutors();
-        }
-    }
-
-    // A request that failed after deferring its query: the query is cancelled on the backends, then
-    // its executor finalized (see FlightProtocolAdapter.cancelDeferredExecutors). Returns the ids of the
-    // queries it cancelled.
-    public List<TUniqueId> cancelFlightSqlDeferredExecutors(Status cancelReason) {
-        if (protocolAdapter instanceof FlightProtocolAdapter) {
-            return ((FlightProtocolAdapter) protocolAdapter).cancelDeferredExecutors(cancelReason);
-        }
-        return Collections.emptyList();
-    }
-
     /**
      * Releases what the protocol still holds for this session, when the connection leaves the pool
      * (see {@link ConnectPoolMgr#unregisterConnection}): for Arrow Flight SQL the channel-cached
-     * results and the deferred executors, after which the session keeps none and runs no command
-     * (see {@code FlightProtocolAdapter.tearDown}); nothing for a MySQL connection. Idempotent.
+     * results and a query the backends still need this frontend for, after which the session keeps
+     * none and runs no command (see {@code FlightProtocolAdapter.tearDown}); nothing for a MySQL
+     * connection. Idempotent.
      */
     public void releaseProtocolSession() {
         protocolAdapter.releaseSession(this);
-    }
-
-    // A snapshot; empty for a connection of any other protocol.
-    @VisibleForTesting
-    public List<StmtExecutor> getFlightSqlDeferredExecutors() {
-        return protocolAdapter instanceof FlightProtocolAdapter
-                ? ((FlightProtocolAdapter) protocolAdapter).getDeferredExecutors() : Collections.emptyList();
-    }
-
-    // Called by the timeout checker for a sleeping connection that is not past wait_timeout yet:
-    // finalizes each deferred query whose own bound has passed since it started (see
-    // FlightProtocolAdapter.takeExpiredDeferredExecutors), not the ones whose bound has not, and
-    // not the connection. The bound counts from the query's start, not from startTime: the
-    // session's later commands (a session option, a metadata request) move startTime on without
-    // finishing that query, and must not keep its coordinator alive either.
-    private void reapIdleFlightSqlDeferredExecutors(long now) {
-        if (!(protocolAdapter instanceof FlightProtocolAdapter)) {
-            return;
-        }
-        List<StmtExecutor> expired = ((FlightProtocolAdapter) protocolAdapter).takeExpiredDeferredExecutors(now);
-        for (StmtExecutor deferredExecutor : expired) {
-            LOG.warn("release deferred arrow flight query {} of idle connection, connectionId: {}, remote: {}, "
-                            + "deferred for: {}ms, bound: {}ms",
-                    DebugUtil.printId(deferredExecutor.getDeferredQueryId()),
-                    connectionId, getRemoteHostPortString(), now - deferredExecutor.getDeferredStartTimeMs(),
-                    FlightProtocolAdapter.deferredBoundMs(deferredExecutor,
-                            Config.arrow_flight_deferred_query_idle_timeout_second));
-        }
-        FlightProtocolAdapter.finalizeDeferredExecutors(expired);
     }
 
     /**
@@ -1431,7 +1363,7 @@ public class ConnectContext {
                 killFlag = true;
                 killConnection = true;
             } else {
-                reapIdleFlightSqlDeferredExecutors(now);
+                protocolAdapter.onIdle(this, now);
             }
         } else {
             String timeoutTag = "query";

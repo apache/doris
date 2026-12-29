@@ -300,8 +300,8 @@ class ShortCircuitPointQueryTest extends TestWithFeService
 
     @Test
     void testArrowFlightSqlConnectionDoesNotUseShortCircuit() throws Exception {
-        // The short circuit hands its rows back through PointQueryExecutor, which registers no
-        // FlightSqlEndpointsLocation and leaves no Arrow result on the BE, so GetFlightInfo used to fail
+        // The short circuit hands its rows back through PointQueryExecutor, which leaves no Arrow result on
+        // the BE that a client could be sent to, so GetFlightInfo used to fail
         // with "fetch arrow flight schema failed, no FlightSqlEndpointsLocations" and drop the row.
         // An Arrow Flight SQL connection has to plan the normal execution path. See #67368.
         ConnectContext flightContext = ConnectContext.forFlight("test-peer-identity");

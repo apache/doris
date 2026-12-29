@@ -36,6 +36,7 @@ import org.apache.doris.nereids.glue.LogicalPlanAdapter;
 import org.apache.doris.nereids.parser.NereidsParser;
 import org.apache.doris.nereids.trees.plans.logical.LogicalPlan;
 import org.apache.doris.qe.QueryState.MysqlStateType;
+import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel.RecordedPacket;
 import org.apache.doris.rpc.RpcException;
@@ -52,6 +53,7 @@ import org.mockito.Mockito;
 
 import java.nio.ByteBuffer;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -153,21 +155,22 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
         }
     }
 
-    // The previous statement of a Flight request left its result on a backend; the next one is
-    // answered by this frontend again, because the processor tells the adapter where a statement
-    // starts.
+    // The previous Flight request left its result on a backend; the next one is answered by this
+    // frontend, whatever the previous one did.
     @Test
-    public void testAStatementStartsOnTheFrontendWhateverThePreviousOneDid() throws Exception {
+    public void testAFlightRequestStartsOnTheFrontendWhateverThePreviousOneDid() throws Exception {
         ConnectContext flight = flightContext();
         FlightProtocolAdapter adapter = FlightProtocolAdapter.of(flight);
-        adapter.beforeQuery(flight);
-        Assertions.assertFalse(flight.isReturnResultFromLocal());
+        adapter.acceptBackendResult(flight,
+                BackendResultTestSupport.resultIn(Collections.emptyList(), Collections.emptyList()));
+        Assertions.assertNotNull(adapter.getRequestResult());
+        adapter.beginRequest();
         try (FlightSqlConnectProcessor processor = new FlightSqlConnectProcessor(flight)) {
             processor.handleQuery("show variables like 'wait_timeout'");
 
             Assertions.assertNotEquals(MysqlStateType.ERR, flight.getState().getStateType(),
                     flight.getState().getErrorMessage());
-            Assertions.assertTrue(flight.isReturnResultFromLocal());
+            Assertions.assertNull(adapter.getRequestResult());
             Assertions.assertEquals(1, adapter.getChannel().resultNum());
         } finally {
             adapter.getChannel().close();
@@ -269,15 +272,13 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
     }
 
     // A query that fails with an error the statement is replanned on is run again by queryRetry
-    // without going back through the processor: it is the executor that starts every attempt
-    // where the statement started. The first attempt of this Flight query moved its result to
-    // the backend and registered an endpoint there before it failed; the second fails while it
+    // without going back through the processor. The first attempt of this Flight query was to leave
+    // its result on the backend and failed when it was dispatched there; the second fails while it
     // is planned, before it could run a query. The session must not be left believing a result
-    // is waiting on the backend -- that state would keep its cleanup (StatementContext.close,
-    // the query registration) waiting for a DoGet that never comes -- and the endpoint the failed
-    // attempt registered must not be delivered.
+    // is waiting on the backend -- that would keep the query's cleanup waiting for a DoGet that
+    // never comes, and send the client to a result nobody produces.
     @Test
-    public void testEveryAttemptOfAReplannedFlightQueryStartsOnTheFrontend() throws Exception {
+    public void testAFailedAttemptOfAFlightQueryLeavesNoResult() throws Exception {
         createTable("create table replan_tbl (k int) distributed by hash(k) buckets 1"
                 + " properties ('replication_num' = '1')");
         try {
@@ -298,8 +299,8 @@ public class ProtocolCapabilityWiringTest extends TestWithFeService {
             Assertions.assertEquals(MysqlStateType.ERR, flight.getState().getStateType());
             Assertions.assertTrue(flight.getState().getErrorMessage().contains("injected planning failure"),
                     flight.getState().getErrorMessage());
-            Assertions.assertTrue(flight.isReturnResultFromLocal());
-            Assertions.assertTrue(flight.getFlightSqlEndpointsLocations().isEmpty());
+            Assertions.assertNull(executor.getBackendResult());
+            Assertions.assertNull(FlightProtocolAdapter.of(flight).getRequestResult());
         } finally {
             DefaultPBackendServiceImpl.failNextExecPlanFragments(0);
             connectContext.setThreadLocalInfo();

@@ -19,7 +19,6 @@ package org.apache.doris.arrowflight.protocol;
 
 import org.apache.doris.arrowflight.auth2.FlightRemoteIpServerStreamTracer;
 import org.apache.doris.arrowflight.results.FlightSqlChannel;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.common.Config;
 import org.apache.doris.common.ErrorCode;
 import org.apache.doris.common.Status;
@@ -32,27 +31,24 @@ import org.apache.doris.qe.ConnectContext.ConnectType;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.BackendResult;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TResultSinkType;
 import org.apache.doris.thrift.TStatusCode;
-import org.apache.doris.thrift.TUniqueId;
 
 import com.google.common.annotations.VisibleForTesting;
 import com.google.common.base.Preconditions;
 import com.google.common.base.Strings;
 import com.google.common.collect.ImmutableList;
-import com.google.common.collect.Lists;
 import org.apache.arrow.flight.CallStatus;
 import org.apache.arrow.vector.types.pojo.Schema;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 
 import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Collections;
 import java.util.HashMap;
-import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
@@ -62,8 +58,7 @@ import java.util.function.BooleanSupplier;
 
 /**
  * The Arrow Flight SQL side of a session: the bearer token it is known by, the cache of results
- * the frontend materialized itself, the backend endpoints of the last query, and the executors
- * kept alive until the client has pulled their results.
+ * the frontend materialized itself, and the result the last request left on the backends.
  *
  * <p>Arrow Flight SQL has no connection in the MySQL sense: every gRPC call of a session may
  * arrive on its own thread, and nothing in the transport serializes them. {@link #runCommand}
@@ -76,21 +71,18 @@ import java.util.function.BooleanSupplier;
  * command here. Two things of a request therefore outlive the command that made them, and the
  * contract for both is that the command stream owns them and nothing else does: the result a
  * statement materialized on this frontend, cached on the channel until the client's DoGet takes it
- * or the next request drops it; and the executors of queries whose coordinator must stay alive
- * until the backends are done with it, the {@link #deferredExecutors}. A deferred executor is a
- * closed object from the moment it is deferred: it carries what finalizing it needs and reads
- * nothing of the session's live state afterwards, since the session moves on without it (a session
- * option's SET, a metadata request, the next request) and since it may be finalized from a thread
- * that runs no command of the session (the timeout checker, a CloseSession). It is finalized
- * exactly once, by whoever takes it out of the list under the list's lock -- the next request
- * ({@link #beginRequest}), the timeout checker ({@link #takeExpiredDeferredExecutors}, each
- * executor by its own deadline) or teardown ({@link #tearDown}) -- deciding and taking in one
- * critical section, finalizing outside it. Teardown does not wait for a running command, so a
- * query may be deferred after teardown took everything the list held; it is then finalized on the
- * spot by the command that deferred it ({@link #addDeferredExecutor}), since nothing would take it
- * later. The frontend has no signal for the moment a query is done on the backends; the next
- * request stands in for it, as it has since #62259, and the deadline bounds the wait when no
- * request comes.
+ * or the next request drops it; and the {@link BackendResult} of a query whose rows stay on the
+ * backends.
+ *
+ * <p>Most such results are closed by the command that left them, as soon as it has what it answers
+ * the client with ({@link #endRequest}). One that the backends still need this frontend for stays
+ * open, and the frontend has no signal for the moment they are done with it. The next request
+ * stands in for that moment ({@link #beginRequest}), as it has since #62259; when none comes, the
+ * timeout checker closes the result by its own deadline ({@link #onIdle}), and so does teardown
+ * ({@link #tearDown}). They may do so at the same time: closing takes effect once. Teardown does
+ * not wait for a running command, so a query may leave its result after teardown looked for one;
+ * it is then closed on the spot by the command that ran it ({@link #acceptBackendResult}), since
+ * nothing would close it later.
  */
 public class FlightProtocolAdapter implements ProtocolAdapter {
     private static final Logger LOG = LogManager.getLogger(FlightProtocolAdapter.class);
@@ -104,31 +96,13 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
     private long preparedParameterBytes;
     private PreparedUpload activePreparedUpload;
     private String runningQuery;
-    private final List<FlightSqlEndpointsLocation> endpointsLocations = Lists.newArrayList();
-    // How many of endpointsLocations were registered before the statement being executed
-    // started: what an attempt of that statement registers comes after them, and only that is
-    // withdrawn when the statement is attempted again (beforeAttempt).
-    private int endpointsBeforeStatement = 0;
-    // Whether the result of the statement being executed is on this frontend (a SHOW, a SET, an
-    // EXPLAIN: cached on the channel for the client's DoGet) or on the backends the coordinator
-    // ran the query on, registered in endpointsLocations for the client to pull from. Set by the
-    // statement lifecycle hooks below.
-    private boolean returnResultFromLocal = true;
-    // Executors of already-planned queries whose results are produced on the BE and pulled later
-    // during the DoGet phase. Their coordinators must stay alive until the BE finishes scanning:
-    // an external-table scan in batch mode lazily fetches splits from the FE (a batch SplitSource
-    // held by the coordinator's scan nodes), so closing the coordinator at the end of
-    // GetFlightInfo would release the SplitSource too early and make the BE's fetchSplitBatch fail
-    // with "Split source X is released". These executors are finalized when the next query starts
-    // on this connection, when the connection is torn down, or by the idle reaper in
-    // ConnectContext.checkTimeout once each one's own bound has passed since its query started.
-    // See #62259 and #67503, and the class comment for who owns them. Guarded by its own monitor:
-    // the commands of the session add and take under the command lock, the timeout checker and
-    // teardown take without it.
-    private final List<StmtExecutor> deferredExecutors = new ArrayList<>();
-    // Whether the session has been torn down (tearDown): set under the monitor of
-    // deferredExecutors, so that a publication sees either the list or the tombstone; read at the
-    // entry of every command as well.
+    // The result the last request left on the backends, null when it left none. A request leaves one
+    // at most: a query that is not its last statement is refused (finishStatement). Only a command of
+    // the session replaces it; the timeout checker and teardown read it without the command lock.
+    private volatile BackendResult requestResult;
+    // Whether the session has been torn down (tearDown). Set before requestResult is read there, and
+    // read after requestResult is set in acceptBackendResult, so that at least one of the two sees a
+    // result that is left meanwhile. Read at the entry of every command as well.
     private volatile boolean closed = false;
     // Serializes the commands of this session, see runCommand.
     private final ReentrantLock commandLock = new ReentrantLock();
@@ -171,6 +145,12 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         return new FlightResultSender(ctx, this);
     }
 
+    /** The client pulls the rows from the backends with DoGet; GetFlightInfo tells it where they are. */
+    @Override
+    public ResultDelivery resultDelivery() {
+        return ResultDelivery.PULLED;
+    }
+
     /**
      * The SQL cache keeps the result rows in MySQL wire format, which cannot be turned into the
      * Arrow batches a Flight client needs; the cached rows would be wrong for it anyway (object
@@ -206,9 +186,8 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
 
     /**
      * The short circuit produces no Arrow result at either end. PointQueryExecutor is not a
-     * Coordinator, and Coordinator is the only place that register a
-     * FlightSqlEndpointsLocation, so GetFlightInfo found none and failed the query with
-     * "no FlightSqlEndpointsLocations"; the backend side cannot be pointed at either, since the
+     * Coordinator, which alone knows where the rows of a query stay, so it has no
+     * {@link BackendResult} to hand over; the backend side cannot be pointed at either, since the
      * lookup rpc serializes with VMysqlResultWriter into PTabletKeyLookupResponse.row_batch and
      * never creates the ArrowFlightResultBlockBuffer that fetch_arrow_flight_schema looks up.
      * Arrow Flight SQL stays on the normal execution path. See #67368.
@@ -220,43 +199,21 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
 
     /**
      * A Flight session does not retry a failed query under a new query id within
-     * {@code StmtExecutor.handleQueryWithRetry}: the client is not told which of the attempts
-     * its endpoints belong to. (The replan retry of {@code StmtExecutor.queryRetry} is not asked;
-     * it starts every attempt through {@link #beforeAttempt}.)
+     * {@code StmtExecutor.handleQueryWithRetry}, which finalizes a failed attempt before the next
+     * one only when this frontend relays the rows. (The replan retry of
+     * {@code StmtExecutor.queryRetry} is not asked.)
      */
     @Override
     public boolean canRetryQuery(ConnectContext ctx) {
         return false;
     }
 
-    /** A statement's result is on this frontend until {@link #beforeQuery} says otherwise. */
     @Override
     public void beforeStatement(ConnectContext ctx) {
-        returnResultFromLocal = true;
-        endpointsBeforeStatement = endpointsLocations.size();
+        // Nothing to drop: the statement that leaves a result ends the request, see finishStatement.
     }
 
-    /**
-     * An attempt starts where the statement did: its result is on this frontend, and it has
-     * registered no endpoint yet. The attempt that failed before it may have moved the result to
-     * the backends ({@link #beforeQuery}) and registered where; nothing will be pulled from
-     * there, and a stale "on the backends" state would keep the statement's cleanup (its query
-     * registration, its connector statement scope) waiting for a DoGet that never comes. Only
-     * what that attempt registered is withdrawn: what an earlier statement of the request
-     * registered is left as it was.
-     */
-    @Override
-    public void beforeAttempt(ConnectContext ctx) {
-        returnResultFromLocal = true;
-        if (endpointsLocations.size() > endpointsBeforeStatement) {
-            endpointsLocations.subList(endpointsBeforeStatement, endpointsLocations.size()).clear();
-        }
-    }
-
-    /**
-     * The query's result stays on the backends for the client to pull with DoGet; the
-     * coordinator registers where ({@link #addEndpointsLocation}) instead of fetching the rows.
-     */
+    /** The tickets for the rows on the backends are signed, so without a token nobody could pull them. */
     @Override
     public void beforeQuery(ConnectContext ctx) {
         // A follower cannot sign BE result tickets until it replays its first token snapshot.
@@ -265,12 +222,16 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         if (ctx.getEnv().getTokenManager().getSnapshot() == null) {
             throw new IllegalStateException("Flight signing token is not ready");
         }
-        returnResultFromLocal = false;
     }
 
     @Override
-    public boolean returnsResultFromLocal(ConnectContext ctx) {
-        return returnResultFromLocal;
+    public void acceptBackendResult(ConnectContext ctx, BackendResult result) {
+        requestResult = result;
+        if (closed && result.needsFrontend()) {
+            // The session was torn down while the query was being dispatched. It runs no next request,
+            // and the timeout checker no longer sees it.
+            closeQuietly(result);
+        }
     }
 
     /**
@@ -286,8 +247,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
      * Every Flight SQL session teardown path - the idle timeout (wait_timeout), CloseSession, a
      * KILL CONNECTION from another connection - reaches here through the pool's
      * unregisterConnection. The channel-cached Arrow results go first, then the session is closed
-     * for good: teardown does not wait for a command that may still be running, and what that
-     * command defers afterwards is finalized on the spot ({@link #tearDown}).
+     * for good ({@link #tearDown}).
      */
     @Override
     public void releaseSession(ConnectContext ctx) {
@@ -320,21 +280,21 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
             carryForwardedOutcome(ctx, executor);
         }
         Preconditions.checkState(channel.resultNum() <= 1);
+        BackendResult backendResult = requestResult;
         // A statement that succeeded produced a result when it cached one on the channel or left
-        // one on the backends for the client to pull (beforeQuery); one that failed produced none,
-        // whatever it registered before failing, and the request stops with the statement's own
-        // error.
+        // one on the backends for the client to pull; one that failed produced none, and the
+        // request stops with the statement's own error.
         boolean producedResult = ctx.getState().getStateType() != QueryState.MysqlStateType.ERR
-                && (channel.resultNum() == 1 || !returnResultFromLocal);
+                && (channel.resultNum() == 1 || backendResult != null);
         if (producedResult && stmtIndex != stmtCount - 1) {
             String errMsg = "Only be one stmt that returns the result and it is at the end. "
                     + "stmts.size(): " + stmtCount;
             LOG.warn(errMsg);
-            if (!returnResultFromLocal) {
+            if (backendResult != null) {
                 // Nobody will pull this result: stop the query on the backends now rather than
                 // leave it to the BE's result buffer timer (execution_timeout + 5s). A result this
                 // frontend cached (a forwarded SHOW's) has nothing to cancel.
-                executor.cancel(new Status(TStatusCode.CANCELLED, errMsg));
+                backendResult.cancel(new Status(TStatusCode.CANCELLED, errMsg));
             }
             ctx.getState().setError(ErrorCode.ERR_ARROW_FLIGHT_SQL_MUST_ONLY_RESULT_STMT, errMsg);
             ctx.getState().setErrType(QueryState.ErrType.OTHER_ERR);
@@ -377,7 +337,7 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
 
     @Override
     public void closeConnection(ConnectContext ctx) {
-        // Releases the channel, the deferred executors and the transaction of the session.
+        // Releases the channel, a result still open on the backends and the transaction of the session.
         ctx.getConnectScheduler().getConnectPoolMgr().unregisterConnection(ctx);
     }
 
@@ -494,104 +454,67 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
         return runningQuery;
     }
 
-    public void addEndpointsLocation(FlightSqlEndpointsLocation endpointsLocation) {
-        endpointsLocations.add(endpointsLocation);
-    }
-
-    public List<FlightSqlEndpointsLocation> getEndpointsLocations() {
-        return endpointsLocations;
+    /** The result the last request, or the one that is running, left on the backends; null when it left none. */
+    public BackendResult getRequestResult() {
+        return requestResult;
     }
 
     /**
-     * Starts a request of the session: whatever the previous request left behind is dropped.
-     * Its query's coordinator, if its close was deferred, is finalized now -- the previous DoGet
-     * is done by the time the next request arrives (#62259); the result it may have cached and
-     * never pulled with DoGet is released; its endpoints are forgotten; and the new request's
-     * result is on this frontend until a query is run for it.
+     * Starts a request of the session: whatever the previous request left behind is dropped. The
+     * result it left on the backends is closed now if it still is open -- the previous DoGet is done
+     * by the time the next request arrives (#62259) -- and the result it may have cached here and
+     * never pulled with DoGet is released.
      */
     public void beginRequest() {
-        closeDeferredExecutors();
+        BackendResult previous = requestResult;
+        requestResult = null;
+        if (previous != null) {
+            closeQuietly(previous);
+        }
         channel.reset();
-        endpointsLocations.clear();
-        endpointsBeforeStatement = 0;
-        returnResultFromLocal = true;
     }
 
     /**
-     * Keeps a deferred executor for the session to finalize later -- unless the session has been
-     * torn down meanwhile ({@link #tearDown}). Teardown does not wait for a running command, so
-     * its query may be deferred after teardown took everything the list held, and nothing would
-     * take it then: the session runs no next request, and the timeout checker no longer sees it.
-     * Such an executor is finalized here and now, by the command that deferred it.
+     * Ends the command of a request, which has all it needs to tell the client where the rows are:
+     * the query is released now, the BE buffering its results by itself (#67503), unless the backends
+     * still need this frontend for it (see the class comment).
      */
-    public void addDeferredExecutor(StmtExecutor executor) {
-        synchronized (deferredExecutors) {
-            if (!closed) {
-                deferredExecutors.add(executor);
-                return;
-            }
-        }
-        finalizeDeferredExecutors(Collections.singletonList(executor));
-    }
-
-    /**
-     * Takes every deferred executor out of the list and finalizes it: the next request of the
-     * session ({@link #beginRequest}), which stands in for the end of the previous query's DoGet, and
-     * a request that failed after deferring its query, which no DoGet will ever pull.
-     */
-    public void closeDeferredExecutors() {
-        finalizeDeferredExecutors(takeDeferredExecutors());
-    }
-
-    /**
-     * Like {@link #closeDeferredExecutors()}, for a request that failed after deferring its query:
-     * no DoGet will ever pull the result, so the query is cancelled on the backends first -- a query
-     * still producing would otherwise run on until the BE's result buffer timer
-     * (execution_timeout + 5s) -- and the executor is then finalized. Returns the ids of the queries it
-     * cancelled, which the request's cancellation routes then need not cancel again.
-     */
-    public List<TUniqueId> cancelDeferredExecutors(Status cancelReason) {
-        List<StmtExecutor> taken = takeDeferredExecutors();
-        List<TUniqueId> cancelled = new ArrayList<>();
-        for (StmtExecutor deferredExecutor : taken) {
-            try {
-                deferredExecutor.cancel(cancelReason);
-                cancelled.add(deferredExecutor.getDeferredQueryId());
-            } catch (Throwable t) {
-                LOG.warn("failed to cancel deferred arrow flight query {}",
-                        DebugUtil.printId(deferredExecutor.getDeferredQueryId()), t);
-            }
-        }
-        finalizeDeferredExecutors(taken);
-        return cancelled;
-    }
-
-    private List<StmtExecutor> takeDeferredExecutors() {
-        synchronized (deferredExecutors) {
-            if (deferredExecutors.isEmpty()) {
-                return Collections.emptyList();
-            }
-            List<StmtExecutor> taken = new ArrayList<>(deferredExecutors);
-            deferredExecutors.clear();
-            return taken;
+    public void endRequest() {
+        BackendResult result = requestResult;
+        if (result != null && !result.needsFrontend()) {
+            result.close();
         }
     }
 
     /**
-     * Tears the session down: takes every deferred executor out of the list and finalizes it, and
-     * closes the list for good. Teardown -- CloseSession, KILL, the timeout checker -- does not
-     * wait for the command that may be running, so that command may still defer its query
-     * afterwards, which is then finalized on the spot ({@link #addDeferredExecutor}); and a command
-     * that was waiting for the session does not run on it ({@link #callCommand}). Reached through
-     * the pool's unregisterConnection.
+     * Gives up the result of a request that failed after its query was dispatched. No ticket names it,
+     * so no DoGet will ever pull it: the query is cancelled on the backends first -- a query still
+     * producing would otherwise run on until the BE's result buffer timer (execution_timeout + 5s) --
+     * and the result is then closed.
+     */
+    public void abandonRequest(Status cancelReason) {
+        BackendResult result = requestResult;
+        if (result == null) {
+            return;
+        }
+        try {
+            result.cancel(cancelReason);
+        } catch (Throwable t) {
+            LOG.warn("failed to cancel deferred arrow flight query {}", DebugUtil.printId(result.queryId()), t);
+        }
+        closeQuietly(result);
+    }
+
+    /**
+     * Tears the session down for good: closes a result that the backends still need this frontend for,
+     * and drops the prepared statements. Teardown -- CloseSession, KILL, the timeout checker -- does
+     * not wait for the command that may be running: that command closes the result it still leaves
+     * ({@link #endRequest}, {@link #acceptBackendResult}), and a command that was waiting for the
+     * session does not run on it ({@link #callCommand}). Reached through the pool's
+     * unregisterConnection.
      */
     public void tearDown() {
-        List<StmtExecutor> taken;
-        synchronized (deferredExecutors) {
-            closed = true;
-            taken = new ArrayList<>(deferredExecutors);
-            deferredExecutors.clear();
-        }
+        closed = true;
         synchronized (preparedQueries) {
             preparedQueries.clear();
             preparedParameterBytes = 0;
@@ -599,73 +522,47 @@ public class FlightProtocolAdapter implements ProtocolAdapter {
                 activePreparedUpload.cancel(CallStatus.CANCELLED.withDescription("The Flight SQL session was closed"));
             }
         }
-        finalizeDeferredExecutors(taken);
+        BackendResult result = requestResult;
+        if (result != null && result.needsFrontend()) {
+            closeQuietly(result);
+        }
     }
 
     /**
-     * Takes out of the list the deferred executors whose own bound has passed by {@code now} and
-     * returns them for the caller to finalize: the timeout checker's half of the exactly-once rule
-     * in the class comment. Each executor is judged and removed in the same critical section, by
-     * its own deadline -- when its query started plus {@link #deferredBoundMs} -- so that of the
-     * executors of one multi-statement request, each with a start and an execution timeout of its
-     * own, only the overdue ones go, and an executor added while the checker runs, which it never
-     * judged, stays. Takes nothing when the bound is disabled
-     * (Config.arrow_flight_deferred_query_idle_timeout_second is 0).
+     * Closes a result that the backends still need this frontend for once its own bound has passed,
+     * without killing the session. The bound is Config.arrow_flight_deferred_query_idle_timeout_second
+     * (0 disables it) floored at the execution timeout the query runs with -- the client may still be
+     * pulling its results from the BE, which still needs the batch split source the coordinator holds.
+     * It counts from the query's own start, not from the session's last command: a session option or a
+     * metadata request that came since neither finished the query nor may keep its coordinator alive
+     * for another bound. A Flight client that opens a session per query and never closes it would
+     * otherwise pin each such query's query queue slot and query registration until wait_timeout (8h by
+     * default).
      */
-    public List<StmtExecutor> takeExpiredDeferredExecutors(long now) {
+    @Override
+    public void onIdle(ConnectContext ctx, long nowMs) {
+        BackendResult result = requestResult;
         int configTimeoutS = Config.arrow_flight_deferred_query_idle_timeout_second;
-        if (configTimeoutS <= 0) {
-            return Collections.emptyList();
+        if (result == null || !result.needsFrontend() || !result.isOpen() || configTimeoutS <= 0) {
+            return;
         }
-        List<StmtExecutor> expired = new ArrayList<>();
-        synchronized (deferredExecutors) {
-            Iterator<StmtExecutor> iterator = deferredExecutors.iterator();
-            while (iterator.hasNext()) {
-                StmtExecutor deferredExecutor = iterator.next();
-                long deferredMs = now - deferredExecutor.getDeferredStartTimeMs();
-                if (deferredMs > deferredBoundMs(deferredExecutor, configTimeoutS)) {
-                    expired.add(deferredExecutor);
-                    iterator.remove();
-                }
-            }
-        }
-        return expired;
-    }
-
-    /**
-     * How long, in milliseconds, a deferred executor may be kept after its query started before the
-     * timeout checker finalizes it without killing the session: {@code configTimeoutS}
-     * (Config.arrow_flight_deferred_query_idle_timeout_second) floored at the execution timeout the
-     * query ran with -- the client may still be pulling its results from the BE, which still needs
-     * the batch split source the coordinator holds. It counts from the query's own start, not from
-     * the session's last command: a session option or a metadata request that came since neither
-     * finished the query nor may keep its coordinator alive for another bound. A Flight client that
-     * opens a session per query and never closes it would otherwise pin each deferred query's query
-     * queue slot and query registration until wait_timeout (8h by default).
-     */
-    public static long deferredBoundMs(StmtExecutor deferredExecutor, int configTimeoutS) {
-        return Math.max(configTimeoutS, deferredExecutor.getDeferredExecTimeoutS()) * 1000L;
-    }
-
-    /**
-     * Finalizes executors taken out of the list (see {@link StmtExecutor#finalizeArrowFlightQuery}).
-     * One failing does not keep the next from being finalized.
-     */
-    public static void finalizeDeferredExecutors(List<StmtExecutor> takenExecutors) {
-        for (StmtExecutor deferredExecutor : takenExecutors) {
-            try {
-                deferredExecutor.finalizeArrowFlightQuery();
-            } catch (Throwable t) {
-                LOG.warn("failed to finalize deferred arrow flight executor", t);
-            }
+        long deferredMs = nowMs - result.startTimeMs();
+        long boundMs = Math.max(configTimeoutS, result.execTimeoutS()) * 1000L;
+        if (deferredMs > boundMs) {
+            LOG.warn("release deferred arrow flight query {} of idle connection, connectionId: {}, remote: {}, "
+                            + "deferred for: {}ms, bound: {}ms",
+                    DebugUtil.printId(result.queryId()), ctx.getConnectionId(), remoteHostPortString(ctx),
+                    deferredMs, boundMs);
+            closeQuietly(result);
         }
     }
 
-    /** A snapshot of the deferred executors, in the order they were deferred. */
-    @VisibleForTesting
-    public List<StmtExecutor> getDeferredExecutors() {
-        synchronized (deferredExecutors) {
-            return ImmutableList.copyOf(deferredExecutors);
+    // For whoever is not the command that left the result: its failure to release the query is not theirs.
+    private static void closeQuietly(BackendResult result) {
+        try {
+            result.close();
+        } catch (Throwable t) {
+            LOG.warn("failed to finalize deferred arrow flight executor", t);
         }
     }
 

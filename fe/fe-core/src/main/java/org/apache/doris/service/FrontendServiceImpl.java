@@ -20,7 +20,6 @@ package org.apache.doris.service;
 import org.apache.doris.analysis.PartitionExprUtil;
 import org.apache.doris.analysis.SetType;
 import org.apache.doris.analysis.UserIdentity;
-import org.apache.doris.arrowflight.FlightSqlQueryCancellation;
 import org.apache.doris.auth.certificate.CertificateAuthDecision;
 import org.apache.doris.auth.certificate.CertificateRuntimeAuthFactory;
 import org.apache.doris.auth.certificate.CertificateRuntimeAuthService;
@@ -138,6 +137,7 @@ import org.apache.doris.qe.SessionVariable;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.TimeBasedChangeVisibleWaiter;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.RemoteResultCancellation;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.resource.BackendSelectionManager;
 import org.apache.doris.statistics.analysis.AnalysisManager;
@@ -1149,7 +1149,7 @@ public class FrontendServiceImpl implements FrontendService.Iface {
 
     @Override
     public TStatus cancelFlightQuery(TUniqueId resultId) throws TException {
-        return FlightSqlQueryCancellation.INSTANCE.cancel(resultId);
+        return RemoteResultCancellation.INSTANCE.cancel(resultId);
     }
 
     @Override

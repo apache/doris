@@ -31,8 +31,8 @@ import java.io.IOException;
  * <p>A {@link ConnectContext} is the session: user, catalog and database, session variables,
  * transaction, prepared statements, the statement being executed. Everything only one wire
  * protocol knows about lives behind this interface instead: the MySQL channel and the negotiated
- * capabilities, or the Arrow Flight SQL result cache and endpoints. A context is bound to exactly
- * one adapter when it is created and keeps it for its whole life.
+ * capabilities, or the Arrow Flight SQL result cache and the result left on the backends. A
+ * context is bound to exactly one adapter when it is created and keeps it for its whole life.
  *
  * <p>Implementations: {@code MysqlProtocolAdapter} (a MySQL client, a proxy context replaying a
  * forwarded statement on the master, and an internal context whose channel discards everything)
@@ -53,6 +53,15 @@ public interface ProtocolAdapter {
 
     /** How a statement's result reaches the client of {@code ctx}'s connection. */
     ResultSender resultSender(ConnectContext ctx);
+
+    /**
+     * How the rows of a query of the client reach it: relayed by this frontend through the
+     * {@link ResultSender}, or left on the backends for the client to pull, in which case the
+     * executor says where through {@link #acceptBackendResult}. The same for every query of the
+     * protocol. A query this frontend runs for itself, e.g. for a SHOW with a WHERE clause, does
+     * not ask: this frontend always reads its rows.
+     */
+    ResultDelivery resultDelivery();
 
     /**
      * Whether a hit in the SQL cache can be answered by replaying the cached rows. The cache keeps
@@ -100,32 +109,22 @@ public interface ProtocolAdapter {
     void beforeStatement(ConnectContext ctx);
 
     /**
-     * Called by the executor at the start of every attempt to execute the statement: the first
-     * one, and each one {@code StmtExecutor.queryRetry} makes after an attempt failed with an
-     * error the statement is replanned on. A retried attempt does not go through
-     * {@link #beforeStatement}, so the protocol drops here what the failed attempt left behind
-     * and starts the new one as the statement started: its result comes from this frontend until
-     * {@link #beforeQuery} moves it, and nothing the failed attempt registered for the client is
-     * delivered. What earlier statements of the request left is not touched.
+     * Called by the executor before a query of the client runs on the backends, once for each
+     * attempt. A protocol that cannot deliver a result yet refuses the query here, by throwing:
+     * nothing of it has run, not even the deletion of existing files for an OUTFILE.
      */
-    void beforeAttempt(ConnectContext ctx);
+    default void beforeQuery(ConnectContext ctx) {
+    }
 
     /**
-     * Called by the executor when the statement's plan is about to be run on the backends as a
-     * query, before the coordinator is built. The protocol decides here where the query's result
-     * goes: relayed by this frontend row by row, or left on the backends for the client to pull;
-     * see {@link #returnsResultFromLocal}.
+     * Called by the executor when a query of the client runs on the backends and its rows stay
+     * there ({@link ResultDelivery#PULLED}). The protocol owns the result from here on and must
+     * close it, see {@link BackendResult}. An attempt that fails hands over nothing, so a
+     * statement that is retried hands over the result of the attempt that succeeded alone.
      */
-    void beforeQuery(ConnectContext ctx);
-
-    /**
-     * Whether the result of the statement being executed comes from this frontend: materialized
-     * by it, or relayed by it from the backends, and delivered through the {@link ResultSender}.
-     * It does not when the backends keep the result for the client to pull; such a statement is
-     * not over when its executor returns, and its query registration and coordinator are released
-     * only once the client has pulled the result.
-     */
-    boolean returnsResultFromLocal(ConnectContext ctx);
+    default void acceptBackendResult(ConnectContext ctx, BackendResult result) {
+        throw new IllegalStateException("a " + type() + " connection cannot pull a result from the backends");
+    }
 
     /**
      * Adds to the request that forwards a statement to the master what the master needs to
@@ -146,11 +145,19 @@ public interface ProtocolAdapter {
             throws IOException;
 
     /**
+     * Called by the timeout checker, on its own thread, for a connection that runs no command and
+     * has not been idle for so long that it is closed. The protocol releases what it has kept
+     * for the client for too long; the session lives on.
+     */
+    default void onIdle(ConnectContext ctx, long nowMs) {
+    }
+
+    /**
      * Releases what the protocol still holds for the session when the connection leaves the pool
      * ({@code ConnectPoolMgr.unregisterConnection}, where every teardown path of a connection
-     * meets): for Arrow Flight SQL the channel-cached results and the deferred query coordinators,
-     * nothing for MySQL, whose channel {@link #closeConnection} closes. Must be idempotent, and
-     * must not depend on the connection being in the pool.
+     * meets): for Arrow Flight SQL the channel-cached results and a query the backends still need
+     * this frontend for, nothing for MySQL, whose channel {@link #closeConnection} closes. Must be
+     * idempotent, and must not depend on the connection being in the pool.
      */
     void releaseSession(ConnectContext ctx);
 

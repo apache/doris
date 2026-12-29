@@ -331,8 +331,8 @@ final class FlightSqlQuerySchema {
 
     private static void addAnalysisResources(List<AutoCloseable> resources, StatementContext statementContext) {
         resources.add(statementContext);
-        // close() leaves the connector statement scope of a Flight statement to the query-finish
-        // cleanup of the query that runs it. Nothing runs an analysis, so its scope is closed here.
+        // close() closes the connector statement scope as its last step, which a planner resource that
+        // fails to close keeps it from reaching. Nothing else closes the scope of an analysis.
         resources.add(statementContext::closeConnectorStatementScope);
     }
 

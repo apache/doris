@@ -20,7 +20,6 @@ package org.apache.doris.arrowflight;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.arrowflight.results.FlightSqlChannel;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
@@ -40,7 +39,10 @@ import org.apache.doris.qe.ConnectScheduler;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.ShowResultSetMetaData;
-import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.BackendResultTestSupport;
+import org.apache.doris.qe.protocol.BackendResultTestSupport.Query;
+import org.apache.doris.qe.protocol.RemoteResultCancellation;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
@@ -100,7 +102,6 @@ import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.function.Consumer;
 import java.util.stream.Collectors;
 
 public class DorisFlightSqlProducerTest {
@@ -346,19 +347,19 @@ public class DorisFlightSqlProducerTest {
         return ctx;
     }
 
-    // Arrow Flight SQL keeps a query's coordinator alive across GetFlightInfo -> DoGet (see #62259):
-    // executeAndSendResult() registers it as a deferred executor on the ConnectContext right after
-    // submitting it to the BE. GetFlightInfo then still has to fetch the Arrow schema from the BE.
-    // If that fetch fails (timeout / non-OK / empty / mismatched schema / RPC error), no FlightInfo
-    // is returned, so no DoGet will ever pull this query's results. The deferred coordinator must be
-    // finalized on this error path; otherwise its external-table batch SplitSource, query queue slot
-    // and query registration leak until the next query starts or the connection is torn down.
+    // Arrow Flight SQL keeps the coordinator of a query that the backends still need this frontend for
+    // alive across GetFlightInfo -> DoGet (see #62259): executeAndSendResult() leaves its result, still
+    // open, with the session right after submitting it to the BE. GetFlightInfo then still has to fetch
+    // the Arrow schema from the BE. If that fetch fails (timeout / non-OK / empty / mismatched schema /
+    // RPC error), no FlightInfo is returned, so no DoGet will ever pull this query's results. The query
+    // must be released on this error path; otherwise its external-table batch SplitSource, query queue
+    // slot and query registration leak until the next query starts or the connection is torn down.
     @Test
-    public void testGetFlightInfoFinalizesDeferredExecutorWhenSchemaFetchFails() throws Exception {
+    public void testGetFlightInfoReleasesDeferredQueryWhenSchemaFetchFails() throws Exception {
         ConnectContext ctx = Mockito.spy(backendResultContext());
 
         // Stands in for the just-planned external-table query whose results DoGet would pull from BE.
-        StmtExecutor deferred = Mockito.mock(StmtExecutor.class);
+        Query deferred = Mockito.mock(Query.class);
 
         FlightSessionsManager sessionsManager = Mockito.mock(FlightSessionsManager.class);
         Mockito.when(sessionsManager.getConnectContext(Mockito.anyString())).thenReturn(ctx);
@@ -370,16 +371,16 @@ public class DorisFlightSqlProducerTest {
                 Location.forGrpcInsecure("127.0.0.1", 9090), sessionsManager);
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class, (mock, context) -> {
-                    // handleQuery plans + submits to BE and defers the coordinator (coordBase == coord),
-                    // exactly as executeAndSendResult() does for an Arrow Flight external-table scan.
+                    // handleQuery plans + submits to BE and leaves the result open, exactly as
+                    // executeAndSendResult() does for an Arrow Flight external-table scan.
                     Mockito.doAnswer(invocation -> {
-                        FlightProtocolAdapter.of(ctx).beforeQuery(ctx);
-                        ctx.addFlightSqlDeferredExecutor(deferred);
+                        FlightProtocolAdapter.of(ctx).acceptBackendResult(ctx, BackendResultTestSupport.resultOf(
+                                deferred, new TUniqueId(74L, 1L), new TUniqueId(74L, 2L), true));
                         return null;
                     }).when(mock).handleQuery(Mockito.anyString());
-                    // The Arrow schema fetch fails after the coordinator was already deferred.
+                    // The Arrow schema fetch fails after the query was already submitted.
                     Mockito.doThrow(new RuntimeException("fetch arrow flight schema timeout"))
-                            .when(mock).fetchArrowFlightSchema(Mockito.anyInt());
+                            .when(mock).fetchArrowFlightSchema(Mockito.any(), Mockito.anyInt());
                 })) {
             CommandStatementQuery request = CommandStatementQuery.newBuilder().setQuery("select 1").build();
             FlightDescriptor descriptor = FlightDescriptor.command(new byte[0]);
@@ -389,42 +390,45 @@ public class DorisFlightSqlProducerTest {
                 Assertions.fail("expected the schema fetch failure to propagate as a CallStatus");
             } catch (Throwable expected) {
                 // GetFlightInfo is expected to fail; the point of the test is what happens to the
-                // deferred coordinator, not the thrown status itself.
+                // deferred query, not the thrown status itself.
             }
 
-            // The deferred coordinator of the failed query is finalized on the error path instead of
-            // leaking until the next query / connection teardown.
-            Mockito.verify(deferred).finalizeArrowFlightQuery();
+            // The failed query is released on the error path instead of leaking until the next query /
+            // connection teardown.
+            Mockito.verify(deferred).release();
 
-            // It is also removed from the deferred list, so a later teardown does not finalize it
-            // again (no double-close, no retained reference).
-            ctx.closeFlightSqlDeferredExecutors();
-            Mockito.verify(deferred, Mockito.times(1)).finalizeArrowFlightQuery();
+            // And a later teardown does not release it again.
+            FlightProtocolAdapter.of(ctx).tearDown();
+            Mockito.verify(deferred, Mockito.times(1)).release();
         } finally {
             producer.close();
         }
     }
 
-    // Runs a GetFlightInfo whose query leaves its results on the BEs and registers its cancellation route on the
-    // given BEs, as StmtExecutor does before it closes or defers the query's coordinator, and whose Arrow schema
-    // fetch then fails. duringQuery runs at the end of the query, to defer its executor for instance.
-    private static void failSchemaFetchAfterRouting(TUniqueId queryId, TUniqueId resultId,
-            List<TNetworkAddress> backends, Consumer<ConnectContext> duringQuery) throws Exception {
+    // Runs a GetFlightInfo whose query leaves its result on the BEs with a cancellation route to the given BEs,
+    // as StmtExecutor does, and whose Arrow schema fetch then fails.
+    private static void failSchemaFetchAfterRouting(Query query, TUniqueId queryId, TUniqueId resultId,
+            boolean needsFrontend, List<TNetworkAddress> backends) throws Exception {
         ConnectContext ctx = backendResultContext();
+        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
         DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
                 Location.forGrpcInsecure("127.0.0.1", 9090), sessionsOf(ctx));
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class, (mock, context) -> {
                     Mockito.doAnswer(invocation -> {
-                        FlightProtocolAdapter.of(ctx).beforeQuery(ctx);
-                        ctx.addFlightSqlEndpointsLocation(FlightSqlQueryCancellationTest.endpoint(resultId));
-                        FlightSqlQueryCancellation.INSTANCE.register(queryId, ImmutableList.of(resultId),
+                        RemoteResultCancellation.INSTANCE.register(queryId, ImmutableList.of(resultId),
                                 backends, 120);
-                        duringQuery.accept(ctx);
+                        adapter.acceptBackendResult(ctx,
+                                BackendResultTestSupport.resultOf(query, queryId, resultId, needsFrontend));
                         return null;
                     }).when(mock).handleQuery(Mockito.anyString());
                     Mockito.doThrow(new RuntimeException("fetch arrow flight schema timeout"))
-                            .when(mock).fetchArrowFlightSchema(Mockito.anyInt());
+                            .when(mock).fetchArrowFlightSchema(Mockito.any(), Mockito.anyInt());
+                    // What the real processor does first, before the producer deals with the failure.
+                    Mockito.doAnswer(invocation -> {
+                        adapter.endRequest();
+                        return null;
+                    }).when(mock).close();
                 })) {
             CommandStatementQuery request = CommandStatementQuery.newBuilder().setQuery("select 1").build();
             Assertions.assertThrows(FlightRuntimeException.class,
@@ -437,25 +441,28 @@ public class DorisFlightSqlProducerTest {
 
     // When a GetFlightInfo fails after its query registered the query's cancellation route, no ticket names the
     // query's results, so no BE can report an early close of them, and the route must go now instead of staying
-    // until the query's timeout. A query that was not deferred has closed its coordinator already, so nothing
-    // else would cancel it before the BE's result buffer timer ends it: the route does, on every BE of the query.
+    // until the query's timeout. An ordinary query has closed its coordinator already, so nothing else would
+    // cancel it before the BE's result buffer timer ends it: the route does, on every BE of the query.
     @Test
     public void testGetFlightInfoCancelsQueryAndDropsRouteWhenSchemaFetchFails() throws Exception {
         TUniqueId queryId = new TUniqueId(70L, 1L);
         TUniqueId resultId = new TUniqueId(70L, 2L);
         TNetworkAddress resultBackend = new TNetworkAddress("127.0.0.1", 8001);
         TNetworkAddress otherBackend = new TNetworkAddress("127.0.0.1", 8002);
+        Query ordinary = Mockito.mock(Query.class);
         try (MockedStatic<BackendServiceProxy> proxy = Mockito.mockStatic(BackendServiceProxy.class)) {
-            BackendServiceProxy cancelling = FlightSqlQueryCancellationTest.cancellingProxy(queryId);
+            BackendServiceProxy cancelling = BackendResultTestSupport.cancellingProxy(queryId);
             proxy.when(BackendServiceProxy::getInstance).thenReturn(cancelling);
-            failSchemaFetchAfterRouting(queryId, resultId, ImmutableList.of(resultBackend, otherBackend), ctx -> {
-            });
+            failSchemaFetchAfterRouting(ordinary, queryId, resultId, false,
+                    ImmutableList.of(resultBackend, otherBackend));
             Mockito.verify(cancelling).cancelPipelineXPlanFragmentAsync(Mockito.eq(resultBackend),
                     Mockito.eq(queryId), Mockito.any());
             Mockito.verify(cancelling).cancelPipelineXPlanFragmentAsync(Mockito.eq(otherBackend),
                     Mockito.eq(queryId), Mockito.any());
+            Mockito.verify(ordinary, Mockito.never()).cancel(Mockito.any());
+            Mockito.verify(ordinary, Mockito.times(1)).release();
             Assertions.assertEquals(TStatusCode.NOT_FOUND,
-                    FlightSqlQueryCancellation.INSTANCE.cancel(resultId).getStatusCode());
+                    RemoteResultCancellation.INSTANCE.cancel(resultId).getStatusCode());
         }
     }
 
@@ -465,48 +472,54 @@ public class DorisFlightSqlProducerTest {
     public void testGetFlightInfoLeavesDeferredQueryToItsCoordinator() throws Exception {
         TUniqueId queryId = new TUniqueId(72L, 1L);
         TUniqueId resultId = new TUniqueId(72L, 2L);
-        StmtExecutor deferred = Mockito.mock(StmtExecutor.class);
-        Mockito.when(deferred.getDeferredQueryId()).thenReturn(queryId);
+        Query deferred = Mockito.mock(Query.class);
         try (MockedStatic<BackendServiceProxy> proxy = Mockito.mockStatic(BackendServiceProxy.class)) {
-            BackendServiceProxy cancelling = FlightSqlQueryCancellationTest.cancellingProxy(queryId);
+            BackendServiceProxy cancelling = BackendResultTestSupport.cancellingProxy(queryId);
             proxy.when(BackendServiceProxy::getInstance).thenReturn(cancelling);
-            failSchemaFetchAfterRouting(queryId, resultId,
-                    ImmutableList.of(new TNetworkAddress("127.0.0.1", 8001)),
-                    ctx -> ctx.addFlightSqlDeferredExecutor(deferred));
+            failSchemaFetchAfterRouting(deferred, queryId, resultId, true,
+                    ImmutableList.of(new TNetworkAddress("127.0.0.1", 8001)));
             Mockito.verify(deferred).cancel(Mockito.any(Status.class));
-            Mockito.verify(deferred).finalizeArrowFlightQuery();
+            Mockito.verify(deferred).release();
             Mockito.verify(cancelling, Mockito.never())
                     .cancelPipelineXPlanFragmentAsync(Mockito.any(), Mockito.any(), Mockito.any());
             Assertions.assertEquals(TStatusCode.NOT_FOUND,
-                    FlightSqlQueryCancellation.INSTANCE.cancel(resultId).getStatusCode());
+                    RemoteResultCancellation.INSTANCE.cancel(resultId).getStatusCode());
         }
     }
 
-    // A request that fails before it begins, as an empty query does, finds the previous request's endpoints on
-    // the session. A client may still be pulling those results, so their route stays for an early close.
+    // A request that fails before it begins, as an empty query does, finds the previous request's result on the
+    // session. A client may still be pulling it, so the way to its backends stays for an early close. Only a
+    // query that this frontend still holds is given up, as the next request would do in any case.
     @Test
     public void testFailedRequestKeepsPreviousRequestRoute() throws Exception {
-        TUniqueId queryId = new TUniqueId(71L, 1L);
-        TUniqueId resultId = new TUniqueId(71L, 2L);
-        ConnectContext ctx = ConnectContext.forFlight("token");
-        ctx.addFlightSqlEndpointsLocation(FlightSqlQueryCancellationTest.endpoint(resultId));
-        FlightSqlQueryCancellation.INSTANCE.register(queryId, ImmutableList.of(resultId),
-                ImmutableList.of(new TNetworkAddress("127.0.0.1", 8001)), 120);
-        DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
-                Location.forGrpcInsecure("127.0.0.1", 9090), sessionsOf(ctx));
-        try (MockedStatic<BackendServiceProxy> proxy = Mockito.mockStatic(BackendServiceProxy.class)) {
-            BackendServiceProxy cancelling = FlightSqlQueryCancellationTest.cancellingProxy(queryId);
-            proxy.when(BackendServiceProxy::getInstance).thenReturn(cancelling);
-            CommandStatementQuery request = CommandStatementQuery.newBuilder().setQuery("").build();
-            Assertions.assertThrows(FlightRuntimeException.class,
-                    () -> producer.getFlightInfoStatement(request, callOf("token"),
-                            FlightDescriptor.command(new byte[0])));
-            Mockito.verify(cancelling, Mockito.never())
-                    .cancelPipelineXPlanFragmentAsync(Mockito.any(), Mockito.any(), Mockito.any());
-            Assertions.assertEquals(TStatusCode.OK,
-                    FlightSqlQueryCancellation.INSTANCE.cancel(resultId).getStatusCode());
-        } finally {
-            producer.close();
+        for (boolean needsFrontend : new boolean[] {false, true}) {
+            TUniqueId queryId = new TUniqueId(71L, 1L);
+            TUniqueId resultId = new TUniqueId(71L, 2L);
+            ConnectContext ctx = ConnectContext.forFlight("token");
+            Query previous = Mockito.mock(Query.class);
+            FlightProtocolAdapter.of(ctx).acceptBackendResult(ctx,
+                    BackendResultTestSupport.resultOf(previous, queryId, resultId, needsFrontend));
+            FlightProtocolAdapter.of(ctx).endRequest();
+            RemoteResultCancellation.INSTANCE.register(queryId, ImmutableList.of(resultId),
+                    ImmutableList.of(new TNetworkAddress("127.0.0.1", 8001)), 120);
+            DorisFlightSqlProducer producer = new DorisFlightSqlProducer(
+                    Location.forGrpcInsecure("127.0.0.1", 9090), sessionsOf(ctx));
+            try (MockedStatic<BackendServiceProxy> proxy = Mockito.mockStatic(BackendServiceProxy.class)) {
+                BackendServiceProxy cancelling = BackendResultTestSupport.cancellingProxy(queryId);
+                proxy.when(BackendServiceProxy::getInstance).thenReturn(cancelling);
+                CommandStatementQuery request = CommandStatementQuery.newBuilder().setQuery("").build();
+                Assertions.assertThrows(FlightRuntimeException.class,
+                        () -> producer.getFlightInfoStatement(request, callOf("token"),
+                                FlightDescriptor.command(new byte[0])));
+                Mockito.verify(cancelling, Mockito.never())
+                        .cancelPipelineXPlanFragmentAsync(Mockito.any(), Mockito.any(), Mockito.any());
+                Mockito.verify(previous, Mockito.times(needsFrontend ? 1 : 0)).cancel(Mockito.any());
+                Mockito.verify(previous, Mockito.times(1)).release();
+                Assertions.assertEquals(needsFrontend ? TStatusCode.NOT_FOUND : TStatusCode.OK,
+                        RemoteResultCancellation.INSTANCE.cancel(resultId).getStatusCode());
+            } finally {
+                producer.close();
+            }
         }
     }
 
@@ -870,11 +883,10 @@ public class DorisFlightSqlProducerTest {
         try (MockedConstruction<FlightSqlConnectProcessor> mocked = Mockito.mockConstruction(
                 FlightSqlConnectProcessor.class, (mock, context) -> {
                     Mockito.doAnswer(invocation -> {
-                        FlightProtocolAdapter.of(ctx).beforeQuery(ctx);
-                        ctx.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(1L, 2L),
-                                new TNetworkAddress("doris-be-0.doris-be.svc.cluster.local", 8050),
-                                new TNetworkAddress("doris-be-0.doris-be.svc.cluster.local", 8060),
-                                new ArrayList<>()));
+                        BackendResult.Part part = BackendResultTestSupport.part(new TUniqueId(1L, 2L),
+                                "doris-be-0.doris-be.svc.cluster.local", 8050, 8060);
+                        FlightProtocolAdapter.of(ctx).acceptBackendResult(ctx, BackendResultTestSupport.resultIn(
+                                ImmutableList.of(part), ImmutableList.of()));
                         return null;
                     }).when(mock).handleQuery(Mockito.anyString());
                     Mockito.when(mock.getArrowSchema()).thenReturn(new Schema(new ArrayList<>()));

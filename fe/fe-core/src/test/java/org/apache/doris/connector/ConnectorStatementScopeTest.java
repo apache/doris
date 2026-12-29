@@ -42,6 +42,7 @@ import org.mockito.Mockito;
 
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.CancellationException;
 import java.util.concurrent.CountDownLatch;
@@ -482,13 +483,11 @@ public class ConnectorStatementScopeTest {
     }
 
     @Test
-    public void closeClosesScopeWhenReturningResultLocally() {
+    public void closeClosesScopeOfAStatementThatEndsWithIt() {
         // A statement that never reaches the query-finish callback (external DDL / SHOW via Command.run) is
         // closed by StatementContext.close(), the fallback ConnectProcessor runs in its per-statement finally.
-        // It fires only when the result is produced locally. MUTATION: close() not closing the scope -> red.
-        ConnectContext connectContext = Mockito.mock(ConnectContext.class);
-        Mockito.when(connectContext.isReturnResultFromLocal()).thenReturn(true);
-        StatementContext ctx = new StatementContext(connectContext, null);
+        // MUTATION: close() not closing the scope -> red.
+        StatementContext ctx = new StatementContext(Mockito.mock(ConnectContext.class), null);
         ConnectorStatementScope scope = ctx.getOrCreateConnectorStatementScope();
         AtomicInteger closes = new AtomicInteger();
         AutoCloseable closeable = () -> closes.incrementAndGet();
@@ -496,25 +495,27 @@ public class ConnectorStatementScopeTest {
 
         ctx.close();
 
-        Assertions.assertEquals(1, closes.get(), "close() closes the scope for a locally-returned statement");
+        Assertions.assertEquals(1, closes.get(), "close() closes the scope of a statement that ends with it");
     }
 
     @Test
-    public void closeDefersScopeCloseForAsyncResult() {
-        // An arrow-flight statement returns results asynchronously (isReturnResultFromLocal == false) and defers
-        // scope cleanup to its own query-finish close; StatementContext.close() must NOT close it early here, or an
-        // in-flight fetch would touch a closed scope. MUTATION: dropping the guard -> closes==1 -> red.
-        ConnectContext connectContext = Mockito.mock(ConnectContext.class);
-        Mockito.when(connectContext.isReturnResultFromLocal()).thenReturn(false);
-        StatementContext ctx = new StatementContext(connectContext, null);
+    public void closeDefersScopeCloseToACoordinatorThatOutlivesTheStatement() {
+        // The backends still read through the coordinator of such an arrow-flight query after the statement ended,
+        // and its scans through the scope, which the query-finish close closes; StatementContext.close() must NOT
+        // close it early here, or an in-flight fetch would touch a closed scope.
+        // MUTATION: dropping the guard -> closes==1 -> red.
+        StatementContext ctx = new StatementContext(Mockito.mock(ConnectContext.class), null);
         ConnectorStatementScope scope = ctx.getOrCreateConnectorStatementScope();
         AtomicInteger closes = new AtomicInteger();
         AutoCloseable closeable = () -> closes.incrementAndGet();
         scope.computeIfAbsent("k", () -> closeable);
 
+        ctx.handOverToDeferredCoordinator(Collections.emptyList());
         ctx.close();
 
         Assertions.assertEquals(0, closes.get(),
-                "close() defers to the query-finish callback for async (arrow-flight) results");
+                "close() leaves the scope to the query-finish callback of a query that outlives the statement");
+        ctx.closeConnectorStatementScope();
+        Assertions.assertEquals(1, closes.get(), "which closes it");
     }
 }

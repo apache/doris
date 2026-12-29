@@ -107,7 +107,7 @@ class FlightSqlExecutionSchemaTest extends TestWithFeService {
             processor.handleQuery(sql);
             Assertions.assertNotEquals(MysqlStateType.ERR, flightContext.getState().getStateType(),
                     flightContext.getState().getErrorMessage());
-            Assertions.assertFalse(flightContext.isReturnResultFromLocal());
+            Assertions.assertNotNull(FlightProtocolAdapter.of(flightContext).getRequestResult());
             Assertions.assertNotNull(flightContext.getExecutor());
             LogicalPlanAdapter statement = (LogicalPlanAdapter) flightContext.getExecutor().getParsedStmt();
             List<Field> wireFields = new ArrayList<>();

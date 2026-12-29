@@ -33,6 +33,7 @@ import org.apache.doris.qe.LimitUtils;
 import org.apache.doris.qe.ResultReceiver;
 import org.apache.doris.qe.ResultReceiverConsumer;
 import org.apache.doris.qe.RowBatch;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.rpc.RpcException;
 
 import com.google.common.base.Strings;
@@ -84,12 +85,11 @@ public class QueryProcessor extends AbstractJobProcessor {
         }
 
         boolean regenerateInstanceId = coordinatorContext.connectContext.consumeNeedRegenerateQueryId();
-        boolean returnResultFromLocal = coordinatorContext.connectContext.isReturnResultFromLocal();
         for (AssignedJob topInstance : distinctWorkerJobs.values()) {
             if (regenerateInstanceId) {
                 topInstance.resetInstanceId(coordinatorContext.connectContext.nextInstanceId());
             }
-            if (!returnResultFromLocal) {
+            if (coordinatorContext.resultDelivery == ResultDelivery.PULLED) {
                 continue;
             }
             DistributedPlanWorker topWorker = topInstance.getAssignedWorker();

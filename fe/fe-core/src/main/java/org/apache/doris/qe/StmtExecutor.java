@@ -29,7 +29,6 @@ import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.StorageBackend.StorageType;
 import org.apache.doris.analysis.StringValueContext;
 import org.apache.doris.analysis.ToSqlParams;
-import org.apache.doris.arrowflight.FlightSqlQueryCancellation;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
 import org.apache.doris.catalog.EnvFactory;
@@ -127,6 +126,9 @@ import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.cache.Cache;
 import org.apache.doris.qe.cache.CacheAnalyzer;
 import org.apache.doris.qe.cache.SqlCache;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.RemoteResultCancellation;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.computegroup.ComputeGroupMgr;
 import org.apache.doris.resource.workloadgroup.WorkloadGroup;
@@ -201,9 +203,9 @@ public class StmtExecutor {
     // Whether this statement's profile is reported: decided once, the first time the profile is
     // updated (see reportsProfile), and followed by every later update. Read again at the final
     // update, the session variable may say otherwise -- a SET_VAR hint is reverted when execute()
-    // ends, before an Arrow Flight query is finalized, and a SetSessionOptions action may SET
-    // enable_profile while a deferred query waits -- and the profile published as RUNNING would
-    // never be finished. Null until decided.
+    // ends, before a query whose client pulls the rows is finalized, and a SetSessionOptions action
+    // may SET enable_profile while a deferred query waits -- and the profile published as RUNNING
+    // would never be finished. Null until decided.
     private volatile Boolean profileEnabled;
 
     private volatile Coordinator coord = null;
@@ -227,23 +229,17 @@ public class StmtExecutor {
         }
     }
 
-    // Arrow Flight SQL: when true, this query's coordinator is kept alive past GetFlightInfo and
-    // is finalized later by ConnectContext (see #62259), so the eager close in executeAndSendResult
-    // is skipped. From that moment the executor is a closed object (see FlightProtocolAdapter): it
-    // is finalized after the session has moved on -- to a SET of the SetSessionOptions action, to a
-    // metadata request, to the next request -- and possibly from the timeout checker's thread, so
-    // everything finalizing it needs is captured below and nothing of the context is read later.
-    private volatile boolean deferredForArrowFlight = false;
-    // The execution timeout in effect when the coordinator was deferred. Captured at that moment
-    // because per-statement SET_VAR values are reverted at the end of execute(), so reading
-    // ConnectContext.getExecTimeoutS() later would report the session value instead.
-    private volatile int deferredExecTimeoutS = -1;
-    // The query id and the start time of the deferred query, captured for the same reason: a
-    // statement the session runs before the query is finalized gives the context a new query id
-    // and start time, while the query is unregistered and its profile reported under its own id,
-    // the idle reaper's bound and the profile's times counted from its own start.
-    private volatile TUniqueId deferredQueryId;
-    private volatile long deferredStartTimeMs = -1;
+    // Whether the rows of the query this attempt runs stay on the backends for the client to pull.
+    // Such a query does not end with the attempt that ran it but with backendResult; and when the
+    // attempt fails and leaves none, with the request, whose processor finalizes this executor.
+    private boolean pulledByClient = false;
+    // The result this statement left on the backends, null when it left none. While the backends
+    // still need this frontend for it the query outlives the statement, see isDeferred: the executor
+    // is a closed object then. The query is finalized after the session has moved on -- to a SET of
+    // the SetSessionOptions action, to a metadata request, to the next request -- and possibly from
+    // the timeout checker's thread, so what finalizing it needs is captured in the result, and
+    // nothing of the context is read later.
+    private volatile BackendResult backendResult;
     private MasterOpExecutor masterOpExecutor = null;
     // Optional forward target for cancellations issued on this executor: statements that
     // spawn a nested internal executor with its own query id (e.g. IVM dry-run delta
@@ -356,7 +352,7 @@ public class StmtExecutor {
 
     private Map<String, String> getSummaryInfo(boolean isFinished) {
         long currentTimestamp = System.currentTimeMillis();
-        if (deferredForArrowFlight) {
+        if (isDeferred()) {
             return getDeferredQuerySummaryInfo(currentTimestamp, isFinished);
         }
         SummaryBuilder builder = new SummaryBuilder();
@@ -480,7 +476,7 @@ public class StmtExecutor {
     }
 
     /**
-     * The summary of a deferred Arrow Flight query at its finalization. The query was recorded as
+     * The summary of a deferred query at its finalization. The query was recorded as
      * RUNNING when it was deferred, from the session as it was then; finished later, it adds only
      * what ends it. The session may have moved on in between -- to a SET or USE of the
      * SetSessionOptions action, to a metadata request -- so its current catalog, database, state
@@ -495,8 +491,8 @@ public class StmtExecutor {
         Preconditions.checkState(isFinished, "the summary of a deferred query is taken only when it finishes");
         SummaryBuilder builder = new SummaryBuilder();
         builder.endTime(TimeUtils.longToTimeString(currentTimestamp));
-        addTotalTime(builder, currentTimestamp - deferredStartTimeMs);
-        // A query is only deferred once its coordinator has run it (see deferForArrowFlight), and
+        addTotalTime(builder, currentTimestamp - backendResult.startTimeMs());
+        // A query is only deferred once its coordinator has run it (see handOverBackendResult), and
         // nothing drops the coordinator afterwards.
         builder.taskState(coord.getExecStatus().getErrorCode().name());
         return builder.build();
@@ -706,7 +702,7 @@ public class StmtExecutor {
         } finally {
             isInQueryRetry = false;
             // Finish after the last attempt, including planning failures.
-            if (finishProfileInQueryRetry && context.isReturnResultFromLocal()
+            if (finishProfileInQueryRetry && !pulledByClient
                     && profile.getQueryFinishTimestamp() == Long.MAX_VALUE) {
                 updateProfile(true);
             }
@@ -815,13 +811,10 @@ public class StmtExecutor {
 
     public void execute(TUniqueId queryId) throws Exception {
         scanTaskScope = new QueryScanTaskScope();
+        pulledByClient = false;
         profile.getSummaryProfile().startQueryAttempt(queryId, TimeUtils.getStartTimeMs());
         SessionVariable sessionVariable = context.getSessionVariable();
         context.setEffectiveCloudCluster(null);
-        // Every attempt starts as the statement did. queryRetry() runs this again after a replan
-        // error without going back through the processor's beforeStatement, and the failed attempt
-        // may have moved the result to the backends (beforeQuery) and registered where.
-        context.getProtocolAdapter().beforeAttempt(context);
 
         try {
             try {
@@ -860,7 +853,7 @@ public class StmtExecutor {
                 throw e;
             }
         } finally {
-            if (!deferredForArrowFlight) {
+            if (!isDeferred()) {
                 scanTaskScope.close();
                 // Planning failures and EXPLAIN never enter handleQueryWithRetry's unregister path.
                 QeProcessorImpl.INSTANCE.unregisterQuery(queryId);
@@ -868,7 +861,7 @@ public class StmtExecutor {
             if (context.getState().getStateType() == MysqlStateType.ERR) {
                 profile.getSummaryProfile().recordFailedAttempt(context.queryId());
             }
-            if (context.getSessionVariable().enableProfile() && !deferredForArrowFlight) {
+            if (context.getSessionVariable().enableProfile() && !isDeferred()) {
                 profile.getSummaryProfile().recordQueryAttempt(context.queryId(),
                         context.getState().getStateType() == MysqlStateType.ERR);
             }
@@ -905,8 +898,8 @@ public class StmtExecutor {
                 sessionVariable.clearSessionOriginValue();
                 // Planning can register scan cleanup before a coordinator exists. EXPLAIN and
                 // planning errors never reach unregisterQuery(), but still finish this attempt.
-                // A deferred Flight query owns its resources until its later finalization.
-                if (!deferredForArrowFlight) {
+                // A deferred query owns its resources until its later finalization.
+                if (!isDeferred()) {
                     try {
                         QeProcessorImpl.INSTANCE.finishQueryCallbacks(queryId);
                     } finally {
@@ -1282,58 +1275,70 @@ public class StmtExecutor {
         queryCancelCallbacks.clear();
     }
 
-    // The id this query runs under: the context's, until the query is deferred for Arrow Flight and
+    // The id this query runs under: the context's, until the query has handed over its result and
     // the context may move on to another statement before the query is finalized.
     private TUniqueId queryId() {
-        return deferredForArrowFlight ? deferredQueryId : context.queryId();
+        BackendResult result = backendResult;
+        return result != null ? result.queryId() : context.queryId();
     }
 
-    public boolean isDeferredForArrowFlight() {
-        return deferredForArrowFlight;
+    /** The result this statement left on the backends for the client to pull; null when it left none. */
+    public BackendResult getBackendResult() {
+        return backendResult;
     }
 
-    // Execution timeout (seconds) the deferred query was run with; -1 when the query is not deferred.
-    public int getDeferredExecTimeoutS() {
-        return deferredExecTimeoutS;
+    // Whether this query outlives its statement, because the backends still need its coordinator:
+    // the end of the statement leaves it alone, and closing its result finalizes it.
+    private boolean isDeferred() {
+        BackendResult result = backendResult;
+        return result != null && result.needsFrontend();
     }
 
-    // The query id the deferred query runs under; null when the query is not deferred.
-    public TUniqueId getDeferredQueryId() {
-        return deferredQueryId;
+    /**
+     * Hands the result of the query that now runs on the backends over to the protocol, whose client
+     * pulls the rows from there later (Arrow Flight SQL's DoGet).
+     *
+     * <p>Only a scan the BE keeps depending on the FE for still needs the coordinator after this
+     * point: an external-table scan in batch mode fetches its splits lazily from the split source the
+     * coordinator holds (#62259), and a remote Doris scan keeps the Flight SQL session open on the
+     * other frontend whose query the BE reads (RemoteDorisScanNode); closing the coordinator here
+     * would release either too early and break the client's reads. Such a coordinator is closed with
+     * the result. The trade-off is that its query queue slot and query registration stay held until
+     * then. Every other query closes its coordinator in executeAndSendResult and releases both right
+     * away, the BE buffering its results independently of the coordinator (#67503); its result only
+     * has the profile left to finish.
+     *
+     * <p>The result records the execution timeout in effect right now: it must be the value the query
+     * runs with, not the session value left behind after SET_VAR hints are reverted. It records the
+     * query id and the start time for a similar reason: a statement the session runs in the meantime
+     * replaces both on the context, and the query is finalized under its own.
+     */
+    void handOverBackendResult() {
+        boolean needsFrontend = coord.mustOutliveDispatch();
+        BackendResult result = new BackendResult(context.queryId(), coord.getResultParts(),
+                coord.getResultOutputExprs(), context.getStartTime(), context.getExecTimeoutS(), needsFrontend,
+                this::cancel, needsFrontend ? this::finalizeDeferredQuery : this::finalizeQuery);
+        // A BE whose stream the client aborts reports it through cancelFlightQuery; keep the query's
+        // backends so that call can cancel the query on every one of them once the coordinator is closed.
+        RemoteResultCancellation.INSTANCE.register(result, coord);
+        if (needsFrontend) {
+            // The coordinator outlives this statement, and with it what its scan nodes hold for the BE:
+            // the statement's own end must not release it, the coordinator's close does.
+            statementContext.handOverToDeferredCoordinator(planner.getScanNodes());
+            // Settles whether the profile is reported, decided by now in any case (the RUNNING summary
+            // was published just before), so that nothing is left to be read from the session later.
+            reportsProfile();
+        }
+        backendResult = result;
+        context.getProtocolAdapter().acceptBackendResult(context, result);
     }
 
-    // When the deferred query started, in epoch milliseconds; -1 when the query is not deferred.
-    public long getDeferredStartTimeMs() {
-        return deferredStartTimeMs;
-    }
-
-    // Keep this query's coordinator alive past GetFlightInfo (see the gate in executeAndSendResult)
-    // and hand it to the ConnectContext, which finalizes it later. Records the execution timeout in
-    // effect right now: it floors the idle reaper's bound and must be the value the query actually
-    // ran with, not the session value left behind after SET_VAR hints are reverted. Records the
-    // query id and the start time for the same reason: a statement the session runs in the meantime
-    // replaces both on the context, and the query is finalized under its own. And settles whether
-    // the profile is reported, decided by now in any case (the RUNNING summary was published just
-    // before) and pinned here so that nothing of finalizing the query is left to be read from the
-    // session later: see the comment on deferredForArrowFlight.
-    void deferForArrowFlight() {
-        deferredForArrowFlight = true;
-        deferredExecTimeoutS = context.getExecTimeoutS();
-        deferredQueryId = context.queryId();
-        deferredStartTimeMs = context.getStartTime();
-        reportsProfile();
-        context.addFlightSqlDeferredExecutor(this);
-    }
-
-    // Finalize an Arrow Flight query whose coordinator was kept alive across the
-    // GetFlightInfo -> DoGet phases: close the coordinator (releasing what its scan nodes held for
-    // the BE - external-table batch SplitSources, a remote Doris scan's Flight SQL session - and
-    // the query queue slot) and then unregister the query. See #62259.
-    public void finalizeArrowFlightQuery() {
+    // Ends a query that outlived its statement: closes the coordinator, releasing what its scan nodes
+    // held for the BE - external-table batch SplitSources, a remote Doris scan's Flight SQL session -
+    // and the query queue slot, and then unregisters the query. See #62259.
+    private void finalizeDeferredQuery() {
         try {
-            if (coord != null) {
-                coord.close();
-            }
+            coord.close();
         } finally {
             finalizeQuery();
         }
@@ -1460,7 +1465,7 @@ public class StmtExecutor {
                     // Unregister now; the outer retry loop will finish the profile.
                     finishProfileInQueryRetry = true;
                     QeProcessorImpl.INSTANCE.unregisterQuery(queryId());
-                } else if (context.isReturnResultFromLocal()) {
+                } else if (!pulledByClient) {
                     finalizeQuery(willRetry);
                 }
                 LOG.debug("Finalize query {}", DebugUtil.printId(context.queryId()));
@@ -1580,7 +1585,7 @@ public class StmtExecutor {
         // failed, the insert stmt should be success
         try {
             if (isFinished && ((coord != null && !coord.getExecStatus().ok())
-                    || (!deferredForArrowFlight && context.getState().getStateType() == MysqlStateType.ERR))) {
+                    || (!isDeferred() && context.getState().getStateType() == MysqlStateType.ERR))) {
                 profile.getSummaryProfile().recordFailedAttempt(queryId());
             }
             if (isFinished) {
@@ -1884,13 +1889,19 @@ public class StmtExecutor {
         //
         // 2. If this is a query, send the result expr fields first, and send result data back to client.
         //
-        // Where the result goes is the protocol's decision, made now, before the coordinator is
-        // built: relayed by this frontend through the sender, or left on the backends for the
-        // client to pull (context.isReturnResultFromLocal() is false then).
+        // Where the result goes is the protocol's decision: relayed by this frontend through the
+        // sender, or left on the backends for the client to pull. The coordinator is built for the
+        // one or the other. A protocol that cannot deliver a result yet refuses the query before that.
         context.getProtocolAdapter().beforeQuery(context);
+        ResultDelivery resultDelivery = context.getProtocolAdapter().resultDelivery();
+        pulledByClient = resultDelivery == ResultDelivery.PULLED;
         RowBatch batch;
         CoordInterface coordBase = null;
         if (statementContext.isShortCircuitQuery()) {
+            // The row comes back to this frontend, so there is nothing a client could pull:
+            // LogicalResultSinkToShortCircuitPointQuery keeps the session of such a client on the
+            // normal execution path (ProtocolAdapter.supportsShortCircuitPointQuery, #67368).
+            Preconditions.checkState(!pulledByClient, "a point query leaves no result on the backends");
             ShortCircuitQueryContext shortCircuitQueryContext = statementContext.getShortCircuitQueryContext();
             if (shortCircuitQueryContext == null) {
                 shortCircuitQueryContext = new ShortCircuitQueryContext(
@@ -1903,7 +1914,7 @@ public class StmtExecutor {
             context.getState().setIsQuery(true);
         } else {
             setCoord(EnvFactory.getInstance().createCoordinator(
-                    context, planner, context.getStatsErrorEstimator()));
+                    context, planner, context.getStatsErrorEstimator(), resultDelivery));
             profile.addExecutionProfile(coord.getExecutionProfile());
             QeProcessorImpl.INSTANCE.registerQuery(context.queryId(),
                     new QueryInfo(context, originStmt.originStmt, coord));
@@ -1922,36 +1933,9 @@ public class StmtExecutor {
             profile.getSummaryProfile().setQueryScheduleFinishTime(TimeUtils.getStartTimeMs());
             updateProfile(false);
 
-            if (!context.isReturnResultFromLocal()) {
+            if (pulledByClient) {
                 profile.getSummaryProfile().setTempStartTime();
-                if (coordBase == coord) {
-                    // A BE whose DoGet stream the client aborts reports it through cancelFlightQuery;
-                    // keep the query's backends so that call can cancel the query on every one of
-                    // them after the coordinator below is closed.
-                    FlightSqlQueryCancellation.INSTANCE.register(context, coord);
-                }
-                // The client pulls the results from the BE later (Arrow Flight SQL's DoGet). Only a
-                // scan the BE keeps depending on the FE for still needs the coordinator after this
-                // point: an external-table scan in batch mode fetches its splits lazily from the
-                // split source the coordinator holds (#62259), and a remote Doris scan keeps the
-                // Flight SQL session open on the other frontend whose query the BE reads
-                // (RemoteDorisScanNode); closing the coordinator here would release either too early
-                // and break DoGet. Such a coordinator is closed later by ConnectContext: on the
-                // session's next query, on teardown, or by the idle reaper in checkTimeout. The
-                // trade-off is that its query queue slot and query registration stay held until
-                // then. Every other query closes its coordinator in the finally block below and
-                // releases both right away, the BE buffering its results independently of the
-                // coordinator (#67503). A short-circuit point query is the one case with a different
-                // coordBase, and it cannot reach here: it has no Arrow result on either side, so
-                // LogicalResultSinkToShortCircuitPointQuery keeps a Flight session on the normal
-                // execution path (ProtocolAdapter.supportsShortCircuitPointQuery, #67368).
-                if (coordBase == coord && coord.mustOutliveDispatch()) {
-                    // The coordinator outlives this statement, and with it what its scan nodes hold
-                    // for the BE: the statement's own end must not stop them (StatementContext.close
-                    // is the fallback for a plan no coordinator owns), the coordinator's close does.
-                    statementContext.handOverScanNodesToDeferredCoordinator(planner.getScanNodes());
-                    deferForArrowFlight();
-                }
+                handOverBackendResult();
                 return;
             }
 
@@ -2068,10 +2052,8 @@ public class StmtExecutor {
             if (coordBase instanceof Coordinator) {
                 rememberDispatchedAuditBackends((Coordinator) coordBase);
             }
-            // For deferred Arrow Flight queries the coordinator is closed later by ConnectContext
-            // (next query / connection teardown), so the BE can still fetch splits during DoGet.
-            // See #62259.
-            if (!deferredForArrowFlight) {
+            // The coordinator of a deferred query is closed with its result, see handOverBackendResult.
+            if (!isDeferred()) {
                 coordBase.close();
             }
         }

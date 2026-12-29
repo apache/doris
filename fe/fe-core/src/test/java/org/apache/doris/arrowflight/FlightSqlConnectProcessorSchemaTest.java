@@ -18,7 +18,7 @@
 package org.apache.doris.arrowflight;
 
 import org.apache.doris.analysis.Expr;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
+import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
 import org.apache.doris.catalog.ArrayType;
 import org.apache.doris.catalog.MapType;
 import org.apache.doris.catalog.StructField;
@@ -27,8 +27,9 @@ import org.apache.doris.catalog.Type;
 import org.apache.doris.proto.InternalService.PFetchArrowFlightSchemaResult;
 import org.apache.doris.proto.Types.PStatus;
 import org.apache.doris.qe.ConnectContext;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.rpc.BackendServiceProxy;
-import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TUniqueId;
 
 import com.google.protobuf.ByteString;
@@ -90,18 +91,16 @@ class FlightSqlConnectProcessorSchemaTest {
     }
 
     private static Schema fetch(List<Type> types, Schema... schemas) throws Exception {
-        List<FlightSqlEndpointsLocation> endpoints = new ArrayList<>();
+        List<Expr> exprs = new ArrayList<>();
+        for (Type type : types) {
+            Expr expr = Mockito.mock(Expr.class);
+            Mockito.when(expr.getType()).thenReturn(type);
+            exprs.add(expr);
+        }
+        List<BackendResult.Part> parts = new ArrayList<>();
         List<CompletableFuture<PFetchArrowFlightSchemaResult>> responses = new ArrayList<>();
         for (int i = 0; i < schemas.length; i++) {
-            ArrayList<Expr> exprs = new ArrayList<>();
-            for (Type type : types) {
-                Expr expr = Mockito.mock(Expr.class);
-                Mockito.when(expr.getType()).thenReturn(type);
-                exprs.add(expr);
-            }
-            endpoints.add(new FlightSqlEndpointsLocation(new TUniqueId(1, i),
-                    new TNetworkAddress("localhost", 10000 + i),
-                    new TNetworkAddress("localhost", 11000 + i), exprs));
+            parts.add(BackendResultTestSupport.part(new TUniqueId(1, i), "localhost", 10000 + i, 11000 + i));
             ByteArrayOutputStream bytes = new ByteArrayOutputStream();
             MessageSerializer.serialize(new WriteChannel(Channels.newChannel(bytes)), schemas[i]);
             responses.add(CompletableFuture.completedFuture(PFetchArrowFlightSchemaResult.newBuilder()
@@ -109,7 +108,7 @@ class FlightSqlConnectProcessorSchemaTest {
                     .setSchema(ByteString.copyFrom(bytes.toByteArray())).build()));
         }
         ConnectContext context = Mockito.mock(ConnectContext.class);
-        Mockito.when(context.getFlightSqlEndpointsLocations()).thenReturn(endpoints);
+        Mockito.when(context.getProtocolAdapter()).thenReturn(new FlightProtocolAdapter("test-peer-identity"));
         BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
         AtomicInteger next = new AtomicInteger();
         Mockito.when(proxy.fetchArrowFlightSchema(Mockito.any(), Mockito.any()))
@@ -117,7 +116,7 @@ class FlightSqlConnectProcessorSchemaTest {
         try (MockedStatic<BackendServiceProxy> singleton = Mockito.mockStatic(BackendServiceProxy.class);
                 FlightSqlConnectProcessor processor = new FlightSqlConnectProcessor(context)) {
             singleton.when(BackendServiceProxy::getInstance).thenReturn(proxy);
-            processor.fetchArrowFlightSchema(1000);
+            processor.fetchArrowFlightSchema(BackendResultTestSupport.resultIn(parts, exprs), 1000);
             return processor.getArrowSchema();
         }
     }

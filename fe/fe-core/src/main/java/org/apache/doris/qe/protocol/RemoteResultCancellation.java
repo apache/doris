@@ -15,12 +15,10 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.arrowflight;
+package org.apache.doris.qe.protocol;
 
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.common.Status;
 import org.apache.doris.proto.InternalService.PCancelPlanFragmentResult;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TNetworkAddress;
@@ -40,26 +38,26 @@ import java.util.function.LongSupplier;
 import java.util.stream.Collectors;
 
 /**
- * Routes the early close of a Flight result stream, which a BE reports through cancelFlightQuery, to every BE of
- * the stream's query, and cancels the queries of a request that fails before answering with tickets for their
- * results ({@link #cancelFailedRequest}). A route outlives the request and the session that registered it: the
- * client reads the results from the BEs, so it can still hold a stream of the query open after its session has
- * started another request or has been torn down, and close that stream early then. A route goes when its
- * cancellation succeeds, when the request that registered it fails before answering with tickets for its results
- * ({@link #unregister}), when its query's execution timeout (plus 5 s) has passed, and when newer routes push it
- * out of the bounds: {@link #MAX_ROUTED_RESULTS} result ids and {@link #MAX_ROUTED_BACKENDS} BE addresses. Those go
- * oldest first, as the oldest routes are the likeliest to belong to streams that have ended; a query whose route
- * was pushed out ends at its timeout, as every Flight query did before routes existed.
+ * The ways to the BEs of the queries whose rows stay there for the client to pull ({@link BackendResult}), for when
+ * the query's coordinator is gone: the early close of a result stream, which a BE reports through cancelFlightQuery,
+ * is passed on to every BE of the stream's query ({@link #cancel(TUniqueId)}). A route outlives the request and the
+ * session that registered it: the client reads the results from the BEs, so it can still hold a stream of the query
+ * open after its session has started another request or has been torn down, and close that stream early then. A route
+ * goes when its cancellation succeeds, when the result it belongs to is cancelled ({@link BackendResult#cancel}),
+ * when its query's execution timeout (plus 5 s) has passed, and when newer routes push it out of the bounds:
+ * {@link #MAX_ROUTED_RESULTS} result ids and {@link #MAX_ROUTED_BACKENDS} BE addresses. Those go oldest first, as
+ * the oldest routes are the likeliest to belong to streams that have ended; a query whose route was pushed out ends
+ * at its timeout, as every such query did before routes existed.
  */
-public final class FlightSqlQueryCancellation {
-    private static final Logger LOG = LogManager.getLogger(FlightSqlQueryCancellation.class);
+public final class RemoteResultCancellation {
+    private static final Logger LOG = LogManager.getLogger(RemoteResultCancellation.class);
     // A route costs about 270 bytes plus about 30 bytes per address of its query's BEs, and the result ids of a
     // query share one. Bounding both the result ids and the addresses keeps the registry within about 55 MB however
-    // many Flight queries are registered within one execution timeout, and however many BEs each of them runs on.
+    // many queries are registered within one execution timeout, and however many BEs each of them runs on.
     static final int MAX_ROUTED_RESULTS = 100_000;
     static final int MAX_ROUTED_BACKENDS = 1_000_000;
-    public static final FlightSqlQueryCancellation INSTANCE =
-            new FlightSqlQueryCancellation(System::nanoTime, MAX_ROUTED_RESULTS, MAX_ROUTED_BACKENDS);
+    public static final RemoteResultCancellation INSTANCE =
+            new RemoteResultCancellation(System::nanoTime, MAX_ROUTED_RESULTS, MAX_ROUTED_BACKENDS);
     private final LongSupplier nanoClock;
     private final int resultCapacity;
     private final int backendCapacity;
@@ -68,45 +66,35 @@ public final class FlightSqlQueryCancellation {
     // The addresses of the routes that some result id still maps to. Guarded by this.
     private long routedBackends;
 
-    FlightSqlQueryCancellation(LongSupplier nanoClock, int resultCapacity, int backendCapacity) {
+    RemoteResultCancellation(LongSupplier nanoClock, int resultCapacity, int backendCapacity) {
         this.nanoClock = nanoClock;
         this.resultCapacity = resultCapacity;
         this.backendCapacity = backendCapacity;
     }
 
     /**
-     * Registers the route of a Flight query whose results stay on the BEs, from the result ids of the endpoints
-     * the session collected for it, before its coordinator is closed or deferred. Nothing of the session is
-     * kept, so neither its next request nor its teardown drops the route.
+     * Registers the route of a result, before the coordinator that knows the BEs of its query is closed. Nothing of
+     * the session is kept, so neither its next request nor its teardown drops the route.
      */
-    public void register(ConnectContext context, Coordinator coord) {
-        register(coord.getQueryId(), resultIds(context), coord.getBackendBrpcAddresses(),
+    public void register(BackendResult result, Coordinator coord) {
+        register(result.queryId(), resultIds(result), coord.getBackendBrpcAddresses(),
                 coord.getQueryOptions().getExecutionTimeout());
     }
 
-    /**
-     * Drops the routes of the results the session collected for a request that fails before answering with
-     * tickets for them: no client can pull those results, so no BE can report an early close of them. Called
-     * only once the request has begun, so the session's endpoints are its own and not those of the previous
-     * request, whose streams may still be open.
-     */
-    public void unregister(ConnectContext context) {
-        take(resultIds(context));
+    /** Drops the route of a result that no client can pull, so no BE can report an early close of it. */
+    void unregister(BackendResult result) {
+        take(resultIds(result));
     }
 
     /**
-     * Like {@link #unregister}, and cancels on all its BEs the query of each route that goes, unless
-     * {@code cancelledQueries} names it. Such a query has closed its coordinator already, so nothing else
-     * would cancel it before the BE's result buffer timer (execution_timeout + 5 s) ends it; the named ones
-     * were cancelled through their deferred coordinators. The BEs' answers are not awaited, as a deferred
-     * coordinator's cancellation does not await them either: the routes go whatever they are, so there is no
-     * retry to drive, and the failed request's error should not wait for them.
+     * Drops the route of a result that no client can pull, and cancels its query on all its BEs. Nothing else would
+     * before the BE's result buffer timer (execution_timeout + 5 s) ends it. The BEs' answers are not awaited, as a
+     * coordinator's cancellation does not await them either: the route goes whatever they are, so there is no retry
+     * to drive, and the error of the request that failed should not wait for them.
      */
-    public void cancelFailedRequest(ConnectContext context, List<TUniqueId> cancelledQueries, Status reason) {
-        for (Route route : take(resultIds(context))) {
-            if (!cancelledQueries.contains(route.queryId)) {
-                sendCancellation(route, reason);
-            }
+    void cancel(BackendResult result, Status reason) {
+        for (Route route : take(resultIds(result))) {
+            sendCancellation(route, reason);
         }
     }
 
@@ -120,7 +108,7 @@ public final class FlightSqlQueryCancellation {
             throw new IllegalArgumentException("Flight query has no result ids");
         }
         // Keep only cancellation addresses, not the coordinator, scan state, or query queue slot.
-        // Ordinary Flight coordinators are unregistered when GetFlightInfo returns.
+        // Ordinary coordinators are unregistered once the client knows where the rows are.
         Route route = new Route(queryId.deepCopy(),
                 resultIds.stream().map(TUniqueId::deepCopy).distinct().collect(Collectors.toList()),
                 backends.stream().map(TNetworkAddress::deepCopy).distinct().collect(Collectors.toList()),
@@ -204,7 +192,7 @@ public final class FlightSqlQueryCancellation {
         List<Future<PCancelPlanFragmentResult>> futures = new ArrayList<>();
         for (TNetworkAddress backend : route.backends) {
             try {
-                // The existing RPC is understood by older result BEs and bypasses the Flight read pool.
+                // The existing RPC is understood by older result BEs and bypasses the pool that serves the rows.
                 futures.add(BackendServiceProxy.getInstance()
                         .cancelPipelineXPlanFragmentAsync(backend, route.queryId, reason));
             } catch (Exception e) {
@@ -214,9 +202,8 @@ public final class FlightSqlQueryCancellation {
         return futures;
     }
 
-    private static List<TUniqueId> resultIds(ConnectContext context) {
-        return context.getFlightSqlEndpointsLocations().stream()
-                .map(FlightSqlEndpointsLocation::getFinstId).distinct().collect(Collectors.toList());
+    private static List<TUniqueId> resultIds(BackendResult result) {
+        return result.parts().stream().map(BackendResult.Part::resultId).distinct().collect(Collectors.toList());
     }
 
     // Removes the routes that the result ids map to, each as a whole, and returns them. A result id maps to none

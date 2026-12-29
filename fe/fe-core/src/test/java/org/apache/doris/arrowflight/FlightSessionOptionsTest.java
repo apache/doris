@@ -29,8 +29,10 @@ import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.qe.SqlModeHelper;
-import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.BackendResultTestSupport;
+import org.apache.doris.qe.protocol.BackendResultTestSupport.Query;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.utframe.TestWithFeService;
 
@@ -416,8 +418,10 @@ public class FlightSessionOptionsTest extends TestWithFeService {
         ctx.getResultSender().sendResultSet(new ShowResultSet(
                 ShowResultSetMetaData.builder().addColumn(new Column("c", ScalarType.createVarchar(20))).build(),
                 Lists.<List<String>>newArrayList(Lists.newArrayList("v"))), null, false);
-        StmtExecutor deferred = Mockito.mock(StmtExecutor.class);
-        ctx.addFlightSqlDeferredExecutor(deferred);
+        Query deferred = Mockito.mock(Query.class);
+        BackendResult left = BackendResultTestSupport.resultOf(deferred, new TUniqueId(1, 1), new TUniqueId(1, 2),
+                true);
+        adapter.acceptBackendResult(ctx, left);
         Assertions.assertEquals(1, adapter.getChannel().resultNum());
 
         Assertions.assertNull(set(ctx, "query_timeout", SessionOptionValueFactory.makeSessionOptionValue(77L)));
@@ -429,9 +433,10 @@ public class FlightSessionOptionsTest extends TestWithFeService {
         // ... and left the last request's result and query as they were.
         Assertions.assertEquals(1, adapter.getChannel().resultNum());
         Assertions.assertNotNull(adapter.getChannel().getResult(DebugUtil.printId(new TUniqueId(1, 1))));
-        Mockito.verify(deferred, Mockito.never()).finalizeArrowFlightQuery();
-        ctx.closeFlightSqlDeferredExecutors();
-        Mockito.verify(deferred).finalizeArrowFlightQuery();
+        Assertions.assertSame(left, adapter.getRequestResult());
+        Mockito.verifyNoInteractions(deferred);
+        adapter.beginRequest();
+        Mockito.verify(deferred).release();
     }
 
     @Test

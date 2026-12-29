@@ -44,6 +44,7 @@ import org.apache.doris.planner.ScanNode;
 import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
 import org.apache.doris.qe.OriginStatement;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.system.SystemInfoService;
 import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.transaction.GlobalTransactionMgr;
@@ -143,7 +144,12 @@ public class EnvFactory {
 
     public Coordinator createCoordinator(ConnectContext context, Planner planner,
             StatsErrorEstimator statsErrorEstimator) {
-        return new Coordinator(context, (NereidsPlanner) planner, statsErrorEstimator);
+        return createCoordinator(context, planner, statsErrorEstimator, ResultDelivery.RELAYED);
+    }
+
+    public Coordinator createCoordinator(ConnectContext context, Planner planner,
+            StatsErrorEstimator statsErrorEstimator, ResultDelivery resultDelivery) {
+        return new Coordinator(context, (NereidsPlanner) planner, statsErrorEstimator, resultDelivery);
     }
 
     public Coordinator createCoordinator(ConnectContext context, Planner planner,

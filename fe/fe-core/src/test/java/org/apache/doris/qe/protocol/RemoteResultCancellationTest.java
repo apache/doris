@@ -15,15 +15,11 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package org.apache.doris.arrowflight;
+package org.apache.doris.qe.protocol;
 
-import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.common.Status;
-import org.apache.doris.proto.InternalService.PCancelPlanFragmentResult;
-import org.apache.doris.proto.Types.PStatus;
-import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.Coordinator;
+import org.apache.doris.qe.protocol.BackendResultTestSupport.Query;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TQueryOptions;
@@ -38,42 +34,29 @@ import org.junit.jupiter.api.Test;
 import org.mockito.MockedStatic;
 import org.mockito.Mockito;
 
-import java.util.ArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
-public class FlightSqlQueryCancellationTest {
+public class RemoteResultCancellationTest {
     private static final TUniqueId QUERY = new TUniqueId(10L, 20L);
     private static final TUniqueId FIRST = new TUniqueId(10L, 21L);
     private static final TUniqueId SECOND = new TUniqueId(10L, 22L);
     private static final TNetworkAddress FINISHED_BE = new TNetworkAddress("127.0.0.1", 8001);
     private static final TNetworkAddress ACTIVE_BE = new TNetworkAddress("127.0.0.1", 8002);
 
-    private static PCancelPlanFragmentResult response(TStatusCode status) {
-        return PCancelPlanFragmentResult.newBuilder()
-                .setStatus(PStatus.newBuilder().setStatusCode(status.getValue())).build();
-    }
-
-    static BackendServiceProxy cancellingProxy(TUniqueId queryId) throws Exception {
-        BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
-        Mockito.when(proxy.cancelPipelineXPlanFragmentAsync(Mockito.any(), Mockito.eq(queryId), Mockito.any()))
-                .thenReturn(Futures.immediateFuture(response(TStatusCode.OK)));
-        return proxy;
-    }
-
-    static FlightSqlEndpointsLocation endpoint(TUniqueId resultId) {
-        return new FlightSqlEndpointsLocation(resultId, new TNetworkAddress("127.0.0.1", 8070),
-                new TNetworkAddress("127.0.0.1", 8060), new ArrayList<>());
+    // The result of a query, in one part, that this frontend has nothing left to release for.
+    private static BackendResult result(TUniqueId queryId, TUniqueId resultId) {
+        return BackendResultTestSupport.resultOf(Mockito.mock(Query.class), queryId, resultId, false);
     }
 
     @Test
     public void cancelReachesAllBackendsWithoutLiveCoordinatorOrResultFragment() throws Exception {
-        FlightSqlQueryCancellation routes =
-                new FlightSqlQueryCancellation(() -> 0L, FlightSqlQueryCancellation.MAX_ROUTED_RESULTS,
-                        FlightSqlQueryCancellation.MAX_ROUTED_BACKENDS);
+        RemoteResultCancellation routes =
+                new RemoteResultCancellation(() -> 0L, RemoteResultCancellation.MAX_ROUTED_RESULTS,
+                        RemoteResultCancellation.MAX_ROUTED_BACKENDS);
         // The selected endpoint and its coordinator have finished; only routing metadata survives.
         routes.register(QUERY, ImmutableList.of(FIRST, SECOND), ImmutableList.of(FINISHED_BE, ACTIVE_BE), 120);
-        BackendServiceProxy proxy = cancellingProxy(QUERY);
+        BackendServiceProxy proxy = BackendResultTestSupport.cancellingProxy(QUERY);
         try (MockedStatic<BackendServiceProxy> mocked = Mockito.mockStatic(BackendServiceProxy.class)) {
             mocked.when(BackendServiceProxy::getInstance).thenReturn(proxy);
             Assertions.assertEquals(TStatusCode.OK, routes.cancel(FIRST).getStatusCode());
@@ -88,14 +71,14 @@ public class FlightSqlQueryCancellationTest {
 
     @Test
     public void applicationErrorKeepsRouteForRetry() throws Exception {
-        FlightSqlQueryCancellation routes =
-                new FlightSqlQueryCancellation(() -> 0L, FlightSqlQueryCancellation.MAX_ROUTED_RESULTS,
-                        FlightSqlQueryCancellation.MAX_ROUTED_BACKENDS);
+        RemoteResultCancellation routes =
+                new RemoteResultCancellation(() -> 0L, RemoteResultCancellation.MAX_ROUTED_RESULTS,
+                        RemoteResultCancellation.MAX_ROUTED_BACKENDS);
         routes.register(QUERY, ImmutableList.of(FIRST), ImmutableList.of(ACTIVE_BE), 120);
         BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
         Mockito.when(proxy.cancelPipelineXPlanFragmentAsync(Mockito.any(), Mockito.eq(QUERY), Mockito.any()))
-                .thenReturn(Futures.immediateFuture(response(TStatusCode.CANCELLED)),
-                        Futures.immediateFuture(response(TStatusCode.OK)));
+                .thenReturn(Futures.immediateFuture(BackendResultTestSupport.answer(TStatusCode.CANCELLED)),
+                        Futures.immediateFuture(BackendResultTestSupport.answer(TStatusCode.OK)));
         try (MockedStatic<BackendServiceProxy> mocked = Mockito.mockStatic(BackendServiceProxy.class)) {
             mocked.when(BackendServiceProxy::getInstance).thenReturn(proxy);
             Assertions.assertEquals(TStatusCode.CANCELLED, routes.cancel(FIRST).getStatusCode());
@@ -106,9 +89,9 @@ public class FlightSqlQueryCancellationTest {
     @Test
     public void routesExpireAfterExecutionTimeout() {
         AtomicLong clock = new AtomicLong();
-        FlightSqlQueryCancellation routes =
-                new FlightSqlQueryCancellation(clock::get, FlightSqlQueryCancellation.MAX_ROUTED_RESULTS,
-                        FlightSqlQueryCancellation.MAX_ROUTED_BACKENDS);
+        RemoteResultCancellation routes =
+                new RemoteResultCancellation(clock::get, RemoteResultCancellation.MAX_ROUTED_RESULTS,
+                        RemoteResultCancellation.MAX_ROUTED_BACKENDS);
         routes.register(QUERY, ImmutableList.of(FIRST, SECOND), ImmutableList.of(ACTIVE_BE), 120);
         clock.set(TimeUnit.SECONDS.toNanos(126));
         Assertions.assertEquals(TStatusCode.NOT_FOUND, routes.cancel(FIRST).getStatusCode());
@@ -122,33 +105,24 @@ public class FlightSqlQueryCancellationTest {
     }
 
     // The client reads a query's results from the BEs, so it can still hold a stream of the query open, and
-    // close it early, after its session has started the next request or has been torn down.
+    // close it early, after this frontend has released the query.
     @Test
-    public void routesOutliveTheSessionsNextRequestAndTeardown() throws Exception {
+    public void routeOutlivesTheResult() throws Exception {
         TUniqueId query = new TUniqueId(30L, 40L);
-        TUniqueId readAfterNextRequest = new TUniqueId(30L, 41L);
-        TUniqueId readAfterTeardown = new TUniqueId(30L, 42L);
+        TUniqueId resultId = new TUniqueId(30L, 41L);
         Coordinator coord = Mockito.mock(Coordinator.class);
-        Mockito.when(coord.getQueryId()).thenReturn(query);
         Mockito.when(coord.getBackendBrpcAddresses()).thenReturn(ImmutableList.of(ACTIVE_BE));
         Mockito.when(coord.getQueryOptions()).thenReturn(new TQueryOptions().setExecutionTimeout(120));
-        BackendServiceProxy proxy = cancellingProxy(query);
-        ConnectContext ctx = ConnectContext.forFlight("flight-query-cancellation-peer");
-        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(ctx);
+        BackendResult result = result(query, resultId);
+        BackendServiceProxy proxy = BackendResultTestSupport.cancellingProxy(query);
         try (MockedStatic<BackendServiceProxy> mocked = Mockito.mockStatic(BackendServiceProxy.class)) {
             mocked.when(BackendServiceProxy::getInstance).thenReturn(proxy);
-            ctx.addFlightSqlEndpointsLocation(endpoint(readAfterNextRequest));
-            FlightSqlQueryCancellation.INSTANCE.register(ctx, coord);
-            adapter.beginRequest();
+            RemoteResultCancellation.INSTANCE.register(result, coord);
+            result.close();
             Assertions.assertEquals(TStatusCode.OK,
-                    FlightSqlQueryCancellation.INSTANCE.cancel(readAfterNextRequest).getStatusCode());
-            ctx.addFlightSqlEndpointsLocation(endpoint(readAfterTeardown));
-            FlightSqlQueryCancellation.INSTANCE.register(ctx, coord);
-            ctx.releaseProtocolSession();
-            Assertions.assertEquals(TStatusCode.OK,
-                    FlightSqlQueryCancellation.INSTANCE.cancel(readAfterTeardown).getStatusCode());
-            Mockito.verify(proxy, Mockito.times(2)).cancelPipelineXPlanFragmentAsync(Mockito.eq(ACTIVE_BE),
-                    Mockito.eq(query), Mockito.any());
+                    RemoteResultCancellation.INSTANCE.cancel(resultId).getStatusCode());
+            Mockito.verify(proxy).cancelPipelineXPlanFragmentAsync(Mockito.eq(ACTIVE_BE), Mockito.eq(query),
+                    Mockito.any());
         }
     }
 
@@ -156,8 +130,8 @@ public class FlightSqlQueryCancellationTest {
     // rate. The oldest routes, the likeliest to belong to streams that ended, give way first, and as a whole.
     @Test
     public void boundDropsWholeRoutesOldestFirst() throws Exception {
-        FlightSqlQueryCancellation routes =
-                new FlightSqlQueryCancellation(() -> 0L, 3, FlightSqlQueryCancellation.MAX_ROUTED_BACKENDS);
+        RemoteResultCancellation routes =
+                new RemoteResultCancellation(() -> 0L, 3, RemoteResultCancellation.MAX_ROUTED_BACKENDS);
         TUniqueId oldQuery = new TUniqueId(50L, 1L);
         TUniqueId newQuery = new TUniqueId(51L, 1L);
         TUniqueId oldSecond = new TUniqueId(50L, 3L);
@@ -168,7 +142,7 @@ public class FlightSqlQueryCancellationTest {
                 ImmutableList.of(ACTIVE_BE), 120);
         Assertions.assertEquals(2, routes.routedResults());
         Assertions.assertEquals(TStatusCode.NOT_FOUND, routes.cancel(oldSecond).getStatusCode());
-        BackendServiceProxy proxy = cancellingProxy(newQuery);
+        BackendServiceProxy proxy = BackendResultTestSupport.cancellingProxy(newQuery);
         try (MockedStatic<BackendServiceProxy> mocked = Mockito.mockStatic(BackendServiceProxy.class)) {
             mocked.when(BackendServiceProxy::getInstance).thenReturn(proxy);
             Assertions.assertEquals(TStatusCode.OK, routes.cancel(newFirst).getStatusCode());
@@ -179,7 +153,7 @@ public class FlightSqlQueryCancellationTest {
     // size of the cluster: a registration that takes them past the bound pushes out the oldest routes as a whole.
     @Test
     public void boundCountsRetainedBackends() throws Exception {
-        FlightSqlQueryCancellation routes = new FlightSqlQueryCancellation(() -> 0L, 100, 4);
+        RemoteResultCancellation routes = new RemoteResultCancellation(() -> 0L, 100, 4);
         TUniqueId oldQuery = new TUniqueId(60L, 1L);
         TUniqueId newQuery = new TUniqueId(61L, 1L);
         TUniqueId oldFirst = new TUniqueId(60L, 2L);
@@ -193,7 +167,7 @@ public class FlightSqlQueryCancellationTest {
         Assertions.assertEquals(2, routes.routedBackends());
         Assertions.assertEquals(TStatusCode.NOT_FOUND, routes.cancel(oldFirst).getStatusCode());
         Assertions.assertEquals(TStatusCode.NOT_FOUND, routes.cancel(oldSecond).getStatusCode());
-        BackendServiceProxy proxy = cancellingProxy(newQuery);
+        BackendServiceProxy proxy = BackendResultTestSupport.cancellingProxy(newQuery);
         try (MockedStatic<BackendServiceProxy> mocked = Mockito.mockStatic(BackendServiceProxy.class)) {
             mocked.when(BackendServiceProxy::getInstance).thenReturn(proxy);
             Assertions.assertEquals(TStatusCode.OK, routes.cancel(newFirst).getStatusCode());
@@ -201,40 +175,36 @@ public class FlightSqlQueryCancellationTest {
         Assertions.assertEquals(0, routes.routedBackends());
     }
 
-    // A request that fails before answering with tickets drops the routes of its endpoints, each as a whole: a
-    // route goes with any of its result ids, and its addresses go with it.
+    // A result that no client can pull gives up its route as a whole: the route goes with any of its result ids,
+    // and its addresses go with it.
     @Test
     public void unregisterDropsWholeRoutes() {
-        FlightSqlQueryCancellation routes =
-                new FlightSqlQueryCancellation(() -> 0L, FlightSqlQueryCancellation.MAX_ROUTED_RESULTS,
-                        FlightSqlQueryCancellation.MAX_ROUTED_BACKENDS);
+        RemoteResultCancellation routes =
+                new RemoteResultCancellation(() -> 0L, RemoteResultCancellation.MAX_ROUTED_RESULTS,
+                        RemoteResultCancellation.MAX_ROUTED_BACKENDS);
         routes.register(QUERY, ImmutableList.of(FIRST, SECOND), ImmutableList.of(FINISHED_BE, ACTIVE_BE), 120);
-        ConnectContext ctx = ConnectContext.forFlight("flight-query-cancellation-unregister-peer");
-        ctx.addFlightSqlEndpointsLocation(endpoint(FIRST));
-        routes.unregister(ctx);
+        BackendResult result = result(QUERY, FIRST);
+        routes.unregister(result);
         Assertions.assertEquals(0, routes.routedResults());
         Assertions.assertEquals(0, routes.routedBackends());
         Assertions.assertEquals(TStatusCode.NOT_FOUND, routes.cancel(SECOND).getStatusCode());
         // Nothing is left to drop the second time.
-        routes.unregister(ctx);
+        routes.unregister(result);
         Assertions.assertEquals(0, routes.routedResults());
         Assertions.assertEquals(0, routes.routedBackends());
     }
 
-    // A request that fails before answering with tickets cancels the queries of its routes on all their BEs, except
-    // those cancelled through their deferred coordinators, and drops the routes without waiting for the BEs.
+    // Cancelling a result along its route tells all BEs of its query, drops the route without waiting for the BEs,
+    // and leaves the routes of other queries alone.
     @Test
-    public void failedRequestCancelsWithoutWaitingAndDropsRoutes() throws Exception {
-        FlightSqlQueryCancellation routes =
-                new FlightSqlQueryCancellation(() -> 0L, FlightSqlQueryCancellation.MAX_ROUTED_RESULTS,
-                        FlightSqlQueryCancellation.MAX_ROUTED_BACKENDS);
-        TUniqueId deferredQuery = new TUniqueId(12L, 20L);
-        TUniqueId deferredResult = new TUniqueId(12L, 21L);
+    public void cancellingAResultDoesNotWaitAndDropsItsRoute() throws Exception {
+        RemoteResultCancellation routes =
+                new RemoteResultCancellation(() -> 0L, RemoteResultCancellation.MAX_ROUTED_RESULTS,
+                        RemoteResultCancellation.MAX_ROUTED_BACKENDS);
+        TUniqueId otherQuery = new TUniqueId(12L, 20L);
+        TUniqueId otherResult = new TUniqueId(12L, 21L);
         routes.register(QUERY, ImmutableList.of(FIRST), ImmutableList.of(FINISHED_BE, ACTIVE_BE), 120);
-        routes.register(deferredQuery, ImmutableList.of(deferredResult), ImmutableList.of(ACTIVE_BE), 120);
-        ConnectContext ctx = ConnectContext.forFlight("flight-query-cancellation-failed-request-peer");
-        ctx.addFlightSqlEndpointsLocation(endpoint(FIRST));
-        ctx.addFlightSqlEndpointsLocation(endpoint(deferredResult));
+        routes.register(otherQuery, ImmutableList.of(otherResult), ImmutableList.of(ACTIVE_BE), 120);
         BackendServiceProxy proxy = Mockito.mock(BackendServiceProxy.class);
         // The BEs never answer.
         Mockito.when(proxy.cancelPipelineXPlanFragmentAsync(Mockito.any(), Mockito.any(), Mockito.any()))
@@ -242,31 +212,31 @@ public class FlightSqlQueryCancellationTest {
         try (MockedStatic<BackendServiceProxy> mocked = Mockito.mockStatic(BackendServiceProxy.class)) {
             mocked.when(BackendServiceProxy::getInstance).thenReturn(proxy);
             long start = System.nanoTime();
-            routes.cancelFailedRequest(ctx, ImmutableList.of(deferredQuery),
-                    new Status(TStatusCode.CANCELLED, "get flight info failed"));
+            routes.cancel(result(QUERY, FIRST), new Status(TStatusCode.CANCELLED, "get flight info failed"));
             Assertions.assertTrue(System.nanoTime() - start < TimeUnit.MILLISECONDS.toNanos(500));
             Mockito.verify(proxy).cancelPipelineXPlanFragmentAsync(Mockito.eq(FINISHED_BE),
                     Mockito.eq(QUERY), Mockito.any());
             Mockito.verify(proxy).cancelPipelineXPlanFragmentAsync(Mockito.eq(ACTIVE_BE),
                     Mockito.eq(QUERY), Mockito.any());
             Mockito.verify(proxy, Mockito.never()).cancelPipelineXPlanFragmentAsync(Mockito.any(),
-                    Mockito.eq(deferredQuery), Mockito.any());
+                    Mockito.eq(otherQuery), Mockito.any());
         }
-        Assertions.assertEquals(0, routes.routedResults());
-        Assertions.assertEquals(0, routes.routedBackends());
+        Assertions.assertEquals(1, routes.routedResults());
+        Assertions.assertEquals(1, routes.routedBackends());
+        Assertions.assertEquals(TStatusCode.NOT_FOUND, routes.cancel(FIRST).getStatusCode());
     }
 
     // A newer registration that takes a result id over releases the addresses of the route the id left.
     @Test
     public void reregisteredResultReleasesOldRouteBackends() throws Exception {
-        FlightSqlQueryCancellation routes =
-                new FlightSqlQueryCancellation(() -> 0L, FlightSqlQueryCancellation.MAX_ROUTED_RESULTS,
-                        FlightSqlQueryCancellation.MAX_ROUTED_BACKENDS);
+        RemoteResultCancellation routes =
+                new RemoteResultCancellation(() -> 0L, RemoteResultCancellation.MAX_ROUTED_RESULTS,
+                        RemoteResultCancellation.MAX_ROUTED_BACKENDS);
         routes.register(QUERY, ImmutableList.of(FIRST), ImmutableList.of(FINISHED_BE, ACTIVE_BE), 120);
         routes.register(QUERY, ImmutableList.of(FIRST), ImmutableList.of(ACTIVE_BE), 120);
         Assertions.assertEquals(1, routes.routedResults());
         Assertions.assertEquals(1, routes.routedBackends());
-        BackendServiceProxy proxy = cancellingProxy(QUERY);
+        BackendServiceProxy proxy = BackendResultTestSupport.cancellingProxy(QUERY);
         try (MockedStatic<BackendServiceProxy> mocked = Mockito.mockStatic(BackendServiceProxy.class)) {
             mocked.when(BackendServiceProxy::getInstance).thenReturn(proxy);
             Assertions.assertEquals(TStatusCode.OK, routes.cancel(FIRST).getStatusCode());

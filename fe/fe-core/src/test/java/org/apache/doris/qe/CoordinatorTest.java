@@ -30,6 +30,7 @@ import org.apache.doris.nereids.trees.plans.distribute.worker.BackendWorker;
 import org.apache.doris.nereids.util.PlanChecker;
 import org.apache.doris.planner.PlanFragment;
 import org.apache.doris.planner.ScanNode;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.qe.runtime.MultiFragmentsPipelineTask;
 import org.apache.doris.qe.runtime.PipelineExecutionTask;
 import org.apache.doris.qe.runtime.SingleFragmentPipelineTask;
@@ -110,7 +111,7 @@ public class CoordinatorTest extends TestWithFeService {
         ConnectContext context = createDefaultCtx();
         NereidsPlanner planner = plan("select * from test.tbl", context);
         Status cancelReason = new Status(statusCode, "terminate before fragment dispatch");
-        Coordinator coordinator = new Coordinator(context, planner, null) {
+        Coordinator coordinator = new Coordinator(context, planner, null, ResultDelivery.RELAYED) {
             @Override
             protected void processTopSink(CoordinatorContext coordinatorContext,
                     PipelineDistributedPlan topPlan) throws AnalysisException {
@@ -131,7 +132,7 @@ public class CoordinatorTest extends TestWithFeService {
         Mockito.doThrow(new RuntimeException("scan cleanup failed")).when(failingScan).stop();
         ScanNode remainingScan = Mockito.mock(ScanNode.class);
         AtomicInteger cancelInternalCalls = new AtomicInteger();
-        Coordinator coordinator = new Coordinator(context, planner, null) {
+        Coordinator coordinator = new Coordinator(context, planner, null, ResultDelivery.RELAYED) {
             @Override
             protected void cancelInternal(Status status) {
                 cancelInternalCalls.incrementAndGet();
@@ -185,7 +186,7 @@ public class CoordinatorTest extends TestWithFeService {
     public void testQueueCancellationPrefersRetainedTerminalReason() throws Exception {
         ConnectContext context = createDefaultCtx();
         NereidsPlanner planner = plan("select * from test.tbl", context);
-        Coordinator coordinator = new Coordinator(context, planner, null) {
+        Coordinator coordinator = new Coordinator(context, planner, null, ResultDelivery.RELAYED) {
             @Override
             protected void cancelInternal(Status status) {
             }
@@ -206,7 +207,7 @@ public class CoordinatorTest extends TestWithFeService {
         Status cancelReason = new Status(TStatusCode.TIMEOUT, "timeout before cleanup");
         ScanNode scanNode = Mockito.mock(ScanNode.class);
         AtomicInteger cancelInternalCalls = new AtomicInteger();
-        Coordinator coordinator = new Coordinator(context, planner, null) {
+        Coordinator coordinator = new Coordinator(context, planner, null, ResultDelivery.RELAYED) {
             @Override
             protected void cancelInternal(Status status) {
                 // updateStatusIfOk calls this while publishing; simulate a partially initialized processor

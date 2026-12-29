@@ -22,7 +22,6 @@ import org.apache.doris.analysis.SlotRef;
 import org.apache.doris.analysis.StatementBase;
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.authorization.spi.AuthorizationPlugin;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.DatabaseIf;
@@ -89,6 +88,9 @@ import org.apache.doris.planner.PlanFragmentId;
 import org.apache.doris.planner.PlanNodeId;
 import org.apache.doris.planner.Planner;
 import org.apache.doris.planner.ResultFileSink;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.BackendResultTestSupport;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.qe.protocol.ResultSender;
 import org.apache.doris.resource.BackendSelection;
 import org.apache.doris.rpc.RpcException;
@@ -389,42 +391,62 @@ public class StmtExecutorTest extends TestWithFeService {
         Assertions.assertTrue(delivered.stream().allMatch(status -> "first timeout".equals(status.getErrorMsg())));
     }
 
-    // The deferral gate (#67503): a coordinator is kept alive past GetFlightInfo only when the BE
-    // still depends on it (Coordinator.mustOutliveDispatch), and the execution timeout it
-    // ran with is frozen at that moment. SET_VAR hint values are reverted when execute() ends, so
-    // the idle reaper must not read the session value later.
-    @Test
-    public void testDeferForArrowFlightFreezesExecTimeoutInEffect() throws Exception {
-        // Only an Arrow Flight SQL session defers a query's coordinator.
+    // An Arrow Flight SQL session on which a query is about to run.
+    private ConnectContext flightContext(TUniqueId queryId) throws Exception {
         ConnectContext flightContext = ConnectContext.forFlight("test-peer-identity");
         flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
         flightContext.setEnv(connectContext.getEnv());
-        int savedIdleTimeout = Config.arrow_flight_deferred_query_idle_timeout_second;
-        flightContext.setQueryId(new TUniqueId(0x67503L, 0x1L));
-        try {
-            Config.arrow_flight_deferred_query_idle_timeout_second = 1;
-            flightContext.getSessionVariable().setQueryTimeoutS(1234);
-            StmtExecutor stmtExecutor = new StmtExecutor(flightContext,
-                    analyzeAndGetStmtByNereids("select 1", flightContext));
-            Assertions.assertFalse(stmtExecutor.isDeferredForArrowFlight());
-            Assertions.assertEquals(-1, stmtExecutor.getDeferredExecTimeoutS());
+        flightContext.setQueryId(queryId);
+        flightContext.setStartTime();
+        return flightContext;
+    }
 
-            stmtExecutor.deferForArrowFlight();
+    // A coordinator that has dispatched its query, whose rows stay on a backend that still needs it to
+    // produce them.
+    private static Coordinator deferredCoordinator(TUniqueId queryId) {
+        Coordinator coord = Mockito.mock(Coordinator.class);
+        Mockito.when(coord.mustOutliveDispatch()).thenReturn(true);
+        Mockito.when(coord.getQueryOptions()).thenReturn(new TQueryOptions());
+        Mockito.when(coord.getExecStatus()).thenReturn(Status.OK);
+        Mockito.when(coord.getBeToInstancesNum()).thenReturn(Maps.newTreeMap());
+        Mockito.when(coord.getBackendBrpcAddresses())
+                .thenReturn(Collections.singletonList(new TNetworkAddress("127.0.0.1", 8060)));
+        Mockito.when(coord.getResultParts()).thenReturn(Collections.singletonList(
+                BackendResultTestSupport.part(queryId, "127.0.0.1", 8070, 8060)));
+        return coord;
+    }
 
-            Assertions.assertTrue(stmtExecutor.isDeferredForArrowFlight());
-            Assertions.assertEquals(1234, stmtExecutor.getDeferredExecTimeoutS());
-            // the reaper's bound is floored at the frozen value ...
-            Assertions.assertEquals(1234_000L, FlightProtocolAdapter.deferredBoundMs(stmtExecutor,
-                    Config.arrow_flight_deferred_query_idle_timeout_second));
-            // ... even after the session value moved on, as it does when a SET_VAR hint is reverted
-            flightContext.getSessionVariable().setQueryTimeoutS(5);
-            Assertions.assertEquals(1234, stmtExecutor.getDeferredExecTimeoutS());
-            Assertions.assertEquals(1234_000L, FlightProtocolAdapter.deferredBoundMs(stmtExecutor,
-                    Config.arrow_flight_deferred_query_idle_timeout_second));
-        } finally {
-            flightContext.closeFlightSqlDeferredExecutors();
-            Config.arrow_flight_deferred_query_idle_timeout_second = savedIdleTimeout;
-        }
+    // What executeAndSendResult does once the coordinator has dispatched the query of the session.
+    private static BackendResult handOverResult(StmtExecutor executor, Coordinator coord) {
+        executor.setCoord(coord);
+        Deencapsulation.setField(executor, "planner", Mockito.mock(Planner.class));
+        executor.updateProfile(false);
+        executor.handOverBackendResult();
+        BackendResult result = executor.getBackendResult();
+        Assertions.assertSame(result, FlightProtocolAdapter.of(executor.getContext()).getRequestResult());
+        Assertions.assertTrue(result.needsFrontend());
+        return result;
+    }
+
+    // A result left on the backends records the execution timeout its query runs with, which floors the
+    // bound of the idle reaper (#67503). SET_VAR hint values are reverted when execute() ends, so the
+    // reaper must not read the session value later.
+    @Test
+    public void testABackendResultRecordsTheExecTimeoutInEffect() throws Exception {
+        TUniqueId queryId = new TUniqueId(0x67503L, 0x1L);
+        ConnectContext flightContext = flightContext(queryId);
+        flightContext.getSessionVariable().setQueryTimeoutS(1234);
+        StmtExecutor stmtExecutor = new StmtExecutor(flightContext,
+                analyzeAndGetStmtByNereids("select 1", flightContext));
+        Assertions.assertNull(stmtExecutor.getBackendResult());
+
+        BackendResult result = handOverResult(stmtExecutor, deferredCoordinator(queryId));
+
+        Assertions.assertEquals(1234, result.execTimeoutS());
+        // Even after the session value moved on, as it does when a SET_VAR hint is reverted.
+        flightContext.getSessionVariable().setQueryTimeoutS(5);
+        Assertions.assertEquals(1234, result.execTimeoutS());
+        result.close();
     }
 
     // A deferred query is finalized after the session may have run another statement -- a SET of the
@@ -432,75 +454,56 @@ public class StmtExecutorTest extends TestWithFeService {
     // unregistered under its own id (its registration, and the user's instance count, would leak
     // otherwise) and the reaper counts from its own start.
     @Test
-    public void testDeferForArrowFlightFreezesTheQueryIdAndStartTime() throws Exception {
-        ConnectContext flightContext = ConnectContext.forFlight("test-peer-identity");
-        flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
-        flightContext.setEnv(connectContext.getEnv());
+    public void testABackendResultRecordsTheQueryIdAndStartTime() throws Exception {
         TUniqueId deferredId = new TUniqueId(0x67966L, 0x1L);
         TUniqueId laterId = new TUniqueId(0x67966L, 0x2L);
-        flightContext.setQueryId(deferredId);
-        flightContext.setStartTime();
+        ConnectContext flightContext = flightContext(deferredId);
         long deferredStart = flightContext.getStartTime();
-        Coordinator coord = Mockito.mock(Coordinator.class);
-        Mockito.when(coord.getQueryOptions()).thenReturn(new TQueryOptions());
-        QeProcessorImpl.INSTANCE.registerQuery(deferredId, new QeProcessorImpl.QueryInfo(flightContext, "select 1", coord));
+        Coordinator coord = deferredCoordinator(deferredId);
+        QeProcessorImpl.INSTANCE.registerQuery(deferredId,
+                new QeProcessorImpl.QueryInfo(flightContext, "select 1", coord));
         try {
             StmtExecutor stmtExecutor = new StmtExecutor(flightContext,
                     analyzeAndGetStmtByNereids("select 1", flightContext));
-            Assertions.assertNull(stmtExecutor.getDeferredQueryId());
-            Assertions.assertEquals(-1L, stmtExecutor.getDeferredStartTimeMs());
 
-            stmtExecutor.deferForArrowFlight();
-            Assertions.assertEquals(deferredId, stmtExecutor.getDeferredQueryId());
-            Assertions.assertEquals(deferredStart, stmtExecutor.getDeferredStartTimeMs());
-            Assertions.assertEquals(Lists.newArrayList(stmtExecutor), flightContext.getFlightSqlDeferredExecutors());
+            BackendResult result = handOverResult(stmtExecutor, coord);
+            Assertions.assertEquals(deferredId, result.queryId());
+            Assertions.assertEquals(deferredStart, result.startTimeMs());
 
             // Another statement of the session, before the deferred query is finalized.
             flightContext.setQueryId(laterId);
             flightContext.setStartTime();
-            Assertions.assertEquals(deferredId, stmtExecutor.getDeferredQueryId());
-            Assertions.assertEquals(deferredStart, stmtExecutor.getDeferredStartTimeMs());
+            Assertions.assertEquals(deferredId, result.queryId());
+            Assertions.assertEquals(deferredStart, result.startTimeMs());
 
             Assertions.assertSame(coord, QeProcessorImpl.INSTANCE.getCoordinator(deferredId));
-            flightContext.closeFlightSqlDeferredExecutors();
+            result.close();
             Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(deferredId));
-            Assertions.assertTrue(flightContext.getFlightSqlDeferredExecutors().isEmpty());
         } finally {
             QeProcessorImpl.INSTANCE.unregisterQuery(deferredId);
-            flightContext.closeFlightSqlDeferredExecutors();
         }
     }
 
-    // A deferred query is a closed object from the moment it is deferred (see FlightProtocolAdapter):
-    // it is finalized after the session has moved on, and from whatever thread. Its profile was
-    // published as RUNNING when it was deferred; the final update follows that decision, whatever
+    // A deferred query is a closed object from the moment its result is handed over (see
+    // FlightProtocolAdapter): it is finalized after the session has moved on, and from whatever thread.
+    // Its profile was published as RUNNING before that; the final update follows that decision, whatever
     // enable_profile says by then (a SET_VAR hint reverted, a SET of the SetSessionOptions action),
     // and adds only what ends the query: what the session's later statements did to its query id,
     // start time, database, state and variables does not reach the record.
     @Test
     public void testADeferredQueryIsFinalizedFromItsOwnRecordNotTheSessions() throws Exception {
-        ConnectContext flightContext = ConnectContext.forFlight("test-peer-identity");
-        flightContext.setCurrentUserIdentity(connectContext.getCurrentUserIdentity());
-        flightContext.setEnv(connectContext.getEnv());
+        TUniqueId deferredId = new TUniqueId(0x67966L, 0x3L);
+        ConnectContext flightContext = flightContext(deferredId);
         flightContext.setDatabase("testDb");
         flightContext.getSessionVariable().enableProfile = true;
-        TUniqueId deferredId = new TUniqueId(0x67966L, 0x3L);
-        flightContext.setQueryId(deferredId);
-        flightContext.setStartTime();
-        Coordinator coord = Mockito.mock(Coordinator.class);
-        Mockito.when(coord.getQueryOptions()).thenReturn(new TQueryOptions());
-        Mockito.when(coord.getExecStatus()).thenReturn(Status.OK);
-        Mockito.when(coord.getBeToInstancesNum()).thenReturn(Maps.newTreeMap());
+        Coordinator coord = deferredCoordinator(deferredId);
         QeProcessorImpl.INSTANCE.registerQuery(deferredId,
                 new QeProcessorImpl.QueryInfo(flightContext, "select 1", coord));
         flightContext.setThreadLocalInfo();
         try {
             StmtExecutor stmtExecutor = new StmtExecutor(flightContext,
                     analyzeAndGetStmtByNereids("select 1", flightContext));
-            stmtExecutor.setCoord(coord);
-            // What executeAndSendResult does: the RUNNING summary, then the deferral.
-            stmtExecutor.updateProfile(false);
-            stmtExecutor.deferForArrowFlight();
+            BackendResult result = handOverResult(stmtExecutor, coord);
             RuntimeProfile summary = stmtExecutor.getProfile().getSummaryProfile().getSummary();
             Assertions.assertEquals(DebugUtil.printId(deferredId), summary.getInfoString(SummaryProfile.PROFILE_ID));
             Assertions.assertEquals("testDb", summary.getInfoString(SummaryProfile.DEFAULT_DB));
@@ -518,7 +521,7 @@ public class StmtExecutorTest extends TestWithFeService {
             // Finalized from a thread that runs no command of the session (the timeout checker's,
             // say): the session's context is not the thread's.
             connectContext.setThreadLocalInfo();
-            flightContext.closeFlightSqlDeferredExecutors();
+            result.close();
             Mockito.verify(coord).close();
             Assertions.assertNull(QeProcessorImpl.INSTANCE.getCoordinator(deferredId));
             // Finished under the decision it was published under ...
@@ -530,37 +533,32 @@ public class StmtExecutorTest extends TestWithFeService {
         } finally {
             connectContext.setThreadLocalInfo();
             QeProcessorImpl.INSTANCE.unregisterQuery(deferredId);
-            flightContext.closeFlightSqlDeferredExecutors();
         }
     }
 
     // Arrow Flight SQL keeps a query's coordinator alive across GetFlightInfo -> DoGet (see #62259);
-    // it is released later by finalizeArrowFlightQuery(), which closes the coordinator and then
+    // it is released later with the query's result, which closes the coordinator and then
     // unregisters the query. The close and the unregister must be independent: if coord.close()
     // throws, the query registration must still be released (the try/finally), otherwise the query
     // leaks in QeProcessorImpl forever. The thrown error is expected to propagate to the caller
-    // (ConnectContext.closeFlightSqlDeferredExecutors), which catches and logs it.
+    // (FlightProtocolAdapter), which catches and logs it.
     @Test
-    public void testFinalizeArrowFlightQueryUnregistersQueryEvenIfCoordCloseThrows() throws Exception {
-        StmtExecutor stmtExecutor = new StmtExecutor(connectContext, "");
+    public void testClosingADeferredResultUnregistersQueryEvenIfCoordCloseThrows() throws Exception {
         TUniqueId queryId = new TUniqueId(0x6226259L, 0x62259L);
-        connectContext.setQueryId(queryId);
+        ConnectContext flightContext = flightContext(queryId);
+        StmtExecutor stmtExecutor = new StmtExecutor(flightContext, "");
 
-        Coordinator coord = Mockito.mock(Coordinator.class);
-        Mockito.when(coord.getQueryOptions()).thenReturn(new TQueryOptions());
+        Coordinator coord = deferredCoordinator(queryId);
         Mockito.doThrow(new RuntimeException("coord close failed")).when(coord).close();
-        stmtExecutor.setCoord(coord);
 
         // Simulate the in-flight query whose results DoGet is still pulling.
         QeProcessorImpl.INSTANCE.registerQuery(queryId, new QeProcessorImpl.QueryInfo(coord));
         Assertions.assertNotNull(QeProcessorImpl.INSTANCE.getCoordinator(queryId));
+        BackendResult result = handOverResult(stmtExecutor, coord);
 
-        try {
-            stmtExecutor.finalizeArrowFlightQuery();
-            Assertions.fail("expected coord.close() failure to propagate after the query is unregistered");
-        } catch (RuntimeException e) {
-            Assertions.assertEquals("coord close failed", e.getMessage());
-        }
+        RuntimeException e = Assertions.assertThrows(RuntimeException.class, result::close,
+                "expected coord.close() failure to propagate after the query is unregistered");
+        Assertions.assertEquals("coord close failed", e.getMessage());
 
         // The coordinator close was attempted (releases SplitSource + query queue slot) ...
         Mockito.verify(coord).close();
@@ -935,8 +933,6 @@ public class StmtExecutorTest extends TestWithFeService {
         FlightProtocolAdapter flightAdapter = flight ? new FlightProtocolAdapter("profile-replan-test") : null;
         if (flight) {
             Mockito.doReturn(flightAdapter).when(context).getProtocolAdapter();
-            Mockito.doAnswer(invocation -> flightAdapter.returnsResultFromLocal(context))
-                    .when(context).isReturnResultFromLocal();
         }
         context.setSessionVariable(session);
         Mockito.doReturn(Mockito.mock(ResultSender.class)).when(context).getResultSender();
@@ -974,7 +970,6 @@ public class StmtExecutorTest extends TestWithFeService {
         Mockito.doAnswer(invocation -> {
             TUniqueId queryId = invocation.getArgument(0);
             context.setQueryId(queryId);
-            context.getProtocolAdapter().beforeAttempt(context);
             context.setStartTime();
             profile.getSummaryProfile().setQueryBeginTime(context.getStartTime());
             if (attempts.incrementAndGet() > 1) {
@@ -1046,6 +1041,10 @@ public class StmtExecutorTest extends TestWithFeService {
             Mockito.when(coordinator.getExecutionProfile()).thenReturn(execution);
             Mockito.when(coordinator.getExecStatus()).thenReturn(Status.OK);
             Mockito.when(coordinator.mustOutliveDispatch()).thenReturn("FLIGHT_DEFERRED".equals(outcome));
+            if (flight) {
+                Mockito.when(coordinator.getResultParts()).thenReturn(Collections.singletonList(
+                        BackendResultTestSupport.part(queryId, "127.0.0.1", 8070, 8060)));
+            }
             Mockito.when(coordinator.getNext()).thenAnswer(fetch -> {
                 if (fetchFailure && executions.size() == 1) {
                     String failedText = profile.getProfileByLevel();
@@ -1072,7 +1071,6 @@ public class StmtExecutorTest extends TestWithFeService {
                     QeProcessorImpl.INSTANCE.registerQueryFinishCallback(DebugUtil.printId(queryId),
                             failedAttemptCallbacks::incrementAndGet);
                     if (flight) {
-                        Assertions.assertFalse(context.isReturnResultFromLocal());
                         Assertions.assertFalse(execution.isCompleted());
                     }
                     if (fetchFailure) {
@@ -1083,16 +1081,14 @@ public class StmtExecutorTest extends TestWithFeService {
                     }
                     throw new UserException(SystemInfoService.NO_SCAN_NODE_BACKEND_AVAILABLE_MSG);
                 }
-                if (flight) {
-                    // As the coordinator does for a query whose results stay on the BEs.
-                    context.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(queryId,
-                            new TNetworkAddress("127.0.0.1", 8070), new TNetworkAddress("127.0.0.1", 8060),
-                            new ArrayList<>()));
-                }
+                // The failed attempt handed over no result.
+                Assertions.assertNull(executor.getBackendResult());
                 return null;
             }).when(coordinator).exec();
         };
-        Mockito.when(factory.createCoordinator(Mockito.eq(context), Mockito.eq(planner), Mockito.any()))
+        ResultDelivery resultDelivery = flight ? ResultDelivery.PULLED : ResultDelivery.RELAYED;
+        Mockito.when(factory.createCoordinator(Mockito.eq(context), Mockito.eq(planner), Mockito.any(),
+                        Mockito.eq(resultDelivery)))
                 .thenAnswer(invocation -> {
                     Coordinator coordinator = Mockito.mock(Coordinator.class);
                     configureCoordinator.configure(coordinator);
@@ -1122,16 +1118,17 @@ public class StmtExecutorTest extends TestWithFeService {
                             QeProcessorImpl.INSTANCE.getCoordinator(successful.getQueryId()));
                     // The result stays on the BEs, so the query's cancellation route was registered.
                     Mockito.verify(executor.getCoord()).getBackendBrpcAddresses();
-                    Assertions.assertEquals("FLIGHT_DEFERRED".equals(outcome), executor.isDeferredForArrowFlight());
-                    if (executor.isDeferredForArrowFlight()) {
+                    BackendResult result = executor.getBackendResult();
+                    Assertions.assertSame(result, flightAdapter.getRequestResult());
+                    Assertions.assertEquals(successful.getQueryId(), result.queryId());
+                    Assertions.assertEquals("FLIGHT_DEFERRED".equals(outcome), result.needsFrontend());
+                    if (result.needsFrontend()) {
                         JsonObject pending = JsonParser.parseString(profile.getSummaryProfile().getExecutionSummary()
                                 .getInfoString(SummaryProfile.QUERY_RETRY_DETAILS)).getAsJsonObject();
                         Assertions.assertEquals(1, pending.size());
                         Assertions.assertFalse(pending.has(DebugUtil.printId(successful.getQueryId())));
-                        flightAdapter.closeDeferredExecutors();
-                    } else {
-                        executor.finalizeQuery();
                     }
+                    result.close();
                     Assertions.assertEquals(1, failedAttemptCallbacks.get());
                 }
                 Assertions.assertTrue(successful.getQueryFinishTime() > 0);
@@ -1186,7 +1183,7 @@ public class StmtExecutorTest extends TestWithFeService {
                     finalAttempt.get("state").getAsString());
             // Every dispatch, including a replanned query, now obtains its coordinator from the same factory.
             Mockito.verify(factory, Mockito.times(executions.size())).createCoordinator(
-                    Mockito.eq(context), Mockito.eq(planner), Mockito.any());
+                    Mockito.eq(context), Mockito.eq(planner), Mockito.any(), Mockito.eq(resultDelivery));
             Assertions.assertNotEquals(Long.MAX_VALUE, profile.getQueryFinishTimestamp());
             Assertions.assertEquals(context.getStartTime(), profile.getSummaryProfile().getQueryBeginTime());
             for (ExecutionProfile execution : executions) {
@@ -1249,7 +1246,8 @@ public class StmtExecutorTest extends TestWithFeService {
         List<ExecutionProfile> executions = Lists.newArrayList();
         ProfileManager manager = ProfileManager.getInstance();
         EnvFactory factory = Mockito.mock(EnvFactory.class);
-        Mockito.when(factory.createCoordinator(Mockito.eq(context), Mockito.eq(planner), Mockito.any()))
+        Mockito.when(factory.createCoordinator(Mockito.eq(context), Mockito.eq(planner), Mockito.any(),
+                        Mockito.eq(ResultDelivery.RELAYED)))
                 .thenAnswer(invocation -> {
                     TUniqueId queryId = context.queryId();
                     boolean firstAttempt = executions.isEmpty();

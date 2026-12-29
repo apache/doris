@@ -109,7 +109,6 @@ qe/AuditLogHelper.java org.apache.doris.mysql.MysqlCommand
 qe/BootstrapPasswordGuard.java org.apache.doris.mysql.MysqlCommand
 qe/ConnectContext.java org.apache.doris.arrowflight.protocol.FlightProtocolAdapter
 qe/ConnectContext.java org.apache.doris.arrowflight.results.FlightSqlChannel
-qe/ConnectContext.java org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation
 qe/ConnectContext.java org.apache.doris.mysql.DummyMysqlChannel
 qe/ConnectContext.java org.apache.doris.mysql.MysqlCapability
 qe/ConnectContext.java org.apache.doris.mysql.MysqlChannel
@@ -122,7 +121,6 @@ qe/ConnectContext.java org.xnio.StreamConnection
 qe/ConnectProcessor.java org.apache.doris.mysql.MysqlCommand
 qe/ConnectProcessor.java org.apache.doris.mysql.MysqlServerStatusFlag
 qe/ConnectProcessor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
-qe/Coordinator.java org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation
 qe/CoordinatorContext.java org.apache.doris.mysql.MysqlCommand
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlProto
 qe/FEOpExecutor.java org.apache.doris.mysql.MysqlResultSetEndPacket
@@ -133,12 +131,10 @@ qe/QueryState.java org.apache.doris.mysql.MysqlEofPacket
 qe/QueryState.java org.apache.doris.mysql.MysqlErrPacket
 qe/QueryState.java org.apache.doris.mysql.MysqlOkPacket
 qe/QueryState.java org.apache.doris.mysql.MysqlPacket
-qe/StmtExecutor.java org.apache.doris.arrowflight.FlightSqlQueryCancellation
 qe/StmtExecutor.java org.apache.doris.mysql.FieldInfo
 qe/StmtExecutor.java org.apache.doris.mysql.MysqlCommand
 qe/StmtExecutor.java org.apache.doris.mysql.protocol.MysqlProtocolAdapter
 qe/protocol/ResultSender.java org.apache.doris.mysql.FieldInfo
-service/FrontendServiceImpl.java org.apache.doris.arrowflight.FlightSqlQueryCancellation
 service/FrontendServiceImpl.java org.apache.doris.qe.MysqlConnectProcessor
 tls/server/OssFeServerStarterProvider.java org.apache.doris.arrowflight.DorisFlightSqlService
 tls/server/OssFeServerStarterProvider.java org.apache.doris.mysql.MysqlServer

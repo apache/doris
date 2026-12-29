@@ -96,7 +96,6 @@ import org.apache.thrift.TException;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
@@ -112,9 +111,6 @@ public abstract class ConnectProcessor {
     private static final Logger LOG = LogManager.getLogger(ConnectProcessor.class);
     protected final ConnectContext ctx;
     protected StmtExecutor executor;
-    // Executors of this request whose query result stays on the backend for the client to pull;
-    // they are finalized when the request is closed. Only an Arrow Flight SQL session has any.
-    protected ArrayList<StmtExecutor> returnResultFromRemoteExecutor = new ArrayList<>();
 
     public ConnectProcessor(ConnectContext context) {
         this.ctx = context;
@@ -378,9 +374,6 @@ public abstract class ConnectProcessor {
 
                 try {
                     executor.execute();
-                    if (!ctx.isReturnResultFromLocal()) {
-                        returnResultFromRemoteExecutor.add(executor);
-                    }
                     // A statement that ran is audited whether or not the request goes on: the Flight
                     // adapter refuses a result that is not the last statement's after the statement
                     // executed, and the refusal is what the audit row then records (State=ERR with

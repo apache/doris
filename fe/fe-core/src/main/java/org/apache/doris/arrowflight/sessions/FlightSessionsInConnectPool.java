@@ -139,8 +139,8 @@ public class FlightSessionsInConnectPool implements FlightSessionsManager {
         LOG.info("close arrow flight sql session by client, connection id: {}, user: {}, remote: {}, token id: {}",
                 connectContext.getConnectionId(), connectContext.getQualifiedUser(),
                 connectContext.getRemoteHostPortString(), TokenMasker.tokenId(peerIdentity));
-        // The way a MySQL connection ends on its client's COM_QUIT: the channel's cached results, the
-        // deferred executors and the transaction are released and the pool's slots given back
+        // The way a MySQL connection ends on its client's COM_QUIT: the channel's cached results, a
+        // result still open on the backends and the transaction are released and the pool's slots given back
         // (unregisterConnection), and the session's temporary tables are dropped. A Flight session's
         // commands need not run on the thread that closes it, so a statement that is still running
         // is cancelled as well: no client will take its result.

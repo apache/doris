@@ -35,7 +35,10 @@ import org.apache.doris.qe.ConnectProcessor;
 import org.apache.doris.qe.ConnectScheduler;
 import org.apache.doris.qe.PreparedStatementContext;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.BackendResultTestSupport;
 import org.apache.doris.qe.protocol.RecordingMysqlChannel;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TResultSinkType;
 import org.apache.doris.thrift.TUniqueId;
@@ -50,6 +53,7 @@ import org.mockito.InOrder;
 import org.mockito.Mockito;
 
 import java.nio.ByteBuffer;
+import java.util.Collections;
 
 /**
  * A MySQL connection, a proxy context on the master and an internal context are all a
@@ -83,9 +87,6 @@ public class MysqlProtocolAdapterTest {
 
         // What only an Arrow Flight SQL session has is absent, not stubbed.
         Assertions.assertNull(ctx.getPeerIdentity());
-        Assertions.assertTrue(ctx.isReturnResultFromLocal());
-        Assertions.assertTrue(ctx.getFlightSqlDeferredExecutors().isEmpty());
-        ctx.closeFlightSqlDeferredExecutors();
         Assertions.assertThrows(IllegalStateException.class, ctx::getFlightSqlChannel);
         Assertions.assertThrows(IllegalStateException.class, () -> FlightProtocolAdapter.of(ctx));
     }
@@ -276,10 +277,10 @@ public class MysqlProtocolAdapterTest {
         Assertions.assertTrue(protocol.canReplayForwardedQueryResult());
         Assertions.assertTrue(protocol.supportsFeSideResult());
         Assertions.assertTrue(protocol.supportsShortCircuitPointQuery());
-        // The result always comes through this frontend, whatever the statement does.
-        Assertions.assertTrue(ctx.isReturnResultFromLocal());
-        protocol.beforeQuery(ctx);
-        Assertions.assertTrue(ctx.isReturnResultFromLocal());
+        // The result always comes through this frontend; one left on the backends has no way to the client.
+        Assertions.assertEquals(ResultDelivery.RELAYED, protocol.resultDelivery());
+        BackendResult onBackends = BackendResultTestSupport.resultIn(Collections.emptyList(), Collections.emptyList());
+        Assertions.assertThrows(IllegalStateException.class, () -> protocol.acceptBackendResult(ctx, onBackends));
 
         // The FE-side path is taken for a query, not for COM_STMT_EXECUTE.
         Assertions.assertTrue(ctx.supportHandleByFe());
@@ -303,11 +304,6 @@ public class MysqlProtocolAdapterTest {
 
         // A failed query may be retried while none of its packets reached the client ...
         channel.sendOnePacket(ByteBuffer.wrap(new byte[] {2}));
-        Assertions.assertTrue(protocol.canRetryQuery(ctx));
-        // (a replanned attempt starts without touching the channel: the result of every attempt
-        // is relayed by this frontend, there is nothing of the failed one to withdraw)
-        protocol.beforeAttempt(ctx);
-        Assertions.assertEquals(1, channel.getOutbound().size());
         Assertions.assertTrue(protocol.canRetryQuery(ctx));
         // ... and not once one was flushed to the socket.
         channel.flush();

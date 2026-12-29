@@ -42,6 +42,7 @@ import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.ShowResultSet;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.protocol.ProtocolAdapter;
+import org.apache.doris.qe.protocol.ResultDelivery;
 import org.apache.doris.thrift.TMasterOpRequest;
 import org.apache.doris.thrift.TResultSinkType;
 
@@ -116,6 +117,11 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
     }
 
     @Override
+    public ResultDelivery resultDelivery() {
+        return ResultDelivery.RELAYED;
+    }
+
+    @Override
     public boolean supportsSqlCacheReplay() {
         return true;
     }
@@ -153,22 +159,6 @@ public class MysqlProtocolAdapter implements ProtocolAdapter {
     @Override
     public void beforeStatement(ConnectContext ctx) {
         resetResult();
-    }
-
-    @Override
-    public void beforeAttempt(ConnectContext ctx) {
-        // The result of every attempt is relayed by this frontend; a failed attempt registers
-        // nothing for the client that the next one would have to drop.
-    }
-
-    @Override
-    public void beforeQuery(ConnectContext ctx) {
-        // The rows are relayed through the channel as the coordinator fetches them.
-    }
-
-    @Override
-    public boolean returnsResultFromLocal(ConnectContext ctx) {
-        return true;
     }
 
     /**

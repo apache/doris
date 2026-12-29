@@ -27,7 +27,6 @@ import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedQuery
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.PreparedUpload;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.QueryMetadata;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter.UploadDeadline;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.results.FlightSqlResultCacheEntry;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.catalog.Env;
@@ -45,8 +44,9 @@ import org.apache.doris.qe.ConnectContext;
 import org.apache.doris.qe.QueryState;
 import org.apache.doris.qe.QueryState.MysqlStateType;
 import org.apache.doris.qe.StmtExecutor;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
-import org.apache.doris.thrift.TUniqueId;
 import org.apache.doris.tls.server.TlsProtocolSet;
 
 import com.google.common.base.Preconditions;
@@ -260,17 +260,18 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         });
     }
 
-    // What a request answers GetFlightInfo with, and the executor of its last statement and where that
-    // statement left its result -- taken before the processor's close clears them from the session.
+    // What a request answers GetFlightInfo with, and the executor of its last statement -- taken before
+    // the processor's close clears it from the session -- and the result that statement left on the
+    // backends, null when its result is on this frontend.
     private static final class ExecutedQuery {
         private final FlightInfo info;
         private final StmtExecutor executor;
-        private final boolean resultFromLocal;
+        private final BackendResult backendResult;
 
-        private ExecutedQuery(FlightInfo info, StmtExecutor executor, boolean resultFromLocal) {
+        private ExecutedQuery(FlightInfo info, StmtExecutor executor, BackendResult backendResult) {
             this.info = info;
             this.executor = executor;
-            this.resultFromLocal = resultFromLocal;
+            this.backendResult = backendResult;
         }
     }
 
@@ -281,16 +282,16 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
 
     private ExecutedQuery executeQueryStatement(String peerIdentity, ConnectContext connectContext, String query,
             FlightDescriptor descriptor, FlightSqlQuerySchema.ExecutionBinding binding) {
-        // Until this request begins, the session's endpoints are those of the previous request, whose
-        // results a client may still be pulling.
+        // Until this request begins, the session's result is that of the previous request, which a client
+        // may still be pulling.
         boolean begun = false;
         try {
             Preconditions.checkState(null != connectContext);
             Preconditions.checkState(!query.isEmpty());
-            // Drops what the previous request left on the session: its deferred coordinator (Arrow
-            // Flight keeps it alive across GetFlightInfo -> DoGet so the BE can fetch external-table
-            // splits during DoGet, and by now that DoGet is done, #62259), a result no
-            // getStreamStatement took away, and its endpoints.
+            // Drops what the previous request left on the session: a result on the backends that is still
+            // open (its coordinator is kept alive across GetFlightInfo -> DoGet so the BE can fetch
+            // external-table splits during DoGet, and by now that DoGet is done, #62259), and a result
+            // on this frontend that no getStreamStatement took away.
             FlightProtocolAdapter.of(connectContext).beginRequest();
             begun = true;
             try (FlightSqlConnectProcessor flightSQLConnectProcessor = new FlightSqlConnectProcessor(connectContext)) {
@@ -304,7 +305,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                 }
 
                 StmtExecutor executor = connectContext.getExecutor();
-                if (connectContext.isReturnResultFromLocal()) {
+                BackendResult backendResult = FlightProtocolAdapter.of(connectContext).getRequestResult();
+                if (backendResult == null) {
                     // set/use etc. stmt returns an OK result by default.
                     if (connectContext.getFlightSqlChannel().resultNum() == 0) {
                         // a random query id and add empty results
@@ -316,7 +318,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                                 .setStatementHandle(handle).build();
                         return new ExecutedQuery(getFlightInfoForSchema(ticketStatement, descriptor,
                                 connectContext.getFlightSqlChannel().getResult(queryId).getVectorSchemaRoot()
-                                        .getSchema()), executor, true);
+                                        .getSchema()), executor, null);
                     } else {
                         // A Flight Sql request can only contain one statement that returns result,
                         // otherwise expected thrown exception during execution.
@@ -332,11 +334,11 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                         return new ExecutedQuery(getFlightInfoForSchema(ticketStatement, descriptor,
                                 connectContext.getFlightSqlChannel()
                                         .getResult(DebugUtil.printId(connectContext.queryId()))
-                                        .getVectorSchemaRoot().getSchema()), executor, true);
+                                        .getVectorSchemaRoot().getSchema()), executor, null);
                     }
                 } else {
                     // Now only query stmt will pull results from BE.
-                    flightSQLConnectProcessor.fetchArrowFlightSchema(5000);
+                    flightSQLConnectProcessor.fetchArrowFlightSchema(backendResult, 5000);
                     if (flightSQLConnectProcessor.getArrowSchema() == null) {
                         throw CallStatus.INTERNAL.withDescription("fetch arrow flight schema is null")
                                 .toRuntimeException();
@@ -347,17 +349,18 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                             env.getClusterId(), System.currentTimeMillis(),
                             Config.arrow_flight_ticket_lifetime_seconds);
                     List<FlightEndpoint> endpoints = Lists.newArrayList();
-                    for (FlightSqlEndpointsLocation endpointLoc : connectContext.getFlightSqlEndpointsLocations()) {
-                        TUniqueId tid = endpointLoc.getFinstId();
-                        String ticketBody = DebugUtil.printId(tid) + "&"
-                                + endpointLoc.getResultInternalServiceAddr().hostname + "&"
-                                + endpointLoc.getResultInternalServiceAddr().port;
+                    for (BackendResult.Part part : backendResult.parts()) {
+                        TNetworkAddress internalAddress = part.backend().getBrpcAddress();
+                        TNetworkAddress flightAddress = part.backend().getArrowFlightAddress();
+                        TNetworkAddress publicAddress = flightSQLConnectProcessor.getPublicAddress(part);
+                        String ticketBody = DebugUtil.printId(part.resultId()) + "&"
+                                + internalAddress.hostname + "&" + internalAddress.port;
                         final ByteString handle = ByteString.copyFromUtf8(signer.sign(ticketBody));
                         TicketStatementQuery ticketStatement = TicketStatementQuery.newBuilder()
                                 .setStatementHandle(handle).build();
                         Ticket ticket = new Ticket(Any.pack(ticketStatement).toByteArray());
                         Location location;
-                        if (endpointLoc.getResultPublicAccessAddr().isSetHostname()) {
+                        if (publicAddress != null) {
                             // In a production environment, it is often inconvenient to expose Doris BE nodes
                             // to the external network.
                             // However, a reverse proxy (such as nginx) can be added to all Doris BE nodes,
@@ -366,16 +369,13 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                             // The query results of Arrow Flight SQL will be randomly saved on a Doris BE node.
                             // If it is different from the Doris BE node randomly routed by nginx,
                             // data forwarding needs to be done inside the Doris BE node.
-                            if (endpointLoc.getResultPublicAccessAddr().isSetPort()) {
-                                location = createAdvertisedLocation(endpointLoc.getResultPublicAccessAddr().hostname,
-                                        endpointLoc.getResultPublicAccessAddr().port);
+                            if (publicAddress.isSetPort()) {
+                                location = createAdvertisedLocation(publicAddress.hostname, publicAddress.port);
                             } else {
-                                location = createAdvertisedLocation(endpointLoc.getResultPublicAccessAddr().hostname,
-                                        endpointLoc.getResultFlightServerAddr().port);
+                                location = createAdvertisedLocation(publicAddress.hostname, flightAddress.port);
                             }
                         } else {
-                            location = createAdvertisedLocation(endpointLoc.getResultFlightServerAddr().hostname,
-                                    endpointLoc.getResultFlightServerAddr().port);
+                            location = createAdvertisedLocation(flightAddress.hostname, flightAddress.port);
                         }
                         // By default, the query results of all BE nodes will be aggregated to one BE node.
                         // ADBC Client will only receive one endpoint and pull data from the BE node
@@ -386,30 +386,27 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
                     }
                     // TODO Set in BE callback after query end, Client will not callback.
                     return new ExecutedQuery(new FlightInfo(flightSQLConnectProcessor.getArrowSchema(), descriptor,
-                            endpoints, -1, -1), executor, false);
+                            endpoints, -1, -1), executor, backendResult);
                 }
             }
         } catch (Throwable e) {
             // GetFlightInfo failed (e.g. the BE Arrow schema fetch above timed out or returned an
-            // error) after this query's coordinator may already have been deferred during planning.
-            // No FlightInfo is returned, so no DoGet will ever pull this query's results; cancel the
-            // query on the backends and finalize the deferred coordinator now (releasing its
-            // external-table batch SplitSource, query queue slot and query registration) instead of
-            // leaking it until the next query starts or the connection is torn down. The previous
-            // query's deferred coordinator was already finalized at the top of this method, so this
-            // only closes this failed query. See #62259.
+            // error) after this request's query may already have been dispatched. No FlightInfo is
+            // returned, so no DoGet will ever pull its rows: cancel the query on the backends, where it
+            // would otherwise run on until the BE's result buffer timer, and release what this frontend
+            // still holds for it (an external-table batch SplitSource, the query queue slot and the
+            // query registration, #62259) instead of keeping it until the next request.
             String errMsg = "get flight info statement failed, " + e.getMessage() + ", " + Util.getRootCauseMessage(e)
                     + ", error code: " + connectContext.getState().getErrorCode() + ", error msg: "
                     + connectContext.getState().getErrorMessage();
             Status cancelReason = new Status(TStatusCode.CANCELLED, errMsg);
-            List<TUniqueId> cancelled = connectContext.cancelFlightSqlDeferredExecutors(cancelReason);
-            if (begun) {
-                // No ticket is handed out for this request's results either, so no BE can report an early
-                // close of them. The request's queries that were not deferred have closed their coordinators
-                // already and would run on until the BE's result buffer timer: cancel them on all their BEs
-                // through the cancellation routes they registered, and drop the routes, which the session's
-                // next request no longer drops.
-                FlightSqlQueryCancellation.INSTANCE.cancelFailedRequest(connectContext, cancelled, cancelReason);
+            FlightProtocolAdapter adapter = FlightProtocolAdapter.of(connectContext);
+            BackendResult backendResult = adapter.getRequestResult();
+            // Before the request begins, the result is the previous request's, and only one that is still open
+            // is given up, as the next request ends it in any case. The client may still be pulling a closed
+            // one, and closing that stream early must still cancel its query.
+            if (begun || (backendResult != null && backendResult.isOpen())) {
+                adapter.abandonRequest(cancelReason);
             }
             LOG.error(errMsg, e);
             throw queryFailure(connectContext.getState(), errMsg, e);
@@ -492,7 +489,7 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         }
         // Another session's DDL can change the result after reanalysis but before execution
         // acquires table locks. Reject the actual schema before publishing a DoGet ticket.
-        boolean matches = schema == null || (executed.resultFromLocal
+        boolean matches = schema == null || (executed.backendResult == null
                 // A frontend-side result is a header of nullable strings, exactly as Prepare advertised it.
                 ? schema.equals(executed.info.getSchema())
                 // BE labels may carry the SQL text of an expression or a TVF prefix, and constant folding
@@ -502,14 +499,15 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
         if (!matches || connectContext.getPreparedQuery(preparedStatementId) != prepared) {
             connectContext.removePreparedQuery(preparedStatementId);
             try {
-                executed.executor.cancel(new Status(TStatusCode.CANCELLED, "prepared statement schema changed"));
+                if (executed.backendResult != null) {
+                    executed.backendResult.cancel(
+                            new Status(TStatusCode.CANCELLED, "prepared statement schema changed"));
+                }
             } catch (Exception e) {
                 LOG.warn("Failed to cancel Flight query after prepared schema changed", e);
             } finally {
                 // No DoGet will pull this result: drop what the request left behind as the next request
-                // would -- its deferred coordinator, the result cached on the channel and its endpoints --
-                // and, first, the cancellation routes of those endpoints, which the next request leaves.
-                FlightSqlQueryCancellation.INSTANCE.unregister(connectContext);
+                // would -- a result still open on the backends and the result cached on the channel.
                 FlightProtocolAdapter.of(connectContext).beginRequest();
             }
             throw CallStatus.NOT_FOUND.withDescription("Prepared statement schema changed; prepare again")
@@ -1043,8 +1041,8 @@ public class DorisFlightSqlProducer implements FlightSqlProducer, AutoCloseable 
 
     /**
      * Closes the session the way a MySQL client's COM_QUIT ends a connection: its ConnectContext
-     * leaves the pool (releasing the cached results, the deferred executors, the transaction and
-     * the temporary tables), a statement still running is cancelled, and every later call made
+     * leaves the pool (releasing the cached results, a result still open on the backends, the
+     * transaction and the temporary tables), a statement still running is cancelled, and every later call made
      * with the session's bearer token is refused as UNAUTHENTICATED, since the token is nothing but
      * the name the session had in the pool. The ADBC Flight SQL driver calls this from
      * Connection.Close() and the Flight SQL JDBC driver from Connection.close().

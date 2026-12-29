@@ -19,7 +19,6 @@ package org.apache.doris.arrowflight;
 
 import org.apache.doris.analysis.UserIdentity;
 import org.apache.doris.arrowflight.protocol.FlightProtocolAdapter;
-import org.apache.doris.arrowflight.results.FlightSqlEndpointsLocation;
 import org.apache.doris.arrowflight.sessions.FlightSessionsManager;
 import org.apache.doris.catalog.Column;
 import org.apache.doris.catalog.Env;
@@ -45,6 +44,10 @@ import org.apache.doris.qe.ShowResultSetMetaData;
 import org.apache.doris.qe.SqlModeHelper;
 import org.apache.doris.qe.StmtExecutor;
 import org.apache.doris.qe.VariableMgr;
+import org.apache.doris.qe.protocol.BackendResult;
+import org.apache.doris.qe.protocol.BackendResultTestSupport;
+import org.apache.doris.qe.protocol.BackendResultTestSupport.Query;
+import org.apache.doris.qe.protocol.RemoteResultCancellation;
 import org.apache.doris.rpc.BackendServiceProxy;
 import org.apache.doris.thrift.TNetworkAddress;
 import org.apache.doris.thrift.TStatusCode;
@@ -906,7 +909,8 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                                 flightContext.setDatabase("information_schema");
                                 adapter.beforeStatement(flightContext);
                                 if (remote) {
-                                    adapter.beforeQuery(flightContext);
+                                    adapter.acceptBackendResult(flightContext, BackendResultTestSupport.resultIn(
+                                            ImmutableList.of(), ImmutableList.of()));
                                     flightContext.setExecutor(executor);
                                 }
                                 return null;
@@ -930,6 +934,13 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         }
     }
 
+    // The result is on this frontend, on the backends, or there with the backends still needing this frontend.
+    private enum ResultLocation {
+        FRONTEND,
+        BACKENDS,
+        BACKENDS_NEEDING_FRONTEND
+    }
+
     @Test
     void executionSchemaDriftExpiresHandleAndCleansResults() throws Exception {
         Schema changed = new Schema(Arrays.asList(Field.nullable("id", new ArrowType.Int(64, true)),
@@ -937,33 +948,33 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
         StmtExecutor previous = flightContext.getExecutor();
         TUniqueId queryId = new TUniqueId(73L, 1L);
         TUniqueId resultId = new TUniqueId(73L, 2L);
+        TNetworkAddress backend = new TNetworkAddress("127.0.0.1", 8001);
+        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(flightContext);
         try {
-            for (boolean remote : Arrays.asList(true, false)) {
+            for (ResultLocation location : ResultLocation.values()) {
                 ActionCreatePreparedStatementResult result = prepare("SELECT id FROM schema_input");
                 CommandPreparedStatementQuery command = command(result);
                 StmtExecutor executor = executorWithLabels("id", "new_column");
+                Query query = Mockito.mock(Query.class);
                 FlightSqlConnectProcessor cleanup = new FlightSqlConnectProcessor(flightContext);
-                BackendServiceProxy cancelling = FlightSqlQueryCancellationTest.cancellingProxy(queryId);
+                BackendServiceProxy cancelling = BackendResultTestSupport.cancellingProxy(queryId);
                 try (MockedStatic<BackendServiceProxy> proxy = Mockito.mockStatic(BackendServiceProxy.class);
                         MockedConstruction<FlightSqlConnectProcessor> processors = Mockito.mockConstruction(
                                 FlightSqlConnectProcessor.class, (processor, context) -> {
                                     // Simulate replanning after another session changes the table, after schema
                                     // reanalysis.
                                     Mockito.doAnswer(invocation -> {
-                                        FlightProtocolAdapter adapter = FlightProtocolAdapter.of(flightContext);
                                         flightContext.getState().reset();
                                         adapter.beforeStatement(flightContext);
-                                        if (remote) {
-                                            adapter.beforeQuery(flightContext);
+                                        if (location != ResultLocation.FRONTEND) {
                                             // Its result stays on the BEs, so the query registers its route.
-                                            flightContext.addFlightSqlEndpointsLocation(
-                                                    FlightSqlQueryCancellationTest.endpoint(resultId));
-                                            FlightSqlQueryCancellation.INSTANCE.register(queryId,
-                                                    ImmutableList.of(resultId),
-                                                    ImmutableList.of(new TNetworkAddress("127.0.0.1", 8001)), 120);
+                                            RemoteResultCancellation.INSTANCE.register(queryId,
+                                                    ImmutableList.of(resultId), ImmutableList.of(backend), 120);
+                                            adapter.acceptBackendResult(flightContext,
+                                                    BackendResultTestSupport.resultOf(query, queryId, resultId,
+                                                            location == ResultLocation.BACKENDS_NEEDING_FRONTEND));
                                         }
                                         flightContext.setExecutor(executor);
-                                        flightContext.addFlightSqlDeferredExecutor(executor);
                                         return null;
                                     }).when(processor).handleQuery(Mockito.anyString());
                                     Mockito.when(processor.getArrowSchema()).thenReturn(changed);
@@ -977,24 +988,27 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                             () -> producer.getFlightInfoPreparedStatement(command, callContext,
                                     FlightDescriptor.command(new byte[0])));
                     Assertions.assertEquals(FlightStatusCode.NOT_FOUND, error.status().code());
-                    // No ticket names the result, so its route goes too; the executor cancelled the query already.
+                    // No ticket names the result, so its route goes too.
                     Assertions.assertEquals(TStatusCode.NOT_FOUND,
-                            FlightSqlQueryCancellation.INSTANCE.cancel(resultId).getStatusCode());
-                    Mockito.verify(cancelling, Mockito.never())
-                            .cancelPipelineXPlanFragmentAsync(Mockito.any(), Mockito.any(), Mockito.any());
+                            RemoteResultCancellation.INSTANCE.cancel(resultId).getStatusCode(), location.name());
                     Assertions.assertNull(flightContext.getExecutor());
                     Mockito.verify(processors.constructed().get(0)).close();
-                    InOrder cleanupOrder = Mockito.inOrder(executor);
-                    cleanupOrder.verify(executor).cancel(Mockito.any(Status.class));
-                    cleanupOrder.verify(executor).finalizeArrowFlightQuery();
+                    // The query is stopped through its coordinator while that is there, else on the BEs directly.
+                    InOrder cleanupOrder = Mockito.inOrder(query, cancelling);
+                    if (location == ResultLocation.BACKENDS_NEEDING_FRONTEND) {
+                        cleanupOrder.verify(query).cancel(Mockito.any(Status.class));
+                        cleanupOrder.verify(query).release();
+                    } else if (location == ResultLocation.BACKENDS) {
+                        cleanupOrder.verify(query).release();
+                        cleanupOrder.verify(cancelling).cancelPipelineXPlanFragmentAsync(Mockito.eq(backend),
+                                Mockito.eq(queryId), Mockito.any());
+                    }
+                    cleanupOrder.verifyNoMoreInteractions();
                     Assertions.assertEquals(0, flightContext.getFlightSqlChannel().resultNum());
-                    Assertions.assertTrue(flightContext.getFlightSqlEndpointsLocations().isEmpty());
+                    Assertions.assertNull(adapter.getRequestResult());
                     Assertions.assertNull(flightContext.getPreparedQuery(preparedId(result)));
-                    flightContext.closeFlightSqlDeferredExecutors();
-                    Mockito.verify(executor, Mockito.times(1)).finalizeArrowFlightQuery();
                 } finally {
-                    flightContext.closeFlightSqlDeferredExecutors();
-                    flightContext.getFlightSqlChannel().reset();
+                    adapter.beginRequest();
                     flightContext.removePreparedQuery(preparedId(result));
                 }
             }
@@ -1004,20 +1018,21 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
     }
 
     // Sends GetSchema for the first handle and GetFlightInfo for the second, both refused by the checks a prepared
-    // request runs before it executes, each after the previous request left a deferred coordinator, a result on
-    // this frontend and an endpoint. GetSchema is a metadata request and leaves them; GetFlightInfo is the next
-    // request of the session whatever its checks find, so it drops them first, as every GetFlightInfo does.
+    // request runs before it executes, each after the previous request left a result on the backends, which still
+    // need this frontend for it, and one on this frontend. GetSchema is a metadata request and leaves them;
+    // GetFlightInfo is the next request of the session whatever its checks find, so it drops them first, as every
+    // GetFlightInfo does.
     private void assertRefusedBeforeExecution(List<ActionCreatePreparedStatementResult> handles,
             FlightStatusCode code, boolean handleKept) {
         for (boolean execute : Arrays.asList(false, true)) {
             ActionCreatePreparedStatementResult handle = handles.get(execute ? 1 : 0);
             String request = (execute ? "GetFlightInfo of " : "GetSchema of ") + preparedId(handle);
-            StmtExecutor previous = Mockito.mock(StmtExecutor.class);
-            flightContext.addFlightSqlDeferredExecutor(previous);
+            Query previous = Mockito.mock(Query.class);
+            FlightProtocolAdapter adapter = FlightProtocolAdapter.of(flightContext);
+            BackendResult left = BackendResultTestSupport.resultOf(previous, new TUniqueId(48, 3),
+                    new TUniqueId(48, 4), true);
+            adapter.acceptBackendResult(flightContext, left);
             flightContext.getFlightSqlChannel().addOKResult("previous", "SELECT 1");
-            flightContext.addFlightSqlEndpointsLocation(new FlightSqlEndpointsLocation(new TUniqueId(48, 3),
-                    new TNetworkAddress("127.0.0.1", 8070), new TNetworkAddress("127.0.0.1", 8060),
-                    new ArrayList<>()));
             try {
                 FlightRuntimeException error = Assertions.assertThrows(FlightRuntimeException.class, () -> {
                     if (execute) {
@@ -1031,14 +1046,11 @@ public class DorisFlightSqlSchemaTest extends TestWithFeService {
                 Assertions.assertEquals(code, error.status().code(), request);
                 Assertions.assertEquals(handleKept, flightContext.getPreparedQuery(preparedId(handle)) != null,
                         request);
-                Assertions.assertEquals(execute ? Collections.emptyList() : Collections.singletonList(previous),
-                        flightContext.getFlightSqlDeferredExecutors(), request);
+                Assertions.assertSame(execute ? null : left, adapter.getRequestResult(), request);
                 Assertions.assertEquals(execute ? 0 : 1, flightContext.getFlightSqlChannel().resultNum(), request);
-                Assertions.assertEquals(execute ? 0 : 1, flightContext.getFlightSqlEndpointsLocations().size(),
-                        request);
-                Mockito.verify(previous, Mockito.times(execute ? 1 : 0)).finalizeArrowFlightQuery();
+                Mockito.verify(previous, Mockito.times(execute ? 1 : 0)).release();
             } finally {
-                FlightProtocolAdapter.of(flightContext).beginRequest();
+                adapter.beginRequest();
             }
         }
     }

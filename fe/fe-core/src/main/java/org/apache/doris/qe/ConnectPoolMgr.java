@@ -168,8 +168,8 @@ public class ConnectPoolMgr {
 
     public void unregisterConnection(ConnectContext ctx) {
         // First, before any bookkeeping that could fail: what the protocol holds for the session -
-        // for Arrow Flight SQL the channel-cached results and the deferred query coordinators
-        // (see FlightProtocolAdapter.tearDown) - is released whether or not the connection is
+        // for Arrow Flight SQL the channel-cached results and a query the backends still need this
+        // frontend for (see FlightProtocolAdapter.tearDown) - is released whether or not the connection is
         // still in the pool, so an abandoned session is cleaned up rather than leaked.
         ctx.releaseProtocolSession();
         ctx.closeTxn();

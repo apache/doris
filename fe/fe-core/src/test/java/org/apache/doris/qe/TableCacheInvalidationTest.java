@@ -1410,18 +1410,18 @@ class TableCacheInvalidationTest extends TestWithFeService {
 
     @Test
     void statementContextCloseClearsWatchedVersionsForArrowFlight() {
-        ConnectContext flightContext = Mockito.spy(connectContext);
-        Mockito.doReturn(false).when(flightContext).isReturnResultFromLocal();
         StatementContext stmtCtx = new StatementContext(
-                flightContext, new OriginStatement("SELECT id FROM cache_replay.target", 0));
+                connectContext, new OriginStatement("SELECT id FROM cache_replay.target", 0));
         SqlCacheContext sqlCacheContext = stmtCtx.getSqlCacheContext()
                 .orElseThrow(() -> new AssertionError("SQL cache context should be created"));
         sqlCacheContext.watchTableNameBeforeResolve(
                 InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target");
 
+        // The query's coordinator is kept past the statement for the backends the client pulls the rows from.
+        stmtCtx.handOverToDeferredCoordinator(Collections.emptyList());
         stmtCtx.close();
 
-        // If close() cleared temporary watches even when !isReturnResultFromLocal(), an
+        // If close() cleared temporary watches of such a statement as well, an
         // invalidation after close() must not leave a stale pre-close baseline behind.
         Env.getCurrentEnv().getSqlCacheManager().invalidateMetadataVersionsAboutTable(
                 target.getId(), new FullTableName(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay", "target"));
