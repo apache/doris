@@ -195,13 +195,14 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             INSERT INTO paimon.${database}.ordered_rows SELECT 1, struct(2,1.0D), 10;
             INSERT INTO paimon.${database}.ordered_rows SELECT 1, struct(1,2.0D), 20;
             CREATE TABLE paimon.${database}.distinct_rows (
-                id INT, v ARRAY<STRUCT<k:INT,b:DOUBLE>>, w ARRAY<INT>)
+                id INT, v ARRAY<STRUCT<k:INT,b:DOUBLE>>, w ARRAY<INT>, items ARRAY<INT>)
                 USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
                     'deletion-vectors.enabled'='false', 'merge-engine'='aggregation',
                     'fields.v.aggregate-function'='collect', 'fields.v.distinct'='true', 'fields.v.count-limit'='1',
-                    'fields.w.aggregate-function'='collect', 'fields.w.distinct'='true');
-            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(1,5.0D)), array(1);
-            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(2,5.0D)), array(1);
+                    'fields.w.aggregate-function'='collect', 'fields.w.distinct'='true',
+                    'fields.items.aggregate-function'='collect', 'fields.items.count-limit'='1');
+            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(1,5.0D)), array(1), array(1);
+            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(2,5.0D)), array(1), array(2);
         """
         // Only the old partition needs SDK string casts. New files must remain eligible.
         sql "ALTER TABLE mixed_history MODIFY COLUMN v VARCHAR(3) NULL"
@@ -435,8 +436,9 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
         // Java's ROW equaliser cannot compare a prior null with a non-null element.
         // Append that group only after checking the non-null case through both readers.
         spark_paimon_multi """
-            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(cast(null as struct<k:int,b:double>)), array(1);
-            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(struct(7,5.0D)), array(1);
+            INSERT INTO paimon.${database}.distinct_rows
+                    SELECT 2, array(cast(null as struct<k:int,b:double>)), array(1), array(1);
+            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(struct(7,5.0D)), array(1), array(2);
             CREATE TABLE paimon.${database}.distinct_retract (id INT, v ARRAY<STRUCT<k:DOUBLE>>, rk STRING)
                 USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
                     'deletion-vectors.enabled'='false', 'merge-engine'='aggregation', 'rowkind.field'='rk',
@@ -464,8 +466,9 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             checkRust("select id,size(v) from distinct_retract where v[1] is null", [[1,1L]])
             ['distinct_rows', 'distinct_rows$audit_log'].each { source ->
                 // JDBC preserves the BIGINT width of size(v) in the list comparison.
-                checkRust("""select id,size(v),struct_element(v[1],'k'),struct_element(v[2],'k')
-                        from ${source} order by id""", [[1,2L,1,2],[2,2L,null,7]])
+                checkRust("""select id,size(v),struct_element(v[1],'k'),struct_element(v[2],'k'),
+                        size(items),items[1],items[2] from ${source} order by id""",
+                        [[1,2L,1,2,2L,1,2],[2,2L,null,7,2L,1,2]])
             }
         } finally {
             saved.each { key, value -> sql "set ${key}=${value}" }

@@ -363,6 +363,13 @@ public class LogicalFileScanTest {
                 collect.accept(new Cardinality(new ArrayRepeat(copy, one)));
                 Assertions.assertEquals(Map.of(List.of(), false), statement.getConnectorReadPaths(events.getExprId()));
             }
+            StructType narrow = new StructType(List.of(new StructField("keep", SmallIntType.INSTANCE, true, ""),
+                    new StructField("detail", IntegerType.INSTANCE, true, "")));
+            collect.accept(new Cardinality(new ArrayRepeat(new TryCast(item, narrow), one)));
+            Assertions.assertEquals(Map.of(List.of(), false), statement.getConnectorReadPaths(events.getExprId()));
+            collect.accept(new IsNull(new TryCast(item, narrow)));
+            Assertions.assertEquals(Map.of(List.of("events", "*"), true),
+                    statement.getConnectorReadPaths(events.getExprId()));
             collect.accept(new Cardinality(new ArrayRepeat(new Cast(unused, SmallIntType.INSTANCE), one)));
             Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), true),
                     statement.getConnectorReadPaths(events.getExprId()));
@@ -414,6 +421,17 @@ public class LogicalFileScanTest {
                     Assertions.assertEquals(Map.of(List.of("events"), false),
                             statement.getConnectorReadPaths(events.getExprId()));
                 }
+                ElementAt leaf = Mockito.spy(new ElementAt(item, keep));
+                Expression entry = leaf;
+                for (int i = 0; i < 8; i++) {
+                    Expression pair = new CreateNamedStruct(keep, one, detail, new Add(entry, one));
+                    entry = new ElementAt(new MapFromEntries(new Array(pair)), one);
+                }
+                Mockito.clearInvocations(leaf);
+                collect.accept(entry);
+                Mockito.verify(leaf, Mockito.atMost(2)).accept(Mockito.any(), Mockito.any());
+                Assertions.assertEquals(Map.of(List.of("events", "*", "keep"), true),
+                        statement.getConnectorReadPaths(events.getExprId()));
                 ArrayEnumerate source = Mockito.spy(new ArrayEnumerate(events));
                 Expression mapped = source;
                 for (int i = 0; i < 8; i++) {

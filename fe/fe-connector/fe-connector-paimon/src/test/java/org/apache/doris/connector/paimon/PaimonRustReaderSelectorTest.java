@@ -279,6 +279,33 @@ public class PaimonRustReaderSelectorTest {
         }
     }
 
+    @Test
+    public void requiredParentsNeedFullInsertsEvenWithAnotherFirstValue() throws Exception {
+        Path location = new Path(fileLocation("required-parent"));
+        LocalFileIO io = LocalFileIO.create();
+        DataType array = DataTypes.ARRAY(DataTypes.INT().notNull());
+        new FileSystemSchemaManager(io, location).createTable(Schema.newBuilder()
+                .column("id", DataTypes.INT().notNull()).column("v", array.notNull()).column("w", array)
+                .primaryKey("id").option("bucket", "1").option("merge-engine", "aggregation")
+                .option("fields.w.aggregate-function", "first_value")
+                .option("deletion-vectors.enabled", "false").build());
+        PaimonRustReaderCapabilities reader =
+                new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+        DataFileMeta full = aggregateInput("full.parquet", 0L, null);
+        // The later first_value cannot relax the source requirement for v.
+        for (DataFileMeta other : List.of(aggregateInput("part.parquet", 0L, List.of("id", "w")),
+                aggregateInput("delete.parquet", 1L, null), aggregateInput("unknown.parquet", null, null))) {
+            Assertions.assertFalse(reader.canRead(split(false, false, full, other)));
+        }
+        Assertions.assertTrue(reader.canRead(split(false, false, full)));
+    }
+
+    private static DataFileMeta aggregateInput(String name, Long deletes, List<String> writeCols) {
+        return DataFileMeta.create(name, 1024, 1, BinaryRow.EMPTY_ROW, BinaryRow.EMPTY_ROW,
+                SimpleStats.EMPTY_STATS, SimpleStats.EMPTY_STATS, 1, 1, 0, 0, deletes, null,
+                FileSource.APPEND, List.of(), null, writeCols);
+    }
+
     @ParameterizedTest
     @ValueSource(strings = {"fields.v.aggregate-function", "fields.default-aggregate-function"})
     public void distinctMapEqualityKeepsSmallMergeBounds(String option) throws Exception {

@@ -33,6 +33,7 @@ import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.types.DecimalType;
 import org.apache.paimon.types.MapType;
+import org.apache.paimon.types.MultisetType;
 import org.apache.paimon.types.RowType;
 import org.apache.paimon.types.VarCharType;
 
@@ -64,6 +65,7 @@ final class PaimonRustReaderCapabilities {
     private final boolean deletionVectors;
     private final boolean requiresReduction;
     private final boolean incompatibleRetractions;
+    private final boolean requiresFullInserts;
     private final boolean distinctMaps;
     private final boolean requiresJavaMerge;
     private final boolean ignorePersistedDeletes;
@@ -89,7 +91,8 @@ final class PaimonRustReaderCapabilities {
         requiresJavaMerge = options.snapshotSequenceOrdering() || support == MergeSupport.JAVA;
         List<DataField> reducers = requiresReduction && schema != null
                 ? reducerInputs(schema, options, inputs) : List.of();
-        incompatibleRetractions = support == MergeSupport.INSERT_ONLY
+        requiresFullInserts = support == MergeSupport.FULL_INSERTS_ONLY;
+        incompatibleRetractions = requiresFullInserts || support == MergeSupport.INSERT_ONLY
                 || reducers.stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         // Rust's ROW equaliser repeatedly scans the other map for each key.
         // Keep the original small merge limits even for insert-only collections.
@@ -125,7 +128,7 @@ final class PaimonRustReaderCapabilities {
     }
 
     private enum MergeSupport {
-        FULL, INSERT_ONLY, JAVA
+        FULL, INSERT_ONLY, FULL_INSERTS_ONLY, JAVA
     }
 
     private static MergeSupport mergeSupport(TableSchema schema, CoreOptions options, boolean reduction,
@@ -160,11 +163,21 @@ final class PaimonRustReaderCapabilities {
             String function = sequence.contains(field.name()) ? "last_value"
                     : schema.options().getOrDefault("fields." + field.name() + ".aggregate-function",
                             schema.options().get("fields.default-aggregate-function"));
-            if (options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE
-                    || !("first_value".equals(function) || "last_value".equals(function))) {
+            if (options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
                 return MergeSupport.JAVA;
             }
-            support = MergeSupport.INSERT_ONLY;
+            if ("first_value".equals(function) || "last_value".equals(function)) {
+                if (support == MergeSupport.FULL) {
+                    support = MergeSupport.INSERT_ONLY;
+                }
+            } else if (!field.type().isNullable() && (function == null || "last_non_null_value".equals(function)
+                    || "first_non_null_value".equals(function) || "first_not_null_value".equals(function))) {
+                // Null-skipping reducers (including the default) need at least one source cell per key.
+                // Only full inserts in the current schema guarantee the required parent is present.
+                support = MergeSupport.FULL_INSERTS_ONLY;
+            } else {
+                return MergeSupport.JAVA;
+            }
         }
         return support;
     }
@@ -185,6 +198,15 @@ final class PaimonRustReaderCapabilities {
     }
 
     private static boolean hasRequiredChild(DataType type) {
+        // Arrow always marks map and multiset keys required, including on read.
+        // Only their descendants can differ between decoded and synthetic cells.
+        if (type instanceof MapType map) {
+            return hasRequiredChild(map.getKeyType()) || !map.getValueType().isNullable()
+                    || hasRequiredChild(map.getValueType());
+        }
+        if (type instanceof MultisetType multiset) {
+            return hasRequiredChild(multiset.getElementType());
+        }
         return type.is(DataTypeFamily.CONSTRUCTED) && DataTypeChecks.getNestedTypes(type).stream()
                 .anyMatch(child -> !child.isNullable() || hasRequiredChild(child));
     }
@@ -218,6 +240,9 @@ final class PaimonRustReaderCapabilities {
                 return false;
             }
             if (merge) {
+                if (requiresFullInserts && (file.schemaId() != schema.id() || file.writeCols() != null)) {
+                    return false;
+                }
                 if (file.rowCount() <= 0 || file.rowCount() > MAX_MERGE_ROWS - rows
                         || file.fileSize() <= 0 || file.fileSize() > MAX_MERGE_BYTES - bytes) {
                     return false;
@@ -534,9 +559,9 @@ final class PaimonRustReaderCapabilities {
             case "collect":
                 // Java's scalar set is unordered and its ROW comparator dereferences
                 // prior nulls. Rust uses null-safe Java equality here, not sort order.
+                // scanSchema strips count-limit for both forms of collect.
                 return isDistinctRow(type, prefix, options) || (type instanceof ArrayType
-                        && !Boolean.parseBoolean(options.get(prefix + ".distinct"))
-                        && !options.containsKey(prefix + ".count-limit"));
+                        && !Boolean.parseBoolean(options.get(prefix + ".distinct")));
             case "merge_map":
                 // Rust scans the accumulated keys for each new entry, even for disjoint maps.
                 return false;

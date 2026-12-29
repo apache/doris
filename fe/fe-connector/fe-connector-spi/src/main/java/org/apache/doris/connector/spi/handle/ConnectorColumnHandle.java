@@ -40,9 +40,11 @@ public interface ConnectorColumnHandle extends Serializable {
 
     /**
      * Logical paths including the root name and predicate accesses, for validation only.
-     * True requires the value, false only the null flag or collection size. Array elements
-     * use "*", map sides use "KEYS" and "VALUES". An empty map means no information.
-     * An empty path with false denotes a synthetic slot used only to count rows.
+     * For a named path, true requires the value and false only the null flag or collection size.
+     * Array elements and map lookups use "*". A lookup needs the keys and follows the remaining
+     * path through the value. "KEYS" and "VALUES" select a map side. An empty map means no information.
+     * An empty path with false needs neither the value nor its metadata, as for an unused copy
+     * or a synthetic row-count slot.
      * These paths do not authorize narrowing the physical projection.
      */
     default ConnectorColumnHandle withLogicalReadPaths(Map<List<String>, Boolean> paths) {

@@ -644,7 +644,8 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         sql """set force_jni_scanner=true"""
         def incrementalJni = sql(incrementalQuery)
         sql """set force_jni_scanner=false"""
-        assertFalse(incrementalJni.isEmpty())
+        // Reader parity alone cannot detect a rename bound to the wrong snapshot by every reader.
+        assertTrue(incrementalJni.any { it == [1, "alpha-updated", 11] })
         // A widened physical read must not make an unused sibling part of the SQL projection.
         def originalRules = sql("select @@disable_nereids_rules")[0][0]
         try {
@@ -671,8 +672,9 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("""select id,size(array_repeat(v,id)) from
                         (select payload.detail.b v,id from sibling_history union all
                          select payload.detail.b v,id from sibling_history) u order by id""", [[1,1],[1,1],[2,2],[2,2]])
-                check("""select size(array_repeat(cast(payload as struct<keep:bigint,detail:struct<b:int>>),id))
-                        from sibling_history order by id""", [[1],[2]])
+                check("""select size(array_repeat(cast(payload as struct<keep:bigint,detail:struct<b:int>>),id)),
+                        size(array_repeat(try_cast(payload as struct<keep:smallint,detail:struct<b:int>>),id))
+                        from sibling_history order by id""", [[1,1],[2,2]])
                 check("""select size(array_repeat(if(id=1,payload,null),id)),
                         size(array_repeat(case when id=1 then payload when id=2 then null else payload end,id))
                         from sibling_history order by id""", [[1,1],[2,2]])

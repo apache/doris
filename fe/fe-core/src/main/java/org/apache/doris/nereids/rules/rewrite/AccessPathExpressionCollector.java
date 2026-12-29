@@ -206,9 +206,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             // Dotted access can retain a synthetic alias around the copied field.
             collectUnused(input.child(0));
         } else if (input instanceof Cast cast
-                && !Cast.mayFailOnNonNullInput(cast.child().getDataType(), cast.getDataType())) {
-            // Only total conversions can discard the output without losing a
-            // conversion error. The child can still have observable computations.
+                && (cast instanceof TryCast || !Cast.mayFailOnNonNullInput(
+                        cast.child().getDataType(), cast.getDataType()))) {
+            // TRY_CAST absorbs conversion errors only. Its child still runs
+            // even when neither the value nor its null flag is observed.
             collectUnused(cast.child());
         } else if (input instanceof If conditional) {
             // An unused conditional still evaluates the predicate, but copies
@@ -241,7 +242,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         } else {
             // Constructors still evaluate computations such as ASSERT_TRUE even
             // when nobody observes the resulting element.
-            collect(input);
+            collectOnce(input, new CollectorContext(statementContext, bottomPredicate));
         }
     }
 
@@ -294,7 +295,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 boolean selected = !metadata && (path.isEmpty() || fields.get(i).getName().equals(path.get(0)));
                 Expression value = expr.child(step * (i + 1) - 1);
                 if (selected) {
-                    value.accept(this, suffix(context, 1));
+                    collectOnce(value, suffix(context, 1));
                 } else {
                     collectUnused(value);
                 }
@@ -324,7 +325,9 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                     CollectorContext input = i == 0 ? context.fresh() : suffix(context, 1);
                     input.accessPathBuilder.addPrefix(pair.getFields().get(i).getName());
                     input.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
-                    entries.accept(this, input);
+                    // Both paths evaluate computed children. A nested entry
+                    // must expand each demand only once in this binding scope.
+                    collectOnce(entries, input);
                 }
             } else {
                 entries.accept(this, context.fresh());
@@ -966,7 +969,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             // container is the map itself, so the metadata must not be attached to the KEYS /
             // VALUES sub-column (which has no offsets of its own, e.g. for a struct value).
             for (ArrayItemReference lambdaArgument : lambda.getLambdaArguments()) {
-                collectLambdaInput(normalizeMapArrayProducer(lambdaArgument.getArrayExpression()),
+                collectOnce(normalizeMapArrayProducer(lambdaArgument.getArrayExpression()),
                         copyContext(context));
             }
             return collectArrayPathInLambda(lambda, context.fresh(),
@@ -1010,7 +1013,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             } else {
                 collectArrayPathInLambda(lambda, context);
             }
-            return collectLambdaInput(lambda.getLambdaArgument(0).getArrayExpression(), resultContext);
+            return collectOnce(lambda.getLambdaArgument(0).getArrayExpression(), resultContext);
         }
         return visit(arraySort, context);
     }
@@ -1219,7 +1222,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
         return visit(not, context);
     }
 
-    private Void collectLambdaInput(Expression input, CollectorContext context) {
+    private Void collectOnce(Expression input, CollectorContext context) {
         // Distinct result paths can both request the same input paths (e.g. validity
         // and data in IF). Re-expanding them on every visit is exponential in depth.
         if (scope.visited.computeIfAbsent(input, ignored -> new LinkedHashSet<>()).add(context.snapshot())) {
@@ -1261,7 +1264,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 CollectorContext element = new CollectorContext(context.statementContext, request.isPredicate());
                 element.type = request.getType();
                 element.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL).addSuffix(request.getPath());
-                collectLambdaInput(input, element);
+                collectOnce(input, element);
             }
             // An occurrence inside an unused constructor argument creates no demand.
             // ARRAY_MAP still consumes the input shape unless already collected above.
@@ -1269,11 +1272,11 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 CollectorContext offsets = context.fresh();
                 offsets.accessPathBuilder.addSuffix(AccessPathInfo.ACCESS_OFFSET);
                 offsets.setType(ColumnAccessPathType.META);
-                collectLambdaInput(normalizeMapArrayProducer(input), offsets);
+                collectOnce(normalizeMapArrayProducer(input), offsets);
             } else if (paths.isEmpty() && unused == UnusedArray.DATA) {
                 CollectorContext full = context.fresh();
                 full.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
-                collectLambdaInput(input, full);
+                collectOnce(input, full);
             }
         }
         return null;

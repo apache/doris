@@ -1018,8 +1018,9 @@ public class PaimonRustReaderCompatibilityTest {
             for (int value : List.of(5, 1, 4, 3, 2)) {
                 commit(collect, GenericRow.of(1, new GenericArray(new Integer[] {value})));
             }
-            // Java ignores count-limit and distinct is set-based. SQL can observe the first element.
-            assertRead(collect, false, row -> List.of(row.getArray(1).size(), row.getArray(1).getInt(0)),
+            // The scan descriptor removes count-limit to match Java. Scalar distinct remains unordered.
+            assertRead(collect, option.equals("count-limit"),
+                    row -> List.of(row.getArray(1).size(), row.getArray(1).getInt(0)),
                     List.of(List.of(5, option.equals("distinct") ? 1 : 5)));
         }
         FileStoreTable grouped = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
@@ -1383,6 +1384,24 @@ public class PaimonRustReaderCompatibilityTest {
     }
 
     @Test
+    public void ordinaryCollectLimitDoesNotForceNullableRowsThroughJava() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("w", DataTypes.ARRAY(DataTypes.INT())).primaryKey("id"), Map.of(
+                        "merge-engine", "aggregation", "fields.default-aggregate-function", "collect",
+                        "fields.v.distinct", "true", "fields.w.count-limit", "1"));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), new GenericArray(new int[] {1})));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
+                new GenericArray(new int[] {2})));
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead((DataSplit) splits.get(0)));
+        TableSchema scan = PaimonRustReaderCapabilities.scanSchema(table.schema());
+        Assertions.assertFalse(scan.options().containsKey("fields.w.count-limit"));
+        Assertions.assertEquals("1", table.schema().options().get("fields.w.count-limit"));
+    }
+
+    @Test
     public void ignoredFloatingRetractionAllowsDistinctRows() throws Exception {
         for (boolean ignore : List.of(false, true)) {
             FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
@@ -1400,6 +1419,49 @@ public class PaimonRustReaderCompatibilityTest {
             PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
             Assertions.assertEquals(ignore, reader.canRead((DataSplit) splits.get(0)));
         }
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = {"default", "first_non_null_value", "first_not_null_value", "last_non_null_value"})
+    public void nonNullReducersRetainRequiredChildrenOnFullInserts(String function) throws Exception {
+        Map<String, String> options = new HashMap<>(Map.of(
+                "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                "fields.v.distinct", "true", "aggregation.remove-record-on-delete", "false"));
+        if (!"default".equals(function)) {
+            options.put("fields.w.aggregate-function", function);
+        }
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("w", DataTypes.ARRAY(DataTypes.INT().notNull()).notNull()).primaryKey("id"), options);
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), new GenericArray(new int[] {1})));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
+                new GenericArray(new int[] {2})));
+        // Falling back on these full inserts would make Java compare a null ROW with a non-null ROW.
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        DataSplit split = (DataSplit) splits.get(0);
+        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
+        Assertions.assertTrue(reader.canRead(split));
+        table.schemaManager().commitChanges(List.of(SchemaChange.addColumn("extra", DataTypes.INT())));
+        FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
+        Assertions.assertFalse(new PaimonRustReaderCapabilities(evolved).canRead(split));
+    }
+
+    @Test
+    public void requiredMapKeysHaveTheSameArrowTypeInNullAndDecodedMaps() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("w", DataTypes.MAP(DataTypes.INT().notNull(), DataTypes.INT())).primaryKey("id"), Map.of(
+                        "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                        "fields.v.distinct", "true"));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), new GenericMap(Map.of(1, 10))),
+                GenericRow.of(2, new GenericArray(new Object[0]), null));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
+                new GenericMap(Map.of(2, 20))),
+                GenericRow.of(2, new GenericArray(new Object[0]), null));
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead((DataSplit) splits.get(0)));
     }
 
     @ParameterizedTest

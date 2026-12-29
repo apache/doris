@@ -381,7 +381,7 @@ suite("test_paimon_rust_reader_compatibility", "p0,external,paimon") {
             sql "INSERT INTO limited_collect VALUES (1,[${n}])"
             sql "INSERT INTO grouped_collect VALUES (1,[${n}],${6-n})"
         }
-        check("select size(v), v[1], v[5] from limited_collect", [[5,1,5]], false)
+        check("select size(v), v[1], v[5] from limited_collect", [[5,1,5]], true)
         check("select v[1] from grouped_collect", [[1]], false)
 
         ["'fields.sb,sa.sequence-group'='b'",
