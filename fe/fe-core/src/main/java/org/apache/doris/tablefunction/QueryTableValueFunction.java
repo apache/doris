@@ -81,7 +81,8 @@ public abstract class QueryTableValueFunction extends TableValuedFunctionIf {
         if (catalogIf instanceof PluginDrivenExternalCatalog) {
             PluginDrivenExternalCatalog pluginCatalog = (PluginDrivenExternalCatalog) catalogIf;
             ConnectorSession session = pluginCatalog.buildConnectorSession();
-            ConnectorMetadata metadata = PluginDrivenMetadata.get(session, pluginCatalog.getConnector());
+            ConnectorMetadata metadata = PluginDrivenMetadata.get(
+                    session, pluginCatalog.getQueryConnector(session));
             if (metadata instanceof ConnectorPassthroughSqlOps) {
                 return new PluginDrivenQueryTableValueFunction(params);
             }

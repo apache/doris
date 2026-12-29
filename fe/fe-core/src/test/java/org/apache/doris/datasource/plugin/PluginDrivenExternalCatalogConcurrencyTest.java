@@ -22,6 +22,7 @@ import org.apache.doris.common.DdlException;
 import org.apache.doris.common.util.FileFormatConstants;
 import org.apache.doris.connector.ConnectorFactory;
 import org.apache.doris.connector.ConnectorPluginManager;
+import org.apache.doris.connector.ConnectorStatementScopeImpl;
 import org.apache.doris.connector.cache.CacheSpec;
 import org.apache.doris.connector.cache.CatalogMetaCache;
 import org.apache.doris.connector.cache.MetaCache;
@@ -32,11 +33,15 @@ import org.apache.doris.connector.cache.ScopePath;
 import org.apache.doris.connector.hive.HiveConnectorProvider;
 import org.apache.doris.connector.spi.Connector;
 import org.apache.doris.connector.spi.ConnectorMetadata;
+import org.apache.doris.connector.spi.ConnectorPassthroughSqlOps;
 import org.apache.doris.connector.spi.ConnectorSession;
+import org.apache.doris.connector.spi.ConnectorTableSchema;
+import org.apache.doris.datasource.CatalogMgr;
 import org.apache.doris.datasource.ExternalCatalog;
 import org.apache.doris.datasource.ExternalMetaCacheMgr;
 import org.apache.doris.datasource.SessionContext;
 import org.apache.doris.mysql.privilege.AccessControllerManager;
+import org.apache.doris.tablefunction.PluginDrivenQueryTableValueFunction;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Assertions;
@@ -490,6 +495,45 @@ public class PluginDrivenExternalCatalogConcurrencyTest {
         reader.join(5000);
         Assertions.assertSame(connector2, seen.get(),
                 "Reader thread should see the new connector after re-initialization");
+    }
+
+    @Test
+    public void testQueryRejectsConnectorReplacement() throws Exception {
+        Connector first = mockConnector("first", new ConcurrentLinkedQueue<>());
+        Connector replacement = mockConnector("replacement", new ConcurrentLinkedQueue<>());
+        TestablePluginCatalog catalog = Mockito.spy(new TestablePluginCatalog(first));
+        catalog.setConnectorSupplier(() -> replacement);
+        CatalogMgr catalogs = Mockito.mock(CatalogMgr.class);
+        Mockito.when(Env.getCurrentEnv().getCatalogMgr()).thenReturn(catalogs);
+        Mockito.when(catalogs.getCatalog("remote")).thenReturn(catalog);
+        ConnectorSession session = Mockito.mock(ConnectorSession.class);
+        ConnectorStatementScopeImpl scope = new ConnectorStatementScopeImpl();
+        Mockito.when(session.getStatementScope()).thenReturn(scope);
+        Mockito.when(session.getCatalogName()).thenReturn("remote");
+        Mockito.doReturn(session).when(catalog).buildConnectorSession();
+        ConnectorMetadata metadata = Mockito.mock(ConnectorMetadata.class,
+                Mockito.withSettings().extraInterfaces(ConnectorPassthroughSqlOps.class));
+        Mockito.when(first.getMetadata(session)).thenReturn(metadata);
+        Mockito.when(((ConnectorPassthroughSqlOps) metadata).getColumnsFromQuery(session, "SELECT 1"))
+                .thenReturn(Mockito.mock(ConnectorTableSchema.class));
+        Map<String, String> params = Map.of("catalog", "remote", "query", "SELECT 1");
+        try {
+            new PluginDrivenQueryTableValueFunction(params).getTableColumns();
+            catalog.notifyPropertiesUpdated(Collections.singletonMap("k", "v"));
+            PluginDrivenQueryTableValueFunction bound = new PluginDrivenQueryTableValueFunction(params);
+            Assertions.assertThrows(IllegalStateException.class, bound::getTableColumns);
+            Assertions.assertNull(catalog.getConnectorDirect(), "binding must not initialize the new connector");
+            catalog.makeSureInitialized();
+            Assertions.assertSame(replacement, catalog.getConnectorDirect());
+            Assertions.assertThrows(IllegalStateException.class, bound::getTableColumns);
+            TestablePluginCatalog recreated = Mockito.spy(new TestablePluginCatalog(replacement));
+            Mockito.doReturn(session).when(recreated).buildConnectorSession();
+            Mockito.when(catalogs.getCatalog("remote")).thenReturn(recreated);
+            PluginDrivenQueryTableValueFunction rebound = new PluginDrivenQueryTableValueFunction(params);
+            Assertions.assertThrows(IllegalStateException.class, rebound::getTableColumns);
+        } finally {
+            scope.closeAll();
+        }
     }
 
     // -------- Helpers --------

@@ -666,6 +666,27 @@ public class PluginDrivenExternalCatalog extends ExternalCatalog {
         return connector;
     }
 
+    // The statement owns its metadata, but the catalog owns the connector. Do not register
+    // the connector itself as a closeable resource in the statement scope.
+    private record QueryBinding(PluginDrivenExternalCatalog catalog, Connector connector) {
+    }
+
+    /** Resolve query() against the same connector from schema preload through scan construction. */
+    public Connector getQueryConnector(ConnectorSession session) {
+        String key = "query-connector:" + session.getCatalogName();
+        QueryBinding binding = session.getStatementScope().getIfPresent(key);
+        if (binding == null) {
+            Connector current = getConnector();
+            binding = session.getStatementScope().computeIfAbsent(key, () -> new QueryBinding(this, current));
+        }
+        // ALTER can keep the catalog ID while replacing the connector. A new scan must never
+        // consume columns cached for the old source or reinitialize it under planner locks.
+        if (binding.catalog() != this || binding.connector() == null || binding.connector() != connector) {
+            throw new IllegalStateException("Query catalog changed during planning, please retry");
+        }
+        return binding.connector();
+    }
+
     /**
      * Whether the backing connector declares {@code capability} catalog-wide. The single entry point for the
      * capability checks that do NOT have a table in hand — the alternative is each caller repeating
