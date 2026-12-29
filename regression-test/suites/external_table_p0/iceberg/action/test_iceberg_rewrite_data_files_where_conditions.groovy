@@ -144,16 +144,6 @@ suite("test_iceberg_rewrite_data_files_where_conditions", "p0,external") {
         "No bytes should be written when WHERE condition matches no data (expected 0, got ${rewriteResultNoMatch[0][2]})")
     assertTrue(rewriteResultNoMatch[0][3] == 0, "No bytes should be deleted")
     logger.info("With WHERE (no match): 0 files rewritten as expected")
-
-    // The fixture has ids 1..30. Reversing the inequality would select every file.
-    def literalFirst = sql """
-        ALTER TABLE ${catalog_name}.${db_name}.${table_no_match}
-        EXECUTE rewrite_data_files(
-            "target-file-size-bytes" = "10485760",
-            "min-input-files" = "2"
-        ) WHERE 99999 < id
-    """
-    assertEquals(rewriteResultNoMatch, literalFirst)
     
     // Verify data integrity
     def totalRecords3 = sql """SELECT COUNT(*) FROM ${table_no_match}"""

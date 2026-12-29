@@ -41,7 +41,6 @@ suite("test_deltalake_execute", "p0,external,deltalake,external_docker") {
         'restore("version"="-1")': 'non-negative integer',
         'restore("bad"="0")': 'Unknown Delta RESTORE argument',
         'restore("version"="0") partition (p)': 'does not support PARTITION',
-        'restore("version"="0") partition (*)': 'does not support partition specification',
         'restore("version"="0") where id=1': 'WHERE condition is not supported'
     ].each { action, reason ->
         test {

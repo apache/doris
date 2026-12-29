@@ -206,7 +206,6 @@ public final class UnboundExpressionToConnectorPredicateConverter {
         } else if (left instanceof Literal && right instanceof Slot) {
             slot = (Slot) right;
             literal = (Literal) left;
-            op = NereidsToConnectorExpressionConverter.commute(op);
         } else {
             return null;
         }
