@@ -309,6 +309,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         List<? extends Expression> bounded = ImmutableList.of();
         boolean foundInThisScope = false;
         boolean canBindOuterScope = bindSlotInOuterScope && outerScope.isPresent();
+        boolean isLambdaSubquery = outerScope.orElse(null) instanceof LambdaSubqueryScope;
         boolean relationQualifierOccupied = false;
 
         // A multipart name can be either a relation-qualified column (t.col) or a nested field
@@ -323,7 +324,8 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
             foundInThisScope = !bounded.isEmpty();
             if (!foundInThisScope && canBindOuterScope) {
                 relationQualifierOccupied = localRelationBinding.isRelationQualifierOccupied();
-                if (!relationQualifierOccupied) {
+                // A lambda subquery uses outer names only to diagnose captures after local field lookup.
+                if (!relationQualifierOccupied && !isLambdaSubquery) {
                     bounded = bindSlotsByRelationQualifier(unboundSlot, outerScope.get());
                 }
             }
@@ -339,7 +341,7 @@ public class ExpressionAnalyzer extends SubExprAnalyzer<ExpressionRewriteContext
         }
         // ArrayItemSlot is excluded from getInputSlots(). Reject captures at name resolution,
         // before the subquery can be folded or rewritten into a join outside the lambda.
-        if (!foundInThisScope && !bounded.isEmpty() && outerScope.get() instanceof LambdaSubqueryScope) {
+        if (isLambdaSubquery && !foundInThisScope && !bounded.isEmpty()) {
             throw new AnalysisException("Correlated subqueries are not supported in lambda expressions");
         }
         // it is heavy to deduplicate slots in scope. So we deduplicates bounded here
