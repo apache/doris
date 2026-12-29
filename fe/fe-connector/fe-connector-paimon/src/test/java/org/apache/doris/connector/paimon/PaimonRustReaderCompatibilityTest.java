@@ -1302,6 +1302,35 @@ public class PaimonRustReaderCompatibilityTest {
         }
     }
 
+    @ParameterizedTest
+    @CsvSource({"true,true", "true,false", "false,true", "false,false"})
+    public void nestedSequenceNullOrdering(boolean array, boolean descending) throws Exception {
+        DataType type = array ? DataTypes.ARRAY(DataTypes.INT())
+                : DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT()));
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.INT()).column("seq", type).primaryKey("id"),
+                Map.of("sequence.field", "seq", "sequence.field.sort-order", descending ? "descending" : "ascending"));
+        for (int i = 0; i < 5; i++) {
+            Integer child = i == 0 ? null : i;
+            commit(table, GenericRow.of(1, i, array ? new GenericArray(new Object[] {child}) : GenericRow.of(child)));
+        }
+        assertRead(table, !descending, row -> row.getInt(1), List.of(descending ? 0 : 4));
+    }
+
+    @Test
+    public void distinctRowCollectionPreservesNullElements() throws Exception {
+        FileStoreTable table = table(DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))),
+                Map.of("merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                        "fields.v.distinct", "true"));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {null})));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)})));
+        // Java cannot serve as a reference for this input. The SQL matrix checks the actual Rust result.
+        PaimonRustReaderCapabilities capabilities = new PaimonRustReaderCapabilities(table);
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        Assertions.assertTrue(capabilities.canRead((DataSplit) splits.get(0)));
+    }
+
     @Test
     public void floatingKeyUsesJavaEqualityForDifferentNanBits() throws Exception {
         FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.DOUBLE().notNull())

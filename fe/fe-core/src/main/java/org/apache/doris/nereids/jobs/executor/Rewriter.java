@@ -950,6 +950,7 @@ public class Rewriter extends AbstractBatchJobExecutor {
         }
         builder.add(
                 topic("nested column prune",
+                        new NestedColumnPruning.ConnectorReadPaths(),
                         custom(RuleType.NESTED_COLUMN_PRUNING, NestedColumnPruning::new)
                 )
         );

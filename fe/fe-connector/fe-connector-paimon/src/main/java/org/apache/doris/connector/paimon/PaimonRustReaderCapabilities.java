@@ -90,7 +90,8 @@ final class PaimonRustReaderCapabilities {
 
     private static boolean needsJavaMergeTypes(TableSchema schema, CoreOptions options, boolean reduction) {
         Set<String> compared = new HashSet<>(schema.trimmedPrimaryKeys());
-        compared.addAll(options.sequenceField());
+        Set<String> sequence = new HashSet<>(options.sequenceField());
+        compared.addAll(sequence);
         if (options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE) {
             for (String key : schema.options().keySet()) {
                 if (key.startsWith("fields.") && key.endsWith(".sequence-group")) {
@@ -99,6 +100,12 @@ final class PaimonRustReaderCapabilities {
             }
         }
         for (DataField field : schema.fields()) {
+            // Java reverses the entire nested comparison. Arrow keeps child nulls
+            // first in both directions, which can select a different winning row.
+            if (sequence.contains(field.name()) && !options.sequenceFieldSortOrderIsAscending()
+                    && field.type().is(DataTypeFamily.CONSTRUCTED)) {
+                return true;
+            }
             if (compared.contains(field.name()) && needsJavaComparison(field.type())) {
                 return true;
             }
@@ -429,9 +436,11 @@ final class PaimonRustReaderCapabilities {
             case "product":
                 return type.isAnyOf(DataTypeFamily.INTEGER_NUMERIC, DataTypeFamily.APPROXIMATE_NUMERIC);
             case "collect":
-                // Java ignores count-limit and its distinct set can reorder the output array.
-                return type instanceof ArrayType && !options.containsKey(prefix + ".count-limit")
-                        && !Boolean.parseBoolean(options.get(prefix + ".distinct"));
+                // Java uses an unordered set for scalars. ROW uses ordered equality,
+                // but Java's generated comparator dereferences a prior null element.
+                return type instanceof ArrayType array && !options.containsKey(prefix + ".count-limit")
+                        && (!Boolean.parseBoolean(options.get(prefix + ".distinct"))
+                                || (array.getElementType() instanceof RowType row && !needsJavaComparison(row)));
             case "merge_map":
                 // Rust scans the accumulated keys for each new entry, even for disjoint maps.
                 return false;

@@ -141,6 +141,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     }
 
     void collectProjected(Expression input, DataType outputType, CollectAccessPathResult access) {
+        if (access.getType() == ColumnAccessPathType.META && access.getPath().size() == 1) {
+            collectUnused(input);
+            return;
+        }
         CollectorContext context = new CollectorContext(statementContext, access.isPredicate());
         context.type = access.getType();
         context.accessPathBuilder.addSuffix(access.getPath().subList(1, access.getPath().size()));
@@ -165,6 +169,13 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     private Void continueCollectAccessPath(Expression expr, CollectorContext context) {
         return expr.accept(this, context);
+    }
+
+    private void collectUnused(Expression input) {
+        // A copied but unobserved element supplies neither offsets nor validity. A META
+        // marker without a suffix distinguishes it from an unknown (full) projection.
+        input.getInputSlots().forEach(slot -> slotToAccessPaths.put(slot.getExprId().asInt(),
+                new CollectAccessPathResult(List.of(slot.getName()), bottomPredicate, ColumnAccessPathType.META)));
     }
 
     // Constructor outputs add or remove nesting levels. Translate only the requested
@@ -203,9 +214,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                     collectBranch(expr, expr.child(i), context);
                 } else if ((expr instanceof ArrayWithConstant && i == 0) || (expr instanceof ArrayRepeat && i == 1)) {
                     expr.child(i).accept(this, context.fresh());
+                } else if (metadata) {
+                    collectUnused(expr.child(i));
                 } else {
-                    CollectorContext item = metadata ? context.validity() : suffix(context, 1);
-                    collectAs(expr.child(i), ((ArrayType) expr.getDataType()).getItemType(), item);
+                    collectAs(expr.child(i), ((ArrayType) expr.getDataType()).getItemType(), suffix(context, 1));
                 }
             }
         } else if (expr instanceof CreateStruct || expr instanceof CreateNamedStruct) {
@@ -213,7 +225,12 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             List<StructField> fields = ((StructType) expr.getDataType()).getFields();
             for (int i = 0; i < fields.size(); i++) {
                 boolean selected = !metadata && (path.isEmpty() || fields.get(i).getName().equals(path.get(0)));
-                expr.child(step * (i + 1) - 1).accept(this, selected ? suffix(context, 1) : context.validity());
+                Expression value = expr.child(step * (i + 1) - 1);
+                if (selected) {
+                    value.accept(this, suffix(context, 1));
+                } else {
+                    collectUnused(value);
+                }
             }
         } else if (expr instanceof MapFromArrays || expr instanceof CreateMap
                 || expr instanceof MapFromEntries || expr instanceof DeduplicateMap) {
@@ -258,8 +275,10 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                         input.accessPathBuilder.addPrefix(AccessPathInfo.ACCESS_ALL);
                         values.accept(this, input);
                     }
+                } else if (keysOnly) {
+                    collectUnused(values);
                 } else {
-                    collectAs(values, valueType, keysOnly ? context.validity() : suffix(context, 1));
+                    collectAs(values, valueType, suffix(context, 1));
                 }
             }
         }
@@ -299,7 +318,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     }
 
     private CollectorContext translatePath(DataType source, DataType result, CollectorContext context) {
-        if (!(result instanceof NestedColumnPrunable) || (!logicalOnly && incompatibleCast(source, result, false))) {
+        if (!(result instanceof NestedColumnPrunable)
+                || (!logicalOnly && incompatibleCast(source, result, CastCheck.PHYSICAL))) {
             return context.fresh();
         }
         CollectorContext translated = copyContext(context);
@@ -323,7 +343,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             } else if (source instanceof MapType map && result instanceof MapType target) {
                 // A lookup (*) consumes all keys but follows the remaining path on values.
                 // A key conversion can collapse entries even when only values are requested.
-                if (incompatibleCast(map.getKeyType(), target.getKeyType(), true)) {
+                if (incompatibleCast(map.getKeyType(), target.getKeyType(), CastCheck.EXACT)) {
                     return context.fresh();
                 }
                 boolean keys = AccessPathInfo.ACCESS_MAP_KEYS.equals(path.get(i));
@@ -333,8 +353,8 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 return context.fresh();
             }
         }
-        // Renames preserve container offsets and validity. A value conversion may change both.
-        if (metadata && !source.equals(result) && (!logicalOnly || incompatibleCast(source, result, true))) {
+        if (metadata && !source.equals(result)
+                && (!logicalOnly || incompatibleCast(source, result, CastCheck.METADATA))) {
             return context.fresh();
         }
         return translated;
@@ -869,15 +889,20 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                         normalizeMapArrayProducer(lambdaArgument.getArrayExpression()),
                         copyContext(context));
             }
-            return collectArrayPathInLambda(lambda,
-                    new CollectorContext(context.statementContext, context.bottomFilter), logicalOnly);
+            // Re-entering an unused argument here doubles the traversal at each
+            // nested ARRAY_MAP. An identity lambda also only copies the input.
+            if (logicalOnly && lambda.getLambdaFunction() instanceof ArrayItemSlot) {
+                return null;
+            }
+            return collectArrayPathInLambda(lambda, context.fresh(),
+                    logicalOnly ? UnusedArray.SKIP : UnusedArray.DATA);
         }
         // Only a root request is routed to the input containers. A prefixed request such as the
         // `[*, OFFSET]` of cardinality(element_at(array_map(...), 1)) addresses an element of the
         // ARRAY_MAP result, whose shape is produced by the lambda and is unrelated to the input
         // array's containers. Keep the lambda traversal for it: the unrepresentable metadata is
         // dropped and the element data the lambda reads is preserved.
-        return collectArrayPathInLambda(lambda, context, logicalOnly);
+        return collectArrayPathInLambda(lambda, context, logicalOnly ? UnusedArray.OFFSETS : UnusedArray.DATA);
     }
 
     /**
@@ -1115,10 +1140,14 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     }
 
     private Void collectArrayPathInLambda(Lambda lambda, CollectorContext context) {
-        return collectArrayPathInLambda(lambda, context, false);
+        return collectArrayPathInLambda(lambda, context, UnusedArray.DATA);
     }
 
-    private Void collectArrayPathInLambda(Lambda lambda, CollectorContext context, boolean offsetsForUnused) {
+    private enum UnusedArray {
+        SKIP, OFFSETS, DATA
+    }
+
+    private Void collectArrayPathInLambda(Lambda lambda, CollectorContext context, UnusedArray unused) {
         List<Expression> arguments = lambda.getArguments();
         Map<ExprId, Expression> exprIdToArray = Maps.newLinkedHashMap();
         for (Expression argument : arguments) {
@@ -1139,6 +1168,9 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             exprIdToLambdaArguments.pop();
         }
 
+        if (unused == UnusedArray.SKIP) {
+            return null;
+        }
         // After visiting the lambda body, for any bound array whose lambda variable
         // was NOT referenced in the body (e.g. x -> true where x never appears),
         // visitArrayItemSlot was never called and the array column's access path is
@@ -1172,7 +1204,7 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                             context.statementContext, context.bottomFilter);
                     // ARRAY_MAP returns the lambda result. An unused input supplies only
                     // shape, unlike functions that return elements from the input array.
-                    if (offsetsForUnused) {
+                    if (unused == UnusedArray.OFFSETS) {
                         collectOffsets(boundArray, fullAccessCtx);
                         continue;
                     }
@@ -1201,13 +1233,6 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
         private CollectorContext fresh() {
             return new CollectorContext(statementContext, bottomFilter);
-        }
-
-        private CollectorContext validity() {
-            CollectorContext result = fresh();
-            result.type = ColumnAccessPathType.META;
-            result.accessPathBuilder.addSuffix(AccessPathInfo.ACCESS_NULL);
-            return result;
         }
 
         public ColumnAccessPathType getType() {
@@ -1323,12 +1348,17 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 .orElse(false);
     }
 
-    // Physical pruning must preserve conversions inside maps. For metadata paths
-    // compare every leaf type by position, allowing only field names to change.
-    private static boolean incompatibleCast(DataType origin, DataType target, boolean compareLeaves) {
+    private enum CastCheck {
+        PHYSICAL, EXACT, METADATA
+    }
+
+    // Map keys must retain entry identity. Physical pruning also requires exact
+    // map values, while logical container metadata survives safe leaf widening.
+    private static boolean incompatibleCast(DataType origin, DataType target, CastCheck check) {
         if (origin instanceof MapType map && target instanceof MapType cast) {
-            return incompatibleCast(map.getKeyType(), cast.getKeyType(), true)
-                    || incompatibleCast(map.getValueType(), cast.getValueType(), true);
+            CastCheck values = check == CastCheck.METADATA ? check : CastCheck.EXACT;
+            return incompatibleCast(map.getKeyType(), cast.getKeyType(), CastCheck.EXACT)
+                    || incompatibleCast(map.getValueType(), cast.getValueType(), values);
         }
         if (origin instanceof StructType struct && target instanceof StructType cast) {
             List<StructField> fields = struct.getFields();
@@ -1336,17 +1366,20 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 return true;
             }
             for (int i = 0; i < fields.size(); i++) {
-                if (incompatibleCast(fields.get(i).getDataType(), cast.getFields().get(i).getDataType(),
-                        compareLeaves)) {
+                StructField field = fields.get(i);
+                StructField result = cast.getFields().get(i);
+                if ((check == CastCheck.METADATA && field.isNullable() && !result.isNullable())
+                        || incompatibleCast(field.getDataType(), result.getDataType(), check)) {
                     return true;
                 }
             }
             return false;
         }
         if (origin instanceof ArrayType array && target instanceof ArrayType cast) {
-            return incompatibleCast(array.getItemType(), cast.getItemType(), compareLeaves);
+            return incompatibleCast(array.getItemType(), cast.getItemType(), check);
         }
         return origin instanceof NestedColumnPrunable || target instanceof NestedColumnPrunable
-                || (compareLeaves && !origin.equals(target));
+                || (check == CastCheck.EXACT && !origin.equals(target))
+                || (check == CastCheck.METADATA && Cast.mayFailOnNonNullInput(origin, target));
     }
 }

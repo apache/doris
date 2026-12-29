@@ -15,6 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
+import org.apache.doris.regression.action.ProfileAction
+
 suite("test_paimon_reader_matrix", "p0,external,paimon") {
     if (!"true".equalsIgnoreCase(context.config.otherConfigs.get("enablePaimonTest"))) {
         return
@@ -185,6 +187,20 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
             aggregate(fn, "ARRAY<STRUCT<k:INT,x:INT,y:INT>>", ", 'fields.v.nested-key'='k'",
                     "array(struct(1,10,20))", "array(struct(1,cast(null as int),30))")
         }
+        spark_paimon_multi """
+            CREATE TABLE paimon.${database}.ordered_rows (id INT, seq STRUCT<a:INT,b:DOUBLE>, v INT)
+                USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                    'deletion-vectors.enabled'='false', 'merge-engine'='aggregation',
+                    'sequence.field'='seq', 'fields.v.aggregate-function'='last_value');
+            INSERT INTO paimon.${database}.ordered_rows SELECT 1, struct(2,1.0D), 10;
+            INSERT INTO paimon.${database}.ordered_rows SELECT 1, struct(1,2.0D), 20;
+            CREATE TABLE paimon.${database}.distinct_rows (id INT, v ARRAY<STRUCT<k:INT,b:INT>>)
+                USING paimon TBLPROPERTIES ('primary-key'='id', 'bucket'='1', 'write-only'='true',
+                    'deletion-vectors.enabled'='false', 'merge-engine'='aggregation',
+                    'fields.v.aggregate-function'='collect', 'fields.v.distinct'='true');
+            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(1,5));
+            INSERT INTO paimon.${database}.distinct_rows SELECT 1, array(struct(2,5));
+        """
         // Only the old partition needs SDK string casts. New files must remain eligible.
         sql "ALTER TABLE mixed_history MODIFY COLUMN v VARCHAR(3) NULL"
         sql "INSERT INTO mixed_history VALUES (4,'abc',2),(5,'def',2),(6,NULL,2)"
@@ -270,6 +286,9 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 check("select lower(hex(cast(v as string))) from binary_${fn}", [[bytes[2]]],
                         ["jni"], ["jni"])
             }
+            // The unselected first child decides both the winner and row equality.
+            check("select struct_element(seq,'b'),v from ordered_rows", [[1.0,10]], ["jni"], ["jni"])
+            check("select struct_element(v[2],'b') from distinct_rows", [[5]], ["jni"], ["rust"])
             check("select v from agg_listagg", [["aaa::bbb"]], ["jni"], ["rust"])
             check("select size(v),array_sum(v) from agg_collect", [[3,6]], ["jni"], ["jni"])
             check("select v[1],v[2],v[3] from agg_merge_map", [[33,22,44]], ["jni"], ["jni"])
@@ -408,6 +427,28 @@ suite("test_paimon_reader_matrix", "p0,external,paimon") {
                 check("select pt,count(*),count(v),sum(id) from ${table} group by pt order by pt",
                         [[1,3,2,8],[2,1,1,1]])
             }
+        }
+        // Java's ROW equaliser cannot compare a prior null with a non-null element.
+        // Append that group only after checking the non-null case through both readers.
+        spark_paimon_multi """
+            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(cast(null as struct<k:int,b:int>));
+            INSERT INTO paimon.${database}.distinct_rows SELECT 2, array(struct(7,5));
+        """
+        sql "refresh table distinct_rows"
+        def settings = ["enable_file_scanner_v2", "enable_profile", "force_jni_scanner", "enable_paimon_rust_reader"]
+        def saved = settings.collectEntries { [(it): sql("select @@${it}")[0][0]] }
+        try {
+            sql "set enable_file_scanner_v2=true"
+            sql "set enable_profile=true"
+            sql "set force_jni_scanner=false"
+            sql "set enable_paimon_rust_reader=true"
+            def values = sql("""select id,size(v),struct_element(v[1],'k'),struct_element(v[2],'k')
+                    from distinct_rows order by id""")
+            assertEquals([[1,2,1,2],[2,2,null,7]], values)
+            def queryId = sql("select last_query_id()")[0][0].toString()
+            new ProfileAction(context).getProfile(queryId, ["Profile Completion State: COMPLETE", "PaimonRustReader"])
+        } finally {
+            saved.each { key, value -> sql "set ${key}=${value}" }
         }
     } finally {
         sql "set time_zone='${originalZone}'"

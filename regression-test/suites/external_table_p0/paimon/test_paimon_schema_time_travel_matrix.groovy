@@ -636,12 +636,28 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
         sql """set force_jni_scanner=false"""
         assertFalse(incrementalJni.isEmpty())
         // A widened physical read must not make an unused sibling part of the SQL projection.
+        def originalRules = sql("select @@disable_nereids_rules")[0][0]
+        try {
+            // Disabling the optimization must not discard the connector's logical projection.
+            sql "set disable_nereids_rules='NESTED_COLUMN_PRUNING'"
+            checkPaimonReaders { check ->
+                check("select payload.keep from sibling_history order by id", [[7],[8]])
+            }
+        } finally {
+            sql "set disable_nereids_rules='${originalRules}'"
+        }
         [true, false].each { prune ->
             sql "set enable_prune_nested_column=${prune}"
             checkPaimonReaders { check ->
                 check("""select if(u.payload is null,1,0) from
                         (select payload from sibling_history union all select payload from sibling_history) u""",
                         [[0],[0],[0],[0]])
+                check("""select size(array_repeat(payload.detail,2)), map_size(map(1,payload.detail)),
+                        struct_element(named_struct('x',payload.keep,'y',payload.detail),'x')
+                        from sibling_history order by id""", [[2,1,7],[2,1,8]])
+                check("""select size(cast(events as array<struct<keep:bigint,detail:struct<b:int>>>)),
+                        size(array_map(x -> x,events)), size(array_map(x -> 1,array_map(y -> 1,events)))
+                        from shape_history""", [[2,2,2]])
                 check("select count(payload) from sibling_history", [[2]])
                 check('select 1 from cardinality_history$ro', [[1]])
                 check("""select size(events), if(events[1] is null,1,0), events[1].b,

@@ -18,6 +18,7 @@
 package org.apache.doris.connector.paimon;
 
 import org.apache.doris.connector.spi.ConnectorBrokerAddress;
+import org.apache.doris.connector.spi.ConnectorCapability;
 import org.apache.doris.connector.spi.ConnectorContext;
 import org.apache.doris.connector.spi.ConnectorSession;
 import org.apache.doris.connector.spi.ConnectorStatementScope;
@@ -2116,6 +2117,54 @@ public class PaimonScanPlanProviderTest {
                 new String[] {"payload", "detail", "b"}, DataTypes.INT(), null, null)));
         manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"payload", "detail", "a"})));
         return FileStoreTableFactory.create(io, location);
+    }
+
+    @Test
+    public void nestedMergeInputsSurviveProjection(@TempDir Path warehouse) throws Exception {
+        for (String engine : List.of("deduplicate", "partial-update", "aggregation")) {
+            org.apache.paimon.fs.Path location = new org.apache.paimon.fs.Path(warehouse.resolve(engine).toUri());
+            LocalFileIO io = LocalFileIO.create();
+            FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+            Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("v", DataTypes.INT()).column("seq", DataTypes.ROW(DataTypes.FIELD(3, "a", DataTypes.INT())))
+                    .primaryKey("id").option("bucket", "1").option("write-only", "true").option("merge-engine", engine);
+            if ("partial-update".equals(engine)) {
+                schema.option("fields.seq.sequence-group", "v");
+            } else {
+                schema.option("sequence.field", "seq");
+            }
+            manager.createTable(schema.build());
+            FileStoreTable table = FileStoreTableFactory.create(io, location);
+            RecordingPaimonCatalogOps ops = new RecordingPaimonCatalogOps();
+            ops.table = table;
+            ops.latestSchema = Optional.of(new PaimonCatalogOps.PaimonSchemaSnapshot(
+                    0L, table.rowType().getFields(), List.of(), table.primaryKeys()));
+            PaimonTableHandle handle = new PaimonTableHandle("db", engine, List.of(), table.primaryKeys());
+            PaimonCatalogProperties properties = PaimonCatalogProperties.of(Map.of());
+            PaimonConnectorMetadata metadata = new PaimonConnectorMetadata(ops, properties,
+                    new RecordingConnectorContext());
+            Assertions.assertFalse(metadata.getTableSchema(null, handle).getTableCapabilities()
+                    .contains(ConnectorCapability.SUPPORTS_NESTED_COLUMN_PRUNE), engine);
+            for (int i = 1; i <= 2; i++) {
+                BatchWriteBuilder builder = table.newBatchWriteBuilder();
+                try (BatchTableWrite write = builder.newWrite(); BatchTableCommit commit = builder.newCommit()) {
+                    write.write(GenericRow.of(1, i * 10, i == 1 ? GenericRow.of(7) : null));
+                    commit.commit(write.prepareCommit());
+                }
+            }
+            manager.commitChanges(List.of(SchemaChange.addColumn(
+                    new String[] {"seq", "b"}, DataTypes.INT(), null, null)));
+            manager.commitChanges(List.of(SchemaChange.dropColumn(new String[] {"seq", "a"})));
+            ops.table = FileStoreTableFactory.create(io, location);
+            ops.latestSchema = Optional.empty();
+            PaimonScanPlanProvider provider = new PaimonScanPlanProvider(properties, ops);
+            ConnectorSession session = sessionWithProps(Map.of("force_jni_scanner", "true"));
+            ConnectorScanRequest request = ConnectorScanRequest.builder(
+                    new PaimonTableHandle("db", engine, List.of(), table.primaryKeys()),
+                    List.of(new PaimonColumnHandle("v", 1))).build();
+            Assertions.assertTrue(Assertions.assertThrows(DorisConnectorException.class,
+                    () -> provider.planScan(session, request), engine).getMessage().contains("no common child"));
+        }
     }
 
     @Test

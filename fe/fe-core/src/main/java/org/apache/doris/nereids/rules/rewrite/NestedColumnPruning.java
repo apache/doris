@@ -24,6 +24,7 @@ import org.apache.doris.datasource.plugin.PluginDrivenExternalTable;
 import org.apache.doris.nereids.StatementContext;
 import org.apache.doris.nereids.exceptions.AnalysisException;
 import org.apache.doris.nereids.jobs.JobContext;
+import org.apache.doris.nereids.jobs.rewrite.RewriteJob;
 import org.apache.doris.nereids.rules.rewrite.AccessPathExpressionCollector.CollectAccessPathResult;
 import org.apache.doris.nereids.trees.expressions.Expression;
 import org.apache.doris.nereids.trees.expressions.IsNull;
@@ -81,19 +82,21 @@ import java.util.concurrent.atomic.AtomicBoolean;
 public class NestedColumnPruning implements CustomRewriter {
     public static final Logger LOG = LogManager.getLogger(NestedColumnPruning.class);
 
-    @Override
-    public Plan rewriteRoot(Plan plan, JobContext jobContext) {
-        try {
+    /** Validation depends on the original query even if NESTED_COLUMN_PRUNING is disabled. */
+    public static class ConnectorReadPaths implements RewriteJob {
+        @Override
+        public boolean isOnce() {
+            return true;
+        }
+
+        @Override
+        public void execute(JobContext jobContext) {
             StatementContext statementContext = jobContext.getCascadesContext().getStatementContext();
-            // Short-circuit point queries read row-store payloads with the original full schema.
-            // Keep complex slot types and access paths unchanged for this path.
-            if (statementContext.isShortCircuitQuery()) {
-                return plan;
+            if (statementContext.isShortCircuitQuery() || !statementContext.hasNestedColumns()) {
+                return;
             }
-            SessionVariable sessionVariable = statementContext.getConnectContext().getSessionVariable();
-            // A connector can need logical paths for schema validation even when it reads
-            // the full physical column. Do not turn physical pruning back on in that case.
-            boolean validatePaths = statementContext.hasNestedColumns() && plan.anyMatch(
+            Plan plan = jobContext.getCascadesContext().getRewritePlan();
+            boolean validatePaths = plan.anyMatch(
                     node -> node instanceof LogicalFileScan
                             && ((LogicalFileScan) node).getTable() instanceof PluginDrivenExternalTable);
             if (validatePaths) {
@@ -111,6 +114,19 @@ public class NestedColumnPruning implements CustomRewriter {
                     }
                 });
             }
+        }
+    }
+
+    @Override
+    public Plan rewriteRoot(Plan plan, JobContext jobContext) {
+        try {
+            StatementContext statementContext = jobContext.getCascadesContext().getStatementContext();
+            // Short-circuit point queries read row-store payloads with the original full schema.
+            // Keep complex slot types and access paths unchanged for this path.
+            if (statementContext.isShortCircuitQuery()) {
+                return plan;
+            }
+            SessionVariable sessionVariable = statementContext.getConnectContext().getSessionVariable();
             if (!sessionVariable.enablePruneNestedColumns
                     || (!statementContext.hasNestedColumns()
                         && !containsVariant(plan)

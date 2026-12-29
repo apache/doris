@@ -57,11 +57,13 @@ import org.apache.paimon.schema.Schema;
 import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.SchemaManager;
 import org.apache.paimon.table.DataTable;
+import org.apache.paimon.table.FallbackReadFileStoreTable;
 import org.apache.paimon.table.FileStoreTable;
 import org.apache.paimon.table.Table;
 import org.apache.paimon.table.system.SystemTableLoader;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.DataTypeRoot;
 import org.apache.paimon.utils.DateTimeUtils;
 import org.apache.paimon.utils.PartitionPathUtils;
@@ -518,6 +520,25 @@ public class PaimonConnectorMetadata implements ConnectorMetadata, ConnectorSear
 
     private boolean supportsNestedPruning(PaimonTableHandle handle, Table table, long schemaId,
             List<DataField> fields) {
+        // JNI adds absent ordering columns, but does not restore missing children of
+        // a projected sequence or reducer input. This also matters on schema zero.
+        if (table instanceof FileStoreTable source) {
+            if (PaimonTableDecorators.unwrapToFallbackOrBase(source) instanceof FallbackReadFileStoreTable) {
+                return false;
+            }
+            if (!source.primaryKeys().isEmpty()) {
+                CoreOptions options = source.coreOptions();
+                List<String> sequence = options.sequenceField();
+                boolean reduction = options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE
+                        || options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
+                for (DataField field : fields) {
+                    if (field.type().is(DataTypeFamily.CONSTRUCTED)
+                            && (reduction || sequence.contains(field.name()))) {
+                        return false;
+                    }
+                }
+            }
+        }
         if (schemaId == 0 || handle.isSystemTable()) {
             return true;
         }

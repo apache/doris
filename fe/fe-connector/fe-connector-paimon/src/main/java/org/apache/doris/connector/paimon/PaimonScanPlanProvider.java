@@ -77,6 +77,7 @@ import org.apache.paimon.globalindex.IndexedSplit;
 import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.io.DataOutputSerializer;
 import org.apache.paimon.io.DataOutputViewStreamWrapper;
+import org.apache.paimon.mergetree.compact.PartialUpdateMergeFunction;
 import org.apache.paimon.operation.DataEvolutionSplitRead;
 import org.apache.paimon.options.Options;
 import org.apache.paimon.partition.PartitionPredicate;
@@ -1198,7 +1199,9 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         // BinlogTable wraps each physical value in a synthetic array of change records.
         int pathDepth = PAIMON_BINLOG_SYSTEM_TABLE.equalsIgnoreCase(paimonHandle.getSysTableName()) ? 2 : 1;
         Set<Integer> nestedIds = new HashSet<>();
-        scanReadType.getFields().forEach(field -> field.type().collectFieldIds(nestedIds));
+        // A merge can read an unprojected ordering field, even for a scalar-only query.
+        RowType validationType = primaryKeySnapshot || keySource != null ? rowType : scanReadType;
+        validationType.getFields().forEach(field -> field.type().collectFieldIds(nestedIds));
         boolean readsTimestamp = containsTimestampType(scanReadType);
         boolean checkNativeCasts = !readFieldIds.isEmpty();
         // Native INT96/ORC materialization currently narrows these values to microseconds.
@@ -3037,6 +3040,7 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
         private final Set<Long> checkedFullSchemas = new HashSet<>();
         private final Map<Long, RowType> nestedSchemas = new HashMap<>();
         private final Map<Long, Set<Integer>> checkedNestedFields = new HashMap<>();
+        private NativeCastChecks mergeChecks;
 
         NativeCastChecks(PaimonTableHandle handle, FileStoreTable branch, Map<Long, Boolean> casts,
                 Supplier<RowType> projection) {
@@ -3063,12 +3067,79 @@ public class PaimonScanPlanProvider implements ConnectorScanPlanProvider {
             }
         }
 
+        private RowType mergeInputs() {
+            CoreOptions options = branch.coreOptions();
+            Set<String> required = new HashSet<>(options.sequenceField());
+            required.addAll(branch.primaryKeys());
+            Set<Integer> projected = fieldIds.get();
+            boolean partial = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE;
+            if (partial) {
+                // Follow the SDK's groups, including those that can delete an entire
+                // row. Match by ID since fallback branches can use different names.
+                Set<String> read = new HashSet<>(required);
+                branch.rowType().getFields().stream().filter(f -> projected.contains(f.id()))
+                        .forEach(f -> read.add(f.name()));
+                String deletes = options.toConfiguration()
+                        .get(CoreOptions.PARTIAL_UPDATE_REMOVE_RECORD_ON_SEQUENCE_GROUP);
+                if (deletes != null) {
+                    read.addAll(List.of(deletes.split(",")));
+                }
+                branch.options().forEach((key, value) -> {
+                    if (PartialUpdateMergeFunction.isSequenceGroupOption(key)) {
+                        List<String> order = PartialUpdateMergeFunction.sequenceGroupOrderingFields(key);
+                        if (!Collections.disjoint(read, order) || !Collections.disjoint(read,
+                                PartialUpdateMergeFunction.sequenceGroupProtectedFields(value))) {
+                            required.addAll(order);
+                        }
+                    }
+                });
+            }
+            List<DataField> inputs = new ArrayList<>();
+            for (DataField field : branch.rowType().getFields()) {
+                if (!field.type().is(DataTypeFamily.CONSTRUCTED)) {
+                    continue;
+                }
+                if (required.contains(field.name()) || (projected.contains(field.id())
+                        && (partial || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE)
+                        && comparesChildren(field.name(), branch.options()))) {
+                    inputs.add(field);
+                }
+            }
+            return new RowType(inputs);
+        }
+
+        private static boolean comparesChildren(String name, Map<String, String> options) {
+            String prefix = "fields." + name;
+            String function = options.getOrDefault(prefix + ".aggregate-function",
+                    options.getOrDefault("fields.default-aggregate-function", ""));
+            // Equality, nested keys and ordering affect which elements survive, even
+            // when the final projection only asks for the size or another child.
+            return switch (function) {
+                case "collect" -> Boolean.parseBoolean(options.get(prefix + ".distinct"));
+                case "nested_update", "nested_partial_update" -> options.containsKey(prefix + ".nested-key")
+                        || options.containsKey(prefix + ".nested-sequence-field");
+                case "min", "max", "merge_map_with_keytime" -> true;
+                default -> false;
+            };
+        }
+
         private void validateNestedProjection(DataSplit split,
                 Map<String, Map<List<String>, Boolean>> logicalPaths, int pathDepth) {
             // These tables already read a hidden physical child to anchor the parent.
             if (branch.coreOptions().dataEvolutionNestedFieldEnabled()
                     || split.dataFiles().stream().allMatch(file -> file.schemaId() == currentSchemaId)) {
                 return;
+            }
+            if (!split.isStreaming() && !split.rawConvertible() && !branch.primaryKeys().isEmpty()) {
+                // A narrower raw read of the same schema cannot certify a merge input.
+                if (mergeChecks == null) {
+                    mergeChecks = new NativeCastChecks(handle, branch, casts, this::mergeInputs);
+                }
+                if (mergeChecks.projection.get().getFieldCount() > 0) {
+                    for (DataFileMeta file : split.dataFiles()) {
+                        mergeChecks.validateNestedFile(file, null, Map.of(), 0);
+                    }
+                }
             }
             if (branch.coreOptions().dataEvolutionEnabled() && split.dataFiles().size() > 1
                     && split.dataFiles().stream().allMatch(file -> file.firstRowId() != null)) {
