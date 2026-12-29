@@ -249,7 +249,7 @@ public class CoordinatorContext {
     }
 
     public synchronized Status readCloneStatus() {
-        return new Status(status.getErrorCode(), status.getErrorMsg());
+        return new Status(status);
     }
 
     public synchronized Status updateStatusIfOk(Status newStatus) {
@@ -269,7 +269,7 @@ public class CoordinatorContext {
             return originStatus;
         }
 
-        status = new Status(newStatus.getErrorCode(), newStatus.getErrorMsg());
+        status = new Status(newStatus);
         coordinator.cancelInternal(readCloneStatus());
         return originStatus;
     }

@@ -32,6 +32,7 @@ public class Status {
 
     private TStatusCode  errorCode; // anything other than OK
     private String errorMsg;
+    private ErrorCode mysqlErrorCode;
 
     public Status() {
         this.errorCode = TStatusCode.OK;
@@ -39,12 +40,18 @@ public class Status {
     }
 
     public Status(Status status) {
-        this(status.getErrorCode(), status.getErrorMsg());
+        this(status.getErrorCode(), status.getErrorMsg(), status.getMysqlErrorCode());
     }
 
     public Status(TStatusCode code, final String errorMsg) {
         this.errorCode = code;
         this.errorMsg = errorMsg;
+    }
+
+    public Status(TStatusCode code, final String errorMsg, ErrorCode mysqlErrorCode) {
+        this.errorCode = code;
+        this.errorMsg = errorMsg;
+        this.mysqlErrorCode = mysqlErrorCode;
     }
 
     public Status(TStatusCode code, final String errorMsg, final Object...params) {
@@ -82,6 +89,13 @@ public class Status {
     public void updateStatus(TStatusCode code, String errorMessage) {
         this.errorCode = code;
         this.errorMsg = errorMessage;
+        this.mysqlErrorCode = null;
+    }
+
+    public void updateStatus(Status other) {
+        this.errorCode = other.errorCode;
+        this.errorMsg = other.errorMsg;
+        this.mysqlErrorCode = other.mysqlErrorCode;
     }
 
     public boolean ok() {
@@ -106,6 +120,18 @@ public class Status {
 
     public String getErrorMsg() {
         return errorMsg;
+    }
+
+    public ErrorCode getMysqlErrorCode() {
+        return mysqlErrorCode;
+    }
+
+    public UserException toUserException() {
+        UserException e = new UserException(errorMsg);
+        if (mysqlErrorCode != null) {
+            e.setMysqlErrorCode(mysqlErrorCode);
+        }
+        return e;
     }
 
     // This logic is a temp logic.

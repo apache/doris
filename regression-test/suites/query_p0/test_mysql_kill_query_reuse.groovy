@@ -16,6 +16,7 @@
 // under the License.
 
 import java.sql.DriverManager
+import java.sql.SQLException
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 
@@ -55,10 +56,24 @@ suite("test_mysql_kill_query_reuse") {
                     }
                 }
             } as java.util.concurrent.Callable)
-            test {
-                sql "SELECT sleep(30 + number) FROM numbers('number'='1') /* ${marker} */"
-                exception "cancel"
+            SQLException caught = null
+            try {
+                connection.createStatement().withCloseable { stmt ->
+                    stmt.executeQuery("SELECT sleep(30 + number) FROM numbers('number'='1') /* ${marker} */")
+                            .withCloseable { rs ->
+                        while (rs.next()) {
+                            // consume
+                        }
+                    }
+                }
+            } catch (SQLException e) {
+                caught = e
             }
+            assertNotNull("Expected SQLException when query is killed by KILL QUERY", caught)
+            assertTrue("Expected cancel message, got: ${caught.getMessage()}",
+                    caught.getMessage().toLowerCase().contains("cancel"))
+            assertEquals(1317, caught.getErrorCode())
+            assertEquals("70100", caught.getSQLState())
             cancel.get(25, TimeUnit.SECONDS)
             // A reconnect would also allow SELECT 42, so verify the server connection identity.
             assertEquals(connectionId, sql("SELECT connection_id()")[0][0].toString())
