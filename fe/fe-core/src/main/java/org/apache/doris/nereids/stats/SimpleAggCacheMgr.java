@@ -359,6 +359,7 @@ public class SimpleAggCacheMgr {
         CompletableFuture<Optional<CacheValue>> future = cache.get(key);
         if (future.isDone()) {
             try {
+                boolean shouldReload = false;
                 Optional<CacheValue> cacheValue = future.get();
                 if (cacheValue.isPresent()) {
                     CacheValue value = cacheValue.get();
@@ -376,10 +377,14 @@ public class SimpleAggCacheMgr {
                         }
                         // Same time but different version: two writes in the same ms — stale.
                     }
-                    // Times differ or table revision advanced → definitely stale; skip the version RPC entirely.
+                    // Times differ or table revision advanced → definitely stale; trigger a fresh async
+                    // load once we retire this future so the next lookup can hit the cache.
+                    shouldReload = true;
                 }
                 // Either empty (load failed) or stale — evict only this future so a concurrent fresh load survives.
-                cache.asMap().remove(key, future);
+                if (cache.asMap().remove(key, future) && shouldReload) {
+                    cache.get(key);
+                }
             } catch (Exception e) {
                 LOG.warn("Failed to get MinMax for column: {}, versionTime: {}", key, callerVersionTime, e);
                 cache.asMap().remove(key, future);

@@ -4890,16 +4890,27 @@ public class FrontendServiceImpl implements FrontendService.Iface {
             olapTable.readUnlock();
         }
 
-        for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
-            try {
-                Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp, false, 0, true, null, true);
-            } catch (DdlException e) {
-                LOG.warn(e);
-                errorStatus.setErrorMsgs(
-                        Lists.newArrayList(String.format("create partition failed. error:%s", e.getMessage())));
-                result.setStatus(errorStatus);
-                LOG.warn("send create partition error status: {}", result);
-                return result;
+        boolean anyFormalPartitionAdded = false;
+        try {
+            for (AddPartitionOp addPartitionOp : addPartitionClauseMap.values()) {
+                try {
+                    if (Env.getCurrentEnv().addPartition(db, olapTable.getName(), addPartitionOp,
+                            false, 0, true, null, true, false)) {
+                        anyFormalPartitionAdded = true;
+                    }
+                } catch (DdlException e) {
+                    LOG.warn(e);
+                    errorStatus.setErrorMsgs(
+                            Lists.newArrayList(String.format("create partition failed. error:%s", e.getMessage())));
+                    result.setStatus(errorStatus);
+                    LOG.warn("send create partition error status: {}", result);
+                    return result;
+                }
+            }
+        } finally {
+            if (anyFormalPartitionAdded) {
+                Env.getCurrentEnv().onTableChanged(olapTable,
+                        Config.isCloudMode() ? Env.ALL_DERIVED_CACHES : Env.PARTITION_TOPOLOGY_CACHES);
             }
         }
 

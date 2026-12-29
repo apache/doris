@@ -705,6 +705,8 @@ public class InternalCatalog implements CatalogIf<Database> {
         if (shouldSweepSqlCache) {
             Env.getCurrentEnv().sweepSqlCacheAboutTable(recoveredTableId, recoveredFullName);
         }
+        Env.getCurrentEnv().invalidateMtmvRewriteCaches(
+                INTERNAL_CATALOG_NAME, recoveredFullName.db, recoveredFullName.table);
     }
 
     public void recoverPartition(String dbName, String tableName, String partitionName,
@@ -1580,6 +1582,17 @@ public class InternalCatalog implements CatalogIf<Database> {
                                              List<Pair<PartitionPersistInfo, Partition>> batchPartitions,
                                              boolean enforceAutoPartitionLimit)
             throws DdlException {
+        addPartition(db, tableName, addPartitionOp, isCreateTable, generatedPartitionId,
+                writeEditLog, batchPartitions, enforceAutoPartitionLimit, true);
+    }
+
+    public boolean addPartition(Database db, String tableName, AddPartitionOp addPartitionOp,
+                                             boolean isCreateTable, long generatedPartitionId,
+                                             boolean writeEditLog,
+                                             List<Pair<PartitionPersistInfo, Partition>> batchPartitions,
+                                             boolean enforceAutoPartitionLimit,
+                                             boolean notifyTableChanged)
+            throws DdlException {
         // in cloud mode, isCreateTable == true, create dynamic partition use, so partitionId must have been generated.
         // isCreateTable == false, other case, partitionId generate in below, must be set 0
         if (!FeConstants.runningUnitTest && Config.isCloudMode()
@@ -1609,7 +1622,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 if (singlePartitionDesc.isSetIfNotExists()) {
                     LOG.info("table[{}] add partition[{}] which already exists", olapTable.getName(), partitionName);
                     if (!DebugPointUtil.isEnable("InternalCatalog.addPartition.noCheckExists")) {
-                        return;
+                        return false;
                     }
                 } else {
                     ErrorReport.reportDdlException(ErrorCode.ERR_SAME_NAME_PARTITION, partitionName);
@@ -1796,7 +1809,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 db, tableName, olapTable, partitionName, singlePartitionDesc);
         if (ownerFutureOr.isErr()) {
             if (ownerFutureOr.unwrapErr() == null) {
-                return;
+                return false;
             } else {
                 throw ownerFutureOr.unwrapErr();
             }
@@ -1828,6 +1841,7 @@ public class InternalCatalog implements CatalogIf<Database> {
         boolean partitionInfoUpdated = false;
         boolean editLogWritten = false;
         boolean partitionPublished = false;
+        boolean formalPartitionAdded = false;
         long partitionId = -1L;
         try {
             partitionId = Config.isCloudMode() && !FeConstants.runningUnitTest && isCreateTable
@@ -1848,7 +1862,6 @@ public class InternalCatalog implements CatalogIf<Database> {
 
             // check again
             olapTable = db.getOlapTableOrDdlException(tableName);
-            boolean formalPartitionAdded = false;
             olapTable.writeLockOrDdlException();
             try {
                 olapTable.checkNormalStateForAlter();
@@ -1857,7 +1870,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                     LOG.info("table[{}] add partition[{}] which already exists", olapTable.getName(), partitionName);
                     if (singlePartitionDesc.isSetIfNotExists()) {
                         failedCleanCallback.run();
-                        return;
+                        return false;
                     } else {
                         ErrorReport.reportDdlException(ErrorCode.ERR_SAME_NAME_PARTITION, partitionName);
                     }
@@ -1997,7 +2010,7 @@ public class InternalCatalog implements CatalogIf<Database> {
             } finally {
                 olapTable.writeUnlock();
             }
-            if (formalPartitionAdded) {
+            if (formalPartitionAdded && notifyTableChanged) {
                 Env.getCurrentEnv().onTableChanged(olapTable,
                         Config.isCloudMode() ? Env.ALL_DERIVED_CACHES : Env.PARTITION_TOPOLOGY_CACHES);
             }
@@ -2031,6 +2044,7 @@ public class InternalCatalog implements CatalogIf<Database> {
                 olapTable.completePartitionCreationFuture(partitionName, ownerFuture, creationThrowable);
             }
         }
+        return formalPartitionAdded;
     }
 
     private void rollbackPartitionInfoOnCreatePartitionFailure(Database db, String tableName, long partitionId,

@@ -165,7 +165,7 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     @Override
     public long getPartitionMetaLoadTimeMillis(CatalogRelation scan) {
-        return partitionTopologyUpdateTimeMs;
+        return getVisibleVersionTime();
     }
 
     public enum OlapTableState {
@@ -210,7 +210,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     // immediately even before onTableChanged.
     private transient AtomicLong partitionTopologyVersion = new AtomicLong(0L);
     private transient AtomicLong sqlCacheTopologyVersion = new AtomicLong(0L);
-    private transient volatile long partitionTopologyUpdateTimeMs = System.currentTimeMillis();
     // handled in postgsonprocess. Sorted, and weakly consistent so that lock-free readers
     // (e.g. EXPLAIN plan rendering) never hit ConcurrentModificationException while the table
     // write lock holder adds/drops partitions.
@@ -1805,7 +1804,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
 
     private void bumpPartitionTopologyVersionOnly() {
         partitionTopologyVersion.incrementAndGet();
-        partitionTopologyUpdateTimeMs = System.currentTimeMillis();
     }
 
     public Set<String> getCopiedBfColumns() {
@@ -2244,7 +2242,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
     public void gsonPostProcess() throws IOException {
         partitionTopologyVersion = new AtomicLong(0L);
         sqlCacheTopologyVersion = new AtomicLong(0L);
-        partitionTopologyUpdateTimeMs = System.currentTimeMillis();
 
         // HACK: the index id in MaterializedIndexMeta is not equals to the index id
         // saved in OlapTable, because the table restore from snapshot is not reset

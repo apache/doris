@@ -90,6 +90,7 @@ import org.apache.logging.log4j.Logger;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -182,21 +183,25 @@ public class NereidsSqlCacheManager {
     }
 
     private void invalidateIndexedTableKeys(long tableId, FullTableName invalidateTableName) {
-        Set<String> invalidateKeys = new LinkedHashSet<>();
+        Set<String> candidateKeys = new LinkedHashSet<>();
         if (tableId != -1L) {
             Set<String> keys = tableIdToSqlKeys.remove(tableId);
             if (keys != null) {
-                invalidateKeys.addAll(keys);
+                candidateKeys.addAll(keys);
             }
         }
         if (invalidateTableName != null) {
             Set<String> keys = nameToSqlKeys.remove(invalidateTableName);
             if (keys != null) {
-                invalidateKeys.addAll(keys);
+                candidateKeys.addAll(keys);
             }
         }
-        if (!invalidateKeys.isEmpty()) {
-            sqlCaches.invalidateAll(invalidateKeys);
+        for (String key : candidateKeys) {
+            SqlCacheContext current = sqlCaches.getIfPresent(key);
+            if (current != null && (matchesTable(current, tableId, invalidateTableName)
+                    || !current.metadataVersionsMatch())) {
+                sqlCaches.asMap().remove(key, current);
+            }
         }
     }
 
@@ -322,12 +327,20 @@ public class NereidsSqlCacheManager {
             return;
         }
 
+        Cache<String, SqlCacheContext> oldSqlCaches = sqlCacheManager.sqlCaches;
         Cache<String, SqlCacheContext> newSqlCaches = sqlCacheManager.buildSqlCaches(
                 Config.sql_cache_manage_num,
                 Config.expire_sql_cache_in_fe_second
         );
-        newSqlCaches.putAll(sqlCacheManager.sqlCaches.asMap());
+        Map<String, SqlCacheContext> copied = new HashMap<>(oldSqlCaches.asMap());
+        newSqlCaches.putAll(copied);
         sqlCacheManager.sqlCaches = newSqlCaches;
+        // Drop any copied entry that was invalidated or replaced in oldSqlCaches during the copy window.
+        for (Entry<String, SqlCacheContext> entry : copied.entrySet()) {
+            if (oldSqlCaches.getIfPresent(entry.getKey()) != entry.getValue()) {
+                newSqlCaches.asMap().remove(entry.getKey(), entry.getValue());
+            }
+        }
         newSqlCaches.cleanUp();
         sqlCacheManager.reconcileIndexes();
     }
@@ -358,36 +371,40 @@ public class NereidsSqlCacheManager {
             // reverse index is guaranteed to invalidate this put entry, while holding lockFor(key)
             // serializes index publication with any concurrent removal callback.
             sqlCaches.put(key, context);
-            EntryDependencies previous = keyDependencies.put(key, deps);
-            for (Long tableId : deps.tableIds) {
-                tableIdToSqlKeys.compute(tableId, (id, keys) -> {
-                    Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
-                    target.add(key);
-                    return target;
-                });
-            }
-            for (FullTableName name : deps.names) {
-                nameToSqlKeys.compute(name, (n, keys) -> {
-                    Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
-                    target.add(key);
-                    return target;
-                });
-            }
-            if (previous != null) {
-                for (Long oldId : previous.tableIds) {
-                    if (!deps.tableIds.contains(oldId)) {
-                        removeKeyFromTableIdIndex(key, oldId);
-                    }
-                }
-                for (FullTableName oldName : previous.names) {
-                    if (!deps.names.contains(oldName)) {
-                        removeKeyFromNameIndex(key, oldName);
-                    }
-                }
-            }
+            indexKeyLocked(key, deps);
             // Guard against immediate eviction/invalidation before returning.
             if (sqlCaches.getIfPresent(key) == null) {
                 cleanupKeyLocked(key, null);
+            }
+        }
+    }
+
+    private void indexKeyLocked(String key, EntryDependencies deps) {
+        EntryDependencies previous = keyDependencies.put(key, deps);
+        for (Long tableId : deps.tableIds) {
+            tableIdToSqlKeys.compute(tableId, (id, keys) -> {
+                Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
+                target.add(key);
+                return target;
+            });
+        }
+        for (FullTableName name : deps.names) {
+            nameToSqlKeys.compute(name, (n, keys) -> {
+                Set<String> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
+                target.add(key);
+                return target;
+            });
+        }
+        if (previous != null) {
+            for (Long oldId : previous.tableIds) {
+                if (!deps.tableIds.contains(oldId)) {
+                    removeKeyFromTableIdIndex(key, oldId);
+                }
+            }
+            for (FullTableName oldName : previous.names) {
+                if (!deps.names.contains(oldName)) {
+                    removeKeyFromNameIndex(key, oldName);
+                }
             }
         }
     }
@@ -420,6 +437,28 @@ public class NereidsSqlCacheManager {
         for (String key : new ArrayList<>(keyDependencies.keySet())) {
             if (sqlCaches.getIfPresent(key) == null) {
                 onSqlCacheRemoved(key, null);
+            }
+        }
+        for (Entry<String, SqlCacheContext> entry : sqlCaches.asMap().entrySet()) {
+            String key = entry.getKey();
+            SqlCacheContext value = entry.getValue();
+            if (value == null) {
+                continue;
+            }
+            synchronized (lockFor(key)) {
+                SqlCacheContext current = sqlCaches.getIfPresent(key);
+                if (current == null) {
+                    cleanupKeyLocked(key, value);
+                    continue;
+                }
+                if (!current.metadataVersionsMatch()) {
+                    sqlCaches.asMap().remove(key, current);
+                    if (sqlCaches.getIfPresent(key) == null) {
+                        cleanupKeyLocked(key, current);
+                    }
+                    continue;
+                }
+                indexKeyLocked(key, EntryDependencies.of(current));
             }
         }
     }
@@ -688,7 +727,7 @@ public class NereidsSqlCacheManager {
                 // Close the race with concurrent invalidateAboutTable: if metadataVersions moved
                 // while indexing or putting, evict immediately instead of waiting for next lookup.
                 if (!candidate.metadataVersionsMatch()) {
-                    sqlCaches.invalidate(key);
+                    sqlCaches.asMap().remove(key, candidate);
                 }
             }
         } catch (Throwable t) {

@@ -832,6 +832,13 @@ suite("mtmv_with_sql_cache") {
 
                             sleep(10 * 1000)
 
+                            // Verify mtmv_sql1 rewrites to mv_name1 before warming SQL cache.
+                            sql "set enable_sql_cache=false"
+                            explain {
+                                sql ("physical plan ${mtmv_sql1}")
+                                contains("${mv_name1}")
+                            }
+
                             sql "set enable_sql_cache=true"
                             sql "set enable_strong_consistency_read=true"
 

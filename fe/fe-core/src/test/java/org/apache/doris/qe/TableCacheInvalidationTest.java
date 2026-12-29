@@ -1003,13 +1003,14 @@ class TableCacheInvalidationTest extends TestWithFeService {
             Assertions.assertEquals("100", aggMgr.getStats(t1c1, 100L, () -> 1L).orElseThrow().minValue());
             Assertions.assertEquals("100", aggMgr.getStats(t2c1, 100L, () -> 1L).orElseThrow().minValue());
 
-            // Invalidating table 101 must immediately reject and evict all of table 101's columns
-            // even at unchanged (version=1, versionTime=100), while preserving table 202.
+            // Invalidating table 101 must immediately reject all of table 101's columns even at unchanged
+            // (version=1, versionTime=100) and schedule replacement loads when retiring stale futures,
+            // while preserving table 202.
             aggMgr.invalidateTable(101L);
             Assertions.assertFalse(aggMgr.getStats(t1c1, 100L, () -> 1L).isPresent());
-            Assertions.assertFalse(aggMgr.hasMinMaxForTest(t1c1));
+            Assertions.assertTrue(aggMgr.hasMinMaxForTest(t1c1));
             Assertions.assertFalse(aggMgr.getStats(t1c2, 100L, () -> 1L).isPresent());
-            Assertions.assertFalse(aggMgr.hasMinMaxForTest(t1c2));
+            Assertions.assertTrue(aggMgr.hasMinMaxForTest(t1c2));
             Assertions.assertEquals("100", aggMgr.getStats(t2c1, 100L, () -> 1L).orElseThrow().minValue());
 
             // Replacement entry for table 101 must remain fenced on subsequent DDL invalidation.
@@ -2494,6 +2495,123 @@ class TableCacheInvalidationTest extends TestWithFeService {
         context.addUsedView(view, view.getInlineViewDef());
         Env.getCurrentEnv().getSqlCacheManager().getSqlCaches().put(key, context);
         return context;
+    }
+
+    @Test
+    void nativeEmptyAddPartitionRebuildsSortedCacheImmediatelyWithPositiveCooldown() throws Exception {
+        NereidsSortedPartitionsCacheManager sorted = Env.getCurrentEnv().getSortedPartitionsCacheManager();
+        sorted.invalidateAll();
+        // Simulate a quiet table whose last visible data write is well past the default 10s cooldown.
+        long oldWriteTime = System.currentTimeMillis() - 60_000L;
+        target.updateVisibleVersionAndTime(target.getNextVersion(), oldWriteTime);
+
+        int originalInterval = connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond;
+        connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond = 10;
+        connectContext.setThreadLocalInfo();
+        try {
+            Optional<SortedPartitionRanges<?>> before = sorted.get(target, null);
+            Assertions.assertTrue(before.isPresent(), "quiet table must warm sorted partitions");
+
+            executeNereidsSql("ALTER TABLE cache_replay.target ADD PARTITION p4 VALUES LESS THAN (40)");
+            Assertions.assertFalse(sorted.containsTable(InternalCatalog.INTERNAL_CATALOG_NAME, "cache_replay",
+                    "target"), "empty ADD PARTITION must evict old sorted partition ranges");
+
+            Optional<SortedPartitionRanges<?>> after = sorted.get(target, null);
+            Assertions.assertTrue(after.isPresent(),
+                    "isolated native empty ADD PARTITION must allow immediate sorted-cache rebuild under 10s cooldown");
+            Assertions.assertNotSame(before.get(), after.get());
+        } finally {
+            connectContext.getSessionVariable().cacheSortedPartitionIntervalSecond = originalInterval;
+        }
+    }
+
+    @Test
+    void simpleAggGetStatsSchedulesReplacementLoadWhenRetiringStaleEntry() throws Exception {
+        ExecutorService executor = Executors.newSingleThreadExecutor();
+        try {
+            SimpleAggCacheMgr realMgr = SimpleAggCacheMgr.createForTest(executor);
+            long version = target.getVisibleVersion();
+            long versionTime = target.getVisibleVersionTime();
+            ColumnMinMaxKey key = new ColumnMinMaxKey(target.getId(), "v");
+            realMgr.putMinMaxForTest(key, new ColumnMinMax("1", "10"), version, versionTime);
+
+            // Advance revision to mark the warmed MIN/MAX entry stale without scanning the map.
+            realMgr.invalidateTableRevision(target.getId());
+            Assertions.assertFalse(realMgr.getStats(key, versionTime, () -> version).isPresent(),
+                    "stale MIN/MAX entry must be rejected on first lookup");
+            Assertions.assertTrue(realMgr.hasMinMaxForTest(key),
+                    "retiring a stale MIN/MAX entry must immediately schedule the asynchronous replacement load");
+        } finally {
+            executor.shutdownNow();
+        }
+    }
+
+    @Test
+    void sqlCacheConditionalInvalidationAndResizeReconciliationPreserveValidReplacements() throws Exception {
+        NereidsSqlCacheManager sqlManager = Env.getCurrentEnv().getSqlCacheManager();
+        sqlManager.invalidateAll();
+        // Warm key "shared" referencing target, then simulate a concurrent replacement under the same
+        // key referencing only control while "shared" is still listed in target's reverse index.
+        warmSql("shared", target);
+        SqlCacheContext replacement = new SqlCacheContext(UserIdentity.ROOT, sqlManager.newMetadataSnapshot());
+        replacement.addUsedTable(control);
+        replacement.setLatestPartitionVersion(control.getVisibleVersion());
+        replacement.setLatestPartitionTime(control.getVisibleVersionTime());
+        // Bypass indexed view to leave target's reverse mapping intact, simulating key collection before replace.
+        java.lang.reflect.Field sqlCachesField = NereidsSqlCacheManager.class.getDeclaredField("sqlCaches");
+        sqlCachesField.setAccessible(true);
+        @SuppressWarnings("unchecked")
+        com.github.benmanes.caffeine.cache.Cache<String, SqlCacheContext> rawCache =
+                (com.github.benmanes.caffeine.cache.Cache<String, SqlCacheContext>) sqlCachesField.get(sqlManager);
+        rawCache.put("shared", replacement);
+
+        sqlManager.invalidateAboutTable(target);
+        Assertions.assertSame(replacement, sqlManager.getSqlCaches().getIfPresent("shared"),
+                "invalidation for target must not evict an active replacement entry referencing only control");
+
+        // Resize reconciliation must re-index live entries whose reverse mappings were lost before swap.
+        NereidsSqlCacheManager.updateConfig();
+        Assertions.assertSame(replacement, sqlManager.getSqlCaches().getIfPresent("shared"));
+        sqlManager.invalidateAboutTable(control);
+        Assertions.assertNull(sqlManager.getSqlCaches().getIfPresent("shared"),
+                "re-indexed live entry after updateConfig must be evictable by table");
+    }
+
+    @Test
+    void recoverTableInvalidatesDependentMtmvAfterUnlockAndOnlyOnceOnReplay() throws Exception {
+        executeNereidsSql("DROP MATERIALIZED VIEW IF EXISTS cache_replay.mv_recover_dep");
+        createMvByNereids("CREATE MATERIALIZED VIEW cache_replay.mv_recover_dep "
+                + "BUILD DEFERRED REFRESH COMPLETE ON MANUAL "
+                + "DISTRIBUTED BY HASH(id) BUCKETS 1 "
+                + "PROPERTIES ('replication_num'='1') AS SELECT id FROM cache_replay.target");
+        MTMV depMv = (MTMV) database.getTableOrMetaException("mv_recover_dep");
+
+        executeNereidsSql("DROP TABLE cache_replay.target");
+        MTMVCache warmed = Mockito.mock(MTMVCache.class);
+        Env.getCurrentEnv().getMtmvCacheManager().put(depMv.getId(), true, warmed);
+
+        // Leader RECOVER TABLE invalidates the dependent MTMV rewrite cache after releasing db/table locks.
+        executeNereidsSql("RECOVER TABLE cache_replay.target");
+        Assertions.assertNull(Env.getCurrentEnv().getMtmvCacheManager().getIfPresent(depMv.getId(), true),
+                "leader RECOVER TABLE must invalidate dependent MTMV rewrite cache");
+
+        // Replay path: CatalogRecycleBin.replayRecoverTable itself must not touch MTMV rewrite caches
+        // under db/recycleBin/table write locks; EditLog's post-unlock onTableChanged does the single pass.
+        executeNereidsSql("DROP TABLE cache_replay.target");
+        MTMVCache warmedForReplay = Mockito.mock(MTMVCache.class);
+        Env.getCurrentEnv().getMtmvCacheManager().put(depMv.getId(), true, warmedForReplay);
+        database.writeLock();
+        try {
+            Env.getCurrentRecycleBin().replayRecoverTable(database, target.getId(), "");
+            Assertions.assertSame(warmedForReplay,
+                    Env.getCurrentEnv().getMtmvCacheManager().getIfPresent(depMv.getId(), true),
+                    "replayRecoverTable must not acquire MTMV locks or evict MTMV caches under db/table locks");
+        } finally {
+            database.writeUnlock();
+        }
+        Env.getCurrentEnv().onTableChanged(database.getId(), target.getId());
+        Assertions.assertNull(Env.getCurrentEnv().getMtmvCacheManager().getIfPresent(depMv.getId(), true),
+                "post-unlock OP_RECOVER_TABLE notification must evict dependent MTMV rewrite cache");
     }
 
     private void warmBothTables() throws Exception {

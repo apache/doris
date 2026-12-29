@@ -44,6 +44,7 @@ import org.apache.logging.log4j.Logger;
 import java.lang.reflect.Field;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -235,19 +236,23 @@ public class NereidsSortedPartitionsCacheManager {
             // Put primary entry BEFORE indexing so any invalidateTable(tableId) that observes key
             // in tableIdToKeys is guaranteed to see this put entry.
             partitionCaches.put(key, context);
-            Long previousTableId = keyToTableId.put(key, context.tableId);
-            tableIdToKeys.compute(context.tableId, (id, keys) -> {
-                Set<TableIdentifier> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
-                target.add(key);
-                return target;
-            });
-            if (previousTableId != null && previousTableId != context.tableId) {
-                removeKeyFromTableIndex(key, previousTableId);
-            }
+            indexKeyLocked(key, context.tableId);
             // Guard against immediate eviction/invalidation (e.g. maximumSize=0 or concurrent drop).
             if (partitionCaches.getIfPresent(key) == null) {
                 cleanupKeyLocked(key, context.tableId);
             }
+        }
+    }
+
+    private void indexKeyLocked(TableIdentifier key, long tableId) {
+        Long previousTableId = keyToTableId.put(key, tableId);
+        tableIdToKeys.compute(tableId, (id, keys) -> {
+            Set<TableIdentifier> target = keys != null ? keys : ConcurrentHashMap.newKeySet();
+            target.add(key);
+            return target;
+        });
+        if (previousTableId != null && previousTableId != tableId) {
+            removeKeyFromTableIndex(key, previousTableId);
         }
     }
 
@@ -288,6 +293,21 @@ public class NereidsSortedPartitionsCacheManager {
                 onEntryRemoved(key, null);
             }
         }
+        for (Map.Entry<TableIdentifier, PartitionCacheContext> entry : partitionCaches.asMap().entrySet()) {
+            TableIdentifier key = entry.getKey();
+            PartitionCacheContext value = entry.getValue();
+            if (value == null) {
+                continue;
+            }
+            synchronized (lockFor(key)) {
+                PartitionCacheContext current = partitionCaches.getIfPresent(key);
+                if (current == null) {
+                    cleanupKeyLocked(key, value.tableId);
+                    continue;
+                }
+                indexKeyLocked(key, current.tableId);
+            }
+        }
     }
 
     /** Return how many keys are currently tracked in the secondary index for unit tests. */
@@ -326,12 +346,20 @@ public class NereidsSortedPartitionsCacheManager {
             return;
         }
 
+        Cache<TableIdentifier, PartitionCacheContext> oldCaches = cacheManager.partitionCaches;
         Cache<TableIdentifier, PartitionCacheContext> caches = cacheManager.buildCaches(
                 Config.cache_partition_meta_table_manage_num,
                 Config.expire_cache_partition_meta_table_in_fe_second
         );
-        caches.putAll(cacheManager.partitionCaches.asMap());
+        Map<TableIdentifier, PartitionCacheContext> copied = new HashMap<>(oldCaches.asMap());
+        caches.putAll(copied);
         cacheManager.partitionCaches = caches;
+        // Drop any copied entry that was invalidated or replaced in oldCaches during the copy window.
+        for (Map.Entry<TableIdentifier, PartitionCacheContext> entry : copied.entrySet()) {
+            if (oldCaches.getIfPresent(entry.getKey()) != entry.getValue()) {
+                caches.asMap().remove(entry.getKey(), entry.getValue());
+            }
+        }
         caches.cleanUp();
         cacheManager.reconcileIndexes();
     }

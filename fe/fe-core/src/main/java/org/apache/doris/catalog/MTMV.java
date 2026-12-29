@@ -479,9 +479,11 @@ public class MTMV extends OlapTable {
             if (!isReplay && ivmInfo.isEnableIvm()) {
                 snapshotsToWrite = snapshotsOfCleanPartitions(partitionSnapshots);
             }
-            boolean hadFullSnapshotCoverage = hasFullSnapshotCoverage();
-            this.refreshSnapshot.updateSnapshots(snapshotsToWrite, getPartitionNames());
-            if (task.getStatus() != TaskStatus.SUCCESS && hadFullSnapshotCoverage != hasFullSnapshotCoverage()) {
+            Set<String> partitionNames = getPartitionNames();
+            boolean checkCoverageChange = task.getStatus() != TaskStatus.SUCCESS;
+            boolean hadFullSnapshotCoverage = checkCoverageChange && hasFullSnapshotCoverage(partitionNames);
+            this.refreshSnapshot.updateSnapshots(snapshotsToWrite, partitionNames);
+            if (checkCoverageChange && hadFullSnapshotCoverage != hasFullSnapshotCoverage(partitionNames)) {
                 // A failed task can still merge snapshots for committed partition rebuilds and change
                 // full snapshot coverage, which gates output predicates on cached rewrite plans.
                 invalidateRewriteCache();
@@ -1901,7 +1903,11 @@ public class MTMV extends OlapTable {
     }
 
     private boolean hasFullSnapshotCoverage() {
-        return refreshSnapshot.getPartitionSnapshots().keySet().containsAll(getPartitionNames());
+        return hasFullSnapshotCoverage(getPartitionNames());
+    }
+
+    private boolean hasFullSnapshotCoverage(Set<String> partitionNames) {
+        return refreshSnapshot.getPartitionSnapshots().keySet().containsAll(partitionNames);
     }
 
     private MTMVCache cacheWithValidOutputPredicates(MTMVCache cache) {

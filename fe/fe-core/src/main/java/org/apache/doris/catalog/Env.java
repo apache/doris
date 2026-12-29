@@ -3909,6 +3909,18 @@ public class Env {
                 isCreateTable, generatedPartitionId, writeEditLog, batchPartitions, enforceAutoPartitionLimit);
     }
 
+    public boolean addPartition(Database db, String tableName, AddPartitionOp addPartitionOp,
+                                             boolean isCreateTable, long generatedPartitionId,
+                                             boolean writeEditLog,
+                                             List<Pair<PartitionPersistInfo, Partition>> batchPartitions,
+                                             boolean enforceAutoPartitionLimit,
+                                             boolean notifyTableChanged)
+            throws DdlException {
+        return getInternalCatalog().addPartition(db, tableName, addPartitionOp,
+                isCreateTable, generatedPartitionId, writeEditLog, batchPartitions,
+                enforceAutoPartitionLimit, notifyTableChanged);
+    }
+
     public void addMultiPartitions(Database db, String tableName, AlterMultiPartitionOp multiPartitionOp)
             throws DdlException {
         getInternalCatalog().addMultiPartitions(db, tableName, multiPartitionOp);

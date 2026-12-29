@@ -1006,8 +1006,6 @@ public class CatalogRecycleBin extends MasterDaemon implements Writable {
                 Env.getCurrentEnv().invalidateSortedPartitionsCacheAboutTable(table.getId(), recoveredFullName);
                 Env.getCurrentEnv().invalidateSimpleAggCache(table.getId());
             }
-            Env.getCurrentEnv().invalidateMtmvRewriteCaches(
-                    InternalCatalog.INTERNAL_CATALOG_NAME, db.getFullName(), table.getName());
             db.registerTable(table);
             if (isReplay) {
                 iterator.remove();
