@@ -2209,16 +2209,6 @@ public class OlapTable extends Table implements MTMVRelatedTableIf, GsonPostProc
             }
         }
 
-        // Index metas saved by older versions may have old column names in their indexes.
-        // Use the table's definition of the same index instead.
-        Map<String, Index> tableIndexes = getIndexesMap();
-        for (MaterializedIndexMeta indexMeta : indexIdToMeta.values()) {
-            indexMeta.getIndexes().replaceAll(index -> {
-                Index tableIndex = tableIndexes.get(index.getIndexName());
-                return tableIndex != null && tableIndex.getIndexId() == index.getIndexId() ? tableIndex : index;
-            });
-        }
-
         // for each idToPartition, add partition to nameToPartition
         for (Partition partition : idToPartition.values()) {
             nameToPartition.put(partition.getName(), partition);

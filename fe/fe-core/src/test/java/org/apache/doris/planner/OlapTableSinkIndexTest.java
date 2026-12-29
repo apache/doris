@@ -54,6 +54,7 @@ public class OlapTableSinkIndexTest extends TestWithFeService {
         alterTableSync("ALTER TABLE test.t_rename RENAME COLUMN v1 v2");
 
         assertLoadUsesColumn(table, "v2");
+        Assertions.assertTrue(indexesOf(planLoad(table)).get(table.getIndexIdByName("r2")).isEmpty());
     }
 
     @Test
@@ -64,12 +65,12 @@ public class OlapTableSinkIndexTest extends TestWithFeService {
         alterTableSync("ALTER TABLE test.t_planned RENAME COLUMN v1 v2");
 
         // The columns in the plan have the old name too.
-        assertIndexesUseColumn(planned, table, "v1", table.getColumn("v2").getUniqueId());
+        assertIndexesUseColumn(planned, table, "v1", uniqueIdOf(table, "v2"));
         assertLoadUsesColumn(table, "v2");
     }
 
     @Test
-    public void testLoadAfterReadingOldColumnNameFromImage() throws Exception {
+    public void testOldColumnNameIsCorrectedWithNewSchemaVersion() throws Exception {
         OlapTable table = createIndexedTable("t_image");
         alterTableSync("ALTER TABLE test.t_image RENAME COLUMN v1 v2");
         // Older versions saved the old column name in the index metas.
@@ -77,18 +78,12 @@ public class OlapTableSinkIndexTest extends TestWithFeService {
         table.getIndexIdToMeta().values().forEach(meta ->
                 meta.getIndexes().forEach(index -> index.setColumns(Collections.singletonList("v1"))));
 
-        assertLoadUsesColumn(copy(table, OlapTable.class), "v2");
-    }
-
-    @Test
-    public void testImageKeepsNewIndexWithSameName() throws Exception {
-        OlapTable table = createIndexedTable("t_new_index");
-        copyIndexesOfMetas(table);
-        long rollupId = table.getIndexIdByName("r1");
-        table.getIndexMetaByIndexId(rollupId).getIndexes().get(0).setIndexId(12345);
-
-        OlapTable loaded = copy(table, OlapTable.class);
-        Assertions.assertEquals(12345, loaded.getIndexMetaByIndexId(rollupId).getIndexes().get(0).getIndexId());
+        // Reading the table does not change the index, because rowsets of one schema version must be alike.
+        assertIndexesUseColumn(planLoad(copy(table, OlapTable.class)), table, "v1", Collections.emptyList());
+        int schemaVersion = table.getBaseSchemaVersion();
+        alterTableSync("ALTER TABLE test.t_image ADD COLUMN v3 INT");
+        Assertions.assertEquals(schemaVersion + 1, table.getBaseSchemaVersion());
+        assertLoadUsesColumn(table, "v2");
     }
 
     // Creates a table with an index on v1. Rollup r1 has the index too, and r2 has none.
@@ -120,19 +115,27 @@ public class OlapTableSinkIndexTest extends TestWithFeService {
     }
 
     private void assertLoadUsesColumn(OlapTable table, String column) throws Exception {
-        assertIndexesUseColumn(planLoad(table), table, column, table.getColumn(column).getUniqueId());
+        assertIndexesUseColumn(planLoad(table), table, column, uniqueIdOf(table, column));
     }
 
-    private void assertIndexesUseColumn(TOlapTableSchemaParam schema, OlapTable table, String column, int uniqueId) {
-        Map<Long, List<TOlapTableIndex>> indexes = schema.getIndexes().stream()
-                .collect(Collectors.toMap(TOlapTableIndexSchema::getId, TOlapTableIndexSchema::getIndexesDesc));
+    private List<Integer> uniqueIdOf(OlapTable table, String column) {
+        return Collections.singletonList(table.getColumn(column).getUniqueId());
+    }
+
+    private void assertIndexesUseColumn(TOlapTableSchemaParam schema, OlapTable table, String column,
+            List<Integer> uniqueIds) {
+        Map<Long, List<TOlapTableIndex>> indexes = indexesOf(schema);
         for (long indexId : new long[] {table.getBaseIndexId(), table.getIndexIdByName("r1")}) {
             Assertions.assertEquals(1, indexes.get(indexId).size());
             TOlapTableIndex index = indexes.get(indexId).get(0);
             Assertions.assertEquals(Collections.singletonList(column), index.getColumns());
-            Assertions.assertEquals(Collections.singletonList(uniqueId), index.getColumnUniqueIds());
+            Assertions.assertEquals(uniqueIds, index.getColumnUniqueIds());
         }
-        Assertions.assertTrue(indexes.get(table.getIndexIdByName("r2")).isEmpty());
+    }
+
+    private Map<Long, List<TOlapTableIndex>> indexesOf(TOlapTableSchemaParam schema) {
+        return schema.getIndexes().stream()
+                .collect(Collectors.toMap(TOlapTableIndexSchema::getId, TOlapTableIndexSchema::getIndexesDesc));
     }
 
     private Database getDatabase() throws Exception {

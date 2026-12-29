@@ -805,10 +805,11 @@ Status CompactionMixin::build_basic_info(bool is_ordered_compaction) {
 
 // Whether the index files written with both schemas have the same indexes on the same columns.
 static bool has_same_index_file_layout(const TabletSchema& lhs, const TabletSchema& rhs) {
-    return std::ranges::equal(lhs.inverted_and_ann_indexes(), rhs.inverted_and_ann_indexes(),
-                              [](const TabletIndex* a, const TabletIndex* b) {
-                                  return a->index_id() == b->index_id() && a->is_same_except_id(b);
-                              });
+    return std::ranges::is_permutation(
+            lhs.inverted_and_ann_indexes(), rhs.inverted_and_ann_indexes(),
+            [](const TabletIndex* a, const TabletIndex* b) {
+                return a->index_id() == b->index_id() && a->is_same_except_id(b);
+            });
 }
 
 bool CompactionMixin::handle_ordered_data_compaction() {
@@ -856,8 +857,8 @@ bool CompactionMixin::handle_ordered_data_compaction() {
         return false;
     }
 
-    // The FE can correct the column of an index without a new schema version. The index files
-    // written before and after that do not fit one output schema.
+    // Rowsets with one schema version can have an index on different columns, for example after an
+    // FE upgrade. Their index files do not fit one output schema.
     const auto& first_schema = *_input_rowsets.front()->tablet_schema();
     if (!std::ranges::all_of(_input_rowsets, [&](const RowsetSharedPtr& rowset) {
             return has_same_index_file_layout(*rowset->tablet_schema(), first_schema);
