@@ -215,7 +215,7 @@ TEST_F(RuntimeFilterConsumerHelperTest, late_arrival_without_wait) {
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
             non_waiting_helper.acquire_runtime_filter(state, non_waiting_conjuncts, row_desc));
     EXPECT_TRUE(non_waiting_conjuncts.empty());
-    EXPECT_FALSE(non_waiting_helper._is_all_rf_applied);
+    EXPECT_EQ(non_waiting_helper.applied_rf_num(), 0);
 
     std::shared_ptr<RuntimeFilterProducer> producer;
     FAIL_IF_ERROR_OR_CATCH_EXCEPTION(
@@ -229,7 +229,7 @@ TEST_F(RuntimeFilterConsumerHelperTest, late_arrival_without_wait) {
             state, row_desc, arrived_rf_num, non_waiting_conjuncts));
     ASSERT_EQ(non_waiting_conjuncts.size(), 1);
     EXPECT_EQ(arrived_rf_num, 1);
-    EXPECT_TRUE(non_waiting_helper._is_all_rf_applied);
+    EXPECT_EQ(non_waiting_helper.applied_rf_num(), 1);
 
     // Each target consumes the same published filter independently. Acquiring it at the
     // non-waiting target must not prevent the waiting target from acquiring its expression.
