@@ -49,6 +49,8 @@ import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.StatementScopeIdGenerator;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.CollectList;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.generator.Explode;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
@@ -62,6 +64,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopFront
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushBack;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushFront;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayRepeat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySort;
@@ -165,6 +168,25 @@ public class LogicalFileScanTest {
             Assertions.assertEquals(ImmutableMap.of(List.of("payload"), false),
                     statement.getConnectorReadPaths(payload.getExprId()));
             statement.resetConnectorStatementScope();
+            for (boolean distinct : List.of(false, true)) {
+                for (Expression function : List.of(new ArrayAgg(distinct, payload),
+                        new CollectList(distinct, payload))) {
+                    Alias values = new Alias(function);
+                    LogicalAggregate<?> aggregate = new LogicalAggregate<>(List.of(), List.of(values), scan);
+                    collectAndPrune(new LogicalProject<>(
+                            List.of(new Alias(new Cardinality(values.toSlot()))), aggregate), job);
+                    List<String> path = !distinct && function instanceof ArrayAgg ? List.of() : List.of("payload");
+                    Assertions.assertEquals(Map.of(path, distinct),
+                            statement.getConnectorReadPaths(payload.getExprId()));
+                    statement.resetConnectorStatementScope();
+                    Expression firstItem = new ElementAt(values.toSlot(), new IntegerLiteral(1));
+                    Alias field = new Alias(new ElementAt(firstItem, new StringLiteral("keep")));
+                    collectAndPrune(new LogicalProject<>(List.of(field), aggregate), job);
+                    Assertions.assertEquals(Map.of(distinct ? List.of("payload") : List.of("payload", "keep"), true),
+                            statement.getConnectorReadPaths(payload.getExprId()));
+                    statement.resetConnectorStatementScope();
+                }
+            }
             SlotReference events = new SlotReference("events", ArrayType.of(type), true)
                     .withColumn(new Column("events", ArrayType.of(type).toCatalogDataType(), true));
             LogicalFileScan input = scan.withCachedOutput(List.of(events));
@@ -330,6 +352,18 @@ public class LogicalFileScanTest {
                 collect.accept(expression);
                 Assertions.assertEquals(Map.of(List.of(), false), statement.getConnectorReadPaths(events.getExprId()));
             }
+            for (Expression lookup : List.of(new ElementAt(new Array(one), unused),
+                    new ElementAt(new CreateMap(one, one), unused))) {
+                collect.accept(new Cardinality(new ArrayRepeat(lookup, one)));
+                Assertions.assertEquals(Map.of(List.of(), false), statement.getConnectorReadPaths(events.getExprId()));
+                collect.accept(new IsNull(lookup));
+                Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), true),
+                        statement.getConnectorReadPaths(events.getExprId()));
+            }
+            Expression index = new Cast(unused, SmallIntType.INSTANCE);
+            collect.accept(new Cardinality(new ArrayRepeat(new ElementAt(new Array(one), index), one)));
+            Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), true),
+                    statement.getConnectorReadPaths(events.getExprId()));
             Expression assertion = new AssertTrue(new IsNull(unused), new StringLiteral("unexpected detail"));
             collect.accept(new Cardinality(new ArrayRepeat(assertion, one)));
             Assertions.assertEquals(Map.of(List.of("events", "*", "detail"), false),
@@ -365,6 +399,12 @@ public class LogicalFileScanTest {
             }
             StructType narrow = new StructType(List.of(new StructField("keep", SmallIntType.INSTANCE, true, ""),
                     new StructField("detail", IntegerType.INSTANCE, true, "")));
+            collect.accept(new ElementAt(new TryCast(item, wider), keep));
+            Assertions.assertEquals(Map.of(List.of("events", "*", "keep"), true),
+                    statement.getConnectorReadPaths(events.getExprId()));
+            collect.accept(new ElementAt(new TryCast(item, narrow), detail));
+            Assertions.assertEquals(Map.of(List.of("events", "*"), true),
+                    statement.getConnectorReadPaths(events.getExprId()));
             collect.accept(new Cardinality(new ArrayRepeat(new TryCast(item, narrow), one)));
             Assertions.assertEquals(Map.of(List.of(), false), statement.getConnectorReadPaths(events.getExprId()));
             collect.accept(new IsNull(new TryCast(item, narrow)));
@@ -467,6 +507,24 @@ public class LogicalFileScanTest {
                 // unused lambda parameter would grow exponentially with depth.
                 Mockito.verify(inner, Mockito.atMost(2)).getArrayExpression();
                 Assertions.assertEquals(Map.of(List.of("events"), false),
+                        statement.getConnectorReadPaths(events.getExprId()));
+            }
+            Expression collapsed = new Cast(map, MapType.of(BooleanType.INSTANCE, type));
+            for (Expression access : List.of(new MapSize(collapsed), new MapKeys(collapsed),
+                    new Cardinality(new MapValues(collapsed)))) {
+                collect.accept(access);
+                Assertions.assertEquals(Map.of(List.of("m", "KEYS"), true),
+                        statement.getConnectorReadPaths(map.getExprId()));
+            }
+            collect.accept(new ElementAt(new ElementAt(new MapValues(collapsed), one), keep));
+            Assertions.assertEquals(Map.of(List.of("m", "*", "keep"), true),
+                    statement.getConnectorReadPaths(map.getExprId()));
+            for (Expression sort : List.of(new ArraySort(events), new ArrayReverseSort(events))) {
+                collect.accept(new Cardinality(sort));
+                Assertions.assertEquals(Map.of(List.of("events"), false),
+                        statement.getConnectorReadPaths(events.getExprId()));
+                collect.accept(new ElementAt(new ElementAt(sort, one), keep));
+                Assertions.assertEquals(Map.of(List.of("events"), true),
                         statement.getConnectorReadPaths(events.getExprId()));
             }
             Expression widerKeys = new Cast(map, MapType.of(BigIntType.INSTANCE, type));

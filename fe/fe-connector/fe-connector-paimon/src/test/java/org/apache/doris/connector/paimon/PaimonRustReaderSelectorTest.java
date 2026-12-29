@@ -30,6 +30,7 @@ import org.apache.paimon.io.DataFileMeta;
 import org.apache.paimon.manifest.FileSource;
 import org.apache.paimon.schema.FileSystemSchemaManager;
 import org.apache.paimon.schema.Schema;
+import org.apache.paimon.schema.SchemaChange;
 import org.apache.paimon.schema.TableSchema;
 import org.apache.paimon.stats.SimpleStats;
 import org.apache.paimon.table.CatalogEnvironment;
@@ -298,6 +299,23 @@ public class PaimonRustReaderSelectorTest {
             Assertions.assertFalse(reader.canRead(split(false, false, full, other)));
         }
         Assertions.assertTrue(reader.canRead(split(false, false, full)));
+        DataFileMeta projected = aggregateInput("projected.parquet", 0L, List.of("id", "v", "w"));
+        Assertions.assertTrue(reader.canRead(split(false, false, projected)));
+
+        // Explicit write columns use the name at write time, even after a rename.
+        FileSystemSchemaManager manager = new FileSystemSchemaManager(io, location);
+        manager.commitChanges(List.of(SchemaChange.renameColumn("v", "renamed")));
+        reader = new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+        Assertions.assertTrue(reader.canRead(split(false, false, projected)));
+        DataFileMeta wrongName = aggregateInput("other.parquet", 0L, List.of("id", "renamed", "w"));
+        Assertions.assertFalse(reader.canRead(split(false, false, wrongName)));
+        // Reusing the old name cannot supply a missing field ID or make a nullable source required.
+        manager.commitChanges(List.of(SchemaChange.addColumn("v", array),
+                SchemaChange.setOption("alter-column-null-to-not-null.disabled", "false")));
+        manager.commitChanges(List.of(SchemaChange.updateColumnNullability("v", false)));
+        reader = new PaimonRustReaderCapabilities(FileStoreTableFactory.create(io, location));
+        Assertions.assertFalse(reader.canRead(split(false, false, full)));
+        Assertions.assertFalse(reader.canRead(split(false, false, keyedFile("nullable.parquet", 2, 0L))));
     }
 
     private static DataFileMeta aggregateInput(String name, Long deletes, List<String> writeCols) {

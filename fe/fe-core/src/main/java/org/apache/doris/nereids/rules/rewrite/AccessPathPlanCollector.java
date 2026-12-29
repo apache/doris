@@ -362,7 +362,25 @@ public class AccessPathPlanCollector extends DefaultPlanVisitor<Void, StatementC
         // Collect access paths from aggregate expressions (e.g. sum(length(str_col))) before
         // visiting children so that when the bottom project is processed next, str_col's offset
         // path is already recorded and the direct-DATA suppression guard can fire correctly.
-        collectByExpressions(aggregate, context);
+        if (logicalOnly) {
+            // Group keys are always observed. Aggregate aliases, like project aliases, can be
+            // consumed only for their container size or a specific nested field.
+            AccessPathExpressionCollector collector = new AccessPathExpressionCollector(
+                    context, allSlotToAccessPaths, false, skipMetaPath, true);
+            aggregate.getGroupByExpressions().forEach(collector::collect);
+            for (NamedExpression output : aggregate.getOutputExpressions()) {
+                Collection<CollectAccessPathResult> accesses = allSlotToAccessPaths.get(output.getExprId().asInt());
+                if (output instanceof Alias && !accesses.isEmpty()) {
+                    for (CollectAccessPathResult access : accesses) {
+                        collector.collectProjected(output.child(0), output.getDataType(), access);
+                    }
+                } else {
+                    collector.collect(output);
+                }
+            }
+        } else {
+            collectByExpressions(aggregate, context);
+        }
         return aggregate.child().accept(this, context);
     }
 

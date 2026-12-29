@@ -26,6 +26,7 @@ import com.google.common.collect.ImmutableMap;
 import org.apache.paimon.catalog.TableQueryAuthResult;
 import org.apache.paimon.data.BinaryRow;
 import org.apache.paimon.data.BinaryString;
+import org.apache.paimon.data.BinaryVector;
 import org.apache.paimon.data.Decimal;
 import org.apache.paimon.data.GenericArray;
 import org.apache.paimon.data.GenericMap;
@@ -1434,17 +1435,37 @@ public class PaimonRustReaderCompatibilityTest {
                 .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
                 .column("w", DataTypes.ARRAY(DataTypes.INT().notNull()).notNull()).primaryKey("id"), options);
         commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}), new GenericArray(new int[] {1})));
-        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
-                new GenericArray(new int[] {2})));
-        // Falling back on these full inserts would make Java compare a null ROW with a non-null ROW.
-        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
-        Assertions.assertEquals(1, splits.size());
-        DataSplit split = (DataSplit) splits.get(0);
-        PaimonRustReaderCapabilities reader = new PaimonRustReaderCapabilities(table);
-        Assertions.assertTrue(reader.canRead(split));
+        DataSplit first = (DataSplit) table.newReadBuilder().newScan().plan().splits().get(0);
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead(first));
         table.schemaManager().commitChanges(List.of(SchemaChange.addColumn("extra", DataTypes.INT())));
         FileStoreTable evolved = FileStoreTableFactory.create(table.fileIO(), table.location());
-        Assertions.assertFalse(new PaimonRustReaderCapabilities(evolved).canRead(split));
+        commit(evolved, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
+                new GenericArray(new int[] {2}), null));
+        // An unrelated column addition cannot change the source of w. A Java merge would
+        // compare the null ROW in the old file with the non-null ROW in the new file.
+        List<Split> splits = evolved.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        DataSplit split = (DataSplit) splits.get(0);
+        Assertions.assertEquals(List.of(0L, 1L), split.dataFiles().stream().map(f -> f.schemaId()).sorted().toList());
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(evolved).canRead(split));
+    }
+
+    @Test
+    public void requiredVectorElementsHaveTheSameArrowTypeInNullAndDecodedVectors() throws Exception {
+        FileStoreTable table = table(Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(DataTypes.ROW(DataTypes.FIELD(2, "k", DataTypes.INT()))))
+                .column("w", DataTypes.VECTOR(2, DataTypes.FLOAT().notNull())).primaryKey("id"), Map.of(
+                        "merge-engine", "aggregation", "fields.v.aggregate-function", "collect",
+                        "fields.v.distinct", "true"));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {null}),
+                BinaryVector.fromPrimitiveArray(new float[] {1, 10})),
+                GenericRow.of(2, new GenericArray(new Object[0]), null));
+        commit(table, GenericRow.of(1, new GenericArray(new Object[] {GenericRow.of(7)}),
+                BinaryVector.fromPrimitiveArray(new float[] {2, 20})),
+                GenericRow.of(2, new GenericArray(new Object[0]), null));
+        List<Split> splits = table.newReadBuilder().newScan().plan().splits();
+        Assertions.assertEquals(1, splits.size());
+        Assertions.assertTrue(new PaimonRustReaderCapabilities(table).canRead((DataSplit) splits.get(0)));
     }
 
     @Test

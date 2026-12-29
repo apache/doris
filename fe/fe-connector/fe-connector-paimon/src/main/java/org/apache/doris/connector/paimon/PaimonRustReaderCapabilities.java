@@ -65,11 +65,22 @@ final class PaimonRustReaderCapabilities {
     private final boolean deletionVectors;
     private final boolean requiresReduction;
     private final boolean incompatibleRetractions;
-    private final boolean requiresFullInserts;
+    private final Set<Integer> requiredInputs;
     private final boolean distinctMaps;
     private final boolean requiresJavaMerge;
     private final boolean ignorePersistedDeletes;
-    private final Map<Long, Boolean> compatibleFileSchemas = new ConcurrentHashMap<>();
+    private final Map<Long, FileSupport> fileSchemas = new ConcurrentHashMap<>();
+    private final FileSupport currentFile;
+
+    private record FileSupport(boolean compatible, Set<String> requiredNames) {
+        private static final FileSupport INCOMPATIBLE = new FileSupport(false, Set.of());
+        private static final FileSupport COMPATIBLE = new FileSupport(true, Set.of());
+
+        boolean supplies(int count, List<String> writeCols) {
+            return requiredNames.size() == count
+                    && (writeCols == null || new HashSet<>(writeCols).containsAll(requiredNames));
+        }
+    }
 
     PaimonRustReaderCapabilities(FileStoreTable table) {
         this(table, Set.of());
@@ -86,13 +97,15 @@ final class PaimonRustReaderCapabilities {
         requiresReduction = options.mergeEngine() == CoreOptions.MergeEngine.PARTIAL_UPDATE
                 || options.mergeEngine() == CoreOptions.MergeEngine.AGGREGATE;
         List<DataField> inputs = mergeInputs(schema, options, readFieldIds);
+        Set<Integer> required = new HashSet<>();
         MergeSupport support = schema == null || schema.primaryKeys().isEmpty()
-                ? MergeSupport.FULL : mergeSupport(schema, options, requiresReduction, inputs);
+                ? MergeSupport.FULL : mergeSupport(schema, options, requiresReduction, inputs, required);
+        requiredInputs = Set.copyOf(required);
         requiresJavaMerge = options.snapshotSequenceOrdering() || support == MergeSupport.JAVA;
         List<DataField> reducers = requiresReduction && schema != null
                 ? reducerInputs(schema, options, inputs) : List.of();
-        requiresFullInserts = support == MergeSupport.FULL_INSERTS_ONLY;
-        incompatibleRetractions = requiresFullInserts || support == MergeSupport.INSERT_ONLY
+        currentFile = fileSupport(schema);
+        incompatibleRetractions = support == MergeSupport.INSERT_ONLY
                 || reducers.stream().anyMatch(field -> requiresJavaRetraction(field, schema.options()));
         // Rust's ROW equaliser repeatedly scans the other map for each key.
         // Keep the original small merge limits even for insert-only collections.
@@ -128,11 +141,11 @@ final class PaimonRustReaderCapabilities {
     }
 
     private enum MergeSupport {
-        FULL, INSERT_ONLY, FULL_INSERTS_ONLY, JAVA
+        FULL, INSERT_ONLY, JAVA
     }
 
     private static MergeSupport mergeSupport(TableSchema schema, CoreOptions options, boolean reduction,
-            List<DataField> inputs) {
+            List<DataField> inputs, Set<Integer> requiredInputs) {
         Set<String> compared = new HashSet<>(schema.trimmedPrimaryKeys());
         Set<String> sequence = new HashSet<>(options.sequenceField());
         compared.addAll(sequence);
@@ -166,18 +179,17 @@ final class PaimonRustReaderCapabilities {
             if (options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
                 return MergeSupport.JAVA;
             }
+            support = MergeSupport.INSERT_ONLY;
             if ("first_value".equals(function) || "last_value".equals(function)) {
-                if (support == MergeSupport.FULL) {
-                    support = MergeSupport.INSERT_ONLY;
-                }
-            } else if (!field.type().isNullable() && (function == null || "last_non_null_value".equals(function)
-                    || "first_non_null_value".equals(function) || "first_not_null_value".equals(function))) {
-                // Null-skipping reducers (including the default) need at least one source cell per key.
-                // Only full inserts in the current schema guarantee the required parent is present.
-                support = MergeSupport.FULL_INSERTS_ONLY;
-            } else {
+                continue;
+            }
+            // Null-skipping reducers need a decoded source cell for every key, even after a rename.
+            boolean skipsNulls = function == null || "last_non_null_value".equals(function)
+                    || "first_non_null_value".equals(function) || "first_not_null_value".equals(function);
+            if (!skipsNulls || field.type().isNullable()) {
                 return MergeSupport.JAVA;
             }
+            requiredInputs.add(field.id());
         }
         return support;
     }
@@ -198,6 +210,10 @@ final class PaimonRustReaderCapabilities {
     }
 
     private static boolean hasRequiredChild(DataType type) {
+        // FixedSizeList preserves the vector element's declared nullability on both paths.
+        if (type.is(DataTypeRoot.VECTOR)) {
+            return false;
+        }
         // Arrow always marks map and multiset keys required, including on read.
         // Only their descendants can differ between decoded and synthetic cells.
         if (type instanceof MapType map) {
@@ -240,9 +256,6 @@ final class PaimonRustReaderCapabilities {
                 return false;
             }
             if (merge) {
-                if (requiresFullInserts && (file.schemaId() != schema.id() || file.writeCols() != null)) {
-                    return false;
-                }
                 if (file.rowCount() <= 0 || file.rowCount() > MAX_MERGE_ROWS - rows
                         || file.fileSize() <= 0 || file.fileSize() > MAX_MERGE_BYTES - bytes) {
                     return false;
@@ -259,23 +272,44 @@ final class PaimonRustReaderCapabilities {
                     return false;
                 }
             }
-            if (file.schemaId() != schema.id() && !compatibleFileSchemas.computeIfAbsent(
-                    file.schemaId(), this::hasCompatibleFileSchema)) {
+            FileSupport source = file.schemaId() == schema.id() ? currentFile
+                    : fileSchemas.computeIfAbsent(file.schemaId(), this::checkFileSchema);
+            if (!source.compatible()) {
+                return false;
+            }
+            if (merge && !requiredInputs.isEmpty() && !source.supplies(requiredInputs.size(), file.writeCols())) {
                 return false;
             }
         }
         return true;
     }
 
-    private boolean hasCompatibleFileSchema(long schemaId) {
+    private FileSupport fileSupport(TableSchema source) {
+        if (requiredInputs.isEmpty()) {
+            return FileSupport.COMPATIBLE;
+        }
+        // File projections use historical names. Match by ID first so unrelated schema changes
+        // and renames preserve eligibility, but a dropped and re-added column cannot supply a value.
+        Set<String> names = new HashSet<>();
+        for (DataField field : source.fields()) {
+            if (requiredInputs.contains(field.id()) && !field.type().isNullable()) {
+                names.add(field.name());
+            }
+        }
+        return new FileSupport(true, Set.copyOf(names));
+    }
+
+    private FileSupport checkFileSchema(long schemaId) {
         try {
             TableSchema fileSchema = table.schemaManager().schema(schemaId);
-            // Match historical types by ID: renames and added fields do not require value casts.
-            return fileSchema != null && hasCompatibleSchemaVersion(fileSchema)
-                    && !hasIncompatibleEvolution(fileSchema.fields(), schema.fields());
+            if (fileSchema == null || !hasCompatibleSchemaVersion(fileSchema)
+                    || hasIncompatibleEvolution(fileSchema.fields(), schema.fields())) {
+                return FileSupport.INCOMPATIBLE;
+            }
+            return fileSupport(fileSchema);
         } catch (RuntimeException e) {
             // Failure to establish compatibility must not opt a historical file into Rust.
-            return false;
+            return FileSupport.INCOMPATIBLE;
         }
     }
 

@@ -33,6 +33,8 @@ import org.apache.doris.nereids.trees.expressions.Not;
 import org.apache.doris.nereids.trees.expressions.SlotReference;
 import org.apache.doris.nereids.trees.expressions.TryCast;
 import org.apache.doris.nereids.trees.expressions.WhenClause;
+import org.apache.doris.nereids.trees.expressions.functions.agg.ArrayAgg;
+import org.apache.doris.nereids.trees.expressions.functions.agg.CollectList;
 import org.apache.doris.nereids.trees.expressions.functions.agg.Count;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.Array;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayConcat;
@@ -53,6 +55,7 @@ import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPopFront
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushBack;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayPushFront;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayRepeat;
+import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSort;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayReverseSplit;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArrayShuffle;
 import org.apache.doris.nereids.trees.expressions.functions.scalar.ArraySlice;
@@ -232,7 +235,9 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             collectUnused(input.child(input.arity() - 1));
         } else if (input instanceof ElementAt) {
             collectUnused(input.child(0));
-            collect(input.child(1));
+            // A missing key or index only makes the discarded result null. The index expression
+            // still runs, so keep dependencies of computations that can throw.
+            collectUnused(input.child(1));
         } else if (input instanceof CreateNamedStruct || input instanceof CreateStruct || input instanceof Array) {
             input.children().forEach(this::collectUnused);
         } else if (input.getDataType().isArrayType() || input.getDataType().isMapType()) {
@@ -251,7 +256,21 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
     private boolean collectConstructor(Expression expr, CollectorContext context) {
         List<String> path = context.accessPathBuilder.getPathList();
         boolean metadata = isRootContainerMetadata(context);
-        if (expr instanceof ArraySplit || expr instanceof ArrayReverseSplit) {
+        if ((expr instanceof ArrayAgg agg && !agg.isDistinct())
+                || (expr instanceof CollectList list && !list.isDistinct())) {
+            // ARRAY_AGG preserves null rows. COLLECT_LIST skips them. DISTINCT compares full values.
+            Expression value = expr.child(0);
+            if (!metadata) {
+                collectInput(value, suffix(context, 1));
+            } else if (expr instanceof CollectList && value.nullable()) {
+                collect(new IsNull(value));
+            } else {
+                collectUnused(value);
+            }
+            if (expr.arity() > 1) {
+                collect(expr.child(1));
+            }
+        } else if (expr instanceof ArraySplit || expr instanceof ArrayReverseSplit) {
             collectInput(expr.child(0), metadata ? context : suffix(context, 1));
             expr.child(1).accept(this, context.fresh());
         } else if (expr instanceof ArrayZip) {
@@ -413,15 +432,32 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
             } else if (source instanceof MapType map && result instanceof MapType target) {
                 // A lookup (*) consumes all keys but follows the remaining path on values.
                 // A key conversion can collapse entries even when only values are requested.
-                if (incompatibleMapKey(map, target, logicalOnly)) {
-                    return context.fresh();
-                }
                 boolean keys = AccessPathInfo.ACCESS_MAP_KEYS.equals(path.get(i));
+                if (incompatibleMapKey(map, target, logicalOnly)) {
+                    if (!logicalOnly || Cast.mayFailOnNonNullInput(map, target)) {
+                        return context.fresh();
+                    }
+                    if (keys) {
+                        path.subList(i + 1, path.size()).clear();
+                        translated.setType(ColumnAccessPathType.DATA);
+                        return translated;
+                    }
+                    // Values surviving duplicate keys still need the whole key, but only the
+                    // requested value path. A lookup already expresses exactly that dependency.
+                    path.set(i, AccessPathInfo.ACCESS_ALL);
+                }
                 source = keys ? map.getKeyType() : map.getValueType();
                 result = keys ? target.getKeyType() : target.getValueType();
             } else {
                 return context.fresh();
             }
+        }
+        if (logicalOnly && metadata && source instanceof MapType map && result instanceof MapType target
+                && incompatibleMapKey(map, target, true) && !Cast.mayFailOnNonNullInput(map, target)) {
+            // A non-injective cast can collapse entries. Offsets alone cannot determine the new size.
+            path.set(end, AccessPathInfo.ACCESS_MAP_KEYS);
+            translated.setType(ColumnAccessPathType.DATA);
+            return translated;
         }
         if (metadata && !source.equals(result)
                 && (!logicalOnly || incompatibleCast(source, result, CastCheck.METADATA))) {
@@ -454,6 +490,13 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
                 collectBranch(expr, clause.getResult(), context);
             }
             branches.getDefaultValue().ifPresent(value -> collectBranch(expr, value, context));
+            return null;
+        }
+        // Ordinary sorts preserve offsets and parent validity. Observing even one sorted element
+        // still requires the full ordering input. Lambda comparators have their own visitor.
+        if (logicalOnly && isRootContainerMetadata(context)
+                && (expr instanceof ArraySort || expr instanceof ArrayReverseSort)) {
+            collectInput(expr.child(0), context);
             return null;
         }
         // These operators copy whole elements without inspecting them. Masks, sort keys
@@ -706,13 +749,18 @@ public class AccessPathExpressionCollector extends DefaultExpressionVisitor<Void
 
     @Override
     public Void visitTryCast(TryCast tryCast, CollectorContext context) {
+        // Only total casts can translate logical demands without consulting every sibling.
+        // Physical pruning still keeps the complete TRY_CAST input and target.
+        if (logicalOnly && !Cast.mayFailOnNonNullInput(tryCast.child().getDataType(), tryCast.getDataType())) {
+            return visitCast(tryCast, context);
+        }
         // TRY_CAST semantics cover the WHOLE value: for a composite type any element
         // conversion failure makes the entire cast NULL. Narrowing the read/type down to
         // only the fields an outer expression accesses would drop the conversion attempts
         // of the other fields and silently change the result (e.g. element_at(try_cast(s as
         // struct<a:int,b:int>), 'a') must still yield NULL when only field b is unparsable,
         // even though field a alone converts fine). Plain Cast over nested types is pruned
-        // field-by-field on purpose, a TryCast never is: read the whole child value and keep
+        // field-by-field on purpose. For fallible TRY_CAST read the whole child value and keep
         // the cast identity and target type intact.
         return tryCast.child(0).accept(this,
                 new CollectorContext(context.statementContext, context.bottomFilter)

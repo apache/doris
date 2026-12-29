@@ -672,6 +672,13 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                 check("""select id,size(array_repeat(v,id)) from
                         (select payload.detail.b v,id from sibling_history union all
                          select payload.detail.b v,id from sibling_history) u order by id""", [[1,1],[1,1],[2,2],[2,2]])
+                check("select size(array_agg(payload)), size(collect_list(payload)) from sibling_history", [[2L,2L]])
+                check("""select struct_element(try_cast(payload as struct<keep:bigint,detail:struct<b:int>>),'keep')
+                        from sibling_history order by id""", [[7L],[8L]])
+                // A discarded lookup still evaluates its index, but a copied index cannot change the length.
+                check("""select size(array_repeat(element_at([10,20],payload.detail.b),id)),
+                        size(array_repeat(element_at(map(1,10),payload.detail.b),id))
+                        from sibling_history order by id""", [[1,1],[2,2]])
                 check("""select size(array_repeat(cast(payload as struct<keep:bigint,detail:struct<b:int>>),id)),
                         size(array_repeat(try_cast(payload as struct<keep:smallint,detail:struct<b:int>>),id))
                         from sibling_history order by id""", [[1,1],[2,2]])
@@ -685,6 +692,7 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                             if(assert_true(indexed[7].detail is null,'unexpected detail'),7,8))) from pair_history"""
                     exception "no common child"
                 }
+                check("select size(array_sort(events)),size(array_reverse_sort(events)) from shape_history", [[2,2]])
                 check("""select size(array_sort((x,y) -> 0, array_split(events,[false,true])))
                         from shape_history""", [[2]])
                 check("select array_map(x -> size(array_repeat(x,2)),events)[1] from shape_history", [[2]])
@@ -703,6 +711,10 @@ suite("test_paimon_schema_time_travel_matrix", "p0,external,paimon") {
                                 if(events[2] is null,1,0), events[2].b from anchored_history""",
                         [[2,0,null,0,null]], ["parquet"], ["rust"])
                 check("select count(events[1]), count(size(events)) from shape_history", [[1,1]])
+                check("""select map_size(converted), cast(map_keys(converted)[1] as int),
+                        struct_element(map_values(converted)[1],'keep')
+                        from (select cast(indexed as map<boolean,struct<keep:int,detail:struct<b:int>>>) converted
+                              from pair_history) t""", [[1,1,7]])
                 check("""select map_keys(cast(indexed as map<bigint,struct<keep:int,detail:struct<b:int>>>))[1]
                         from pair_history""", [[7]])
                 check("select count(map_size(m)) from pair_history", [[1]])
