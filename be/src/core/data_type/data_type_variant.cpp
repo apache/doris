@@ -28,7 +28,6 @@
 #include <utility>
 #include <vector>
 
-#include "agent/be_exec_version_manager.h"
 #include "common/exception.h"
 #include "core/assert_cast.h"
 #include "core/column/column.h"
@@ -46,6 +45,23 @@ class IColumn;
 
 namespace doris {
 #include "common/compile_check_begin.h"
+
+// Ordinary V1 columns sent to 3.1 (9) or 4.0 (8) end after the sparse map.
+static constexpr int VARIANT_DOC_VALUE_SERDE = 10;
+
+void DataTypeVariant::adjust_column_meta(PColumnMeta* meta, int be_exec_version) {
+    if (be_exec_version >= VARIANT_DOC_VALUE_SERDE) {
+        return;
+    }
+    // The receiver checks field presence, even when the value is false.
+    if (meta->type() == PGenericType::VARIANT && !meta->variant_is_v2() &&
+        !meta->variant_enable_doc_mode()) {
+        meta->clear_variant_enable_doc_mode();
+    }
+    for (auto& child : *meta->mutable_children()) {
+        adjust_column_meta(&child, be_exec_version);
+    }
+}
 
 DataTypeVariant::DataTypeVariant(int32_t max_subcolumns_count)
         : DataTypeVariant(max_subcolumns_count, false) {}
@@ -104,8 +120,10 @@ int64_t DataTypeVariant::get_uncompressed_serialized_bytes(const IColumn& column
     size += ColumnVariant::get_binary_column_type()->get_uncompressed_serialized_bytes(
             *column_variant->get_sparse_column(), be_exec_version);
 
-    size += ColumnVariant::get_binary_column_type()->get_uncompressed_serialized_bytes(
-            *column_variant->get_doc_value_column(), be_exec_version);
+    if (_enable_doc_mode || be_exec_version >= VARIANT_DOC_VALUE_SERDE) {
+        size += ColumnVariant::get_binary_column_type()->get_uncompressed_serialized_bytes(
+                *column_variant->get_doc_value_column(), be_exec_version);
+    }
     return size;
 }
 
@@ -163,8 +181,10 @@ char* DataTypeVariant::serialize(const IColumn& column, char* buf, int be_exec_v
     // TODO make compability with sparse column
     buf = ColumnVariant::get_binary_column_type()->serialize(*column_variant->get_sparse_column(),
                                                              buf, be_exec_version);
-    buf = ColumnVariant::get_binary_column_type()->serialize(
-            *column_variant->get_doc_value_column(), buf, be_exec_version);
+    if (_enable_doc_mode || be_exec_version >= VARIANT_DOC_VALUE_SERDE) {
+        buf = ColumnVariant::get_binary_column_type()->serialize(
+                *column_variant->get_doc_value_column(), buf, be_exec_version);
+    }
     return buf;
 }
 
