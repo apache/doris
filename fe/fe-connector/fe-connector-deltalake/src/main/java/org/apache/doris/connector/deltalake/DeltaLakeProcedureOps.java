@@ -122,7 +122,6 @@ final class DeltaLakeProcedureOps implements ConnectorProcedureOps {
                 0L,
                 statistics.getTotalSizeBytes(),
                 0L,
-                0L,
                 statistics.getDeleteFileCount(),
                 0L).toResult();
     }

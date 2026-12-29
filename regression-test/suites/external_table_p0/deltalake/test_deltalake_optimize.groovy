@@ -62,12 +62,12 @@ suite("test_deltalake_optimize", "p0,external,deltalake,external_docker") {
     // Execute OPTIMIZE scoped to pt='p1': compacts 3 files -> 1 file, purges 1 DV (1 deleted row), touches 0 p2 files.
     def optP1 = sql("""alter table opt_events execute optimize() where pt = 'p1'""")
     assertEquals(1, optP1.size())
-    assertEquals(9, optP1[0].size())
+    assertEquals(8, optP1[0].size())
     assertEquals(1L, optP1[0][1] as long) // num_files_added
     assertEquals(3L, optP1[0][2] as long) // num_files_removed
     assertEquals(1L, optP1[0][5] as long) // partitions_optimized
-    assertEquals(1L, optP1[0][7] as long) // num_deletion_vectors_removed
-    assertEquals(1L, optP1[0][8] as long) // num_deleted_rows_removed
+    assertEquals(1L, optP1[0][6] as long) // num_deletion_vectors_removed
+    assertEquals(1L, optP1[0][7] as long) // num_deleted_rows_removed
 
     // Re-running OPTIMIZE on pt='p1' is idempotent (0 added, 0 removed, no new Delta commit).
     long vAfterP1 = sql('select max(version) from `opt_events$history`')[0][0] as long
@@ -115,6 +115,25 @@ suite("test_deltalake_optimize", "p0,external,deltalake,external_docker") {
         assertEquals(version, sql('select max(version) from `opt_rowid$history`'))
         assertEquals(before, reference("select * from ${target} order by id"))
     }
+
+    // Ordinary writes stay supported, but a bin-pack must not rewrite a clustered table.
+    sql "drop table if exists opt_clustered"
+    sql """create table opt_clustered (id int, region string)
+           properties ('delta.clusteringColumns'='region, id', 'delta.columnMapping.mode'='name')"""
+    sql "insert into opt_clustered values (1, 'west')"
+    sql "insert into opt_clustered values (2, 'east')"
+    def beforeRows = sql("select * from opt_clustered order by id")
+    def beforeVersion = sql('select max(version) from `opt_clustered$history`')
+    test {
+        sql "alter table opt_clustered execute optimize()"
+        exception "clustering feature"
+    }
+    test {
+        sql """alter table opt_clustered execute optimize("dry_run"="true")"""
+        exception "clustering feature"
+    }
+    assertEquals(beforeVersion, sql('select max(version) from `opt_clustered$history`'))
+    assertEquals(beforeRows, sql("select * from opt_clustered order by id"))
 
     // Two UTC instants have the same 01:30 wall time when Los Angeles leaves daylight saving time.
     // Compare Spark's epoch micros across real file replacements, including nested values and NTZ.

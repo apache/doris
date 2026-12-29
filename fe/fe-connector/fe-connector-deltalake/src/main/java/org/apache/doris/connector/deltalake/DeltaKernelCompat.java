@@ -1099,9 +1099,7 @@ final class DeltaKernelCompat {
             long modificationTime,
             DeletionVectorDescriptor deletionVector,
             OptionalLong baseRowId,
-            OptionalLong defaultRowCommitVersion,
-            String clusteringProvider,
-            Map<String, String> tags) {
+            OptionalLong defaultRowCommitVersion) {
         boolean hasDv() {
             return deletionVector != null;
         }
@@ -1132,24 +1130,9 @@ final class DeltaKernelCompat {
     }
 
     static List<OptimizeSourceFile> collectActiveOptimizeFiles(Engine engine, Snapshot snapshot,
-            boolean needClusteringProvider, boolean needExactCountsForAll) throws IOException {
-        List<AddFile> rawAdds = new ArrayList<>();
-        Map<UniqueFileActionTuple, Row> providerLookup = needClusteringProvider ? new LinkedHashMap<>() : null;
+            boolean needExactCountsForAll) throws IOException {
+        List<OptimizeSourceFile> result = new ArrayList<>();
         visitFiles(engine, snapshot, add -> true, add -> {
-            Row detached = copyFileStruct(add.toRow());
-            AddFile copied = new AddFile(detached);
-            rawAdds.add(copied);
-            if (providerLookup != null) {
-                providerLookup.put(LogReplayUtils.getUniqueFileAction(copied), detached);
-            }
-            return true;
-        });
-        Map<String, String> providers = new HashMap<>();
-        if (providerLookup != null && !providerLookup.isEmpty()) {
-            readFileExtras(engine, snapshot, providerLookup, add -> true, providers);
-        }
-        List<OptimizeSourceFile> result = new ArrayList<>(rawAdds.size());
-        for (AddFile add : rawAdds) {
             Optional<DeletionVectorDescriptor> dvOpt = add.getDeletionVector();
             boolean hasDv = dvOpt.isPresent() && dvOpt.get().getCardinality() > 0L;
             Optional<Long> statsRecords = add.getNumRecords();
@@ -1164,7 +1147,6 @@ final class DeltaKernelCompat {
             OptionalLong baseRowId = add.getBaseRowId().map(OptionalLong::of).orElseGet(OptionalLong::empty);
             OptionalLong defaultVer = add.getDefaultRowCommitVersion()
                     .map(OptionalLong::of).orElseGet(OptionalLong::empty);
-            Map<String, String> tags = add.getTags().map(DeltaKernelCompat::stringMap).orElse(Map.of());
             result.add(new OptimizeSourceFile(
                     add.getPath(),
                     add.getSize(),
@@ -1173,10 +1155,9 @@ final class DeltaKernelCompat {
                     add.getModificationTime(),
                     hasDv ? dvOpt.get() : null,
                     baseRowId,
-                    defaultVer,
-                    providers.get(add.getPath()),
-                    Collections.unmodifiableMap(new LinkedHashMap<>(tags))));
-        }
+                    defaultVer));
+            return true;
+        });
         return result;
     }
 
@@ -1200,7 +1181,6 @@ final class DeltaKernelCompat {
         private final long bytesAdded;
         private final long bytesRemoved;
         private final long partitionsOptimized;
-        private final long zCubesOptimized;
         private final long numDeletionVectorsRemoved;
         private final long numDeletedRowsRemoved;
         private final Map<String, String> operationParameters;
@@ -1280,16 +1260,7 @@ final class DeltaKernelCompat {
             this.numDeletedRowsRemoved = removedTotals[2];
             this.partitionsOptimized = attempt.getPartitionColumnNames().isEmpty()
                     ? (actions.isEmpty() ? 0L : 1L) : touchedPartitions.size();
-            this.zCubesOptimized = "LIQUID".equals(plan.strategy()) ? plan.groups().size() : 0L;
-
-            Map<String, String> params = new LinkedHashMap<>();
-            params.put("predicate", plan.predicateText());
-            params.put("zOrderBy", formatStringListJson(plan.zorderColumns()));
-            if (!plan.clusteringColumns().isEmpty()) {
-                params.put("clusterBy", formatStringListJson(plan.clusteringColumns()));
-            }
-            params.put("auto", "false");
-            this.operationParameters = Map.copyOf(params);
+            this.operationParameters = Map.of("predicate", plan.predicateText(), "auto", "false");
 
             Map<String, String> metrics = new LinkedHashMap<>();
             metrics.put("numAddedFiles", Long.toString(outputFiles.size()));
@@ -1302,14 +1273,6 @@ final class DeltaKernelCompat {
             metrics.put("numDeletionVectorsRemoved", Long.toString(this.numDeletionVectorsRemoved));
             metrics.put("numDeletedRowsRemoved", Long.toString(this.numDeletedRowsRemoved));
             this.operationMetrics = Map.copyOf(metrics);
-        }
-
-        private static String formatStringListJson(List<String> items) {
-            try {
-                return WRITE_METADATA_JSON.writeValueAsString(items);
-            } catch (JsonProcessingException e) {
-                throw new DorisConnectorException("Cannot serialize Delta OPTIMIZE parameters", e);
-            }
         }
 
         private URI fileUri(String path) {
@@ -1328,7 +1291,6 @@ final class DeltaKernelCompat {
                     bytesAdded,
                     bytesRemoved,
                     partitionsOptimized,
-                    zCubesOptimized,
                     numDeletionVectorsRemoved,
                     numDeletedRowsRemoved);
         }
@@ -1398,6 +1360,9 @@ final class DeltaKernelCompat {
             Map<Integer, Object> overrides = new HashMap<>();
             overrides.put(AddFile.FULL_SCHEMA.indexOf("dataChange"), false);
             String groupId = encodedPathToGroupId.get(appendPath(relativePath));
+            if (groupId == null && plan.groups().size() == 1) {
+                groupId = plan.groups().get(0).groupId();
+            }
             Map<String, String> sourcePartition = groupId == null ? null : groupSourcePartitions.get(groupId);
             if (sourcePartition != null) {
                 overrides.put(AddFile.FULL_SCHEMA.indexOf("partitionValues"),

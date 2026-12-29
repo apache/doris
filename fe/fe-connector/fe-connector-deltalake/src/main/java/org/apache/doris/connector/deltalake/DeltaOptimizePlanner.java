@@ -56,10 +56,7 @@ final class DeltaOptimizePlanner {
             "target_file_size_bytes",
             "min_file_size_bytes",
             "max_deleted_rows_ratio",
-            "dry_run",
-            "zorder_by",
-            "full",
-            "min_cube_size_bytes");
+            "dry_run");
 
     private static final List<ConnectorColumn> EXECUTE_COLUMNS = List.of(
             column("path", StringType.STRING),
@@ -68,7 +65,6 @@ final class DeltaOptimizePlanner {
             column("bytes_added", LongType.LONG),
             column("bytes_removed", LongType.LONG),
             column("partitions_optimized", LongType.LONG),
-            column("z_cubes_optimized", LongType.LONG),
             column("num_deletion_vectors_removed", LongType.LONG),
             column("num_deleted_rows_removed", LongType.LONG));
 
@@ -92,23 +88,17 @@ final class DeltaOptimizePlanner {
             Long targetFileSizeBytes,
             Long minFileSizeBytes,
             double maxDeletedRowsRatio,
-            boolean dryRun,
-            List<String> zorderColumns,
-            boolean full,
-            Long minCubeSizeBytes) {
+            boolean dryRun) {
     }
 
     record PlannedGroup(
             String groupId,
             String partitionDisplay,
             Map<String, String> physicalPartitionValues,
-            String strategy,
             List<DeltaKernelCompat.OptimizeSourceFile> files,
             long totalBytes,
             int dvFileCount,
-            long deletedRowsCount,
             long expectedSurvivingRows,
-            String zcubeId,
             ConnectorRewriteGroup spiGroup) {
     }
 
@@ -117,11 +107,8 @@ final class DeltaOptimizePlanner {
             DeltaLakeTableHandle table,
             Snapshot pinnedSnapshot,
             long targetFileSizeBytes,
-            String strategy,
             boolean rowTrackingEnabled,
             String predicateText,
-            List<String> zorderColumns,
-            List<String> clusteringColumns,
             List<PlannedGroup> groups,
             Map<String, DeltaKernelCompat.OptimizeSourceFile> sourceFilesByRawPath,
             Map<String, PlannedGroup> groupsById) {
@@ -134,7 +121,6 @@ final class DeltaOptimizePlanner {
             long bytesAdded,
             long bytesRemoved,
             long partitionsOptimized,
-            long zcubesOptimized,
             long numDeletionVectorsRemoved,
             long numDeletedRowsRemoved) {
         ConnectorProcedureResult toResult() {
@@ -145,13 +131,12 @@ final class DeltaOptimizePlanner {
                     Long.toString(bytesAdded),
                     Long.toString(bytesRemoved),
                     Long.toString(partitionsOptimized),
-                    Long.toString(zcubesOptimized),
                     Long.toString(numDeletionVectorsRemoved),
                     Long.toString(numDeletedRowsRemoved))));
         }
 
         static OptimizeMetrics zero(String path) {
-            return new OptimizeMetrics(path, 0L, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
+            return new OptimizeMetrics(path, 0L, 0L, 0L, 0L, 0L, 0L, 0L);
         }
     }
 
@@ -183,32 +168,7 @@ final class DeltaOptimizePlanner {
             }
         }
         boolean dryRun = parseStrictBoolean("dry_run", values.get("dry_run"), false);
-        boolean full = parseStrictBoolean("full", values.get("full"), false);
-        Long minCubeSize = parsePositiveLong("min_cube_size_bytes", values.get("min_cube_size_bytes"));
-        List<String> zorderCols = parseZOrderColumns(values.get("zorder_by"));
-        return new OptimizeRequest(targetSize, minSize, maxDvRatio, dryRun, zorderCols, full, minCubeSize);
-    }
-
-    private static List<String> parseZOrderColumns(String raw) {
-        if (raw == null) {
-            return List.of();
-        }
-        if (raw.isBlank()) {
-            throw new DorisConnectorException("Delta OPTIMIZE zorder_by must name at least one column");
-        }
-        List<String> cols = new ArrayList<>();
-        Set<String> seen = new java.util.TreeSet<>(String.CASE_INSENSITIVE_ORDER);
-        for (String part : raw.split(",", -1)) {
-            String trimmed = part.trim();
-            if (trimmed.isEmpty()) {
-                throw new DorisConnectorException("Delta OPTIMIZE zorder_by contains an empty column name: " + raw);
-            }
-            if (!seen.add(trimmed)) {
-                throw new DorisConnectorException("Duplicate column in Delta OPTIMIZE zorder_by: " + trimmed);
-            }
-            cols.add(trimmed);
-        }
-        return List.copyOf(cols);
+        return new OptimizeRequest(targetSize, minSize, maxDvRatio, dryRun);
     }
 
     private static Long parsePositiveLong(String name, String raw) {
@@ -265,16 +225,16 @@ final class DeltaOptimizePlanner {
             Snapshot pinned = table.loadLatest(runtime, engine);
             DeltaKernelCompat.prepareForConcurrentReads(pinned);
 
+            List<String> features = DeltaKernelCompat.tableFeatures(pinned);
             DeltaLakeProcedureOps.checkMaintenance("optimize", properties, table.reference().managed,
-                    DeltaKernelCompat.tableFeatures(pinned).contains("catalogManaged"));
+                    features.contains("catalogManaged"));
             DeltaKernelCompat.validateAppend(pinned, properties.getCatalogType());
             DeltaKernelCompat.validateGlobalRowIdNames(pinned.getSchema());
 
-            if (!request.zorderColumns().isEmpty()) {
-                throw new DorisConnectorException("Delta OPTIMIZE zorder_by is not implemented yet");
-            }
-            if (request.full() || request.minCubeSizeBytes() != null) {
-                throw new DorisConnectorException("Delta OPTIMIZE Liquid Clustering options are not implemented yet");
+            // A table can retain clustered files after its clustering columns are cleared.
+            // Bin-packing them would discard their existing layout and provider identity.
+            if (features.contains("clustering")) {
+                throw new DorisConnectorException("Delta OPTIMIZE does not support tables with the clustering feature");
             }
 
             ZoneId zone = DeltaLakePartitionValues.sessionZone(session);
@@ -307,7 +267,7 @@ final class DeltaOptimizePlanner {
 
             boolean rowTracking = DeltaKernelCompat.rowTrackingEnabled(pinned);
             List<DeltaKernelCompat.OptimizeSourceFile> activeFiles =
-                    DeltaKernelCompat.collectActiveOptimizeFiles(engine, pinned, false, rowTracking);
+                    DeltaKernelCompat.collectActiveOptimizeFiles(engine, pinned, rowTracking);
 
             String qualifiedRoot = qualifyRoot(storage.io(), tablePath);
             List<PlannedGroup> plannedGroups = planBinPackGroups(
@@ -343,11 +303,8 @@ final class DeltaOptimizePlanner {
                     table,
                     pinned,
                     targetFileSizeBytes,
-                    "BIN_PACK",
                     rowTracking,
                     whereExpr == null ? "[]" : "[\"" + whereExpr + "\"]",
-                    List.of(),
-                    List.of(),
                     List.copyOf(plannedGroups),
                     Map.copyOf(sourcesByPath),
                     Map.copyOf(groupsById));
@@ -441,7 +398,6 @@ final class DeltaOptimizePlanner {
                 List<DeltaKernelCompat.OptimizeSourceFile> groupFiles = new ArrayList<>(bin.size());
                 long totalBytes = 0L;
                 int dvFiles = 0;
-                long deletedRows = 0L;
                 long expectedSurviving = 0L;
                 boolean allCountsKnown = true;
                 for (SelectedCandidate item : bin) {
@@ -451,7 +407,6 @@ final class DeltaOptimizePlanner {
                     totalBytes = Math.addExact(totalBytes, f.sizeBytes());
                     if (f.hasDv()) {
                         dvFiles++;
-                        deletedRows = Math.addExact(deletedRows, f.dvCardinality());
                     }
                     if (f.numRecords().isPresent()) {
                         long live = f.numRecords().getAsLong() - f.dvCardinality();
@@ -474,13 +429,10 @@ final class DeltaOptimizePlanner {
                         groupId,
                         partitionDisplay,
                         partitionEntry.getKey(),
-                        "BIN_PACK",
                         List.copyOf(groupFiles),
                         totalBytes,
                         dvFiles,
-                        deletedRows,
                         allCountsKnown ? expectedSurviving : -1L,
-                        null,
                         spiGroup));
             }
         }
@@ -514,7 +466,7 @@ final class DeltaOptimizePlanner {
             rows.add(List.of(
                     group.groupId(),
                     group.partitionDisplay(),
-                    group.strategy(),
+                    "BIN_PACK",
                     Long.toString(group.files().size()),
                     Long.toString(group.totalBytes()),
                     Long.toString(group.dvFileCount())));

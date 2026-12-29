@@ -233,14 +233,13 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(2, tx.getRewriteAddedDataFilesCount());
         var rendered = ops.buildSessionRewriteResult(session, handle, "optimize", null, tx).orElseThrow();
         List<String> row = rendered.getRows().get(0);
-        // (path, added=2, removed=4, bytes_added, bytes_removed=4096, partitions=2, z_cubes=0, dvs=1, del_rows=1)
+        // (path, added=2, removed=4, bytes_added, bytes_removed=4096, partitions=2, dvs=1, del_rows=1)
         Assertions.assertEquals("2", row.get(1));
         Assertions.assertEquals("4", row.get(2));
         Assertions.assertEquals("4096", row.get(4));
         Assertions.assertEquals("2", row.get(5));
-        Assertions.assertEquals("0", row.get(6));
+        Assertions.assertEquals("1", row.get(6));
         Assertions.assertEquals("1", row.get(7));
-        Assertions.assertEquals("1", row.get(8));
 
         // Verify v3 rebased cleanly on top of v2!
         Snapshot committed = latest();
@@ -342,6 +341,32 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals(3, groups.get(0).getDataFilePaths().size());
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void rejectsCompactionEvenWhenClusteringKeysHaveBeenCleared(boolean clearKeys) throws Exception {
+        setupOptimizeTable(DATA, DataLayoutSpec.clustered(List.of(new Column("id"))), Map.of());
+        var first = addFileEntry("one.parquet", 100L, Map.of(), 1, null, null);
+        first.put("clusteringProvider", "other");
+        log(1, Map.of("add", first),
+                Map.of("add", addFileEntry("two.parquet", 100L, Map.of(), 1, null, null)));
+        if (clearKeys) {
+            log(2, Map.of("domainMetadata", Map.of("domain", "delta.clustering",
+                    "configuration", "{\"clusteringColumns\":[]}", "removed", false)));
+        }
+        var snapshot = latest();
+        var handle = new DeltaLakeTableHandle("db", "t", snapshot);
+        for (boolean dryRun : List.of(false, true)) {
+            var session = newSession(QUERY);
+            var failure = Assertions.assertThrows(DorisConnectorException.class,
+                    () -> newOps().planRewrite(session, handle, "optimize",
+                            Map.of("dry_run", Boolean.toString(dryRun)), null, List.of()));
+            Assertions.assertTrue(failure.getMessage().contains("clustering feature"), failure::getMessage);
+            Assertions.assertTrue(DeltaOptimizePlanner.consumeStashedPlan(session).isEmpty());
+            Assertions.assertTrue(DeltaOptimizePlanner.consumeStashedResult(session).isEmpty());
+            Assertions.assertEquals(snapshot.getVersion(), latest().getVersion());
+        }
+    }
+
     @Test
     void rejectsGlobalRowIdPhysicalNameBeforePlanningRewriteGroups() throws Exception {
         table = warehouse.resolve("db/t");
@@ -436,9 +461,8 @@ class DeltaLakeOptimizeTest extends DeltaLakeWriteTestBase {
         var tx = new DeltaLakeConnectorTransaction(1, runtime, QUERY);
         var storage = runtime.writeStorage(handle.reference());
         tx.beginOptimize(new DeltaOptimizePlanner.OptimizePlan(plan.qualifiedPath(), handle, injected,
-                plan.targetFileSizeBytes(), plan.strategy(), plan.rowTrackingEnabled(), plan.predicateText(),
-                plan.zorderColumns(), plan.clusteringColumns(), plan.groups(), plan.sourceFilesByRawPath(),
-                plan.groupsById()), storage, invalidations::incrementAndGet);
+                plan.targetFileSizeBytes(), plan.rowTrackingEnabled(), plan.predicateText(), plan.groups(),
+                plan.sourceFilesByRawPath(), plan.groupsById()), storage, invalidations::incrementAndGet);
         tx.registerOptimizeGroupExecution("group-0", "a1-b1", DeltaLakeWriteSchema.from(injected), storage);
         var out = data(name("a1-b1", 0), List.of()).setRowCount(2);
         tx.addCommitData(serialize(out));

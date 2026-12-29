@@ -271,8 +271,10 @@ class DeltaLakeRestoreTest extends DeltaLakeWriteTestBase {
         Assertions.assertEquals("other", actions(4, "add").get(0).path("clusteringProvider").asText());
         var restored = latest();
         Assertions.assertEquals(4L, restored.getLogSegment().getCheckpointVersionOpt().orElseThrow());
-        Assertions.assertEquals("other", DeltaKernelCompat.collectActiveOptimizeFiles(
-                runtime.engine, restored, true, false).get(0).clusteringProvider());
+        // Restore from the checkpoint written by the normal RESTORE commit hook as well.
+        log(5, Map.of("remove", add));
+        restore(4);
+        Assertions.assertEquals("other", actions(6, "add").get(0).path("clusteringProvider").asText());
     }
 
     @Test
