@@ -817,6 +817,26 @@ public class RuntimeFilterTest extends SSBTestBase {
     }
 
     @Test
+    public void testSetOperationRuntimeFilterThroughOuterJoin() {
+        for (String operation : ImmutableList.of("EXCEPT", "INTERSECT")) {
+            String prefix = "SELECT s_suppkey FROM supplier " + operation + " SELECT ";
+            for (String join : ImmutableList.of(
+                    "d_datekey FROM lineorder LEFT JOIN dates ON lo_orderdate = d_datekey",
+                    "d_datekey FROM lineorder LEFT JOIN dates ON lo_orderdate < d_datekey",
+                    "lo_orderdate FROM lineorder RIGHT JOIN dates ON lo_orderdate = d_datekey",
+                    "lo_orderdate FROM lineorder FULL JOIN dates ON lo_orderdate = d_datekey")) {
+                Assertions.assertTrue(getRuntimeFilters(prefix + join).get().stream()
+                        .noneMatch(rf -> rf.getBuilderNode() instanceof PhysicalSetOperation), prefix + join);
+            }
+
+            // The preserved side can still receive the set operation's filter.
+            String sql = prefix + "lo_orderdate FROM lineorder LEFT JOIN dates ON lo_orderdate = d_datekey";
+            checkRuntimeFilterExprs(getRuntimeFilters(sql).get(), ImmutableList.of(
+                    Pair.of("s_suppkey", "lo_orderdate")));
+        }
+    }
+
+    @Test
     public void testSetOperationRuntimeFilterExpandThroughInnerJoin() {
         String sql = "SELECT s_suppkey FROM supplier INTERSECT "
                 + "SELECT lo_suppkey FROM lineorder INNER JOIN supplier s2 ON lo_suppkey = s2.s_suppkey";

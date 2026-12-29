@@ -399,8 +399,12 @@ public class RuntimeFilterPushDownVisitor extends AbstractRuntimeFilterPushDownV
         if (join.equals(ctx.builderNode) || !isNullGeneratingChild(join.getJoinType(), isLeftChild)) {
             return true;
         }
-        // A runtime filter is still safe on the null-generating side if generated NULL rows
-        // cannot become non-NULL before the parent join condition is evaluated. For example,
+        // Removing the last match can make the outer join emit a new NULL. EXCEPT and INTERSECT
+        // can match that NULL even when the probe expression is a plain slot.
+        if (ctx.builderNode instanceof PhysicalSetOperation) {
+            return false;
+        }
+        // For ordinary join filters, the parent condition must reject the generated NULL. For example,
         // `b.pk = c.pk` rejects generated NULLs, while `coalesce(b.pk, 0) = c.pk` may match them.
         return isNullPropagating(ctx.probeExpr);
     }
