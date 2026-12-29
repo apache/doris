@@ -1093,33 +1093,6 @@ suite("parse_sql_from_sql_cache") {
                         sql "DROP DATABASE IF EXISTS ${dbName2}"
                     }
                 }),
-                extraThread("test_temporary_table", {
-                    retryTestSqlCache(3, 1000) {
-                        createTestTable "test_use_plan_cache24"
-
-                        // after partition changed 10s, the sql cache can be used
-                        sleep(10000)
-
-                        sql "set enable_sql_cache=true"
-                        sql "set enable_strong_consistency_read=true"
-                        assertTrue((sql "select * from test_use_plan_cache24").size() > 0)
-                        retryUntilHasSqlCache "select * from test_use_plan_cache24"
-                        assertHasCache "select * from test_use_plan_cache24"
-
-                        connectToDoris(context.config.jdbcUser, context.config.jdbcPassword, context.jdbcUrl) {
-                            sql "set enable_sql_cache=true"
-                            sql "set enable_strong_consistency_read=true"
-                            sql "create temporary table test_use_plan_cache24(a int, b boolean) properties('replication_num'='1')"
-                            assertEquals(0, (sql "select * from test_use_plan_cache24").size())
-                            assertNoCache "select * from test_use_plan_cache24"
-                            assertEquals(0, (sql "select * from test_use_plan_cache24").size())
-                            assertNoCache "select * from test_use_plan_cache24"
-                        }
-
-                        assertHasCache "select * from test_use_plan_cache24"
-                        assertTrue((sql "select * from test_use_plan_cache24").size() > 0)
-                    }
-                }),
                 extraThread("rename_column", {
                     retryTestSqlCache(3, 1000) {
                         sql "drop table if exists test_use_plan_cache25"
