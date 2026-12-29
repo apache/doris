@@ -568,7 +568,7 @@ class MetaCacheWeightGovernanceTest {
         try (CatalogMetaCache owner = new CatalogMetaCache(
                 manager, 15L, "default", Collections.emptyMap())) {
             MetaCache<String, String> entry = owner.create(MetaCacheDefinition
-                    .<String, String>builder("schema", CacheSpec.of(true, -1L, 100L),
+                    .<String, String>builder("schema", CacheSpec.of(true, 3_600L, 100L),
                             ignored -> ScopePath.catalog())
                     .loader(key -> "v" + loads.incrementAndGet())
                     .discardListener((key, value) -> discarded.set(value))
@@ -740,7 +740,7 @@ class MetaCacheWeightGovernanceTest {
         try (CatalogMetaCache owner = new CatalogMetaCache(
                 manager, 25L, "default", Collections.emptyMap())) {
             MetaCache<String, String> entry = owner.create(MetaCacheDefinition
-                    .<String, String>builder("schema", CacheSpec.of(true, -1L, 100L), ignored -> ScopePath.catalog())
+                    .<String, String>builder("schema", CacheSpec.of(true, 3_600L, 100L), ignored -> ScopePath.catalog())
                     .loader(key -> {
                         if (loads.incrementAndGet() > 1) {
                             throw new IllegalStateException("temporary metastore failure");

@@ -102,7 +102,8 @@ public final class MetaCacheCleanup {
         }
     }
 
-    static void execute(Runnable cleanup) {
+    /** Run after the current {@link #runDeferred} action, or immediately outside one. */
+    public static void execute(Runnable cleanup) {
         Deque<Runnable> pending = PENDING.get();
         if (pending == null) {
             cleanup.run();

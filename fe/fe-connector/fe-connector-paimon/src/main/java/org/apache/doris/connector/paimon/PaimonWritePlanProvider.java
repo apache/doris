@@ -214,6 +214,11 @@ public class PaimonWritePlanProvider implements ConnectorWritePlanProvider {
         if (reason.isEmpty() && providers.contains("OSS_HDFS") && "oss".equals(table.location().toUri().getScheme())) {
             return Optional.of("oss_hdfs");
         }
+        // Overwrite starts a new sequence and does not scan the current manifests.
+        if (reason.isEmpty() && mode != TPaimonWriteMode.OVERWRITE
+                && !PaimonRustWriteSupport.canRestoreSequences(table)) {
+            return Optional.of("sequence_restore");
+        }
         return reason;
     }
 
