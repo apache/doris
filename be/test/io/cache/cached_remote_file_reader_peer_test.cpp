@@ -15,6 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
+#include <arpa/inet.h>
 #include <brpc/details/server_private_accessor.h>
 #include <brpc/server.h>
 #include <butil/endpoint.h>
@@ -23,6 +24,8 @@
 #include <gen_cpp/Status_types.h>
 #include <gen_cpp/internal_service.pb.h>
 #include <netdb.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 
 #include <algorithm>
 #include <atomic>
@@ -265,20 +268,12 @@ public:
         return _client_ports.size();
     }
 
-    bool wait_for_rpc_count_at_least(int expected_count, std::chrono::milliseconds timeout) {
-        std::unique_lock lock(_rpc_mu);
-        return _rpc_cv.wait_for(lock, timeout, [&] {
-            return rpc_count.load(std::memory_order_acquire) >= expected_count;
-        });
-    }
-
     void fetch_peer_data(google::protobuf::RpcController* controller,
                          const PFetchPeerDataRequest* request, PFetchPeerDataResponse* response,
                          google::protobuf::Closure* done) override {
         brpc::ClosureGuard done_guard(done);
         auto* cntl = static_cast<brpc::Controller*>(controller);
         ++rpc_count;
-        _rpc_cv.notify_all();
         request_block_count = request->cache_req_size();
         support_attachment = request->has_support_attachment() && request->support_attachment();
         request_fill = request->has_request_cache_fill() && request->request_cache_fill();
@@ -410,8 +405,6 @@ public:
 private:
     std::string _content;
     MockPeerCacheServiceOptions _options;
-    std::mutex _rpc_mu;
-    std::condition_variable _rpc_cv;
     std::atomic<int> _overcrowded_remaining {0};
     std::set<int> _client_ports;
     mutable std::mutex _request_mu;
@@ -442,7 +435,9 @@ public:
 
     int read_call_count() const { return _read_call_count.load(std::memory_order_acquire); }
 
-    int64_t throttle_wait_ms() const { return _throttle_wait_ms.load(std::memory_order_acquire); }
+    bool waited_for_throttle() const {
+        return _waited_for_throttle.load(std::memory_order_acquire);
+    }
 
     Status close() override {
         _closed = true;
@@ -481,14 +476,14 @@ protected:
         }
 
         const size_t readable_size = std::min(result.size, _content.size() - offset);
-        const auto start = std::chrono::steady_clock::now();
+        // Put the workload group 10 bytes in debt. The throttle lets the next read pass only after
+        // the debt is paid, so this read has waited for it if the throttle is free afterwards.
+        auto throttle = _expected_workload_group->get_remote_scan_io_throttle();
+        throttle->update_next_io_time(10);
         LIMIT_REMOTE_SCAN_IO(bytes_read);
+        _waited_for_throttle.store(throttle->try_acquire(), std::memory_order_release);
         std::copy_n(_content.data() + offset, readable_size, result.data);
         *bytes_read = readable_size;
-        _throttle_wait_ms.store(std::chrono::duration_cast<std::chrono::milliseconds>(
-                                        std::chrono::steady_clock::now() - start)
-                                        .count(),
-                                std::memory_order_release);
         return Status::OK();
     }
 
@@ -501,7 +496,7 @@ private:
     std::atomic<bool> _observed_non_orphan_tracker {false};
     std::atomic<bool> _ran_on_expected_thread {false};
     std::atomic<int> _read_call_count {0};
-    std::atomic<int64_t> _throttle_wait_ms {0};
+    std::atomic<bool> _waited_for_throttle {false};
     bool _closed = false;
 };
 
@@ -530,31 +525,6 @@ public:
     std::atomic<int> rpc_count {0};
     std::atomic<int> request_block_count {0};
     std::atomic<bool> support_attachment {false};
-};
-
-class SlowFailingPeerCacheService : public PBackendService {
-public:
-    explicit SlowFailingPeerCacheService(int delay_ms) : _delay_ms(delay_ms) {}
-
-    void fetch_peer_data(google::protobuf::RpcController* /*controller*/,
-                         const PFetchPeerDataRequest* request, PFetchPeerDataResponse* response,
-                         google::protobuf::Closure* done) override {
-        brpc::ClosureGuard done_guard(done);
-        ++rpc_count;
-        request_block_count = request->cache_req_size();
-        started.store(true, std::memory_order_release);
-        std::this_thread::sleep_for(std::chrono::milliseconds(_delay_ms));
-        response->mutable_status()->set_status_code(TStatusCode::INTERNAL_ERROR);
-        finished.store(true, std::memory_order_release);
-    }
-
-    std::atomic<int> rpc_count {0};
-    std::atomic<int> request_block_count {0};
-    std::atomic<bool> started {false};
-    std::atomic<bool> finished {false};
-
-private:
-    int _delay_ms;
 };
 
 class CachedRemoteFileReaderPeerTest : public BlockFileCacheTest {
@@ -2625,7 +2595,13 @@ TEST_F(CachedRemoteFileReaderPeerTest, read_at_falls_back_to_remote_when_peer_re
 namespace doris::io {
 namespace {
 
-constexpr auto kPeerRpcWaitTimeout = std::chrono::seconds(2);
+// Limit for waiting on a leg of the race. It is longer than any RPC of the peer leg, which gives up
+// after 5 s, or after 7 s when it asks for a fill.
+constexpr auto kRaceWaitTimeout = std::chrono::seconds(30);
+
+// Limit for a mock peer that holds its answer. It is shorter than the 5 s after which the peer leg
+// gives up, so a read that waits for the peer cannot return before the limit is reached.
+constexpr auto kPeerHoldTimeout = std::chrono::seconds(4);
 
 // Create an actual file at a path parseable by extract_tablet_id():
 // Format: caches_dir/data/{tablet_id}/{name}
@@ -2656,9 +2632,9 @@ struct RaceSignal {
         cv.notify_all();
     }
 
-    bool wait() {
+    bool wait(std::chrono::seconds limit = kRaceWaitTimeout) {
         std::unique_lock lock(mu);
-        return cv.wait_for(lock, std::chrono::seconds(5), [this] { return fired; });
+        return cv.wait_for(lock, limit, [this] { return fired; });
     }
 };
 
@@ -2696,6 +2672,9 @@ protected:
     }
 
     void TearDown() override {
+        // The callbacks must work until the peer legs have ended: a leg may wait in one of them, and
+        // a leg that outlives its test would run the callbacks of the next test.
+        wait_for_peer_legs();
         SyncPoint::get_instance()->disable_processing();
         // Restore ExecEnv cluster info.
         ExecEnv::GetInstance()->set_cluster_info(_old_cluster_info);
@@ -2737,6 +2716,26 @@ protected:
                 .to_cloud()
                 .cloud_warm_up_manager()
                 .record_balanced_tablet(kCrossTabletId, host, port, "cg_remote2");
+    }
+
+    // Wait until every peer leg has ended. A leg can outlive its read, and it holds a reference to the
+    // warm-up manager until it has passed its last sync point.
+    void wait_for_peer_legs() {
+        std::weak_ptr<CloudWarmUpManager> manager =
+                ExecEnv::GetInstance()->storage_engine().to_cloud().cloud_warm_up_manager_ptr();
+        const auto deadline = std::chrono::steady_clock::now() + kRaceWaitTimeout;
+        while (manager.use_count() > 1 && std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        EXPECT_EQ(manager.use_count(), 1) << "a peer leg did not end";
+    }
+
+    // Let the peer answer only after the test has fired `read_returned`, so a read that waits for the
+    // peer fails the test.
+    void hold_peer_answer_until(RaceSignal* read_returned, MockPeerCacheService* service) {
+        service->before_response = [read_returned]() {
+            EXPECT_TRUE(read_returned->wait(kPeerHoldTimeout)) << "the read waited for the peer";
+        };
     }
 
     // Hold the S3 leg of the next race until the peer leg reaches `peer_point`. The callbacks own
@@ -2829,7 +2828,7 @@ protected:
         if (peer_waits_for_s3_hold) {
             service.before_response = [&]() {
                 std::unique_lock lock(s3_hold_mutex);
-                s3_hold_cv.wait_for(lock, kPeerRpcWaitTimeout, [&] { return s3_held; });
+                s3_hold_cv.wait_for(lock, kPeerHoldTimeout, [&] { return s3_held; });
             };
         }
         brpc::Server server;
@@ -2854,7 +2853,7 @@ protected:
                     }
                     s3_hold_cv.notify_all();
                     // collect_race_result counts the peer win only after winner == 0 is set.
-                    const auto deadline = std::chrono::steady_clock::now() + kPeerRpcWaitTimeout;
+                    const auto deadline = std::chrono::steady_clock::now() + kRaceWaitTimeout;
                     while (g_peer_race_peer_win.get_value() == peer_wins_before &&
                            std::chrono::steady_clock::now() < deadline) {
                         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -3199,10 +3198,10 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_peer_race_respects_workload_group_remote_
 
         IOContext io_ctx;
         io_ctx.file_cache_stats = &cache_stats;
+        const auto start = std::chrono::steady_clock::now();
         // At 20 B/s, 10 bytes puts the read 500 ms behind the throttle. Seed it after
         // server and reader setup, since a cold server can take longer than that to start.
         remote_scan_io_throttle->update_next_io_time(10);
-        const auto start = std::chrono::steady_clock::now();
         read_status = reader->read_at(1, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx);
         elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                              std::chrono::steady_clock::now() - start)
@@ -3270,7 +3269,6 @@ TEST_F(CrossCGWinnerRaceTest,
     std::string buffer(10, '#');
     size_t bytes_read = 0;
     Status read_status = Status::OK();
-    int64_t elapsed_ms = 0;
     std::thread read_thread {[&]() {
         auto query_mem_tracker = MemTrackerLimiter::create_shared(MemTrackerLimiter::Type::QUERY,
                                                                   "CrossCGWinnerRaceS3InlineWG");
@@ -3280,18 +3278,12 @@ TEST_F(CrossCGWinnerRaceTest,
 
         IOContext io_ctx;
         io_ctx.file_cache_stats = &cache_stats;
-        // Seed the debt after starting the server so that it is still due at the read.
-        remote_scan_io_throttle->update_next_io_time(10);
-        const auto start = std::chrono::steady_clock::now();
         read_status = reader->read_at(1, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx);
-        elapsed_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                             std::chrono::steady_clock::now() - start)
-                             .count();
     }};
     read_thread.join();
 
     ASSERT_TRUE(read_status.ok()) << read_status;
-    EXPECT_TRUE(fail_service.wait_for_rpc_count_at_least(1, kPeerRpcWaitTimeout));
+    wait_for_peer_legs();
 
     EXPECT_EQ(buffer, content.substr(1, 10));
     EXPECT_EQ(bytes_read, 10);
@@ -3302,9 +3294,7 @@ TEST_F(CrossCGWinnerRaceTest,
     EXPECT_TRUE(remote_reader->observed_expected_workload_group());
     EXPECT_TRUE(remote_reader->observed_non_orphan_tracker());
     EXPECT_TRUE(remote_reader->ran_on_expected_thread());
-    // The debt runs from the moment it is seeded, so an S3 leg that starts late waits less.
-    EXPECT_GT(remote_reader->throttle_wait_ms(), 0);
-    EXPECT_GE(elapsed_ms, 400);
+    EXPECT_TRUE(remote_reader->waited_for_throttle());
 }
 
 // ----------------------------------------------------------------
@@ -3372,8 +3362,6 @@ DORIS_TEST_CONFIG(CrossCGWinnerRaceTest, cross_cg_s3_win_does_not_wait_for_peer_
 }
 
 TEST_F(CrossCGWinnerRaceTest, cross_cg_s3_win_does_not_wait_for_peer_done) {
-    const int delay_ms = 1500;
-
     const std::string content = "abcdefghijklmnop";
     const fs::path file_path = create_cross_cg_test_file("s3_no_wait_peer_done_0.dat", content);
     Defer cleanup_file {[&]() {
@@ -3390,9 +3378,11 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_s3_win_does_not_wait_for_peer_done) {
     clear_cached_remote_reader_factory();
     create_peer_test_cache(cache_path, kPeerTestBlockSize);
 
-    SlowFailingPeerCacheService slow_service(delay_ms);
+    RaceSignal read_returned;
+    MockPeerCacheService service(content, {.fail_status = true});
+    hold_peer_answer_until(&read_returned, &service);
     brpc::Server server;
-    auto addr = start_peer_test_server(&server, &slow_service);
+    auto addr = start_peer_test_server(&server, &service);
     Defer stop_server {[&]() { stop_peer_test_server(&server); }};
 
     register_cross_cg_candidate("127.0.0.1", addr.port);
@@ -3413,21 +3403,15 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_s3_win_does_not_wait_for_peer_done) {
     FileCacheStatistics cache_stats;
     io_ctx.file_cache_stats = &cache_stats;
 
-    MonotonicStopWatch sw;
-    sw.start();
     ASSERT_TRUE(reader->read_at(1, Slice(buffer.data(), buffer.size()), &bytes_read, &io_ctx).ok());
-    const int64_t elapsed_ms = sw.elapsed_time() / 1000000;
+    read_returned.fire();
 
     EXPECT_EQ(buffer, content.substr(1, 10));
     EXPECT_EQ(bytes_read, 10);
     EXPECT_EQ(cache_stats.num_peer_race_s3_win, 1);
-    EXPECT_LT(elapsed_ms, delay_ms / 2);
 
-    for (int i = 0; i < 200 && !slow_service.finished.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    EXPECT_TRUE(slow_service.started.load(std::memory_order_acquire));
-    EXPECT_TRUE(slow_service.finished.load(std::memory_order_acquire));
+    wait_for_peer_legs();
+    EXPECT_EQ(service.rpc_count.load(), 1);
 }
 
 DORIS_TEST_CONFIG(CrossCGWinnerRaceTest,
@@ -4041,7 +4025,9 @@ TEST_F(CrossCGWinnerRaceTest, race_peer_stops_when_s3_wins) {
     // S3 won.
     EXPECT_EQ(cache_stats.num_peer_race_s3_win, 1);
 
-    // Candidate 1 was tried (cache miss), candidate 2 was NOT tried (S3 already won).
+    // Candidate 1 was tried (cache miss), candidate 2 was NOT tried (S3 already won). The peer leg
+    // makes that decision after the read has returned.
+    wait_for_peer_legs();
     EXPECT_EQ(miss_service1.rpc_count.load(), 1) << "candidate 1 should have been tried";
     EXPECT_EQ(miss_service2.rpc_count.load(), 0) << "candidate 2 should be skipped (S3 won)";
 }
@@ -4142,20 +4128,24 @@ TEST_F(CrossCGWinnerRaceTest, cross_cg_peer_wins_race_records_timer_metrics) {
 }
 
 TEST_F(CachedRemoteFileReaderPeerTest, peer_connection_failures_open_address_circuit) {
-    MockPeerCacheService service("abcd");
-    brpc::Server server;
-    const auto addr = start_peer_test_server(&server, &service);
-    stop_peer_test_server(&server);
+    // A port that is bound but not listening refuses every connection. The socket stays open because
+    // the circuit outlives this test and must not meet a later test server on the same port.
+    const int refusing_fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_GE(refusing_fd, 0);
+    sockaddr_in addr {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ASSERT_EQ(::bind(refusing_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)), 0);
+    socklen_t addr_len = sizeof(addr);
+    ASSERT_EQ(::getsockname(refusing_fd, reinterpret_cast<sockaddr*>(&addr), &addr_len), 0);
+    const int port = ntohs(addr.sin_port);
 
     const std::vector<FileBlockSPtr> blocks {
             create_manual_peer_test_block("peer_connection_failure", 0, kPeerTestBlockSize)};
     const uint64_t rpc_count_before = peer_cache_reader_read_counter.get_value();
 
-    // The circuit stays open after this test. Another loopback address keeps it away from later
-    // test servers on 127.0.0.1, which can get the same port.
     for (int i = 0; i < 4; ++i) {
-        PeerFileCacheReader peer_reader(Path("peer_connection_failure"), true, "127.0.0.3",
-                                        addr.port);
+        PeerFileCacheReader peer_reader(Path("peer_connection_failure"), true, "127.0.0.1", port);
         PeerFetchResult result;
         const auto st =
                 peer_reader.fetch_blocks(to_ranges(blocks), &result, kPeerTestBlockSize, nullptr);
@@ -4697,6 +4687,7 @@ TEST_F(CrossCGWinnerRaceTest, sync_peer_wins_counts_only_empty_block_bytes) {
 
     // Release the S3 leg and wait until it drops its reference to the reader, so it never touches
     // the reader, the cache or the sync point after this test tears them down.
+    wait_for_peer_legs();
     SyncPoint::get_instance()->disable_processing();
     for (int i = 0; i < 500 && reader.use_count() > 1; ++i) {
         std::this_thread::sleep_for(std::chrono::milliseconds(10));
@@ -4840,11 +4831,11 @@ DORIS_TEST_CONFIG(CrossCGAsyncWinnerRaceTest, async_race_s3_wins_before_slow_pee
 }
 
 TEST_F(CrossCGAsyncWinnerRaceTest, async_race_s3_wins_before_slow_peer_returns) {
-    const int delay_ms = 1000;
-
-    SlowFailingPeerCacheService slow_service(delay_ms);
+    RaceSignal read_returned;
+    MockPeerCacheService service(std::string(kPeerContent), {.fail_status = true});
+    hold_peer_answer_until(&read_returned, &service);
     brpc::Server server;
-    auto addr = start_peer_test_server(&server, &slow_service);
+    auto addr = start_peer_test_server(&server, &service);
     Defer stop_server {[&]() { stop_peer_test_server(&server); }};
     register_cross_cg_candidate("127.0.0.1", addr.port);
     create_reader("async_race_slow_peer");
@@ -4852,12 +4843,10 @@ TEST_F(CrossCGAsyncWinnerRaceTest, async_race_s3_wins_before_slow_peer_returns) 
     // The peer bthread still holds its request ranges after this read returns.
     FileCacheStatistics stats;
     EXPECT_EQ(read(1, 10, &stats), kRemoteContent.substr(1, 10));
+    read_returned.fire();
     expect_s3_win_persisted(&stats);
-    for (int i = 0; i < 200 && !slow_service.finished.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(50));
-    }
-    EXPECT_TRUE(slow_service.finished.load(std::memory_order_acquire));
-    EXPECT_EQ(slow_service.request_block_count.load(), 3);
+    wait_for_peer_legs();
+    EXPECT_EQ(service.request_block_count.load(), 3);
 }
 
 TEST_F(CrossCGAsyncWinnerRaceTest,
