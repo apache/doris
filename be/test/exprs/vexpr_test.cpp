@@ -28,6 +28,7 @@
 #include <string.h>
 #include <sys/types.h>
 
+#include <array>
 #include <cmath>
 #include <limits>
 #include <new>
@@ -36,6 +37,7 @@
 
 #include "common/object_pool.h"
 #include "core/block/block.h"
+#include "core/column/column_const.h"
 #include "core/data_type/data_type_factory.hpp"
 #include "core/data_type/define_primitive_type.h"
 #include "core/field.h"
@@ -55,6 +57,7 @@
 #include "information_schema/schema_scanner.h"
 #include "runtime/descriptors.h"
 #include "runtime/runtime_state.h"
+#include "testutil/column_helper.h"
 #include "testutil/desc_tbl_builder.h"
 #include "util/timezone_utils.h"
 
@@ -861,4 +864,54 @@ TEST(TEST_VEXPR, LITERALTEST) {
         }
     }
     config::allow_zero_date = false;
+}
+
+namespace doris {
+
+class FakeVExpr final : public VExpr {
+public:
+    FakeVExpr() = default;
+    const std::string& expr_name() const override {
+        static const std::string name = "FakeVExpr";
+        return name;
+    }
+    Status execute_column_impl(VExprContext* /*context*/, const Block* /*block*/,
+                               const Selector* /*selector*/, size_t /*count*/,
+                               ColumnPtr& result_column) const override {
+        result_column = _column;
+        return Status::OK();
+    }
+    void set_column(ColumnPtr col) { _column = std::move(col); }
+    void set_data_type(DataTypePtr type) { _data_type = std::move(type); }
+
+private:
+    ColumnPtr _column;
+};
+
+} // namespace doris
+
+TEST(VExprExecuteColumnTest, FilterCombinesPreviousMaskAndNullPolicy) {
+    using namespace doris;
+    FakeVExpr expr;
+    using Mask = std::array<uint8_t, 4>;
+    auto check = [&](const ColumnPtr& col, bool accept_null, Mask expected, bool all) {
+        auto type = std::make_shared<DataTypeUInt8>();
+        expr.set_data_type(unpack_if_const(col).first->is_nullable() ? make_nullable(type) : type);
+        expr.set_column(col);
+        Mask filter {1, 0, 1, 1};
+        bool can_filter_all = false;
+        auto status = expr.execute_filter(nullptr, nullptr, filter.data(), filter.size(),
+                                          accept_null, &can_filter_all);
+        ASSERT_TRUE(status.ok()) << status;
+        EXPECT_EQ(filter, expected);
+        EXPECT_EQ(can_filter_all, all);
+    };
+    auto mixed = ColumnHelper::create_nullable_column<DataTypeUInt8>({1, 1, 0, 0}, {1, 0, 1, 0});
+    check(mixed, false, {0, 0, 0, 0}, true);
+    check(mixed, true, {1, 0, 1, 0}, false);
+    ColumnPtr nulls =
+            ColumnConst::create(ColumnHelper::create_nullable_column<DataTypeUInt8>({1}, {1}), 4);
+    check(nulls, false, {0, 0, 0, 0}, true);
+    check(nulls, true, {1, 0, 1, 1}, false);
+    check(ColumnHelper::create_column<DataTypeUInt8>({1, 1, 0, 1}), false, {1, 0, 0, 1}, false);
 }
