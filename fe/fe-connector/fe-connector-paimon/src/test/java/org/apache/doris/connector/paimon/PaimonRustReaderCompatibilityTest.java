@@ -558,9 +558,16 @@ public class PaimonRustReaderCompatibilityTest {
         }
     }
 
-    @Test
-    public void testMergeAdmissionAcrossCommits() throws Exception {
-        FileStoreTable table = table(DataTypes.INT(), aggregate("sum"));
+    @ParameterizedTest
+    @ValueSource(strings = {"true", "false", "0"})
+    public void testMergeAdmissionAcrossCommits(String columnIndex) throws Exception {
+        String key = "parquet.filter.columnindex.enabled";
+        Map<String, String> options = new HashMap<>(aggregate("sum"));
+        options.put(key, columnIndex);
+        FileStoreTable table = table(DataTypes.INT(), options);
+        TableSchema scan = PaimonRustReaderCapabilities.scanSchema(table.schema());
+        Assertions.assertEquals(Boolean.toString(Boolean.parseBoolean(columnIndex)), scan.options().get(key));
+        Assertions.assertEquals(columnIndex, table.schema().options().get(key));
         for (int version = 1; version <= 5; ++version) {
             commit(table, GenericRow.of(1, 1));
             List<Split> splits = table.newReadBuilder().newScan().plan().splits();

@@ -242,6 +242,44 @@ public class PaimonJniScannerTest {
     }
 
     @Test
+    public void hiddenTimestampDoesNotTriggerElementCasts() throws Exception {
+        DataType value = DataTypes.ROW(
+                DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.TIMESTAMP(3)));
+        Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                .column("v", DataTypes.ARRAY(value)).column("ts", DataTypes.TIMESTAMP(6))
+                .option("fields.v.aggregate-function", "collect").option("fields.v.distinct", "true");
+        GenericArray old = new GenericArray(new Object[] {GenericRow.of(1, null), GenericRow.of(2, null)});
+        GenericArray recent = new GenericArray(new Object[] {GenericRow.of(3, null)});
+        assertProjectedMerge(schema, GenericRow.of(1, old, null), GenericRow.of(1, recent, null),
+                Collections.singletonList(SchemaChange.updateColumnType("ts", DataTypes.TIMESTAMP(3), true)),
+                "v,ts", "array<struct<a:int>>#datetimev2(3)", Arrays.asList(Collections.singletonMap("a", 1),
+                        Collections.singletonMap("a", 2), Collections.singletonMap("a", 3)), null);
+    }
+
+    @Test
+    public void mergeMapUsesKeyValuesOnFallback() throws Exception {
+        checkMap(DataTypes.ROW(DataTypes.FIELD(2, "x", DataTypes.INT())), GenericRow.of(1),
+                "struct<x:int>", Collections.singletonMap("x", 1));
+        checkMap(DataTypes.ARRAY(DataTypes.INT()), new GenericArray(new int[] {1}),
+                "array<int>", Collections.singletonList(1));
+        checkMap(DataTypes.MAP(DataTypes.INT().notNull(), DataTypes.INT()),
+                new GenericMap(Collections.singletonMap(1, 2)), "map<int,int>", Collections.singletonMap(1, 2));
+    }
+
+    private void checkMap(DataType keyType, Object key, String type, Object outputKey) throws Exception {
+        for (RowKind kind : Arrays.asList(RowKind.INSERT, RowKind.DELETE)) {
+            Schema.Builder schema = Schema.newBuilder().column("id", DataTypes.INT().notNull())
+                    .column("v", DataTypes.MAP(keyType.notNull(), DataTypes.INT()))
+                    .option("fields.v.aggregate-function", "merge_map");
+            GenericRow first = GenericRow.of(1, new GenericMap(Collections.singletonMap(key, 10)));
+            GenericRow second = GenericRow.ofKind(kind, 1, new GenericMap(Collections.singletonMap(key, 20)));
+            Object expected = kind == RowKind.INSERT ? Collections.singletonMap(outputKey, 20) : Collections.emptyMap();
+            assertProjectedMerge(schema, first, second, Collections.emptyList(),
+                    "v", "map<" + type + ",int>", expected);
+        }
+    }
+
+    @Test
     public void projectedMapDoesNotReuseConvertedValues() throws Exception {
         DataType value = DataTypes.ROW(
                 DataTypes.FIELD(2, "a", DataTypes.INT()), DataTypes.FIELD(3, "b", DataTypes.STRING()));
@@ -309,25 +347,30 @@ public class PaimonJniScannerTest {
                 catalog.alterTable(id, Collections.singletonList(afterWrites), false);
                 table = catalog.getTable(id);
             }
-            Map<String, String> params = createBaseParams();
-            params.put("required_fields", fields);
-            params.put("columns_types", types);
-            params.put(SERIALIZED_TABLE, encodePaimonObject(table));
-            params.put("paimon_split", encodePaimonObject(table.newReadBuilder().newScan().plan().splits().get(0)));
-            params.put("paimon_predicate", encodePaimonObject(Collections.emptyList()));
-            PaimonJniScanner scanner = new PaimonJniScanner(16, params);
-            try {
-                scanner.open();
-                Assertions.assertNotEquals(0, scanner.getNextBatchMeta());
-                Assertions.assertEquals(1, scanner.getTable().getNumRows());
-                for (int i = 0; i < expected.length; i++) {
-                    Assertions.assertEquals(expected[i], scanner.getTable().getColumn(i).getObjectColumn(0, 1)[0]);
-                }
-                scanner.releaseTable();
-                Assertions.assertEquals(0, scanner.getNextBatchMeta());
-            } finally {
-                scanner.close();
+            checkMergedOutput(table, fields, types, expected);
+            checkMergedOutput(SystemTableLoader.load("audit_log", (FileStoreTable) table), fields, types, expected);
+        }
+    }
+
+    private void checkMergedOutput(Table table, String fields, String types, Object... expected) throws Exception {
+        Map<String, String> params = createBaseParams();
+        params.put("required_fields", fields);
+        params.put("columns_types", types);
+        params.put(SERIALIZED_TABLE, encodePaimonObject(table));
+        params.put("paimon_split", encodePaimonObject(table.newReadBuilder().newScan().plan().splits().get(0)));
+        params.put("paimon_predicate", encodePaimonObject(Collections.emptyList()));
+        PaimonJniScanner scanner = new PaimonJniScanner(16, params);
+        try {
+            scanner.open();
+            Assertions.assertNotEquals(0, scanner.getNextBatchMeta());
+            Assertions.assertEquals(1, scanner.getTable().getNumRows());
+            for (int i = 0; i < expected.length; i++) {
+                Assertions.assertEquals(expected[i], scanner.getTable().getColumn(i).getObjectColumn(0, 1)[0]);
             }
+            scanner.releaseTable();
+            Assertions.assertEquals(0, scanner.getNextBatchMeta());
+        } finally {
+            scanner.close();
         }
     }
 

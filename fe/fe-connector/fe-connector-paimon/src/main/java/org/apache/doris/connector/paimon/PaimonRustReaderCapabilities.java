@@ -518,12 +518,16 @@ final class PaimonRustReaderCapabilities {
 
     static TableSchema scanSchema(TableSchema schema) {
         Map<String, String> options = schema.options();
-        if (options.keySet().stream().noneMatch(key -> key.endsWith(".count-limit"))) {
+        String columnIndex = "parquet.filter.columnindex.enabled";
+        if (!options.containsKey(columnIndex)
+                && options.keySet().stream().noneMatch(k -> k.endsWith(".count-limit"))) {
             return schema;
         }
+        Map<String, String> scan = new HashMap<>(options);
+        // Parquet Java accepts values such as 0 as false. Rust requires a literal boolean.
+        scan.computeIfPresent(columnIndex, (key, value) -> Boolean.toString(Boolean.parseBoolean(value)));
         // Java applies count-limit to nested_update only. Rust also truncates
         // collect, so remove the limit only for that reducer in the scan descriptor.
-        Map<String, String> scan = new HashMap<>(options);
         for (DataField field : schema.fields()) {
             String prefix = "fields." + field.name();
             if ("collect".equals(options.getOrDefault(prefix + ".aggregate-function",

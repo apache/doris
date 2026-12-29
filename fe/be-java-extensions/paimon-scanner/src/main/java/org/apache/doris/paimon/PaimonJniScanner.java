@@ -59,6 +59,7 @@ import org.apache.paimon.types.ArrayType;
 import org.apache.paimon.types.DataField;
 import org.apache.paimon.types.DataType;
 import org.apache.paimon.types.DataTypeChecks;
+import org.apache.paimon.types.DataTypeFamily;
 import org.apache.paimon.types.LocalZonedTimestampType;
 import org.apache.paimon.types.MapType;
 import org.apache.paimon.types.RowType;
@@ -310,9 +311,13 @@ public class PaimonJniScanner extends JniScanner {
                 && authSplit.authResult() != null;
         List<DataField> outputReadFields = new ArrayList<>(readFields);
         RowType outputType = new RowType(currentFields);
-        boolean projectMerge = hasReadTypeProjection && dataSource instanceof FileStoreTable
-                && restoreMergeInputs((FileStoreTable) dataSource, authSplit == null ? split : authSplit.split(),
-                        currentFields, readFields);
+        Split physical = authSplit == null ? split : authSplit.split();
+        boolean merge = physical instanceof DataSplit && !((DataSplit) physical).isStreaming()
+                && !((DataSplit) physical).rawConvertible() && dataSource instanceof FileStoreTable
+                && !(dataSource instanceof FallbackReadFileStoreTable)
+                && !((FileStoreTable) dataSource).primaryKeys().isEmpty();
+        boolean projectMerge = merge && hasReadTypeProjection
+                && restoreMergeInputs((FileStoreTable) dataSource, (DataSplit) physical, currentFields, readFields);
         if (repairPolicy) {
             PaimonTimestampQueryAuth.addPolicyFields(
                     authSplit.authResult(), policyTableType, readFields, currentFields);
@@ -329,6 +334,9 @@ public class PaimonJniScanner extends JniScanner {
             readTable = table instanceof FileStoreTable
                     ? ((FileStoreTable) table).copyWithoutTimeTravel(blobReadOptions)
                     : table.copy(blobReadOptions);
+        }
+        if (merge && (readTable instanceof AuditLogTable || readTable instanceof FileStoreTable)) {
+            readTable = withBinaryMapKeys(readTable, readFields);
         }
         ReadBuilder readBuilder = readTable.newReadBuilder();
         if (hasReadTypeProjection) {
@@ -356,14 +364,35 @@ public class PaimonJniScanner extends JniScanner {
         paimonDataTypeList = outputReadFields.stream().map(DataField::type).collect(Collectors.toList());
     }
 
-    private boolean restoreMergeInputs(FileStoreTable source, Split split,
-            List<DataField> currentFields, List<DataField> readFields) {
-        // Multi-branch tables never use the Rust reader and can have independent merge rules.
-        if (source instanceof FallbackReadFileStoreTable
-                || !(split instanceof DataSplit) || ((DataSplit) split).isStreaming()
-                || ((DataSplit) split).rawConvertible() || source.primaryKeys().isEmpty()) {
-            return false;
+    private static Table withBinaryMapKeys(Table table, List<DataField> fields) {
+        if (fields.stream().noneMatch(field -> field.type() instanceof MapType)) {
+            return table;
         }
+        FileStoreTable source = table instanceof FileStoreTable ? (FileStoreTable) table
+                : hiddenSystemSource(table).orElseThrow(IllegalStateException::new);
+        CoreOptions options = source.coreOptions();
+        if (options.mergeEngine() != CoreOptions.MergeEngine.AGGREGATE) {
+            return table;
+        }
+        Map<String, String> overrides = new HashMap<>();
+        for (DataField field : fields) {
+            if (field.type() instanceof MapType && ((MapType) field.type()).getKeyType()
+                    .is(DataTypeFamily.CONSTRUCTED)
+                    && "merge_map".equals(AggregateMergeFunction.getAggFuncName(field.name(), options,
+                            source.primaryKeys(), options.sequenceField()))) {
+                overrides.put("fields." + field.name() + ".aggregate-function", PaimonJniMapFactory.IDENTIFIER);
+            }
+        }
+        if (overrides.isEmpty()) {
+            return table;
+        }
+        // Keep the pinned schema and cached table intact. Only this JNI merge needs binary keys.
+        FileStoreTable copy = source.copyWithoutTimeTravel(overrides);
+        return table instanceof AuditLogTable ? new AuditLogTable(copy) : copy;
+    }
+
+    private boolean restoreMergeInputs(FileStoreTable source, DataSplit data,
+            List<DataField> currentFields, List<DataField> readFields) {
         // On Rust fallback, Java adds missing sequence columns but keeps partially projected ones.
         // Merge complete values first: pruning can change ordering, equality and even parent nullness.
         CoreOptions options = source.coreOptions();
@@ -374,7 +403,6 @@ public class PaimonJniScanner extends JniScanner {
             source.options().keySet().stream().filter(PartialUpdateMergeFunction::isSequenceGroupOption)
                     .forEach(key -> sequence.addAll(PartialUpdateMergeFunction.sequenceGroupOrderingFields(key)));
         }
-        DataSplit data = (DataSplit) split;
         List<RowType> history = null;
         boolean changed = false;
         for (int i = 0; i < currentFields.size(); i++) {
@@ -383,7 +411,10 @@ public class PaimonJniScanner extends JniScanner {
                 continue;
             }
             DataField full = tableType.getField(field.name());
-            if (field.type().equals(full.type()) || !field.isPrunedFrom(full)) {
+            // Keep existing precision repair on requested fields. Widening a hidden timestamp
+            // can introduce a shared mutable cast even when the stored schema is unchanged.
+            if (!field.type().equals(readFields.get(i).type())
+                    || field.type().equals(full.type()) || !field.isPrunedFrom(full)) {
                 continue;
             }
             boolean preserveParent = false;
@@ -416,8 +447,7 @@ public class PaimonJniScanner extends JniScanner {
             DataField input = mergeInput(field, full, history, preserveParent);
             if (input != field) {
                 currentFields.set(i, input);
-                readFields.set(i, requiresDatetimeV2PrecisionRepair
-                        ? input.newType(createSafeTimestampReadType(input.type())) : input);
+                readFields.set(i, input);
                 changed = true;
             }
         }
