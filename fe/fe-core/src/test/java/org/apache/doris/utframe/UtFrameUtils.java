@@ -131,7 +131,9 @@ public class UtFrameUtils {
         if (Strings.isNullOrEmpty(dorisHome)) {
             dorisHome = Files.createTempDirectory("DORIS_HOME").toAbsolutePath().toString();
         }
-        Config.plugin_dir = dorisHome + "/plugins";
+        // One plugin directory per FE. Test JVMs run in parallel with the same DORIS_HOME, and an FE exits
+        // when another process creates its plugin directory between its existence check and its mkdir.
+        Config.plugin_dir = dorisHome + "/" + runningDir + "/plugins";
         Config.custom_config_dir = dorisHome + "/conf";
         Config.edit_log_type = "local";
         Config.disable_decimalv2 = false;
